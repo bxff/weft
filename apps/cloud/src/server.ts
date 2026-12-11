@@ -40,7 +40,7 @@ import { accountDeletionConfig, startAccountDeletion } from "./account-deletion"
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
-import { parseDuplicateRecovery, parseRecoveryImport, type RecoveryImport } from "./recovery-import";
+import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, type RecoveryImport } from "./recovery-import";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -2511,8 +2511,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
-      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+))?$/.exec(path);
-      if (snapshotRecovery && (req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
+      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+)(\/restore)?)?$/.exec(path);
+      if (snapshotRecovery && (snapshotRecovery[2] ? req.method === "POST"
+        : req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
         const headers = { "cache-control": "private, no-store" };
         if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403, headers);
         const id = snapshotRecovery[1];
@@ -2525,9 +2526,34 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           const draft = isAuthority(id) ? store.readLegacySnapshotRecovery(user, id) : null;
           if (!draft) return json({ error: "not found" }, 404, headers);
+          if (snapshotRecovery[2]) {
+            if (draft.reason !== "stock-notebook") return json({ error: "not found" }, 404, headers);
+            try {
+              const { notebook, pages } = parseRecoveryImport(JSON.parse(new TextDecoder().decode(draft.bytes)));
+              const page = pages[0];
+              if (pages.length !== 1 || !page || page.currentNative) {
+                return json({ error: "Invalid stock recovery page" }, 422, headers);
+              }
+              validateNative(page.native, false);
+              const imported = store.importDocument(user, {
+                name: notebook.name, parent: "", key: id, digest: draft.sha256, pageCount: 1,
+                prepare: () => () => ({ native: page.native, assets: page.assets }),
+              }, (parent, bytes) => {
+                const blocked = storageGuard(user, bytes, parent);
+                if (blocked) throw blocked;
+              });
+              if (imported.created) emit(user, { type: "doc.list.changed" });
+              return json({ id: imported.id }, imported.created ? 201 : 200, headers);
+            } catch (error) {
+              if (error instanceof Response) return error;
+              if (error instanceof ImportError) return json({ error: error.message }, error.status, headers);
+              throw error;
+            }
+          }
+          const suffix = draft.reason === "stock-notebook" ? "weft-recovery.json" : "weft-snapshot";
           return new Response(draft.bytes as unknown as BodyInit, { headers: {
             ...CORS, ...headers, "content-type": "application/octet-stream", etag: quoteEtag(draft.sha256),
-            "content-disposition": `attachment; filename="${id}.weft-snapshot"`,
+            "content-disposition": `attachment; filename="${id}.${suffix}"`,
           } });
         }
         const cursor = url.searchParams.get("before");
@@ -2927,6 +2953,46 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
+      const observedRecovery = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/rm-observed-recovery$/.exec(path);
+      if (observedRecovery && req.method === "PUT") {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "Device credential required" }, 403);
+        const { doc, page } = pageParams(observedRecovery);
+        const base = req.headers.get("x-base-revision");
+        if (base === null) return json({ error: "Missing recovery basis" }, 400);
+        const body = await readJson(req, MAX_JSON);
+        if ("error" in body) return body.error;
+        if (store.userForDeviceToken(token) !== user) return json({ error: "unauthorized" }, 401);
+        let bundle: RecoveryImport;
+        try {
+          const input = JSON.parse(body.text);
+          if (input?.sourceDoc !== doc || input?.sourcePage !== page || input?.baseRevision !== base) {
+            return json({ error: "Recovery bundle does not match its source page or basis" }, 400);
+          }
+          bundle = parseRecoveryImport(input);
+          const captured = bundle.pages[0];
+          if (bundle.notebook.id === doc || bundle.pages.length !== 1 || !captured ||
+              captured.id !== page || captured.currentNative ||
+              !captured.assets.length ||
+              new Set(recoveryImageReferences(captured.native)).size !== captured.assets.length) {
+            return json({ error: "Expected a recovery copy of this page and its referenced images" }, 400);
+          }
+        } catch {
+          return json({ error: "Invalid stock page recovery bundle" }, 400);
+        }
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const saved = respondToAdmission(() => store.retainStockObservation(user, doc, page, base, {
+          notebook: new TextEncoder().encode(body.text),
+        }, bytes => {
+          const blocked = storageGuard(user, bytes, doc);
+          if (blocked) throw blocked;
+        }));
+        if (saved instanceof Response) return saved;
+        if (!saved) return json({ error: "unauthorized" }, 401);
+        return json({ recoveryId: saved, sha256: hash(new TextEncoder().encode(body.text)) }, 200, { "cache-control": "no-store" });
+      }
+
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
@@ -3092,9 +3158,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
                   if (stockObservation) {
+                    let names: (string | null)[];
+                    try { names = [...new Set(recoveryImageReferences(body.bytes))].sort(); }
+                    catch { names = [null]; }
+                    if (names.length) {
+                      return json({
+                        error: "Stock page recovery requires its images", reason: "missing-tablet-base", currentRevision,
+                        ...(names.length <= 128 && names.every(name => name && validAssetFilename(name))
+                          ? { recoveryAssets: names } : { recoveryUnavailable: true }),
+                      }, 422, proofHeaders);
+                    }
                     let recoveryId: string | null;
                     try {
-                      recoveryId = store.retainStockObservation(user, doc, page, base, body.bytes, bytes => {
+                      recoveryId = store.retainStockObservation(user, doc, page, base, { rm: body.bytes }, bytes => {
                         const blocked = storageGuard(user, bytes, doc);
                         if (blocked) throw blocked;
                       });

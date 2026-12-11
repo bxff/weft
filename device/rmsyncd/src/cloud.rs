@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
 use tokio::sync::Notify;
 
@@ -19,8 +19,10 @@ use crate::store::{Store, WriteError};
 
 mod asset_install;
 mod pdf_import;
+mod stock_recovery;
 mod sync_window;
 use asset_install::{AssetHead, AssetLineageBasis};
+use stock_recovery::{retry_stock_recovery, stage_stock_recovery, upload_stock_recovery};
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
 const CLIENT_ID: &str = "rmsyncd";
@@ -179,6 +181,14 @@ struct CloudState {
     accepted_inventory_body: Option<(u64, String)>,
     #[serde(skip)]
     partial_inventory: bool,
+    #[serde(skip)]
+    stock_recovery_dir: Option<PathBuf>,
+    #[serde(skip)]
+    stock_recovery_after: Option<PathBuf>,
+    #[serde(skip)]
+    stock_recovery_held: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    uncaptured_stock_pages: HashSet<String>,
     #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
@@ -343,6 +353,10 @@ struct PageMergeRefusal {
     #[serde(rename = "currentRevision")]
     revision: String,
     reason: PageMergeRefusalReason,
+    #[serde(rename = "recoveryAssets", default, skip_serializing_if = "Vec::is_empty")]
+    recovery_assets: Vec<String>,
+    #[serde(rename = "recoveryId", default, skip_serializing_if = "Option::is_none")]
+    recovery_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -606,6 +620,11 @@ fn spawn_replica(
         cloud = reconcile_state_identity(cloud, &identity);
         cloud.inventory_connection = connection_epoch;
         cloud.partial_inventory = partial_inventory;
+        cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = stock.as_ref() {
+            cloud.stock_recovery_held = Some(peer.recovery_held.clone());
+        }
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
         if retry_asset_reloads(&state, &mut cloud).await {
@@ -719,7 +738,15 @@ fn spawn_replica(
                     pull_last_opened(&state, &client, &config, &mut cloud.sync_window).await;
                 }
                 _ = tick.tick() => {
+                    if let Some(dir) = &cloud.stock_recovery_dir {
+                        retry_stock_recovery(&client, &config, dir, &mut cloud.stock_recovery_after).await;
+                    }
                     stock_projection!(_projection, continue);
+                    if let Some(key) = cloud.uncaptured_stock_pages.iter().next().cloned() {
+                        if let Some((doc, page)) = key.split_once('/') {
+                            push_page(&state, &client, &config, &mut cloud, doc, page).await;
+                        }
+                    }
                     ticks += 1;
                     retry_document_reloads(&state).await;
                     if cloud.asset_install_intents_unavailable {
@@ -994,7 +1021,7 @@ async fn send_upload(
     match send_paced(req).await {
         Ok(r) if r.status().is_success() => Ok(r),
         Ok(r) if r.status().as_u16() == 422 => {
-            Err(UploadError::PageMergeRefused(bounded_json(r, 4096).await))
+            Err(UploadError::PageMergeRefused(bounded_json(r, 12 * 1024).await))
         }
         Ok(r) => {
             let status = r.status().as_u16();
@@ -1289,7 +1316,12 @@ async fn push_page(
         return false;
     }
     if should_skip_push(&known_base, last_pushed, &local_rev) {
+        settle_stock_capture(cloud, &key);
         return true; // already in sync (see should_skip_push for the two regimes)
+    }
+    if let Some(held) = &cloud.stock_recovery_held {
+        cloud.uncaptured_stock_pages.insert(key.clone());
+        held.store(true, Ordering::Release);
     }
     let base = known_base;
     // An older relay ignores unknown headers on /rm. Once this pairing has
@@ -1357,6 +1389,7 @@ async fn push_page(
                 return false;
             }
             let merged = ack.merged.unwrap_or(false);
+            settle_stock_capture(cloud, &key);
             // Keep the old causal base when the server merged peer changes.
             // pull_page adopts the union only after writing it to the tablet.
             if !merged {
@@ -1414,8 +1447,24 @@ async fn push_page(
             .await
         }
         Err(UploadError::PageMergeRefused(refusal)) => {
-            if let Some(refusal) = refusal {
+            if let Some(mut refusal) = refusal {
                 if recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
+                    if !refusal.recovery_assets.is_empty() {
+                        let Some(dir) = cloud.stock_recovery_dir.as_deref() else { return false };
+                        match stage_stock_recovery(&state.store, dir, doc, page, &base, &local_rev, &refusal.recovery_assets) {
+                            Ok(staged) => {
+                                let _ = upload_stock_recovery(client, config, &staged).await;
+                                refusal.recovery_assets.clear();
+                            }
+                            Err(error) => {
+                                eprintln!("cloud: could not retain stock page {doc}/{page} ({error})");
+                                return false;
+                            }
+                        }
+                    } else if cloud.partial_inventory && !refusal.recovery_id.as_deref().is_some_and(crate::native_capture::uuid) {
+                        return false;
+                    }
+                    settle_stock_capture(cloud, &key);
                     eprintln!("cloud: push {doc}/{page} refused ({:?}); keeping the local edit pending", refusal.reason);
                     cloud.deferred_pages.insert(key, DeferredPage {
                         local_sha256: local_rev,
@@ -1436,6 +1485,14 @@ async fn push_page(
         Err(error) => {
             eprintln!("cloud: push {doc}/{page} failed: {error}");
             false
+        }
+    }
+}
+
+fn settle_stock_capture(cloud: &mut CloudState, key: &str) {
+    if cloud.uncaptured_stock_pages.remove(key) && cloud.uncaptured_stock_pages.is_empty() {
+        if let Some(held) = &cloud.stock_recovery_held {
+            held.store(false, Ordering::Release);
         }
     }
 }
@@ -4211,6 +4268,76 @@ mod tests {
 
     const STAMP_DOC: &str = "11111111-1111-4111-a111-111111111111";
     const STAMP_PAGE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+
+    #[tokio::test]
+    async fn stock_recovery_retries_the_frozen_image_until_the_relay_confirms_it() {
+        use axum::{body::Bytes, routing::put, Json, Router};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().join("stock"));
+        let image_dir = store.xochitl_dir.join(STAMP_DOC).join(STAMP_PAGE);
+        std::fs::create_dir_all(image_dir.join("local")).unwrap();
+        let true_path = image_dir.join("local/asset.png");
+        std::os::unix::fs::symlink("local/asset.png", image_dir.join("image.png")).unwrap();
+        std::fs::write(store.page_path(STAMP_DOC, STAMP_PAGE), b"native page").unwrap();
+        let archive = temp.path().join("archive");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt = attempts.clone();
+        let relay = Router::new().route(
+            "/api/documents/{doc}/pages/{page}/rm-observed",
+            put(|| async {
+                (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({
+                    "currentRevision": "ops:1+1", "reason": "missing-tablet-base",
+                    "recoveryAssets": ["image.png"],
+                })))
+            }),
+        ).route(
+            "/api/documents/{doc}/pages/{page}/rm-observed-recovery",
+            put(move |body: Bytes| {
+                let attempt = attempt.clone();
+                async move {
+                    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let image = value["pages"][0]["assets"][0]["base64"].as_str().unwrap();
+                    assert_eq!(base64::engine::general_purpose::STANDARD.decode(image).unwrap(), b"original linked image");
+                    let digest = crate::store::sha256_hex(&body);
+                    let sha = if attempt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                        "wrong digest"
+                    } else {
+                        &digest
+                    };
+                    Json(serde_json::json!({ "recoveryId": STAMP_DOC, "sha256": sha }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig {
+            url: format!("http://{}", listener.local_addr().unwrap()), token: "device".into(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let client = reqwest::Client::new();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(8).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
+        };
+        let mut cloud = CloudState {
+            partial_inventory: true, stock_recovery_dir: Some(archive.clone()),
+            stock_recovery_held: Some(Arc::new(AtomicBool::new(false))), ..CloudState::default()
+        };
+        let held = cloud.stock_recovery_held.clone().unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(held.load(Ordering::Acquire));
+        assert!(!archive.exists());
+        std::fs::write(&true_path, b"original linked image").unwrap();
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(!held.load(Ordering::Acquire));
+        let path = std::fs::read_dir(&archive).unwrap().next().unwrap().unwrap().path();
+        assert!(path.is_file());
+        std::fs::write(&true_path, b"later vendor image").unwrap();
+        retry_stock_recovery(&client, &config, &archive, &mut None).await;
+        assert!(!path.exists());
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
+        server.abort();
+    }
 
     fn stamped_store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();

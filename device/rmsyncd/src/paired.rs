@@ -3,7 +3,10 @@ use std::{
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -113,6 +116,7 @@ pub(crate) struct Peer {
     lease: Lease,
     session: Mutex<Session>,
     editor: Arc<watch::Sender<EditorState>>,
+    pub(crate) recovery_held: Arc<AtomicBool>,
     requested: Notify,
 }
 
@@ -205,6 +209,7 @@ impl Peer {
             lease: Lease::acquire()?,
             session: Mutex::default(),
             editor: Arc::new(watch::Sender::new(EditorState::default())),
+            recovery_held: Arc::new(AtomicBool::new(false)),
             requested: Notify::new(),
         })
     }
@@ -331,7 +336,7 @@ impl Peer {
 
     async fn sync(&self, front: &Connection) -> Result<(), Error> {
         let mut session = self.session.lock().await;
-        if session.failed {
+        if session.failed || self.recovery_held.load(Ordering::Acquire) {
             return Ok(());
         }
         let state = self.editor.borrow().clone();

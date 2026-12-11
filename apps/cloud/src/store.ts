@@ -299,13 +299,14 @@ export function snapshotRefusalReason(error: unknown) {
 }
 
 type SnapshotRefusalReason = NonNullable<ReturnType<typeof snapshotRefusalReason>>;
+type RetainedSnapshotReason = SnapshotRefusalReason | "stock-notebook";
 type LegacySnapshotRecovery = {
   id: string;
   doc: string;
   page: string;
   baseRevision: string;
   sha256: string;
-  reason: SnapshotRefusalReason;
+  reason: RetainedSnapshotReason;
   size: number;
   createdAt: number;
 };
@@ -3438,7 +3439,7 @@ export class CloudStore {
     user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
     checkStorage: () => T | null, checkCheckpointStorage?: (before: number, after: number) => void,
   ): SnapshotPublicationResult<T>
-    | { kind: "retained-refusal"; id: string; reason: SnapshotRefusalReason }
+    | { kind: "retained-refusal"; id: string; reason: RetainedSnapshotReason }
     | { kind: "account-fenced" } {
     return this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return { kind: "account-fenced" };
@@ -3462,7 +3463,7 @@ export class CloudStore {
     const scope = [user, doc, page, base] as const;
     if (!this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
         WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) return null;
-    const retained = this.db.query<{ id: string; bytes: Uint8Array; reason: SnapshotRefusalReason },
+    const retained = this.db.query<{ id: string; bytes: Uint8Array; reason: RetainedSnapshotReason },
       [string, string, string, string, string]>(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
         WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256hex(bytes));
     if (!retained) return null;
@@ -3473,7 +3474,7 @@ export class CloudStore {
   }
 
   private insertRetainedSnapshot(
-    user: string, doc: string, page: string, base: string, bytes: Uint8Array, reason: SnapshotRefusalReason,
+    user: string, doc: string, page: string, base: string, bytes: Uint8Array, reason: RetainedSnapshotReason,
   ) {
     const id = crypto.randomUUID();
     this.db.run(`INSERT INTO page_legacy_snapshot_recovery
@@ -3483,16 +3484,17 @@ export class CloudStore {
   }
 
   retainStockObservation(
-    user: string, doc: string, page: string, base: string, rm: Uint8Array,
+    user: string, doc: string, page: string, base: string, input: { rm: Uint8Array } | { notebook: Uint8Array },
     checkStorage: (bytes: number) => void,
   ) {
     return this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return null;
-      const bytes = encodeSnapshot(rm, { shapes: [] });
+      const bytes = "rm" in input ? encodeSnapshot(input.rm, { shapes: [] }) : input.notebook;
       const retained = this.findRetainedSnapshot(user, doc, page, base, bytes);
       if (retained) return retained.id;
       checkStorage(bytes.length);
-      return this.insertRetainedSnapshot(user, doc, page, base, bytes, "concurrent-native-scene");
+      return this.insertRetainedSnapshot(user, doc, page, base, bytes,
+        "rm" in input ? "concurrent-native-scene" : "stock-notebook");
     });
   }
 
@@ -3509,9 +3511,9 @@ export class CloudStore {
     };
   }
 
-  readLegacySnapshotRecovery(user: string, id: string): { sha256: string; bytes: Uint8Array } | null {
-    const draft = this.db.query<{ sha256: string; bytes: Uint8Array }, [string, string]>(`
-      SELECT sha256, bytes FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
+  readLegacySnapshotRecovery(user: string, id: string) {
+    const draft = this.db.query<{ sha256: string; bytes: Uint8Array; reason: RetainedSnapshotReason }, [string, string]>(`
+      SELECT sha256, bytes, reason FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
     `).get(user, id);
     if (draft && sha256hex(draft.bytes) !== draft.sha256) {
       throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));

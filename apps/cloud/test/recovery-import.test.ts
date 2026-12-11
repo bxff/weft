@@ -128,6 +128,72 @@ test("explicit recovery restores editable state and reconciles tablet Undo into 
   }
 });
 
+test("stock conflict recovery restores the submitted image without replacing the live image", async () => {
+  const previous = process.env.CLOUD_DEV_USER;
+  process.env.CLOUD_DEV_USER = "1";
+  const cloud = startCloud({ port: 0, db: ":memory:" });
+  const user = "stock-recovery";
+  const doc = "aaaaaaaa-0000-4000-a000-000000000005";
+  const device = cloud.store.mintDeviceToken(user, "stock");
+  const api = `http://127.0.0.1:${cloud.port}/api`;
+  const page = `${api}/documents/${doc}/pages/${pageId}`;
+  try {
+    const { mode: _mode, pages: [raw], ...notebook } = fixture();
+    const { currentNative: _incoming, ...captured } = raw!;
+    const native = Buffer.from(captured.nativeBase64, "base64");
+    const current = cloud.store.putPage(user, doc, pageId, "", native, "tablet");
+    cloud.store.putAsset(user, doc, pageId, filename, replacementImage);
+    const fork = RmDocument.parse(native);
+    fork.blocks.splice(fork.blocks.findIndex(block => block.type === "sceneLineItem"), 1);
+    const incoming = Buffer.from(fork.serialize());
+    const headers = { "x-device-token": device, "x-base-revision": digest(native) };
+    const refused = await fetch(page + "/rm-observed", { method: "PUT", headers, body: incoming });
+    expect(refused.status).toBe(422);
+    expect(await refused.json()).toMatchObject({ recoveryAssets: [filename] });
+    expect(refused.headers.get("x-weft-snapshot-recovery-id")).toBeNull();
+    const bundle = {
+      ...notebook, sourceDoc: doc, sourcePage: pageId, baseRevision: headers["x-base-revision"], pages: [{
+        ...captured, nativeBase64: incoming.toString("base64"), nativeSha256: digest(incoming),
+      }],
+    };
+    const upload = (value: unknown) => fetch(page + "/rm-observed-recovery", {
+      method: "PUT", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(value),
+    });
+    expect((await upload({ ...bundle, pages: [{ ...bundle.pages[0], assets: [] }] })).status).toBe(400);
+    expect((await upload({ ...bundle, sourceDoc: notebookId })).status).toBe(400);
+    const saved = await upload(bundle);
+    expect(saved.status).toBe(200);
+    const receipt = await saved.json();
+    expect(await (await upload(bundle)).json()).toEqual(receipt);
+    const draft = cloud.store.readLegacySnapshotRecovery(user, receipt.recoveryId)!;
+    expect(draft.sha256).toBe(receipt.sha256);
+    expect(draft.reason).toBe("stock-notebook");
+    expect(cloud.store.getPage(user, doc, pageId)?.revision).toBe("revision" in current ? current.revision : "");
+    expect(Buffer.from(cloud.store.getAsset(user, doc, pageId, filename)!)).toEqual(replacementImage);
+
+    const draftUrl = api + "/snapshot-recovery/" + receipt.recoveryId;
+    const owner = { authorization: `Bearer dev:${user}` };
+    const download = await fetch(draftUrl, { headers: owner });
+    expect(download.headers.get("content-disposition")).toContain(".weft-recovery.json");
+    expect(Buffer.from(await download.arrayBuffer())).toEqual(Buffer.from(draft.bytes));
+    const restore = (headers: Record<string, string>) => fetch(draftUrl + "/restore", { method: "POST", headers });
+    expect((await restore({ authorization: "Bearer dev:other-user" })).status).toBe(404);
+    expect((await restore(headers)).status).toBe(403);
+    const restored = await restore(owner);
+    expect(restored.status).toBe(201);
+    const { id } = await restored.json();
+    const restoredPage = JSON.parse(cloud.store.getDocuments(user)).documents.find((document: { id: string }) => document.id === id).pages[0].id;
+    expect(id).not.toBe(doc);
+    expect(await (await restore(owner)).json()).toEqual({ id });
+    expect(Buffer.from(cloud.store.getAsset(user, id, restoredPage, filename)!)).toEqual(checkpointImage);
+    expect(Buffer.from(cloud.store.getPage(user, id, restoredPage)!.bytes)).toEqual(incoming);
+  } finally {
+    cloud.stop();
+    if (previous === undefined) delete process.env.CLOUD_DEV_USER;
+    else process.env.CLOUD_DEV_USER = previous;
+  }
+});
+
 test("file-backed recovery rolls back a durability fault and verifies the edited head after restart", async () => {
   const { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
