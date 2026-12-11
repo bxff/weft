@@ -62,6 +62,23 @@ function stockObservedAssets(bytes: Uint8Array): string[] | null {
   }
 }
 
+const STOCK_ASSET_DIGESTS = "x-weft-stock-asset-digests";
+const MAX_STOCK_ASSET_DIGESTS_BYTES = 8 * 1024;
+
+function stockAssetDigests(header: string | null): Map<string, string> | undefined {
+  if (!header || Buffer.byteLength(header) > MAX_STOCK_ASSET_DIGESTS_BYTES) return;
+  try {
+    const parsed: unknown = JSON.parse(header);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const entries = Object.entries(parsed);
+    if (entries.length > 128 || entries.some(([name, digest]) =>
+      !validAssetFilename(name) || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) return;
+    return new Map(entries);
+  } catch {
+    return;
+  }
+}
+
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
  *  its last_used stays fresh. Browser (session/ticket) sockets carry neither. */
@@ -3126,6 +3143,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...(stockObservation && {
                   stockMerge: sidecar || req.headers.get("x-weft-native-scene-merge") === "1" ? "scene" as const : "append" as const,
                   ...(captureId && { captureId }),
+                  assetDigests: stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)),
                 }),
                 ...(historyToken && { historyToken }),
               }
@@ -3263,9 +3281,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               client,
               nativeProof !== undefined,
               nativeProof?.historyToken,
+              nativeProof?.stockMerge === "scene" ? { ...nativeProof, observedAssets } : undefined,
             );
             if ("conflict" in result) {
               if (result.authorizationChanged) return json({ error: "unauthorized" }, 401);
+              if (result.stockAssetsChanged) {
+                return json({ reason: "missing-tablet-base", currentRevision: result.conflict, recoveryAssets: observedAssets }, 422, proofHeaders);
+              }
               if (nativeProof && (result.modeChanged || base.startsWith("ops:"))) {
                 return json({
                   reason: "missing-tablet-base", currentRevision: result.conflict,

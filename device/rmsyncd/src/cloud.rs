@@ -1470,6 +1470,10 @@ async fn push_native_page(
         .header(NATIVE_HISTORY, "1");
     if cloud.partial_inventory {
         request = request.header(NATIVE_SCENE_MERGE, "1");
+        #[cfg(target_os = "linux")]
+        if let Some(proof) = stock_recovery::sibling::live_asset_proof(&state.store, cloud, doc, page) {
+            request = request.header(stock_recovery::sibling::ASSET_DIGESTS, proof);
+        }
     }
     let accepted = cloud.accepted_native_sha(&key, &base);
     let archived = (accepted.is_none() && valid_ops_revision(&base))
@@ -1628,7 +1632,9 @@ async fn push_native_page(
         }
         Err(UploadError::PageMergeRefused(refusal)) => {
             if let Some(mut refusal) = refusal {
-                if recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
+                let first_stock_image_conflict = cloud.partial_inventory && base.is_empty()
+                    && refusal.revision.is_empty() && !refusal.recovery_assets.is_empty();
+                if first_stock_image_conflict || recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
                     if !refusal.recovery_assets.is_empty() {
                         let Some(dir) = cloud.stock_recovery_dir.as_deref() else { return false };
                         match stage_stock_recovery(&state.store, dir, doc, page, &base, &local_rev, &refusal.recovery_assets) {

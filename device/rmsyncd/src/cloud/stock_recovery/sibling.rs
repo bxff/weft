@@ -13,6 +13,58 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io, path::Path};
 
 const CAPTURE_ID: &str = "x-weft-stock-capture-id";
+pub(in crate::cloud) const ASSET_DIGESTS: &str = "x-weft-stock-asset-digests";
+const MAX_ASSET_DIGESTS_BYTES: usize = 8 * 1024;
+
+fn encode_asset_proof(assets: &BTreeMap<String, String>) -> Option<String> {
+    if assets.is_empty() || assets.len() > 128 {
+        return None;
+    }
+    let proof = serde_json::to_string(assets).ok()?;
+    (proof.len() <= MAX_ASSET_DIGESTS_BYTES).then_some(proof)
+}
+
+pub(in crate::cloud) fn live_asset_proof(
+    store: &crate::store::Store,
+    cloud: &CloudState,
+    doc: &str,
+    page: &str,
+) -> Option<String> {
+    use super::super::{linked_live_asset, read_live_asset, stock_asset_stamps};
+    use crate::store::FileStamp;
+    let assets = stock_asset_stamps(store, doc, page)?;
+    if assets.len() > 128 {
+        return None;
+    }
+    let directory = store.xochitl_dir.join(doc).join(page);
+    let mut digests = BTreeMap::new();
+    for (name, stamp) in assets {
+        let key = format!("{doc}/{page}/{name}");
+        if cloud.asset_file_stamps.get(&key) == Some(&stamp) {
+            if let Some(digest) = cloud
+                .asset_digests
+                .get(&key)
+                .filter(|digest| is_digest(digest))
+            {
+                digests.insert(name, digest.clone());
+                continue;
+            }
+        }
+        let path = directory.join(&name);
+        let Some((target, _)) = linked_live_asset(&path) else {
+            continue;
+        };
+        let Some(bytes) = read_live_asset(&target) else {
+            continue;
+        };
+        if linked_live_asset(&path).is_some_and(|(path, metadata)| {
+            path == target && FileStamp::from_metadata(&metadata) == Some(stamp)
+        }) {
+            digests.insert(name, sha256_hex(&bytes));
+        }
+    }
+    encode_asset_proof(&digests)
+}
 
 #[derive(Deserialize)]
 struct Source {
@@ -235,21 +287,23 @@ async fn replay_capture(
         Ok(sibling) if sibling.id == id => sibling,
         _ => return false,
     };
-    let response = send_paced(
-        client
-            .put(format!(
-                "{}/api/documents/{doc}/pages/{page}/rm-scene",
-                config.url
-            ))
-            .header("x-device-token", &config.token)
-            .header("x-base-revision", &pending.basis.revision)
-            .header("x-weft-native-base-sha256", &pending.basis.sha256)
-            .header("x-client-id", CLIENT_ID)
-            .header(NATIVE_SCENE_MERGE, "1")
-            .header(CAPTURE_ID, id)
-            .body(sibling.bytes.clone()),
-    )
-    .await;
+    let mut request = client
+        .put(format!(
+            "{}/api/documents/{doc}/pages/{page}/rm-scene",
+            config.url
+        ))
+        .header("x-device-token", &config.token)
+        .header("x-base-revision", &pending.basis.revision)
+        .header("x-weft-native-base-sha256", &pending.basis.sha256)
+        .header("x-client-id", CLIENT_ID)
+        .header(NATIVE_SCENE_MERGE, "1")
+        .header(CAPTURE_ID, id);
+    // An oversized or unavailable claim leaves the branch eligible for
+    // detached recovery while the relay refuses to merge its images.
+    if let Some(proof) = encode_asset_proof(&sibling.assets) {
+        request = request.header(ASSET_DIGESTS, proof);
+    }
+    let response = send_paced(request.body(sibling.bytes.clone())).await;
     if !stock_observation_approved(cloud) {
         return false;
     }
@@ -428,9 +482,20 @@ mod tests {
         );
 
         std::fs::write(&remote, BRANCH).unwrap();
-        let archive =
-            super::super::detached::archive(&state.store, &root, DOC, PAGE, true, true, &[])
-                .unwrap();
+        state
+            .store
+            .write_asset(DOC, PAGE, "image.png", b"captured asset")
+            .unwrap();
+        let archive = super::super::detached::archive(
+            &state.store,
+            &root,
+            DOC,
+            PAGE,
+            true,
+            true,
+            &["image.png"],
+        )
+        .unwrap();
         queue(&mut cloud, &state_path, DOC, PAGE, &archive).unwrap();
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let received = attempts.clone();
@@ -446,6 +511,7 @@ mod tests {
                         headers["x-base-revision"].clone(),
                         headers["x-weft-native-base-sha256"].clone(),
                         bytes.to_vec(),
+                        headers[ASSET_DIGESTS].clone(),
                     ));
                     if received.len() == 1 {
                         return StatusCode::BAD_GATEWAY.into_response();
@@ -457,7 +523,7 @@ mod tests {
                         ],
                         Json(serde_json::json!({
                             "revision": "ops:2+2", "nativeSha256": sha256_hex(b"merged scene"),
-                            "observedAssets": [], "merged": true,
+                            "observedAssets": ["image.png"], "merged": true,
                         })),
                     )
                         .into_response()
@@ -476,9 +542,13 @@ mod tests {
 
         // A replaced live conflict file cannot change the frozen request.
         std::fs::write(&remote, b"another stock conflict").unwrap();
+        state
+            .store
+            .write_asset(DOC, PAGE, "image.png", b"new live asset")
+            .unwrap();
         let mut cloud: CloudState =
             serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        cloud.stock_recovery_dir = Some(root);
+        cloud.stock_recovery_dir = Some(root.clone());
         assert!(replay(&state, &client, &config, &mut cloud, &state_path, DOC, PAGE).await);
         assert_eq!(cloud.revisions[&key], revision);
         assert_eq!(cloud.pushed[&key], sha);
@@ -490,6 +560,30 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0], attempts[1]);
         assert_eq!(attempts[0].3, BRANCH);
+        let proof: BTreeMap<String, String> =
+            serde_json::from_slice(attempts[0].4.as_bytes()).unwrap();
+        assert_eq!(
+            proof,
+            BTreeMap::from([("image.png".to_owned(), sha256_hex(b"captured asset"))])
+        );
+
+        // If an asset is unavailable by the time the ACK arrives, the
+        // recovery copy still uses the archived file and never the live slot.
+        let bundle = std::fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap();
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bundle).unwrap()).unwrap();
+        assert_eq!(
+            bundle["pages"][0]["assets"][0]["sha256"],
+            sha256_hex(b"captured asset")
+        );
         server.abort();
     }
 }

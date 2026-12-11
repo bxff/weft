@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCloud } from '../src/server'
 import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
-import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, writeBlocks } from '@weft/rm-format'
+import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, lww, uuidToBytesLE, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, SceneEraseAuthorConflict, type Op, type OverlayDocument } from '@weft/sync-engine'
 
@@ -167,6 +167,90 @@ test('a delayed stock sibling joins independent edits and a lost ACK cannot repl
         expect((await send(blank, capture)).status).toBe(422)
         expect((await send(stock, capture, 'unknown')).status).toBe(422)
         expect(store.getPage(U, D, 'unknown')).toBeNull()
+    } finally {
+        relay.stop()
+    }
+})
+
+test('a stock scene can publish only the exact captured image and an accepted receipt never republishes it', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const token = store.mintDeviceToken(U, 'stock with image')
+    const capture = '1'.repeat(64)
+    const imageId = 'bbbbbbbb-0000-4000-a000-000000000002'
+    const filename = imageId + '.png'
+    const photo = Uint8Array.of(1, 2, 3)
+    const other = Uint8Array.of(4, 5, 6)
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    try {
+        const page = RmDocument.parse(blank)
+        page.blocks.push({
+            type: 'sceneImageInfo', extraData: new Uint8Array(), version: { min: 1, current: 1 },
+            images: [{ uuid: imageId, filename: lww(crdtId(1, 11), filename), flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
+        })
+        page.appendImage({
+            kind: 'image', uuid: lww(crdtId(1, 12), uuidToBytesLE(imageId)), timestamp: crdtId(0, 0),
+            vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+        }, { authorUuid: TABLET_AUTHOR })
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(page.serialize()))
+        const base = store.reconstructDevicePage(U, D, P)
+        const body = Buffer.from(tabletDraw(base.bytes, [{ x: 10, y: 5 }, { x: 15, y: 30 }]))
+        const send = (digests?: string, route = 'rm-scene', pageId = P, basis = base.revision) => fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${pageId}/${route}`, {
+            method: 'PUT', body,
+            headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': basis,
+                'x-weft-native-base-sha256': sha(base.bytes), 'x-weft-native-scene-merge': '1',
+                ...(route === 'rm-scene' && { 'x-weft-stock-capture-id': capture }),
+                ...(digests !== undefined && { 'x-weft-stock-asset-digests': digests }),
+            },
+        })
+        const claim = JSON.stringify({ [filename]: sha(photo) })
+        // Missing, same-name but different, and missing/malformed proof all
+        // retain the branch and expose the image obligation.
+        const missing = await send(claim)
+        expect(missing.status).toBe(422)
+        expect(await missing.json()).toMatchObject({ recoveryAssets: [filename] })
+        store.putAsset(U, D, P, filename, other)
+        const mismatched = await send(claim)
+        expect(mismatched.status).toBe(422)
+        expect(await mismatched.json()).toMatchObject({ recoveryAssets: [filename] })
+        const canonical = await send(claim, 'rm-observed')
+        expect(canonical.status).toBe(422)
+        expect(await canonical.json()).toMatchObject({ recoveryAssets: [filename] })
+        store.putAsset(U, D, P, filename, photo)
+        for (const malformed of [undefined, '[]', '{"bad name.png":"wrong"}', JSON.stringify({ [filename]: 'z'.repeat(64) })]) {
+            const response = await send(malformed)
+            expect(response.status).toBe(422)
+            await response.body?.cancel()
+        }
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(base)
+
+        const accepted = await send(claim)
+        expect(accepted.status).toBe(200)
+        expect(accepted.headers.get('x-weft-stock-capture-id')).toBe(capture)
+        expect(await accepted.json()).toMatchObject({ observedAssets: [filename] })
+        const merged = store.reconstructDevicePage(U, D, P)
+        expect(merged.revision).not.toBe(base.revision)
+        expect(RmDocument.parse(merged.bytes).blocks.some(block => block.type === 'sceneImageItem')).toBe(true)
+        expect(liveLines(merged.bytes)).toBe(1)
+
+        // After an authorized image replacement, an identical replay still
+        // acknowledges exactly once. A changed proof cannot claim its receipt.
+        store.putAsset(U, D, P, filename, other)
+        const replayed = await send(claim)
+        expect(replayed.status).toBe(200)
+        expect(await replayed.json()).toMatchObject({ revision: merged.revision })
+        const changed = await send(JSON.stringify({ [filename]: sha(other) }))
+        expect(changed.status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(merged)
+        expect(store.getAsset(U, D, P, filename)).toEqual(other)
+
+        const firstPage = 'first-rm'
+        store.putAsset(U, D, firstPage, filename, other)
+        const orphanCollision = await send(claim, 'rm-observed', firstPage, '')
+        expect(orphanCollision.status).toBe(422)
+        expect(await orphanCollision.json()).toMatchObject({ currentRevision: '', recoveryAssets: [filename] })
+        expect(store.getPage(U, D, firstPage)).toBeNull()
     } finally {
         relay.stop()
     }

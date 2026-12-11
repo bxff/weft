@@ -346,6 +346,7 @@ interface NativePageProof {
   stockMerge?: "append" | "scene";
   captureId?: string;
   observedAssets?: string[] | null;
+  assetDigests?: ReadonlyMap<string, string>;
 }
 
 /** [table, size column, storage class] for the usage triggers + backfill.
@@ -2204,7 +2205,8 @@ export class CloudStore {
     originClient: string,
     requireLegacyMode = false,
     historyToken?: string,
-  ): { revision: string } | { conflict: string; modeChanged?: true; authorizationChanged?: true } {
+    stockSceneProof?: NativePageProof,
+  ): { revision: string } | { conflict: string; modeChanged?: true; authorizationChanged?: true; stockAssetsChanged?: true } {
     return this.publishPage(userId, doc, page, () => {
       const historyDevice = historyToken ? this.observationDevice(userId, historyToken) : null;
       if (historyToken && !historyDevice) return { conflict: "", authorizationChanged: true } as const;
@@ -2214,6 +2216,9 @@ export class CloudStore {
       const current = this.getPage(userId, doc, page);
       const currentRev = current?.revision ?? "";
       if (currentRev !== baseRevision) return { conflict: currentRev };
+      if (stockSceneProof?.observedAssets?.length && !this.matchesStockSceneAssets(userId, doc, page, stockSceneProof, false)) {
+        return { conflict: currentRev, stockAssetsChanged: true } as const;
+      }
       const revision = sha256hex(bytes);
       if (revision !== currentRev) this.requireDatabaseHeadroom(bytes.length);
       this.db.run(
@@ -2999,6 +3004,10 @@ export class CloudStore {
       const historyToken = nativeProof?.historyToken;
       const historyDevice = historyToken ? this.observationDevice(user, historyToken) : null;
       if (historyToken && !historyDevice) throw new SharedTabletBaseUnavailable();
+      if (nativeProof?.stockMerge === "scene" && !nativeProof.captureId &&
+          !this.matchesStockSceneAssets(user, doc, page, nativeProof, false)) {
+        throw new SharedTabletBaseUnavailable();
+      }
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
       let promoted = false;
@@ -3070,7 +3079,9 @@ export class CloudStore {
     const current = this.reconstructDevicePage(user, doc, page, true);
     const digest = sha256hex(bytes);
     const headSha = sha256hex(current.bytes);
-    const requestHash = sha256hex(Buffer.from(JSON.stringify([basis, baseSha, digest])));
+    const assets = capture ? proof.observedAssets?.map(name => [name, proof.assetDigests?.get(name)] as const) : undefined;
+    const request = [basis, baseSha, digest, ...(assets?.length ? [assets] : [])];
+    const requestHash = sha256hex(Buffer.from(JSON.stringify(request)));
     const key = sha256hex(Buffer.from(JSON.stringify(["stock-scene-v1", device, capture ?? requestHash])));
     const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
       "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
@@ -3079,9 +3090,8 @@ export class CloudStore {
       if (receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
       return { revision: current.revision, nativeSha256: headSha, merged: headSha !== digest, changed: false };
     }
-    if (capture) {
-      const assets = new Set(this.listAssets(user, doc, page));
-      if (!proof.observedAssets || proof.observedAssets.some(name => !assets.has(name))) throw new SharedTabletBaseUnavailable();
+    if (capture && !this.matchesStockSceneAssets(user, doc, page, proof, true)) {
+      throw new SharedTabletBaseUnavailable();
     }
     const reference = this.nativeCausalBase(user, doc, page, current, basis, true);
     if (!reference || sha256hex(reference) !== baseSha) throw new SharedTabletBaseUnavailable();
@@ -3104,6 +3114,17 @@ export class CloudStore {
       [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
         result.nativeSha256 !== digest ? 1 : 0]);
     return { ...result, merged: result.nativeSha256 !== digest };
+  }
+
+  private matchesStockSceneAssets(user: string, doc: string, page: string, proof: NativePageProof, requirePresence: boolean) {
+    if (!proof.observedAssets) return false;
+    if (!proof.observedAssets.length) return true;
+    const rows = new Map(this.assetCatalogueRows(user, doc, page).map(row => [row.file, row]));
+    return proof.observedAssets.every(name => {
+      const row = rows.get(name);
+      if (!row) return !requirePresence;
+      return proof.assetDigests?.get(name) === this.assetDigest(user, doc, page, row);
+    });
   }
 
   private mergeDevicePage(
