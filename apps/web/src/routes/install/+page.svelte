@@ -241,7 +241,7 @@
             on the tablet, or add <code class="wf-icode">--to-root</code> to put all documents in My files.
             Preview the restore first.
         </p>
-        <ShellCommand command={'bunx @bxff/weft restore --input "$HOME/reMarkable backup" --dry-run'} />
+        <ShellCommand command={'bunx @bxff/weft@latest restore --input "$HOME/reMarkable backup" --dry-run'} />
         <p class="my-2">
             Run the same command without <code class="wf-icode">--dry-run</code> and confirm to import.
             Weft reads back each import to check that its original files and native ink survived.
