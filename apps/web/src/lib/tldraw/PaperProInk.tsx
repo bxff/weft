@@ -1,19 +1,23 @@
 import { useLayoutEffect, useRef } from 'react'
-import { react, useEditor, type Editor } from 'tldraw'
-import { paperProRasterScale } from '@weft/rm-ink'
-import type { NativeCamera, NativeStroke } from '@weft/rm-ink/paper-pro'
+import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
+import { paperProViewRaster } from './page-camera'
+import type { NativeStroke } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
-import type { InkRequest, PackedStroke } from './paper-pro.worker'
+import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
 import { paperProPaint } from './ink-ownership'
 import { inkPreview } from './ink-preview'
+import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
+import type { DeviceTextShape } from './DeviceTextShapeUtil'
 
-function viewportCamera(editor: Editor): NativeCamera {
+function viewportCamera(editor: Editor): NotesCamera {
     const { w, h } = editor.getViewportScreenBounds()
     const { x, y, z } = editor.getCamera()
     const pixelRatio = window.devicePixelRatio
-    const scale = paperProRasterScale(z * pixelRatio)
+    const width = Math.round(w * pixelRatio)
+    const height = Math.round(h * pixelRatio)
+    const { scale, facePhases, landscape } = paperProViewRaster(editor, pixelRatio, width, height)
     return {
-        width: Math.round(w * pixelRatio), height: Math.round(h * pixelRatio), scale, rasterScale: scale,
+        width, height, scale, rasterScale: scale, facePhases, landscape,
         x: Math.round(x * z * pixelRatio), y: Math.round(y * z * pixelRatio),
     }
 }
@@ -40,6 +44,7 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
     useLayoutEffect(() => {
         const canvas = ref.current!
         const preview = previewRef.current!
+        const raster = notesRasterSetup()
         const ctx = canvas.getContext('2d')
         if (!ctx || typeof Worker === 'undefined') return
         const container = editor.getContainer()
@@ -51,21 +56,31 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         let failed = false
         let animation = 0
         let timer: ReturnType<typeof setTimeout>
-        let requested: NativeCamera | undefined
+        let requested: NotesCamera | undefined
+        let submittedAt = 0
+        let storeEditAt = 0
         let scene: NativeStroke[] = []
         let foreground: number | undefined
+        let notes: NotesTextPaint | undefined
+        let preparedShape: DeviceTextShape | undefined
+        let preparedNotes: NotesTextPaint | undefined
         let ids = new Map<NativeStroke['line'], number>()
         let nextId = 0
-        let published: NativeCamera | undefined
+        let published: NotesCamera | undefined
+        let publishedNotes: number | undefined
         let gpu: ReturnType<typeof inkPreview>
-        let uploaded: NativeCamera | undefined
+        let uploaded: NotesCamera | undefined
         const hide = () => {
             ownsPaint.set(false)
             container.removeAttribute('data-weft-ink-ready')
             canvas.style.display = 'none'
             preview.style.display = 'none'
             delete canvas.dataset.camera
+            delete canvas.dataset.notesPaintMs
+            delete canvas.dataset.notesVersion
+            container.removeAttribute('data-weft-exact-notes')
             published = undefined
+            publishedNotes = undefined
         }
         const paint = () => {
             if (busy || !eligible || failed || editor.inputs.getIsPinching()) return
@@ -75,14 +90,21 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
                 return
             }
             busy = true
-            worker!.postMessage({ id: version, camera: requested } satisfies InkRequest)
+            submittedAt = performance.now()
+            worker!.postMessage({
+                id: version, camera: requested,
+                retain: notes ? {baseId:publishedNotes} : undefined,
+            } satisfies InkRequest)
         }
         const schedule = (delay: number) => {
             version++
             clearTimeout(timer)
             timer = setTimeout(paint, delay)
         }
+        const sameCamera = (a: NotesCamera | undefined, b: NotesCamera) =>
+            a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y && a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
         const onFrame = ({ data }: MessageEvent) => {
+            const receivedAt = performance.now()
             busy = false
             if (data.id !== version) { paint(); return }
             if (!requested || !eligible || failed) return
@@ -92,15 +114,47 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
                 return
             }
             const { width, height } = requested
-            canvas.width = width
-            canvas.height = height
-            ctx.putImageData(new ImageData(data.pixels, width, height), 0, 0)
+            const stationary = published && published.width === width && published.height === height &&
+                published.scale === requested.scale && published.x === requested.x && published.y === requested.y
+            if (canvas.width !== width) canvas.width = width
+            if (canvas.height !== height) canvas.height = height
+            if (data.baseId !== undefined) {
+                if (data.baseId !== publishedNotes || !stationary) {
+                    publishedNotes = undefined
+                    version++
+                    paint()
+                    return
+                }
+                const region = data.region
+                if (region) {
+                    ctx.putImageData(
+                        new ImageData(data.pixels, region.right - region.left, region.bottom - region.top),
+                        region.left, region.top,
+                    )
+                }
+            } else ctx.putImageData(new ImageData(data.pixels, width, height), 0, 0)
             published = requested
+            publishedNotes = data.notes ? data.id : undefined
             preview.style.display = 'none'
-            place(canvas, editor)
+            if (stationary && data.notes) canvas.style.display = 'block'
+            else place(canvas, editor)
             ownsPaint.set(true)
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
+            container.toggleAttribute('data-weft-exact-notes', data.notes === true)
+            if (data.notes) {
+                canvas.dataset.notesPaintMs = String(data.paintMs)
+                canvas.dataset.notesVersion = String(data.id)
+                canvas.dataset.notesProfile = JSON.stringify({
+                    submittedAt, receivedAt, storeEditAt, publishedAt: performance.now(), workerAt: data.workerAt,
+                    timing: data.timing,
+                    pixels: data.baseId === undefined ? width * height :
+                        data.region ? (data.region.right - data.region.left) * (data.region.bottom - data.region.top) : 0,
+                })
+            } else {
+                delete canvas.dataset.notesPaintMs
+                delete canvas.dataset.notesVersion
+            }
         }
         const onError = () => {
             failed = true
@@ -113,19 +167,37 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             w.onerror = onError
             return w
         }
-        if (!foregroundOnly) worker = startWorker()
+        if (!foregroundOnly || raster) worker = startWorker()
+        if (worker && raster) {
+            worker.postMessage({primeNotesRaster:raster} satisfies InkRequest)
+        }
         const reload = () => {
             if (failed) return
-            const layer = controller.paperProInkScene()
-            const next = foregroundOnly && !layer?.foreground ? [] : layer?.strokes ?? []
-            const z = layer?.foreground?.zIndex.toString() ?? ''
-            canvas.style.zIndex = preview.style.zIndex = z
+            const text = raster && editor.getShape('shape:device-text' as TLShapeId)
+            if (raster && text?.type === 'device-text' && text !== preparedShape) {
+                storeEditAt = performance.now()
+                preparedShape = text
+                const next = prepareNotesTextPaint(text, raster)
+                if (!sameNotesPaint(preparedNotes, next)) {
+                    preparedNotes = next
+                }
+            }
+            const textPaint = text === preparedShape && text?.id !== editor.getEditingShapeId() ? preparedNotes : undefined
+            const exactLayer = textPaint && controller.paperProInkScene(true)
+            const nextNotes = exactLayer ? textPaint : undefined
+            const layer = exactLayer || controller.paperProInkScene()
+            const next = foregroundOnly && !layer?.foreground && !nextNotes ? [] : layer?.strokes ?? []
+            const index = layer?.textZIndex ?? layer?.foreground?.zIndex
+            canvas.style.zIndex = preview.style.zIndex = index?.toString() ?? ''
             const rgb = layer?.foreground?.rgb
-            if (rgb === foreground && scene.length === next.length && scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
-            hide()
+            if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
+                scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
+            // Keep the currently published text and ink together until the replacement arrives.
+            if (!(published && notes && nextNotes)) hide()
             scene = next
             foreground = rgb
-            eligible = !!scene.length
+            notes = nextNotes
+            eligible = !!scene.length || !!notes
             const retained = new Map<NativeStroke['line'], number>()
             const insert: { id: number; stroke: PackedStroke }[] = []
             const order = scene.map(({ line, argb }) => {
@@ -149,8 +221,14 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             })
             ids = retained
             if (!worker && eligible) worker = startWorker()
-            worker?.postMessage({ order, insert, foreground } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
-            schedule(0)
+            worker?.postMessage({ order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
+            if (notes && ((raster && !published) || editor.getCameraState() === 'idle' && published)) {
+                // A text edit at a stationary camera has no camera debounce.
+                // Submit it in the same store callback as the updated scene.
+                version++
+                clearTimeout(timer)
+                paint()
+            } else schedule(0)
         }
         const present = () => {
             if (!published) return
@@ -182,25 +260,28 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             }
         }
         controller.onPaperProInkImported = onImport
+        // Store history listeners are delivered on the next tldraw frame.
+        // Submit exact text work from the committed record change so the
+        // worker has time to paint before that same frame reaches the screen.
+        const stopText = raster &&
+            editor.store.sideEffects.registerAfterChangeHandler('shape', (before, after) => {
+                if (after.type === 'device-text' && before.type === 'device-text' &&
+                    (before.props !== after.props || before.meta.layoutGen !== after.meta.layoutGen ||
+                        before.x !== after.x || before.y !== after.y || before.rotation !== after.rotation)) reload()
+            })
+        const stopEdit = raster && editor.store.sideEffects.registerAfterChangeHandler('instance_page_state', (before, after) => {
+            if (before.editingShapeId !== after.editingShapeId) reload()
+        })
         const stopDoc = editor.store.listen(({ changes }) => {
             // Unbound draw records above the ink update on every input sample.
             // Their path edits keep the underlying native surface valid.
             if (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
                 Object.values(changes.updated).some(([old, next]) => old.typeName === 'shape' &&
                     next.typeName === 'shape' && (old.meta.rmBrush || next.meta.rmBrush ||
-                        (next.type === 'device-text' && old.props !== next.props) ||
+                        (next.type === 'device-text' && (old.props !== next.props || old.meta.layoutGen !== next.meta.layoutGen ||
+                            old.x !== next.x || old.y !== next.y || old.rotation !== next.rotation)) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
         }, { scope: 'document' })
-        let mounted = true
-        let editingText = false
-        const stopEditing = react('Paper Pro text backdrop', () => {
-            const editing = editor.getEditingShape()?.type === 'device-text'
-            if (editing === editingText) return
-            editingText = editing
-            // Run outside this reaction so reload's shape reads do not subscribe
-            // the camera or the next pen sample to a full scene traversal.
-            queueMicrotask(() => { if (mounted) reload() })
-        })
         let wasPinching = false
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
@@ -210,8 +291,10 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
             animation = requestAnimationFrame(present)
             // First ink and finger-up are ready to raster immediately. Only
             // wheel and pan bursts need a quiet period before a fresh raster.
-            schedule(!published || (wasPinching && !pinching) ? 0 : 65)
+            const pinchingChanged = wasPinching !== pinching
             wasPinching = pinching
+            if (raster && notes && !pinchingChanged && busy && sameCamera(requested, viewportCamera(editor))) return
+            schedule(!published || (pinchingChanged && !pinching) ? 0 : 65)
         })
         const resize = () => schedule(0)
         window.addEventListener('resize', resize)
@@ -219,9 +302,9 @@ export function PaperProInk({ controller, foregroundOnly }: { controller: Studio
         return () => {
             if (controller.onPaperProInkImported === onImport) controller.onPaperProInkImported = undefined
             stopDoc()
+            stopText?.()
+            stopEdit?.()
             stopCamera()
-            mounted = false
-            stopEditing()
             clearTimeout(timer)
             cancelAnimationFrame(animation)
             window.removeEventListener('resize', resize)

@@ -92,6 +92,10 @@ ${SCOPE} .tl-rich-text .ProseMirror > :first-child {
     margin-top: 0;
 }
 
+[data-weft-exact-notes] ${SCOPE} g[text-rendering="geometricPrecision"] {
+    opacity: 0;
+}
+
 /* --- lists: hanging indents + markers at the device x offsets --- */
 ${SCOPE} .tl-rich-text ul,
 ${SCOPE} .tl-rich-text ol {

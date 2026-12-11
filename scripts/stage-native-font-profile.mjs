@@ -2,14 +2,28 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 
-const [archive, expected, overrideRoot, mode] = process.argv.slice(2)
+const [archive, expected, overrideRoot, mode, rasterPath, rasterSha, ...extra] = process.argv.slice(2)
 if (!archive || !/^[a-f0-9]{64}$/.test(expected ?? '')) {
     throw new Error('Supply a profile bundle and its expected SHA-256')
 }
-if (mode !== undefined && mode !== '--geometry-only') throw new Error('Unexpected font profile staging mode')
+if (extra.length || (mode === '--notes-raster'
+    ? !rasterPath || !/^[a-f0-9]{64}$/.test(rasterSha ?? '')
+    : rasterPath !== undefined || (mode !== undefined && mode !== '--geometry-only'))) {
+    throw new Error('Unexpected font profile staging mode')
+}
+let raster
+if (mode === '--notes-raster') {
+    if (statSync(rasterPath).size > 1_000_000) throw new Error('Notes raster is too large')
+    raster = readFileSync(rasterPath)
+    if (raster.length < 8 || raster.readUInt32BE(0) !== 0x0061736d ||
+        createHash('sha256').update(raster).digest('hex') !== rasterSha) {
+        throw new Error('Invalid or unpinned Notes raster')
+    }
+}
 if (statSync(archive).size > 2_000_000) throw new Error('Font profile bundle too large')
 const bytes = readFileSync(archive)
 if (createHash('sha256').update(bytes).digest('hex') !== expected) {
@@ -58,6 +72,22 @@ const fonts = names.map((slot) => {
     return [slot, data]
 })
 
+function markerBounds(data) {
+    const require = createRequire(new URL('../apps/web/package.json', import.meta.url))
+    const { parse } = require('opentype.js')
+    const font = parse(Uint8Array.from(data).buffer)
+    const units = font.unitsPerEm
+    const scale = Math.floor((32 * 64 * 65536 + Math.floor(units / 2)) / units)
+    const inFixedInk = (units) => Math.floor((Math.trunc(units) * scale + 32768) / 65536)
+    return Object.fromEntries(Array.from('0123456789abcdefghijklmnopqrstuvwxyz.', (char) => {
+        const glyph = font.charToGlyph(char)
+        if (!glyph.index) throw new Error('Missing numbered list glyph')
+        const { x1, x2 } = glyph.getBoundingBox()
+        return [char, { left: Math.floor(inFixedInk(x1) / 64), right: Math.ceil(inFixedInk(x2) / 64) }]
+    }))
+}
+
+const numberedMarkerBounds = raster && markerBounds(fonts[0][1])
 const root = overrideRoot ? resolve(overrideRoot) : dirname(dirname(fileURLToPath(import.meta.url)))
 const manifest = join(root, 'apps/web/src/lib/tldraw/native-font-profile.generated.json')
 const stylesheet = join(root, 'apps/web/src/native-font-profile.generated.css')
@@ -71,12 +101,18 @@ if (mode === '--geometry-only') {
     process.exit(0)
 }
 const fontsDir = join(root, 'apps/web/static/fonts/native-profile', expected)
+const fontBase = `/fonts/native-profile/${expected}/`
 mkdirSync(fontsDir, { recursive: true })
 for (const [slot, data] of fonts) writeFileSync(join(fontsDir, slot + '.ttf'), data)
+const wasmFile = `notes-${rasterSha}.wasm`
+if (raster) writeFileSync(join(fontsDir, wasmFile), raster)
 writeFileSync(stylesheet, faces.map(
     ([family,slot,style,weight]) =>
         `@font-face { font-family: 'RM Profile ${family}'; font-style: ${style}; font-weight: ${weight}; font-display: swap; src: url('/fonts/native-profile/${expected}/${slot}.ttf') format('truetype'); }`,
 ).join('\n') + '\n')
 // Write the enabling manifest last. The default checked-in value is null.
 writeFileSync(manifest,
-    JSON.stringify({ advances, staticAdvances, kerning }) + '\n')
+    JSON.stringify({
+        advances, staticAdvances, kerning,
+        ...(raster && { notesRaster: { fontBase, wasmUrl: fontBase + wasmFile, faces: names }, numberedMarkerBounds }),
+    }) + '\n')

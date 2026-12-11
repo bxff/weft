@@ -247,8 +247,15 @@ export function glyphAdvanceInk(
         const key = !bold && !italic ? PROFILE_ADVANCE_TABLE[m.emInk]
             : m.emInk === 32 && !(bold && italic) ? italic ? 'ital32' : 'bold32' : undefined
         const hinted = key === undefined ? undefined : nativeFontProfile.advances[key]?.[ch]
-        const advance = hinted ?? nativeFontProfile.staticAdvances[font]?.[ch]
-        if (advance !== undefined) return advance * m.emInk
+        const design = nativeFontProfile.staticAdvances[font]?.[ch]
+        if (design !== undefined) {
+            // The stock faces have 1000 design units per em. Quantize each
+            // glyph before advancing the pen, as in the FreeType 26.6 layout.
+            const units = Math.round(design * 1000)
+            const scale = Math.floor((m.emInk * 64 * 65536 + 500) / 1000)
+            return Math.floor((units * scale + 32) / 65536) / 64
+        }
+        if (hinted !== undefined) return hinted * m.emInk
     } else {
         const advance = OPEN_FONT_ADVANCES[font]?.[ch]
         if (advance !== undefined) return advance * m.emInk
@@ -444,11 +451,10 @@ export function layoutText(
                 DEVICE_TEXT_RIGHT_MARGIN_INK,
         )
         const lines = wrapParagraph(p.spans, m, avail, measure)
-        const firstBaseline: number =
-            prevBaseline === null
-                ? m.baselineInk
-                : prevBaseline + paraStepInk(prevEm, m.emInk)
-        const topInk = firstBaseline - m.baselineInk
+        const nativeTop = paras.length ? lastTop + lastStride + m.marginTopInk : 0
+        const firstBaseline: number = nativeFontProfile ? nativeTop + m.baselineInk
+            : prevBaseline === null ? m.baselineInk : prevBaseline + paraStepInk(prevEm, m.emInk)
+        const topInk = nativeFontProfile ? nativeTop : firstBaseline - m.baselineInk
         paras.push({
             topInk,
             firstBaselineInk: firstBaseline,
@@ -457,8 +463,9 @@ export function layoutText(
             ...lines,
             style: p.style,
         })
-        const lastBaseline: number = firstBaseline + (lines.lineStarts.length - 1) * m.lineStrideInk
-        lastTop = lastBaseline - m.baselineInk
+        const lineOffset = (lines.lineStarts.length - 1) * m.lineStrideInk
+        const lastBaseline: number = firstBaseline + lineOffset
+        lastTop = nativeFontProfile ? topInk + lineOffset : lastBaseline - m.baselineInk
         lastStride = m.lineStrideInk
         prevBaseline = lastBaseline
         prevEm = m.emInk

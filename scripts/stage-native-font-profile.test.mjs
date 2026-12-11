@@ -1,5 +1,6 @@
 import {test, expect} from 'bun:test'
 import {createHash} from 'node:crypto'
+import {createRequire} from 'node:module'
 import {existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
@@ -52,6 +53,29 @@ test('only stages complete, hash-pinned font data', () => {
         expect(readFileSync(join(dir,'apps/web/static/fonts/native-profile',sha,'regular.ttf'))).toEqual(font)
         expect(readFileSync(join(dir,'apps/web/src/native-font-profile.generated.css'),'utf8'))
             .toContain(`/fonts/native-profile/${sha}/regular.ttf`)
+        const wasm = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0])
+        const rasterPath = join(dir, 'raster.wasm')
+        writeFileSync(rasterPath, wasm)
+        const rasterSha = createHash('sha256').update(wasm).digest('hex')
+        const require = createRequire(new URL('../apps/web/package.json', import.meta.url))
+        const outlineFont = readFileSync(require.resolve('pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf'))
+        const outlineData = { ...data, fonts: { ...fonts, regular: outlineFont.toString('base64') } }
+        const outlineArchive = encode(outlineData)
+        const outlineSha = createHash('sha256').update(outlineArchive).digest('hex')
+        const current = readFileSync(manifest, 'utf8')
+        expect(stage(outlineArchive, undefined, '--notes-raster', rasterPath, '0'.repeat(64)).exitCode).not.toBe(0)
+        expect(readFileSync(manifest, 'utf8')).toBe(current)
+        expect(stage(outlineArchive, undefined, '--notes-raster', rasterPath, rasterSha).exitCode).toBe(0)
+        const staged = JSON.parse(readFileSync(manifest, 'utf8'))
+        expect(staged.notesRaster).toEqual({
+            fontBase: `/fonts/native-profile/${outlineSha}/`,
+            wasmUrl: `/fonts/native-profile/${outlineSha}/notes-${rasterSha}.wasm`,
+            faces: Object.keys(fonts),
+        })
+        expect(staged.numberedMarkerBounds['1']).toEqual({ left: 2, right: 17 })
+        expect(readFileSync(join(dir,'apps/web/static/fonts/native-profile',outlineSha,`notes-${rasterSha}.wasm`))).toEqual(wasm)
+        expect(stage(encode(data)).exitCode).toBe(0)
+        expect(JSON.parse(readFileSync(manifest, 'utf8')).notesRaster).toBeUndefined()
         expect(stage(encode(data), undefined, '--geometry-only').exitCode).not.toBe(0)
     } finally { rmSync(dir,{recursive:true,force:true}) }
 })
