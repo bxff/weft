@@ -94,27 +94,38 @@ pub(in crate::cloud) fn queue(
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("missing stock sibling archive ID"))?;
     let sibling = load(directory, archive, doc, page)?;
-    let Some(revision) = cloud.revisions.get(&key) else {
-        return Ok(());
-    };
-    let Some(sha256) = cloud.accepted_native_sha(&key, revision) else {
-        return Ok(());
-    };
-    if sibling.digest == sha256
+    let branch_key = format!("{key}/{}", sibling.digest);
+    if cloud.stock_siblings_unbased.contains(&branch_key)
         || cloud.stock_siblings_seen.get(&key) == Some(&sibling.id)
         || cloud.stock_siblings_pending.contains_key(&sibling.id)
     {
         return Ok(());
     }
+    let basis = cloud.revisions.get(&key).and_then(|revision| {
+        cloud
+            .accepted_native_sha(&key, revision)
+            .map(|sha256| NativeBasis {
+                revision: revision.clone(),
+                sha256: sha256.to_owned(),
+            })
+    });
+    let Some(basis) = basis.filter(|basis| basis.sha256 != sibling.digest) else {
+        // A later canonical publication cannot retroactively provide evidence
+        // for this already observed sibling. This includes reorderings of
+        // the same files after a restart or changes to their image sidecars.
+        cloud.stock_siblings_unbased.insert(branch_key.clone());
+        if !super::super::save_inner(state_path, cloud, true) {
+            cloud.stock_siblings_unbased.remove(&branch_key);
+            return Err(io::Error::other("could not persist unbased stock sibling"));
+        }
+        return Ok(());
+    };
     cloud.stock_siblings_pending.insert(
         sibling.id.clone(),
         Pending {
             archive: archive.to_owned(),
             page_key: key,
-            basis: NativeBasis {
-                revision: revision.clone(),
-                sha256: sha256.to_owned(),
-            },
+            basis,
         },
     );
     if !super::super::save_inner(state_path, cloud, true) {
@@ -386,7 +397,7 @@ mod tests {
         std::fs::create_dir_all(native.parent().unwrap()).unwrap();
         let remote = native.with_extension("rm.remote");
         std::fs::write(&native, b"canonical scene").unwrap();
-        std::fs::write(&remote, BRANCH).unwrap();
+        std::fs::write(&remote, b"unbased stock conflict").unwrap();
         let root = temp.path().join("stock-recovery");
         let archive =
             super::super::detached::archive(&store, &root, DOC, PAGE, true, true, &[]).unwrap();
@@ -413,6 +424,16 @@ mod tests {
         );
         cloud.remember_native(&key, revision.to_owned(), Some(sha.clone()));
         cloud.pushed.insert(key.clone(), sha.clone());
+        queue(&mut cloud, &state_path, DOC, PAGE, &archive).unwrap();
+        assert!(
+            cloud.stock_siblings_pending.is_empty(),
+            "a later basis cannot authorize the old sibling"
+        );
+
+        std::fs::write(&remote, BRANCH).unwrap();
+        let archive =
+            super::super::detached::archive(&state.store, &root, DOC, PAGE, true, true, &[])
+                .unwrap();
         queue(&mut cloud, &state_path, DOC, PAGE, &archive).unwrap();
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let received = attempts.clone();

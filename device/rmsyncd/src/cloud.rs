@@ -200,6 +200,9 @@ struct CloudState {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_siblings_seen: HashMap<String, String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    stock_siblings_unbased: HashSet<String>,
     #[serde(skip)]
     stock_recovery_held: Option<Arc<AtomicBool>>,
     #[serde(skip)]
@@ -1948,34 +1951,26 @@ async fn capture_stock_generation(
             if held {
                 continue;
             }
-            if stamp.native.is_none() {
-                if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+            if stamp.native.is_some() {
+                let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
+                let installed = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+                    intents.proves(&key, &digest, cloud.pushed.get(&key).map(String::as_str))
+                });
+                let assets_changed = stamps.get(&key).map_or(!stamp.assets.is_empty(), |previous| {
+                    previous.assets != stamp.assets
+                });
+                if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
+                    push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
+                    if !retained_stock_page(cloud, &key, &digest) {
+                        return false;
+                    }
+                }
+                if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                     && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
                 {
                     return false;
                 }
-                if !stock_recovery::sibling::replay(state, client, config, cloud, state_path, &doc.id, &page.id).await {
-                    return false;
-                }
-                stamps.insert(key, stamp);
-                continue;
-            }
-            let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
-            let installed = cloud.page_install_intents.as_ref().is_some_and(|intents| {
-                intents.proves(&key, &digest, cloud.pushed.get(&key).map(String::as_str))
-            });
-            let assets_changed = if let Some(previous) = stamps.get(&key) {
-                previous.assets != stamp.assets
-            } else {
-                !stamp.assets.is_empty()
-            };
-            if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
-                push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
-                if !retained_stock_page(cloud, &key, &digest) {
-                    return false;
-                }
-            }
-            if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+            } else if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                 && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
             {
                 return false;
