@@ -488,7 +488,8 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
     let savedId = pdf
     let cursor = ''
     let posts = 0
-    let imported = Buffer.alloc(0) as Buffer
+    let uploadResponse = 200
+    let readback = archive(second, 'pdf', false, ink.serialize(), original)
     const server = Bun.serve({
         hostname: '127.0.0.1', port: 0,
         async fetch(req) {
@@ -502,16 +503,16 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
                 return Response.json(savedId ? [entry(savedId, name, { Parent: folder, fileType: 'pdf' })] : [])
             }
             if (path === `/download/${pdf}/rmdoc`) return new Response(stockBytes)
-            if (path === `/download/${second}/rmdoc`) return new Response(imported)
+            if (path === `/download/${second}/rmdoc`) return new Response(readback)
             if (path === '/upload') {
                 posts++
                 expect(cursor).toBe(folder)
                 expect(req.headers.get('origin')).toBe('http://10.11.99.1')
                 const file = (await req.formData()).get('file')
                 if (!(file instanceof File) || file.name !== `${name}.rmdoc`) return new Response(null, { status: 400 })
-                imported = Buffer.from(await file.arrayBuffer())
+                expect(Buffer.from(await file.arrayBuffer())).toEqual(stockBytes)
                 savedId = second
-                return new Response(null, { status: 200 })
+                return new Response(null, { status: uploadResponse })
             }
             return new Response(null, { status: 404 })
         },
@@ -526,7 +527,8 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
     }
     try {
         expect((await runCli(server.url.origin, '--output', output)).code).toBe(0)
-        expect((await runRestore('--yes')).err).toContain('already on the tablet')
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(0)
         savedId = ''
         haveFolder = false
         expect((await runRestore('--dry-run')).err).toContain('Create a uniquely named folder')
@@ -541,7 +543,7 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
         await writeFile(path, stockBytes)
         expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
         expect(posts).toBe(1)
-        expect((await runRestore('--yes')).err).toContain('name conflict')
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
         expect(posts).toBe(1)
 
         const response = await fetch(`${server.url.origin}/download/${second}/rmdoc`)
@@ -552,8 +554,8 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
                 const stream = await zip.openReadStreamPromise(member)
                 members.set(member.fileName, Buffer.from(await new Response(stream).arrayBuffer()))
             }
-            expect(members.get(`${pdf}.pdf`)).toEqual(original)
-            const restored = RmDocument.parse(members.get(`${pdf}/old-page.rm`)!)
+            expect(members.get(`${second}.pdf`)).toEqual(original)
+            const restored = RmDocument.parse(members.get(`${second}/old-page.rm`)!)
             expect([...restored.tree().walk()].filter(([, shape]) => isLine(shape))).toHaveLength(1)
             expect(restored.tombstone(stroke.itemId)).toBe(true)
             const edited = RmDocument.parse(restored.serialize())
@@ -561,6 +563,29 @@ test('CLI restores a disposable annotated PDF through stock USB multipart and pr
         } finally {
             zip.close()
         }
+
+        // The device imports the archive but never acknowledges it. A retry
+        // sees and verifies the first copy instead of issuing a second POST.
+        savedId = ''
+        uploadResponse = 503
+        expect((await runRestore('--yes')).err).toContain('this upload may have completed')
+        expect(posts).toBe(2)
+        expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(2)
+
+        // The listing can report a successful import even if it lost the ink.
+        savedId = ''
+        uploadResponse = 200
+        readback = archive(second, 'pdf', false, RmDocument.empty(author).serialize(), original)
+        expect((await runRestore('--yes')).err).toContain('native contents did not match the backup')
+        expect(posts).toBe(3)
+        expect((await runRestore('--yes')).err).toContain('native contents differ')
+        expect(posts).toBe(3)
+
+        savedId = ''
+        readback = archive(second, 'missing-pdf', false, ink.serialize())
+        expect((await runRestore('--yes')).err).toContain('missing the original document')
+        expect(posts).toBe(4)
     } finally {
         server.stop(true)
         await rm(root, { recursive: true, force: true })

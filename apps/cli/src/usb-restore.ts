@@ -4,8 +4,8 @@ import { open, realpath } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
-    USB_IMPORT_LIMIT, USB_ORIGIN, displayStockPath, listStockFolder, scanStockLibrary,
-    uploadStockArchive, verifyStockBackup, type BackupReport, type SavedDocument, type StockItem,
+    USB_IMPORT_LIMIT, USB_ORIGIN, displayStockPath, listStockFolder, readStockPayloadDigest, scanStockLibrary,
+    stockPayloadDigest, uploadStockArchive, verifyStockBackup, type BackupReport, type SavedDocument, type StockItem,
 } from './backup'
 
 function nameKey(name: string) {
@@ -16,7 +16,7 @@ function restorePlan(backup: BackupReport, tablet: StockItem[], toRoot: boolean)
     const paths = new Map([['library', { id: '', sourcePath: [] as string[] }]])
     const destinations = new Map<string, StockItem[]>()
     const names = new Set<string>()
-    const ids = new Set(tablet.map(item => item.id))
+    const ids = new Map(tablet.map(item => [item.id, item]))
     for (const item of tablet) {
         const key = JSON.stringify(item.sourcePath.map(nameKey))
         const matches = destinations.get(key) ?? []
@@ -48,15 +48,22 @@ function restorePlan(backup: BackupReport, tablet: StockItem[], toRoot: boolean)
         if (!parent || !title || (!toRoot && JSON.stringify([...parent.sourcePath, title]) !== JSON.stringify(document.sourcePath))) {
             throw Error('The backup document inventory is inconsistent.')
         }
-        if (ids.has(document.id.toLowerCase())) throw Error(`${label} is already on the tablet. Choose a backup of documents you need to restore.`)
         const filename = basename(document.localPath)
         const expectedNames = new Set([title, basename(filename, '.rmdoc')].map(nameKey))
+        const matches: StockItem[] = []
         for (const name of expectedNames) {
             const key = JSON.stringify([...parent.sourcePath.map(nameKey), name])
-            if (names.has(key) || destinations.has(key)) throw Error(`There is a name conflict for ${label} at its restore destination.`)
+            if (names.has(key)) throw Error(`The backup contains more than one item named ${label} at its restore destination.`)
             names.add(key)
+            matches.push(...(destinations.get(key) ?? []))
         }
-        return { saved, destination: parent.id, filename, label, expectedNames }
+        const existing = matches[0]
+        if (matches.length > 1 || (existing && existing.kind !== 'document')) {
+            throw Error(`There is a name conflict for ${label} at its restore destination.`)
+        }
+        const original = ids.get(document.id.toLowerCase())
+        if (original && original.id !== existing?.id) throw Error(`${label} already exists elsewhere on the tablet.`)
+        return { saved, destination: parent.id, filename, label, expectedNames, existing }
     })
 }
 
@@ -108,15 +115,33 @@ export async function restoreUsbBackup(options: {
         throw Error(`${displayStockPath(oversized.document.sourcePath)} exceeds the tablet’s 100 MB USB import limit. No files were uploaded.`)
     }
     const plan = restorePlan(backup, await scanStockLibrary(origin, signal), Boolean(options.toRoot))
-    log.log(`${options.dryRun ? 'Would import' : 'Ready to import'} ${plan.length} native document(s) ${options.toRoot ? 'into My files' : 'into their original folder paths'}.`)
+    const pending: typeof plan = []
+    for (const item of plan) {
+        if (!item.existing) {
+            pending.push(item)
+            continue
+        }
+        const archive = await verifiedUploadBytes(root, item.saved)
+        const expected = await stockPayloadDigest(archive, item.saved.document, signal)
+        if (expected !== await readStockPayloadDigest(origin, item.existing, signal)) {
+            throw Error(`${item.label} already exists at its destination, but its native contents differ. No files were uploaded.`)
+        }
+        log.log(`Already verified ${item.label}.`)
+    }
+    if (!pending.length) {
+        log.log(`Verified all ${plan.length} documents on the tablet. No uploads needed.`)
+        return
+    }
+    log.log(`${options.dryRun ? 'Would import' : 'Ready to import'} ${pending.length} native document(s) ${options.toRoot ? 'into My files' : 'into their original folder paths'}.`)
     if (options.dryRun) return
     if (!options.confirm || !await options.confirm()) return
-    let imported = 0
-    for (const item of plan) {
+    let verified = plan.length - pending.length
+    for (const item of pending) {
         let sent = false
         try {
             signal?.throwIfAborted()
             const archive = await verifiedUploadBytes(root, item.saved)
+            const expected = await stockPayloadDigest(archive, item.saved.document, signal)
             // Stock upload uses the last folder listed. List the destination
             // immediately before POST and confirm the new entry there afterward.
             const before = await listStockFolder(origin, item.destination, signal)
@@ -129,15 +154,21 @@ export async function restoreUsbBackup(options: {
             for (let attempt = 0; ; attempt++) {
                 const after = await listStockFolder(origin, item.destination, signal)
                 const added = after.filter(entry => !existing.has(entry.id) && entry.kind === 'document' && item.expectedNames.has(nameKey(entry.name)))
-                if (added.length === 1) break
+                if (added.length === 1) {
+                    if (expected !== await readStockPayloadDigest(origin, added[0]!, signal)) {
+                        throw Error('The tablet accepted the archive, but its native contents did not match the backup.')
+                    }
+                    break
+                }
                 if (added.length > 1 || attempt === 5) throw Error('The import could not be confirmed in its destination.')
                 await delay(500, undefined, { signal })
             }
-            imported++
-            log.log(`Imported ${item.label}.`)
+            verified++
+            log.log(`Imported and verified ${item.label}.`)
         } catch (error) {
             const message = error instanceof Error ? error.message : 'USB restore interrupted.'
-            throw Error(`Stopped after ${imported} of ${plan.length} confirmed imports at ${item.label}. ${message}${sent ? ' Check the tablet before retrying because this upload may have completed.' : ''}`)
+            throw Error(`Stopped after verifying ${verified} of ${plan.length} documents at ${item.label}. ${message}${sent ? ' Check the tablet before retrying because this upload may have completed.' : ''}`)
         }
     }
+    log.log(`Verified all ${plan.length} documents on the tablet.`)
 }

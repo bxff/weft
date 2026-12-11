@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { get, request, type IncomingMessage, type RequestOptions } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
-import { openPromise } from 'yauzl'
+import { fromBufferPromise, openPromise } from 'yauzl'
 
 export const USB_ORIGIN = 'http://10.11.99.1'
 export const USB_IMPORT_LIMIT = 100_000_000
@@ -247,9 +248,11 @@ function fingerprint(items: StockItem[]): string {
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
 
-async function verifyArchive(filename: string, document: StockItem, signal?: AbortSignal): Promise<string> {
+async function inspectArchive(input: string | Buffer, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal, comparePayload = false) {
     signal?.throwIfAborted()
-    const zip = await openPromise(filename, { autoClose: false })
+    const options = { autoClose: false }
+    const zip = typeof input === 'string' ? await openPromise(input, options) : await fromBufferPromise(input, options)
+    const payload: string[] = []
     const entries = new Map<string, number>()
     const metadataName = `${document.id}.metadata`
     const contentName = `${document.id}.content`
@@ -263,14 +266,25 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
             const isHeader = entry.fileName === contentName || entry.fileName === metadataName
             if (isHeader && entry.uncompressedSize > 16 * 1024 * 1024) throw Error('Native document metadata is unexpectedly large')
             let checksum = 0
+            // Import can assign a new document ID and regenerate .metadata.
+            // Compare every other file independently of ZIP order or compression.
+            const hash = comparePayload && entry.fileName !== metadataName && !entry.fileName.endsWith('/')
+                ? createHash('sha256') : undefined
             const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
             if (signal) addAbortSignal(signal, stream)
             for await (const chunk of stream) {
                 checksum = crc32(chunk, checksum)
+                hash?.update(chunk)
                 if (isHeader) chunks.push(chunk)
             }
             if (checksum !== entry.crc32) throw Error('Archive checksum did not match')
+            if (hash) {
+                const suffix = entry.fileName.slice(document.id.length)
+                const name = entry.fileName.startsWith(document.id) && (suffix.startsWith('.') || suffix.startsWith('/'))
+                    ? ['document', suffix] : ['other', entry.fileName]
+                payload.push(JSON.stringify([name, hash.digest('hex')]))
+            }
             if (isHeader) {
                 const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid native document metadata')
@@ -292,10 +306,13 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
     if ((fileType === 'pdf' || fileType === 'epub') && !entries.get(`${document.id}.${fileType}`)) {
         throw Error('Archive is missing the original document')
     }
-    return typeof fileType === 'string' ? fileType : 'unknown'
+    return {
+        archiveType: typeof fileType === 'string' ? fileType : 'unknown',
+        payloadDigest: comparePayload ? createHash('sha256').update(JSON.stringify(payload.sort())).digest('hex') : undefined,
+    }
 }
 
-async function exportDocument(origin: string, output: string, document: StockItem, signal?: AbortSignal) {
+async function exportDocument(origin: string, output: string, document: Pick<StockItem, 'id' | 'fileType' | 'localPath'>, signal?: AbortSignal, comparePayload = false) {
     const destination = join(output, document.localPath)
     const temporary = join(output, `.${document.id}.partial`)
     try {
@@ -309,7 +326,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
         })
         await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
         if (!response.complete) throw Error('USB response was interrupted')
-        const archiveType = await verifyArchive(temporary, document, signal)
+        const { archiveType, payloadDigest } = await inspectArchive(temporary, document, signal, comparePayload)
         signal?.throwIfAborted()
         const file = await open(temporary, 'r+')
         let measured: number
@@ -320,9 +337,24 @@ async function exportDocument(origin: string, output: string, document: StockIte
             await file.close()
         }
         await rename(temporary, destination)
-        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex') }
+        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex'), ...(payloadDigest ? { payloadDigest } : {}) }
     } finally {
         await rm(temporary, { force: true })
+    }
+}
+
+export async function stockPayloadDigest(archive: Buffer, document: StockItem, signal?: AbortSignal): Promise<string> {
+    return (await inspectArchive(archive, document, signal, true)).payloadDigest!
+}
+
+export async function readStockPayloadDigest(origin: string, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal): Promise<string> {
+    const scratch = await mkdtemp(join(tmpdir(), 'weft-verify-restore-'))
+    try {
+        // ZIP verification needs random access. Use one temporary file even
+        // when an exported archive is too large to keep alongside the upload.
+        return (await exportDocument(origin, scratch, { ...document, localPath: 'readback.rmdoc' }, signal, true)).payloadDigest!
+    } finally {
+        await rm(scratch, { recursive: true, force: true })
     }
 }
 
@@ -519,7 +551,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
-            const archiveType = await verifyArchive(filename, document, signal)
+            const { archiveType } = await inspectArchive(filename, document, signal)
             // The checksum and ZIP reader open the path separately. Confirm
             // they checked the file that still occupies this backup slot.
             const currentPath = await realpath(filename)
