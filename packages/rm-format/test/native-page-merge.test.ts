@@ -175,3 +175,59 @@ test('an explicit native erase range deletes the matched base strokes and keeps 
     expect(merged.findLineItem(second.itemId)?.leftId).toEqual(first.itemId)
     expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
 })
+
+test('simultaneous ink and text cannot claim the same author clock', () => {
+    const base = RmDocument.empty(owner).serialize()
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    createRootText(local)
+    const typed = insertText(local, null, 'New typing', { authorUuid: owner })
+    const stroke = head.appendLine(line(20), { authorUuid: owner })
+    expect(typed).toEqual(stroke.itemId)
+    expect(mergeNativePages(base, local.serialize(), head.serialize())).toMatchObject({ ok: false })
+})
+
+for (const nested of [false, true]) {
+    test(`erasing a layer cannot hide concurrent ${nested ? 'nested' : 'direct'} ink`, () => {
+        const initial = RmDocument.empty(owner)
+        const layer = initial.defaultLayerId()!
+        let parent = layer
+        if (nested) {
+            parent = initial.createLayer('Nested', { authorUuid: owner })
+            const group = initial.blocks.find(block => block.type === 'sceneGroupItem'
+                && block.nodeId?.part2 === parent.part2)
+            if (group?.type !== 'sceneGroupItem') throw new Error('missing nested group')
+            group.parentId = layer
+            group.leftId = crdtId(0, 0)
+        }
+        const base = initial.serialize()
+        const local = RmDocument.parse(base)
+        const head = RmDocument.parse(base)
+        const erased = local.blocks.find(block => block.type === 'sceneGroupItem'
+            && block.nodeId?.part2 === layer.part2)
+        if (erased?.type !== 'sceneGroupItem') throw new Error('missing erased layer')
+        erased.deletedLength = 1
+        erased.nodeId = null
+        head.appendLine(line(20), { authorUuid: relay, parentId: parent })
+        expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+            ok: false, reason: 'Native layer erase would hide a concurrent edit',
+        })
+    })
+}
+
+for (const hasRootText of [false, true]) {
+    test(`cyclic text cannot be imported into a page ${hasRootText ? 'with' : 'without'} existing text`, () => {
+        const initial = RmDocument.empty(owner)
+        if (hasRootText) createRootText(initial)
+        const base = initial.serialize()
+        const local = RmDocument.parse(base)
+        const head = RmDocument.parse(base)
+        if (!hasRootText) createRootText(local)
+        const id = insertText(local, null, 'Cyclic', { authorUuid: tablet })
+        local.rootTextBlock!.textItems[0]!.leftId = id
+        head.appendLine(line(20), { authorUuid: relay })
+        expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
+            ok: false, reason: 'Native sequence origins would form a cycle',
+        })
+    })
+}

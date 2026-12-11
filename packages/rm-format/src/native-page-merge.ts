@@ -304,6 +304,35 @@ function mergeSceneItems(
     return { items: result, additions }
 }
 
+/** A removed membership would also hide every live item below that group. */
+function verifyErasedGroups(
+    base: ReadonlyMap<string, SceneItem>, head: ReadonlyMap<string, SceneItem>, result: ReadonlyMap<string, SceneItem>,
+    previousBlocks: RmBlock[], headBlocks: RmBlock[],
+): void {
+    const removed: CrdtId[] = []
+    for (const [key, item] of head) {
+        if (item.type === 'sceneGroupItem' && item.deletedLength === 0 && item.nodeId
+            && result.get(key)!.deletedLength > 0) removed.push(item.nodeId)
+    }
+    if (removed.length === 0) return
+    const children = byNode([...head.values()].filter(item => item.deletedLength === 0), item => item.parentId)
+    const previousLayers = layerRecords(previousBlocks)
+    const currentLayers = layerRecords(headBlocks)
+    const seen = new Set<string>()
+    while (removed.length > 0) {
+        const node = crdtIdKey(removed.pop()!)
+        if (seen.has(node)) continue
+        seen.add(node)
+        requireProof(equivalentBlocks(previousLayers.get(node) ?? [], currentLayers.get(node) ?? []),
+            'Native layer erase would hide a concurrent edit')
+        for (const child of children.get(node) ?? []) {
+            requireProof(equalBlock(base.get(crdtIdKey(child.itemId)), child),
+                'Native layer erase would hide a concurrent edit')
+            if (child.type === 'sceneGroupItem' && child.nodeId) removed.push(child.nodeId)
+        }
+    }
+}
+
 function equivalentBlocks(a: RmBlock[], b: RmBlock[]): boolean {
     return a.length === b.length && a.every((block, i) => equalBlock(block, b[i]))
 }
@@ -394,7 +423,13 @@ function textItemLength(item: TextItem): number {
 }
 
 function textHistory(items: TextItem[]) {
-    const chars = new Map<string, { itemId: CrdtId; deleted: boolean; value: string | number | null }>()
+    const chars = new Map<string, {
+        itemId: CrdtId
+        leftId: CrdtId
+        rightId: CrdtId
+        deleted: boolean
+        value: string | number | null
+    }>()
     let size = 0
     for (const item of items) {
         const count = textItemLength(item)
@@ -406,7 +441,13 @@ function textHistory(items: TextItem[]) {
             const itemId = crdtId(item.itemId.part1, item.itemId.part2 + offset)
             const key = crdtIdKey(itemId)
             requireProof(!isEndMarker(itemId) && !chars.has(key), 'Overlapping native text identities')
-            chars.set(key, { itemId, deleted: item.deletedLength > 0, value: values[offset] ?? null })
+            chars.set(key, {
+                itemId,
+                leftId: offset === 0 ? item.leftId : crdtId(itemId.part1, itemId.part2 - 1),
+                rightId: offset === count - 1 ? item.rightId : crdtId(itemId.part1, itemId.part2 + 1),
+                deleted: item.deletedLength > 0,
+                value: values[offset] ?? null,
+            })
         }
     }
     return chars
@@ -422,6 +463,7 @@ function verifyTextOrigins(
             requireProof(isEndMarker(id) || chars.has(crdtIdKey(id)), 'Native text insertion has a missing origin')
         }
     }
+    verifyOrigins(items.flatMap(item => [...expandItem({ ...item, value: item.value ?? '' })]))
 }
 
 function assertTextDescent(original: TextItem[], descendant: TextItem[]): void {
@@ -431,6 +473,12 @@ function assertTextDescent(original: TextItem[], descendant: TextItem[]): void {
         const after = next.get(key)
         requireProof(after && (after.deleted || (!before.deleted && after.value === before.value)),
             'Native text history lost or reused an identity')
+        const adjacent = crdtId(before.itemId.part1, before.itemId.part2 + 1)
+        const continuation = next.get(crdtIdKey(adjacent))
+        const split = crdtIdEquals(before.rightId, adjacent) && isEndMarker(after.rightId)
+            && continuation && crdtIdEquals(continuation.leftId, before.itemId)
+        requireProof(crdtIdEquals(before.leftId, after.leftId)
+            && (crdtIdEquals(before.rightId, after.rightId) || split), 'Native text rewrote an existing origin')
     }
     const nextRuns = new Map(descendant.map(item => [crdtIdKey(item.itemId), item]))
     for (const item of original) {
@@ -438,6 +486,14 @@ function assertTextDescent(original: TextItem[], descendant: TextItem[]): void {
         requireProof(sameValue(item, nextRuns.get(crdtIdKey(item.itemId))), 'Opaque native text value changed')
     }
     verifyTextOrigins(descendant, original, next)
+}
+
+function verifyTextOrder(before: TextItem[], after: TextItem[]): void {
+    const original = textHistory(before)
+    const current = textHistory(after)
+    const surviving = [...current.keys()].filter(key => original.has(key))
+    requireProof([...original.keys()].every((key, index) => key === surviving[index]),
+        'Materialized native text reordered existing identities')
 }
 
 function textShell(block: RootTextBlock) {
@@ -468,9 +524,16 @@ function mergeRootText(
     const incoming = local.textItems
     const current = head.textItems
     let textItems = current
+    if (sameValue(incoming, current) || sameValue(incoming, before)) {
+        verifyTextOrigins(incoming, before, textHistory(incoming))
+    }
     if (!sameValue(incoming, current) && !sameValue(incoming, before)) {
         assertTextDescent(before, incoming)
         if (sameValue(current, before)) {
+            if (base?.storedTextOrder) {
+                requireProof(local.storedTextOrder, 'Native text lost materialized order')
+                verifyTextOrder(before, incoming)
+            }
             textItems = incoming
         } else {
             assertTextDescent(before, current)
@@ -495,7 +558,6 @@ function mergeRootText(
             textItems = [...merged.values()].sort((a, b) => order(a.itemId, b.itemId))
             const chars = textHistory(textItems)
             verifyTextOrigins(textItems, before, chars)
-            verifyOrigins(textItems.flatMap(item => [...expandItem({ ...item, value: item.value ?? '' })]))
         }
     }
     const styles = new Map(head.text.styles)
@@ -508,14 +570,37 @@ function mergeRootText(
 }
 
 function verifyOrigins(items: { itemId: CrdtId; leftId: CrdtId; rightId: CrdtId; deletedLength: number }[]) {
-    const positions = new Map(toposortItems(items.map(item => ({ ...item, value: null })))
-        .map((id, i) => [crdtIdKey(id), i]))
-    for (const item of items) {
-        const position = positions.get(crdtIdKey(item.itemId))!
-        const left = positions.get(crdtIdKey(item.leftId))
-        const right = positions.get(crdtIdKey(item.rightId))
-        requireProof((left === undefined || left < position) && (right === undefined || right > position),
-            'Native sequence origins would form a cycle')
+    try {
+        toposortItems(items.map(item => ({ ...item, value: null })), undefined, { rejectCycles: true })
+    } catch {
+        throw new NativeMergeConflict('Native sequence origins would form a cycle')
+    }
+}
+
+function verifyDistinctIdentities(blocks: RmBlock[]): void {
+    const ranges = new Map<number, { start: number; end: number; kind: 'scene' | 'text' | 'tree' }[]>()
+    const add = (id: CrdtId, length: number, kind: 'scene' | 'text' | 'tree') => {
+        if (id.part1 === 0) return
+        const spans = ranges.get(id.part1) ?? []
+        if (!ranges.has(id.part1)) ranges.set(id.part1, spans)
+        spans.push({ start: id.part2, end: id.part2 + length, kind })
+    }
+    for (const block of blocks) {
+        if ('itemId' in block) add(block.itemId, Math.max(1, block.deletedLength), 'scene')
+        else if (block.type === 'treeNode') add(block.nodeId, 1, 'tree')
+        else if (block.type === 'sceneTree') add(block.treeId, 1, 'tree')
+        else if (block.type === 'rootText') {
+            for (const item of block.textItems) add(item.itemId, textItemLength(item), 'text')
+        }
+    }
+    for (const spans of ranges.values()) {
+        const ends = { scene: 0, text: 0, tree: 0 }
+        spans.sort((a, b) => a.start - b.start)
+        for (const { start, end, kind } of spans) {
+            requireProof(Object.keys(ends).every(other => other === kind || ends[other as keyof typeof ends] <= start),
+                'Native operations reused an author clock across record types')
+            ends[kind] = Math.max(ends[kind], end)
+        }
     }
 }
 
@@ -612,7 +697,10 @@ export function mergeNativePages(base: Uint8Array, local: Uint8Array, remote: Ui
         const mergedText = mergeRootText(oldText, singleton(tablet, 'rootText'), headText, order)
         const { replacements, additions: structure } = mergeStructure(previous, tablet, head, order)
         if (headText && mergedText) replacements.set(headText, mergedText)
-        const { items, additions } = mergeSceneItems(sceneItems(previous), sceneItems(tablet), sceneItems(head))
+        const previousItems = sceneItems(previous)
+        const headItems = sceneItems(head)
+        const { items, additions } = mergeSceneItems(previousItems, sceneItems(tablet), headItems)
+        verifyErasedGroups(previousItems, headItems, items, previous, head)
 
         const result = head.map(block => 'itemId' in block ? items.get(crdtIdKey(block.itemId))! : replacements.get(block) ?? block)
         // Native loaders process declarations and metadata before the new sequence operations.
@@ -620,6 +708,7 @@ export function mergeNativePages(base: Uint8Array, local: Uint8Array, remote: Ui
         result.splice(firstItem < 0 ? result.length : firstItem, 0, ...structure, ...(!headText && mergedText ? [mergedText] : []))
         result.push(...additions)
         verifyScene(result, items, additions, structure)
+        verifyDistinctIdentities(result)
 
         const addedAuthors = new Map<number, string>()
         const observe: IdMapper = id => {

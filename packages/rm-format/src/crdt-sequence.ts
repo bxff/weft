@@ -106,6 +106,7 @@ const END = '__end'
 export function toposortItems<T>(
     items: CrdtSequenceItem<T>[],
     precedes = (a: CrdtId, b: CrdtId) => a.part1 > b.part1 || (a.part1 === b.part1 && a.part2 < b.part2),
+    { rejectCycles = false } = {},
 ): CrdtId[] {
     if (items.length === 0) return []
 
@@ -230,6 +231,7 @@ export function toposortItems<T>(
     // force-emit the `better`-most stuck item and resume; bounded since each
     // pass emits at least one item.
     if (result.length !== byKey.size) {
+        if (rejectCycles) throw new Error('Cyclic CRDT sequence origins')
         let broken = 0
         while (result.length < byKey.size) {
             let pick: string | null = null
