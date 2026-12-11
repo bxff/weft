@@ -142,8 +142,11 @@ struct EditorState {
     process: Option<Editor>,
     auth: Option<Auth>,
     auth_order: u32,
+    credentials_order: u32,
+    auth_scope: u32,
     flag: Option<u32>,
     flag_order: u32,
+    protocol_scope: u32,
     disk_space: Option<(u32, i64)>,
     network: Option<(u32, bool)>,
 }
@@ -167,8 +170,8 @@ impl StockControl {
 pub(crate) struct ObservationAdmission {
     editor: Arc<watch::Sender<EditorState>>,
     process: Editor,
-    auth_order: u32,
-    flag_order: u32,
+    auth_scope: u32,
+    protocol_scope: u32,
 }
 
 impl ObservationAdmission {
@@ -176,8 +179,8 @@ impl ObservationAdmission {
         state.auth.is_some()
             && state.flag.is_some()
             && state.process.as_ref() == Some(&self.process)
-            && state.auth_order == self.auth_order
-            && state.flag_order == self.flag_order
+            && state.auth_scope == self.auth_scope
+            && state.protocol_scope == self.protocol_scope
             && self.process.is_running()
     }
 
@@ -201,6 +204,35 @@ impl ObservationAdmission {
 }
 
 impl EditorState {
+    fn record_auth(&mut self, order: u32, auth: Option<Auth>) -> bool {
+        if order <= self.auth_order {
+            return false;
+        }
+        self.auth_order = order;
+        // This state contains credentials only for the approved account.
+        // A refresh changes the credential, while sign-out revokes its scope.
+        if self.auth.is_some() != auth.is_some() {
+            self.auth_scope = order;
+        }
+        if self.auth != auth {
+            self.credentials_order = order;
+            self.auth = auth;
+        }
+        true
+    }
+
+    fn record_flag(&mut self, order: u32, flag: u32) -> bool {
+        if order <= self.flag_order {
+            return false;
+        }
+        self.flag_order = order;
+        if self.flag != Some(flag) {
+            self.protocol_scope = order;
+            self.flag = Some(flag);
+        }
+        true
+    }
+
     fn select(&mut self, editor: Editor) -> bool {
         if !editor.is_running() {
             return false;
@@ -215,6 +247,49 @@ impl EditorState {
             };
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_keeps_admission_but_sign_out_and_protocol_change_revoke_it() {
+        let pid = std::process::id();
+        let process = Editor {
+            sender: ":1.1".try_into().unwrap(),
+            pid,
+            started: process_start(pid).unwrap(),
+        };
+        let first = (true, vec![1], ((0,), String::new()));
+        let refreshed = (true, vec![2], ((0,), String::new()));
+        let mut state = EditorState {
+            process: Some(process.clone()),
+            ..EditorState::default()
+        };
+        assert!(state.record_auth(1, Some(first.clone())));
+        assert!(state.record_flag(2, 5));
+        let admission = ObservationAdmission {
+            editor: Arc::new(watch::Sender::new(state.clone())),
+            process,
+            auth_scope: state.auth_scope,
+            protocol_scope: state.protocol_scope,
+        };
+        assert!(state.record_auth(3, Some(refreshed.clone())));
+        assert!(state.record_auth(4, Some(refreshed.clone())));
+        assert!(!state.record_auth(3, Some(first)));
+        assert!(state.record_flag(5, 5));
+        assert_eq!(state.credentials_order, 3);
+        assert!(admission.matches(&state));
+
+        let mut changed_protocol = state.clone();
+        assert!(changed_protocol.record_flag(6, 6));
+        assert!(changed_protocol.record_flag(7, 5));
+        assert!(!admission.matches(&changed_protocol));
+        assert!(state.record_auth(6, None));
+        assert!(state.record_auth(7, Some(refreshed)));
+        assert!(!admission.matches(&state));
     }
 }
 
@@ -247,8 +322,10 @@ struct Active {
     editor: Editor,
     admission: ObservationAdmission,
     controls: Arc<watch::Sender<Option<WorkerControls>>>,
+    credentials_order: Option<u32>,
     disk_order: Option<u32>,
     network_order: Option<u32>,
+    dispatched: bool,
     status: Option<tokio::task::JoinHandle<bool>>,
     refresh: tokio::task::JoinHandle<()>,
 }
@@ -261,12 +338,38 @@ pub(crate) struct WorkerControls {
 }
 
 impl Active {
+    async fn refresh_credentials(
+        credentials_order: &mut Option<u32>,
+        stock: &Proxy<'_>,
+        admission: &ObservationAdmission,
+    ) -> Result<(), Error> {
+        let (order, auth) = {
+            let state = admission.editor.borrow();
+            if !admission.matches(&state) {
+                return Err(io::Error::other("editor handoff changed").into());
+            }
+            let order = state.credentials_order;
+            if Some(order) == *credentials_order {
+                return Ok(());
+            }
+            (order, state.auth.clone().expect("admitted credentials"))
+        };
+        tokio::time::timeout(
+            CALL_TIMEOUT,
+            stock.call::<_, _, ()>("authTokenChanged", &(auth,)),
+        )
+        .await??;
+        *credentials_order = Some(order);
+        Ok(())
+    }
+
     async fn apply_environment(
         &mut self,
         state: &EditorState,
         admission: &ObservationAdmission,
     ) -> Result<(), Error> {
         let stock = Proxy::new(&self.connection, self.owner.as_str(), PATH, INTERFACE).await?;
+        Self::refresh_credentials(&mut self.credentials_order, &stock, admission).await?;
         if let Some((order, available)) = state
             .disk_space
             .filter(|(order, _)| Some(*order) != self.disk_order)
@@ -335,14 +438,8 @@ impl Peer {
     }
 
     pub(crate) fn set_protocol_flag(&self, editor: Editor, order: u32, flag: u32) {
-        self.editor.send_if_modified(|state| {
-            if !state.select(editor) || order <= state.flag_order {
-                return false;
-            }
-            state.flag_order = order;
-            state.flag = Some(flag);
-            true
-        });
+        self.editor
+            .send_if_modified(|state| state.select(editor) && state.record_flag(order, flag));
         self.request();
     }
 
@@ -402,12 +499,7 @@ impl Peer {
     pub(crate) fn handoff(&self, editor: Editor, order: u32, auth: Auth) -> io::Result<()> {
         let approved = auth.0 && account_fingerprint(&auth.1).as_deref() == Some(&self.account);
         self.editor.send_if_modified(|state| {
-            if !state.select(editor) || order <= state.auth_order {
-                return false;
-            }
-            state.auth_order = order;
-            state.auth = approved.then_some(auth);
-            true
+            state.select(editor) && state.record_auth(order, approved.then_some(auth))
         });
         self.request();
         if approved {
@@ -461,8 +553,8 @@ impl Peer {
             .map(|process| ObservationAdmission {
                 editor: self.editor.clone(),
                 process,
-                auth_order: state.auth_order,
-                flag_order: state.flag_order,
+                auth_scope: state.auth_scope,
+                protocol_scope: state.protocol_scope,
             })
             .filter(|admission| admission.matches(&state))
             .ok_or_else(|| {
@@ -526,8 +618,8 @@ impl Peer {
             return Ok(());
         }
         let state = self.editor.borrow().clone();
-        let (Some(editor), Some(auth), Some(flag)) =
-            (state.process.clone(), state.auth.clone(), state.flag)
+        let (Some(editor), Some(_), Some(flag)) =
+            (state.process.clone(), state.auth.as_ref(), state.flag)
         else {
             session.stop().await?;
             return Ok(());
@@ -559,8 +651,8 @@ impl Peer {
         let admission = ObservationAdmission {
             editor: self.editor.clone(),
             process: editor.clone(),
-            auth_order: state.auth_order,
-            flag_order: state.flag_order,
+            auth_scope: state.auth_scope,
+            protocol_scope: state.protocol_scope,
         };
         // A successful reply and a timeout both leave a generation to inspect.
         // The first run also scans any generation left by a daemon restart.
@@ -600,8 +692,10 @@ impl Peer {
             editor: editor.clone(),
             admission: admission.clone(),
             controls: self.worker_controls.clone(),
+            credentials_order: None,
             disk_order: None,
             network_order: None,
+            dispatched: false,
             status: None,
             refresh,
         });
@@ -612,23 +706,31 @@ impl Peer {
         let request = tokio::time::timeout(CALL_TIMEOUT, async {
             admission.require_current()?;
             proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
-            admission.require_current()?;
-            proxy.call::<_, _, ()>("authTokenChanged", &(auth,)).await?;
-            admission.require_current()?;
-            self.worker_controls.send_replace(Some(WorkerControls {
-                connection: connection.clone(),
-                owner: owner.clone(),
-                editor: editor.clone(),
-            }));
             active.apply_environment(&state, &admission).await?;
             let statuses = proxy.receive_signal("syncStatusChanged").await?;
-            admission.require_current()?;
             let work = (
                 Vec::<String>::new(),
                 Vec::<String>::new(),
                 Vec::<String>::new(),
                 false,
             );
+            loop {
+                Active::refresh_credentials(&mut active.credentials_order, &proxy, &admission)
+                    .await?;
+                let latest = self.editor.borrow();
+                if !admission.matches(&latest) {
+                    return Err(io::Error::other("editor handoff changed").into());
+                }
+                if active.credentials_order == Some(latest.credentials_order) {
+                    break;
+                }
+            }
+            self.worker_controls.send_replace(Some(WorkerControls {
+                connection: connection.clone(),
+                owner: owner.clone(),
+                editor: editor.clone(),
+            }));
+            active.dispatched = true;
             let ack = proxy.call_method("execute", &(work,)).await?;
             Ok::<_, Error>((statuses, ack.recv_position()))
         })
@@ -643,7 +745,8 @@ impl Peer {
                     if message.recv_position() <= acknowledged {
                         continue;
                     }
-                    let Ok(((status,), _)) = message.body().deserialize::<((i32,), String)>() else {
+                    let Ok(((status,), _)) = message.body().deserialize::<((i32,), String)>()
+                    else {
                         continue;
                     };
                     // The firmware reports 0 while syncing, then 1 for
@@ -685,7 +788,9 @@ impl Session {
                 }
                 None => false,
             };
-            if let Err(error) = active.worker.stop(batch_ended).await {
+            // A worker parked before dispatch has no accepted batch to
+            // interrupt. Its private files still go through the next scan.
+            if let Err(error) = active.worker.stop(!active.dispatched || batch_ended).await {
                 eprintln!("paired sync: could not stop stock at a verified checkpoint ({error})");
                 self.failed = true;
                 return Err(error);
