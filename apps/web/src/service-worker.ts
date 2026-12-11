@@ -19,12 +19,12 @@ const notesModules = new Set(files.filter(path => path.startsWith(notesModuleDir
     /^[a-f0-9]{64}\/notes-[a-f0-9]{64}\.wasm$/.test(path.slice(notesModuleDirectory.length))))
 const publicAssets = new Set([environment, ...immutable, ...fonts])
 
-// Vite emits the editor worker after SvelteKit has collected its build list.
-// Admit this one asset family via the manifest and verify its bytes on install.
+// Vite emits the ink workers after SvelteKit collects its build list.
+// Each worker must match its manifest digest before offline use.
 const rendererWorkerDirectory = `${base}/_app/immutable/workers/`
 function isRendererWorker(path: string): boolean {
     return path.startsWith(rendererWorkerDirectory) &&
-        /^paper-pro\.worker-[\w-]+\.js$/.test(path.slice(rendererWorkerDirectory.length))
+        /^(?:paper-pro|ink-band|ink-display)\.worker-[\w-]+\.js$/.test(path.slice(rendererWorkerDirectory.length))
 }
 
 async function fetchPublicFile(path: string, alreadyRequested = false, refresh = false): Promise<Response> {
