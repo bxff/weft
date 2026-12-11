@@ -36,6 +36,7 @@ import {
 } from './text-metrics'
 import { isNativeIndentedPlain, richTextToLines, styleForNodeKind, type RichLine } from './device-text-richtext'
 import { DEVICE_TEXT_INK } from './device-text-style'
+import { nativeFontProfile } from './native-font-profile'
 
 interface SvgRun {
     /** One x per single-unit glyph, or one x for an entire shaped cluster. */
@@ -58,18 +59,27 @@ interface SvgLine {
     weight: number
     family: string
     runs: SvgRun[]
+    source: { paragraph: number; from: number; to: number; penEnd: number }
     /** strike line from x0 to x1 at the device offset, if checked. */
     strike?: { x0: number; x1: number }
     /** text marker (bullets, numbers) at its device position. */
-    marker?: { text: string; x: number }
+    marker?: { text: string; x: number; xs?: number[] }
     /** vector checkbox at its device position. */
     checkbox?: { x: number; checked: boolean }
 }
 
 /** device checkbox geometry (relative to marker x / baseline):
  *  26.667-ink square from baseline-24.917 to baseline+1.75. */
-const CHECKBOX_SIZE_INK = 26.666667
-const CHECKBOX_TOP_INK = -24.916667
+const CHECKBOX_SIZE_INK = 80 / 3
+const CHECKBOX_LINE_TOP_INK = 26 / 3
+const CHECKBOX_BASELINE_TOP_INK = -24.916667
+
+export function checkboxBounds(line: Pick<SvgLine, 'y' | 'top'>) {
+    return {
+        top: nativeFontProfile ? line.top + CHECKBOX_LINE_TOP_INK : line.y + CHECKBOX_BASELINE_TOP_INK,
+        size: nativeFontProfile ? CHECKBOX_SIZE_INK : 26.666667,
+    }
+}
 /** strike line: 1.59375 wide, 9.864583 above the baseline. */
 const STRIKE_RISE_INK = 9.864583
 const STRIKE_WIDTH_INK = 1.59375
@@ -185,6 +195,7 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                 weight: m.css.fontWeight ?? 400,
                 family: m.css.fontFamily,
                 runs,
+                source: { paragraph: i, from: start, to: end, penEnd: pen },
             }
             if (li === 0) {
                 if (m.checkbox) sl.checkbox = { x: m.checkbox.xInk, checked: m.checkbox.checked }
@@ -194,11 +205,21 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
                         sl.marker = { text: marker, x: m.marker.xInk }
                     } else {
                         // numbered: right-aligned at indent - MARKER_RIGHT_GAP, x rounded to integer ink
-                        const w = penPositions(marker, m, undefined, measure).end
-                        sl.marker = {
-                            text: marker,
-                            x: Math.round(m.indentInk - MARKER_RIGHT_GAP_INK - w),
+                        const pens = penPositions(marker, m, undefined, measure)
+                        let x = Math.round(m.indentInk - MARKER_RIGHT_GAP_INK - pens.end)
+                        const bounds = nativeFontProfile?.numberedMarkerBounds
+                        if (bounds && pens.units.every(char => bounds[char])) {
+                            let left = Infinity
+                            let right = 0
+                            for (const [index, char] of pens.units.entries()) {
+                                const glyph = bounds[char]!
+                                const pen = pens.xs[index]!
+                                left = Math.min(left, pen + glyph.left)
+                                right = Math.max(right, Math.ceil(pen) + glyph.right)
+                            }
+                            x = m.indentInk - 18 - Math.round(right - left)
                         }
+                        sl.marker = { text: marker, x, xs: bounds ? pens.xs.map(pen => x + pen) : undefined }
                     }
                 }
             }
@@ -211,11 +232,29 @@ export function buildSvgLines(richText: TLRichText, widthInk: number): SvgLine[]
     return out
 }
 
-function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean }) {
-    const top = y + CHECKBOX_TOP_INK
+let preparedEditorLayout: { content: string; width: number; generation: number; lines: SvgLine[] } | undefined
+let savedLayout: { richText: TLRichText; width: number; generation: number; lines: SvgLine[] } | undefined
+
+export function prepareEditorSvgLines(richText: TLRichText, width: number, generation: number) {
+    const lines = buildSvgLines(richText, width)
+    preparedEditorLayout = { content: JSON.stringify(richText), width, generation, lines }
+    return lines
+}
+
+export function notesPaintLines(richText: TLRichText, width: number, generation: number) {
+    const cached = savedLayout
+    if (cached?.richText === richText && cached.width === width && cached.generation === generation) return cached.lines
+    const editor = preparedEditorLayout
+    const lines = editor?.width === width && editor.generation === generation &&
+        editor.content === JSON.stringify(richText) ? editor.lines : buildSvgLines(richText, width)
+    savedLayout = { richText, width, generation, lines }
+    return lines
+}
+
+function Checkbox({ x, top, size, checked }: { x: number; top: number; size: number; checked: boolean }) {
     if (!checked) {
         return (
-            <svg x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} viewBox="0 0 64 64">
+            <svg x={x} y={top} width={size} height={size} viewBox="0 0 64 64">
                 {/* The empty box has a six-unit inset and a quarter circle at the lower left. */}
                 <path
                     d="M0 0H64V64H0Z M6 6H58V58H27A21 21 0 0 1 6 37Z"
@@ -226,11 +265,11 @@ function Checkbox({ x, y, checked }: { x: number; y: number; checked: boolean })
         )
     }
     // filled box + white check (device geometry, path from its own PDF)
-    const cx = x + CHECKBOX_SIZE_INK / 2
-    const cy = top + CHECKBOX_SIZE_INK / 2
+    const cx = x + size / 2
+    const cy = top + size / 2
     return (
         <g>
-            <rect x={x} y={top} width={CHECKBOX_SIZE_INK} height={CHECKBOX_SIZE_INK} fill={DEVICE_TEXT_INK} />
+            <rect x={x} y={top} width={size} height={size} fill={DEVICE_TEXT_INK} />
             <path
                 d={`M ${cx - 5.9} ${cy + 0.6} L ${cx - 1.9} ${cy + 4.6} L ${cx + 6.1} ${cy - 4.4}`}
                 fill="none"
@@ -256,7 +295,7 @@ export function DeviceTextSvgContent({
     widthInk: number
     layoutGen: number
 }) {
-    const lines = useMemo(() => buildSvgLines(richText, widthInk), [richText, widthInk, layoutGen])
+    const lines = useMemo(() => notesPaintLines(richText, widthInk, layoutGen), [richText, widthInk, layoutGen])
     return (
         // geometricPrecision: glyph outlines must scale like the ink paths.
         // The default hint-snaps glyphs to the device-pixel grid, re-quantizing
@@ -266,7 +305,7 @@ export function DeviceTextSvgContent({
                 <g key={i}>
                     {l.marker && (
                         <text
-                            x={l.marker.x}
+                            x={l.marker.xs?.join(' ') ?? l.marker.x}
                             y={l.y + MARKER_BASELINE_DROP_INK}
                             fontSize={l.emInk}
                             fontFamily={l.family}
@@ -275,7 +314,7 @@ export function DeviceTextSvgContent({
                             {l.marker.text}
                         </text>
                     )}
-                    {l.checkbox && <Checkbox x={l.checkbox.x} y={l.y} checked={l.checkbox.checked} />}
+                    {l.checkbox && <Checkbox x={l.checkbox.x} {...checkboxBounds(l)} checked={l.checkbox.checked} />}
                     {l.runs.map((r, j) =>
                         r.text ? (
                             <text

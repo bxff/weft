@@ -4,6 +4,7 @@
  */
 
 import { PaperProInk } from './PaperProInk'
+import { notesRasterSetup } from './native-notes-text'
 
 import type { LabelDraftState } from './label-drafts'
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -840,7 +841,8 @@ function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
     const controller = useContext(InkControllerContext)
     const editor = useEditor()
-    const fullInk = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('paperProInk') === '1'
+    const fullInk = page?.geo.templateSize[0] === PAPER_PRO_SCREEN_WIDTH ||
+        (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('paperProInk') === '1')
     const hasText = useValue('saved text backdrop', () => {
         const shape = editor.getShape('shape:device-text' as TLShapeId)
         return shape?.type === 'device-text' && shape.props.richText.content.some(node =>
@@ -850,7 +852,7 @@ function CanvasPageChrome() {
     const blank = meta && pdfSourcePageIndex(meta) === null && (!meta.template || meta.template === 'Blank')
     return <>
         {page && <PageChrome {...page} />}
-        {controller && blank && (fullInk || hasText) && (!page?.templatePreview || page.templatePreview === 'Blank') &&
+        {controller && blank && (fullInk || hasText || notesRasterSetup()) && (!page?.templatePreview || page.templatePreview === 'Blank') &&
             <PaperProInk controller={controller} foregroundOnly={!fullInk} />}
         {page && <TabletWidthGuides geo={page.geo} />}
     </>

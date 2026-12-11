@@ -23,6 +23,7 @@ import {
     type TLRichText,
 } from 'tldraw'
 import { RM_SCALE } from '@weft/rm-ink'
+import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { DEVICE_TEXT_INK, ensureDeviceTextStyles } from './device-text-style'
 import { buildSvgLines, DeviceTextSvgContent, svgContentBounds } from './device-text-svg'
 import { BODY_FAMILY, BODY_PX } from './text-metrics'
@@ -161,66 +162,75 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
         const interacting = useInteracting()
         /* eslint-enable react-hooks/rules-of-hooks */
         const h = Math.max(shape.props.h, 24)
-        // Static view renders in the SVGContainer, the same layer as ink.
-        // An HTMLContainer composites on its own pixel-snapped layer, shifting
-        // text against ink during camera motion. Editing swaps in the TipTap DOM.
-        if (!isEditing) {
-            return (
-                <SVGContainer style={{ pointerEvents: 'none', overflow: 'visible' }}>
-                    {interacting && (
-                        <rect
-                            width={shape.props.w}
-                            height={h}
-                            fill="none"
-                            stroke="rgba(120, 120, 120, 0.55)"
-                            strokeWidth={1}
-                            strokeDasharray="4 3"
-                        />
-                    )}
-                    <g transform={`scale(${RM_SCALE})`}>
-                        <DeviceTextSvgContent
-                            richText={shape.props.richText}
-                            widthInk={shape.props.w / RM_SCALE}
-                            layoutGen={typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0}
-                        />
-                    </g>
-                </SVGContainer>
-            )
-        }
-        return (
-            <HTMLContainer
-                style={{
-                    width: shape.props.w,
-                    height: h,
-                    pointerEvents: 'all',
-                }}
+        const widthInk = shape.props.w / RM_SCALE
+        const layoutGen = typeof shape.meta.layoutGen === 'number' ? shape.meta.layoutGen : 0
+        const savedInk = !isEditing || canProjectSimpleEditor(shape.props.richText) ? (
+            <SVGContainer
+                aria-hidden={isEditing || undefined}
+                className={isEditing ? 'weft-ink-during-edit' : undefined}
+                style={{ pointerEvents: 'none', overflow: 'visible' }}
             >
-                <div
-                    style={{
-                        position: 'absolute',
-                        inset: 0,
-                        border: '1px dashed rgba(120, 120, 120, 0.55)',
-                        pointerEvents: 'none',
-                    }}
-                />
-                {isEditing && (
-                    <RichTextLabel
-                        shapeId={shape.id}
-                        type="device-text"
-                        richText={shape.props.richText}
-                        fontFamily={DEVICE_TEXT_FONT}
-                        fontSize={DEVICE_TEXT_SIZE}
-                        lineHeight={DEVICE_TEXT_LINE_HEIGHT}
-                        textAlign="start"
-                        verticalAlign="start"
-                        wrap
-                        isSelected={false}
-                        labelColor={DEVICE_TEXT_INK}
-                        textWidth={shape.props.w}
-                        padding={0}
+                {!isEditing && interacting && (
+                    <rect
+                        data-weft-editor-chrome=""
+                        width={shape.props.w}
+                        height={h}
+                        fill="none"
+                        stroke="rgba(120, 120, 120, 0.55)"
+                        strokeWidth={1}
+                        strokeDasharray="4 3"
                     />
                 )}
-            </HTMLContainer>
+                <g transform={`scale(${RM_SCALE})`}>
+                    <DeviceTextSvgContent
+                        richText={shape.props.richText}
+                        widthInk={widthInk}
+                        layoutGen={layoutGen}
+                    />
+                    {isEditing && <g data-weft-preedit-marks="" aria-hidden="true" />}
+                </g>
+            </SVGContainer>
+        ) : null
+        return (
+            <>
+                {savedInk}
+                {isEditing && (
+                    <HTMLContainer
+                        data-weft-column-width-ink={widthInk}
+                        data-weft-layout-generation={layoutGen}
+                        style={{
+                            width: shape.props.w,
+                            height: h,
+                            pointerEvents: 'all',
+                        }}
+                    >
+                        <div
+                            data-weft-editor-chrome=""
+                            style={{
+                                position: 'absolute',
+                                inset: 0,
+                                border: '1px dashed rgba(120, 120, 120, 0.55)',
+                                pointerEvents: 'none',
+                            }}
+                        />
+                        <RichTextLabel
+                            shapeId={shape.id}
+                            type="device-text"
+                            richText={shape.props.richText}
+                            fontFamily={DEVICE_TEXT_FONT}
+                            fontSize={DEVICE_TEXT_SIZE}
+                            lineHeight={DEVICE_TEXT_LINE_HEIGHT}
+                            textAlign="start"
+                            verticalAlign="start"
+                            wrap
+                            isSelected={false}
+                            labelColor={DEVICE_TEXT_INK}
+                            textWidth={shape.props.w}
+                            padding={0}
+                        />
+                    </HTMLContainer>
+                )}
+            </>
         )
     }
 
