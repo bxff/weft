@@ -10,7 +10,9 @@ If you add a stroke on the tablet and another in Weft from the same version of a
 
 Suppose you draw a circle in Weft, then reMarkable sends back a page with a new underline and no circle. Someone might have underlined an older copy before the circle arrived, or they might have erased the circle. Weft knows which file it last installed on the tablet. The file from reMarkable can come from a different version of the page.
 
-When a merge is unsafe, Weft keeps its current page and retains the incoming version for recovery, including its linked images. If it can’t save the competing version yet, the change waits. The reMarkable sync process can also leave its own conflict copies. Weft archives copies still present at the end of a sync batch before the next batch can replace them.
+When a merge is unsafe, Weft keeps its current page and retains the incoming version for recovery, including its linked images. If it can’t save the competing version yet, Weft holds the change and can pause reMarkable Cloud sync. The tablet and browser can still sync through Weft.
+
+The reMarkable sync process can also leave its own conflict copies. Weft archives copies still present at the end of a sync batch before the next batch can replace them.
 
 Open the affected page in Weft and look for a saved draft. Choose **Download relay draft** to keep a copy. A notebook bundle also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
 
