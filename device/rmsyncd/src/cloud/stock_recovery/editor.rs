@@ -18,6 +18,7 @@ const CAPTURE: &str = "x-weft-stock-capture-id";
 const SHA: &str = "x-weft-native-sha256";
 const EDITOR_OUTPUT_SHA: &str = "x-weft-editor-output-sha256";
 const RESULT_REPLAYED: &str = "x-weft-editor-result-replayed";
+const RESULT_RETAINED_AFTER_RESTORE: &str = "x-weft-editor-result-retained-after-restore";
 const HEAD_ASSETS: &str = "x-weft-editor-head-assets";
 const OUTPUT_ASSETS: &str = "x-weft-editor-output-asset-digests";
 const ASSET_PREDECESSORS: &str = "x-weft-editor-asset-predecessors";
@@ -378,6 +379,16 @@ pub(in crate::cloud) async fn publish(
         return Retry;
     }
     if response.status().as_u16() == 200 && acknowledges_output(response.headers(), &output_sha) {
+        if response
+            .headers()
+            .get(RESULT_RETAINED_AFTER_RESTORE)
+            .is_some_and(|value| value == "1")
+        {
+            eprintln!(
+                "cloud: preserved frozen page {}/{} after a relay restore",
+                input.doc, input.page
+            );
+        }
         Accepted(response)
     } else {
         Retry

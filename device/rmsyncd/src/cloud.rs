@@ -205,6 +205,9 @@ struct CloudState {
     stock_siblings_pending: HashMap<String, stock_recovery::sibling::Pending>,
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_observed: HashMap<String, stock_recovery::sibling::Pending>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_siblings_seen: HashMap<String, String>,
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
@@ -621,13 +624,10 @@ pub(crate) async fn spawn_paired(
         Ordering::Release,
     );
     editor_state.store = editor_state.store.with_editor_page_locks();
-    let native_editor = match editor_state.store.cleanup_stale_native_conflicts(editor_state.dbus.as_ref()).await {
-        Ok(()) => editor_state.dbus.clone().map(|bus| (editor_state.store.clone(), bus)),
-        Err(error) => {
-            eprintln!("cloud: native editor reconciliation unavailable ({error})");
-            None
-        }
-    };
+    if let Err(error) = editor_state.store.cleanup_stale_native_conflicts(editor_state.dbus.as_ref()).await {
+        eprintln!("cloud: native scratch cleanup will retry before the next merge ({error})");
+    }
+    let native_editor = editor_state.dbus.clone().map(|bus| (editor_state.store.clone(), bus));
     stock_state.store = stock_state.store.with_stock_index();
     spawn_replicas(config.clone(), vec![
         SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None, native_editor: native_editor.clone() },
@@ -676,7 +676,7 @@ fn spawn_replica(
         cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
         #[cfg(target_os = "linux")]
         {
-            cloud.editor_archive = native_editor.as_ref().map(|_| state_path.with_file_name(format!("stock-recovery-{identity}")));
+            cloud.editor_archive = paired_catalogues.then(|| state_path.with_file_name(format!("editor-uploads-{identity}")));
             cloud.native_editor = native_editor;
         }
         #[cfg(target_os = "linux")]
@@ -1444,9 +1444,26 @@ async fn push_native_page(
         return false;
     }
     let key = format!("{doc}/{page}");
-    let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
+    #[cfg(target_os = "linux")]
+    let editor_outbox = cloud.editor_archive.clone();
+    #[cfg(target_os = "linux")]
+    let mut submission = match editor_outbox.as_ref().map(|root| stock_recovery::editor_outbox::Submission::load(root, doc, page)).transpose() {
+        Ok(pending) => pending.flatten(),
+        Err(error) => { eprintln!("cloud: cannot read pending editor page {key} ({error})"); return false; }
+    };
+    #[cfg(target_os = "linux")]
+    let replay = submission.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let replay = false;
+    let source = || state.store.read_page(doc, page);
+    #[cfg(target_os = "linux")]
+    let source = || match (&submission, &editor_outbox) {
+        (Some(pending), Some(root)) => pending.bytes(root, page).ok().map(|bytes| (bytes, pending.sha.clone())),
+        _ => source(),
+    };
+    let Some((bytes, local_rev)) = source() else {
         // A journaled generation cannot be acknowledged after disappearance.
-        return !stock_observation_pending(cloud, &key);
+        return !replay && !stock_observation_pending(cloud, &key);
     };
     if let Some(journal) = cloud.stock_observations.as_ref() {
         if let Err(error) = journal.check(&key, &local_rev) {
@@ -1463,7 +1480,7 @@ async fn push_native_page(
         // if its rename triggered an ordinary tablet change notification.
         return false;
     }
-    if !verify_stock_assets && should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
+    if !replay && !verify_stock_assets && should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
         return settle_stock_capture(cloud, &key); // already in sync
     }
     if let Some(journal) = cloud.stock_observations.as_mut() {
@@ -1475,6 +1492,19 @@ async fn push_native_page(
             return false;
         }
     }
+    #[cfg(target_os = "linux")]
+    let known_base = submission.as_ref().map(|pending| pending.basis.revision.clone()).unwrap_or(known_base);
+    #[cfg(target_os = "linux")]
+    let observed = if known_base.is_empty() && editor_outbox.is_some() && !replay {
+        match stock_recovery::sibling::observed_head(client, config, doc, page).await {
+            Ok(head) => head,
+            Err(_) => return false,
+        }
+    } else { None };
+    #[cfg(target_os = "linux")]
+    let first_observed = observed.is_some() || submission.as_ref().is_some_and(|pending| pending.first_observed);
+    #[cfg(target_os = "linux")]
+    let known_base = observed.as_ref().map(|head| head.revision.clone()).unwrap_or(known_base);
     let base = known_base;
     // An older relay ignores unknown headers on /rm. Once this pairing has
     // confirmed history support, an old replica must reject the write itself.
@@ -1493,7 +1523,8 @@ async fn push_native_page(
         .header(NATIVE_SYNC_PROOF, "1")
         .header(NATIVE_HISTORY, "1");
     #[cfg(target_os = "linux")]
-    let stock_assets = (cloud.partial_inventory || cloud.native_editor.is_some()).then(|| stock_recovery::sibling::live_asset_digests(&state.store, cloud, doc, page)).flatten();
+    let stock_assets = submission.as_ref().map(|pending| pending.assets.clone()).or_else(||
+        (cloud.partial_inventory || editor_outbox.is_some()).then(|| stock_recovery::sibling::live_asset_digests(&state.store, cloud, doc, page)).flatten());
     if cloud.partial_inventory {
         request = request.header(NATIVE_SCENE_MERGE, "1");
         #[cfg(target_os = "linux")]
@@ -1508,6 +1539,8 @@ async fn push_native_page(
     // binding. An opted-in relay must verify it before inferring deletions.
     let candidate = last_pushed.filter(|sha| valid_ops_revision(&base) && recovery::is_digest(sha));
     let proposed_basis = accepted.or(archived.as_deref()).or(candidate);
+    #[cfg(target_os = "linux")]
+    let proposed_basis = submission.as_ref().map(|pending| pending.basis.sha256.as_str()).or_else(|| observed.as_ref().map(|head| head.sha256.as_str())).or(proposed_basis);
     if let Some(sha) = proposed_basis {
         request = request.header("x-weft-native-base-sha256", sha);
     }
@@ -1516,7 +1549,7 @@ async fn push_native_page(
     #[cfg(target_os = "linux")]
     let mut editor_capture = None;
     #[cfg(target_os = "linux")]
-    let native = if let Some(sha) = bundle_basis.as_deref().filter(|sha| cloud.native_editor.is_some() && (*sha != local_rev || verify_stock_assets)) {
+    let native = if let Some(sha) = bundle_basis.as_deref().filter(|sha| editor_outbox.is_some() && (replay || first_observed || *sha != local_rev || verify_stock_assets)) {
         use stock_recovery::editor::{self, Input, Publication};
         let Some(digests) = stock_assets else { return false };
         let capture = crate::store::sha256_hex(&serde_json::to_vec(&("canonical", doc, page, &base, sha, &local_rev, &digests))
@@ -1524,14 +1557,22 @@ async fn push_native_page(
         request = request.header("x-weft-editor-capture-id", &capture);
         editor_capture = Some(capture.clone());
         let previous_assets = stock_recovery::sibling::previous_assets(cloud, &key, &digests);
+        if let Some(root) = &editor_outbox {
+            if submission.is_none() {
+                let basis = NativeBasis { revision: base.clone(), sha256: sha.to_owned() };
+                submission = match stock_recovery::editor_outbox::Submission::stage(state, root, doc, page, basis, first_observed,
+                    local_rev.clone(), digests.clone(), previous_assets.clone()) {
+                    Ok(pending) => Some(pending),
+                    Err(error) => { eprintln!("cloud: cannot freeze editor page {key} ({error})"); return false; }
+                };
+            }
+        }
+        let previous_assets = submission.as_ref().map_or(&previous_assets, |pending| &pending.predecessors);
         let input = Input { doc, page, basis: (&base, sha), bytes: &bytes, sha: &local_rev,
-            capture: &capture, assets: &digests, previous_assets: Some(&previous_assets) };
-        match editor::publish(client, config, cloud, input, !cloud.partial_inventory, || {
-            let stamp = stock_page_stamp(&state.store, doc, page, false)?;
-            let directory = freeze_page_archive(state, cloud.editor_archive.as_deref()?, doc, page, &stamp)?;
-            let captured = stock_recovery::read_exact_local(&directory, &format!("{page}.rm"), crate::native_capture::MAX_PAGE_BYTES).ok()?;
-            (crate::store::sha256_hex(&captured) == local_rev).then_some(directory)
-        }).await {
+            capture: &capture, assets: &digests, previous_assets: Some(previous_assets) };
+        match editor::publish(client, config, cloud, input, !first_observed && !cloud.partial_inventory,
+            || Some(submission.as_ref()?.directory(editor_outbox.as_ref()?))).await {
+            Publication::ReconcileAtRelay if first_observed => return false,
             Publication::Accepted(response) => Some(response),
             Publication::Retry => return false,
             Publication::ReconcileAtRelay => None,
@@ -1604,6 +1645,17 @@ async fn push_native_page(
                 }
                 cloud.live_assets_pending = true;
                 return false;
+            }
+            #[cfg(target_os = "linux")]
+            if let (Some(pending), Some(root)) = (&submission, &editor_outbox) {
+                if pending.finish(root, doc, page).is_err() { return false; }
+                if state.store.read_page(doc, page).is_none_or(|(_, sha)| sha != local_rev) {
+                    // The newer local save still needs its original basis.
+                    cloud.pages_needing_revision_check.insert(key.clone());
+                    cloud.transient_upload_failure = true;
+                    settle_stock_capture(cloud, &key);
+                    return false;
+                }
             }
             let merged = ack.merged.unwrap_or(false);
             let stock_page_is_exact = !merged && canonical == Some(local_rev.as_str());
@@ -1936,8 +1988,12 @@ fn pending_stock_generations_intact(state: &AppState, cloud: &CloudState) -> boo
         let matches = state.store.read_page(doc, page).is_some_and(|(_, digest)| {
             cloud.stock_observations.as_ref().is_some_and(|journal| journal.check(&key, &digest).is_ok())
         });
-        if matches {
-            continue;
+        if matches { continue; }
+        if let Some(root) = &cloud.editor_archive {
+            if let Ok(Some(frozen)) = stock_recovery::editor_outbox::Submission::load(root, doc, page) {
+                if cloud.stock_observations.as_ref().is_some_and(|journal| journal.check(&key, &frozen.sha).is_ok())
+                    && frozen.bytes(root, page).is_ok() { continue; }
+            }
         }
         intact = false;
         if let Some(stamp) = stock_page_stamp(&state.store, doc, page, true) {
@@ -4071,6 +4127,19 @@ async fn pull_page_inner(
     if stock_observation_pending(cloud, &key) || stock_install_pending(cloud) {
         return false;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(root) = cloud.editor_archive.as_ref().filter(|_| !cloud.partial_inventory) {
+        match stock_recovery::editor_outbox::Submission::load(root, doc, page) {
+            Ok(Some(_)) => {
+                if matches!(mode, PullMode::Reconcile) {
+                    Box::pin(push_page(state, client, config, cloud, doc, page)).await;
+                }
+                return false; // Re-read the relay head on the next pull.
+            }
+            Err(_) => return false,
+            Ok(None) => {}
+        }
+    }
     let dir = capture.then(|| recovery_dir(cloud, doc, page)).flatten();
     // The pre-existing state directory contains recovery-v1/relay.
     let durable_parent = cloud
@@ -5760,6 +5829,30 @@ mod tests {
         .unwrap();
         let store = Store::new(dir.path().into());
         (dir, store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_editor_upload_survives_a_later_save_and_restart() {
+        use stock_recovery::editor_outbox::Submission;
+        let (dir, store) = stamped_store();
+        let root = dir.path().join("editor-outbox");
+        let native = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::fs::write(&native, b"first save").unwrap();
+        let state = AppState { store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new() };
+        let basis = NativeBasis { revision: "ops:1+1".into(), sha256: crate::store::sha256_hex(b"before") };
+        let assets = std::collections::BTreeMap::new();
+        Submission::stage(&state, &root, STAMP_DOC, STAMP_PAGE, basis, false, crate::store::sha256_hex(b"first save"),
+            assets.clone(), assets).unwrap();
+        std::fs::write(&native, b"newer save").unwrap();
+        let frozen = Submission::load(&root, STAMP_DOC, STAMP_PAGE).unwrap().unwrap();
+        assert_eq!(frozen.basis.revision, "ops:1+1");
+        assert_eq!(frozen.bytes(&root, STAMP_PAGE).unwrap(), b"first save");
+        frozen.finish(&root, STAMP_DOC, STAMP_PAGE).unwrap();
+        assert!(Submission::load(&root, STAMP_DOC, STAMP_PAGE).unwrap().is_none());
+        assert_eq!(std::fs::read(native).unwrap(), b"newer save");
     }
 
     #[test]

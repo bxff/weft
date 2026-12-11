@@ -184,13 +184,13 @@ test('editor native publication uses exact head CAS and immutable receipts acros
         expect(new Uint8Array(await get.arrayBuffer())).toEqual(new Uint8Array(baseline.bytes))
         const send = (
             token: string, capture: string, input: Uint8Array, output: Uint8Array,
-            head = baseline, inputSha = sha(input),
+            head = baseline, inputSha = sha(input), basis = baseline,
         ) => fetch(url, {
             method: 'PUT',
             headers: { connection: 'close', 'x-device-token': token, 'x-weft-stock-capture-id': capture,
                 'x-base-revision': head.revision, 'x-weft-native-base-sha256': sha(head.bytes),
-                'x-weft-native-input-base-revision': baseline.revision,
-                'x-weft-native-input-base-sha256': sha(baseline.bytes),
+                'x-weft-native-input-base-revision': basis.revision,
+                'x-weft-native-input-base-sha256': sha(basis.bytes),
                 'x-weft-native-input-sha256': inputSha, 'x-weft-native-input-length': String(input.length) },
             body: Buffer.concat([input, output]),
         })
@@ -252,7 +252,26 @@ test('editor native publication uses exact head CAS and immutable receipts acros
         store.putSnapshot(U, D, P, encodeSnapshotFixture(blank), true)
         const restored = store.reconstructDevicePage(U, D, P)
         expect(await (await send(a, capture, first, first)).json()).toEqual(receipt)
-        expect((await send(a, 'b'.repeat(64), first, first, restored)).status).toBe(422)
+        const late = tabletDraw(baseline.bytes, point(77))
+        const didNotWin = tabletDraw(late, point(78), secondAuthor)
+        const lateCapture = 'b'.repeat(64)
+        expect((await send(a, lateCapture, late, didNotWin, restored, sha(late),
+            { ...baseline, bytes: late })).status).toBe(422)
+        const preserved = await send(a, lateCapture, late, didNotWin, restored)
+        expect(preserved.status).toBe(200)
+        expect(preserved.headers.get('x-weft-editor-result-retained-after-restore')).toBe('1')
+        expect(preserved.headers.get('x-weft-editor-output-sha256')).toBe(sha(didNotWin))
+        const preservedAck = await preserved.json()
+        expect(preservedAck).toMatchObject({ revision: restored.revision, nativeSha256: sha(restored.bytes), merged: true })
+        const recovered = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts.map(({ id }) =>
+            sha(decodeSnapshot(store.readLegacySnapshotRecovery(U, id)!.bytes).rm))
+        expect(recovered).toContain(sha(late))
+        expect(recovered).toContain(sha(restored.bytes))
+        expect(recovered).not.toContain(sha(didNotWin))
+        const preservedAgain = await readReceipt(a, lateCapture, late)
+        expect(preservedAgain.headers.get('x-weft-editor-result-retained-after-restore')).toBe('1')
+        expect(preservedAgain.headers.get('x-weft-editor-result-replayed')).toBe('1')
+        expect(await preservedAgain.json()).toEqual(preservedAck)
         const replay = await readReceipt(a, capture, first)
         expect(replay.headers.get('x-weft-editor-result-replayed')).toBe('1')
         expect(replay.headers.get('x-weft-stock-capture-id')).toBe(capture)
@@ -275,6 +294,9 @@ test('editor native publication uses exact head CAS and immutable receipts acros
             expect(await fallback.json()).toMatchObject({ revision: restored.revision, nativeSha256: sha(restored.bytes) })
         }
         expect(store.reconstructDevicePage(U, D, P)).toEqual(restored)
+        const next = tabletDraw(restored.bytes, point(89))
+        expect((await send(a, 'c'.repeat(64), next, next, restored, sha(next), restored)).status).toBe(200)
+        expect(sha(store.reconstructDevicePage(U, D, P).bytes)).toBe(sha(next))
     } finally {
         relay.stop()
     }

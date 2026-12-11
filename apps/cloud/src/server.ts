@@ -3093,13 +3093,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const source = revision(basisRevision) && digest(basisSha256) && digest(inputSha256) && digest(captureId)
           ? { basisRevision, basisSha256, inputSha256, captureId, ...(assetDigests && { assetDigests }) }
           : undefined;
-        const ack = (result: { revision: string; nativeSha256: string; merged: boolean; replayed?: boolean; editorOutputSha256?: string },
+        const ack = (result: { revision: string; nativeSha256: string; merged: boolean; replayed?: boolean;
+          editorOutputSha256?: string; retainedAfterRestore?: boolean },
           observedAssets: string[]) => json({
           revision: result.revision, nativeSha256: result.nativeSha256, merged: result.merged, observedAssets,
         }, 200, {
           ...headers, "x-weft-stock-capture-id": source!.captureId, "x-weft-native-sha256": result.nativeSha256,
           "x-weft-editor-output-sha256": result.editorOutputSha256 ?? result.nativeSha256,
           ...(result.replayed && { "x-weft-editor-result-replayed": "1" }),
+          ...(result.retainedAfterRestore && { "x-weft-editor-result-retained-after-restore": "1" }),
         });
         if (req.method === "GET" || req.method === "HEAD") {
           const excluded = excludedUpload(user, doc);

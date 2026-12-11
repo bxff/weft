@@ -20,6 +20,8 @@ pub(super) mod detached;
 #[cfg(target_os = "linux")]
 pub(super) mod editor;
 #[cfg(target_os = "linux")]
+pub(super) mod editor_outbox;
+#[cfg(target_os = "linux")]
 pub(super) mod install;
 #[cfg(target_os = "linux")]
 pub(super) mod sibling;

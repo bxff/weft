@@ -89,6 +89,7 @@ pub(in crate::cloud) fn capture_inventory(
 
 /// Keep the complete local view when a page has no relay catalogue entry or
 /// its sidecars cannot be represented by the normal recovery endpoint.
+#[cfg(test)]
 pub(in crate::cloud) fn archive(
     store: &Store,
     root: &Path,
