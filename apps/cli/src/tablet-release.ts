@@ -48,7 +48,8 @@ function sourceCommit(run: GitHubCli, tag: string): string {
     if (obj?.type !== 'commit' || !SHA.test(obj.sha ?? '')) throw Error('Could not resolve the release tag to its exact source commit.')
     const commit = obj.sha!
     const ancestry = JSON.parse(run(['api', '--hostname', 'github.com',
-        `repos/${REPO}/compare/${NO_LEGACY_UPDATER}...${commit}`]))
+        `repos/${REPO}/compare/${NO_LEGACY_UPDATER}...${commit}?per_page=1`,
+        '--jq', '{status, merge_base_commit: {sha: .merge_base_commit.sha}}']))
     if (!['ahead', 'identical'].includes(ancestry.status) || ancestry.merge_base_commit?.sha !== NO_LEGACY_UPDATER) {
         throw Error('The release predates the verified distribution build guard.')
     }
