@@ -250,22 +250,19 @@ async fn replay_capture(
             .body(sibling.bytes.clone()),
     )
     .await;
-    let Ok(response) = response else { return false };
     if !stock_observation_approved(cloud) {
         return false;
     }
-    // Older relays never accepted this route. Keep the capture for a later
-    // upgrade without blocking the stock worker.
-    if matches!(response.status().as_u16(), 404 | 405) {
-        return true;
-    }
+    // The verified archive and queued request survive another stock batch.
+    // A failed upload can retry from that archive even if stock replaces the file.
+    let Ok(response) = response else { return true };
     if response
         .headers()
         .get(CAPTURE_ID)
         .and_then(|value| value.to_str().ok())
         != Some(id)
     {
-        return false;
+        return true;
     }
     let (accepted, names) = match response.status().as_u16() {
         200 if response
@@ -274,29 +271,29 @@ async fn replay_capture(
             .is_some_and(|value| value == "1") =>
         {
             let Some(ack) = bounded_json::<PageUploadAck>(response, 12 * 1024).await else {
-                return false;
+                return true;
             };
             if !ack.is_valid_for(&sibling.digest) || ack.verified_native_sha().is_none() {
-                return false;
+                return true;
             }
             let Some(names) = ack.observed_assets else {
-                return false;
+                return true;
             };
             (true, names)
         }
         422 => {
             let Some(refusal) = bounded_json::<Refusal>(response, 12 * 1024).await else {
-                return false;
+                return true;
             };
             if refusal.recovery_assets.is_empty()
                 && !refusal.recovery_id.as_deref().is_some_and(uuid)
                 && !refusal.recovery_unavailable
             {
-                return false;
+                return true;
             }
             (false, refusal.recovery_assets)
         }
-        _ => return false,
+        _ => return true,
     };
     if names.iter().all(|name| sibling.assets.contains_key(name)) {
         let mut needs_recovery = !accepted && !names.is_empty();
@@ -474,7 +471,8 @@ mod tests {
         };
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = reqwest::Client::new();
-        assert!(!replay(&state, &client, &config, &mut cloud, &state_path, DOC, PAGE).await);
+        assert!(replay(&state, &client, &config, &mut cloud, &state_path, DOC, PAGE).await);
+        assert_eq!(cloud.stock_siblings_pending.len(), 1);
 
         // A replaced live conflict file cannot change the frozen request.
         std::fs::write(&remote, b"another stock conflict").unwrap();

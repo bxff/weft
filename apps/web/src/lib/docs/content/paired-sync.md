@@ -9,11 +9,11 @@ You open the notebook in the tablet editor as usual. Weft keeps a second library
 
 ## When edits conflict
 
-Weft automatically merges compatible edits into the same page. For example, if you circle a word in Weft while someone underlines a different word on another copy, both marks can sync back to that page. Weft uses a verified page checkpoint and the IDs of native strokes and layers to recognize new ink and avoid duplicating ink it has already seen.
+If you circle a word in Weft while someone underlines it on another tablet, both marks appear on the same page. Each stroke carries its author and an ID. Weft can recognize both strokes even if the two tablets numbered them alike. Retrying the upload leaves each mark on the page once.
 
-If Weft can’t verify how to apply a change, it keeps the current page and saves the incoming version for recovery, including its linked images. For example, a missing stroke could be an erasure or could come from a copy made before that stroke arrived. If Weft can’t save the competing version yet, it holds the change and can pause reMarkable Cloud sync. The tablet and browser can still sync through Weft.
+Weft remembers the page it last put on the tablet. A stroke missing from an incoming copy may have been drawn after that copy was opened. Weft keeps the stroke unless the incoming page records an erasure it can match. It also uses native edit records to combine supported changes to typed text and layers.
 
-The reMarkable sync process can also leave its own conflict copies. Weft archives copies still present at the end of a sync batch before the next batch can replace them.
+Sometimes reMarkable sync leaves a competing page beside the one it saved. Weft keeps a copy with its images and tries to merge it automatically. If two different marks claim the same identity, or Weft cannot verify a change, the current page stays open and the other version is kept for recovery. If the relay is unavailable, an archived copy can wait on the tablet until it reconnects.
 
 To check for a saved version, open the affected page in Weft and click its cloud sync status. Choose **Download relay draft** to keep a copy. A notebook bundle also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
 
