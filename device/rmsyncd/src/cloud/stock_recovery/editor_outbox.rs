@@ -1,7 +1,10 @@
 //! Keep the editor's submitted generation stable while the user keeps writing.
 use super::{prepare_archive_directory, read_exact_local};
 use crate::{
-    cloud::{freeze_page_archive, stock_page_stamp, AppState, NativeBasis},
+    cloud::{
+        freeze_page_archive, settle_stock_capture, stock_page_stamp, AppState, CloudState,
+        NativeBasis,
+    },
     native_capture::{uuid, MAX_PAGE_BYTES},
     recovery::is_digest,
     store::{atomic_write_durable, sha256_hex, sync_directory},
@@ -15,7 +18,7 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::cloud) struct Submission {
-    pub basis: NativeBasis,
+    pub basis: Option<NativeBasis>,
     #[serde(default)]
     pub first_observed: bool,
     pub sha: String,
@@ -52,7 +55,7 @@ impl Submission {
         root: &Path,
         doc: &str,
         page: &str,
-        basis: NativeBasis,
+        basis: Option<NativeBasis>,
         first_observed: bool,
         sha: String,
         assets: BTreeMap<String, String>,
@@ -94,6 +97,18 @@ impl Submission {
         Ok(pending)
     }
 
+    pub fn observe(
+        &mut self,
+        root: &Path,
+        doc: &str,
+        page: &str,
+        head: NativeBasis,
+    ) -> io::Result<()> {
+        self.basis = Some(head);
+        self.first_observed = true;
+        atomic_write_durable(&marker(root, doc, page)?, &serde_json::to_vec(self)?)
+    }
+
     pub fn directory(&self, root: &Path) -> PathBuf {
         root.join("detached").join(&self.archive)
     }
@@ -106,12 +121,73 @@ impl Submission {
         Ok(bytes)
     }
 
-    pub fn finish(&self, root: &Path, doc: &str, page: &str) -> io::Result<()> {
+    /// A PNG can change in place while the .rm SHA stays the same. Publish
+    /// its new outbox marker before removing the acknowledged working copy.
+    pub fn acknowledge(
+        &self,
+        state: &AppState,
+        cloud: &mut CloudState,
+        root: &Path,
+        doc: &str,
+        page: &str,
+        images_confirmed: bool,
+    ) -> io::Result<bool> {
+        let key = format!("{doc}/{page}");
+        let Some((_, sha)) = state.store.read_page(doc, page) else {
+            if !settle_stock_capture(cloud, &key) {
+                return Err(io::Error::other("could not settle stock capture"));
+            }
+            self.finish(root, doc, page, images_confirmed)?;
+            return Ok(false);
+        };
+        let assets = super::sibling::live_asset_digests(&state.store, cloud, doc, page)
+            .ok_or_else(|| io::Error::other("editor images are changing"))?;
+        if sha == self.sha && assets == self.assets {
+            self.finish(root, doc, page, images_confirmed)?;
+            return Ok(true);
+        }
+        // On restart either the old marker replays its receipt or the new
+        // one begins a fresh observation. Never pair it with the old journal.
+        if !settle_stock_capture(cloud, &key) {
+            return Err(io::Error::other("could not settle stock capture"));
+        }
+        let predecessors = super::sibling::previous_assets(cloud, &key, &assets);
+        Self::stage(
+            state,
+            root,
+            doc,
+            page,
+            self.basis.clone(),
+            self.first_observed,
+            sha,
+            assets,
+            predecessors,
+        )?;
+        self.remove_confirmed_archive(root, images_confirmed);
+        Ok(false)
+    }
+
+    pub fn release_marker(&self, root: &Path, doc: &str, page: &str) -> io::Result<()> {
         fs::remove_file(marker(root, doc, page)?)?;
-        sync_directory(root)?;
-        // This archive belongs only to this editor replica and page. The relay
-        // has acknowledged the immutable input. Failure leaves an extra copy.
-        let _ = fs::remove_dir_all(self.directory(root));
+        sync_directory(root)
+    }
+
+    pub fn finish(
+        &self,
+        root: &Path,
+        doc: &str,
+        page: &str,
+        images_confirmed: bool,
+    ) -> io::Result<()> {
+        self.release_marker(root, doc, page)?;
+        self.remove_confirmed_archive(root, images_confirmed);
         Ok(())
+    }
+
+    fn remove_confirmed_archive(&self, root: &Path, images_confirmed: bool) {
+        // A legacy .rm ACK may precede (or lack) separate image uploads.
+        if images_confirmed || self.assets.is_empty() {
+            let _ = fs::remove_dir_all(self.directory(root));
+        }
     }
 }
