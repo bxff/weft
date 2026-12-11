@@ -943,7 +943,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -3015,7 +3015,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
-        const stockObservation = kind === "rm-observed";
+        const sidecar = kind === "rm-scene";
+        const stockObservation = kind === "rm-observed" || sidecar;
         const historyUpload = kind === "rm-with-history" || stockObservation;
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
@@ -3114,15 +3115,22 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (historyUpload && !req.headers.has("x-base-revision")) {
               return json({ reason: "missing-native-page-basis" }, 428, nativeHistoryHeaders);
             }
+            const captureId = sidecar ? req.headers.get("x-weft-stock-capture-id") : null;
+            if (sidecar && (!captureId || !/^[0-9a-f]{64}$/.test(captureId))) {
+              return json({ error: "Invalid stock capture ID" }, 400);
+            }
             const nativeProof = !uploadBranch && auth.via === "device" &&
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
                 baseSha256: req.headers.get("x-weft-native-base-sha256"),
-                ...(stockObservation && { appendOnly: true }),
+                ...(stockObservation && {
+                  stockMerge: sidecar || req.headers.get("x-weft-native-scene-merge") === "1" ? "scene" as const : "append" as const,
+                  ...(captureId && { captureId }),
+                }),
                 ...(historyToken && { historyToken }),
               }
               : undefined;
-            const proofHeaders = nativeProof?.historyToken ? nativeHistoryHeaders
+            const proofHeaders = nativeProof?.historyToken ? { ...nativeHistoryHeaders, ...(captureId && { "x-weft-stock-capture-id": captureId }) }
               : nativeProof ? nativeSyncProofHeaders : undefined;
             let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
@@ -3166,7 +3174,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                       const capacity = atCapacity(user);
                       if (capacity) throw capacity;
                     }, checkStorage)
-                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof);
+                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof && { ...nativeProof, observedAssets });
               } catch (error) {
                 if (error instanceof Response) return error;
                 const textRefusal = nativeTextConvergence ? snapshotRefusalReason(error) : undefined;
@@ -3238,6 +3246,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
                 ...(stockObservation && { observedAssets }),
               }, 200, proofHeaders);
+            }
+            if (sidecar) {
+              const excluded = excludedUpload(user, doc);
+              return excluded ?? json({ reason: "missing-native-page-basis", recoveryUnavailable: true }, 422, proofHeaders);
             }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);

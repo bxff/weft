@@ -134,6 +134,44 @@ test('a stock observation can add ink to concurrent browser and editor work but 
     }
 })
 
+test('a delayed stock sibling joins independent edits and a lost ACK cannot replay it after a restore', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const token = store.mintDeviceToken(U, 'stock')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const point = (x: number) => [{ x, y: 5 }, { x, y: 30 }]
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(tabletDraw(blank, point(1))))
+        const base = store.reconstructDevicePage(U, D, P)
+        const web = webStroke(RmDocument.parse(base.bytes), { shapes: [] }, 'shape:web', point(2))
+        store.appendOps(U, D, P, web.map(encodeOp), 'web')
+        store.applyDevicePut(U, D, P, tabletDraw(base.bytes, point(3)), base.revision)
+        const send = (bytes: Uint8Array, capture: string, page = P) => fetch(
+            `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${page}/rm-scene`, {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': base.revision,
+                    'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
+                    'x-weft-stock-capture-id': capture },
+                body: Buffer.from(bytes),
+            })
+        const capture = 'a'.repeat(64)
+        const stock = tabletDraw(blank, point(4), '20000000-0000-4000-a000-000000000001')
+        const accepted = await send(stock, capture)
+        expect(accepted.status).toBe(200)
+        expect(accepted.headers.get('x-weft-stock-capture-id')).toBe(capture)
+        expect(liveLines(store.reconstructDevicePage(U, D, P).bytes)).toBe(4)
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(base.bytes), true)
+        const restored = store.reconstructDevicePage(U, D, P)
+        expect((await send(stock, capture)).status).toBe(200)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(restored)
+        expect((await send(blank, capture)).status).toBe(422)
+        expect((await send(stock, capture, 'unknown')).status).toBe(422)
+        expect(store.getPage(U, D, 'unknown')).toBeNull()
+    } finally {
+        relay.stop()
+    }
+})
+
 test.each([
     ['native', false], ['browser', false], ['native', true], ['browser', true],
 ] as const)('a save cannot acknowledge different ink under an undone stroke ID (%s, duplicate=%s)', async (publisher, duplicate) => {
