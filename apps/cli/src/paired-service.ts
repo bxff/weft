@@ -1,42 +1,57 @@
-// A generator makes the mask and service ordering visible in the same reload,
-// including when /etc has been recreated and /home has not been mounted yet.
+import { pairedFirmwareGuard, pairedFirmwareUnits } from './paired-firmware'
+
 export const pairedDirectory = '/home/root/weft/paired'
 
-export function pairedGenerator(storeTimeout: number, deployment?: string): string {
-    const mask = `#!/bin/sh
-# weft-sync-mode=${deployment ? 'paired' : 'weft-only'}
-set -eu
-early=$2
-ln -s /dev/null "$early/rm-sync.service"
-`
-    if (!deployment) return mask
-
-    return mask + `mkdir -p "$early/multi-user.target.wants" "$early/xochitl.service.d"
-cat > "$early/weft.service" <<'WEFT_UNIT'
-[Unit]
-Description=Weft paired tablet sync
-BindsTo=xochitl.service
+// PID 1 loads the stock mask, service ordering, and firmware guard together.
+export function pairedGenerator(generator: string, activationLock: string, storeTimeout: number, deployment?: string): string {
+    const ordering = deployment
+        ? `BindsTo=xochitl.service
 After=xochitl.service dbus.service home.mount
-PartOf=xochitl.service
-RequiresMountsFor=${deployment}
-
-[Service]
-Type=notify
+PartOf=xochitl.service`
+        : `Before=xochitl.service
+After=dbus.service home.mount`
+    const service = deployment
+        ? `Type=notify
 NotifyAccess=main
 ExecStart=${deployment}/rmsyncd --paired-profile ${deployment}/profile.json
+TimeoutStartSec=90
+TimeoutStopSec=25
+KillMode=mixed`
+        : `Type=simple
+ExecStart=/home/root/weft/rmsyncd --cloud-config /home/root/weft/cloud.json`
+
+    return `#!/bin/sh
+# weft-sync-mode=${deployment ? 'paired' : 'weft-only'}
+set -eu
+${pairedFirmwareGuard(generator, activationLock)}
+early=$2
+ln -s /dev/null "$early/rm-sync.service"
+${pairedFirmwareUnits(generator)}${deployment ? '' :
+`# A normal install can supply the exclusive unit if it leaves firmware to this guard.
+normal=/usr/lib/systemd/system/weft.service
+if [ -s "$normal" ] && [ -s /usr/lib/systemd/system/xochitl.service.d/weft.conf ] &&
+    ! grep -qE -- '--ota-survival|--repair' "$normal"; then
+    exit 0
+fi
+`}mkdir -p "$early/multi-user.target.wants" "$early/xochitl.service.d"
+cat > "$early/weft.service" <<'WEFT_UNIT'
+[Unit]
+Description=${deployment ? 'Weft paired tablet sync' : 'Weft tablet daemon'}
+${ordering}
+RequiresMountsFor=${deployment ?? '/home/root/weft'}
+
+[Service]
+${service}
 Restart=always
 RestartPreventExitStatus=78
 RestartSec=3
-TimeoutStartSec=90
-TimeoutStopSec=25
-KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
 WEFT_UNIT
 cat > "$early/xochitl.service.d/weft.conf" <<'WEFT_EDITOR'
 [Unit]
-Wants=weft.service
+Wants=weft.service${deployment ? '' : '\nAfter=weft.service'}
 
 [Service]
 Environment=XOCHITL_STORE_TIMEOUT=${storeTimeout}

@@ -175,6 +175,7 @@ async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
 
 const INSTALL_DIR = '/home/root/weft'
 const PAIRED_GENERATOR = '/usr/local/lib/systemd/system-generators/weft-paired'
+const firmwareGuardInstalled = `grep -qxF '# weft-sync-mode=weft-only' ${PAIRED_GENERATOR} 2>/dev/null`
 const preservePairedInstall = `if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
     echo 'This tablet is using paired sync. Use weft setup --weft-only to return to Weft-only sync.' >&2
     exit 1
@@ -384,6 +385,10 @@ function activateSetup(
     const activate = `set -e
 ${setupActivationLock}
 ${preservePairedInstall}
+${autoReinstall ? `if ${firmwareGuardInstalled}; then
+    echo 'The Weft firmware guard is active. Run setup again to use the current mode.' >&2
+    exit 1
+fi` : ''}
 ${release ? `printf '%s  %s\n' '${release.sha256}' '${stageDir}/rmsyncd.new' | sha256sum -c - >/dev/null
 if [ -e ${receipt} ] || [ -L ${receipt} ]; then
     if ! awk -v incoming='${release.tag}' -v commit='${release.commit}' -v digest='${release.sha256}' '
@@ -574,8 +579,8 @@ async function setup(): Promise<void> {
         return
     }
     if (flags['paired-profile'] !== undefined) {
-        if (flags.cloud !== undefined || flags.token !== undefined || !flags['no-auto-reinstall']) {
-            throw Error('Paired setup uses the relay in its profile and requires --no-auto-reinstall.')
+        if (flags.cloud !== undefined || flags.token !== undefined) {
+            throw Error('Paired setup uses the relay named in its profile.')
         }
         await setupPaired(flags['paired-profile'])
         return
@@ -613,6 +618,7 @@ async function setup(): Promise<void> {
         )
         process.exit(1)
     }
+    const autoReinstall = AUTO_REINSTALL && (DRY || !ssh(firmwareGuardInstalled).ok)
     const targetArch = isArm32 ? 'armv7' : 'aarch64'
     const release = !DRY && flags.release !== undefined
         ? (await import('./tablet-release')).stageTabletDaemon(targetArch, flags.release)
@@ -624,7 +630,7 @@ async function setup(): Promise<void> {
         setupStep('create private staging dir', ssh(`mkdir -p ${INSTALL_DIR} && mkdir -m 700 ${stageDir}`))
         setupStep('deploy daemon', scp(daemonBin, `${stageDir}/rmsyncd.new`))
         console.log(
-            `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${AUTO_REINSTALL ? 'on' : 'off'}, ` +
+            `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${autoReinstall ? 'on' : 'off'}, ` +
                 `cloud=${CLOUD ? CLOUD : 'unchanged (keeping existing config if present)'}`,
         )
         setupStep('stage boot guard', run(
@@ -635,7 +641,7 @@ async function setup(): Promise<void> {
                 [...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], JSON.stringify({ url: CLOUD, token: TOKEN }),
             ))
         }
-        activateSetup(Boolean(CLOUD && TOKEN), AUTO_REINSTALL, stageDir, release)
+        activateSetup(Boolean(CLOUD && TOKEN), autoReinstall, stageDir, release)
     } finally {
         release?.remove()
         const cleanup = ssh(`rm -rf ${stageDir}`)
@@ -703,7 +709,7 @@ if ! LC_ALL=C grep -qF -- '--check-paired-profile' ${deployment}/rmsyncd ||
     echo 'The daemon could not verify the paired profile.' >&2
     exit 1
 fi`
-        activatePairedService(pairedGenerator(STORE_TIMEOUT, deployment), verify, true)
+        activatePairedService(pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT, deployment), verify, true)
         console.log('Paired sync is running. Check Weft and the reMarkable app for delivery.')
     } finally {
         release?.remove()
@@ -712,7 +718,7 @@ fi`
 
 async function restoreWeftOnly(): Promise<void> {
     const { pairedGenerator } = await import('./paired-service')
-    activatePairedService(pairedGenerator(STORE_TIMEOUT), '', false)
+    activatePairedService(pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT), '', false)
     console.log('Weft-only sync is running. The isolated stock library and its recovery files are still on the tablet.')
 }
 
@@ -729,7 +735,7 @@ if [ '${nextMode}' = weft-only ] && ! grep -qxF '# weft-sync-mode=paired' "$gene
     echo 'No paired service is installed.' >&2
     exit 1
 fi
-test -s /usr/lib/systemd/system/weft.service && test -x ${INSTALL_DIR}/rmsyncd
+test -x ${INSTALL_DIR}/rmsyncd
 previous_service=$(systemctl is-active weft.service 2>/dev/null) || :
 case "$previous_service" in
     active|inactive|failed) ;;
@@ -743,6 +749,12 @@ check_stock_mask() {
     test "$(systemctl show -p ActiveState -p MainPID -p ControlPID rm-sync.service | sort)" = "$(printf '%s\\n' ActiveState=inactive ControlPID=0 MainPID=0)"
 }
 check_stock_mask
+active_root=$(/usr/sbin/rootdev --active)
+test -n "$active_root"
+if [ "$active_root" != "$(/usr/sbin/rootdev --next-boot)" ]; then
+    echo 'The next firmware slot is already selected. Finish the firmware transition first.' >&2
+    exit 1
+fi
 ${verifyProfile}
 mount -o remount,rw / 2>/dev/null || true
 mkdir -p /usr/local/lib/systemd/system-generators
@@ -788,7 +800,13 @@ sync
 systemctl daemon-reload
 test "$(systemctl show -p FragmentPath --value rm-sync.service)" = /run/systemd/generator.early/rm-sync.service
 check_stock_mask
-test "$(systemctl show -p FragmentPath --value weft.service)" = '${paired ? '/run/systemd/generator.early/weft.service' : '/usr/lib/systemd/system/weft.service'}'
+weft_unit=$(systemctl show -p FragmentPath --value weft.service)
+${paired ? 'test "$weft_unit" = /run/systemd/generator.early/weft.service' :
+    'test "$weft_unit" = /run/systemd/generator.early/weft.service || test "$weft_unit" = /usr/lib/systemd/system/weft.service'}
+systemctl show -p Requires --value systemd-reboot.service | grep -qw weft-ota-reboot.service
+systemctl show -p After --value systemd-reboot.service | grep -qw weft-ota-reboot.service
+systemctl show -p After --value weft-ota-reboot.service | grep -qw rm-apply-ota.service
+systemctl show -p ExecCondition --value rm-apply-ota.service | grep -q -- '--permit-ota-switch'
 systemctl start weft.service
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if systemctl is-active --quiet weft.service &&
@@ -1037,7 +1055,7 @@ switch (command) {
         break
     default:
         console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
-        console.log('       weft setup --paired-profile FILE --no-auto-reinstall | weft setup --weft-only')
+        console.log('       weft setup --paired-profile FILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)

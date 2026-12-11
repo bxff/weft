@@ -56,14 +56,14 @@ Start with a Weft-only tablet, the two sealed migration archives, a separate sto
 | `stockApproval`, `stockApprovalSha256` | The stock account approval file and its SHA-256 |
 
 ```sh
-weft setup --paired-profile profile.json --no-auto-reinstall
+weft setup --paired-profile profile.json
 ```
 
 Use a local Paper Pro build with the paired broker enabled, or pass `--release` with a signed paired tablet build. The service starts after Xochitl and keeps the stock system unit masked. The broker starts genuine stock sync on the separate working copy. Check delivery in Weft and the reMarkable app after setup.
 
 Run `weft setup --weft-only` to restore the Weft-only service. Both libraries remain on the tablet and stock stays masked. Returning the live library to stock sync requires reconciling the two copies first.
 
-Paired setup covers the active firmware slot. A firmware update can restore the stock system unit on the other slot. The next-slot boot mask is still required for a production rollout.
+During a normal firmware reboot, Weft prepares the stock mask on the next slot and checks it again before rebooting into that slot. If the new stock executable needs a new approval, paired sync stays off and the local library remains available. Firmware recovery and forced reboots bypass the normal update guard.
 
 Moves and renames use the last agreed value of each field. The pass checks both proposed folder trees together and holds moves that would create a cycle or lose their destination. A move carries the parent field, so an independent stroke or rename can survive it.
 

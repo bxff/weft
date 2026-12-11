@@ -122,6 +122,8 @@ impl Profile {
             )
             .into());
         }
+        let stock = Path::new("/usr/bin/rm-sync");
+        self.check_approval()?.verify_stock_binary(stock)?;
         let _editor_writer = editor_startup::writer_lease()?;
         let options = BrokerOptions {
             publish_pages: true,
@@ -139,13 +141,7 @@ impl Profile {
                 self.stock_approval_sha256,
             )?),
         };
-        super::observe(
-            Path::new("/usr/bin/rm-sync"),
-            Path::new(LIVE_ROOT),
-            &self.relay_config,
-            options,
-        )
-        .await
+        super::observe(stock, Path::new(LIVE_ROOT), &self.relay_config, options).await
     }
 }
 
