@@ -839,13 +839,11 @@ const InkControllerContext = createContext<StudioController | null>(null)
 function CanvasPageChrome() {
     const page = useContext(CanvasPageContext)
     const controller = useContext(InkControllerContext)
-    const meta = page?.meta ?? controller?.pageMeta
-    const blank = meta && controller?.hasPageMetadata(meta) && pdfSourcePageIndex(meta) === null &&
-        (!meta.template || meta.template === 'Blank')
+    const blank = !!page && !!controller?.hasBlankInkPage(page.meta)
     return <>
         {page && <PageChrome {...page} />}
-        {controller && blank && (!page?.templatePreview || page.templatePreview === 'Blank') &&
-            <PaperProInk controller={controller} />}
+        {controller && (!page || blank) && (!page?.templatePreview || page.templatePreview === 'Blank') &&
+            <PaperProInk controller={controller} confirmedBlank={blank} />}
         {page && <TabletWidthGuides geo={page.geo} />}
     </>
 }
