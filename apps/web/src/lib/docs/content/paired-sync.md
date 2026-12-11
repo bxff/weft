@@ -11,9 +11,9 @@ You open the notebook in the tablet editor as usual. Weft keeps a second library
 
 If you circle a word in Weft while someone underlines it on another tablet, both marks appear on the same page. Each stroke carries its author and an ID. Weft can recognize both strokes even if the two tablets numbered them alike. Retrying the upload leaves each mark on the page once.
 
-Weft remembers the page it last put on the tablet. A stroke missing from an incoming copy may have been drawn after that copy was opened. Weft keeps the stroke unless the incoming page records an erasure it can match. It also uses native edit records to combine supported changes to typed text and layers.
+The companion remembers the last Weft revision it installed. If reMarkable sync brings in a competing page, the tablet editor can merge it with the current Weft page in a temporary notebook in Trash. Weft saves the editor’s result against the revision it sent. If another tablet or the browser has saved a newer revision in the meantime, the companion retries with that page.
 
-Sometimes reMarkable sync leaves a competing page beside the one it saved. Weft keeps a copy with its images and tries to merge it automatically. If two different marks claim the same identity, or Weft cannot verify a change, the current page stays open and the other version is kept for recovery. If the relay is unavailable, an archived copy can wait on the tablet until it reconnects.
+Weft keeps the versions that went into a conflict, with their images. The editor can combine the changes or keep one version. You can carry on editing the saved page. While the relay is offline, an incoming version can wait on the tablet.
 
 To check for a saved version, open the affected page in Weft and click its cloud sync status. Choose **Download relay draft** to keep a copy. A notebook bundle also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
 

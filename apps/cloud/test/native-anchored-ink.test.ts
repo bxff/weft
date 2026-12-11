@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ANCHOR_TEXT_END, crdtId, createRootText, END_MARKER, insertText, Pen, PenColor, RmDocument, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { encodeOp, encodeSnapshot, idToOpRef } from '@weft/sync-engine'
+import { decodeOp, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, idToOpRef, reconstructRm } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
 import { stagedAnchoredInkCheckpoint } from '../src/native-anchored-ink'
 
@@ -218,6 +218,63 @@ test('a staged anchor edit cannot checkpoint past an unknown live operation', as
     }
 })
 
+test('a browser notification hydrates the exact native checkpoint followed by its outstanding erase', async () => {
+    const previousDevUser = process.env.CLOUD_DEV_USER
+    process.env.CLOUD_DEV_USER = '1'
+    const relay = startCloud({ db: ':memory:', port: 0 })
+    const browser = new HttpTransport({ baseUrl: `http://127.0.0.1:${relay.port}`, getAuthToken: () => `dev:${user}` })
+    try {
+        const { store } = relay
+        const doc = seedNotebook()
+        store.putSnapshot(user, docId, pageId, encodeSnapshot(doc.serialize(), { shapes: [] }))
+        const newStroke = draw(doc, 70, web)
+        const target = idToOpRef(doc, newStroke.itemId)
+        store.appendOps(user, docId, pageId, [encodeOp({ op: 'tombstone', id: target })], web)
+        const head = store.reconstructDevicePage(user, docId, pageId, true)
+        expect(head.unmatchedErases).toEqual([target])
+        const output = Buffer.from(doc.serialize())
+        const token = store.mintDeviceToken(user, 'editor')
+        const connected = Promise.withResolvers<void>()
+        const notified = Promise.withResolvers<string>()
+        browser.subscribe(event => {
+            if (event.type === 'page.changed' && event.doc === docId && event.page === pageId) notified.resolve(event.revision)
+        }, connected.resolve)
+        await connected.promise
+        const send = () => fetch(`http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/rm-editor-result`, {
+            method: 'PUT', body: Buffer.concat([output, output]), headers: {
+                connection: 'close', 'x-device-token': token, 'x-weft-stock-capture-id': hash(output),
+                'x-base-revision': head.revision, 'x-weft-native-base-sha256': hash(head.bytes),
+                'x-weft-native-input-sha256': hash(output), 'x-weft-native-input-length': String(output.length),
+                'x-weft-native-input-base-sha256': hash(head.bytes), 'x-weft-native-input-base-revision': head.revision,
+            },
+        })
+        const response = await send()
+        expect(response.status).toBe(200)
+        const accepted = await response.json()
+        const after = store.reconstructDevicePage(user, docId, pageId, true)
+        expect(await notified.promise).toBe(after.revision)
+        expect(response.headers.get('x-weft-editor-output-sha256')).toBe(hash(output))
+        expect(accepted).toMatchObject({ merged: true, nativeSha256: hash(after.bytes), revision: after.revision })
+        expect(after.unmatchedErases).toEqual([])
+        const checkpoint = await browser.getSnapshot(docId, pageId)
+        const native = decodeSnapshot(checkpoint!.bytes).rm
+        expect(hash(native)).toBe(hash(output))
+        const operations = await browser.opsSince(docId, pageId, checkpoint!.opSeq, checkpoint!.seq)
+        expect(operations.map(row => decodeOp(row.op))).toEqual([{ op: 'tombstone', id: target }])
+        expect(hash(reconstructRm(native, operations.map(row => decodeOp(row.op)), web))).toBe(hash(after.bytes))
+        expect(RmDocument.parse(after.bytes).findLineItem(newStroke.itemId)?.line).toBeNull()
+        const retry = await send()
+        expect(await retry.json()).toEqual(accepted)
+        expect(retry.headers.get('x-weft-editor-output-sha256')).toBe(hash(output))
+        expect(store.reconstructDevicePage(user, docId, pageId, true)).toEqual(after)
+    } finally {
+        browser.close()
+        relay.stop()
+        if (previousDevUser === undefined) delete process.env.CLOUD_DEV_USER
+        else process.env.CLOUD_DEV_USER = previousDevUser
+    }
+})
+
 test.each([0, 2])('a staged anchor edit requires one unambiguous root text on its source (found %s)', (count) => {
     const head = seedNotebook()
     const base = RmDocument.parse(head.serialize())
@@ -228,7 +285,8 @@ test.each([0, 2])('a staged anchor edit requires one unambiguous root text on it
     expect(stagedAnchoredInkCheckpoint(bytes, branch, head.serialize(), [])).toBeNull()
 })
 
-test.each([false, true])('a stale browser erase follows verified native ink after anchoring (erase first: %s)', async (eraseFirst) => {
+test.each(['editor', 'erase-first', 'native-result'])('a stale browser erase follows verified native ink after anchoring (%s)', async (mode) => {
+    const eraseFirst = mode === 'erase-first'
     const directory = mkdtempSync(join(tmpdir(), 'weft-native-move-'))
     const options = { db: join(directory, 'relay.db'), port: 0 }
     let relay = startCloud(options)
@@ -267,8 +325,15 @@ test.each([false, true])('a stale browser erase follows verified native ink afte
             ].map(bytes => Buffer.from(bytes).toString('base64')) }),
         })
         if (eraseFirst) expect((await erase()).status).toBe(200)
-        const accepted = await fetch(api('rm-with-history'), {
-            method: 'PUT', body: Buffer.from(branch.serialize()), headers: {
+        const bytes = Buffer.from(branch.serialize())
+        const exact = mode === 'native-result'
+        const accepted = await fetch(api(exact ? 'rm-editor-result' : 'rm-with-history'), {
+            method: 'PUT', body: exact ? Buffer.concat([bytes, bytes]) : bytes, headers: {
+                ...(exact && {
+                    'x-weft-stock-capture-id': hash(bytes), 'x-weft-native-input-sha256': hash(bytes),
+                    'x-weft-native-input-base-sha256': hash(base.bytes), 'x-weft-native-input-base-revision': base.revision,
+                    'x-weft-native-input-length': String(bytes.length),
+                }),
                 'x-device-token': token, 'x-base-revision': base.revision, 'x-weft-native-base-sha256': hash(base.bytes),
             },
         })

@@ -1,4 +1,4 @@
-import { RmDocument } from "@weft/rm-format";
+import { BlockType, bytesToUuidLE, readBlocks, RmDocument } from "@weft/rm-format";
 import type { OverlayDocument } from "@weft/sync-engine";
 
 type RecoveryPage = {
@@ -31,6 +31,36 @@ const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes)
 export function recoveryImageReferences(bytes: Uint8Array) {
   return [...RmDocument.parse(bytes).tree().walk()]
     .flatMap(([, item]) => item.kind === "image" ? [item.filename] : []);
+}
+
+/** A native checkpoint and its retained inputs can contain placements beneath
+ * detached layers. Their image files must survive a later layer reattachment. */
+export function editorNativeImageFiles(bytes: Uint8Array): string[] | null {
+  const names = new Map<string, string>();
+  const placements = new Set<string>();
+  try {
+    for (const block of readBlocks(bytes, { strictFraming: true })) {
+      if (block.type === "raw" && (block.blockType === BlockType.SceneImageItem || block.blockType === BlockType.SceneImageInfo)) return null;
+      if (block.type === "sceneImageInfo") {
+        for (const { uuid, filename } of block.images) {
+          const previous = names.get(uuid);
+          if (previous !== undefined && previous !== filename.value) return null;
+          names.set(uuid, filename.value);
+        }
+      } else if (block.type === "sceneImageItem" && !block.deletedLength && block.image) {
+        placements.add(bytesToUuidLE(block.image.uuid.value));
+      }
+    }
+    const files = new Set<string>();
+    for (const uuid of placements) {
+      const name = names.get(uuid);
+      if (!name || !assetPattern.test(name)) return null;
+      files.add(name);
+    }
+    return files.size <= 128 ? [...files].sort() : null;
+  } catch {
+    return null;
+  }
 }
 
 function reject(message: string): never { throw new Error(message); }

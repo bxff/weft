@@ -41,8 +41,8 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { recoveryImageReferences, type DuplicateRecovery, type RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { editorNativeImageFiles, recoveryImageReferences, type DuplicateRecovery, type RecoveryImport } from "./recovery-import";
+import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, rootTextStateKey, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
@@ -173,6 +173,12 @@ export class BelowFloorError extends Error {
 export class SharedTabletBaseUnavailable extends Error {}
 /** The same observed native ID now names materially different ink. */
 export class SharedTabletInkConflict extends Error {}
+
+export class EditorNativeHeadChanged extends Error {
+  constructor(readonly revision: string | null, readonly nativeSha256: string | null) {
+    super("Editor native result head changed");
+  }
+}
 
 /** A known checkpoint cannot be read safely. */
 export class CheckpointUnavailableError extends Error {
@@ -340,11 +346,27 @@ function snapshotUsageSize(prefix: "" | "OLD." | "NEW." = ""): string {
     + COALESCE(length(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
 }
 
+interface EditorNativeSource {
+  captureId: string;
+  basisRevision: string;
+  basisSha256: string;
+  inputSha256: string;
+  assetDigests?: ReadonlyMap<string, string>;
+}
+
 interface NativePageProof {
   baseSha256: string | null;
   historyToken?: string;
   stockMerge?: "append" | "scene";
+  editorResult?: {
+    input: Uint8Array; inputAssets: readonly string[]; outputAssets: readonly string[];
+    inputAssetBytes: ReadonlyMap<string, Uint8Array>;
+    directSave: boolean; assetPredecessors?: ReadonlyMap<string, string>;
+    headAssetDigests?: ReadonlyMap<string, string>; outputAssetDigests?: ReadonlyMap<string, string>;
+    basisRevision: string; basisSha256: string; admit: (incoming?: number) => Response | null;
+  };
   captureId?: string;
+  editorLookupCaptureId?: string;
   observedAssets?: string[] | null;
   assetDigests?: ReadonlyMap<string, string>;
   bundleAssets?: readonly { name: string; bytes: Uint8Array }[];
@@ -454,14 +476,22 @@ function decodeFoldableOperation(bytes: Uint8Array): Op {
   throw new UnsupportedEraseFold("cannot fold checkpoint operation");
 }
 
-function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
+function liveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): OpRef[] {
+  if (!refs.length) return [];
   const unresolved = eraseKeys(refs);
+  const live = new Set<string>();
   const authors = doc.authorTable();
-  return doc.blocks.some(block => {
-    if (!("itemId" in block) || !block.itemId || !("deletedLength" in block) || block.deletedLength !== 0) return false;
+  for (const block of doc.blocks) {
+    if (!("itemId" in block) || !block.itemId || !("deletedLength" in block) || block.deletedLength !== 0) continue;
     const author = authors.get(block.itemId.part1)?.toLowerCase();
-    return !!author && unresolved.has(`${author}:${block.itemId.part2}`);
-  });
+    const key = author && `${author}:${block.itemId.part2}`;
+    if (key && unresolved.has(key)) live.add(key);
+  }
+  return refs.filter(ref => isExplicitInkRef(ref) && live.has(`${ref.author.toLowerCase()}:${ref.clock}`));
+}
+
+function hasLiveUnmatchedInk(doc: RmDocument, refs: readonly OpRef[]): boolean {
+  return liveUnmatchedInk(doc, refs).length > 0;
 }
 
 export type RetentionState = "on-tablet" | "fetching" | "ready";
@@ -3003,15 +3033,35 @@ export class CloudStore {
     nativeProof?: NativePageProof,
   ): {
     revision: string; changed: boolean; merged: boolean; nativeSha256?: string;
-    addedAssets?: string[]; invalidatedThumbnail?: boolean;
+    addedAssets?: string[]; invalidatedThumbnail?: boolean; replayed?: boolean; editorOutputSha256?: string;
   } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const historyToken = nativeProof?.historyToken;
       const historyDevice = historyToken ? this.observationDevice(user, historyToken) : null;
-      if (historyToken && !historyDevice) throw new SharedTabletBaseUnavailable();
+      if ((historyToken && !historyDevice) ||
+          (nativeProof?.editorResult && (!historyDevice || !nativeProof.captureId || !sharedTablet))) {
+        throw new SharedTabletBaseUnavailable();
+      }
       if (nativeProof?.stockMerge === "scene" && !nativeProof.captureId && !this.isOpModePage(user, doc, page) &&
           !this.verifiedStockSceneAssets(user, doc, page, nativeProof, false)) {
         throw new SharedTabletBaseUnavailable();
+      }
+      const exact = nativeProof?.editorResult && historyDevice
+        ? this.checkEditorNativeResult(user, doc, page, bytes, baseRevision, historyDevice, nativeProof)
+        : undefined;
+      if (exact?.repeat) return exact.repeat;
+      const lookupCapture = nativeProof?.editorLookupCaptureId ?? nativeProof?.captureId;
+      if (nativeProof?.stockMerge && lookupCapture && historyDevice && nativeProof.baseSha256) {
+        const inputSha256 = sha256hex(bytes);
+        const { repeat } = this.lookupEditorNativeReceipt(user, doc, page, historyDevice, {
+          captureId: lookupCapture, basisRevision: baseRevision, basisSha256: nativeProof.baseSha256, inputSha256,
+          ...(nativeProof.assetDigests && { assetDigests: nativeProof.assetDigests }),
+        });
+        if (repeat) {
+          const current = this.reconstructDevicePage(user, doc, page);
+          const nativeSha256 = sha256hex(current.bytes);
+          return { revision: current.revision, nativeSha256, changed: false, merged: nativeSha256 !== inputSha256 };
+        }
       }
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
@@ -3041,9 +3091,26 @@ export class CloudStore {
         this.seedBase(user, doc, page, blob.bytes);
         promoted = true;
       }
-      const result = nativeProof?.stockMerge === "scene" && historyDevice
-        ? this.mergeStockScene(user, doc, page, bytes, baseRevision, originClient, historyDevice, nativeProof)
-        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+      const result = exact
+        ? this.publishEditorNativeResult(user, doc, page, bytes, originClient, nativeProof!.editorResult!, exact)
+        : nativeProof?.stockMerge === "scene" && historyDevice
+          ? this.mergeStockScene(user, doc, page, bytes, baseRevision, originClient, historyDevice, nativeProof)
+          : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+      if (exact) {
+        if (!result.nativeSha256 || sha256hex(this.reconstructDevicePage(user, doc, page, true).bytes) !== result.nativeSha256) {
+          throw new SharedTabletInkConflict();
+        }
+        const { key, sourceHash, outputSha256, inputSha256 } = exact;
+        result.merged = result.nativeSha256 !== inputSha256;
+        // Editor receipts bind the frozen source and record which rendered
+        // bytes originally won CAS. A retry may render against a newer head.
+        const receipt = JSON.stringify([sourceHash, result.nativeSha256, nativeProof!.editorResult!.inputAssets, outputSha256]);
+        this.requireDatabaseHeadroom(key.length + receipt.length + user.length + doc.length + page.length);
+        this.db.run(`INSERT INTO page_native_branch_receipts
+          (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
+          [user, doc, page, key, receipt, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
+            result.merged ? 1 : 0]);
+      }
       if (historyDevice && result.nativeSha256 && !nativeProof?.captureId) {
         const baseSha256 = nativeProof?.baseSha256;
         const basis = baseSha256 && parseOpMarker(baseRevision) ? { revision: baseRevision, sha256: baseSha256 } : undefined;
@@ -3075,6 +3142,220 @@ export class CloudStore {
       return result;
     });
     return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
+  }
+
+  readEditorNativeReceipt(user: string, doc: string, page: string, token: string, source: EditorNativeSource) {
+    const device = this.observationDevice(user, token);
+    if (!device) return { status: "unauthorized" } as const;
+    const { repeat } = this.lookupEditorNativeReceipt(user, doc, page, device, source);
+    return repeat ? { status: "ok", receipt: repeat } as const : { status: "missing" } as const;
+  }
+
+  private editorNativeSourceHash(source: EditorNativeSource, names: readonly string[]) {
+    const assets = names.map(name => [name, source.assetDigests?.get(name)]);
+    return sha256hex(Buffer.from(JSON.stringify([source.basisRevision, source.basisSha256, source.inputSha256, assets])));
+  }
+
+  private lookupEditorNativeReceipt(user: string, doc: string, page: string, device: string, source: EditorNativeSource) {
+    const key = sha256hex(Buffer.from(JSON.stringify(["editor-native-result-v1", device, source.captureId])));
+    const receipt = this.db.query<{ request_hash: string; op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string]>(
+      "SELECT request_hash, op_seq, snapshot_seq, merged FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
+    ).get(user, doc, page, key);
+    if (!receipt) return { key };
+    const [sourceHash, savedSha, observedAssets, outputSha = savedSha] = JSON.parse(receipt.request_hash) as [string, string, string[], string?];
+    if (sourceHash !== this.editorNativeSourceHash(source, observedAssets)) throw new SharedTabletInkConflict();
+    return { key, repeat: {
+      revision: opMarker(receipt.op_seq, receipt.snapshot_seq), nativeSha256: savedSha, editorOutputSha256: outputSha,
+      merged: receipt.merged !== 0, changed: false, replayed: true, observedAssets,
+    } };
+  }
+
+  private checkEditorNativeResult(
+    user: string, doc: string, page: string, bytes: Uint8Array, headRevision: string, device: string, proof: NativePageProof,
+  ) {
+    const { input, inputAssets, basisRevision, basisSha256, admit } = proof.editorResult!;
+    const inputSha256 = sha256hex(input);
+    const outputSha256 = sha256hex(bytes);
+    const source = {
+      captureId: proof.captureId!, basisRevision, basisSha256, inputSha256,
+      ...(proof.assetDigests && { assetDigests: proof.assetDigests }),
+    };
+    const { key, repeat } = this.lookupEditorNativeReceipt(user, doc, page, device, source);
+    const sourceHash = this.editorNativeSourceHash(source, inputAssets);
+    if (repeat) return { key, sourceHash, inputSha256, outputSha256, repeat };
+    const current = this.isOpModePage(user, doc, page)
+      ? this.reconstructDevicePage(user, doc, page, true) : this.getPage(user, doc, page);
+    const currentSha = current ? sha256hex(current.bytes) : null;
+    if (!current || current.revision !== headRevision || currentSha !== proof.baseSha256) {
+      throw new EditorNativeHeadChanged(current?.revision ?? null, currentSha);
+    }
+    const basis = this.nativeCausalBase(user, doc, page, current, basisRevision, true);
+    if (!basis || sha256hex(basis) !== basisSha256 ||
+        (basisRevision !== headRevision && this.db.query(
+          "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>? AND revert=1 LIMIT 1",
+        ).get(user, doc, page, parseOpMarker(basisRevision)?.snapSeq ?? 0))) {
+      throw new SharedTabletBaseUnavailable();
+    }
+    const { outputAssets, inputAssetBytes, headAssetDigests, outputAssetDigests, assetPredecessors, directSave } = proof.editorResult!;
+    if (directSave && (basisRevision !== headRevision || basisSha256 !== currentSha || inputSha256 !== outputSha256)) {
+      throw new SharedTabletBaseUnavailable();
+    }
+    const known = new Map<string, Uint8Array>();
+    const relayAsset = (name: string) => {
+      const existing = known.get(name);
+      if (existing) return existing;
+      const bytes = this.getAsset(user, doc, page, name);
+      if (bytes) known.set(name, bytes);
+      return bytes;
+    };
+    const headAssets = this.editorNativeHeadAssets(user, doc, page, current.bytes);
+    if ((headAssetDigests?.size ?? 0) !== headAssets.size) throw new SharedTabletBaseUnavailable();
+    for (const [name, bytes] of headAssets) {
+      if (headAssetDigests?.get(name) !== sha256hex(bytes)) throw new SharedTabletBaseUnavailable();
+      known.set(name, bytes);
+    }
+    const incomingAssets = new Map<string, Uint8Array>();
+    for (const name of inputAssets) {
+      const bytes = inputAssetBytes.get(name) ?? relayAsset(name);
+      if (!bytes || sha256hex(bytes) !== proof.assetDigests?.get(name)) throw new SharedTabletBaseUnavailable();
+      incomingAssets.set(name, bytes);
+    }
+    if (outputAssetDigests) {
+      for (const name of outputAssets) {
+        const digest = outputAssetDigests.get(name);
+        if (!digest) throw new SharedTabletBaseUnavailable();
+        const previous = headAssets.get(name);
+        const incoming = incomingAssets.get(name);
+        if ((!previous || sha256hex(previous) !== digest) && (!incoming || sha256hex(incoming) !== digest)) {
+          throw new SharedTabletBaseUnavailable();
+        }
+      }
+    }
+    const writes = new Map<string, { bytes: Uint8Array; expected: string | null }>();
+    for (const name of outputAssets) {
+      const existing = relayAsset(name);
+      const incoming = incomingAssets.get(name);
+      if (!incoming && !headAssets.has(name)) throw new SharedTabletBaseUnavailable();
+      const desired = outputAssetDigests?.get(name) ?? (incoming ? proof.assetDigests?.get(name) : undefined);
+      if (existing) {
+        const liveDigest = sha256hex(existing);
+        if (desired && desired !== liveDigest) {
+          if (!headAssets.has(name) || assetPredecessors?.get(name) !== liveDigest || !inputAssetBytes.has(name) ||
+              !incoming || desired !== sha256hex(incoming)) throw new SharedTabletBaseUnavailable();
+          writes.set(name, { bytes: incoming, expected: liveDigest });
+        }
+      } else if (incoming && desired === sha256hex(incoming)) writes.set(name, { bytes: incoming, expected: null });
+      else throw new SharedTabletBaseUnavailable();
+    }
+    const blocked = admit();
+    if (blocked) throw blocked;
+    return { key, sourceHash, inputSha256, outputSha256, headAssets, incomingAssets, writes };
+  }
+
+  editorNativeHeadAssets(user: string, doc: string, page: string, native: Uint8Array) {
+    const names = editorNativeImageFiles(native);
+    if (!names) throw new SharedTabletBaseUnavailable();
+    const rows = new Map(this.assetCatalogueRows(user, doc, page).map(row => [row.file, row]));
+    const assets = new Map<string, Uint8Array>();
+    for (const name of names) {
+      const row = rows.get(name);
+      const bytes = row && this.getAsset(user, doc, page, name);
+      if (!bytes || (row.etag && row.etag !== sha256hex(bytes))) throw new SharedTabletBaseUnavailable();
+      assets.set(name, bytes);
+    }
+    return assets;
+  }
+
+  private publishEditorNativeResult(user: string, doc: string, page: string, bytes: Uint8Array,
+    client: string, { input, basisRevision, admit, directSave }: NonNullable<NativePageProof["editorResult"]>,
+    { headAssets, incomingAssets, writes }: {
+      headAssets?: ReadonlyMap<string, Uint8Array>; incomingAssets?: ReadonlyMap<string, Uint8Array>;
+      writes?: ReadonlyMap<string, { bytes: Uint8Array; expected: string | null }>;
+    },
+  ) {
+    const head = this.reconstructDevicePage(user, doc, page, true);
+    const overlay = this.overlayAtHead(user, doc, page, true);
+    if (!headAssets || !incomingAssets || !writes) throw new SharedTabletBaseUnavailable();
+    const sameImages = isDeepStrictEqual(headAssets, incomingAssets);
+    // Ordinary witnessed saves already have a predecessor in page history.
+    // Capture separate recovery copies for conflicts or changed image bindings.
+    if (!directSave || !sameImages) {
+      this.retainEditorNativeVersion(user, doc, page, head.revision, head.bytes, overlay, "Previous relay page", headAssets, admit);
+      if (Buffer.compare(input, head.bytes) !== 0 || !sameImages) {
+        this.retainEditorNativeVersion(user, doc, page, basisRevision, input, { shapes: [] }, "Incoming tablet page", incomingAssets, admit);
+      }
+    }
+    for (const [name, { bytes, expected }] of writes) {
+      const saved = this.putAssetConditionally(user, doc, page, name, bytes, expected, admit);
+      if (saved.kind === "blocked") throw saved.response;
+      if (saved.kind !== "accepted") throw new SharedTabletBaseUnavailable();
+    }
+    const editorOutputSha256 = sha256hex(bytes);
+    if (!writes.size && Buffer.compare(bytes, head.bytes) === 0) {
+      return { revision: head.revision, nativeSha256: editorOutputSha256, editorOutputSha256, changed: false, merged: false };
+    }
+
+    // Make the checkpoint visible at a new op cursor without classifying it
+    // as an explicit user restore. Xochitl provides the whole new native scene.
+    const marker = new TextEncoder().encode(JSON.stringify({ op: "native-checkpoint" }));
+    this.insertOps(user, doc, page, [marker], DEVICE_BRIDGE_AUTHOR);
+    const result = RmDocument.parse(bytes);
+    const before = RmDocument.parse(head.bytes);
+    const nowApplicable = new Set(liveUnmatchedInk(result, head.unmatchedErases));
+    this.recordNativeInkMoves(user, doc, page, verifiedAnchoredMoves(before, result), overlay);
+    const lineage = this.checkpointTextLineage(user, doc, page, head.revision);
+    // An alias from the old projection cannot identify newly authored text.
+    const textLineage = lineage && rootTextStateKey(result, lineage) === rootTextStateKey(before, lineage)
+      ? lineage : undefined;
+    this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, this.latestOpSeq(user, doc, page), {
+      textLineage,
+      unmatchedErases: head.unmatchedErases.filter(ref => !nowApplicable.has(ref)),
+    });
+    let nativeSha256 = editorOutputSha256;
+    if (nowApplicable.size) {
+      // The editor never saw these erases. Its complete save remains available
+      // at the checkpoint cursor, and the ordinary erase ops advance the head.
+      const refs = [...nowApplicable];
+      this.appendOps(user, doc, page, refs.map(id => encodeOp({ op: "tombstone", id })), DEVICE_BRIDGE_AUTHOR);
+      const current = this.reconstructDevicePage(user, doc, page, true);
+      if (hasLiveUnmatchedInk(RmDocument.parse(current.bytes), refs)) {
+        throw new UnsupportedEraseFold("native checkpoint cannot apply an outstanding browser erase");
+      }
+      nativeSha256 = sha256hex(current.bytes);
+    }
+    this.recordOpChange(user, doc, page, client);
+    const invalidatedThumbnail = this.db.run("DELETE FROM thumbnails WHERE user_id=? AND doc=? AND page=?", [user, doc, page]).changes > 0;
+    return { revision: this.deviceRevision(user, doc, page), nativeSha256, editorOutputSha256, changed: true, merged: false,
+      addedAssets: [...writes.keys()], invalidatedThumbnail };
+  }
+
+  private retainEditorNativeVersion(user: string, doc: string, page: string, revision: string, native: Uint8Array,
+    overlay: OverlayDocument, title: string, assetBytes: ReadonlyMap<string, Uint8Array>,
+    admit: (incoming?: number) => Response | null,
+  ) {
+    const storeRecovery = (input: { rm: Uint8Array; overlay: OverlayDocument } | { notebook: Uint8Array }) => {
+      const id = this.retainStockObservation(user, doc, page, revision, input, size => {
+        const blocked = admit(size);
+        if (blocked) throw blocked;
+        this.requireDatabaseHeadroom(size);
+      });
+      if (!id) throw new SharedTabletBaseUnavailable();
+    };
+    if (!assetBytes.size) {
+      storeRecovery({ rm: native, overlay });
+      return;
+    }
+    const assets = [...assetBytes].map(([name, bytes]) => ({
+      name, sha256: sha256hex(bytes), base64: Buffer.from(bytes).toString("base64"),
+    }));
+    const id = crypto.randomUUID();
+    const pageId = crypto.randomUUID();
+    const bundle = {
+      version: 1,
+      notebook: { id, type: "notebook", name: title, parent: "", pages: [{ id: pageId, template: "Blank" }] },
+      pages: [{ id: pageId, overlay, nativeBase64: Buffer.from(native).toString("base64"), nativeSha256: sha256hex(native), assets }],
+    };
+    storeRecovery({ notebook: Buffer.from(JSON.stringify(bundle)) });
   }
 
   /** A stock checkpoint identifies what was installed, not what the remote author saw. */
@@ -3668,12 +3949,12 @@ export class CloudStore {
   }
 
   retainStockObservation(
-    user: string, doc: string, page: string, base: string, input: { rm: Uint8Array } | { notebook: Uint8Array },
+    user: string, doc: string, page: string, base: string, input: { rm: Uint8Array; overlay?: OverlayDocument } | { notebook: Uint8Array },
     checkStorage: (bytes: number) => void,
   ) {
     return this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return null;
-      const bytes = "rm" in input ? encodeSnapshot(input.rm, { shapes: [] }) : input.notebook;
+      const bytes = "rm" in input ? encodeSnapshot(input.rm, input.overlay ?? { shapes: [] }) : input.notebook;
       const retained = this.findRetainedSnapshot(user, doc, page, base, bytes);
       if (retained) return retained.id;
       checkStorage(bytes.length);

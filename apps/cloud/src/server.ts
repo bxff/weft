@@ -11,6 +11,7 @@ import {
   UnsupportedEraseFold,
   SharedTabletBaseUnavailable,
   SharedTabletInkConflict,
+  EditorNativeHeadChanged,
   CloudStore,
   NativeBranchConflict,
   snapshotRefusalReason,
@@ -40,7 +41,7 @@ import { accountDeletionConfig, startAccountDeletion } from "./account-deletion"
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
-import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, type RecoveryImport } from "./recovery-import";
+import { editorNativeImageFiles, parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, type RecoveryImport } from "./recovery-import";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -413,6 +414,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (!set) return;
     const data = JSON.stringify(event);
     for (const ws of set) ws.send(data);
+  };
+
+  const emitNativePageChange = (user: string, doc: string, page: string, revision: string, originClientId: string | null) => {
+    emit(user, { type: "page.changed", doc, page, revision, origin: originClientId === null ? "xochitl" : "client", originClientId });
+    emit(user, { type: "ops.appended", doc, page, lastSeq: store.latestOpSeq(user, doc, page) });
   };
 
   // Close every live socket of `userId` whose auth identity matches `pred`:
@@ -960,7 +966,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|rm-editor-result|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -2997,9 +3003,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const base = req.headers.get("x-base-revision");
         const baseSha256 = req.headers.get("x-weft-native-base-sha256");
         const captureId = req.headers.get("x-weft-stock-capture-id");
+        const editorLookupCaptureId = scene && !captureId ? req.headers.get("x-weft-editor-capture-id") : null;
         const digestPattern = /^[0-9a-f]{64}$/;
         if (base === null || (scene && (!base || !baseSha256 || !digestPattern.test(baseSha256) ||
-            (captureId !== null && !digestPattern.test(captureId))))) {
+            (captureId !== null && !digestPattern.test(captureId)) ||
+            (editorLookupCaptureId !== null && !digestPattern.test(editorLookupCaptureId))))) {
           return json({ error: "Missing or invalid stock scene basis" }, 400);
         }
         const body = await readJson(req, MAX_JSON, touchDevice);
@@ -3042,13 +3050,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 baseSha256, historyToken: token, stockMerge: "scene", observedAssets, assetDigests: assets,
                 bundleAssets: captured.assets, admitBundleAsset: growth => storageGuard(user, growth, doc),
                 ...(captureId && { captureId }),
+                ...(editorLookupCaptureId && { editorLookupCaptureId }),
               });
             for (const file of result.addedAssets ?? []) emit(user, { type: "page.asset.changed", doc, page, file });
             if (result.invalidatedThumbnail) emit(user, { type: "page.thumbnail.changed", doc, page });
-            if (result.changed) {
-              emit(user, { type: "page.changed", doc, page, revision: result.revision, origin: "xochitl", originClientId: null });
-              emit(user, { type: "ops.appended", doc, page, lastSeq: store.latestOpSeq(user, doc, page) });
-            }
+            if (result.changed) emitNativePageChange(user, doc, page, result.revision, null);
             return json({ revision: result.revision, merged: result.merged,
               nativeSha256: result.nativeSha256, observedAssets }, 200, proofHeaders);
           } catch (error) {
@@ -3069,6 +3075,161 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (saved instanceof Response) return saved;
         if (!saved) return json({ error: "unauthorized" }, 401);
         return json({ recoveryId: saved, sha256: hash(new TextEncoder().encode(body.text)) }, 200, { "cache-control": "no-store" });
+      }
+
+      if (pageMatch?.[3] === "rm-editor-result") {
+        const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
+        if (!token) return json({ error: "Device credential required" }, 403);
+        const { doc, page } = pageParams(pageMatch);
+        const headers = { ...nativeHistoryHeaders, "x-weft-editor-native-result": "1", "cache-control": "private, no-store" };
+        const basisRevision = req.headers.get("x-weft-native-input-base-revision");
+        const basisSha256 = req.headers.get("x-weft-native-input-base-sha256");
+        const inputSha256 = req.headers.get("x-weft-native-input-sha256");
+        const captureId = req.headers.get("x-weft-stock-capture-id");
+        const digest = (value: string | null): value is string => !!value && /^[0-9a-f]{64}$/.test(value);
+        const revision = (value: string | null): value is string => !!value &&
+          /^(ops:\d+(?:\+\d+)?|[0-9a-f]{64})$/.test(value);
+        const assetDigests = stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS));
+        const source = revision(basisRevision) && digest(basisSha256) && digest(inputSha256) && digest(captureId)
+          ? { basisRevision, basisSha256, inputSha256, captureId, ...(assetDigests && { assetDigests }) }
+          : undefined;
+        const ack = (result: { revision: string; nativeSha256: string; merged: boolean; replayed?: boolean; editorOutputSha256?: string },
+          observedAssets: string[]) => json({
+          revision: result.revision, nativeSha256: result.nativeSha256, merged: result.merged, observedAssets,
+        }, 200, {
+          ...headers, "x-weft-stock-capture-id": source!.captureId, "x-weft-native-sha256": result.nativeSha256,
+          "x-weft-editor-output-sha256": result.editorOutputSha256 ?? result.nativeSha256,
+          ...(result.replayed && { "x-weft-editor-result-replayed": "1" }),
+        });
+        if (req.method === "GET" || req.method === "HEAD") {
+          const excluded = excludedUpload(user, doc);
+          if (excluded) return excluded;
+          if (req.method === "GET" && captureId !== null) {
+            if (!source) return json({ reason: "missing-native-page-basis" }, 428, headers);
+            try {
+              const result = store.readEditorNativeReceipt(user, doc, page, token, source);
+              if (result.status === "unauthorized") return json({ error: "unauthorized" }, 401, headers);
+              if (result.status === "ok") return ack(result.receipt, result.receipt.observedAssets);
+            } catch (error) {
+              if (error instanceof SharedTabletInkConflict) return json({ reason: "ambiguous-tablet-ink" }, 422, headers);
+              throw error;
+            }
+          }
+          const result = store.readNativeHistory(user, doc, page, token);
+          if (result.status === "unauthorized") return json({ error: "unauthorized" }, 401, headers);
+          if (result.status !== "ok" || !result.page) return new Response(null, { status: 404, headers });
+          let assetProof: string;
+          try {
+            const assets = store.editorNativeHeadAssets(user, doc, page, result.page.bytes);
+            assetProof = JSON.stringify(Object.fromEntries([...assets].map(([name, bytes]) => [name, hash(bytes)])));
+            if (Buffer.byteLength(assetProof) > MAX_STOCK_ASSET_DIGESTS_BYTES) {
+              return json({ reason: "missing-tablet-base" }, 422, headers);
+            }
+          } catch (error) {
+            if (error instanceof SharedTabletBaseUnavailable) return json({ reason: "missing-tablet-base" }, 422, headers);
+            throw error;
+          }
+          return new Response(req.method === "HEAD" ? null : result.page.bytes as unknown as BodyInit, {
+            headers: { ...CORS, ...headers, "content-type": "application/octet-stream",
+              "x-rm-revision": result.page.revision, "x-weft-native-sha256": hash(result.page.bytes),
+              "x-weft-editor-head-assets": assetProof },
+          });
+        }
+        if (req.method !== "PUT") return new Response(null, { status: 405, headers });
+        const head = req.headers.get("x-base-revision");
+        const headSha = req.headers.get("x-weft-native-base-sha256");
+        const inputLengthHeader = req.headers.get("x-weft-native-input-length");
+        const inputLength = inputLengthHeader && /^\d+$/.test(inputLengthHeader) ? Number(inputLengthHeader) : 0;
+        if (!revision(head) || !digest(headSha) || !source || inputLength <= 0 || inputLength > MAX_RM) {
+          return json({ reason: "missing-native-page-basis" }, 428, headers);
+        }
+        const outputLengthHeader = req.headers.get("x-weft-native-output-length");
+        const outputLength = outputLengthHeader === null ? undefined : /^\d+$/.test(outputLengthHeader)
+          ? Number(outputLengthHeader) : 0;
+        if (outputLength !== undefined && (outputLength <= 0 || outputLength > MAX_RM)) {
+          return json({ error: "Invalid editor result length" }, 422, headers);
+        }
+        const body = await readBytes(req, 2 * MAX_RM + (outputLength === undefined ? 0 : MAX_JSON), touchDevice);
+        if ("error" in body) return body.error;
+        const input = body.bytes.subarray(0, inputLength);
+        const outputEnd = outputLength === undefined ? body.bytes.length : inputLength + outputLength;
+        const output = body.bytes.subarray(inputLength, outputEnd);
+        const bundleBytes = body.bytes.subarray(outputEnd);
+        if (outputLength !== undefined && (output.length !== outputLength || bundleBytes.length > MAX_JSON)) {
+          return json({ error: "Invalid editor result bundle size" }, 422, headers);
+        }
+        if (!output.length || output.length > MAX_RM || hash(input) !== source.inputSha256) {
+          return json({ error: "Invalid editor result input or output" }, 422, headers);
+        }
+        if (store.userForDeviceToken(token) !== user) return json({ error: "unauthorized" }, 401, headers);
+        const excluded = excludedUpload(user, doc);
+        if (excluded) return excluded;
+        const proofHeaders = { ...headers, "x-weft-stock-capture-id": source.captureId };
+        try {
+          const inputAssets = editorNativeImageFiles(input);
+          const outputAssets = editorNativeImageFiles(output);
+          if (!inputAssets || !outputAssets) return json({ reason: "missing-tablet-base" }, 422, proofHeaders);
+          const observedAssets = [...new Set([...inputAssets, ...outputAssets])].sort();
+          if (observedAssets.length > 128) {
+            return json({ reason: "missing-tablet-base" }, 422, proofHeaders);
+          }
+          let inputAssetBytes = new Map<string, Uint8Array>();
+          if (bundleBytes.length) {
+            try {
+              const bundle = parseRecoveryImport(JSON.parse(new TextDecoder().decode(bundleBytes)));
+              const captured = bundle.pages[0];
+              if (bundle.pages.length !== 1 || !captured || captured.currentNative ||
+                  hash(captured.native) !== source.inputSha256) {
+                return json({ error: "Recovery bundle does not match frozen editor input" }, 422, proofHeaders);
+              }
+              const required = new Set(inputAssets);
+              inputAssetBytes = new Map(captured.assets.filter(asset => required.has(asset.name)).map(asset => [asset.name, asset.bytes]));
+              if (inputAssetBytes.size !== required.size) return json({ error: "Incomplete frozen editor input bundle" }, 422, proofHeaders);
+            } catch {
+              return json({ error: "Invalid frozen editor input bundle" }, 422, proofHeaders);
+            }
+          }
+          const predecessorHeader = req.headers.get("x-weft-editor-asset-predecessors");
+          const assetPredecessors = stockAssetDigests(predecessorHeader);
+          const headAssetHeader = req.headers.get("x-weft-editor-head-assets");
+          const outputAssetHeader = req.headers.get("x-weft-editor-output-asset-digests");
+          const headAssetDigests = stockAssetDigests(headAssetHeader);
+          const outputAssetDigests = stockAssetDigests(outputAssetHeader);
+          if ((predecessorHeader !== null && !assetPredecessors) || (headAssetHeader !== null && !headAssetDigests) || (outputAssetHeader !== null && !outputAssetDigests)) {
+            return json({ reason: "missing-tablet-base" }, 422, proofHeaders);
+          }
+          const result = store.applyDevicePut(user, doc, page, output, head,
+            req.headers.get("x-client-id") ?? "unknown", checkRetainedCheckpointQuota(user), true, {
+              baseSha256: headSha, historyToken: token, captureId: source.captureId, observedAssets,
+              ...(assetDigests && { assetDigests }),
+              editorResult: { input, inputAssets, outputAssets, inputAssetBytes,
+                directSave: req.headers.get("x-weft-editor-direct-save") === "1",
+                ...(assetPredecessors && { assetPredecessors }),
+                ...(headAssetDigests && { headAssetDigests }),
+                ...(outputAssetDigests && { outputAssetDigests }),
+                basisRevision: source.basisRevision, basisSha256: source.basisSha256, admit: incoming => storageGuard(user, incoming ?? 0, doc) },
+            });
+          for (const file of result.addedAssets ?? []) emit(user, { type: "page.asset.changed", doc, page, file });
+          if (result.invalidatedThumbnail) emit(user, { type: "page.thumbnail.changed", doc, page });
+          if (result.changed) emitNativePageChange(user, doc, page, result.revision, null);
+          return ack({ ...result, nativeSha256: result.nativeSha256! }, inputAssets);
+        } catch (error) {
+          if (error instanceof Response) return error;
+          if (error instanceof ImportError) return json({ error: error.message }, 422, proofHeaders);
+          if (error instanceof UnsupportedEraseFold) return json({ reason: "unresolved-checkpoint-fold" }, 422, proofHeaders);
+          if (error instanceof EditorNativeHeadChanged) {
+            return json({ reason: "head-changed", currentRevision: error.revision, nativeSha256: error.nativeSha256 }, 412,
+              { ...proofHeaders, ...(error.revision && error.nativeSha256 && {
+                "x-rm-revision": error.revision, "x-weft-native-sha256": error.nativeSha256,
+              }) });
+          }
+          const refusal = nativeTextConvergence ? snapshotRefusalReason(error) : undefined;
+          if (refusal || error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict) {
+            return json({ reason: refusal ?? (error instanceof SharedTabletBaseUnavailable
+              ? "missing-tablet-base" : "ambiguous-tablet-ink") }, 422, proofHeaders);
+          }
+          throw error;
+        }
       }
 
       if (pageMatch?.[3]) {
@@ -3179,6 +3340,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (sidecar && (!captureId || !/^[0-9a-f]{64}$/.test(captureId))) {
               return json({ error: "Invalid stock capture ID" }, 400);
             }
+            const editorLookupCaptureId = stockObservation && !sidecar ? req.headers.get("x-weft-editor-capture-id") : null;
+            if (editorLookupCaptureId !== null && !/^[0-9a-f]{64}$/.test(editorLookupCaptureId)) {
+              return json({ error: "Invalid editor capture ID" }, 400);
+            }
             const assetDigests = stockObservation ? stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)) : undefined;
             const nativeProof = !uploadBranch && auth.via === "device" &&
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
@@ -3187,6 +3352,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...(stockObservation && {
                   stockMerge: sidecar || req.headers.get("x-weft-native-scene-merge") === "1" ? "scene" as const : "append" as const,
                   ...(captureId && { captureId }),
+                  ...(editorLookupCaptureId && { editorLookupCaptureId }),
                   ...(assetDigests && { assetDigests }),
                 }),
                 ...(historyToken && { historyToken }),
@@ -3279,22 +3445,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 }
                 throw error;
               }
-              if (result.changed) {
-                emit(user, {
-                  type: "page.changed",
-                  doc,
-                  page,
-                  revision: result.revision,
-                  origin: auth.via === "device" ? "xochitl" : "client",
-                  originClientId: auth.via === "device" ? null : client,
-                });
-                emit(user, {
-                  type: "ops.appended",
-                  doc,
-                  page,
-                  lastSeq: store.latestOpSeq(user, doc, page),
-                });
-              }
+              if (result.changed) emitNativePageChange(user, doc, page, result.revision, auth.via === "device" ? null : client);
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.

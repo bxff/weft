@@ -78,7 +78,9 @@ pub(in crate::cloud) fn capture_inventory(
             }
         }
         if !has_remote {
-            return Err(io::Error::other("stock catalogue conflict changed during capture"));
+            return Err(io::Error::other(
+                "stock catalogue conflict changed during capture",
+            ));
         }
         archive_files(recovery, &doc, None, files)?;
     }
@@ -96,6 +98,19 @@ pub(in crate::cloud) fn archive(
     remote: bool,
     assets: &[&str],
 ) -> io::Result<PathBuf> {
+    archive_with_freshness(store, root, doc, page, native, remote, assets)
+        .map(|(archive, _)| archive)
+}
+
+pub(in crate::cloud) fn archive_with_freshness(
+    store: &Store,
+    root: &Path,
+    doc: &str,
+    page: &str,
+    native: bool,
+    remote: bool,
+    assets: &[&str],
+) -> io::Result<(PathBuf, bool)> {
     let invalid = || io::Error::other("invalid stock recovery source");
     if !uuid(doc) || !uuid(page) || assets.iter().any(|name| !valid_asset_filename(name)) {
         return Err(invalid());
@@ -138,7 +153,7 @@ fn archive_files(
     doc: &str,
     page: Option<&str>,
     files: Vec<(String, File, u64)>,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, bool)> {
     let invalid = || io::Error::other("invalid stock recovery source");
     let digests = files
         .iter()
@@ -150,7 +165,9 @@ fn archive_files(
         return Err(invalid());
     }
     let manifest = match page {
-        Some(page) => serde_json::json!({"version": 1, "doc": doc, "page": page, "sha256": digests}),
+        Some(page) => {
+            serde_json::json!({"version": 1, "doc": doc, "page": page, "sha256": digests})
+        }
         None => serde_json::json!({"version": 1, "doc": doc, "sha256": digests}),
     };
     let manifest = serde_json::to_vec(&manifest)?;
@@ -160,7 +177,7 @@ fn archive_files(
     prepare_archive_directory(&root)?;
     let name = sha256_hex(&manifest);
     let destination = root.join(&name);
-    if let Ok(metadata) = destination.symlink_metadata() {
+    let fresh = if let Ok(metadata) = destination.symlink_metadata() {
         if !metadata.is_dir() {
             return Err(invalid());
         }
@@ -177,6 +194,7 @@ fn archive_files(
                 return Err(invalid());
             }
         }
+        false
     } else {
         let bytes = files
             .iter()
@@ -204,7 +222,8 @@ fn archive_files(
                 OsStr::new(&name),
             )
         })?;
-    }
+        true
+    };
     sync_directory(&root)?;
-    Ok(destination)
+    Ok((destination, fresh))
 }

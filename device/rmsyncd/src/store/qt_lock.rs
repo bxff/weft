@@ -18,6 +18,10 @@ pub(crate) struct NotebookLocks {
 
 impl NotebookLocks {
     pub(crate) fn acquire(doc: &str) -> io::Result<Self> {
+        Self::acquire_in(Path::new("/tmp"), doc)
+    }
+
+    pub(super) fn acquire_in(directory: &Path, doc: &str) -> io::Result<Self> {
         if !crate::native_capture::uuid(doc) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -26,8 +30,8 @@ impl NotebookLocks {
         }
         let identity = lock_record()?;
         // Xochitl takes the entry lock before the enumeration lock.
-        let entry = QtLock::acquire(Path::new("/tmp").join(format!("{doc}.lock")), &identity)?;
-        let library = QtLock::acquire(PathBuf::from("/tmp/library-enumeration.lock"), &identity)?;
+        let entry = QtLock::acquire(directory.join(format!("{doc}.lock")), &identity)?;
+        let library = QtLock::acquire(directory.join("library-enumeration.lock"), &identity)?;
         Ok(Self { library, entry })
     }
 
