@@ -11,6 +11,21 @@ export function notebookPageIds(doc: { type?: unknown; pages?: unknown }): strin
   return new Set(ids).size === ids.length ? ids : null;
 }
 
+/** Validate a projected view against the device's own inventory and the
+ * relay's live and retired page IDs. A repeated acknowledgment is harmless. */
+export function projectedNotebookBasis(
+  offer: unknown, observed: string[] | undefined, current: string[], retired: readonly string[],
+): string[] | null {
+  if (!observed || !offer || typeof offer !== "object") return null;
+  const { before, after } = offer as { before?: unknown; after?: unknown };
+  const matches = (ids: unknown) => Array.isArray(ids) && ids.length === observed.length &&
+    ids.every((id, index) => id === observed[index]);
+  if ((!matches(before) && !matches(after)) || !Array.isArray(after) || !after.length ||
+      after.length > 4096 || new Set(after).size !== after.length) return null;
+  const known = new Set([...current, ...retired]);
+  return after.every((id): id is string => typeof id === "string" && known.has(id)) ? after : null;
+}
+
 /** Apply only changes from a tablet's own view. A stale view may delete pages
  * it actually saw and now reports explicitly deleted, not everything it lacks.
  * Keep unseen sibling pages in their current slots during a known-page reorder.

@@ -14,7 +14,7 @@ import { hasStorageHeadroom, isStorageCapacityError, requireStorageHeadroom, Sto
 import { publishBackup, verifyAndSyncBlob } from "./backup";
 import { CAPSULE_BLOB_END, CAPSULE_CHUNK, CAPSULE_HEADER, CAPSULE_ROW, RETENTION_CAPSULE_STORAGE_KEY, capsulePath, readCapsule, writeCapsule,
   type Capsule, type CapsuleFrame } from "./retention-capsule";
-import { mergeNotebookCatalogue, notebookPageIds } from "./notebook-catalogue";
+import { mergeNotebookCatalogue, notebookPageIds, projectedNotebookBasis } from "./notebook-catalogue";
 import { opStorageColumn, opUsageSize, packOp, readStoredOp, storedOpSelect, type OpStorageColumn, type StoredOp } from "./op-storage";
 import { ensureUsageTriggers } from "./usage-triggers";
 import { guardDeletionLedgerStartup, type WitnessSnapshot } from "./offline-restore-ledger";
@@ -5222,7 +5222,8 @@ export class CloudStore {
   commitDeviceInventory(
     user: string, token: string, deviceKey: string, base: string, offeredBase: string | null,
     incomingJson: string, seedRetention: boolean, partial = false,
-  ): { status: "closed" | "revoked" } | { status: "stale" | "committed"; revision: string } {
+  ): { status: "closed" | "revoked" } | { status: "stale"; revision: string }
+    | { status: "committed"; revision: string; acceptedProjections: string[] } {
     return this.db.transaction(() => {
       if (this.isAccountFenced(user)) return { status: "closed" } as const;
       const current = this.deviceInventoryState(user, token);
@@ -5235,7 +5236,8 @@ export class CloudStore {
       const priorIds = seedRetention
         ? new Set<string>(JSON.parse(this.getDocuments(user)).documents.map((doc: { id: string }) => doc.id))
         : null;
-      this.mergeDocumentsLocked(user, incomingJson, deviceKey, partial);
+      const acceptedProjections: string[] = [];
+      this.mergeDocumentsLocked(user, incomingJson, deviceKey, partial, acceptedProjections);
       const report = JSON.parse(incomingJson) as {
         documents?: { id?: unknown; lastOpened?: unknown }[];
         excludedInfo?: { id?: unknown; name?: unknown; type?: unknown; parent?: unknown }[];
@@ -5259,15 +5261,17 @@ export class CloudStore {
         this.reconcileExcludedPresence(user, deviceKey, entries.map(entry => entry.id), partial);
       }
       const revision = this.advanceDeviceInventory(user, token, offeredBase !== null);
-      return { status: "committed", revision } as const;
+      return { status: "committed", revision, acceptedProjections } as const;
     }).immediate();
   }
 
-  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null, partial = false): string {
+  private mergeDocumentsLocked(userId: string, incomingJson: string, deviceKey: string | null,
+    partial = false, acceptedProjections?: string[],
+  ): string {
     type Doc = { id?: unknown; parent?: unknown; lastModified?: unknown; type?: unknown; pages?: unknown } & {
       [k: string]: unknown;
     };
-    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; excludedInfo?: unknown } => {
+    const parseManifest = (json: string): { documents?: unknown; nativeDeletedPages?: unknown; nativeMetadataEchoes?: unknown; nativeMetadataBases?: unknown; nativePageBases?: unknown; excludedInfo?: unknown } => {
       try { return JSON.parse(json) ?? {}; }
       catch { return {}; }
     };
@@ -5292,6 +5296,8 @@ export class CloudStore {
       ? new Map(Object.entries(report.nativeMetadataEchoes)) : new Map<string, unknown>();
     const bases = deviceKey && report.nativeMetadataBases && typeof report.nativeMetadataBases === "object"
       ? new Map(Object.entries(report.nativeMetadataBases)) : new Map<string, unknown>();
+    const pageBases = acceptedProjections && report.nativePageBases && typeof report.nativePageBases === "object"
+      ? new Map(Object.entries(report.nativePageBases)) : new Map<string, unknown>();
     // A returning notebook can have a deliberately absent ordinary manifest.
     const priorExcluded = deviceKey ? new Map(this.db.query<{ doc: string; verified_ancestry: number }, [string, string]>(
       "SELECT doc, verified_ancestry FROM device_excluded_present WHERE user_id=? AND device=?",
@@ -5342,7 +5348,7 @@ export class CloudStore {
       doc.fieldStamps = { ...(doc.fieldStamps as Stamps | undefined), parent: stamp };
       doc.parent = parent;
     };
-    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>): Doc => {
+    const mergeDoc = (id: string, prev: Doc, next: Doc, reported: string[] | null, nativeDeletes: ReadonlySet<string>, observed: string[] | undefined): Doc => {
       // whole-doc winner supplies everything except the per-field registers
       const nextWins = lm(next) >= lm(prev);
       const out: Doc = nextWins ? { ...next } : { ...prev };
@@ -5426,7 +5432,7 @@ export class CloudStore {
           ? notebookPageIds(next)?.filter(pid => !deleted.has(pid)) : undefined;
         const catalogue = requested?.length
           ? requested
-          : mergeNotebookCatalogue(current, reported, priorReports?.get(id)?.pages, deleted, nativeDeletes);
+          : mergeNotebookCatalogue(current, reported, observed, deleted, nativeDeletes);
         const preferred = nextWins ? nextPages : prevPages;
         out.type = "notebook";
         out.pages = catalogue.map(pid => ({ ...(preferred.get(pid) ?? prevPages.get(pid) ?? nextPages.get(pid)) }));
@@ -5493,14 +5499,21 @@ export class CloudStore {
         });
       }
       const prev = merged.get(d.id);
-      const catalogue = deviceKey ? notebookPageIds(d) : null;
+      const prior = priorReports?.get(d.id)?.pages;
+      const projected = pageBases.has(d.id)
+        ? projectedNotebookBasis(pageBases.get(d.id), prior, notebookPageIds(prev ?? {}) ?? [], retired.get(d.id) ?? [])
+        : undefined;
+      // An unrecognized projection cannot make a tablet echo into a reorder.
+      // Acknowledge just the installed order. If a native edit followed the
+      // install, the next inventory can report it against this durable basis.
+      const catalogue = deviceKey && projected !== null ? projected ?? notebookPageIds(d) : null;
+      const observed = projected ?? prior;
       const deletedIds = deletedSidecar.get(d.id);
-      const nativeDeletes = new Set(catalogue && Array.isArray(deletedIds)
+      const nativeDeletes = new Set(catalogue && !projected && Array.isArray(deletedIds)
         ? deletedIds.filter((id): id is string => typeof id === "string" && id !== "")
         : []);
-      const prior = priorReports?.get(d.id)?.pages;
       if (prev) {
-        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes);
+        const result = mergeDoc(d.id, prev, d, catalogue, nativeDeletes, observed);
         if (previouslyExcluded.has(d.id) && !priorExcluded?.get(d.id) && prev.parent !== result.parent) {
           // A sibling's stale location cannot lift an exclusion fence, even
           // when it also reports an unrelated edit with a newer clock.
@@ -5539,7 +5552,11 @@ export class CloudStore {
         // same tablet reports a valid replacement along with its tombstone.
         const committed = new Set(retired.get(d.id));
         const accepted = new Set([...nativeDeletes].filter(id => committed.has(id)));
-        reportedCatalogues.set(d.id, mergeNotebookCatalogue(prior ?? [], catalogue, prior, new Set(), accepted));
+        const reported = mergeNotebookCatalogue(observed ?? [], catalogue, observed, new Set(), accepted);
+        reportedCatalogues.set(d.id, reported);
+        if (projected && reported.length === catalogue.length && reported.every((id, i) => id === catalogue[i])) {
+          acceptedProjections?.push(d.id);
+        }
       } else if (prior) {
         reportedCatalogues.set(d.id, prior);
       }
@@ -5702,6 +5719,18 @@ export class CloudStore {
       pages: row.page_catalogue ? JSON.parse(row.page_catalogue) as string[] : undefined,
       metadata: row.reported_metadata ? JSON.parse(row.reported_metadata) as DeviceMetadataReport : undefined,
     }]));
+  }
+
+  deviceNotebookViews(user: string, device: string) {
+    const reports = this.deviceReports(user, device);
+    const retired = JSON.parse(this.db.query<{ pages: string }, [string]>(
+      "SELECT retired_notebook_pages AS pages FROM documents WHERE user_id=?",
+    ).get(user)?.pages ?? "{}") as Record<string, string[]>;
+    return new Map([...reports].flatMap(([doc, report]) => {
+      if (!report.pages) return [];
+      const dead = new Set(Object.hasOwn(retired, doc) ? retired[doc] : []);
+      return [[doc, { before: report.pages, retired: report.pages.filter(id => dead.has(id)) }]] as const;
+    }));
   }
 
   /** True when ANY device's manifest contains this doc (device-backed). */

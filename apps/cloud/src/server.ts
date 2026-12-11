@@ -1426,6 +1426,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const availability = store.retentionStates(user);
           const key = deviceKeyOf(req);
           const manifest = key ? store.deviceManifest(user, key) : new Set();
+          const pageViews = key && req.headers.get("x-weft-page-catalogue") === "1"
+            ? store.deviceNotebookViews(user, key) : null;
           const parsed = JSON.parse(store.getDocuments(user)) as {
             documents?: Record<string, unknown>[];
           };
@@ -1437,6 +1439,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (Object.hasOwn(availability, id) || excluded.has(id)) {
               delete d.create;
               continue;
+            }
+            if (kind === "notebook" && d.deleted !== true && d.parent !== "trash" && pageViews?.has(id)) {
+              d.nativePageView = pageViews.get(id);
             }
             if (kind === "pdf" && d.create === true && (d.deleted === true || manifest.has(id) ||
                 d.pdfPageMapVerified !== true)) {
@@ -1483,10 +1488,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           headers: { ...headers, "content-encoding": encoding },
         });
       }
-      if (path === "/api/documents" && (req.method === "PUT" || req.method === "PATCH")) {
+      const projectedInventory = path === "/api/documents-with-catalogue";
+      if ((path === "/api/documents" || projectedInventory) && (req.method === "PUT" || req.method === "PATCH")) {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const partial = req.method === "PATCH";
-        if (partial && !token) return json({ error: "Device credential required" }, 403);
+        if ((partial || projectedInventory) && !token) return json({ error: "Device credential required" }, 403);
         const deviceKey = token ? deviceKeyOf(req) : null;
         // Legacy clients omit the base. Bind their authority to the revision
         // present before the body streams so an older inventory cannot use
@@ -1499,11 +1505,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const inventoryHeaders = (revision: string) => ({
           "cache-control": "no-store", "x-weft-inventory-revision": revision,
         });
-        if (inventory && (offeredBase === null ? inventory.requiresBase || partial : offeredBase !== inventory.revision)) {
+        if (inventory && (offeredBase === null ? inventory.requiresBase || partial || projectedInventory : offeredBase !== inventory.revision)) {
           return json({ error: "stale-inventory" }, 409, inventoryHeaders(inventory.revision));
         }
         const body = await readJson(req, MAX_JSON, touchDevice);
         if ("error" in body) return body.error;
+        let acceptedProjections: string[] = [];
         let headers: Record<string, string> = {};
         if (token && deviceKey && inventory) {
           const result = store.commitDeviceInventory(
@@ -1516,11 +1523,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             headers = inventoryHeaders(result.revision);
           }
           if (result.status === "stale") return json({ error: "stale-inventory" }, 409, headers);
+          if (result.status === "committed") acceptedProjections = result.acceptedProjections;
         } else {
           store.mergeDocuments(user, body.text, null);
         }
         emit(user, { type: "doc.list.changed" });
-        return json({ ok: true }, 200, headers);
+        return json({ ok: true, ...(projectedInventory && { acceptedProjections }) }, 200, headers);
       }
 
       if (path === "/api/recovery/duplicate" && req.method === "POST") {

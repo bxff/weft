@@ -351,6 +351,50 @@ test("HTTP: device-token PUT deletes by absence; browser PUT cannot; LWW holds e
   }
 });
 
+test("a delayed page-order acknowledgment does not undo a newer reorder", async () => {
+  const relay = startCloud({ port: 0 });
+  const user = "page-projection";
+  const token = relay.store.mintDeviceToken(user, "tablet");
+  const doc = (order: string[], lastModified: number) => ({
+    id: "book", name: "Notes", type: "notebook", parent: "", lastModified,
+    pages: order.map(id => ({ id })),
+  });
+  const before = ["a", "b", "c"];
+  const after = ["b", "a", "c"];
+  const head = ["a", "c", "b"];
+  const send = (path: string, method: string, body?: unknown, base?: string) => relay.fetch(new Request(
+    `http://localhost/api/${path}`, {
+      method, body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { "x-device-token": token, "x-weft-page-catalogue": "1",
+        ...(base === undefined ? {} : { "x-weft-inventory-base": base }) },
+    },
+  ));
+  try {
+    const seeded = await send("documents", "PUT", { documents: [doc(before, 1)] });
+    const revision = seeded.headers.get("x-weft-inventory-revision")!;
+    relay.store.mergeDocuments(user, JSON.stringify({ documents: [doc(after, 2)] }), null);
+    relay.store.mergeDocuments(user, JSON.stringify({ documents: [doc(head, 3)] }), null);
+    const laterNative = doc(["c", "b", "a", "d"], 4);
+    const report = { documents: [laterNative], nativePageBases: { book: { before, after } } };
+    const publish = (body: unknown, base?: string) => send("documents-with-catalogue", "PUT", body, base);
+    expect((await publish(report)).status).toBe(409);
+    const ack = await publish(report, revision);
+    expect(await ack.json()).toEqual({ ok: true, acceptedProjections: ["book"] });
+    const next = ack.headers.get("x-weft-inventory-revision")!;
+    const replay = await publish(report, next);
+    expect(await replay.json()).toEqual({ ok: true, acceptedProjections: ["book"] });
+    const invalid = await publish({ ...report, nativePageBases: { book: null } }, replay.headers.get("x-weft-inventory-revision")!);
+    expect(await invalid.json()).toEqual({ ok: true, acceptedProjections: [] });
+    const listing = await (await send("documents", "GET")).json();
+    expect(listing.documents[0].pages.map((page: { id: string }) => page.id)).toEqual(head);
+    expect(listing.documents[0].nativePageView).toEqual({ before: after, retired: [] });
+    expect((await send("documents", "PUT", { documents: [laterNative] }, invalid.headers.get("x-weft-inventory-revision")!)).status).toBe(200);
+    expect(JSON.parse(relay.store.getDocuments(user)).documents[0].pages).toEqual(laterNative.pages);
+  } finally {
+    relay.stop(true);
+  }
+});
+
 test("device inventory revisions reject delayed snapshots and recheck authority at commit", async () => {
   const server = startCloud({ port: 0 });
   const account = "inventory-revision";

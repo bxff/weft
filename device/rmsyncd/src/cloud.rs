@@ -15,7 +15,7 @@ use tokio::sync::Notify;
 
 use crate::recovery::{self, AssetDigest, Checkpoint};
 use crate::server::AppState;
-use crate::store::{Store, WriteError};
+use crate::store::{NotebookView, PageProjection, Store, WriteError};
 
 mod asset_install;
 mod pdf_import;
@@ -181,6 +181,12 @@ struct CloudState {
     accepted_inventory_body: Option<(u64, String)>,
     #[serde(skip)]
     partial_inventory: bool,
+    #[serde(skip)]
+    paired_catalogues: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    native_page_projections: HashMap<String, PageProjection>,
+    #[serde(skip)]
+    page_projection_pending: bool,
     #[serde(skip)]
     stock_recovery_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -473,13 +479,14 @@ struct SyncReplica {
     state: AppState,
     config: CloudConfig,
     state_path: PathBuf,
+    paired_catalogues: bool,
     #[cfg(target_os = "linux")]
     stock: Option<(Arc<crate::paired::Peer>, ObservationJournal)>,
 }
 
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
     let replica = SyncReplica {
-        state, config, state_path,
+        state, config, state_path, paired_catalogues: false,
         #[cfg(target_os = "linux")]
         stock: None,
     };
@@ -553,8 +560,8 @@ pub(crate) async fn spawn_paired(
     peer.recovery_held.store(!observations.is_empty(), Ordering::Release);
     stock_state.store = stock_state.store.with_stock_index();
     spawn_replicas(config.clone(), vec![
-        SyncReplica { state: editor_state, config, state_path: editor_path, stock: None },
-        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, stock: Some((peer, observations)) },
+        SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None },
+        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, paired_catalogues: true, stock: Some((peer, observations)) },
     ]);
     Ok(())
 }
@@ -568,7 +575,7 @@ fn spawn_replica(
     partial_inventory: bool,
 ) {
     let SyncReplica {
-        mut state, config, state_path,
+        mut state, config, state_path, paired_catalogues,
         #[cfg(target_os = "linux")]
         stock,
     } = replica;
@@ -593,6 +600,7 @@ fn spawn_replica(
         cloud = reconcile_state_identity(cloud, &identity);
         cloud.inventory_connection = connection_epoch;
         cloud.partial_inventory = partial_inventory;
+        cloud.paired_catalogues = paired_catalogues;
         cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
         #[cfg(target_os = "linux")]
         let stock = stock.map(|(peer, observations)| {
@@ -977,7 +985,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
             crate::store::sync_directory(native_dir)?;
         }
         let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
-        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending {
+        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending || cloud.page_projection_pending {
             crate::store::atomic_write_durable(path, &json)
         } else {
             crate::store::atomic_write(path, &json)
@@ -989,6 +997,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
     }
     cloud.applied_meta_pending = None;
     cloud.inventory_capability_pending = false;
+    cloud.page_projection_pending = false;
     if retire {
         for intents in cloud.asset_install_intents.iter_mut().chain(cloud.page_install_intents.iter_mut()) {
             intents.retire_saved();
@@ -3359,6 +3368,7 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
 enum PullMode {
     Reconcile,
     AfterUpload,
+    Catalogue,
     Recovery(tokio::time::Instant),
 }
 
@@ -3656,7 +3666,7 @@ async fn pull_page_inner(
     let pending_install = page_intents.is_some_and(|intents| {
         intents.proves(&key, &local_rev, last_pushed)
     });
-    if !native_changed && !pending_install {
+    if !native_changed && !pending_install && !matches!(mode, PullMode::Catalogue) {
         cloud.deferred_pages.remove(&key);
         cloud.remember_native(&key, cloud_rev, Some(fetched_rev.clone()));
         if let Some(intents) = cloud.page_install_intents.as_mut() {
@@ -3670,7 +3680,7 @@ async fn pull_page_inner(
     // Push it using the existing causal base and let the relay merge first.
     if !pending_install && has_unpushed_local(&local_rev, last_pushed)
     {
-        if matches!(mode, PullMode::AfterUpload) {
+        if matches!(mode, PullMode::AfterUpload | PullMode::Catalogue) {
             // Both copies stay intact and the caller keeps this change pending.
             // Retrying on the sync scheduler keeps the task stack bounded.
             eprintln!("cloud: {doc}/{page} differs after upload; leaving both copies pending");
@@ -3709,7 +3719,7 @@ async fn pull_page_inner(
         cloud.live_assets_pending = true;
         return false;
     }
-    let result = if pending_install && !native_changed {
+    let result = if !native_changed {
         state.store.certify_pulled_page(doc, page, &local_rev).await
     } else if let Some(intents) = cloud.page_install_intents.as_mut() {
         state.store.write_pulled_page(doc, page, &local_rev, &bytes, || {
@@ -4035,6 +4045,24 @@ async fn push_documents(
     if !metadata_bases.is_empty() {
         body["nativeMetadataBases"] = serde_json::json!(metadata_bases);
     }
+    let mut projections = std::collections::BTreeMap::new();
+    let mut canceled = Vec::new();
+    for doc in &docs {
+        let Some(projection) = cloud.native_page_projections.get(&doc.id) else { continue };
+        match state.store.notebook_projection_installed(projection) {
+            Some(true) => { projections.insert(doc.id.as_str(), serde_json::json!({
+                "before": projection.before, "after": projection.after,
+            })); }
+            Some(false) => canceled.push(doc.id.as_str()),
+            None => { projections.insert(doc.id.as_str(), serde_json::Value::Null); }
+        }
+    }
+    if !settle_notebook_projections(&state.store, state_path, cloud, canceled) {
+        return false;
+    }
+    if !projections.is_empty() {
+        body["nativePageBases"] = serde_json::json!(projections);
+    }
     // Dedup like every sibling pusher: the list only changes on metadata
     // edits, but this ran on EVERY 15s tick — a full doc-tree PUT each time.
     // Hash the serialized body and skip when nothing moved. In-memory only:
@@ -4045,10 +4073,14 @@ async fn push_documents(
         cloud.inventory_connection.load(std::sync::atomic::Ordering::Acquire),
         crate::store::sha256_hex(payload.as_bytes()),
     );
-    if reported_bases.is_empty() && cloud.accepted_inventory_body.as_ref() == Some(&digest) {
+    if reported_bases.is_empty() && projections.is_empty() && cloud.accepted_inventory_body.as_ref() == Some(&digest) {
         return true;
     }
-    let endpoint = format!("{}/api/documents", config.url);
+    let endpoint = if projections.is_empty() {
+        format!("{}/api/documents", config.url)
+    } else {
+        format!("{}/api/documents-with-catalogue", config.url)
+    };
     let inventory = if cloud.partial_inventory { client.patch(endpoint) } else { client.put(endpoint) };
     let mut request = inventory
         .header("x-device-token", &config.token)
@@ -4075,6 +4107,17 @@ async fn push_documents(
             cloud.applied_meta_pending.get_or_insert_with(|| state.store.xochitl_dir.clone());
             save(state_path, cloud);
         }
+        if !projections.is_empty() {
+            if let Ok(response) = reply {
+                if let Ok(ack) = response.json::<serde_json::Value>().await {
+                    if let Some(ids) = ack.get("acceptedProjections").and_then(|value| value.as_array()) {
+                        settle_notebook_projections(&state.store, state_path, cloud,
+                            ids.iter().filter_map(|id| id.as_str())
+                                .filter(|id| projections.get(id).is_some_and(|view| !view.is_null())));
+                    }
+                }
+            }
+        }
     } else if revision_required || reply.as_ref().is_ok_and(|response| {
         matches!(response.status(), reqwest::StatusCode::CONFLICT | reqwest::StatusCode::PRECONDITION_REQUIRED)
     }) {
@@ -4084,6 +4127,24 @@ async fn push_documents(
         cloud.accepted_inventory_body = None;
     }
     ok
+}
+
+fn settle_notebook_projections<'a>(store: &Store, state_path: &PathBuf, cloud: &mut CloudState,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let finished: Vec<_> = ids.into_iter().filter_map(|id| {
+        cloud.native_page_projections.remove_entry(id)
+    }).collect();
+    if finished.is_empty() { return true; }
+    cloud.page_projection_pending = true;
+    if !save(state_path, cloud) {
+        cloud.native_page_projections.extend(finished);
+        return false;
+    }
+    for (_, projection) in &finished {
+        store.remove_notebook_projection(projection);
+    }
+    true
 }
 
 /// GET /api/sync-exclusions -> the raw excluded ids, or None on ANY error —
@@ -4233,6 +4294,103 @@ fn apply_stamped_metadata(
     (meta_changed, content_changed)
 }
 
+async fn project_cloud_page_list(
+    state: &AppState, client: &reqwest::Client, config: &CloudConfig, cloud: &mut CloudState,
+    state_path: &PathBuf, id: &str, document: &serde_json::Value,
+) -> bool {
+    if cloud.sync_window.holds(id) || cloud.exclusions.iter().any(|excluded| excluded == id) {
+        return false;
+    }
+    let Some(view) = document.get("nativePageView").and_then(|value| {
+        NotebookView::deserialize(value).ok()
+    }) else {
+        return false;
+    };
+    let Some(pages) = document.get("pages").and_then(|value| {
+        Vec::<crate::store::PageEntry>::deserialize(value).ok()
+    }) else {
+        return false;
+    };
+    let Some(local) = state.store.notebook_order(id) else { return false };
+    let target: Vec<_> = pages.iter().map(|page| page.id.clone()).collect();
+    if local == target || local != view.before || target.is_empty() {
+        return false;
+    }
+    if cloud.native_page_projections.contains_key(id) {
+        return false;
+    }
+    let retired: Vec<_> = local.iter().filter(|page| !target.contains(page)).collect();
+    if retired.iter().any(|page| !view.retired.contains(page)
+        || !can_project_retirement(&state.store, cloud, id, page))
+    {
+        return false;
+    }
+    // Materialize and verify sidecars first. An unpublished new page must
+    // never show up as an empty page in the private stock library.
+    for page in target.iter().filter(|page| !local.contains(page)) {
+        if !pull_page_inner(state, client, config, cloud, id, page, PullMode::Catalogue).await {
+            return false;
+        }
+    }
+    let actor = crate::store::sha256_hex(format!("weft-page-catalogue|{}", cloud.cloud_identity).as_bytes());
+    let actor = format!("{}-{}-{}-{}-{}", &actor[..8], &actor[8..12], &actor[12..16], &actor[16..20], &actor[20..32]);
+    let mut prepared = false;
+    let applied = state.store.project_notebook_catalogue(id, &view, &pages, &actor, |projection| {
+        prepared = true;
+        cloud.native_page_projections.insert(id.to_owned(), projection);
+        cloud.page_projection_pending = true;
+        if retired.iter().any(|page| !can_project_retirement(&state.store, cloud, id, page)) {
+            return Err(std::io::Error::other("retired page has pending local changes"));
+        }
+        save(state_path, cloud).then_some(()).ok_or_else(|| std::io::Error::other("could not record notebook projection"))
+    });
+    match applied {
+        Ok(durable) => durable,
+        Err(error) => {
+            if prepared {
+                // Errors before the rename cannot have installed this view.
+                settle_notebook_projections(&state.store, state_path, cloud, [id]);
+            }
+            eprintln!("cloud: notebook projection {id} deferred ({error})");
+            false
+        }
+    }
+}
+
+fn can_project_retirement(store: &Store, cloud: &CloudState, doc: &str, page: &str) -> bool {
+    let key = format!("{doc}/{page}");
+    if stock_observation_pending(cloud, &key) || cloud.deferred_pages.contains_key(&key)
+        || cloud.pages_needing_revision_check.contains(&key)
+        || cloud.page_install_intents_unavailable || cloud.asset_install_intents_unavailable
+        || cloud.page_install_intents.as_ref().is_some_and(|intents| intents.is_pending(&key))
+    {
+        return false;
+    }
+    match store.read_page(doc, page) {
+        Some((_, digest)) if cloud.pushed.get(&key) == Some(&digest) => (),
+        None if store.page_path(doc, page).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => (),
+        _ => return false,
+    }
+    let directory = store.xochitl_dir.join(doc).join(page);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.into_iter().all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| crate::store::valid_asset_filename(name)) else { return true };
+        let asset = format!("{key}/{name}");
+        if cloud.asset_install_intents.as_ref().is_some_and(|intents| intents.is_pending(&asset)) {
+            return false;
+        }
+        let Some((path, _)) = linked_live_asset(&entry.path()) else { return false };
+        let Some(bytes) = read_live_asset(&path) else { return false };
+        let digest = crate::store::sha256_hex(&bytes);
+        cloud.asset_digests.get(&asset) == Some(&digest)
+    })
+}
+
 /// Apply cloud doc-list edits (web renames/moves) back to the device metadata.
 /// Per-doc last-writer-wins by lastModified; rename/move only — never creates
 /// or deletes a local doc (delete-by-absence would risk data loss on a partial
@@ -4245,9 +4403,11 @@ async fn pull_documents(
     state_path: &PathBuf,
 ) -> bool {
     let url = format!("{}/api/documents", config.url);
-    let Ok(r) = client
-        .get(&url)
-        .header("x-device-token", &config.token)
+    let mut request = client.get(&url).header("x-device-token", &config.token);
+    if cloud.paired_catalogues {
+        request = request.header("x-weft-page-catalogue", "1");
+    }
+    let Ok(r) = request
         .send()
         .await
     else {
@@ -4323,6 +4483,9 @@ async fn pull_documents(
                 created_any = true;
                 eprintln!("cloud: created {kind} {id} ({name})");
             }
+        }
+        if cloud.paired_catalogues && project_cloud_page_list(state, client, config, cloud, state_path, id, d).await {
+            created_any = true;
         }
         let unstamped = |field: &str| {
             !d.get("fieldStamps")
