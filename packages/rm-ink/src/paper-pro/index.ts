@@ -1,5 +1,6 @@
 export {
   rasterizePaperProInk,
+  progressivePaperProInk,
   retainPaperProInk,
   supportsPaperProInk,
   type NativeCamera,

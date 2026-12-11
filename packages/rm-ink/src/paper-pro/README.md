@@ -29,6 +29,9 @@ retain their tldraw shape records for editing and sync. The controller checks
 that the visible ink can be composited in document order. Templates, PDF
 backdrops, interleaved shapes and unsupported transforms use shape paint.
 
-The worker consumes original stroke records in document order. During zoom
-the editor samples retained ink at the live camera scale. On release it
-publishes a fresh raster at the screen's device pixel ratio.
+The worker consumes original stroke records in document order. For ink-only paint it
+also prepares a bounded page-space overview on the worker. Pan and zoom move
+the last detailed raster together with the surrounding overview. A held pinch
+can sample retained detail at the new scale. On release the worker refines the
+visible viewport at the screen's device pixel ratio. Overview generation yields
+between strokes so a new viewport can take priority.
