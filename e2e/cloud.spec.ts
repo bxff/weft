@@ -288,9 +288,17 @@ test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     await expect(page.getByTestId('sync-status')).toHaveText('synced', {
         timeout: 30_000,
     })
-    await expect
-        .poll(async () => page.locator('.tl-shape').count(), { timeout: 30_000 })
-        .toBeGreaterThan(50) // ink came from the cloud store fixture
+    // Dense pages keep every imported stroke in the editor and paint on one canvas.
+    await expect.poll(() => page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor?: import('tldraw').Editor }).__weftEditor
+        return editor?.getCurrentPageShapes().filter(shape => shape.type === 'draw' && shape.meta.rmPointData).length ?? 0
+    })).toBeGreaterThan(50)
+    const ink = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+    await expect(ink).toBeVisible()
+    expect(await ink.evaluate((canvas: HTMLCanvasElement) => {
+        const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
+        return pixels.some((alpha, i) => i % 4 === 3 && alpha > 0 && pixels[i - 3]! < 240)
+    })).toBe(true)
 
     await page.keyboard.press('d')
     const canvas = page.locator('.tl-canvas')
