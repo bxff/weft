@@ -1245,6 +1245,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 }, 2000)
                 stopCamera = restorePageCamera(editor, relay, docId, pageId,
                     () => pageWidthCamera(editor, g, 0.6))
+                controller.initialCameraReady.set(true)
                 // fresh page = fresh undo stack: never undo across a page
                 // switch or undo the initial render into an empty page.
                 editor.clearHistory()
