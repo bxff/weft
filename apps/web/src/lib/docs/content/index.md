@@ -25,7 +25,9 @@ Weft supports Paper Pro. Support for reMarkable 1 and 2 is experimental.
 
 ### Can I still sync to reMarkable Cloud?
 
-You can keep Connect. While Weft is installed, reMarkable Cloud sync is paused, so new edits won’t appear in the reMarkable desktop or mobile app. To resume that sync, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+You can keep Connect. The standard Weft install pauses reMarkable Cloud sync. To resume it after a standard install, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+
+[Paired sync](https://github.com/bxff/weft/blob/main/docs/paired-sync.md) is an opt-in setup for Paper Pro that syncs with both Weft and reMarkable Cloud.
 
 ### Where are my notebooks stored?
 

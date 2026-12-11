@@ -15,6 +15,10 @@ description: Check a save, recover a draft, or download your notes.
 
 Open **History** and select the version you want. Restoring it adds a new entry to the page’s history. Clearing history permanently removes older restore points.
 
+## Recover a reMarkable edit
+
+With [paired sync](https://github.com/bxff/weft/blob/main/docs/paired-sync.md#when-edits-conflict), a conflicting reMarkable edit can appear as a saved draft when you open the affected page. Choose **Download relay draft** to keep a copy. If **Restore as notebook** is available, it saves a separate notebook in **My files**.
+
 ## Download your notes
 
 - **One page.** Choose **Download .rm (reMarkable)** in the editor menu. Linked images are stored separately.
