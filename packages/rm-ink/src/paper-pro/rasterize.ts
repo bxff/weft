@@ -131,6 +131,11 @@ export function rasterizePaperProInk(
   return compositePaperProInk(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, region);
 }
 
+/** Advance one ordered stroke at a time so background rendering can yield to a viewport request. */
+export function progressivePaperProInk(strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray) {
+  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing);
+}
+
 type RetainedLayer = { layer: RasterLayer; bounds: NativeRasterRegion };
 
 // Retain at most one camera's spans in the editor. Span generation can cost
@@ -176,6 +181,18 @@ export function retainPaperProInk(strokes: readonly NativeStroke[], camera: Nati
 }
 
 function compositePaperProInk(
+  source: Iterable<RasterLayer>,
+  camera: NativeCamera,
+  backing?: Uint8ClampedArray,
+  region?: NativeRasterRegion,
+) {
+  const passes = compositePasses(source, camera, backing, region);
+  let pass = passes.next();
+  while (!pass.done) pass = passes.next();
+  return pass.value;
+}
+
+function* compositePasses(
   source: Iterable<RasterLayer>,
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
@@ -325,6 +342,7 @@ function compositePaperProInk(
         i += 4;
       }
     }
+    yield;
   }
   return data;
 }

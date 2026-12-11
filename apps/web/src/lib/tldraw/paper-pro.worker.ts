@@ -1,13 +1,13 @@
-import { rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { progressivePaperProInk, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
 import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
 import type { NativeNotesRaster } from './native-font-profile'
 
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
-type Scene = { foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
+type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; retain?: { baseId?: number } }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; retain?: { baseId?: number } }
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
@@ -197,8 +197,65 @@ function postPixels({ id }: { id: number }, pixels: Uint8ClampedArray,
         workerAt: performance.timeOrigin + started, timing }, { transfer: [pixels.buffer] })
 }
 
+function presentOnSheet(pixels: Uint8ClampedArray) {
+    // White is the neutral backing on an eligible blank sheet.
+    const rgba = new Uint32Array(pixels.buffer)
+    if (foreground === undefined) {
+        for (let i = 0; i < rgba.length; i++) if (rgba[i] === 0xffffffff) rgba[i] = 0
+    } else {
+        // Black on white stores inverse coverage in each channel. Keep that
+        // coverage as alpha so the SDK can paint the text underneath it.
+        const r = foreground >>> 16, g = (foreground >>> 8) & 255, b = foreground & 255
+        for (let i = 0; i < pixels.length; i += 4) {
+            const alpha = 255 - pixels[i]!
+            pixels[i] = r
+            pixels[i + 1] = g
+            pixels[i + 2] = b
+            pixels[i + 3] = alpha
+        }
+    }
+}
+
+// Keep complete page-space coverage while the exact viewport is being refined.
+// Bound both the longest texture edge and total bytes, including unusually tall pages.
+async function postOverview(revision: number) {
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
+    for (const stroke of scene) {
+        left = Math.min(left, stroke.left)
+        top = Math.min(top, stroke.top)
+        right = Math.max(right, stroke.right)
+        bottom = Math.max(bottom, stroke.bottom)
+    }
+    const w = right - left, h = bottom - top
+    if (!(w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h))) return
+    const scale = Math.min(1, 4094 / Math.max(w, h), Math.sqrt(2_000_000 / (w * h)))
+    const x = -Math.floor(left * scale), y = -Math.floor(top * scale)
+    const camera = {width: Math.ceil(right * scale) + x, height: Math.ceil(bottom * scale) + y, scale, x, y}
+    const source = scene
+    const image = new ImageData(camera.width, camera.height)
+    image.data.fill(255)
+    const passes = progressivePaperProInk(source, camera, image.data)
+    let deadline = performance.now() + 8
+    let pass = passes.next()
+    while (!pass.done) {
+        if (performance.now() >= deadline) {
+            await new Promise(resolve => setTimeout(resolve, 0))
+            if (source !== scene) return
+            deadline = performance.now() + 8
+        }
+        pass = passes.next()
+    }
+    presentOnSheet(image.data)
+    const bitmap = await createImageBitmap(image)
+    if (source !== scene) bitmap.close()
+    else self.postMessage({ overview: revision, camera, bitmap }, { transfer: [bitmap] })
+}
+
+let overviewRevision: number | undefined
+
 async function onInkRequest(data: RasterRequest) {
     if ('order' in data) {
+        overviewRevision = data.order.length && !data.notes ? data.revision : undefined
         foreground = data.foreground
         notes = data.notes
         for (const { id, stroke } of data.insert) lines.set(id, unpack(stroke))
@@ -258,26 +315,24 @@ async function onInkRequest(data: RasterRequest) {
         }
         noteBase = undefined
         retainedInk = undefined
-        const pixels = rasterizePaperProInk(visible, camera)
-        // White is the neutral backing on an eligible blank sheet.
-        const rgba = new Uint32Array(pixels.buffer)
-        if (foreground === undefined) {
-            for (let i = 0; i < rgba.length; i++) if (rgba[i] === 0xffffffff) rgba[i] = 0
-        } else {
-            // Black on white stores inverse coverage in each channel. Keep that
-            // coverage as alpha so the SDK can paint the text underneath it.
-            const r = foreground >>> 16, g = (foreground >>> 8) & 255, b = foreground & 255
-            for (let i = 0; i < pixels.length; i += 4) {
-                const alpha = 255 - pixels[i]!
-                pixels[i] = r
-                pixels[i + 1] = g
-                pixels[i + 2] = b
-                pixels[i + 3] = alpha
-            }
+        if (data.skipEmpty && !visible.length) {
+            self.postMessage({ id, empty: true })
+            return
         }
+        const pixels = rasterizePaperProInk(visible, camera)
+        presentOnSheet(pixels)
         postPixels(data, pixels)
     } catch (error) {
         self.postMessage({ id, error: String(error) })
+    } finally {
+        if (overviewRevision !== undefined) {
+            const revision = overviewRevision
+            overviewRevision = undefined
+            void postOverview(revision).catch(error => {
+                // Overview failure must leave the ordered detail queue usable.
+                console.warn('Could not prepare ink overview', error)
+            })
+        }
     }
 }
 
