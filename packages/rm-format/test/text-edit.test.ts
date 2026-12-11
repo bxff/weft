@@ -55,6 +55,29 @@ test('insert after a specific char lands mid-text and survives roundtrip', () =>
     expect(textOf(roundtrip(doc))).toBe('AXB')
 })
 
+test('editing independent copied runs preserves their wire-order text', () => {
+    const doc = RmDocument.empty(WEB)
+    createRootText(doc)
+    const first = insertText(doc, null, 'AB', { authorUuid: WEB })
+    const second = insertText(doc, null, 'CD', { authorUuid: TABLET })
+    const block = doc.rootTextBlock!
+    block.textItems[1]!.leftId = crdtId(0, 0)
+    block.textItems[1]!.rightId = crdtId(0, 0)
+
+    const bytes = doc.serialize()
+    const copied = RmDocument.parse(bytes)
+    expect(copied.serialize()).toEqual(bytes)
+    expect(textOf(copied)).toBe('ABCD')
+    insertText(copied, crdtId(first.part1, first.part2 + 1), 'X', { authorUuid: WEB })
+    expect(textOf(roundtrip(copied))).toBe('ABXCD')
+    deleteText(copied, [second])
+    expect(textOf(roundtrip(copied))).toBe('ABXD')
+
+    const deletedFirstRoot = RmDocument.parse(bytes)
+    deleteText(deletedFirstRoot, [first])
+    expect(textOf(roundtrip(deletedFirstRoot))).toBe('BCD')
+})
+
 test('delete tombstones (ids preserved for anchors), splits runs correctly', () => {
     const doc = RmDocument.empty(WEB)
     createRootText(doc)
@@ -205,7 +228,7 @@ describe('inline format codes (bold/italic)', () => {
         ])
     })
 
-    test('default writer normalizes a requested bold+italic overlap to italic', () => {
+    test('default writer preserves a requested bold and italic overlap', () => {
         const doc = RmDocument.empty(WEB)
         createRootText(doc)
         insertText(doc, null, 'mixed both mixed', { authorUuid: WEB })
@@ -214,11 +237,11 @@ describe('inline format codes (bold/italic)', () => {
         expect(spansOf(back)).toEqual([
             [
                 { text: 'mixed ', bold: false, italic: false },
-                { text: 'both', bold: false, italic: true },
+                { text: 'both', bold: true, italic: true },
                 { text: ' mixed', bold: false, italic: false },
             ],
         ])
-        // idempotent under the same conflicted target
+        // Reapplying the same target keeps the existing ranges.
         const again = planFormatEdits(back.tree().rootText!, T('mixed both mixed', '......xxxx......'))!
         expect(again.deleteIds).toHaveLength(0)
         expect(again.inserts).toHaveLength(0)
@@ -235,10 +258,10 @@ describe('inline format codes (bold/italic)', () => {
         setParagraphStyle(doc, id(10), 10, author) // native numbered list
 
         // Construct the native wire codes directly, not through planFormatEdits:
-        // the current compatibility writer does not author overlapping marks.
+        // each range has consecutive marker clocks.
         insertFormatCode(doc, id(5), 1, author)
-        insertFormatCode(doc, id(6), 3, author)
         insertFormatCode(doc, id(7), 2, author)
+        insertFormatCode(doc, id(6), 3, author)
         insertFormatCode(doc, id(8), 4, author)
 
         const layer = doc.blocks.find((b) => b.type === 'treeNode' && crdtIdKey(b.nodeId) === crdtIdKey(doc.defaultLayerId()!))

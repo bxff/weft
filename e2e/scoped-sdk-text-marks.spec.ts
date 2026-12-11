@@ -232,7 +232,7 @@ test('the native column keeps tablet-compatible marks across shortcuts and paste
     await expect(column.locator('strong')).toHaveText('Test')
     await page.keyboard.press(`${modifier}+i`)
     await expect(column.locator('em')).toHaveText('Test')
-    await expect(column.locator('strong')).toHaveCount(0)
+    await expect(column.locator('strong em, em strong')).toHaveText('Test')
     await expect(page.getByTestId('rich-text.code')).toHaveCount(0)
 
     await page.evaluate(() => {
@@ -253,7 +253,7 @@ test('the native column keeps tablet-compatible marks across shortcuts and paste
     })
     await expect(column).toHaveText('Testplain bold')
     await expect(column.locator('u, s, code, a')).toHaveCount(0)
-    await expect(column.locator('strong')).toHaveText('bold')
+    await expect(column.locator('strong')).toHaveText(['Test', 'bold'])
     await page.evaluate(() => {
         const editor = window.__weftEditor.getRichTextEditor()!
         editor.commands.setTextSelection({ from: 5, to: 10 })
@@ -293,7 +293,7 @@ test('the native column keeps tablet-compatible marks across shortcuts and paste
         })
         .toEqual([
             [
-                ['Testhttps://example.com/', false, true],
+                ['Testhttps://example.com/', true, true],
                 [' ', false, false],
                 ['bold', true, false],
             ],
@@ -312,7 +312,7 @@ test('the native column keeps tablet-compatible marks across shortcuts and paste
         .toBe(true)
 })
 
-test('native HTML paste preserves mark precedence and break spacing', async ({
+test('native HTML paste preserves nested marks and break spacing', async ({
     page,
     context,
     baseURL,
@@ -347,8 +347,7 @@ test('native HTML paste preserves mark precedence and break spacing', async ({
         )
     })
     const paragraphs = column.locator('p')
-    await expect(paragraphs.nth(0).locator('em')).toHaveText('italic')
-    await expect(paragraphs.nth(0).locator('strong')).toHaveText('bold')
+    await expect(paragraphs.nth(0).locator('strong em, em strong')).toHaveText(['italic', 'bold'])
     expect(await paragraphs.nth(1).locator('strong').allTextContents()).toEqual(['one two'])
     expect(await paragraphs.nth(2).textContent()).toBe('last')
 })
@@ -398,14 +397,8 @@ for (const shape of ['device-text', 'text'] as const) {
             })
             await page.keyboard.press(`${modifier}+${key}`)
             await page.keyboard.type(typed)
-            if (shape === 'device-text') {
-                expect(await editable.locator(mark).textContent()).toBe(typed)
-                await expect(editable.locator(opposingMark)).toHaveCount(0)
-            } else {
-                await expect(
-                    editable.locator(`${mark} ${opposingMark}, ${opposingMark} ${mark}`),
-                ).toHaveText(typed.replaceAll('*', '').trim())
-            }
+            await expect(editable.locator(`${mark} ${opposingMark}, ${opposingMark} ${mark}`))
+                .toHaveText(typed.replaceAll('*', '').trim())
         }
     })
 }

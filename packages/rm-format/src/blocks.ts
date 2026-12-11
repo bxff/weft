@@ -11,7 +11,7 @@
  * bytes inside the value subblock).
  */
 
-import { type CrdtId, type LwwValue, crdtId, crdtIdKey } from './crdt-id.js'
+import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER } from './crdt-id.js'
 import { TagType } from './bytes.js'
 import { TaggedBlockReader, TaggedBlockWriter } from './tagged-block.js'
 import { type CrdtSequenceItem, CrdtSequence } from './crdt-sequence.js'
@@ -166,6 +166,8 @@ export interface RootTextBlock extends BlockBase {
     blockId: CrdtId
     text: Text
     textItems: TextItem[]
+    /** A stored root list already in display order. Raw origins remain available for serialization. */
+    storedTextOrder?: true
     /** The original width fallback and optional timestamped width extension. */
     widthData?: {
         legacy: number
@@ -222,9 +224,43 @@ export type RmBlock =
 // Reading
 // ============================================================
 
+/** A fresh native reader integrates chronological operations. A clock inversion
+ * identifies a materialized snapshot whose list already carries display order. */
+export function usesStoredTextOrder(items: readonly TextItem[], authors: ReadonlyMap<number, string>): boolean {
+    for (let i = 1; i < items.length; i++) {
+        const prev = items[i - 1]!.itemId
+        const next = items[i]!.itemId
+        if (next.part2 !== prev.part2) {
+            if (next.part2 < prev.part2) return true
+        } else if (next.part1 !== prev.part1) {
+            const zero = '00000000-0000-0000-0000-000000000000'
+            const a = uuidToBytesLE(authors.get(next.part1) ?? zero)
+            const b = uuidToBytesLE(authors.get(prev.part1) ?? zero)
+            const offset = a.findIndex((byte, index) => byte !== b[index])
+            if (offset >= 0 && a[offset]! < b[offset]!) return true
+        }
+    }
+    return false
+}
+
+/** Construct the display sequence without rewriting saved origins or payloads. */
+export function storedTextSequence(items: readonly TextItem[]): CrdtSequence<string | number> {
+    let tail = END_MARKER
+    const sequence = new CrdtSequence<string | number>()
+    for (const item of items) {
+        const count = item.deletedLength || (typeof item.value === 'string'
+            ? [...item.value].length : Number(typeof item.value === 'number'))
+        if (!count) continue
+        sequence.merge({ ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' })
+        tail = crdtId(item.itemId.part1, item.itemId.part2 + count - 1)
+    }
+    return sequence
+}
+
 export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = false } = {}): Generator<RmBlock> {
     const reader = new TaggedBlockReader(data)
     reader.readHeader()
+    const authors = new Map<number, string>()
     for (;;) {
         const trailingBytes = strictFraming && reader.data.remaining() > 0
         const header = reader.readBlockHeader()
@@ -251,6 +287,12 @@ export function* readBlocks(data: ArrayBuffer | Uint8Array, { strictFraming = fa
                 data: raw,
                 parseError: String(e),
             }
+        }
+        if (block.type === 'authorIds') {
+            for (const [slot, uuid] of block.authors) authors.set(slot, uuid)
+        } else if (block.type === 'rootText' && usesStoredTextOrder(block.textItems, authors)) {
+            block.storedTextOrder = true
+            block.text.items = storedTextSequence(block.textItems)
         }
         yield block
     }

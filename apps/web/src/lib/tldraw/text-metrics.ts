@@ -34,10 +34,10 @@ export const MARKER_BASELINE_DROP_INK = 0.40625
 
 /** additive paragraph-step model: step(prev,cur) = STEP_D[prev] + STEP_A[cur],
  *  keyed by em, gauged A(32)=0. */
-const STEP_D: Record<number, number> = { 32: 69.546875, 64: 70.390625, 36: 63.296875, 46: 66.046875 }
+const STEP_D: Record<number, number> = { 32: 69.546875, 64: 70.40625, 36: 63.296875, 46: 66.046875 }
 const STEP_A: Record<number, number> = { 32: 0, 64: 93.609375, 36: 19.703125, 46: 44.953125 }
 /** first-line baseline from the column top. */
-const FIRST_BASELINE: Record<number, number> = { 32: 33.59375, 64: 63.203125, 36: 37.296875, 46: 46.546875 }
+const FIRST_BASELINE: Record<number, number> = { 32: 33.59375, 64: 63.1875, 36: 37.296875, 46: 46.546875 }
 
 export function paraStepInk(prevEm: number, curEm: number): number {
     return (STEP_D[prevEm] ?? STEP_D[32]!) + (STEP_A[curEm] ?? STEP_A[32]!)
@@ -208,25 +208,25 @@ export function nativeTextFontSpecs(paragraphs: TextParagraph[]): Set<string> {
         if (metrics.marker) specs.add(`400 10px ${family}`)
         for (const span of paragraph.spans) {
             if (!span.text.trim()) continue
-            const italic = span.italic && !span.bold ? 'italic ' : ''
-            const weight = span.bold && !span.italic ? 700 : metrics.css.fontWeight ?? 400
+            const italic = span.italic ? 'italic ' : ''
+            const weight = span.bold ? 700 : metrics.css.fontWeight ?? 400
             specs.add(`${italic}${weight} 10px ${family}`)
         }
     }
     return specs
 }
 
-/** static-table key for an inline span within a style. The device drops
- *  overlapping bold+italic and renders plain; mirror that. (The write path
- *  sanitizes overlaps to italic-only, so both flags here means a
- *  device-authored crossing.) */
 function spanFontKey(m: StyleMetrics, span?: SpanStyle): string {
-    if (!span || (!span.bold && !span.italic) || (span.bold && span.italic)) return m.fontKey
+    if (!span || (!span.bold && !span.italic)) return m.fontKey
     if (m.fontKey === 'sansRegular' || m.fontKey === 'sansMedium') {
-        return span.italic ? 'sansItalic' : 'sansBold'
+        return span.italic ? (span.bold ? 'sansBoldItalic' : 'sansItalic') : 'sansBold'
     }
-    if (m.fontKey === 'serifSmall' && span.bold) return 'serifSmallBold'
-    return m.fontKey // serif italics keep regular metrics
+    if (m.fontKey === 'serifSmall') {
+        const italicKey = span.bold ? 'serifSmallBoldItalic' : 'serifSmallItalic'
+        if (span.italic && nativeFontProfile?.staticAdvances[italicKey]) return italicKey
+        if (span.bold) return 'serifSmallBold'
+    }
+    return m.fontKey
 }
 
 const PROFILE_ADVANCE_TABLE: Record<number, string> = {
@@ -240,13 +240,12 @@ export function glyphAdvanceInk(
     span?: SpanStyle,
     measure?: MeasureFn,
 ): number {
-    const both = span?.bold && span?.italic
-    const italic = span?.italic && !both
-    const bold = span?.bold && !both
+    const italic = span?.italic
+    const bold = span?.bold
     const font = spanFontKey(m, span)
     if (nativeFontProfile) {
         const key = !bold && !italic ? PROFILE_ADVANCE_TABLE[m.emInk]
-            : m.emInk === 32 ? italic ? 'ital32' : 'bold32' : undefined
+            : m.emInk === 32 && !(bold && italic) ? italic ? 'ital32' : 'bold32' : undefined
         const hinted = key === undefined ? undefined : nativeFontProfile.advances[key]?.[ch]
         const advance = hinted ?? nativeFontProfile.staticAdvances[font]?.[ch]
         if (advance !== undefined) return advance * m.emInk

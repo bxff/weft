@@ -33,6 +33,19 @@ test('only stages complete, hash-pinned font data', () => {
         })
         expect(existsSync(join(dir,'apps/web/static/fonts/native-profile'))).toBe(false)
         expect(readFileSync(join(dir,'apps/web/src/native-font-profile.generated.css'),'utf8')).not.toContain('@font-face')
+        const italicFonts = { ...fonts, 'serif-italic': fonts.italic, 'serif-bold-italic': fonts['bold-italic'] }
+        const italicProfile = { ...data, fonts: italicFonts, staticAdvances: {
+            ...data.staticAdvances, serifSmallItalic: { W: .9 }, serifSmallBoldItalic: { W: 1 },
+        } }
+        expect(stage(encode({ ...data, fonts: italicFonts })).exitCode).not.toBe(0)
+        expect(stage(encode({ ...italicProfile, fonts: { ...fonts, 'serif-italic': fonts.italic } })).exitCode).not.toBe(0)
+        expect(stage(encode(italicProfile), undefined, '--geometry-only').exitCode).toBe(0)
+        expect(JSON.parse(readFileSync(manifest, 'utf8')).staticAdvances.serifSmallBoldItalic.W).toBe(1)
+        expect(existsSync(join(dir, 'apps/web/static/fonts/native-profile'))).toBe(false)
+        expect(stage(encode(italicProfile)).exitCode).toBe(0)
+        const stylesheet = readFileSync(join(dir, 'apps/web/src/native-font-profile.generated.css'), 'utf8')
+        expect(stylesheet).toMatch(/font-style: italic; font-weight: 700;[^}]*serif-bold-italic\.ttf/)
+        expect(stylesheet).toMatch(/font-style: italic; font-weight: 400;[^}]*serif-italic\.ttf/)
         expect(stage(encode(data)).exitCode).toBe(0)
         expect(JSON.parse(readFileSync(manifest,'utf8')).kerning.sansRegular.WA).toBe(-50)
         const sha = createHash('sha256').update(encode(data)).digest('hex')

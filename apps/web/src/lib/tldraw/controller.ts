@@ -4,6 +4,8 @@
  * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
  */
 
+import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
+
 import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
 import { apiBase, connection, isManagedHosted } from '../settings'
@@ -15,6 +17,7 @@ import {
     isShapeId,
     Mat,
     T,
+    getIndexBelow,
     getIndicesBetween,
     isPageId,
     type IndexKey,
@@ -73,6 +76,7 @@ import {
     paragraphStyleShadows,
     END_MARKER,
     Pen,
+    PenColor,
     type Line,
     type Text,
     writeBlocks,
@@ -1373,6 +1377,9 @@ export class StudioController {
         // hidden-layer items too, so without this a hidden layer renders VISIBLE
         // on open / re-bootstrap / editRootText. Idempotent (reads the doc).
         this.applyLayerVisibility()
+        // A cold editor can open on an empty replica and receive its first
+        // real drawing through document-replaced in a later transaction.
+        this.onPaperProInkImported?.()
     }
 
     private restoreOverlayArrowLinks(): void {
@@ -1557,6 +1564,92 @@ export class StudioController {
 
     private readonly inkLineSources = new Map<string, Line>()
     private readonly inkImageQuads = new Map<string, readonly number[]>()
+
+    onPaperProInkImported?: () => void
+    private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
+    private paintColors?: { document: OfflineSession['document']; values: Map<Line, number | undefined> }
+
+    /** Original native records for an ordered ink layer beneath ordinary shapes. */
+    paperProInkScene(): { strokes: NativeStroke[]; foreground?: { rgb: number; zIndex: number } } | undefined {
+        if (!this.session || this.disposed) return
+        const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
+        const document = this.session.document
+        if (this.paintColors?.document !== document) {
+            const values = new Map<Line, number | undefined>()
+            for (const b of document.blocks) {
+                if (b.type === 'sceneLineItem' && b.line?.color === PenColor.HIGHLIGHT) {
+                    values.set(b.line, readViewerInkArgb(b.extraValueData))
+                }
+            }
+            this.paintColors = { document, values }
+        }
+        const strokes: NativeStroke[] = []
+        let aboveInk = false
+        let textBelow = false
+        let firstInk: TLShapeId | undefined
+        for (const shape of this.editor.getCurrentPageShapesSorted()) {
+            if (!shape.opacity) continue
+            const key = keys.get(shape.id)
+            const line = key && this.inkLineSources.get(key)
+            if (!line) {
+                if (shape.meta.rmBrush) return
+                // Blank paragraph and heading records carry native ink anchors even
+                // when the column has no glyphs, list markers or other paint.
+                if (shape.type === 'device-text' && shape.id !== this.editor.getEditingShapeId() &&
+                    shape.props.richText.content.every(node => {
+                        if (!node || typeof node !== 'object' || !('type' in node)) return false
+                        if (node.type !== 'paragraph' && node.type !== 'heading') return false
+                        return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
+                    })) continue
+                if (shape.type === 'device-text' && !firstInk && shape.id !== this.editor.getEditingShapeId()) {
+                    textBelow = true
+                    continue
+                }
+                if (textBelow) return
+                aboveInk = true
+                continue
+            }
+            if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
+                shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
+            const argb = this.paintColors.values.get(line)
+            if (!supportsPaperProInk(line.tool, line.color, argb)) return
+            firstInk ??= shape.id
+            let origin = this.nativePaintBounds.get(line)
+            if (!origin) {
+                origin = { x: Infinity, y: Infinity }
+                for (const p of line.points) {
+                    origin.x = Math.min(origin.x, p.x)
+                    origin.y = Math.min(origin.y, p.y)
+                }
+                this.nativePaintBounds.set(line, origin)
+            }
+            const { x, y } = origin
+            const dx = (shape.x - x * RM_SCALE) / RM_SCALE
+            const dy = (shape.y - y * RM_SCALE) / RM_SCALE
+            let placed = line
+            if (dx || dy) {
+                if (origin.placement?.dx !== dx || origin.placement.dy !== dy) {
+                    origin.placement = { dx, dy, line: {
+                        ...line, points: line.points.map(p => ({ ...p, x: p.x + dx, y: p.y + dy })),
+                    } }
+                }
+                placed = origin.placement.line
+            }
+            strokes.push({ line: placed, argb })
+        }
+        if (!textBelow || !firstInk) return { strokes }
+        // A one-color source-over group can retain its exact coverage above live
+        // text. Destination-dependent brushes still need the real backdrop.
+        let rgb: number | undefined
+        for (const { line, argb } of strokes) {
+            const color = paperProMaskColor(line.tool, line.color, argb)
+            if (color === undefined || (rgb !== undefined && color !== rgb)) return
+            rgb = color
+        }
+        const slot = this.editor.getRenderingShapes().find(s => s.id === firstInk)
+        if (rgb === undefined || !slot) return
+        return { strokes, foreground: { rgb, zIndex: slot.index } }
+    }
 
     private dropInkBinding(key: string): void {
         this.inkShapes.delete(key)
@@ -2513,7 +2606,14 @@ export class StudioController {
         }
         this.remote(() => {
             if (existing) this.editor.updateShape(record as never)
-            else this.editor.createShape(record as never)
+            else {
+                // Native ink paints above the root text. Insert the column
+                // beneath existing page shapes even when ink projected first.
+                const parentId = this.editor.getCurrentPageId()
+                const [firstId] = this.editor.getSortedChildIdsForParent(parentId)
+                const index = getIndexBelow(firstId ? this.editor.getShape(firstId)?.index : null)
+                this.editor.createShape({ ...record, parentId, index } as never)
+            }
         })
         // Pending ops can mutate the working block in place. Retain its bytes,
         // not a reference that would change under an open editor.

@@ -5,10 +5,10 @@
  * multi-char items expand to per-char items with IMPLICIT consecutive ids;
  * '\n' characters anchor paragraphs (the styles map is keyed by the
  * anchoring char id; the FIRST paragraph anchors at END_MARKER); inline
- * format codes 1/2 toggle bold, 3/4 italic.
+ * matched format codes 1/2 delimit bold ranges and 3/4 delimit italic ranges.
  */
 
-import { type CrdtId, crdtId, crdtIdKey, END_MARKER } from './crdt-id.js'
+import { type CrdtId, crdtId, crdtIdEquals, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
 import { CrdtSequence, type CrdtSequenceItem } from './crdt-sequence.js'
 import { ParagraphStyle, type Text } from './scene-items.js'
 
@@ -139,17 +139,84 @@ export function* expandItem(
     }
 }
 
+/** Expand text runs for layout and edit positions without changing their stored origins. */
+export function expandRootTextSequence<T extends CrdtSequenceItem<string | number | null>>(
+    items: readonly T[],
+    expand?: (item: T) => Iterable<CrdtSequenceItem<string | number>>,
+): CrdtSequence<string | number> {
+    const expanded = new CrdtSequence<string | number>()
+    let previousRootTail: CrdtId | undefined
+    let endOfText: CrdtId | undefined
+    for (const item of items) {
+        // Copied native text can contain standalone runs with two empty origins.
+        // Preserve their wire order across edits that split a run into adjacent pieces.
+        const textRun = item.deletedLength > 0 || (typeof item.value === 'string' && item.value.length > 0)
+        const independent = textRun && isEndMarker(item.leftId) && isEndMarker(item.rightId)
+        const continuation = textRun && previousRootTail && isEndMarker(item.rightId) &&
+            crdtIdEquals(item.leftId, previousRootTail) &&
+            item.itemId.part1 === previousRootTail.part1 && item.itemId.part2 === previousRootTail.part2 + 1
+        let first = true
+        const chars = expand ? expand(item) : expandItem({ ...item, value: item.value ?? '' })
+        for (const char of chars) {
+            // A marker with an unbounded right origin appends at the current
+            // end, including when its saved left origin names an earlier word.
+            let left = char.leftId
+            if (independent && first && previousRootTail) left = previousRootTail
+            if (typeof char.value === 'number' && isEndMarker(char.rightId) &&
+                char.leftId.part2 < char.itemId.part2 && endOfText) left = endOfText
+            if (isEndMarker(char.rightId)) endOfText = char.itemId
+            expanded.merge(left === char.leftId ? char : { ...char, leftId: left })
+            if (independent || continuation) previousRootTail = char.itemId
+            first = false
+        }
+    }
+    return expanded
+}
+
+/** Native formatting ranges use consecutive clocks from the same author.
+ * Tombstones resolve origins. Ignore unpaired or unresolved endpoints during
+ * painting while retaining their original records for editing and merging. */
+export function rootTextFormatState(seq: CrdtSequence<string | number>, order: CrdtId[]) {
+    const pending = new Set<CrdtSequenceItem<string | number>>()
+    const valid = new Set<CrdtSequenceItem<string | number>>()
+    for (const id of order) {
+        const item = seq.getItem(id)!
+        const code = item.value
+        if (typeof code !== 'number' || item.deletedLength ||
+            (!isEndMarker(item.leftId) && !seq.has(item.leftId)) ||
+            (!isEndMarker(item.rightId) && !seq.has(item.rightId))) continue
+        if (code === 1 || code === 3) {
+            pending.add(item)
+        } else if ((code === 2 || code === 4) && id.part2 > 0) {
+            const start = seq.getItem(crdtId(id.part1, id.part2 - 1))
+            if (start?.value === code - 1 && pending.has(start)) {
+                valid.add(start)
+                valid.add(item)
+            }
+        }
+    }
+    let bold = 0, italic = 0
+    return {
+        get bold() { return bold > 0 },
+        get italic() { return italic > 0 },
+        advance(item: CrdtSequenceItem<string | number>) {
+            if (!valid.has(item)) return
+            if (item.value === 1) bold++
+            if (item.value === 2) bold--
+            if (item.value === 3) italic++
+            if (item.value === 4) italic--
+        },
+    }
+}
+
 export function linearizeRootText(text: Text): TextParagraph[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const expanded = expandRootTextSequence(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
 
     const styleEntryOf = (id: CrdtId) => text.styles.get(crdtIdKey(id))
 
-    let bold = false
-    let italic = false
+    const format = rootTextFormatState(expanded, ids)
     const paragraphs: TextParagraph[] = []
     let i = 0
     for (;;) {
@@ -171,14 +238,12 @@ export function linearizeRootText(text: Text): TextParagraph[] {
             }
             const v = item.value
             if (typeof v === 'number') {
-                if (v === 1) bold = true
-                else if (v === 2) bold = false
-                else if (v === 3) italic = true
-                else if (v === 4) italic = false
+                format.advance(item)
                 i++
                 continue
             }
             if (v === '\n') break // next paragraph's anchor
+            const { bold, italic } = format
             const last = spans[spans.length - 1]
             if (last && last.bold === bold && last.italic === italic) {
                 last.text += v
@@ -219,9 +284,7 @@ export interface CharPosition {
 }
 
 export function rootTextCharPositions(text: Text): CharPosition[] {
-    const expanded = new CrdtSequence<string | number>(
-        text.items.allItems().flatMap((i) => [...expandItem(i)]),
-    )
+    const expanded = expandRootTextSequence(text.items.allItems())
     const ids = expanded.orderedIds()
     if (ids.length === 0) return []
     const out: CharPosition[] = []

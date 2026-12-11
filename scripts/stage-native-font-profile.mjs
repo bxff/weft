@@ -16,8 +16,18 @@ if (createHash('sha256').update(bytes).digest('hex') !== expected) {
     throw new Error('Native font profile checksum mismatch')
 }
 const profile = JSON.parse(gunzipSync(bytes, { maxOutputLength: 3_000_000 }).toString('utf8'))
-const names = ['regular','medium','bold','italic','bold-italic','serif','serif-bold']
+const faces = [
+    ['Sans','regular','normal',400], ['Sans','medium','normal',500],
+    ['Sans','bold','normal',700], ['Sans','italic','italic',400],
+    ['Sans','bold-italic','italic',700], ['Serif','serif','normal',400],
+    ['Serif','serif-bold','normal',700],
+]
+const serifItalics = Object.hasOwn(profile?.fonts ?? {}, 'serif-italic')
+if (serifItalics) faces.push(['Serif','serif-italic','italic',400], ['Serif','serif-bold-italic','italic',700])
+const names = faces.map(([,slot]) => slot)
 const staticKeys = ['sansRegular','sansMedium','sansBold','sansItalic','sansBoldItalic','serifSmall','serifSmallBold']
+const italicKeys = ['serifSmallItalic', 'serifSmallBoldItalic']
+if (serifItalics) staticKeys.push(...italicKeys)
 const hintedKeys = ['sans32','med36','bold32','ital32','serif46','serif64']
 const record = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
 const exact = (x,k) => record(x) && Object.keys(x).length === k.length && k.every(y=>Object.hasOwn(x,y))
@@ -35,6 +45,9 @@ if (!exact(profile, ['version', 'fonts', 'advances', 'staticAdvances', 'kerning'
 table(profile.advances, hintedKeys, 10)
 table(profile.staticAdvances, staticKeys, 10)
 table(profile.kerning, staticKeys, 2000)
+if (serifItalics && italicKeys.some(key => !Object.keys(profile.staticAdvances[key] ?? {}).length)) {
+    throw new Error('Missing serif italic spacing table')
+}
 const fonts = names.map((slot) => {
     const b64 = profile.fonts[slot]
     if (typeof b64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error('Invalid font encoding')
@@ -60,12 +73,6 @@ if (mode === '--geometry-only') {
 const fontsDir = join(root, 'apps/web/static/fonts/native-profile', expected)
 mkdirSync(fontsDir, { recursive: true })
 for (const [slot, data] of fonts) writeFileSync(join(fontsDir, slot + '.ttf'), data)
-const faces = [
-    ['Sans','regular','normal',400], ['Sans','medium','normal',500],
-    ['Sans','bold','normal',700], ['Sans','italic','italic',400],
-    ['Sans','bold-italic','italic',700], ['Serif','serif','normal',400],
-    ['Serif','serif-bold','normal',700],
-]
 writeFileSync(stylesheet, faces.map(
     ([family,slot,style,weight]) =>
         `@font-face { font-family: 'RM Profile ${family}'; font-style: ${style}; font-weight: ${weight}; font-display: swap; src: url('/fonts/native-profile/${expected}/${slot}.ttf') format('truetype'); }`,
