@@ -954,6 +954,9 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='publication'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN publication TEXT");
     }
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='native_anchor'").get()) {
+      this.db.run("ALTER TABLE page_snapshots ADD COLUMN native_anchor INTEGER NOT NULL DEFAULT 0");
+    }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('page_snapshots') WHERE name='text_lineage'").get()) {
       this.db.run("ALTER TABLE page_snapshots ADD COLUMN text_lineage TEXT");
     }
@@ -3318,10 +3321,14 @@ export class CloudStore {
     this.recordNativeInkMoves(user, doc, page, verifiedAnchoredMoves(before, result), overlay);
     const lineage = this.checkpointTextLineage(user, doc, page, head.revision);
     const textLineage = retainedRootTextLineage(before, result, lineage);
-    this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, this.latestOpSeq(user, doc, page), {
+    const priorSnapshot = this.latestSnapshotSeq(user, doc, page);
+    const nativeSnapshot = this.putSnapshot(user, doc, page, encodeSnapshot(bytes, overlay), false, this.latestOpSeq(user, doc, page), {
       textLineage,
       unmatchedErases: head.unmatchedErases.filter(ref => !nowApplicable.has(ref)),
     });
+    // The marker alone cannot reconstruct a native save. Keep its checkpoint
+    // and the preceding replay base for as long as those cursors are readable.
+    this.db.run("UPDATE page_snapshots SET native_anchor=1 WHERE seq IN (?, ?)", [priorSnapshot, nativeSnapshot]);
     let nativeSha256 = editorOutputSha256;
     if (nowApplicable.size) {
       // The editor never saw these erases. Its complete save remains available
@@ -6582,18 +6589,18 @@ export class CloudStore {
     // pruning it would silently break mid-window stateAt. It becomes prunable
     // again once a later truncation raises the floor past it.
     const stale = this.db.transaction(() => {
+      const floor = this.truncationFloor(user, doc, page);
       const rows = this.db
         .query<
           { seq: number; path: string; publication: string | null },
-          [string, string, string, string, string, string, number]
+          [string, string, string, number, number, number]
         >(
           `SELECT seq, path, publication FROM page_snapshots
                    WHERE user_id=? AND doc=? AND page=? AND revert=0
-                     AND op_seq <> COALESCE(
-                       (SELECT NULLIF(floor_seq, 0) FROM page_floors WHERE user_id=? AND doc=? AND page=?), -1)
+                     AND op_seq <> ? AND (native_anchor=0 OR op_seq < ?)
                    ORDER BY seq DESC LIMIT -1 OFFSET ?`,
         )
-        .all(user, doc, page, user, doc, page, SNAPSHOT_KEEP);
+        .all(user, doc, page, floor || -1, floor, SNAPSHOT_KEEP);
       if (rows.length > 0) {
         this.db.run(
           `DELETE FROM page_snapshots WHERE seq IN (${rows.map(() => "?").join(",")})`,

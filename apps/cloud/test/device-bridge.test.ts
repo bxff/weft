@@ -248,6 +248,11 @@ test('editor native publication uses exact head CAS and immutable receipts acros
         expect(chosenReceipt).toMatchObject({ nativeSha256: sha(second), merged: false, observedAssets: [] })
         expect(await (await send(b, capture, second, first, firstHead)).json()).toEqual(chosenReceipt)
         expect(store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts).toEqual(drafts)
+        const firstCursor = Number(firstHead.revision.match(/^ops:(\d+)/)![1])
+        for (let i = 0; i <= SNAPSHOT_KEEP; i++) {
+            store.putSnapshot(U, D, P, encodeSnapshot(secondHead.bytes, overlay))
+        }
+        expect(sha(store.stateAt(U, D, P, firstCursor).rm)).toBe(sha(first))
 
         store.putSnapshot(U, D, P, encodeSnapshotFixture(blank), true)
         const restored = store.reconstructDevicePage(U, D, P)
