@@ -616,7 +616,9 @@ test('Library levels share the compact toolbar and contain long names on a narro
 
     await expect(page.getByRole('link', { name: 'Back to Home' })).toBeVisible()
     const folderButton = page.getByRole('button', { name: folderName, exact: true })
-    await expect(folderButton).toHaveAttribute('title', folderName)
+    const folderLabel = folderButton.getByText(folderName, { exact: true })
+    await folderLabel.hover()
+    await expect(folderLabel).toHaveAttribute('title', folderName)
     await expect(folderButton).toHaveText(folderName)
     await checkLayout()
     await folderButton.click()
