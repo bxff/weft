@@ -803,6 +803,126 @@ function textIdentity(id: CrdtId, authors: ReadonlyMap<number, string>, lineage?
     return `${textActor(id, authors)}:${clock}`
 }
 
+/** Carry previously established aliases through an authoritative native save.
+ * A wire ID alone cannot distinguish a retained character from a clone. */
+export function retainedRootTextLineage(before: RmDocument, after: RmDocument, lineage?: RootTextLineage): RootTextLineage | undefined {
+    if (!lineage) return
+    const left = before.rootTextBlock, right = after.rootTextBlock
+    if (!left || !right || [before, after].some(doc =>
+        doc.blocks.filter(block => block.type === 'rootText' || isOpaqueRootText(block)).length !== 1)) return
+    const authors = before.authorTable(), nextAuthors = after.authorTable()
+    if (textWireKey(left.blockId, authors) !== textWireKey(right.blockId, nextAuthors)) return
+    if (sameWireText(left, right, authors, nextAuthors)) return lineage
+
+    // Only inspect IDs named in the old projection (plus neighbors that can
+    // prove a run split). Native deletion ranges can cover millions of clocks.
+    const wanted = new Map<string, Set<number>>()
+    const want = (wire: string) => {
+        const [actor, raw] = wire.split(':')
+        const clock = Number(raw)
+        let clocks = wanted.get(actor!)
+        if (!clocks) wanted.set(actor!, clocks = new Set())
+        clocks.add(clock)
+    }
+    for (const [key, entry] of Object.entries(lineage)) {
+        want(key)
+        const [actor, clock] = key.split(':')
+        want(`${actor}:${Number(clock) + 1}`)
+        if (entry.clock !== undefined) want(`${actor}:${entry.clock}`)
+        if (entry.left) want(entry.left)
+        if (entry.right) want(entry.right)
+    }
+    const ordered = new Map([...wanted].map(([actor, clocks]) => [actor, [...clocks].sort((a, b) => a - b)]))
+    type Witness = { char: TextCharacter; run: TextItem; left: string; right: string }
+    const index = (block: RootTextBlock, table: ReadonlyMap<number, string>) => {
+        const known = new Map<string, Witness | null>()
+        for (const run of block.textItems) {
+            const actor = textActor(run.itemId, table)
+            const clocks = ordered.get(actor)
+            if (!clocks || emptyTextItem(run)) continue
+            const remember = (char: TextCharacter) => {
+                const key = textWireKey(char.itemId, table)
+                known.set(key, known.has(key) ? null : {
+                    char, run, left: textWireKey(char.leftId, table), right: textWireKey(char.rightId, table),
+                })
+            }
+            if (!run.deletedLength) {
+                for (const char of expandItem(run as TextCharacter)) {
+                    if (wanted.get(actor)!.has(char.itemId.part2)) remember(char)
+                }
+                continue
+            }
+            const { part1, part2 } = run.itemId
+            const end = part2 + run.deletedLength
+            let lo = 0, hi = clocks.length
+            while (lo < hi) {
+                const mid = Math.floor((lo + hi) / 2)
+                if (clocks[mid]! < part2) lo = mid + 1
+                else hi = mid
+            }
+            for (let i = lo; i < clocks.length && clocks[i]! < end; i++) {
+                const clock = clocks[i]!
+                remember({ itemId: crdtId(part1, clock), value: '', deletedLength: 1,
+                    leftId: clock === part2 ? run.leftId : crdtId(part1, clock - 1),
+                    rightId: clock + 1 === end ? run.rightId : crdtId(part1, clock + 1) })
+            }
+        }
+        return known
+    }
+    const old = index(left, authors), current = index(right, nextAuthors)
+    const stillPresent = new Set<string>()
+    const retained: Record<string, TextProjection> = {}
+    const zero = textWireKey(ZERO, authors)
+    let previousRun: TextItem | undefined, nextRun: TextItem | undefined, sameWire = false
+    for (const [key, witness] of old) {
+        const peer = current.get(key)
+        if (!witness || !peer || witness.char.value !== peer.char.value || witness.char.deletedLength !== peer.char.deletedLength
+            || witness.left !== peer.left) continue
+        if (previousRun !== witness.run || nextRun !== peer.run) {
+            previousRun = witness.run
+            nextRun = peer.run
+            sameWire = sameValueWire(previousRun, nextRun)
+        }
+        if (!sameWire) continue
+        if (witness.right !== peer.right) {
+            // A native run split may open an otherwise redundant forward edge.
+            const next = textWireKey(crdtId(peer.char.itemId.part1, peer.char.itemId.part2 + 1), nextAuthors)
+            if (!((witness.right === zero && peer.right === next) || (witness.right === next && peer.right === zero))
+                || old.get(next)?.left !== key || current.get(next)?.left !== key) continue
+        }
+        stillPresent.add(key)
+        if (lineage[key]) retained[key] = { ...lineage[key] }
+    }
+
+    // A new physical character may now occupy an old logical clock. Removing
+    // its competing alias can in turn expose a physical ID claimed by another.
+    const claimants = new Map<string, string>()
+    for (const [key, entry] of Object.entries(retained)) {
+        if (entry.clock !== undefined) claimants.set(textIdentity(current.get(key)!.char.itemId, nextAuthors, retained), key)
+    }
+    const occupied = [...current.keys()].filter(key => retained[key]?.clock === undefined)
+    for (const key of occupied) {
+        const collision = claimants.get(key)
+        if (collision && retained[collision]?.clock !== undefined) {
+            delete retained[collision]
+            occupied.push(collision)
+        }
+    }
+    const survivingOrigins = new Set([zero])
+    for (const key of stillPresent) {
+        const id = current.get(key)!.char.itemId
+        if (textIdentity(id, nextAuthors, lineage) === textIdentity(id, nextAuthors, retained)) {
+            survivingOrigins.add(textIdentity(id, nextAuthors, retained))
+        }
+    }
+    for (const [key, entry] of Object.entries(retained)) {
+        if (entry.left && !survivingOrigins.has(entry.left)) delete entry.left
+        if (entry.right && !survivingOrigins.has(entry.right)) delete entry.right
+        if (!Object.keys(entry).length) delete retained[key]
+    }
+    return Object.keys(retained).length ? retained : undefined
+}
+
 /** Compare a projection by the identities, origins and registers a later
  *  edit will see. Native author slots and replacement clocks are incidental. */
 export function rootTextStateKey(doc: RmDocument, lineage?: RootTextLineage): string {

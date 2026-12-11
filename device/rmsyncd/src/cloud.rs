@@ -163,6 +163,12 @@ enum InventoryProtocol {
 
 #[derive(Serialize, Deserialize, Default)]
 struct CloudState {
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    native_editor: Option<(Store, crate::dbus::Bus)>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    editor_archive: Option<PathBuf>,
     /// Which cloud this state belongs to: hash of url+token. The maps below are
     /// dedup caches against that cloud; a mismatched identity on load resets the
     /// state so a repointed/wiped cloud gets a full re-push instead of silently
@@ -197,6 +203,9 @@ struct CloudState {
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_siblings_pending: HashMap<String, stock_recovery::sibling::Pending>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_observed: HashMap<String, stock_recovery::sibling::Pending>,
     #[cfg(target_os = "linux")]
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_siblings_seen: HashMap<String, String>,
@@ -323,7 +332,7 @@ struct CloudState {
     exclusions: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct NativeBasis {
     revision: String,
     sha256: String,
@@ -494,6 +503,8 @@ struct SyncReplica {
     paired_catalogues: bool,
     #[cfg(target_os = "linux")]
     stock: Option<(Arc<crate::paired::Peer>, ObservationJournal)>,
+    #[cfg(target_os = "linux")]
+    native_editor: Option<(Store, crate::dbus::Bus)>,
 }
 
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
@@ -501,6 +512,8 @@ pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
         state, config, state_path, paired_catalogues: false,
         #[cfg(target_os = "linux")]
         stock: None,
+        #[cfg(target_os = "linux")]
+        native_editor: None,
     };
     spawn_replicas(replica.config.clone(), vec![replica]);
 }
@@ -611,10 +624,14 @@ pub(crate) async fn spawn_paired(
         Ordering::Release,
     );
     editor_state.store = editor_state.store.with_editor_page_locks();
+    if let Err(error) = editor_state.store.cleanup_stale_native_conflicts(editor_state.dbus.as_ref()).await {
+        eprintln!("cloud: native scratch cleanup will retry before the next merge ({error})");
+    }
+    let native_editor = editor_state.dbus.clone().map(|bus| (editor_state.store.clone(), bus));
     stock_state.store = stock_state.store.with_stock_index();
     spawn_replicas(config.clone(), vec![
-        SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None },
-        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, paired_catalogues: true, stock: Some((peer, observations)) },
+        SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None, native_editor: native_editor.clone() },
+        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, paired_catalogues: true, stock: Some((peer, observations)), native_editor },
     ]);
     Ok(())
 }
@@ -631,6 +648,8 @@ fn spawn_replica(
         mut state, config, state_path, paired_catalogues,
         #[cfg(target_os = "linux")]
         stock,
+        #[cfg(target_os = "linux")]
+        native_editor,
     } = replica;
     if state.dbus.is_some() {
         state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
@@ -655,6 +674,11 @@ fn spawn_replica(
         cloud.partial_inventory = partial_inventory;
         cloud.paired_catalogues = paired_catalogues;
         cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
+        #[cfg(target_os = "linux")]
+        {
+            cloud.editor_archive = paired_catalogues.then(|| state_path.with_file_name(format!("editor-uploads-{identity}")));
+            cloud.native_editor = native_editor;
+        }
         #[cfg(target_os = "linux")]
         let stock = stock.map(|(peer, observations)| {
             cloud.stock_recovery_held = Some(peer.recovery_held.clone());
@@ -1420,9 +1444,26 @@ async fn push_native_page(
         return false;
     }
     let key = format!("{doc}/{page}");
-    let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
+    #[cfg(target_os = "linux")]
+    let editor_outbox = cloud.editor_archive.clone();
+    #[cfg(target_os = "linux")]
+    let mut submission = match editor_outbox.as_ref().map(|root| stock_recovery::editor_outbox::Submission::load(root, doc, page)).transpose() {
+        Ok(pending) => pending.flatten(),
+        Err(error) => { eprintln!("cloud: cannot read pending editor page {key} ({error})"); return false; }
+    };
+    #[cfg(target_os = "linux")]
+    let replay = submission.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let replay = false;
+    let source = || state.store.read_page(doc, page);
+    #[cfg(target_os = "linux")]
+    let source = || match (&submission, &editor_outbox) {
+        (Some(pending), Some(root)) => pending.bytes(root, page).ok().map(|bytes| (bytes, pending.sha.clone())),
+        _ => source(),
+    };
+    let Some((bytes, local_rev)) = source() else {
         // A journaled generation cannot be acknowledged after disappearance.
-        return !stock_observation_pending(cloud, &key);
+        return !replay && !stock_observation_pending(cloud, &key);
     };
     if let Some(journal) = cloud.stock_observations.as_ref() {
         if let Err(error) = journal.check(&key, &local_rev) {
@@ -1439,8 +1480,30 @@ async fn push_native_page(
         // if its rename triggered an ordinary tablet change notification.
         return false;
     }
-    if !verify_stock_assets && should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
+    if !replay && !verify_stock_assets && should_skip_push(&known_base, last_pushed, &local_rev) && !stock_observation_pending(cloud, &key) {
         return settle_stock_capture(cloud, &key); // already in sync
+    }
+    let accepted = cloud.accepted_native_sha(&key, &known_base);
+    let archived = (accepted.is_none() && valid_ops_revision(&known_base))
+        .then(|| recovered_native_sha(cloud, doc, page, &known_base)).flatten();
+    let candidate = last_pushed.filter(|sha| valid_ops_revision(&known_base) && recovery::is_digest(sha));
+    let proposed_basis = accepted.or(archived.as_deref()).or(candidate).map(str::to_owned);
+    #[cfg(target_os = "linux")]
+    let stock_assets = submission.as_ref().map(|pending| pending.assets.clone()).or_else(||
+        (cloud.partial_inventory || editor_outbox.is_some()).then(|| stock_recovery::sibling::live_asset_digests(&state.store, cloud, doc, page)).flatten());
+    #[cfg(target_os = "linux")]
+    if let Some(root) = &editor_outbox {
+        let needs_capture = known_base.is_empty() || proposed_basis.as_ref().is_some_and(|sha| *sha != local_rev || verify_stock_assets);
+        if submission.is_none() && needs_capture {
+            let Some(assets) = stock_assets.as_ref() else { return false };
+            let basis = proposed_basis.as_ref().map(|sha| NativeBasis { revision: known_base.clone(), sha256: sha.clone() });
+            let predecessors = stock_recovery::sibling::previous_assets(cloud, &key, assets);
+            submission = match stock_recovery::editor_outbox::Submission::stage(state, root, doc, page, basis, false,
+                local_rev.clone(), assets.clone(), predecessors) {
+                Ok(pending) => Some(pending),
+                Err(error) => { eprintln!("cloud: cannot freeze editor page {key} ({error})"); return false; }
+            };
+        }
     }
     if let Some(journal) = cloud.stock_observations.as_mut() {
         if let Some(held) = &cloud.stock_recovery_held {
@@ -1451,6 +1514,22 @@ async fn push_native_page(
             return false;
         }
     }
+    #[cfg(target_os = "linux")]
+    if let (Some(pending), Some(root)) = (&mut submission, &editor_outbox) {
+        if pending.basis.is_none() {
+            match stock_recovery::sibling::observed_head(client, config, doc, page).await {
+                Ok(Some(head)) => if pending.observe(root, doc, page, head).is_err() { return false; },
+                Ok(None) => {} // Absent page or legacy relay. Keep the frozen request across failed PUTs.
+                Err(_) => return false,
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let (known_base, proposed_basis) = match &submission {
+        Some(pending) => pending.basis.as_ref().map_or((String::new(), None),
+            |basis| (basis.revision.clone(), Some(basis.sha256.clone()))),
+        None => (known_base, proposed_basis),
+    };
     let base = known_base;
     // An older relay ignores unknown headers on /rm. Once this pairing has
     // confirmed history support, an old replica must reject the write itself.
@@ -1471,34 +1550,54 @@ async fn push_native_page(
     if cloud.partial_inventory {
         request = request.header(NATIVE_SCENE_MERGE, "1");
         #[cfg(target_os = "linux")]
-        if let Some(proof) = stock_recovery::sibling::live_asset_proof(&state.store, cloud, doc, page) {
+        if let Some(proof) = stock_assets.as_ref().and_then(stock_recovery::sibling::encode_asset_proof) {
             request = request.header(stock_recovery::sibling::ASSET_DIGESTS, proof);
         }
     }
-    let accepted = cloud.accepted_native_sha(&key, &base);
-    let archived = (accepted.is_none() && valid_ops_revision(&base))
-        .then(|| recovered_native_sha(cloud, doc, page, &base)).flatten();
-    // A pre-upgrade pushed digest is a candidate, not an accepted relay
-    // binding. An opted-in relay must verify it before inferring deletions.
-    let candidate = last_pushed.filter(|sha| valid_ops_revision(&base) && recovery::is_digest(sha));
-    let proposed_basis = accepted.or(archived.as_deref()).or(candidate);
-    if let Some(sha) = proposed_basis {
+    if let Some(sha) = proposed_basis.as_deref() {
         request = request.header("x-weft-native-base-sha256", sha);
     }
     #[cfg(target_os = "linux")]
-    let bundle_basis = cloud.partial_inventory.then(|| proposed_basis.map(str::to_owned)).flatten();
-    let response = send_upload(cloud, request.body(bytes)).await;
+    let bundle_basis = proposed_basis;
+    #[cfg(target_os = "linux")]
+    let mut editor_capture = None;
+    #[cfg(target_os = "linux")]
+    let native = if let (Some(pending), Some(root), Some(sha)) = (&submission, &editor_outbox, bundle_basis.as_deref()) {
+        use stock_recovery::editor::{self, Input, Publication};
+        let capture = crate::store::sha256_hex(&serde_json::to_vec(&("canonical", doc, page, &base, sha, &local_rev, &pending.assets))
+            .expect("serializable stock capture identity"));
+        request = request.header("x-weft-editor-capture-id", &capture);
+        editor_capture = Some(capture.clone());
+        let input = Input { doc, page, basis: (&base, sha), bytes: &bytes, sha: &local_rev,
+            capture: &capture, assets: &pending.assets, previous_assets: Some(&pending.predecessors) };
+        match editor::publish(client, config, cloud, input, !pending.first_observed && !cloud.partial_inventory,
+            || Some(pending.directory(root))).await {
+            Publication::ReconcileAtRelay if pending.first_observed => return false,
+            Publication::Accepted(response) => Some(response),
+            Publication::Retry => return false,
+            Publication::ReconcileAtRelay => None,
+        }
+    } else { None };
+    #[cfg(not(target_os = "linux"))]
+    let native = None;
+    #[cfg(target_os = "linux")]
+    let editor_images_confirmed = native.is_some();
+    let response = match native {
+        Some(response) => Ok(response),
+        None => send_upload(cloud, request.body(bytes)).await,
+    };
     #[cfg(target_os = "linux")]
     let (response, bundled_scene) = {
         use stock_recovery::{capture_stock_scene_bundle, publish_stock_bundle};
         let promoted = async {
+            if !cloud.partial_inventory { return None }
             let sha = bundle_basis.as_deref()?;
             let Err(UploadError::PageMergeRefused(Some(refusal))) = &response else { return None };
             if refusal.recovery_assets.is_empty() || !stock_observation_approved(cloud) {
                 return None;
             }
             let bundle = capture_stock_scene_bundle(&state.store, doc, page, &base, &local_rev, &refusal.recovery_assets).ok()?;
-            Some(publish_stock_bundle(client, config, bundle, doc, page, (&base, sha), None).await)
+            Some(publish_stock_bundle(client, config, bundle, doc, page, (&base, sha), None, editor_capture.as_deref()).await)
         }.await;
         match promoted {
             Some(Some(accepted)) if accepted.status().as_u16() == 200 &&
@@ -1548,6 +1647,19 @@ async fn push_native_page(
                 }
                 cloud.live_assets_pending = true;
                 return false;
+            }
+            #[cfg(target_os = "linux")]
+            if let (Some(pending), Some(root)) = (&submission, &editor_outbox) {
+                if cloud.partial_inventory && ack.observed_assets.is_none() { return false; }
+                match pending.acknowledge(state, cloud, root, doc, page, editor_images_confirmed || bundled_scene) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        cloud.pages_needing_revision_check.insert(key.clone());
+                        cloud.transient_upload_failure = true;
+                        return false;
+                    }
+                    Err(error) => { eprintln!("cloud: cannot retire editor capture {key} ({error})"); return false; }
+                }
             }
             let merged = ack.merged.unwrap_or(false);
             let stock_page_is_exact = !merged && canonical == Some(local_rev.as_str());
@@ -1653,6 +1765,12 @@ async fn push_native_page(
             // The legacy relay cannot merge a stale CAS. We may adopt an
             // identical remote revision, but cannot replace an unpushed page
             // or recurse into another PUT using the same stale base.
+            #[cfg(target_os = "linux")]
+            if let (Some(pending), Some(root)) = (&submission, &editor_outbox) {
+                // The legacy CAS definitively refused this source. Keep its
+                // archive while the existing compatibility path checks the head.
+                if pending.release_marker(root, doc, page).is_err() { return false; }
+            }
             pull_page_inner(
                 state,
                 client,
@@ -1690,6 +1808,10 @@ async fn push_native_page(
                     }
                     if !stock_observation_approved(cloud) || !settle_stock_capture(cloud, &key) {
                         return false;
+                    }
+                    #[cfg(target_os = "linux")]
+                    if let (Some(pending), Some(root)) = (&submission, &editor_outbox) {
+                        if pending.release_marker(root, doc, page).is_err() { return false; }
                     }
                     eprintln!("cloud: push {doc}/{page} refused ({:?}); keeping the local edit pending", refusal.reason);
                     cloud.deferred_pages.insert(key, DeferredPage {
@@ -1851,10 +1973,19 @@ fn archive_stock_page(state: &AppState, cloud: &CloudState, doc: &str, page: &st
 }
 
 #[cfg(target_os = "linux")]
-fn capture_stock_archive(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<PathBuf> {
-    let root = cloud.stock_recovery_dir.as_deref()?;
+fn capture_stock_archive(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<(PathBuf, bool)> {
+    freeze_page_archive_with_freshness(state, cloud.stock_recovery_dir.as_deref()?, doc, page, stamp)
+}
+
+#[cfg(target_os = "linux")]
+fn freeze_page_archive(state: &AppState, root: &Path, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<PathBuf> {
+    freeze_page_archive_with_freshness(state, root, doc, page, stamp).map(|(archive, _)| archive)
+}
+
+#[cfg(target_os = "linux")]
+fn freeze_page_archive_with_freshness(state: &AppState, root: &Path, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<(PathBuf, bool)> {
     let names: Vec<_> = stamp.assets.iter().map(|(name, _)| name.as_str()).collect();
-    match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), stamp.remote.is_some(), &names) {
+    match stock_recovery::detached::archive_with_freshness(&state.store, root, doc, page, stamp.native.is_some(), stamp.remote.is_some(), &names) {
         Ok(path) => (stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp)).then_some(path),
         Err(error) => {
             eprintln!("cloud: stock page {doc}/{page} still needs a local recovery copy ({error})");
@@ -1871,8 +2002,12 @@ fn pending_stock_generations_intact(state: &AppState, cloud: &CloudState) -> boo
         let matches = state.store.read_page(doc, page).is_some_and(|(_, digest)| {
             cloud.stock_observations.as_ref().is_some_and(|journal| journal.check(&key, &digest).is_ok())
         });
-        if matches {
-            continue;
+        if matches { continue; }
+        if let Some(root) = &cloud.editor_archive {
+            if let Ok(Some(frozen)) = stock_recovery::editor_outbox::Submission::load(root, doc, page) {
+                if cloud.stock_observations.as_ref().is_some_and(|journal| journal.check(&key, &frozen.sha).is_ok())
+                    && frozen.bytes(root, page).is_ok() { continue; }
+            }
         }
         intact = false;
         if let Some(stamp) = stock_page_stamp(&state.store, doc, page, true) {
@@ -1980,9 +2115,9 @@ async fn capture_stock_generation(
             }
             let has_remote = stamp.remote.is_some();
             if has_remote && stamps.get(&key) != Some(&stamp) {
-                let Some(archive) = capture_stock_archive(state, cloud, &doc.id, &page.id, &stamp) else { return false };
+                let Some((archive, fresh)) = capture_stock_archive(state, cloud, &doc.id, &page.id, &stamp) else { return false };
                 if !held {
-                    if let Err(error) = stock_recovery::sibling::queue(cloud, state_path, &doc.id, &page.id, &archive) {
+                    if let Err(error) = stock_recovery::sibling::queue(client, config, cloud, state_path, &doc.id, &page.id, &archive, fresh).await {
                         eprintln!("cloud: could not record stock sidecar {key} ({error})");
                         return false;
                     }
@@ -3949,9 +4084,13 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 const RECOVERY_RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
 
 async fn bounded_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Option<T> {
+    serde_json::from_slice(&bounded_bytes(response, limit).await?).ok()
+}
+
+async fn bounded_bytes(mut response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
     if response
         .content_length()
         .is_some_and(|len| len > limit as u64)
@@ -3965,7 +4104,7 @@ async fn bounded_json<T: serde::de::DeserializeOwned>(
         }
         bytes.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&bytes).ok()
+    Some(bytes)
 }
 
 #[derive(Clone, Copy)]
@@ -4001,6 +4140,19 @@ async fn pull_page_inner(
     let key = format!("{doc}/{page}");
     if stock_observation_pending(cloud, &key) || stock_install_pending(cloud) {
         return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(root) = cloud.editor_archive.as_ref().filter(|_| !cloud.partial_inventory) {
+        match stock_recovery::editor_outbox::Submission::load(root, doc, page) {
+            Ok(Some(_)) => {
+                if matches!(mode, PullMode::Reconcile) {
+                    Box::pin(push_page(state, client, config, cloud, doc, page)).await;
+                }
+                return false; // Re-read the relay head on the next pull.
+            }
+            Err(_) => return false,
+            Ok(None) => {}
+        }
     }
     let dir = capture.then(|| recovery_dir(cloud, doc, page)).flatten();
     // The pre-existing state directory contains recovery-v1/relay.
@@ -5691,6 +5843,88 @@ mod tests {
         .unwrap();
         let store = Store::new(dir.path().into());
         (dir, store)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bootstrap_freezes_before_lookup_and_keeps_a_later_photo_across_legacy_ack() {
+        use axum::{body::Bytes, http::StatusCode, routing::{get, put}, Json, Router};
+        use std::sync::atomic::AtomicUsize;
+        use stock_recovery::editor_outbox::Submission;
+        let (dir, store) = stamped_store();
+        let root = dir.path().join("editor-outbox");
+        let native = store.page_path(STAMP_DOC, STAMP_PAGE);
+        let photos = native.with_extension("");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::write(&native, b"same page").unwrap();
+        let photo = photos.join("photo.png");
+        std::fs::write(&photo, b"first photo").unwrap();
+        let sha = crate::store::sha256_hex(b"same page");
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let relay = Router::new()
+            .route("/api/documents/{doc}/pages/{page}/rm-editor-result", get(move || {
+                let first = lookups.fetch_add(1, Ordering::SeqCst) == 0;
+                let photo = photo.clone();
+                async move {
+                    if first {
+                        std::fs::write(photo, b"newer photo").unwrap();
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else { StatusCode::NOT_FOUND }
+                }
+            }))
+            .route("/api/documents/{doc}/pages/{page}/rm", put(move |body: Bytes| {
+                let sha = sha.clone();
+                async move {
+                    assert_eq!(body.as_ref(), b"same page");
+                    ([(NATIVE_SYNC_PROOF, "1")], Json(serde_json::json!({
+                        "revision": sha, "nativeSha256": sha, "merged": false
+                    })))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: "editor".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, relay).await.unwrap() });
+        let state = AppState { store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new() };
+        let client = reqwest::Client::new();
+        let mut cloud = CloudState { editor_archive: Some(root.clone()), ..CloudState::default() };
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        let load = || Submission::load(&root, STAMP_DOC, STAMP_PAGE).unwrap();
+        let first = load().unwrap();
+        assert!(first.basis.is_none());
+        assert_eq!(std::fs::read(first.directory(&root).join("photo.png")).unwrap(), b"first photo");
+        assert!(!push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert_eq!(std::fs::read(load().unwrap().directory(&root).join("photo.png")).unwrap(), b"newer photo");
+        assert!(push_page(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await);
+        assert!(load().is_none());
+        assert_eq!(std::fs::read(first.directory(&root).join("photo.png")).unwrap(), b"first photo");
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_editor_upload_survives_a_later_save_and_restart() {
+        use stock_recovery::editor_outbox::Submission;
+        let (dir, store) = stamped_store();
+        let root = dir.path().join("editor-outbox");
+        let native = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+        std::fs::write(&native, b"first save").unwrap();
+        let state = AppState { store, dbus: None, events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new() };
+        let basis = NativeBasis { revision: "ops:1+1".into(), sha256: crate::store::sha256_hex(b"before") };
+        let assets = std::collections::BTreeMap::new();
+        let mut unbased = Submission::stage(&state, &root, STAMP_DOC, STAMP_PAGE, None, false, crate::store::sha256_hex(b"first save"),
+            assets.clone(), assets).unwrap();
+        unbased.observe(&root, STAMP_DOC, STAMP_PAGE, basis).unwrap();
+        std::fs::write(&native, b"newer save").unwrap();
+        let frozen = Submission::load(&root, STAMP_DOC, STAMP_PAGE).unwrap().unwrap();
+        assert!(frozen.first_observed);
+        assert_eq!(frozen.basis.as_ref().unwrap().revision, "ops:1+1");
+        assert_eq!(frozen.bytes(&root, STAMP_PAGE).unwrap(), b"first save");
+        frozen.finish(&root, STAMP_DOC, STAMP_PAGE, true).unwrap();
+        assert!(Submission::load(&root, STAMP_DOC, STAMP_PAGE).unwrap().is_none());
+        assert_eq!(std::fs::read(native).unwrap(), b"newer save");
     }
 
     #[test]

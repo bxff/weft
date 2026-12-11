@@ -18,6 +18,10 @@ const MAX_PENDING: usize = 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub(super) mod detached;
 #[cfg(target_os = "linux")]
+pub(super) mod editor;
+#[cfg(target_os = "linux")]
+pub(super) mod editor_outbox;
+#[cfg(target_os = "linux")]
 pub(super) mod install;
 #[cfg(target_os = "linux")]
 pub(super) mod sibling;
@@ -320,7 +324,7 @@ fn prepare_archive_directory(root: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_exact_local(dir: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_exact_local(dir: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     use std::{ffi::OsStr, fs::File};
     let dir = File::open(dir)?;
     let mut bytes = Vec::new();
@@ -353,7 +357,7 @@ pub(super) async fn publish_stock_bundle(
     doc: &str,
     page: &str,
     basis: (&str, &str),
-    capture_id: Option<&str>,
+    capture_id: Option<&str>, editor_capture: Option<&str>,
 ) -> Option<reqwest::Response> {
     let mut request = client.put(format!("{}/api/documents/{doc}/pages/{page}/rm-scene-bundle", config.url))
         .header("x-device-token", &config.token)
@@ -364,6 +368,8 @@ pub(super) async fn publish_stock_bundle(
         .timeout(Duration::from_secs(30));
     if let Some(id) = capture_id {
         request = request.header("x-weft-stock-capture-id", id);
+    } else if let Some(id) = editor_capture {
+        request = request.header("x-weft-editor-capture-id", id);
     }
     send_paced(request.body(bytes)).await.ok()
 }

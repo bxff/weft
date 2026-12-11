@@ -160,6 +160,262 @@ test('browser, tablet and stock strokes converge in every delivery order', () =>
     }
 })
 
+test('editor native publication uses exact head CAS and immutable receipts across competing uploads and restores', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const a = store.mintDeviceToken(U, 'editor A')
+    const b = store.mintDeviceToken(U, 'editor B')
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const point = (x: number) => [{ x, y: 5 }, { x, y: 30 }]
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const url = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm-editor-result`
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(blank))
+        const web = webStroke(RmDocument.parse(blank), { shapes: [] }, 'shape:retained', point(9))
+        store.appendOps(U, D, P, web.map(encodeOp), 'web')
+        const overlay = store.overlayAtHead(U, D, P)
+        expect(overlay.shapes.map(shape => shape.shapeId)).toEqual(['shape:retained'])
+        const baseline = store.reconstructDevicePage(U, D, P)
+        const get = await fetch(url, { headers: { connection: 'close', 'x-device-token': a } })
+        expect(get.status).toBe(200)
+        expect(get.headers.get('x-weft-editor-native-result')).toBe('1')
+        expect(get.headers.get('x-rm-revision')).toBe(baseline.revision)
+        expect(get.headers.get('x-weft-native-sha256')).toBe(sha(baseline.bytes))
+        expect(new Uint8Array(await get.arrayBuffer())).toEqual(new Uint8Array(baseline.bytes))
+        const send = (
+            token: string, capture: string, input: Uint8Array, output: Uint8Array,
+            head = baseline, inputSha = sha(input), basis = baseline,
+        ) => fetch(url, {
+            method: 'PUT',
+            headers: { connection: 'close', 'x-device-token': token, 'x-weft-stock-capture-id': capture,
+                'x-base-revision': head.revision, 'x-weft-native-base-sha256': sha(head.bytes),
+                'x-weft-native-input-base-revision': basis.revision,
+                'x-weft-native-input-base-sha256': sha(basis.bytes),
+                'x-weft-native-input-sha256': inputSha, 'x-weft-native-input-length': String(input.length) },
+            body: Buffer.concat([input, output]),
+        })
+        const readReceipt = (token: string, capture: string, input: Uint8Array) => fetch(url, {
+            headers: { connection: 'close', 'x-device-token': token, 'x-weft-stock-capture-id': capture,
+                'x-weft-native-input-base-revision': baseline.revision,
+                'x-weft-native-input-base-sha256': sha(baseline.bytes), 'x-weft-native-input-sha256': sha(input) },
+        })
+        const first = tabletDraw(baseline.bytes, point(1))
+        const secondAuthor = '20000000-0000-4000-a000-000000000001'
+        const second = tabletDraw(baseline.bytes, point(2), secondAuthor)
+        const capture = 'a'.repeat(64)
+        const beforeReceipt = await readReceipt(a, capture, first)
+        expect(beforeReceipt.headers.get('x-weft-editor-result-replayed')).toBeNull()
+        expect(beforeReceipt.headers.get('x-rm-revision')).toBe(baseline.revision)
+        await beforeReceipt.body?.cancel()
+        const badInput = await send(a, capture, first, first, baseline, sha(second))
+        expect(badInput.status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(baseline)
+        const wrongHeadDigest = await send(a, capture, first, first, { ...baseline, bytes: first })
+        expect(wrongHeadDigest.status).toBe(412)
+        const changeFeed = store.changesSince(U, 0)
+        store.setUserQuota(U, 'created', store.usageBytes(U, 'created') + 1)
+        expect((await send(a, capture, first, first)).status).toBe(507)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(baseline)
+        expect(store.changesSince(U, 0)).toEqual(changeFeed)
+        store.setUserQuota(U, 'created', 0)
+        const initial = await send(a, capture, first, first)
+        expect(initial.status).toBe(200)
+        expect(initial.headers.get('x-weft-native-sha256')).toBe(sha(first))
+        const receipt = await initial.json()
+        const firstHead = store.reconstructDevicePage(U, D, P)
+        expect(receipt).toMatchObject({ revision: firstHead.revision, nativeSha256: sha(first) })
+        expect(sha(firstHead.bytes)).toBe(sha(first))
+        expect(store.overlayAtHead(U, D, P)).toEqual(overlay)
+
+        const stale = await send(b, capture, second, second)
+        expect(stale.status).toBe(412)
+        expect(await stale.json()).toEqual({ reason: 'head-changed', currentRevision: firstHead.revision, nativeSha256: sha(first) })
+        const accepted = await send(b, capture, second, second, firstHead)
+        expect(accepted.status).toBe(200)
+        const secondHead = store.reconstructDevicePage(U, D, P)
+        expect(sha(secondHead.bytes)).toBe(sha(second))
+        expect(store.overlayAtHead(U, D, P)).toEqual(overlay)
+        const drafts = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts
+        const retained = drafts.map(({ id }) => decodeSnapshot(store.readLegacySnapshotRecovery(U, id)!.bytes))
+        expect(retained.map(draft => sha(draft.rm))).toContain(sha(first))
+        expect(retained.map(draft => sha(draft.rm))).toContain(sha(second))
+        const recomputed = await send(a, capture, first, second, secondHead)
+        expect(recomputed.headers.get('x-weft-editor-result-replayed')).toBe('1')
+        expect(recomputed.headers.get('x-weft-native-sha256')).toBe(sha(first))
+        expect(await recomputed.json()).toEqual(receipt)
+        expect((await send(a, capture, second, second)).status).toBe(422)
+        const chosenReceipt = await accepted.json()
+        expect(chosenReceipt).toMatchObject({ nativeSha256: sha(second), merged: false, observedAssets: [] })
+        expect(await (await send(b, capture, second, first, firstHead)).json()).toEqual(chosenReceipt)
+        expect(store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts).toEqual(drafts)
+        const firstCursor = Number(firstHead.revision.match(/^ops:(\d+)/)![1])
+        for (let i = 0; i <= SNAPSHOT_KEEP; i++) {
+            store.putSnapshot(U, D, P, encodeSnapshot(secondHead.bytes, overlay))
+        }
+        expect(sha(store.stateAt(U, D, P, firstCursor).rm)).toBe(sha(first))
+
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(blank), true)
+        const restored = store.reconstructDevicePage(U, D, P)
+        expect(await (await send(a, capture, first, first)).json()).toEqual(receipt)
+        const late = tabletDraw(baseline.bytes, point(77))
+        const didNotWin = tabletDraw(late, point(78), secondAuthor)
+        const lateCapture = 'b'.repeat(64)
+        expect((await send(a, lateCapture, late, didNotWin, restored, sha(late),
+            { ...baseline, bytes: late })).status).toBe(422)
+        const preserved = await send(a, lateCapture, late, didNotWin, restored)
+        expect(preserved.status).toBe(200)
+        expect(preserved.headers.get('x-weft-editor-result-retained-after-restore')).toBe('1')
+        expect(preserved.headers.get('x-weft-editor-output-sha256')).toBe(sha(didNotWin))
+        const preservedAck = await preserved.json()
+        expect(preservedAck).toMatchObject({ revision: restored.revision, nativeSha256: sha(restored.bytes), merged: true })
+        const recovered = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts.map(({ id }) =>
+            sha(decodeSnapshot(store.readLegacySnapshotRecovery(U, id)!.bytes).rm))
+        expect(recovered).toContain(sha(late))
+        expect(recovered).toContain(sha(restored.bytes))
+        expect(recovered).not.toContain(sha(didNotWin))
+        const preservedAgain = await readReceipt(a, lateCapture, late)
+        expect(preservedAgain.headers.get('x-weft-editor-result-retained-after-restore')).toBe('1')
+        expect(preservedAgain.headers.get('x-weft-editor-result-replayed')).toBe('1')
+        expect(await preservedAgain.json()).toEqual(preservedAck)
+        const replay = await readReceipt(a, capture, first)
+        expect(replay.headers.get('x-weft-editor-result-replayed')).toBe('1')
+        expect(replay.headers.get('x-weft-stock-capture-id')).toBe(capture)
+        expect(replay.headers.get('x-weft-native-sha256')).toBe(sha(first))
+        expect(await replay.json()).toEqual(receipt)
+        expect((await readReceipt(a, capture, second)).status).toBe(422)
+        const unowned = await readReceipt(store.mintDeviceToken(U, 'another editor'), capture, first)
+        expect(unowned.headers.get('x-weft-editor-result-replayed')).toBeNull()
+        expect(unowned.headers.get('x-rm-revision')).toBe(restored.revision)
+        await unowned.body?.cancel()
+        for (const route of ['rm-scene', 'rm-observed']) {
+            const fallback = await fetch(url.replace('rm-editor-result', route), {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': a, 'x-base-revision': baseline.revision,
+                    'x-weft-native-base-sha256': sha(baseline.bytes),
+                    [route === 'rm-scene' ? 'x-weft-stock-capture-id' : 'x-weft-editor-capture-id']: capture },
+                body: Buffer.from(first),
+            })
+            expect(fallback.status).toBe(200)
+            expect(await fallback.json()).toMatchObject({ revision: restored.revision, nativeSha256: sha(restored.bytes) })
+        }
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(restored)
+        const next = tabletDraw(restored.bytes, point(89))
+        expect((await send(a, 'c'.repeat(64), next, next, restored, sha(next), restored)).status).toBe(200)
+        expect(sha(store.reconstructDevicePage(U, D, P).bytes)).toBe(sha(next))
+    } finally {
+        relay.stop()
+    }
+})
+
+test('editor native checkpoints retain first-use and conflicting same-name image bytes', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const token = store.mintDeviceToken(U, 'editor images')
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const imageId = 'bbbbbbbb-0000-4000-a000-000000000002'
+    const name = imageId + '.png'
+    const firstAsset = Uint8Array.of(1, 2, 3)
+    const secondAsset = Uint8Array.of(4, 5, 6)
+    const doc = RmDocument.parse(blank)
+    doc.blocks.push({
+        type: 'sceneImageInfo', extraData: new Uint8Array(), version: { min: 1, current: 1 },
+        images: [{ uuid: imageId, filename: lww(crdtId(1, 11), name), flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
+    })
+    doc.appendImage({
+        kind: 'image', uuid: lww(crdtId(1, 12), uuidToBytesLE(imageId)), timestamp: crdtId(0, 0),
+        vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+    }, { authorUuid: TABLET_AUTHOR })
+    const first = doc.serialize()
+    const second = tabletDraw(first, [{ x: 20, y: 5 }, { x: 20, y: 30 }])
+    const url = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}/rm-editor-result`
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(blank))
+        const baseline = store.reconstructDevicePage(U, D, P)
+        const send = (captureId: string, head: typeof baseline, input: Uint8Array, output: Uint8Array, asset: Uint8Array,
+            headAssetProof: Record<string, string>, outputAssetProof: Record<string, string>, predecessors?: Record<string, string>, direct = false) => {
+            const pageId = crypto.randomUUID()
+            const bundle = {
+                version: 1,
+                notebook: { id: crypto.randomUUID(), type: 'notebook', name: 'Frozen page', parent: '', pages: [{ id: pageId, template: 'Blank' }] },
+                pages: [{ id: pageId, overlay: { shapes: [] }, nativeBase64: Buffer.from(input).toString('base64'), nativeSha256: sha(input),
+                    assets: [
+                        { name, sha256: sha(asset), base64: Buffer.from(asset).toString('base64') },
+                        { name: 'removed.png', sha256: sha(asset), base64: Buffer.from(asset).toString('base64') },
+                    ] }],
+            }
+            return fetch(url, {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': token, 'x-weft-stock-capture-id': captureId,
+                    'x-base-revision': head.revision, 'x-weft-native-base-sha256': sha(head.bytes),
+                    'x-weft-native-input-base-revision': direct ? head.revision : baseline.revision,
+                    'x-weft-native-input-base-sha256': sha(direct ? head.bytes : baseline.bytes),
+                    ...(direct && { 'x-weft-editor-direct-save': '1' }),
+                    'x-weft-native-input-sha256': sha(input), 'x-weft-native-input-length': String(input.length),
+                    'x-weft-native-output-length': String(output.length),
+                    'x-weft-editor-head-assets': JSON.stringify(headAssetProof),
+                    'x-weft-editor-output-asset-digests': JSON.stringify({ ...outputAssetProof, 'removed.png': sha(asset) }),
+                    ...(predecessors && { 'x-weft-editor-asset-predecessors': JSON.stringify(predecessors) }),
+                    'x-weft-stock-asset-digests': JSON.stringify({ [name]: sha(asset) }) },
+                body: Buffer.concat([input, output, Buffer.from(JSON.stringify(bundle))]),
+            })
+        }
+        const absent = await send('a'.repeat(64), baseline, first, first, firstAsset, {}, { [name]: sha(firstAsset) })
+        expect(absent.status).toBe(200)
+        expect(sha(store.getAsset(U, D, P, name)!)).toBe(sha(firstAsset))
+        const firstHead = store.reconstructDevicePage(U, D, P)
+        const read = await fetch(url, { headers: { connection: 'close', 'x-device-token': token } })
+        expect(JSON.parse(read.headers.get('x-weft-editor-head-assets')!)).toEqual({ [name]: sha(firstAsset) })
+        await read.body?.cancel()
+        const replacing = await send('b'.repeat(64), firstHead, second, second, secondAsset,
+            { [name]: sha(firstAsset) }, { [name]: sha(secondAsset) })
+        expect(replacing.status).toBe(422)
+        const staleAssetProof = await send('b'.repeat(64), firstHead, second, first, secondAsset,
+            { [name]: sha(secondAsset) }, { [name]: sha(firstAsset) })
+        expect(staleAssetProof.status).toBe(422)
+        const choseHead = await send('b'.repeat(64), firstHead, second, first, secondAsset,
+            { [name]: sha(firstAsset) }, { [name]: sha(firstAsset) })
+        expect(choseHead.status).toBe(200)
+        expect(await choseHead.json()).toMatchObject({ nativeSha256: sha(first), merged: true, observedAssets: [name] })
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(firstHead)
+        expect(sha(store.getAsset(U, D, P, name)!)).toBe(sha(firstAsset))
+        const drafts = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts
+        const retained = drafts.filter(draft => draft.reason === 'stock-notebook').map(draft =>
+            JSON.parse(Buffer.from(store.readLegacySnapshotRecovery(U, draft.id)!.bytes).toString()).pages[0])
+        expect(retained).toEqual(expect.arrayContaining([
+            expect.objectContaining({ nativeSha256: sha(first), assets: [{ name, sha256: sha(firstAsset), base64: 'AQID' }] }),
+            expect.objectContaining({ nativeSha256: sha(second), assets: [{ name, sha256: sha(secondAsset), base64: 'BAUG' }] }),
+        ]))
+        const replaced = await send('c'.repeat(64), firstHead, first, first, secondAsset,
+            { [name]: sha(firstAsset) }, { [name]: sha(secondAsset) }, { [name]: sha(firstAsset) })
+        expect(replaced.status).toBe(200)
+        expect(sha(store.getAsset(U, D, P, name)!)).toBe(sha(secondAsset))
+        const after = store.reconstructDevicePage(U, D, P)
+        expect(after.revision).not.toBe(firstHead.revision)
+        expect(after.bytes).toEqual(firstHead.bytes)
+        const versions = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts
+            .filter(draft => draft.reason === 'stock-notebook').map(draft =>
+                JSON.parse(Buffer.from(store.readLegacySnapshotRecovery(U, draft.id)!.bytes).toString()).pages[0])
+        expect(versions).toEqual(expect.arrayContaining([firstAsset, secondAsset].map(image =>
+            expect.objectContaining({ nativeSha256: sha(first), assets: [
+                { name, sha256: sha(image), base64: Buffer.from(image).toString('base64') },
+            ] }))))
+        const draftCount = store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts.length
+        const unchangedImage = { [name]: sha(secondAsset) }
+        const direct = await send('d'.repeat(64), after, second, second, secondAsset, unchangedImage, unchangedImage, undefined, true)
+        expect(direct.status).toBe(200)
+        expect((await direct.json()).merged).toBe(false)
+        expect(store.listLegacySnapshotRecovery(U, Number.MAX_SAFE_INTEGER, D, P).drafts.length).toBe(draftCount)
+        expect(store.getAsset(U, D, P, 'removed.png')).toBeNull()
+        expect(store.reconstructDevicePage(U, D, P).bytes).toEqual(second)
+        expect(sha(store.getAsset(U, D, P, name)!)).toBe(sha(secondAsset))
+
+
+    } finally {
+        relay.stop()
+    }
+})
+
 test('a delayed stock sibling joins independent edits and a lost ACK cannot replay it after a restore', async () => {
     const relay = startCloud({ port: 0 })
     const { store } = relay

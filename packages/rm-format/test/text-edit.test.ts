@@ -13,6 +13,7 @@ import {
     linearizeRootText,
     mergeRootTextInto,
     rootTextCharPositions,
+    retainedRootTextLineage,
     crdtId,
     crdtIdKey,
     lww,
@@ -44,6 +45,33 @@ test('create + insert + roundtrip: a page grows a text column from nothing', () 
     const rt = back.tree().rootText!
     expect(rt.posX).toBe(-468)
     expect(rt.width).toBe(936)
+})
+
+test('native text lineage keeps proved characters and drops erased or reused physical and logical IDs', () => {
+    const before = RmDocument.empty(WEB)
+    createRootText(before)
+    const first = insertText(before, null, 'abc', { authorUuid: WEB })
+    const last = insertText(before, crdtId(first.part1, first.part2 + 2), 'd', { authorUuid: WEB })
+    const key = (offset: number) => `${WEB}:${first.part2 + offset}`
+    const lineage = {
+        [key(0)]: { clock: 710, right: key(1) }, [key(1)]: { clock: 711 },
+        [key(2)]: { clock: 712 }, [`${WEB}:${last.part2}`]: { clock: 713 },
+    }
+    const chosen = roundtrip(before)
+    const items = chosen.rootTextBlock!.textItems
+    const run = items[0]!
+    run.value = 'aXc'
+    items.pop()
+    expect(retainedRootTextLineage(before, chosen, lineage)).toEqual({ [key(0)]: { clock: 710 }, [key(2)]: { clock: 712 } })
+    items.push({ ...run, itemId: crdtId(first.part1, 712), value: 'fresh' })
+    expect(retainedRootTextLineage(before, chosen, lineage)).toEqual({ [key(0)]: { clock: 710 } })
+
+    const erased = roundtrip(before)
+    deleteText(erased, [crdtId(first.part1, first.part2 + 1)])
+    const survivors = retainedRootTextLineage(before, erased, lineage)
+    expect(survivors?.[key(0)]).toEqual({ clock: 710 })
+    expect(survivors?.[key(1)]).toBeUndefined()
+    expect(survivors?.[`${WEB}:${last.part2}`]).toEqual({ clock: 713 })
 })
 
 test('insert after a specific char lands mid-text and survives roundtrip', () => {

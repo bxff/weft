@@ -80,6 +80,15 @@ pub fn start(state: AppState) -> notify::Result<notify::RecommendedWatcher> {
 /// Returns true when the event is fully handled (or permanently skippable);
 /// false means a transient failure the debounce loop should retry.
 async fn emit_change(state: &AppState, path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if path.strip_prefix(&state.store.xochitl_dir).ok()
+        .and_then(|path| path.components().next())
+        .and_then(|part| part.as_os_str().to_str())
+        .is_some_and(|name| state.store.is_native_conflict_scratch(name.strip_suffix(".metadata")
+            .or_else(|| name.strip_suffix(".content")).unwrap_or(name)))
+    {
+        return true;
+    }
     // metadata/content change (rename/create/move): refresh the doc list
     if matches!(
         path.extension().and_then(|e| e.to_str()),

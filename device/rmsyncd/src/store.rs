@@ -13,6 +13,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 mod document_reload;
+#[cfg(target_os = "linux")]
+mod native_conflict;
+#[cfg(target_os = "linux")]
+pub(crate) use native_conflict::NativeConflictAsset;
 mod page_catalogue;
 #[cfg(target_os = "linux")]
 mod qt_lock;
@@ -31,6 +35,10 @@ pub struct Store {
     stock_owns_index: bool,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
+    #[cfg(all(target_os = "linux", test))]
+    editor_lock_directory: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    native_conflict_lock: Arc<Mutex<()>>,
     document_reloads: Option<document_reload::Queue>,
 }
 
@@ -132,7 +140,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     device: u64,
     inode: u64,
@@ -190,6 +198,10 @@ impl Store {
             stock_owns_index: false,
             #[cfg(target_os = "linux")]
             editor_page_locks: false,
+            #[cfg(all(target_os = "linux", test))]
+            editor_lock_directory: None,
+            #[cfg(target_os = "linux")]
+            native_conflict_lock: Arc::new(Mutex::new(())),
             document_reloads: None,
         }
     }
@@ -208,7 +220,13 @@ impl Store {
 
     #[cfg(target_os = "linux")]
     fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
-        self.editor_page_locks.then(|| qt_lock::NotebookLocks::acquire(doc)).transpose()
+        self.editor_page_locks.then(|| {
+            #[cfg(test)]
+            if let Some(directory) = &self.editor_lock_directory {
+                return qt_lock::NotebookLocks::acquire_in(directory, doc);
+            }
+            qt_lock::NotebookLocks::acquire(doc)
+        }).transpose()
     }
 
     pub(crate) fn with_document_reload_queue(mut self, path: PathBuf) -> Self {
@@ -320,6 +338,10 @@ impl Store {
                 // cannot refer to a previously reported catalogue identity.
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            if self.is_native_conflict_scratch(&id) {
+                continue;
+            }
             if authoritative {
                 if id.starts_with('.') {
                     continue;

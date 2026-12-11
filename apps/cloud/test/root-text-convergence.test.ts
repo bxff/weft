@@ -91,7 +91,8 @@ test.each(['web', 'tablet'])('same-gap text survives %s-first delivery and retri
     expect(head(store)).toEqual(settled)
 })
 
-test.each(['web', 'tablet'])('a stale %s deletion follows only its own re-clocked run through compaction and restart', (first) => {
+test.each(['web', 'tablet', 'browser after editor checkpoint'])('a stale deletion follows only its own re-clocked run through compaction and restart (%s)', (scenario) => {
+    const first = scenario === 'tablet' ? 'tablet' : 'web'
     const { store, path, initial } = fixture()
     const firstAuthor = first === 'web' ? web : tablet
     const old = fork(initial.bytes, firstAuthor, '\nrepeat🪶')
@@ -104,6 +105,23 @@ test.each(['web', 'tablet'])('a stale %s deletion follows only its own re-clocke
     saveOld(store, old.doc, initial.revision)
     const olderRevision = head(store).revision
     saveOther(store, second.doc, initial.revision)
+    const suffix = scenario === 'browser after editor checkpoint' ? '!' : ''
+    if (suffix) {
+        const basis = head(store)
+        const updated = RmDocument.parse(basis.bytes)
+        insertText(updated, positions(updated).at(-1)!.id, suffix, { authorUuid: peer })
+        const bytes = updated.serialize()
+        const sha = (value: Uint8Array) => new Bun.CryptoHasher('sha256').update(value).digest('hex')
+        const result = store.applyDevicePut(user, notebook, page, bytes, basis.revision, 'editor', undefined, true, {
+            baseSha256: sha(basis.bytes), historyToken: store.mintDeviceToken(user, 'editor'), captureId: sha(bytes),
+            editorResult: { input: bytes, inputAssets: [], outputAssets: [], inputAssetBytes: new Map(),
+                directSave: true, basisRevision: basis.revision, basisSha256: sha(basis.bytes), admit: () => null },
+        })
+        expect(result.nativeSha256).toBe(sha(bytes))
+        const aliases = store.guardedTextAliases(user, notebook, page, Number(basis.revision.split('+')[1]))
+        expect(Object.keys(aliases!)).not.toHaveLength(0)
+        expect(store.guardedTextAliases(user, notebook, page, Number(result.revision.split('+')[1]))).toEqual(aliases)
+    }
     store.appendOps(user, notebook, page, [encodeOp({
         op: 'delete-object', id: 'unrelated-shape', version: { ts: 1, actor: web },
     })], web)
@@ -122,10 +140,10 @@ test.each(['web', 'tablet'])('a stale %s deletion follows only its own re-clocke
         && position.id.part2 < old.start.part2 + [...'\nrepeat🪶'].length).map(position => position.id)
     deleteText(old.doc, ids)
     saveOld(restarted, old.doc, olderRevision)
-    expect(rendered(RmDocument.parse(head(restarted).bytes))).toBe('A\nrepeat🪶🪶Z')
+    expect(rendered(RmDocument.parse(head(restarted).bytes))).toBe('A\nrepeat🪶🪶Z' + suffix)
     // Replaying the original concurrent edit cannot resurrect the deletion.
     saveOther(restarted, second.doc, initial.revision)
-    expect(rendered(RmDocument.parse(head(restarted).bytes))).toBe('A\nrepeat🪶🪶Z')
+    expect(rendered(RmDocument.parse(head(restarted).bytes))).toBe('A\nrepeat🪶🪶Z' + suffix)
 })
 
 test.each(['web', 'tablet'])('a concurrently retargeted text anchor survives %s-first delivery', (first) => {

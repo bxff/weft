@@ -107,6 +107,7 @@ export {
     rootTextUnresolvedMergeSlots,
     verifyOpaqueRootText,
     rootTextStateKey,
+    retainedRootTextLineage,
     diffCodePoints,
     type FormatPlan,
     type CodePointDiff,
