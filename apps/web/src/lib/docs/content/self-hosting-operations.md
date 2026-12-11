@@ -133,7 +133,9 @@ Then set the web app's `PUBLIC_CLOUD_URL` to this server's public origin.
 
 Set `WEFT_TABLET_RECOVERY=1` in `weft.service` and restart the daemon to enable checkpoint capture. Both the tablet and relay need recovery support. The backfill skips pages with missing or conflicting resources.
 
-The tablet stores checkpoints under `/home/root/weft/recovery-v1`. They can include native pages, editable browser shapes, and images. The unencrypted store allows up to 256 MiB across link identities and defers new captures when full. Checkpoints remain after disabling capture, changing the link, or deleting relay data. To remove them, stop the daemon and delete the recovery directory. Keep a separate backup.
+The tablet stores checkpoints under `/home/root/weft/recovery-v1`. They can include native pages, editable browser shapes, and images. The unencrypted store allows up to 256 MiB across link identities and defers new captures when full. Checkpoints remain after disabling capture, changing the link, or deleting relay data. To remove them, stop the daemon and delete the recovery directory.
+
+The stock USB backup covers native documents only. Before a factory reset, let sync finish and leave the tablet idle. Use SSH to copy `/home/root/weft/recovery-v1` and the matching native notebook files from `/home/root/.local/share/remarkable/xochitl` to your computer. Keep the original notebook IDs for `restore-notebook`.
 
 ### Recover editable shapes on an existing tablet duplicate
 
