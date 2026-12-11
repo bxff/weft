@@ -1,13 +1,14 @@
-import { hasPaperProGrain, progressivePaperProInk, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
+import { hasPaperProGrain, rasterizePaperProInk, retainPaperProInk, type NativeStroke, type NativeCamera, type NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import { PenColor, type Line } from '@weft/rm-format'
 import { clearOutsideViewport, createGlyphRaster } from './native-glyph-raster.mjs'
+import type { InkBand } from './ink-band.worker'
 import type { NotesTextPaint, NotesFacePhase } from './native-notes-text'
 import type { NativeNotesRaster } from './native-font-profile'
 
 export type PackedStroke = { line: Omit<Line, 'points'>; points: Float64Array }
 type Scene = { revision: number; foreground?: number; notes?: NotesTextPaint; order: { id: number; argb?: number }[]; insert: { id: number; stroke: PackedStroke }[] }
 export type NotesCamera = NativeCamera & { facePhases?: Record<string, NotesFacePhase>; landscape?: boolean }
-type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; retain?: { baseId?: number } }
+type RasterRequest = Scene | { id: number; camera: NotesCamera; skipEmpty?: boolean; liveInk?: boolean; retain?: { baseId?: number } }
 export type InkRequest = RasterRequest | { primeNotesRaster: NativeNotesRaster }
 type Entry = { line: Line; left: number; right: number; top: number; bottom: number }
 let foreground: number | undefined
@@ -18,7 +19,8 @@ const fallbackFaces = new Map<string, Promise<string>>()
 let fallbackSurface: OffscreenCanvas | undefined
 let pending: Promise<void> = Promise.resolve()
 let lines = new Map<number, Entry>()
-let scene: (Entry & NativeStroke)[] = []
+type SceneStroke = Entry & NativeStroke & {id: number}
+let scene: SceneStroke[] = []
 let inkRevision = 0
 let noteBase: {id: number; inkRevision: number; viewKey: string} | undefined
 let retainedInk: {revision: number; viewKey: string; paint: ReturnType<typeof retainPaperProInk>} | undefined
@@ -215,67 +217,138 @@ function presentOnSheet(pixels: Uint8ClampedArray) {
     }
 }
 
-// Keep complete page-space coverage while the exact viewport is being refined.
-// Bound both the longest texture edge and total bytes, including unusually tall pages.
-async function postOverview(revision: number) {
+// Bounds are in page coordinates. Changing the budget changes the extent we
+// prepaint, never the scale used to generate stroke edges or Pencil grain.
+let sceneBounds: NativeRasterRegion
+function boundsOf(strokes: Entry[]) {
     let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity
-    for (const stroke of scene) {
-        left = Math.min(left, stroke.left)
-        top = Math.min(top, stroke.top)
-        right = Math.max(right, stroke.right)
-        bottom = Math.max(bottom, stroke.bottom)
+    for (const s of strokes) {
+        left = Math.min(left, s.left)
+        top = Math.min(top, s.top)
+        right = Math.max(right, s.right)
+        bottom = Math.max(bottom, s.bottom)
     }
-    const w = right - left, h = bottom - top
-    if (!(w > 0 && h > 0 && Number.isFinite(w) && Number.isFinite(h))) return
-    const scale = Math.min(1, 4094 / Math.max(w, h), Math.sqrt(2_000_000 / (w * h)))
-    const x = -Math.floor(left * scale), y = -Math.floor(top * scale)
-    const camera = {width: Math.ceil(right * scale) + x, height: Math.ceil(bottom * scale) + y, scale, x, y}
-    const source = scene
-    const image = new ImageData(camera.width, camera.height)
-    image.data.fill(255)
-    const passes = progressivePaperProInk(source, camera, image.data)
-    let deadline = performance.now() + 8
-    let pass = passes.next()
-    while (!pass.done) {
-        if (performance.now() >= deadline) {
-            await new Promise(resolve => setTimeout(resolve, 0))
-            if (source !== scene) return
-            deadline = performance.now() + 8
-        }
-        pass = passes.next()
-    }
-    presentOnSheet(image.data)
-    const bitmap = await createImageBitmap(image, { premultiplyAlpha: 'premultiply' })
-    if (source !== scene) bitmap.close()
-    else self.postMessage({ overview: revision, camera, bitmap, hasGrain: source.some(s => hasPaperProGrain(s.line.tool)) }, { transfer: [bitmap] })
+    return {left, top, right, bottom}
 }
 
-let overviewRevision: number | undefined
+const bands: {worker: Worker; ids: Set<number>}[] = []
+let parallelInk = true
+let inkSurface: OffscreenCanvas | undefined
+async function paintInkBitmap(strokes: SceneStroke[], camera: NotesCamera) {
+    const {width, height, scale} = camera
+    const image = new ImageData(width, height)
+    const count = Math.min(6, Math.max(1, (navigator.hardwareConcurrency || 2) - 2), Math.ceil(height / 256))
+    if (strokes.length < 160 || count < 2 || !parallelInk || typeof Worker === 'undefined') {
+        image.data.fill(255)
+        rasterizePaperProInk(strokes, camera, image.data)
+    } else {
+        const outcomes = await Promise.allSettled(Array.from({length:count}, async (_, i) => {
+            const top = Math.floor(i * height / count), bottom = Math.floor((i + 1) * height / count)
+            const part = strokes.filter(s => s.bottom * scale + camera.y >= top && s.top * scale + camera.y <= bottom)
+            if (!part.length) {
+                image.data.fill(255, top * width * 4, bottom * width * 4)
+                return
+            }
+            const band = bands[i] ??= {
+                worker:new Worker(new URL('./ink-band.worker.ts', import.meta.url), {type:'module'}), ids:new Set(),
+            }
+            const {worker} = band
+            const order = part.map(s => s.id)
+            const insert: InkBand['insert'] = part.filter(s => !band.ids.has(s.id)).map(s => [s.id,{line:s.line,argb:s.argb}])
+            band.ids = new Set(order)
+            return new Promise<void>((resolve, reject) => {
+                worker.onmessage = ({data}: MessageEvent<Uint8ClampedArray>) => {
+                    image.data.set(data, top * width * 4)
+                    resolve()
+                }
+                worker.onerror = event => {
+                    worker.terminate()
+                    delete bands[i]
+                    reject(event)
+                }
+                worker.postMessage({order, insert, camera:{...camera, height:bottom-top, y:camera.y-top}} satisfies InkBand)
+            })
+        }))
+        if (outcomes.some(result => result.status === 'rejected')) {
+            parallelInk = false
+            for (const band of bands) band?.worker.terminate()
+            bands.length = 0
+            image.data.fill(255)
+            rasterizePaperProInk(strokes, camera, image.data)
+        }
+    }
+    presentOnSheet(image.data)
+    inkSurface ??= new OffscreenCanvas(width, height)
+    if (inkSurface.width !== width) inkSurface.width = width
+    if (inkSurface.height !== height) inkSurface.height = height
+    const context = inkSurface.getContext('2d')
+    if (!context) return createImageBitmap(image, {premultiplyAlpha:'premultiply'})
+    context.putImageData(image, 0, 0)
+    return inkSurface.transferToImageBitmap()
+}
+
+async function paintLiveInk(id: number, view: NotesCamera) {
+    const {scale} = view
+    const margin = view.width * view.height > 6_000_000 ? 0 : Math.min(192, Math.ceil(Math.min(view.width, view.height) / 6))
+    const pad = (view.width + 2 * margin) * (view.height + 2 * margin) <= 16777216 ? margin : 0
+    let coverage = {left:-view.x-pad, top:-view.y-pad, right:view.width-view.x+pad, bottom:view.height-view.y+pad}
+    const intersects = (s: Entry) => s.left * scale < coverage.right && s.right * scale > coverage.left &&
+        s.top * scale < coverage.bottom && s.bottom * scale > coverage.top
+    const fullWidth = (sceneBounds.right - sceneBounds.left) * scale
+    const fullHeight = (sceneBounds.bottom - sceneBounds.top) * scale
+    // A compact page can keep every stroke sharp during a pan at this scale.
+    // Only extend a nonempty viewport, so an empty arrival stays cheap.
+    if (scene.length <= 128 && fullWidth * fullHeight <= 2_000_000 && Math.max(fullWidth, fullHeight) <= 4094 &&
+        scene.some(intersects)) {
+        coverage = {left:Math.floor(sceneBounds.left * scale), top:Math.floor(sceneBounds.top * scale),
+            right:Math.ceil(sceneBounds.right * scale), bottom:Math.ceil(sceneBounds.bottom * scale)}
+    }
+    const strokes = scene.filter(intersects)
+    if (!strokes.length) {
+        self.postMessage({id, empty:true, coverage, sceneBounds})
+        return
+    }
+    const bounds = boundsOf(strokes)
+    const x = -Math.max(coverage.left, Math.floor(bounds.left * scale))
+    const y = -Math.max(coverage.top, Math.floor(bounds.top * scale))
+    const width = Math.min(coverage.right, Math.ceil(bounds.right * scale)) + x
+    const height = Math.min(coverage.bottom, Math.ceil(bounds.bottom * scale)) + y
+    const camera = {...view, x, y, width, height}
+    const bitmap = await paintInkBitmap(strokes, camera)
+    self.postMessage({id, bitmap, camera, coverage, sceneBounds}, {transfer:[bitmap]})
+}
 
 async function onInkRequest(data: RasterRequest) {
     if ('order' in data) {
-        overviewRevision = data.order.length && !data.notes ? data.revision : undefined
         foreground = data.foreground
         notes = data.notes
         for (const { id, stroke } of data.insert) lines.set(id, unpack(stroke))
         const retained = new Map<number, Entry>()
-        const next = data.order.map<Entry & NativeStroke>(({ id, argb }) => {
+        const next = data.order.map<SceneStroke>(({ id, argb }) => {
             const entry = lines.get(id)!
             retained.set(id, entry)
-            return foreground === undefined ? { ...entry, argb } :
-                { ...entry, line: { ...entry.line, color: PenColor.BLACK } }
+            return foreground === undefined ? { ...entry, id, argb } :
+                { ...entry, id, line: { ...entry.line, color: PenColor.BLACK } }
         })
         if (next.length !== scene.length ||
             next.some((entry, i) => entry.line !== scene[i]?.line || entry.argb !== scene[i]?.argb)) inkRevision++
+        for (const band of bands) band?.ids.clear()
         scene = next
+        sceneBounds = boundsOf(next)
         lines = retained
         return
     }
     const { camera, id } = data
-    const visible = scene.filter(s => s.right * camera.scale + camera.x >= -4 &&
-        s.left * camera.scale + camera.x <= camera.width + 4 && s.bottom * camera.scale + camera.y >= -4 &&
-        s.top * camera.scale + camera.y <= camera.height + 4)
     try {
+        if (data.liveInk && !notes) {
+            noteBase = undefined
+            retainedInk = undefined
+            await paintLiveInk(id, camera)
+            return
+        }
+        const visible = scene.filter(s => s.right * camera.scale + camera.x >= -4 &&
+            s.left * camera.scale + camera.x <= camera.width + 4 && s.bottom * camera.scale + camera.y >= -4 &&
+            s.top * camera.scale + camera.y <= camera.height + 4)
         const started = performance.now()
         const hasGrain = !!(data.skipEmpty && visible.some(s => hasPaperProGrain(s.line.tool)))
         if (notes) {
@@ -321,37 +394,9 @@ async function onInkRequest(data: RasterRequest) {
         }
         const pixels = rasterizePaperProInk(visible, camera)
         presentOnSheet(pixels)
-        // Live zoom tiles need the complete painted region, including solid
-        // strokes over grain. Derive it from the final alpha after compositing.
-        let inkBounds: NativeRasterRegion | undefined
-        if (hasGrain) {
-            let left = camera.width, right = 0, top = camera.height, bottom = 0
-            const rgba = new Uint32Array(pixels.buffer)
-            for (let y = 0; y < camera.height; y++) {
-                const row = y * camera.width
-                let x = 0, last = camera.width - 1
-                while (x <= last && !(rgba[row + x]! >>> 24)) x++
-                if (x > last) continue
-                while (!(rgba[row + last]! >>> 24)) last--
-                left = Math.min(left, x)
-                right = Math.max(right, last + 1)
-                top = Math.min(top, y)
-                bottom = y + 1
-            }
-            if (right > left) inkBounds = { left, right, top, bottom }
-        }
-        self.postMessage({ id, pixels, inkBounds, hasGrain: !!inkBounds }, { transfer: [pixels.buffer] })
+        self.postMessage({ id, pixels, hasGrain }, { transfer: [pixels.buffer] })
     } catch (error) {
         self.postMessage({ id, error: String(error) })
-    } finally {
-        if (overviewRevision !== undefined) {
-            const revision = overviewRevision
-            overviewRevision = undefined
-            void postOverview(revision).catch(error => {
-                // Overview failure must leave the ordered detail queue usable.
-                console.warn('Could not prepare ink overview', error)
-            })
-        }
     }
 }
 

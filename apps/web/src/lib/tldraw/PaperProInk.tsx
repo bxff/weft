@@ -1,12 +1,11 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
-import { coversVisibleInk, inkOverview, visibleArea } from './ink-overview'
 import { paperProViewRaster } from './page-camera'
 import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
+import { inkViewport } from './ink-viewport'
 import { paperProPaint } from './ink-ownership'
-import { inkPreview, type InkSample } from './ink-preview'
 import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
@@ -56,17 +55,19 @@ function inkPlacement(layer: HTMLElement, editor: Editor) {
 
 export function PaperProInk({ controller }: { controller: StudioController }) {
     const editor = useEditor()
+    const [lostViewport, setLostViewport] = useState(false)
     const ref = useRef<HTMLCanvasElement>(null)
-    const overviewRef = useRef<HTMLCanvasElement>(null)
-    const previewRef = useRef<HTMLCanvasElement>(null)
     useLayoutEffect(() => {
         const canvas = ref.current!
         const place = inkPlacement(canvas.parentElement!, editor)
-        const overview = overviewRef.current!
-        const preview = previewRef.current!
         const raster = notesRasterSetup()
-        const ctx = canvas.getContext('2d')
-        if (!ctx || typeof Worker === 'undefined') return
+        const useViewport = !raster && !lostViewport && innerWidth * innerHeight * devicePixelRatio ** 2 > 6_000_000
+        const display = useViewport ? inkViewport(canvas) : undefined
+        const bitmap = raster || display ? null : canvas.getContext('bitmaprenderer')
+        const ctx = bitmap || display ? null : canvas.getContext('2d')
+        if ((!ctx && !bitmap && !display) || typeof Worker === 'undefined') return
+        const lost = () => setLostViewport(true)
+        canvas.addEventListener('webglcontextlost', lost)
         const container = editor.getContainer()
         const ownsPaint = paperProPaint(editor)
         let worker: Worker | undefined
@@ -75,8 +76,6 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let eligible = false
         let failed = false
         let revision = 0
-        const coverage = inkOverview(overview)
-        let timer: ReturnType<typeof setTimeout> | undefined
         let requestedRevision = 0
         let requested: NotesCamera | undefined
         let submittedAt = 0
@@ -89,164 +88,153 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
         let ids = new Map<NativeStroke['line'], number>()
         let nextId = 0
         let published: NotesCamera | undefined
-        let publishedEmpty = false
         let publishedNotes: number | undefined
-        let gpu: ReturnType<typeof inkPreview> | null
-        let hasGrain = false
-        let sampled: NotesCamera | undefined
-        let inkBounds: NativeRasterRegion | undefined
-        let frame = 0
-        let lastSample = -Infinity
-        let warmup = 0
-        const largeView = (view: NotesCamera) => view.width * view.height > 6_000_000
-        const cancelWarmup = () => {
-            if (warmup && typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(warmup)
-            else window.clearTimeout(warmup)
-            warmup = 0
-        }
-        const showCoverage = (current: NotesCamera) => {
-            const visible = coverage.needed(current, publishedEmpty ? undefined : published)
-            const sampling = preview.style.display === 'block'
-            overview.style.display = visible && !sampling ? 'block' : 'none'
-            canvas.style.display = published && !publishedEmpty && !sampling && !(visible && foreground !== undefined)
-                ? 'block' : 'none'
-        }
-        const sampleLayers = (current: NotesCamera): InkSample[] => {
-            const layers: InkSample[] = []
-            if (coverage.needed(current, publishedEmpty ? undefined : published)) {
-                const layer = coverage.layer
-                if (layer) layers.push(layer)
-            }
-            if (published && !publishedEmpty && (!layers.length || foreground === undefined) &&
-                visibleArea(published, current) > 0) {
-                layers.push({ view: published, image: canvas, hasGrain, bounds: inkBounds })
-            }
-            return layers
+        let backing: NotesCamera | undefined
+        let emptyView: NotesCamera | undefined
+        let publishedRevision = -1
+        let coverage: NativeRasterRegion | undefined
+        let sceneBounds: NativeRasterRegion | undefined
+        let scheduled = 0
+        const sameView = (a: NotesCamera | undefined, b: NotesCamera) =>
+            a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y &&
+            a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
+        const covered = (v: NotesCamera) => {
+            if (revision !== publishedRevision || published?.scale !== v.scale) return false
+            if (!coverage || !sceneBounds) return sameView(published, v)
+            const left = Math.max(-v.x, Math.floor(sceneBounds.left * v.scale))
+            const top = Math.max(-v.y, Math.floor(sceneBounds.top * v.scale))
+            const right = Math.min(v.width - v.x, Math.ceil(sceneBounds.right * v.scale))
+            const bottom = Math.min(v.height - v.y, Math.ceil(sceneBounds.bottom * v.scale))
+            return left >= right || top >= bottom || (left >= coverage.left && top >= coverage.top &&
+                right <= coverage.right && bottom <= coverage.bottom)
         }
         const hide = () => {
-            cancelWarmup()
-            cancelAnimationFrame(frame)
-            frame = 0
-            sampled = undefined
-            coverage.clear()
             ownsPaint.set(false)
             container.removeAttribute('data-weft-ink-ready')
+            container.removeAttribute('data-weft-exact-notes')
             canvas.style.display = 'none'
-            preview.style.display = 'none'
             delete canvas.dataset.camera
             delete canvas.dataset.notesPaintMs
             delete canvas.dataset.notesVersion
-            container.removeAttribute('data-weft-exact-notes')
             published = undefined
+            emptyView = undefined
+            backing = undefined
             publishedNotes = undefined
+            coverage = undefined
         }
-        // A large scene may still be preparing its overview when the user
-        // travels to another part of the page. Let that viewport paint first.
-        const needsCoverage = (view: NotesCamera) => {
-            if (coverage.ready || notes) return false
-            return visibleArea(published, view) < view.width * view.height - 0.5
-        }
-        const paint = () => {
+        const paint = (sample?: NotesCamera) => {
             if (busy || !eligible || failed) return
-            requested = viewportCamera(editor)
-            if (published && editor.inputs.getIsPinching() && !needsCoverage(requested)) return
-            requestedRevision = revision
-            if (!requested.width || !requested.height || requested.width * requested.height > 16777216) {
+            const current = sample ?? viewportCamera(editor)
+            if (publishedRevision === revision && sameView(emptyView, current)) {
+                canvas.dataset.camera = JSON.stringify(current)
+                return
+            }
+            if (covered(current)) {
+                const encoded = JSON.stringify(current)
+                if (canvas.dataset.camera !== encoded) canvas.dataset.camera = encoded
+                return
+            }
+            if (!current.width || !current.height || current.width * current.height > 16777216) {
                 hide()
                 return
             }
+            requested = current
+            requestedRevision = revision
             busy = true
             submittedAt = performance.now()
             worker!.postMessage({
-                id: version, camera: requested, skipEmpty: true,
+                id: ++version, camera: current, skipEmpty: true, liveInk: !notes,
                 retain: notes ? {baseId:publishedNotes} : undefined,
             } satisfies InkRequest)
         }
-        const schedule = (delay: number) => {
-            version++
-            clearTimeout(timer)
-            timer = setTimeout(() => {
-                timer = undefined
-                if (published && editor.inputs.getIsPinching() && !needsCoverage(viewportCamera(editor))) present()
-                else paint()
-            }, delay)
+        // Keep one render in flight. The tldraw layer carries the published
+        // surface while the worker generates detail for the latest camera.
+        const schedule = () => {
+            if (!scheduled) scheduled = requestAnimationFrame(() => {
+                scheduled = 0
+                if (!eligible) return
+                const current = viewportCamera(editor)
+                if (backing) place(canvas, backing, current, true)
+                paint(current)
+            })
         }
-        const sameCamera = (a: NotesCamera | undefined, b: NotesCamera) =>
-            a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y && a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
         const onFrame = ({ data }: MessageEvent) => {
             const receivedAt = performance.now()
-            if (data.overview !== undefined) {
-                const bitmap: ImageBitmap = data.bitmap
-                if (data.overview !== revision || failed || !eligible) {
-                    bitmap.close()
-                    return
-                }
-                const view: NotesCamera = data.camera
-                coverage.set(bitmap, view, data.hasGrain === true)
-                if (ownsPaint.get()) {
-                    coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
-                    const current = viewportCamera(editor)
-                    if (sampled && preview.style.display === 'block' && coverage.needed(current, publishedEmpty ? undefined : published)) {
-                        sampled = undefined
-                        present()
-                    } else showCoverage(current)
-                }
-                return
-            }
             busy = false
-            // While coverage is cold, a camera may move faster than any
-            // raster can finish. Publish a same-scene result in its original
-            // page position and request the latest missing region next.
-            const moved = data.id !== version
-            const current = moved && requestedRevision === revision && eligible && !data.error &&
-                !notes && !coverage.ready ? viewportCamera(editor) : undefined
-            const retainedArea = current && !publishedEmpty ? visibleArea(published, current) : 0
-            if (moved && (!current || data.empty || visibleArea(requested, current) <= retainedArea)) {
-                if (timer === undefined) paint()
+            if (!requested || !eligible || failed || requestedRevision !== revision) {
+                data.bitmap?.close()
+                paint()
                 return
             }
-            if (!requested || !eligible || failed) return
+            const current = viewportCamera(editor)
+            const moved = !sameView(requested, current)
             if (data.error) {
-                eligible = false
-                hide()
+                if (moved) paint()
+                else {
+                    eligible = false
+                    hide()
+                }
                 return
             }
-            const { width, height } = requested
-            const stationary = published && published.width === width && published.height === height &&
-                published.scale === requested.scale && published.x === requested.x && published.y === requested.y
-            const surfaceWidth = data.empty ? 1 : width
-            const surfaceHeight = data.empty ? 1 : height
-            if (canvas.width !== surfaceWidth) canvas.width = surfaceWidth
-            if (canvas.height !== surfaceHeight) canvas.height = surfaceHeight
-            if (data.baseId !== undefined) {
-                if (data.baseId !== publishedNotes || !stationary) {
-                    publishedNotes = undefined
-                    version++
-                    paint()
-                    return
+            const source: NotesCamera = data.camera ?? requested
+            const overlap = (v: NotesCamera) => {
+                const ratio = current.scale / v.scale
+                const left = current.x - v.x * ratio, top = current.y - v.y * ratio
+                return Math.max(0, Math.min(current.width, left + v.width * ratio) - Math.max(0, left)) *
+                    Math.max(0, Math.min(current.height, top + v.height * ratio) - Math.max(0, top))
+            }
+            const farther = backing && publishedRevision === revision &&
+                Math.abs(Math.log(backing.scale / current.scale)) <= Math.abs(Math.log(source.scale / current.scale)) &&
+                overlap(source) < overlap(backing)
+            if (moved && (covered(current) || data.empty || !overlap(source) || farther)) {
+                data.bitmap?.close()
+                paint()
+                return
+            }
+            // Keep the last sharp surface in page space on a trip through
+            // empty canvas. A return pan can reveal the same pixels immediately.
+            if (data.empty && backing && publishedRevision === revision && overlap(backing) === 0) {
+                emptyView = current
+                canvas.dataset.camera = JSON.stringify(current)
+                return
+            }
+            emptyView = undefined
+            const { width, height } = source
+            if (data.baseId !== undefined && (data.baseId !== publishedNotes || !sameView(published, requested))) {
+                publishedNotes = undefined
+                publishedRevision = -1
+                paint()
+                return
+            }
+            const surfaceWidth = data.empty ? 1 : width, surfaceHeight = data.empty ? 1 : height
+            if (!display && canvas.width !== surfaceWidth) canvas.width = surfaceWidth
+            if (!display && canvas.height !== surfaceHeight) canvas.height = surfaceHeight
+            if (data.bitmap) {
+                if (display) {
+                    if (!display.upload(data.bitmap)) {
+                        lost()
+                        return
+                    }
+                } else if (bitmap) bitmap.transferFromImageBitmap(data.bitmap)
+                else {
+                    ctx!.globalCompositeOperation = 'copy'
+                    ctx!.drawImage(data.bitmap, 0, 0)
+                    data.bitmap.close()
                 }
+            } else if (data.baseId !== undefined) {
                 const region = data.region
-                if (region) {
-                    ctx.putImageData(
-                        new ImageData(data.pixels, region.right - region.left, region.bottom - region.top),
-                        region.left, region.top,
-                    )
-                }
-            } else if (!data.empty) ctx.putImageData(new ImageData(data.pixels, width, height), 0, 0)
-            cancelAnimationFrame(frame)
-            frame = 0
-            sampled = undefined
-            inkBounds = data.inkBounds
-            hasGrain = data.hasGrain === true
+                if (region) ctx!.putImageData(
+                    new ImageData(data.pixels, region.right - region.left, region.bottom - region.top), region.left, region.top,
+                )
+            } else if (!data.empty) ctx!.putImageData(new ImageData(data.pixels, width, height), 0, 0)
+            if (data.empty) canvas.style.display = 'none'
+            else if (!data.notes || moved || !sameView(published, requested)) place(canvas, source, current, moved)
+            backing = data.empty ? undefined : source
+            coverage = data.coverage
+            sceneBounds = data.sceneBounds
             published = requested
-            publishedEmpty = data.empty === true
+            publishedRevision = revision
             publishedNotes = data.notes ? data.id : undefined
-            preview.style.display = 'none'
-            if (publishedEmpty) canvas.style.display = 'none'
-            else if (stationary && data.notes) canvas.style.display = 'block'
-            else place(canvas, requested, current)
-            coverage.place(canvas, publishedEmpty ? undefined : published, foreground !== undefined)
-            if (coverage.ready) showCoverage(current ?? requested)
             ownsPaint.set(true)
             container.setAttribute('data-weft-ink-ready', '')
             canvas.dataset.camera = JSON.stringify(requested)
@@ -264,30 +252,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 delete canvas.dataset.notesPaintMs
                 delete canvas.dataset.notesVersion
             }
-            cancelWarmup()
-            if (!moved && hasGrain && !notes && largeView(published)) {
-                // Upload a large backing once in idle time. Otherwise the first
-                // wheel frame has to compile the shader and upload the entire page.
-                const view = published
-                const prepare = () => {
-                    warmup = 0
-                    if (published !== view || timer !== undefined || editor.inputs.getIsPinching() || !sameCamera(view, viewportCamera(editor))) return
-                    if (gpu === undefined) gpu = inkPreview(preview) ?? null
-                    if (gpu?.draw([{ image: canvas, view, hasGrain, bounds: inkBounds }], view)) {
-                        // Show the identical settled pixels now so the compositor
-                        // has the large surface ready before the next wheel step.
-                        sampled = view
-                        preview.style.width = canvas.style.width
-                        preview.style.height = canvas.style.height
-                        preview.style.transform = canvas.style.transform
-                        preview.style.display = 'block'
-                        showCoverage(view)
-                    }
-                }
-                warmup = typeof window.requestIdleCallback === 'function'
-                    ? window.requestIdleCallback(prepare) : window.setTimeout(prepare, 120)
-            }
-            if (moved && timer === undefined) paint()
+            if (moved) paint()
         }
         const onError = () => {
             failed = true
@@ -323,7 +288,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             const layer = exactLayer || controller.paperProInkScene()
             const next = layer?.strokes ?? []
             const index = layer?.textZIndex ?? layer?.foreground?.zIndex
-            canvas.style.zIndex = overview.style.zIndex = preview.style.zIndex = index?.toString() ?? ''
+            canvas.style.zIndex = index?.toString() ?? ''
             const rgb = layer?.foreground?.rgb
             if (nextNotes === notes && rgb === foreground && scene.length === next.length &&
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
@@ -357,43 +322,7 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             ids = retained
             if (!worker && eligible) worker = startWorker()
             worker?.postMessage({ revision: ++revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
-            if (notes && ((raster && !published) || editor.getCameraState() === 'idle' && published)) {
-                // A text edit at a stationary camera has no camera debounce.
-                // Submit it in the same store callback as the updated scene.
-                version++
-                clearTimeout(timer)
-                timer = undefined
-                paint()
-            } else schedule(0)
-        }
-        const present = (moving = false) => {
-            if (!published) return
-            const next = viewportCamera(editor)
-            if (sameCamera(sampled, next) && preview.style.display === 'block') return
-            const layers = sampleLayers(next)
-            if (!layers.length || layers.every(layer => layer.view.scale === next.scale)) {
-                preview.style.display = 'none'
-                showCoverage(next)
-                return
-            }
-            if (moving && !layers.some(layer => {
-                if (!layer.hasGrain) return false
-                if (!layer.bounds) return true
-                const { left, right, top, bottom } = layer.bounds
-                const extent = { ...layer.view, x:layer.view.x - left, y:layer.view.y - top, width:right - left, height:bottom - top }
-                return visibleArea(extent, next) > 0
-            })) return
-            if (gpu === undefined) gpu = inkPreview(preview) ?? null
-            if (gpu?.draw(layers, next)) {
-                sampled = next
-                lastSample = performance.now()
-                canvas.style.display = overview.style.display = 'none'
-                place(preview, undefined, undefined, moving)
-            } else {
-                sampled = undefined
-                preview.style.display = 'none'
-                showCoverage(next)
-            }
+            paint()
         }
         // Import creates all records in one transaction. Claim the initial
         // eligible batch before React prepares thousands of duplicate SVGs.
@@ -402,8 +331,6 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             reload()
             if (eligible) {
                 ownsPaint.set(true)
-                clearTimeout(timer)
-                timer = undefined
                 paint()
             }
         }
@@ -430,69 +357,12 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                             old.x !== next.x || old.y !== next.y || old.rotation !== next.rotation)) ||
                         old.index !== next.index || old.parentId !== next.parentId || old.opacity !== next.opacity))) reload()
         }, { scope: 'document' })
-        let lastScale: number | undefined
-        let wasPinching = false
-        function sampleZoom(now: number) {
-            frame = 0
-            // Keep the page transform at display cadence. Larger backings
-            // sample grain less frequently to leave time for composition.
-            const interval = published && largeView(published) ? 48 : 32
-            if (now - lastSample < interval) {
-                frame = requestAnimationFrame(sampleZoom)
-                return
-            }
-            present(true)
-        }
         const stopCamera = react('Paper Pro viewport', () => {
             editor.getCamera()
             editor.getViewportScreenBounds()
-            const pinching = editor.inputs.getIsPinching()
-            if (!eligible) return
-            const current = viewportCamera(editor)
-            const zooming = lastScale !== undefined && lastScale !== current.scale
-            lastScale = current.scale
-            // The SDK moves the published layers at the display cadence. Only
-            // zoom changes the sampling grid. Keep a still-visible sample in
-            // place between draws, and restore the full source if a pan exposes it.
-            let refreshExposedZoom = false
-            if (sampled && preview.style.display === 'block' && !sameCamera(sampled, current)) {
-                const layers = sampleLayers(current)
-                const exposed = layers.some(layer => !coversVisibleInk(layer.view, layer.bounds, sampled!, current))
-                refreshExposedZoom = exposed && sampled !== published
-                if (!layers.length || (sampled.scale !== current.scale && layers.every(layer => layer.view.scale === current.scale)) || exposed) {
-                    preview.style.display = 'none'
-                }
-            }
-            if (published) showCoverage(current)
-            if ((zooming || refreshExposedZoom) && !frame && (hasGrain || coverage.layer?.hasGrain)) {
-                // Let the first camera transform reach the compositor before
-                // sampling a high-density viewport in a new zoom gesture.
-                const now = performance.now()
-                if (zooming && published && largeView(published) && now - lastSample > 150) lastSample = now - 16
-                frame = requestAnimationFrame(sampleZoom)
-            }
-            // First ink and finger-up are ready to raster immediately. Only
-            // wheel and pan bursts need a quiet period before a fresh raster.
-            const pinchingChanged = wasPinching !== pinching
-            wasPinching = pinching
-            if (raster && notes && !pinchingChanged && busy && sameCamera(requested, current)) return
-            const uncovered = !coverage.ready && !notes && needsCoverage(current)
-            schedule(!published || uncovered || (pinchingChanged && !pinching) ? 0 : 65)
+            if (eligible) schedule()
         })
-        const onContextLost = (event: Event) => {
-            event.preventDefault()
-            gpu = null
-            sampled = undefined
-            preview.style.display = 'none'
-            if (published) showCoverage(viewportCamera(editor))
-        }
-        const onContextRestored = () => {
-            gpu = undefined
-            if (published && editor.inputs.getIsPinching()) present()
-        }
-        preview.addEventListener('webglcontextlost', onContextLost)
-        preview.addEventListener('webglcontextrestored', onContextRestored)
-        const resize = () => schedule(0)
+        const resize = schedule
         window.addEventListener('resize', resize)
         reload()
         return () => {
@@ -501,20 +371,15 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
             stopText?.()
             stopEdit?.()
             stopCamera()
-            clearTimeout(timer)
+            cancelAnimationFrame(scheduled)
             window.removeEventListener('resize', resize)
+            canvas.removeEventListener('webglcontextlost', lost)
+            display?.dispose()
             worker?.terminate()
-            preview.removeEventListener('webglcontextlost', onContextLost)
-            preview.removeEventListener('webglcontextrestored', onContextRestored)
-            gpu?.dispose()
             hide()
         }
-    }, [controller, editor])
+    }, [controller, editor, lostViewport])
     const style = { display: 'none', position: 'absolute', top: 0, left: 0, transformOrigin: '0 0',
-        pointerEvents: 'none', willChange: 'transform', imageRendering: 'pixelated', maxWidth: 'none' } as const
-    return <>
-        <canvas ref={overviewRef} data-weft-paper-pro-overview="" style={style} />
-        <canvas ref={ref} data-weft-paper-pro-ink="" style={style} />
-        <canvas ref={previewRef} data-weft-paper-pro-preview="" style={style} />
-    </>
+        pointerEvents: 'none', willChange: 'transform', imageRendering:'pixelated', maxWidth: 'none' } as const
+    return <canvas key={Number(lostViewport)} ref={ref} data-weft-paper-pro-ink="" style={style} />
 }
