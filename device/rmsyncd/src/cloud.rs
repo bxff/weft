@@ -530,7 +530,7 @@ pub(crate) async fn spawn_paired(
     stock: (AppState, CloudConfig, PathBuf),
     peer: Arc<crate::paired::Peer>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (editor_state, config, editor_path) = editor;
+    let (mut editor_state, config, editor_path) = editor;
     let (mut stock_state, stock_config, stock_path) = stock;
     if config.url != stock_config.url || config.token == stock_config.token || stock_state.dbus.is_some() {
         return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
@@ -563,6 +563,7 @@ pub(crate) async fn spawn_paired(
         !observations.is_empty() || stock_recovery::install::Page::pending(&stock_path.with_file_name("stock-page-installs")),
         Ordering::Release,
     );
+    editor_state.store = editor_state.store.with_editor_page_locks();
     stock_state.store = stock_state.store.with_stock_index();
     spawn_replicas(config.clone(), vec![
         SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None },
