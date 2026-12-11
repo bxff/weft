@@ -62,6 +62,23 @@ function stockObservedAssets(bytes: Uint8Array): string[] | null {
   }
 }
 
+const STOCK_ASSET_DIGESTS = "x-weft-stock-asset-digests";
+const MAX_STOCK_ASSET_DIGESTS_BYTES = 8 * 1024;
+
+function stockAssetDigests(header: string | null): Map<string, string> | undefined {
+  if (!header || Buffer.byteLength(header) > MAX_STOCK_ASSET_DIGESTS_BYTES) return;
+  try {
+    const parsed: unknown = JSON.parse(header);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const entries = Object.entries(parsed);
+    if (entries.length > 128 || entries.some(([name, digest]) =>
+      !validAssetFilename(name) || typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))) return;
+    return new Map(entries);
+  } catch {
+    return;
+  }
+}
+
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
  *  its last_used stays fresh. Browser (session/ticket) sockets carry neither. */
@@ -943,7 +960,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -2971,14 +2988,21 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ snapshotSeq: result.snapshotSeq, opHead: result.opHead });
       }
 
-      const observedRecovery = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/rm-observed-recovery$/.exec(path);
+      const observedRecovery = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm-observed-recovery|rm-scene-bundle)$/.exec(path);
       if (observedRecovery && req.method === "PUT") {
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         if (!token) return json({ error: "Device credential required" }, 403);
         const { doc, page } = pageParams(observedRecovery);
+        const scene = observedRecovery[3] === "rm-scene-bundle";
         const base = req.headers.get("x-base-revision");
-        if (base === null) return json({ error: "Missing recovery basis" }, 400);
-        const body = await readJson(req, MAX_JSON);
+        const baseSha256 = req.headers.get("x-weft-native-base-sha256");
+        const captureId = req.headers.get("x-weft-stock-capture-id");
+        const digestPattern = /^[0-9a-f]{64}$/;
+        if (base === null || (scene && (!base || !baseSha256 || !digestPattern.test(baseSha256) ||
+            (captureId !== null && !digestPattern.test(captureId))))) {
+          return json({ error: "Missing or invalid stock scene basis" }, 400);
+        }
+        const body = await readJson(req, MAX_JSON, touchDevice);
         if ("error" in body) return body.error;
         if (store.userForDeviceToken(token) !== user) return json({ error: "unauthorized" }, 401);
         let bundle: RecoveryImport;
@@ -3000,6 +3024,42 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const excluded = excludedUpload(user, doc);
         if (excluded) return excluded;
+        if (scene) {
+          const captured = bundle.pages[0]!;
+          const proofHeaders = {
+            ...nativeHistoryHeaders, ...(captureId && { "x-weft-stock-capture-id": captureId }),
+          };
+          if (!store.isOpModePage(user, doc, page) && !store.hasLegacyPage(user, doc, page)) {
+            return json({ reason: "missing-tablet-base" }, 422, proofHeaders);
+          }
+          const guard = uploadGuard(user, doc);
+          if (guard) return guard;
+          const observedAssets = stockObservedAssets(captured.native);
+          const assets = new Map(captured.assets.map(asset => [asset.name, hash(asset.bytes)]));
+          try {
+            const result = store.applyDevicePut(user, doc, page, captured.native, base,
+              req.headers.get("x-client-id") ?? "unknown", checkRetainedCheckpointQuota(user), true, {
+                baseSha256, historyToken: token, stockMerge: "scene", observedAssets, assetDigests: assets,
+                bundleAssets: captured.assets, admitBundleAsset: growth => storageGuard(user, growth, doc),
+                ...(captureId && { captureId }),
+              });
+            for (const file of result.addedAssets ?? []) emit(user, { type: "page.asset.changed", doc, page, file });
+            if (result.invalidatedThumbnail) emit(user, { type: "page.thumbnail.changed", doc, page });
+            if (result.changed) {
+              emit(user, { type: "page.changed", doc, page, revision: result.revision, origin: "xochitl", originClientId: null });
+              emit(user, { type: "ops.appended", doc, page, lastSeq: store.latestOpSeq(user, doc, page) });
+            }
+            return json({ revision: result.revision, merged: result.merged,
+              nativeSha256: result.nativeSha256, observedAssets }, 200, proofHeaders);
+          } catch (error) {
+            if (error instanceof Response) return error;
+            if (error instanceof SharedTabletBaseUnavailable || error instanceof SharedTabletInkConflict ||
+                (nativeTextConvergence && snapshotRefusalReason(error))) {
+              return json({ reason: "missing-tablet-base" }, 422, proofHeaders);
+            }
+            throw error;
+          }
+        }
         const saved = respondToAdmission(() => store.retainStockObservation(user, doc, page, base, {
           notebook: new TextEncoder().encode(body.text),
         }, bytes => {
@@ -3015,7 +3075,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
-        const stockObservation = kind === "rm-observed";
+        const sidecar = kind === "rm-scene";
+        const stockObservation = kind === "rm-observed" || sidecar;
         const historyUpload = kind === "rm-with-history" || stockObservation;
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
@@ -3114,15 +3175,24 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             if (historyUpload && !req.headers.has("x-base-revision")) {
               return json({ reason: "missing-native-page-basis" }, 428, nativeHistoryHeaders);
             }
+            const captureId = sidecar ? req.headers.get("x-weft-stock-capture-id") : null;
+            if (sidecar && (!captureId || !/^[0-9a-f]{64}$/.test(captureId))) {
+              return json({ error: "Invalid stock capture ID" }, 400);
+            }
+            const assetDigests = stockObservation ? stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)) : undefined;
             const nativeProof = !uploadBranch && auth.via === "device" &&
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
                 baseSha256: req.headers.get("x-weft-native-base-sha256"),
-                ...(stockObservation && { appendOnly: true }),
+                ...(stockObservation && {
+                  stockMerge: sidecar || req.headers.get("x-weft-native-scene-merge") === "1" ? "scene" as const : "append" as const,
+                  ...(captureId && { captureId }),
+                  ...(assetDigests && { assetDigests }),
+                }),
                 ...(historyToken && { historyToken }),
               }
               : undefined;
-            const proofHeaders = nativeProof?.historyToken ? nativeHistoryHeaders
+            const proofHeaders = nativeProof?.historyToken ? { ...nativeHistoryHeaders, ...(captureId && { "x-weft-stock-capture-id": captureId }) }
               : nativeProof ? nativeSyncProofHeaders : undefined;
             let proof: NativeBranchProof | undefined;
             if (uploadBranch) {
@@ -3166,7 +3236,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                       const capacity = atCapacity(user);
                       if (capacity) throw capacity;
                     }, checkStorage)
-                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof);
+                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof && { ...nativeProof, observedAssets });
               } catch (error) {
                 if (error instanceof Response) return error;
                 const textRefusal = nativeTextConvergence ? snapshotRefusalReason(error) : undefined;
@@ -3239,6 +3309,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...(stockObservation && { observedAssets }),
               }, 200, proofHeaders);
             }
+            if (sidecar) {
+              const excluded = excludedUpload(user, doc);
+              return excluded ?? json({ reason: "missing-native-page-basis", recoveryUnavailable: true }, 422, proofHeaders);
+            }
             if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);
             if (guard) return guard;
@@ -3251,9 +3325,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               client,
               nativeProof !== undefined,
               nativeProof?.historyToken,
+              nativeProof?.stockMerge === "scene" ? { ...nativeProof, observedAssets } : undefined,
             );
             if ("conflict" in result) {
               if (result.authorizationChanged) return json({ error: "unauthorized" }, 401);
+              if (result.stockAssetsChanged) {
+                return json({ reason: "missing-tablet-base", currentRevision: result.conflict, recoveryAssets: observedAssets }, 422, proofHeaders);
+              }
               if (nativeProof && (result.modeChanged || base.startsWith("ops:"))) {
                 return json({
                   reason: "missing-tablet-base", currentRevision: result.conflict,

@@ -19,6 +19,8 @@ const MAX_PENDING: usize = 1024 * 1024;
 pub(super) mod detached;
 #[cfg(target_os = "linux")]
 pub(super) mod install;
+#[cfg(target_os = "linux")]
+pub(super) mod sibling;
 
 /// Persist the exact observed generation before asking the relay to handle it.
 /// Restart must leave the private library parked until these pages are safe.
@@ -185,6 +187,27 @@ pub(super) struct StockBundle {
     pub(super) assets: Vec<(String, String)>,
 }
 
+struct StockPayload {
+    body: Vec<u8>,
+    assets: Vec<(String, String)>,
+}
+
+impl StockPayload {
+    fn stage(self, root: &Path) -> io::Result<StockBundle> {
+        prepare_archive_directory(root)?;
+        let path = root.join(format!("{}.json", crate::store::sha256_hex(&self.body)));
+        crate::store::atomic_write_durable(&path, &self.body)?;
+        Ok(StockBundle { path, assets: self.assets })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn capture_stock_scene_bundle(
+    store: &Store, doc: &str, page: &str, base: &str, revision: &str, names: &[String],
+) -> io::Result<Vec<u8>> {
+    Ok(capture_stock_recovery(store, doc, page, base, revision, names)?.body)
+}
+
 pub(super) fn stage_stock_recovery(
     store: &Store,
     root: &Path,
@@ -194,25 +217,42 @@ pub(super) fn stage_stock_recovery(
     revision: &str,
     names: &[String],
 ) -> std::io::Result<StockBundle> {
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid stock recovery files",
-        )
-    };
-    if !crate::native_capture::uuid(doc)
-        || !crate::native_capture::uuid(page)
-        || names.is_empty()
-        || names.len() > 128
-    {
-        return Err(invalid());
-    }
+    capture_stock_recovery(store, doc, page, base, revision, names)?.stage(root)
+}
+
+fn capture_stock_recovery(
+    store: &Store, doc: &str, page: &str, base: &str, revision: &str, names: &[String],
+) -> io::Result<StockPayload> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stock recovery files");
     let (native, digest) = store.read_page(doc, page).ok_or_else(invalid)?;
-    if digest != revision {
+    if digest != revision || names.is_empty() {
         return Err(invalid());
     }
     let directory = store.xochitl_dir.join(doc).join(page);
     if directory.canonicalize()? != store.xochitl_dir.canonicalize()?.join(doc).join(page) {
+        return Err(invalid());
+    }
+    capture_stock_recovery_bytes(doc, page, base, &native, revision, names, |name, remaining| {
+        let (path, info) = linked_live_asset(&directory.join(name)).ok_or_else(invalid)?;
+        if info.len() == 0 || info.len() > remaining as u64 {
+            return Err(invalid());
+        }
+        let bytes = read_live_asset(&path).ok_or_else(invalid)?;
+        (bytes.len() as u64 == info.len()).then_some(bytes).ok_or_else(invalid)
+    })
+}
+
+fn capture_stock_recovery_bytes(
+    doc: &str,
+    page: &str,
+    base: &str,
+    native: &[u8],
+    digest: &str,
+    names: &[String],
+    read_asset: impl Fn(&str, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<StockPayload> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stock recovery files");
+    if !crate::native_capture::uuid(doc) || !crate::native_capture::uuid(page) || names.len() > 128 {
         return Err(invalid());
     }
     let mut paths = names.iter().collect::<Vec<_>>();
@@ -222,20 +262,15 @@ pub(super) fn stage_stock_recovery(
     let limit = (MAX_STOCK_RECOVERY / 4) * 3;
     let mut fingerprint = String::from(doc);
     fingerprint.push_str(page);
-    fingerprint.push_str(&digest);
+    fingerprint.push_str(digest);
     let mut assets = Vec::new();
     let mut digests = Vec::new();
     for name in paths {
         if !crate::store::valid_asset_filename(name) {
             return Err(invalid());
         }
-        let local = directory.join(name);
-        let (path, info) = linked_live_asset(&local).ok_or_else(invalid)?;
-        if info.len() == 0 || info.len() > (limit.saturating_sub(raw_size) as u64) {
-            return Err(invalid());
-        }
-        let bytes = read_live_asset(&path).ok_or_else(invalid)?;
-        if bytes.len() as u64 != info.len() {
+        let bytes = read_asset(name, limit.saturating_sub(raw_size))?;
+        if bytes.is_empty() || bytes.len() > limit.saturating_sub(raw_size) {
             return Err(invalid());
         }
         raw_size += bytes.len();
@@ -262,18 +297,12 @@ pub(super) fn stage_stock_recovery(
         "notebook": { "id": id, "type": "notebook", "name": "Recovered stock page", "parent": "",
             "pages": [{ "id": page, "template": "Blank" }] },
         "pages": [{ "id": page, "overlay": { "shapes": [] }, "nativeBase64": STANDARD.encode(native),
-            "nativeSha256": revision, "assets": assets }],
+            "nativeSha256": digest, "assets": assets }],
     }))?;
     if body.len() > MAX_STOCK_RECOVERY {
         return Err(invalid());
     }
-    prepare_archive_directory(root)?;
-    let path = root.join(format!("{}.json", crate::store::sha256_hex(&body)));
-    crate::store::atomic_write_durable(&path, &body)?;
-    Ok(StockBundle {
-        path,
-        assets: digests,
-    })
+    Ok(StockPayload { body, assets: digests })
 }
 
 fn prepare_archive_directory(root: &Path) -> io::Result<()> {
@@ -304,11 +333,7 @@ fn read_exact_local(dir: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) async fn upload_stock_recovery(
-    client: &reqwest::Client,
-    config: &CloudConfig,
-    path: &Path,
-) -> Option<()> {
+fn read_stock_bundle(path: &Path) -> Option<Vec<u8>> {
     let metadata = path.symlink_metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_STOCK_RECOVERY as u64 {
         return None;
@@ -317,6 +342,38 @@ pub(super) async fn upload_stock_recovery(
     if path.file_stem()?.to_str()? != crate::store::sha256_hex(&bytes) {
         return None;
     }
+    Some(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn publish_stock_bundle(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    bytes: Vec<u8>,
+    doc: &str,
+    page: &str,
+    basis: (&str, &str),
+    capture_id: Option<&str>,
+) -> Option<reqwest::Response> {
+    let mut request = client.put(format!("{}/api/documents/{doc}/pages/{page}/rm-scene-bundle", config.url))
+        .header("x-device-token", &config.token)
+        .header("x-client-id", super::CLIENT_ID)
+        .header("x-base-revision", basis.0)
+        .header("x-weft-native-base-sha256", basis.1)
+        .header("content-type", "application/json")
+        .timeout(Duration::from_secs(30));
+    if let Some(id) = capture_id {
+        request = request.header("x-weft-stock-capture-id", id);
+    }
+    send_paced(request.body(bytes)).await.ok()
+}
+
+pub(super) async fn upload_stock_recovery(
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    path: &Path,
+) -> Option<()> {
+    let bytes = read_stock_bundle(path)?;
     let source: StockRecoverySource = serde_json::from_slice(&bytes).ok()?;
     if !crate::native_capture::uuid(&source.source_doc)
         || !crate::native_capture::uuid(&source.source_page)

@@ -26,6 +26,7 @@ use stock_recovery::{retry_stock_recovery, stage_stock_recovery, upload_stock_re
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
 const CLIENT_ID: &str = "rmsyncd";
+const NATIVE_SCENE_MERGE: &str = "x-weft-native-scene-merge";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 const NATIVE_HISTORY: &str = "x-weft-native-history";
 const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
@@ -193,6 +194,15 @@ struct CloudState {
     stock_recovery_after: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_retained_assets: HashMap<String, String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_pending: HashMap<String, stock_recovery::sibling::Pending>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_seen: HashMap<String, String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    stock_siblings_unbased: HashSet<String>,
     #[serde(skip)]
     stock_recovery_held: Option<Arc<AtomicBool>>,
     #[serde(skip)]
@@ -1027,7 +1037,11 @@ async fn retry_document_reloads(state: &AppState) {
     }
 }
 
-fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
+fn save(path: &Path, cloud: &mut CloudState) -> bool {
+    save_inner(path, cloud, false)
+}
+
+fn save_inner(path: &Path, cloud: &mut CloudState, durable: bool) -> bool {
     // The feed cursor and deferred pages must be one atomic update. Neither a
     // failed write nor a crash may save the cursor without the deferred edit.
     let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
@@ -1039,7 +1053,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
             crate::store::sync_directory(native_dir)?;
         }
         let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
-        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending
+        if durable || retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending
             || cloud.page_projection_pending || stock_install_pending(cloud)
         {
             crate::store::atomic_write_durable(path, &json)
@@ -1454,16 +1468,46 @@ async fn push_native_page(
         .header("x-client-id", CLIENT_ID)
         .header(NATIVE_SYNC_PROOF, "1")
         .header(NATIVE_HISTORY, "1");
+    if cloud.partial_inventory {
+        request = request.header(NATIVE_SCENE_MERGE, "1");
+        #[cfg(target_os = "linux")]
+        if let Some(proof) = stock_recovery::sibling::live_asset_proof(&state.store, cloud, doc, page) {
+            request = request.header(stock_recovery::sibling::ASSET_DIGESTS, proof);
+        }
+    }
     let accepted = cloud.accepted_native_sha(&key, &base);
     let archived = (accepted.is_none() && valid_ops_revision(&base))
         .then(|| recovered_native_sha(cloud, doc, page, &base)).flatten();
     // A pre-upgrade pushed digest is a candidate, not an accepted relay
     // binding. An opted-in relay must verify it before inferring deletions.
     let candidate = last_pushed.filter(|sha| valid_ops_revision(&base) && recovery::is_digest(sha));
-    if let Some(sha) = accepted.or(archived.as_deref()).or(candidate) {
+    let proposed_basis = accepted.or(archived.as_deref()).or(candidate);
+    if let Some(sha) = proposed_basis {
         request = request.header("x-weft-native-base-sha256", sha);
     }
+    #[cfg(target_os = "linux")]
+    let bundle_basis = cloud.partial_inventory.then(|| proposed_basis.map(str::to_owned)).flatten();
     let response = send_upload(cloud, request.body(bytes)).await;
+    #[cfg(target_os = "linux")]
+    let (response, bundled_scene) = {
+        use stock_recovery::{capture_stock_scene_bundle, publish_stock_bundle};
+        let promoted = async {
+            let sha = bundle_basis.as_deref()?;
+            let Err(UploadError::PageMergeRefused(Some(refusal))) = &response else { return None };
+            if refusal.recovery_assets.is_empty() || !stock_observation_approved(cloud) {
+                return None;
+            }
+            let bundle = capture_stock_scene_bundle(&state.store, doc, page, &base, &local_rev, &refusal.recovery_assets).ok()?;
+            Some(publish_stock_bundle(client, config, bundle, doc, page, (&base, sha), None).await)
+        }.await;
+        match promoted {
+            Some(Some(accepted)) if accepted.status().as_u16() == 200 &&
+                accepted.headers().get(NATIVE_SYNC_PROOF).is_some_and(|value| value == "1") => (Ok(accepted), true),
+            Some(Some(refused)) if matches!(refused.status().as_u16(), 400 | 401 | 403 | 404 | 405 | 413 | 422 | 507) => (response, false),
+            Some(_) => return false,
+            None => (response, false),
+        }
+    };
     if !stock_observation_approved(cloud) {
         return false;
     }
@@ -1506,6 +1550,7 @@ async fn push_native_page(
                 return false;
             }
             let merged = ack.merged.unwrap_or(false);
+            let stock_page_is_exact = !merged && canonical == Some(local_rev.as_str());
             let stock_bundle = if cloud.partial_inventory {
                 let Some(names) = ack.observed_assets.as_ref() else { return false };
                 if names.is_empty() {
@@ -1535,7 +1580,13 @@ async fn push_native_page(
             }
             cloud.pushed.insert(key.clone(), local_rev.clone());
             eprintln!("cloud: pushed {doc}/{page}");
-            push_assets(state, client, config, cloud, doc, page).await;
+            let stock_assets = cloud.partial_inventory.then(|| {
+                // On a merged reply the observed names describe the upload,
+                // which can differ from the names on the installed page.
+                stock_bundle.as_ref().filter(|_| stock_page_is_exact)
+                    .map_or(&[][..], |bundle| bundle.assets.as_slice())
+            });
+            push_page_assets(state, client, config, cloud, doc, page, stock_assets).await;
             if !stock_observation_approved(cloud) {
                 return false;
             }
@@ -1563,6 +1614,10 @@ async fn push_native_page(
             }
             if !settle_stock_capture(cloud, &key) {
                 return false;
+            }
+            #[cfg(target_os = "linux")]
+            if bundled_scene {
+                suppress_stale_stock_thumbnail(&state.store, cloud, doc, page);
             }
             if stock_observation_approved(cloud) {
                 push_thumbnail(state, client, config, cloud, doc, page).await;
@@ -1611,7 +1666,9 @@ async fn push_native_page(
         }
         Err(UploadError::PageMergeRefused(refusal)) => {
             if let Some(mut refusal) = refusal {
-                if recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
+                let first_stock_image_conflict = cloud.partial_inventory && base.is_empty()
+                    && refusal.revision.is_empty() && !refusal.recovery_assets.is_empty();
+                if first_stock_image_conflict || recovery::is_digest(&refusal.revision) || valid_ops_revision(&refusal.revision) {
                     if !refusal.recovery_assets.is_empty() {
                         let Some(dir) = cloud.stock_recovery_dir.as_deref() else { return false };
                         match stage_stock_recovery(&state.store, dir, doc, page, &base, &local_rev, &refusal.recovery_assets) {
@@ -1790,13 +1847,18 @@ fn stock_page_stamp(store: &Store, doc: &str, page: &str, detached: bool) -> Opt
 
 #[cfg(target_os = "linux")]
 fn archive_stock_page(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> bool {
-    let Some(root) = cloud.stock_recovery_dir.as_deref() else { return false };
+    capture_stock_archive(state, cloud, doc, page, stamp).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn capture_stock_archive(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<PathBuf> {
+    let root = cloud.stock_recovery_dir.as_deref()?;
     let names: Vec<_> = stamp.assets.iter().map(|(name, _)| name.as_str()).collect();
     match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), stamp.remote.is_some(), &names) {
-        Ok(_) => stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp),
+        Ok(path) => (stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp)).then_some(path),
         Err(error) => {
             eprintln!("cloud: stock page {doc}/{page} still needs a local recovery copy ({error})");
-            false
+            None
         }
     }
 }
@@ -1912,45 +1974,48 @@ async fn capture_stock_generation(
             if !held {
                 present.insert(key.clone());
             }
-            if stamps.get(&key) == Some(&stamp) {
+            let pending_sibling = stock_recovery::sibling::pending(cloud, &key);
+            if !pending_sibling && stamps.get(&key) == Some(&stamp) {
                 continue;
             }
-            // Stock can overwrite its conflict sibling on any subsequent
-            // batch. Keep these bytes locally without treating them as a merge.
             let has_remote = stamp.remote.is_some();
-            if has_remote && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp) {
-                return false;
+            if has_remote && stamps.get(&key) != Some(&stamp) {
+                let Some(archive) = capture_stock_archive(state, cloud, &doc.id, &page.id, &stamp) else { return false };
+                if !held {
+                    if let Err(error) = stock_recovery::sibling::queue(cloud, state_path, &doc.id, &page.id, &archive) {
+                        eprintln!("cloud: could not record stock sidecar {key} ({error})");
+                        return false;
+                    }
+                }
             }
             if held {
                 continue;
             }
-            if stamp.native.is_none() {
-                if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+            if stamp.native.is_some() {
+                let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
+                let installed = cloud.page_install_intents.as_ref().is_some_and(|intents| {
+                    intents.proves(&key, &digest, cloud.pushed.get(&key).map(String::as_str))
+                });
+                let assets_changed = stamps.get(&key).map_or(!stamp.assets.is_empty(), |previous| {
+                    previous.assets != stamp.assets
+                });
+                if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
+                    push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
+                    if !retained_stock_page(cloud, &key, &digest) {
+                        return false;
+                    }
+                }
+                if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                     && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
                 {
                     return false;
                 }
-                stamps.insert(key, stamp);
-                continue;
-            }
-            let Some((_, digest)) = state.store.read_page(&doc.id, &page.id) else { return false };
-            let installed = cloud.page_install_intents.as_ref().is_some_and(|intents| {
-                intents.proves(&key, &digest, cloud.pushed.get(&key).map(String::as_str))
-            });
-            let assets_changed = if let Some(previous) = stamps.get(&key) {
-                previous.assets != stamp.assets
-            } else {
-                !stamp.assets.is_empty()
-            };
-            if !installed && (assets_changed || !retained_stock_page(cloud, &key, &digest)) {
-                push_native_page(state, client, config, cloud, &doc.id, &page.id, assets_changed).await;
-                if !retained_stock_page(cloud, &key, &digest) {
-                    return false;
-                }
-            }
-            if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+            } else if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                 && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
             {
+                return false;
+            }
+            if !stock_recovery::sibling::replay(state, client, config, cloud, state_path, &doc.id, &page.id).await {
                 return false;
             }
             stamps.insert(key, stamp);
@@ -2012,8 +2077,7 @@ async fn finish_stock_install(state: &AppState, cloud: &mut CloudState, state_pa
     true
 }
 
-/// Image pages carry sibling asset files (E26: <doc>/<page>/<file>): the
-/// page bytes reference them by filename, so they travel WITH the page.
+/// Reconcile files written by the editor using its ordinary directory scan.
 async fn push_assets(
     state: &AppState,
     client: &reqwest::Client,
@@ -2022,6 +2086,23 @@ async fn push_assets(
     doc: &str,
     page: &str,
 ) {
+    push_page_assets(state, client, config, cloud, doc, page, None).await;
+}
+
+/// A stock directory can also hold images used only by a conflict sibling.
+/// Only a canonical page acknowledgment and its frozen files permit stock PUTs.
+async fn push_page_assets(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    doc: &str,
+    page: &str,
+    stock_assets: Option<&[(String, String)]>,
+) {
+    if cloud.partial_inventory != stock_assets.is_some() || stock_assets.is_some_and(|assets| assets.is_empty()) {
+        return;
+    }
     if stock_install_pending(cloud) || cloud.sync_window.holds(doc) {
         return;
     }
@@ -2043,6 +2124,13 @@ async fn push_assets(
         if !crate::store::valid_asset_filename(name) {
             continue;
         }
+        let stock_digest = match stock_assets {
+            Some(assets) => match assets.iter().find(|(file, _)| file == name) {
+                Some((_, digest)) => Some(digest.as_str()),
+                None => continue,
+            },
+            None => None,
+        };
         // Skip confirmed bytes, even when a harmless metadata change means
         // the local file generation needs rechecking. Failed uploads retry.
         let key = format!("{doc}/{page}/{name}");
@@ -2083,10 +2171,19 @@ async fn push_assets(
             continue;
         }
         let digest = crate::store::sha256_hex(&bytes);
+        if stock_digest.is_some_and(|captured| captured != digest) {
+            continue;
+        }
         if confirmed.as_ref() == Some(&digest) {
             if let Some(stamp) = stamp {
                 cloud.asset_file_stamps.insert(key, stamp);
             }
+            continue;
+        }
+        if stock_digest.is_some() && confirmed.is_some() {
+            // The ACK proves a reference to this name, not permission to
+            // replace an existing image placement. The stock bundle retains
+            // the alternative when the relay already owns a different file.
             continue;
         }
         if cloud.asset_install_intents.as_ref().is_some_and(|intents| {
@@ -2145,7 +2242,14 @@ async fn push_assets(
                 present
             }
             Err(error) => {
-                if newly_submitted && matches!(error, UploadError::Rejected { asset_not_committed: true, .. }) {
+                // Stock retries re-observe the page from these durable intents.
+                // Capacity refusals did not write bytes but still leave a
+                // referenced, missing image that can upload when space clears.
+                let stock_capacity = stock_digest.is_some()
+                    && matches!(error, UploadError::Rejected { status: 503 | 507, .. });
+                if newly_submitted && !stock_capacity
+                    && matches!(error, UploadError::Rejected { asset_not_committed: true, .. })
+                {
                     if let Some(intents) = cloud.asset_install_intents.as_mut() {
                         if let Err(error) = intents.remove_rejected_upload(&key, confirmed.as_deref()) {
                             eprintln!("cloud: could not retire refused asset {key} ({error})");
@@ -2185,7 +2289,11 @@ async fn retry_asset_uploads(
     let excluded = expand_exclusions(&docs, &cloud.exclusions.iter().cloned().collect());
     for doc in docs.iter().filter(|doc| !excluded.contains(&doc.id)) {
         for page in doc.pages.iter().filter(|page| pages.contains(&format!("{}/{}", doc.id, page.id))) {
-            push_assets(state, client, config, cloud, &doc.id, &page.id).await;
+            if cloud.partial_inventory {
+                push_native_page(state, client, config, cloud, &doc.id, &page.id, true).await;
+            } else {
+                push_assets(state, client, config, cloud, &doc.id, &page.id).await;
+            }
         }
     }
 }
@@ -2350,9 +2458,25 @@ async fn legacy_asset_matches(
     url: &str,
     digest: &str,
 ) -> bool {
-    client.get(url).header("x-device-token", &config.token).send().await.is_ok_and(|response| {
-        response.status() == reqwest::StatusCode::OK && asset_response_digest(&response) == Some(digest)
-    })
+    client.get(url)
+        .header("x-device-token", &config.token)
+        .header("if-none-match", format!("\"{digest}\""))
+        .send().await.is_ok_and(|response| {
+            matches!(response.status(), reqwest::StatusCode::OK | reqwest::StatusCode::NOT_MODIFIED)
+                && asset_response_digest(&response) == Some(digest)
+        })
+}
+
+fn thumbnail_path(store: &Store, doc: &str, page: &str) -> PathBuf {
+    store.xochitl_dir.join(format!("{doc}.thumbnails")).join(format!("{page}.png"))
+}
+
+#[cfg(target_os = "linux")]
+fn suppress_stale_stock_thumbnail(store: &Store, cloud: &mut CloudState, doc: &str, page: &str) {
+    if let Ok(meta) = std::fs::metadata(thumbnail_path(store, doc, page)) {
+        let mtime = meta.modified().ok().and_then(mtime_value_ms).unwrap_or(0);
+        cloud.thumbnails.insert(format!("{doc}/{page}"), mtime);
+    }
 }
 
 /// Push xochitl's own rendered page thumbnail (<doc>.thumbnails/<page>.png) so
@@ -2369,22 +2493,13 @@ async fn push_thumbnail(
     if cloud.sync_window.holds(doc) {
         return;
     }
-    let path = state
-        .store
-        .xochitl_dir
-        .join(format!("{doc}.thumbnails"))
-        .join(format!("{page}.png"));
+    let path = thumbnail_path(&state.store, doc, page);
     // Dedup by file mtime so we don't re-push unchanged thumbnails each
     // reconcile. Skip silently if there's no thumbnail yet (page never opened).
     let Ok(meta) = std::fs::metadata(&path) else {
         return;
     };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let mtime = meta.modified().ok().and_then(mtime_value_ms).unwrap_or(0);
     let key = format!("{doc}/{page}");
     if cloud.thumbnails.get(&key) == Some(&mtime) {
         return; // already pushed this version
@@ -5275,6 +5390,165 @@ mod tests {
             (format!("{STAMP_DOC}.metadata.remote"), alternate_metadata.as_slice())] {
             assert!(captures.iter().any(|capture| std::fs::read(capture.join(&name)).ok().as_deref() == Some(expected)));
         }
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stock_capture_delivers_sidecar_only_images_through_the_scene_bundle() {
+        exercise_stock_image_capture(None).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stock_capture_retries_canonical_images_after_capacity_refusal_and_restart() {
+        for (status, reason) in [(507, "quota"), (503, "capacity")] {
+            exercise_stock_image_capture(Some((status, reason))).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn exercise_stock_image_capture(refusal: Option<(u16, &'static str)>) {
+        use axum::{body::Bytes, extract::Path as RoutePath, http::{HeaderMap, StatusCode}, response::IntoResponse,
+            routing::{get, head, put}, Json, Router};
+
+        const CANONICAL: &[u8] = b"canonical stock page";
+        const CONFLICT: &[u8] = b"stock conflict sibling";
+        let (dir, store) = stamped_store();
+        let page = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, CANONICAL).unwrap();
+        std::fs::write(page.with_extension("rm.remote"), CONFLICT).unwrap();
+        let canonical_image = b"canonical image";
+        let sidecar_image = b"image belonging only to conflict sibling";
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "canonical.png", canonical_image).unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "sidecar.png", sidecar_image).unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "hosted.png", b"different stock bytes").unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(8).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
+        };
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scene_writes = writes.clone();
+        let asset_writes = writes.clone();
+        let canonical_available = Arc::new(AtomicBool::new(false));
+        let uploaded = canonical_available.clone();
+        let file_available = canonical_available.clone();
+
+        let router = Router::new()
+            .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({ "docs": [] })) }))
+            .route("/api/documents", head(|| async { (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, "0")]) })
+                .patch(|| async { (StatusCode::OK, [(INVENTORY_REVISION, STAMP_DOC)]) }))
+            .route("/api/documents/{doc}/pages/{page}/rm-observed", put(|body: Bytes| async move {
+                assert_eq!(body.as_ref(), CANONICAL);
+                let digest = crate::store::sha256_hex(&body);
+                ([(NATIVE_SYNC_PROOF, "1"), (NATIVE_HISTORY, "1")], Json(serde_json::json!({
+                    "revision": digest, "nativeSha256": digest, "observedAssets": ["canonical.png", "hosted.png"],
+                })))
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets/{name}/replace", put(
+                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>, headers: HeaderMap, body: Bytes| {
+                    let asset_writes = asset_writes.clone();
+                    let uploaded = uploaded.clone();
+                    async move {
+                        assert_eq!(headers.get("if-none-match").and_then(|value| value.to_str().ok()), Some("*"));
+                        let mut writes = asset_writes.lock().unwrap();
+                        if let Some((status, reason)) = refusal {
+                            if writes.is_empty() {
+                                writes.push("capacity-refused".to_owned());
+                                return (StatusCode::from_u16(status).unwrap(), Json(serde_json::json!({ "reason": reason }))).into_response();
+                            }
+                        }
+                        writes.push(name);
+                        uploaded.store(true, Ordering::Release);
+                        let etag = format!("{0}{1}{0}", '"', crate::store::sha256_hex(&body));
+                        (StatusCode::OK, [("etag", etag)]).into_response()
+                    }
+                }))
+            .route("/api/documents/{doc}/pages/{page}/assets/{name}", get(
+                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>| {
+                    let file_available = file_available.clone();
+                    async move {
+                    if name == "canonical.png" && !file_available.load(Ordering::Acquire) {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let bytes: &[u8] = match name.as_str() {
+                        "canonical.png" => canonical_image,
+                        "sidecar.png" => sidecar_image,
+                        "hosted.png" => b"relay-owned bytes",
+                        _ => unreachable!("unexpected asset {name}"),
+                    };
+                    (StatusCode::OK, [("etag", format!("{0}{1}{0}", '"', crate::store::sha256_hex(bytes)))]).into_response()
+                    }
+                }))
+            .route("/api/documents/{doc}/pages/{page}/rm-scene", put(|headers: HeaderMap, body: Bytes| async move {
+                assert_eq!(body.as_ref(), CONFLICT);
+                let id = headers["x-weft-stock-capture-id"].clone();
+                (StatusCode::UNPROCESSABLE_ENTITY, [("x-weft-stock-capture-id", id)],
+                    Json(serde_json::json!({ "recoveryAssets": ["sidecar.png"] }))).into_response()
+            }))
+            .route("/api/documents/{doc}/pages/{page}/rm-scene-bundle", put(
+                move |headers: HeaderMap, Json(bundle): Json<serde_json::Value>| {
+                    let scene_writes = scene_writes.clone();
+                    async move {
+                        assert_eq!(bundle["pages"][0]["assets"][0]["name"], "sidecar.png");
+                        assert_eq!(bundle["pages"][0]["assets"][0]["sha256"], crate::store::sha256_hex(sidecar_image));
+                        assert_eq!(bundle["pages"][0]["nativeSha256"], crate::store::sha256_hex(CONFLICT));
+                        scene_writes.lock().unwrap().push("scene-bundle".to_owned());
+                        let id = headers["x-weft-stock-capture-id"].to_str().unwrap().to_owned();
+                        ([(NATIVE_SYNC_PROOF, "1".to_owned()), ("x-weft-stock-capture-id", id)], Json(serde_json::json!({
+                            "revision": "ops:1+1", "nativeSha256": crate::store::sha256_hex(b"merged page"),
+                            "merged": true, "observedAssets": ["sidecar.png"],
+                        })))
+                    }
+                }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: "device".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let journal = dir.path().join("journal.json");
+        let state_path = dir.path().join("state.json");
+        let mut cloud = CloudState {
+            partial_inventory: true,
+            stock_recovery_dir: Some(dir.path().join("stock-recovery")),
+            stock_observations: Some(ObservationJournal::open(journal, "paired".into()).unwrap()),
+            ..CloudState::default()
+        };
+        load_asset_install_intents(&state_path, &state.store, &mut cloud);
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let base = crate::store::sha256_hex(CANONICAL);
+        cloud.remember_native(&key, base.clone(), Some(base.clone()));
+        cloud.pushed.insert(key.clone(), base);
+        cloud.asset_digests.insert(format!("{key}/hosted.png"), crate::store::sha256_hex(b"relay-owned bytes"));
+        let online = std::sync::atomic::AtomicU64::new(0);
+        assert!(capture_stock_generation(
+            &state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new(),
+        ).await);
+        if refusal.is_some() {
+            assert_eq!(*writes.lock().unwrap(), ["capacity-refused", "scene-bundle"]);
+            assert!(pending_stock_pages(&cloud).is_empty(), "the page was already acknowledged");
+            assert!(!canonical_available.load(Ordering::Acquire));
+            drop(cloud);
+            let mut restarted: CloudState = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            restarted.partial_inventory = true;
+            restarted.stock_recovery_dir = Some(dir.path().join("stock-recovery"));
+            load_asset_install_intents(&state_path, &state.store, &mut restarted);
+            assert!(restarted.asset_install_intents.as_ref().unwrap().pending_upload_pages().contains(&key));
+            retry_asset_uploads(&state, &client, &config, &mut restarted).await;
+            assert_eq!(*writes.lock().unwrap(), ["capacity-refused", "scene-bundle", "canonical.png"]);
+            assert!(canonical_available.load(Ordering::Acquire));
+            assert!(restarted.asset_install_intents.as_ref().unwrap().pending_upload_pages().is_empty());
+            server.abort();
+            return;
+        }
+        assert_eq!(*writes.lock().unwrap(), ["canonical.png", "scene-bundle"]);
+        // The periodic and outstanding-intent paths must keep the same bound,
+        // even after the canonical write has already been recorded in state.
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        cloud.asset_upload_wakes.insert(key);
+        retry_asset_uploads(&state, &client, &config, &mut cloud).await;
+        assert_eq!(*writes.lock().unwrap(), ["canonical.png", "scene-bundle"]);
+        assert!(cloud.stock_siblings_pending.is_empty());
         server.abort();
     }
 

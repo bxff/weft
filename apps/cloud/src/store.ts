@@ -41,8 +41,8 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import type { DuplicateRecovery, RecoveryImport } from "./recovery-import";
-import { BlockType, RmDocument, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
+import { recoveryImageReferences, type DuplicateRecovery, type RecoveryImport } from "./recovery-import";
+import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
@@ -338,6 +338,17 @@ function storageBytes(column: string | null, row = ""): string {
 function snapshotUsageSize(prefix: "" | "OLD." | "NEW." = ""): string {
   return `(${prefix}size + COALESCE(length(CAST(${prefix}text_lineage AS BLOB)), 0)
     + COALESCE(length(CAST(${prefix}unmatched_ink_erases AS BLOB)), 0))`;
+}
+
+interface NativePageProof {
+  baseSha256: string | null;
+  historyToken?: string;
+  stockMerge?: "append" | "scene";
+  captureId?: string;
+  observedAssets?: string[] | null;
+  assetDigests?: ReadonlyMap<string, string>;
+  bundleAssets?: readonly { name: string; bytes: Uint8Array }[];
+  admitBundleAsset?: (growth: number) => Response | null;
 }
 
 /** [table, size column, storage class] for the usage triggers + backfill.
@@ -2196,7 +2207,8 @@ export class CloudStore {
     originClient: string,
     requireLegacyMode = false,
     historyToken?: string,
-  ): { revision: string } | { conflict: string; modeChanged?: true; authorizationChanged?: true } {
+    stockSceneProof?: NativePageProof,
+  ): { revision: string } | { conflict: string; modeChanged?: true; authorizationChanged?: true; stockAssetsChanged?: true } {
     return this.publishPage(userId, doc, page, () => {
       const historyDevice = historyToken ? this.observationDevice(userId, historyToken) : null;
       if (historyToken && !historyDevice) return { conflict: "", authorizationChanged: true } as const;
@@ -2206,6 +2218,9 @@ export class CloudStore {
       const current = this.getPage(userId, doc, page);
       const currentRev = current?.revision ?? "";
       if (currentRev !== baseRevision) return { conflict: currentRev };
+      if (stockSceneProof?.observedAssets?.length && !this.verifiedStockSceneAssets(userId, doc, page, stockSceneProof, false)) {
+        return { conflict: currentRev, stockAssetsChanged: true } as const;
+      }
       const revision = sha256hex(bytes);
       if (revision !== currentRev) this.requireDatabaseHeadroom(bytes.length);
       this.db.run(
@@ -2985,12 +3000,19 @@ export class CloudStore {
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
     sharedTablet = false,
-    nativeProof?: { baseSha256: string | null; historyToken?: string; appendOnly?: boolean },
-  ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
+    nativeProof?: NativePageProof,
+  ): {
+    revision: string; changed: boolean; merged: boolean; nativeSha256?: string;
+    addedAssets?: string[]; invalidatedThumbnail?: boolean;
+  } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const historyToken = nativeProof?.historyToken;
       const historyDevice = historyToken ? this.observationDevice(user, historyToken) : null;
       if (historyToken && !historyDevice) throw new SharedTabletBaseUnavailable();
+      if (nativeProof?.stockMerge === "scene" && !nativeProof.captureId && !this.isOpModePage(user, doc, page) &&
+          !this.verifiedStockSceneAssets(user, doc, page, nativeProof, false)) {
+        throw new SharedTabletBaseUnavailable();
+      }
       const before = checkStorage ? this.usageBytes(user, "created") : 0;
       const stagedCount = this.stagedPageFiles!.length;
       let promoted = false;
@@ -2999,7 +3021,7 @@ export class CloudStore {
         if (!blob || (nativeProof && baseRevision && blob.revision !== baseRevision)) {
           throw new SharedTabletBaseUnavailable();
         }
-        if (Buffer.compare(blob.bytes, bytes) === 0) {
+        if (!nativeProof?.captureId && !nativeProof?.bundleAssets && Buffer.compare(blob.bytes, bytes) === 0) {
           // Lost ACK or a replica beginning with identical bytes. Acknowledge
           // the current legacy revision without publishing a new page version.
           if (historyDevice) {
@@ -3019,8 +3041,10 @@ export class CloudStore {
         this.seedBase(user, doc, page, blob.bytes);
         promoted = true;
       }
-      const result = this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
-      if (historyDevice && result.nativeSha256) {
+      const result = nativeProof?.stockMerge === "scene" && historyDevice
+        ? this.mergeStockScene(user, doc, page, bytes, baseRevision, originClient, historyDevice, nativeProof)
+        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+      if (historyDevice && result.nativeSha256 && !nativeProof?.captureId) {
         const baseSha256 = nativeProof?.baseSha256;
         const basis = baseSha256 && parseOpMarker(baseRevision) ? { revision: baseRevision, sha256: baseSha256 } : undefined;
         this.offerNativeObservation(user, doc, page, historyDevice, {
@@ -3053,10 +3077,102 @@ export class CloudStore {
     return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
   }
 
+  /** A stock checkpoint identifies what was installed, not what the remote author saw. */
+  private mergeStockScene(user: string, doc: string, page: string, bytes: Uint8Array, basis: string,
+    client: string, device: string, proof: NativePageProof) {
+    const { baseSha256: baseSha, captureId: capture } = proof;
+    const current = this.reconstructDevicePage(user, doc, page, true);
+    const digest = sha256hex(bytes);
+    const headSha = sha256hex(current.bytes);
+    const assets = capture || proof.bundleAssets
+      ? proof.observedAssets?.map(name => [name, proof.assetDigests?.get(name)] as const) : undefined;
+    const request = [basis, baseSha, digest, ...(assets?.length ? [assets] : [])];
+    const requestHash = sha256hex(Buffer.from(JSON.stringify(request)));
+    const key = sha256hex(Buffer.from(JSON.stringify(["stock-scene-v1", device, capture ?? requestHash])));
+    const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
+      "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
+    ).get(user, doc, page, key);
+    if (receipt) {
+      if (receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
+      return { revision: current.revision, nativeSha256: headSha, merged: headSha !== digest, changed: false };
+    }
+    const reference = this.nativeCausalBase(user, doc, page, current, basis, true);
+    if (!reference || sha256hex(reference) !== baseSha) throw new SharedTabletBaseUnavailable();
+    const present = proof.bundleAssets ? new Set(this.listAssets(user, doc, page)) : null;
+    const additions = proof.bundleAssets?.filter(asset => !present?.has(asset.name)) ?? [];
+    const newNames = new Set(additions.map(asset => asset.name));
+    if (newNames.size) {
+      // An absent slot belonging to an established placement cannot prove
+      // ownership of its bytes. Only genuinely new branch images qualify.
+      const existing = [...recoveryImageReferences(reference), ...recoveryImageReferences(current.bytes)];
+      if (existing.some(name => !name || newNames.has(name))) throw new SharedTabletBaseUnavailable();
+    }
+    const verifiedImageAssets = this.verifiedStockSceneAssets(user, doc, page, proof,
+      Boolean(capture || proof.bundleAssets), newNames);
+    if (!verifiedImageAssets) throw new SharedTabletBaseUnavailable();
+    const merged = mergeNativePages(reference, bytes, current.bytes, { verifiedImageAssets });
+    if (!merged.ok) throw new SharedTabletInkConflict();
+    if (basis !== current.revision && Buffer.compare(merged.bytes, current.bytes) !== 0 &&
+        this.db.query("SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq>? AND revert=1 LIMIT 1")
+          .get(user, doc, page, parseOpMarker(basis)?.snapSeq ?? 0)) {
+      // An explicit history restore can bring the same native IDs back. A stale
+      // stock operation cannot establish that its author saw the restored page.
+      throw new SharedTabletBaseUnavailable();
+    }
+    if (newNames.size) {
+      const mergedNames = new Set(recoveryImageReferences(merged.bytes));
+      if (additions.some(asset => !mergedNames.has(asset.name))) throw new SharedTabletInkConflict();
+      // The containing publication rolls back the assets, checkpoint files,
+      // and receipt together on a refusal, quota error, or failed commit.
+      for (const asset of additions) {
+        const saved = this.putAssetConditionally(user, doc, page, asset.name, asset.bytes, null,
+          proof.admitBundleAsset ?? (() => null));
+        if (saved.kind === "blocked") throw saved.response;
+        if (saved.kind !== "accepted") throw new SharedTabletBaseUnavailable();
+      }
+    }
+    // Feed only the reconciled scene through the normal op/checkpoint writer, so
+    // connected editors observe erases, overlays and native text through the same log.
+    const result = this.mergeDevicePage(user, doc, page, merged.bytes, current.revision, client, true, { baseSha256: headSha });
+    if (result.nativeSha256 !== sha256hex(merged.bytes)) throw new SharedTabletInkConflict();
+    this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
+    this.db.run(`INSERT INTO page_native_branch_receipts
+      (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
+      [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
+        result.nativeSha256 !== digest ? 1 : 0]);
+    const invalidatedThumbnail = newNames.size > 0 && this.db.run(
+      "DELETE FROM thumbnails WHERE user_id=? AND doc=? AND page=?", [user, doc, page],
+    ).changes > 0;
+    return { ...result, merged: result.nativeSha256 !== digest,
+      ...(newNames.size > 0 && { addedAssets: [...newNames], invalidatedThumbnail }),
+    };
+  }
+
+  private verifiedStockSceneAssets(
+    user: string, doc: string, page: string, proof: NativePageProof, requirePresence: boolean,
+    newNames: ReadonlySet<string> = new Set(),
+  ) {
+    if (!proof.observedAssets) return null;
+    const verified = new Set<string>();
+    if (!proof.observedAssets.length) return verified;
+    const rows = new Map(this.assetCatalogueRows(user, doc, page).map(row => [row.file, row]));
+    for (const name of proof.observedAssets) {
+      const row = rows.get(name);
+      if (!row) {
+        if (newNames.has(name)) verified.add(name);
+        else if (requirePresence) return null;
+        continue;
+      }
+      if (proof.assetDigests?.get(name) !== this.assetDigest(user, doc, page, row)) return null;
+      verified.add(name);
+    }
+    return verified;
+  }
+
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-    nativeProof?: { baseSha256: string | null; appendOnly?: boolean },
+    nativeProof?: NativePageProof,
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
@@ -3084,7 +3200,7 @@ export class CloudStore {
     // A stock download can have a different history from the installed
     // revision it replaced. The claimed basis can prove an ink append, but
     // cannot authorize removing a stroke or replacing page structure.
-    if (nativeProof?.appendOnly && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
+    if (nativeProof?.stockMerge === "append" && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
       throw new SharedTabletBaseUnavailable();
     }
     let submittedDoc: RmDocument | undefined;
@@ -3096,7 +3212,7 @@ export class CloudStore {
         submittedDoc = RmDocument.parse(bytes);
         verifyRetainedInkErase(baseDoc, headDoc, submittedDoc);
         if (!currentNativeBase) verifyRemovedInkIdentity(baseDoc, headDoc, submittedDoc);
-        if (nativeProof && !nativeProof.appendOnly && requireExactBase) {
+        if (nativeProof && !nativeProof.stockMerge && requireExactBase) {
           provedMoves = verifiedAnchoredMoves(baseDoc, submittedDoc);
           if (!currentNativeBase && provedMoves.length) {
             const headRefs = new RefResolver(headDoc);
@@ -4078,7 +4194,8 @@ export class CloudStore {
       return { kind: "accepted", changed: true, digest,
         ...(lineage && { assetHead: this.assetGeneration(head) }) } as const;
     });
-    return withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
+    // Scene bundles already own a FULL transaction for the page and images.
+    return this.db.inTransaction ? write() : withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
   }
 
   /** Older asset rows may have no stored digest. Recovery still compares their bytes. */

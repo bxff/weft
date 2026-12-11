@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCloud } from '../src/server'
 import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
-import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, writeBlocks } from '@weft/rm-format'
+import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, lww, uuidToBytesLE, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, SceneEraseAuthorConflict, type Op, type OverlayDocument } from '@weft/sync-engine'
 
@@ -129,6 +129,261 @@ test('a stock observation can add ink to concurrent browser and editor work but 
         const legacyBasis = store.getPage(U, D, legacy)!
         expect((await send(blank, legacy, legacyBasis)).status).toBe(422)
         expect(store.getPage(U, D, legacy)).toEqual(legacyBasis)
+    } finally {
+        relay.stop()
+    }
+})
+
+test('browser, tablet and stock strokes converge in every delivery order', () => {
+    const store = freshStore()
+    const token = store.mintDeviceToken(U, 'stock')
+    const initial = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const line = (x: number) => [{ x, y: 0 }, { x, y: 20 }]
+    const web = webStroke(RmDocument.parse(initial), { shapes: [] }, 'shape:web', line(10)).map(encodeOp)
+    const tablet = tabletDraw(initial, line(20))
+    const stock = tabletDraw(initial, line(30), '20000000-0000-4000-a000-000000000001')
+    const sha = new Bun.CryptoHasher('sha256').update(initial).digest('hex')
+    for (const order of ['wts', 'wst', 'tws', 'tsw', 'swt', 'stw']) {
+        store.putSnapshot(U, D, order, encodeSnapshotFixture(initial))
+        const { revision } = store.reconstructDevicePage(U, D, order)
+        for (const source of order) {
+            if (source === 'w') store.appendOps(U, D, order, web, 'web')
+            if (source === 't') store.applyDevicePut(U, D, order, tablet, revision, 'tablet', undefined, true, { baseSha256: sha })
+            if (source === 's') store.applyDevicePut(U, D, order, stock, revision, 'stock', undefined, true, {
+                stockMerge: 'scene', historyToken: token, baseSha256: sha, observedAssets: [], captureId: 'a'.repeat(64),
+            })
+        }
+        const { bytes } = store.reconstructDevicePage(U, D, order)
+        const starts = RmDocument.parse(bytes).blocks.flatMap(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength
+            ? [b.line.points[0]!.x] : []).sort((a, b) => a - b)
+        expect(starts).toEqual([10, 20, 30])
+    }
+})
+
+test('a delayed stock sibling joins independent edits and a lost ACK cannot replay it after a restore', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const token = store.mintDeviceToken(U, 'stock')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    const point = (x: number) => [{ x, y: 5 }, { x, y: 30 }]
+    try {
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(tabletDraw(blank, point(1))))
+        const base = store.reconstructDevicePage(U, D, P)
+        const web = webStroke(RmDocument.parse(base.bytes), { shapes: [] }, 'shape:web', point(2))
+        store.appendOps(U, D, P, web.map(encodeOp), 'web')
+        store.applyDevicePut(U, D, P, tabletDraw(base.bytes, point(3)), base.revision)
+        const send = (bytes: Uint8Array, capture: string, page = P) => fetch(
+            `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${page}/rm-scene`, {
+                method: 'PUT',
+                headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': base.revision,
+                    'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
+                    'x-weft-stock-capture-id': capture },
+                body: Buffer.from(bytes),
+            })
+        const capture = 'a'.repeat(64)
+        const stock = tabletDraw(blank, point(4), '20000000-0000-4000-a000-000000000001')
+        const prior = store.reconstructDevicePage(U, D, P)
+        const feed = store.changesSince(U, 0)
+        store.setUserQuota(U, 'created', store.usageBytes(U, 'created') + 1)
+        const full = await send(stock, capture)
+        expect(full.status).toBe(507)
+        await full.body?.cancel()
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(prior)
+        expect(store.changesSince(U, 0)).toEqual(feed)
+        store.setUserQuota(U, 'created', 0)
+        const accepted = await send(stock, capture)
+        expect(accepted.status).toBe(200)
+        expect(accepted.headers.get('x-weft-stock-capture-id')).toBe(capture)
+        expect(liveLines(store.reconstructDevicePage(U, D, P).bytes)).toBe(4)
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(base.bytes), true)
+        const restored = store.reconstructDevicePage(U, D, P)
+        expect((await send(stock, capture)).status).toBe(200)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(restored)
+        expect((await send(stock, 'b'.repeat(64))).status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(restored)
+        expect((await send(blank, capture)).status).toBe(422)
+        expect((await send(stock, capture, 'unknown')).status).toBe(422)
+        expect(store.getPage(U, D, 'unknown')).toBeNull()
+    } finally {
+        relay.stop()
+    }
+})
+
+test('a stock scene can publish only the exact captured image and an accepted receipt never republishes it', async () => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const token = store.mintDeviceToken(U, 'stock with image')
+    const capture = '1'.repeat(64)
+    const imageId = 'bbbbbbbb-0000-4000-a000-000000000002'
+    const filename = imageId + '.png'
+    const photo = Uint8Array.of(1, 2, 3)
+    const other = Uint8Array.of(4, 5, 6)
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+    try {
+        const page = RmDocument.parse(blank)
+        page.blocks.push({
+            type: 'sceneImageInfo', extraData: new Uint8Array(), version: { min: 1, current: 1 },
+            images: [{ uuid: imageId, filename: lww(crdtId(1, 11), filename), flags: lww(crdtId(1, 12), Uint8Array.of(17, 0)) }],
+        })
+        page.appendImage({
+            kind: 'image', uuid: lww(crdtId(1, 12), uuidToBytesLE(imageId)), timestamp: crdtId(0, 0),
+            vertices: [0, 0, 0, 0, 10, 0, 1, 0, 10, 10, 1, 1], indices: [0, 1, 2], filename: null,
+        }, { authorUuid: TABLET_AUTHOR })
+        store.putSnapshot(U, D, P, encodeSnapshotFixture(page.serialize()))
+        const base = store.reconstructDevicePage(U, D, P)
+        const body = Buffer.from(tabletDraw(base.bytes, [{ x: 10, y: 5 }, { x: 15, y: 30 }]))
+        const send = (digests?: string, route = 'rm-scene', pageId = P, basis = base.revision) => fetch(`http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${pageId}/${route}`, {
+            method: 'PUT', body,
+            headers: { connection: 'close', 'x-device-token': token, 'x-base-revision': basis,
+                'x-weft-native-base-sha256': sha(base.bytes), 'x-weft-native-scene-merge': '1',
+                ...(route === 'rm-scene' && { 'x-weft-stock-capture-id': capture }),
+                ...(digests !== undefined && { 'x-weft-stock-asset-digests': digests }),
+            },
+        })
+        const claim = JSON.stringify({ [filename]: sha(photo) })
+        // Missing, same-name but different, and missing/malformed proof all
+        // retain the branch and expose the image obligation.
+        const missing = await send(claim)
+        expect(missing.status).toBe(422)
+        expect(await missing.json()).toMatchObject({ recoveryAssets: [filename] })
+        store.putAsset(U, D, P, filename, other)
+        const mismatched = await send(claim)
+        expect(mismatched.status).toBe(422)
+        expect(await mismatched.json()).toMatchObject({ recoveryAssets: [filename] })
+        const canonical = await send(claim, 'rm-observed')
+        expect(canonical.status).toBe(422)
+        expect(await canonical.json()).toMatchObject({ recoveryAssets: [filename] })
+        store.putAsset(U, D, P, filename, photo)
+        for (const malformed of [undefined, '[]', '{"bad name.png":"wrong"}', JSON.stringify({ [filename]: 'z'.repeat(64) })]) {
+            const response = await send(malformed)
+            expect(response.status).toBe(422)
+            await response.body?.cancel()
+        }
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(base)
+
+        const accepted = await send(claim)
+        expect(accepted.status).toBe(200)
+        expect(accepted.headers.get('x-weft-stock-capture-id')).toBe(capture)
+        expect(await accepted.json()).toMatchObject({ observedAssets: [filename] })
+        const merged = store.reconstructDevicePage(U, D, P)
+        expect(merged.revision).not.toBe(base.revision)
+        expect(RmDocument.parse(merged.bytes).blocks.some(block => block.type === 'sceneImageItem')).toBe(true)
+        expect(liveLines(merged.bytes)).toBe(1)
+
+        // After an authorized image replacement, an identical replay still
+        // acknowledges exactly once. A changed proof cannot claim its receipt.
+        store.putAsset(U, D, P, filename, other)
+        const replayed = await send(claim)
+        expect(replayed.status).toBe(200)
+        expect(await replayed.json()).toMatchObject({ revision: merged.revision })
+        const changed = await send(JSON.stringify({ [filename]: sha(other) }))
+        expect(changed.status).toBe(422)
+        expect(store.reconstructDevicePage(U, D, P)).toEqual(merged)
+        expect(store.getAsset(U, D, P, filename)).toEqual(other)
+
+        const firstPage = 'first-rm'
+        store.putAsset(U, D, firstPage, filename, other)
+        const orphanCollision = await send(claim, 'rm-observed', firstPage, '')
+        expect(orphanCollision.status).toBe(422)
+        expect(await orphanCollision.json()).toMatchObject({ currentRevision: '', recoveryAssets: [filename] })
+        expect(store.getPage(U, D, firstPage)).toBeNull()
+    } finally {
+        relay.stop()
+    }
+})
+
+test.each([true, false])('a stock image bundle atomically fills only a new placement (sidecar: %s)', async sidecar => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const doc = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+    const page = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
+    const oldPage = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbc'
+    const copy = 'cccccccc-cccc-4ccc-cccc-cccccccccccc'
+    const uuid = 'eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee'
+    const file = `${uuid}.png`
+    const photo = Uint8Array.of(1, 2, 3)
+    const token = store.mintDeviceToken(U, 'stock image bundle')
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const send = (pageId: string, basis: { revision: string; bytes: Uint8Array }, bytes: Uint8Array, pixels = photo) =>
+        fetch(`http://127.0.0.1:${relay.port}/api/documents/${doc}/pages/${pageId}/rm-scene-bundle`, {
+            method: 'PUT', headers: {
+                connection: 'close', 'x-device-token': token, 'content-type': 'application/json',
+                'x-base-revision': basis.revision, 'x-weft-native-base-sha256': sha(basis.bytes),
+                ...(sidecar && { 'x-weft-stock-capture-id': 'a'.repeat(64) }),
+            },
+            body: JSON.stringify({
+                sourceDoc: doc, sourcePage: pageId, baseRevision: basis.revision, version: 1,
+                notebook: { id: copy, type: 'notebook', name: 'Recovery', parent: '', pages: [{ id: pageId }] },
+                pages: [{ id: pageId, overlay: { shapes: [] }, nativeBase64: Buffer.from(bytes).toString('base64'),
+                    nativeSha256: sha(bytes),
+                    assets: [{ name: file, sha256: sha(pixels), base64: Buffer.from(pixels).toString('base64') }] }],
+            }),
+        })
+    try {
+        store.putSnapshot(U, doc, page, encodeSnapshotFixture(RmDocument.empty(TABLET_AUTHOR).serialize()))
+        const basis = store.reconstructDevicePage(U, doc, page)
+        store.putThumbnail(U, doc, page, Uint8Array.of(9))
+        const branch = RmDocument.parse(basis.bytes)
+        const timestamp = crdtId(branch.resolveAuthor(TABLET_AUTHOR), branch.maxClock() + 1)
+        branch.blocks.push({
+            type: 'sceneImageInfo', version: { min: 3, current: 3 }, extraData: new Uint8Array(),
+            images: [{ uuid, filename: lww(timestamp, file), flags: lww(timestamp, Uint8Array.of(17, 0)) }],
+        })
+        branch.appendImage({
+            kind: 'image', uuid: lww(timestamp, uuidToBytesLE(uuid)), timestamp, filename: null,
+            vertices: [0, 300, 0, 0, 200, 300, 1, 0, 200, 600, 1, 1, 0, 600, 0, 1],
+            indices: [0, 1, 2, 2, 3, 0],
+        }, { authorUuid: TABLET_AUTHOR })
+        const captured = branch.serialize()
+        const badBasis = { ...basis, bytes: Uint8Array.of(1) }
+        const bad = await send(page, badBasis, captured)
+        expect(bad.status).toBe(422)
+        await bad.body?.cancel()
+        expect(store.getAsset(U, doc, page, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(basis)
+
+        store.putSnapshot(U, doc, oldPage, encodeSnapshotFixture(captured))
+        const existing = store.reconstructDevicePage(U, doc, oldPage)
+        const oldPlacement = await send(oldPage, existing, captured)
+        expect(oldPlacement.status).toBe(422)
+        await oldPlacement.body?.cancel()
+        expect(store.getAsset(U, doc, oldPage, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, oldPage)).toEqual(existing)
+
+        const quotaFailure = new Error('quota refused combined page and image')
+        expect(() => store.applyDevicePut(U, doc, page, captured, basis.revision, 'test',
+            (before, after) => {
+                expect(after).toBeGreaterThan(before)
+                expect(store.getAsset(U, doc, page, file)).toEqual(photo)
+                throw quotaFailure
+            }, true, {
+                baseSha256: sha(basis.bytes), historyToken: token, stockMerge: 'scene',
+                observedAssets: [file], assetDigests: new Map([[file, sha(photo)]]),
+                bundleAssets: [{ name: file, bytes: photo }],
+            })).toThrow(quotaFailure)
+        expect(store.getAsset(U, doc, page, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(basis)
+        expect(store.getThumbnail(U, doc, page)?.bytes).toEqual(Uint8Array.of(9))
+
+        const saved = await send(page, basis, captured)
+        expect(saved.status).toBe(200)
+        expect(await saved.json()).toMatchObject({ observedAssets: [file] })
+        const committed = store.reconstructDevicePage(U, doc, page)
+        expect(committed.revision).not.toBe(basis.revision)
+        expect(store.getAsset(U, doc, page, file)).toEqual(photo)
+        expect(store.getThumbnail(U, doc, page)).toBeNull()
+        expect([...RmDocument.parse(committed.bytes).tree().walk()].some(([, item]) =>
+            item.kind === 'image' && item.filename === file)).toBe(true)
+
+        const retry = await send(page, basis, captured)
+        expect(retry.status).toBe(200)
+        expect(await retry.json()).toMatchObject({ revision: committed.revision })
+        const replacement = await send(page, basis, captured, Uint8Array.of(4))
+        expect(replacement.status).toBe(422)
+        await replacement.body?.cancel()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(committed)
+        expect(store.getAsset(U, doc, page, file)).toEqual(photo)
     } finally {
         relay.stop()
     }

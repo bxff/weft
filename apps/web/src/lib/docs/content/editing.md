@@ -17,7 +17,7 @@ Open **History** and select the version you want. Restoring it adds a new entry 
 
 ## Recover a reMarkable edit
 
-With [paired sync](/docs/paired-sync#when-edits-conflict), a conflicting reMarkable edit can appear as a saved draft when you open the affected page. Choose **Download relay draft** to keep a copy. If **Restore as notebook** is available, it saves a separate notebook in **My files**.
+With [paired sync](/docs/paired-sync#when-edits-conflict), Weft applies compatible reMarkable edits automatically. For an edit saved for recovery, open the affected page and click its cloud sync status. Choose **Download relay draft** to keep a copy. If **Restore as notebook** is available, it saves a separate notebook in **My files**.
 
 ## Download your notes
 

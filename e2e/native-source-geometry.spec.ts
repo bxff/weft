@@ -218,7 +218,7 @@ test('undoing a pending photo deletion keeps the native item and Redo still eras
     await expect(page.locator('.tl-image')).toHaveCount(1)
     expect(await (await page.request.get(path)).body()).toEqual(before)
 
-    await page.evaluate(() => (window as unknown as { __weftEditor: Editor }).__weftEditor.redo())
+    await page.evaluate(() => { (window as unknown as { __weftEditor: Editor }).__weftEditor.redo() })
     await expect.poll(async () => {
         const bytes = new Uint8Array(await (await page.request.get(path)).body())
         return [...RmDocument.parse(bytes).tree().walk()].filter(([, item]) => item.kind === 'image').length
