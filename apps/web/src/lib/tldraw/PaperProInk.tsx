@@ -1,7 +1,5 @@
-import { inkMargin } from './ink-viewport'
-import { useLayoutEffect, useRef } from 'react'
-import { react, useEditor, type Editor, type TLShapeId } from 'tldraw'
-import { paperProViewRaster } from './page-camera'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { react, useEditor, useValue, type TLShapeId } from 'tldraw'
 import type { NativeStroke, NativeRasterRegion } from '@weft/rm-ink/paper-pro'
 import type { StudioController } from './controller'
 import type { InkRequest, NotesCamera, PackedStroke } from './paper-pro.worker'
@@ -10,50 +8,32 @@ import { canProjectSimpleEditor } from './device-text-ascii-edit'
 import { notesRasterSetup, prepareNotesTextPaint, sameNotesPaint, type NotesTextPaint } from './native-notes-text'
 import type { DeviceTextShape } from './DeviceTextShapeUtil'
 
-function viewportCamera(editor: Editor): NotesCamera {
-    const { w, h } = editor.getViewportScreenBounds()
-    const { x, y, z } = editor.getCamera()
-    const pixelRatio = window.devicePixelRatio
-    const width = Math.round(w * pixelRatio)
-    const height = Math.round(h * pixelRatio)
-    const { scale, facePhases, landscape } = paperProViewRaster(editor, pixelRatio, width, height)
-    return {
-        width, height, scale, rasterScale: scale, facePhases, landscape,
-        x: Math.round(x * z * pixelRatio), y: Math.round(y * z * pixelRatio),
-    }
-}
-
-// tldraw sets a scale/translation on its HTML layer, around a CSS transform
-// origin. Measure the untransformed offset when publishing a viewport. During
-// input, the current inline transform is sufficient and avoids a layout flush.
-function inkPlacement(layer: HTMLElement, editor: Editor) {
-    let offset: { x: number; y: number; ox: number; oy: number } | undefined
-    return (canvas: HTMLCanvasElement, source?: NotesCamera, current?: NotesCamera, moving = false) => {
-        const matrix = new DOMMatrix(layer.style.transform)
-        if (!moving || !offset) {
-            const bounds = layer.getBoundingClientRect()
-            const viewport = editor.getViewportScreenBounds()
-            const origin = getComputedStyle(layer).transformOrigin.split(' ')
-            const ox = parseFloat(origin[0]!), oy = parseFloat(origin[1]!)
-            offset = { ox, oy, x:bounds.left - viewport.x - matrix.e - (1 - matrix.a) * ox,
-                y:bounds.top - viewport.y - matrix.f - (1 - matrix.d) * oy }
-        }
-        matrix.e += offset.x + (1 - matrix.a) * offset.ox
-        matrix.f += offset.y + (1 - matrix.d) * offset.oy
-        canvas.style.width = (source?.width ?? canvas.width) + 'px'
-        canvas.style.height = (source?.height ?? canvas.height) + 'px'
-        const transform = matrix.inverse().scale(1 / window.devicePixelRatio)
-        if (current && source) {
-            const ratio = current.scale / source.scale
-            transform.translateSelf(current.x - ratio * source.x, current.y - ratio * source.y)
-            transform.scaleSelf(ratio)
-        }
-        canvas.style.transform = transform.toString()
-        canvas.style.display = 'block'
-    }
-}
+import { inkPlacement, viewportCamera } from './ink-camera-placement'
+import { RetainedSceneInk } from './RetainedSceneInk'
 
 export function PaperProInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
+    const editor = useEditor()
+    const [fallbackController, setFallbackController] = useState<StudioController>()
+    const useWorker = useCallback(() => setFallbackController(controller), [controller])
+    const needsNotes = useValue('Native text paint on this page', () => {
+        if (!notesRasterSetup()) return false
+        const shape = editor.getShape('shape:device-text' as TLShapeId)
+        return shape?.type === 'device-text' && shape.props.richText.content.some(node => {
+            if (!node || typeof node !== 'object' || !('type' in node)) return true
+            if (node.type !== 'paragraph' && node.type !== 'heading') return true
+            return 'content' in node && (!Array.isArray(node.content) || node.content.length > 0)
+        })
+    }, [editor])
+    useLayoutEffect(() => {
+        // Keep the worker after the first rendered text, including when the last glyph is deleted.
+        setFallbackController(current => needsNotes || current === controller ? controller : undefined)
+    }, [controller, needsNotes])
+    return needsNotes || fallbackController === controller ?
+        <NotesAndInk controller={controller} confirmedBlank={confirmedBlank} /> :
+        <RetainedSceneInk controller={controller} confirmedBlank={confirmedBlank} onFallback={useWorker} />
+}
+
+function NotesAndInk({ controller, confirmedBlank }: { controller: StudioController; confirmedBlank: boolean }) {
     const editor = useEditor()
     const hostRef = useRef<HTMLDivElement>(null)
     const blankPageChrome = useRef(confirmedBlank)
@@ -112,13 +92,13 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
         const sameView = (a: NotesCamera | undefined, b: NotesCamera) =>
             a?.width === b.width && a.height === b.height && a.x === b.x && a.y === b.y &&
             a.scale === b.scale && a.facePhases === b.facePhases && a.landscape === b.landscape
-        const covered = (v: NotesCamera, leadX = 0, leadY = 0) => {
+        const covered = (v: NotesCamera) => {
             if (revision !== publishedRevision || published?.scale !== v.scale) return false
             if (!coverage || !sceneBounds) return sameView(published, v)
-            const left = Math.max(-v.x + Math.min(0, leadX), Math.floor(sceneBounds.left * v.scale))
-            const top = Math.max(-v.y + Math.min(0, leadY), Math.floor(sceneBounds.top * v.scale))
-            const right = Math.min(v.width - v.x + Math.max(0, leadX), Math.ceil(sceneBounds.right * v.scale))
-            const bottom = Math.min(v.height - v.y + Math.max(0, leadY), Math.ceil(sceneBounds.bottom * v.scale))
+            const left = Math.max(-v.x, Math.floor(sceneBounds.left * v.scale))
+            const top = Math.max(-v.y, Math.floor(sceneBounds.top * v.scale))
+            const right = Math.min(v.width - v.x, Math.ceil(sceneBounds.right * v.scale))
+            const bottom = Math.min(v.height - v.y, Math.ceil(sceneBounds.bottom * v.scale))
             return left >= right || top >= bottom || (left >= coverage.left && top >= coverage.top &&
                 right <= coverage.right && bottom <= coverage.bottom)
         }
@@ -137,23 +117,14 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
             publishedNotes = undefined
             coverage = undefined
         }
-        let lastCamera: NotesCamera | undefined
-        let cameraChangedAt = 0
-        let leadX = 0, leadY = 0
         const paint = (sample?: NotesCamera) => {
             if (busy || !eligible || failed || surfaceLost || !controller.initialCameraReady.get()) return
             const current = sample ?? viewportCamera(editor)
-            if (leadX || leadY) {
-                const pad = inkMargin(current.width, current.height)
-                const area = (current.width + 2 * (pad + Math.abs(leadX))) *
-                    (current.height + 2 * (pad + Math.abs(leadY)))
-                if (area > 16_777_216 || performance.now() - cameraChangedAt > 50) leadX = leadY = 0
-            }
             if (publishedRevision === revision && sameView(emptyView, current)) {
                 canvas.dataset.camera = JSON.stringify(current)
                 return
             }
-            if (covered(current, leadX, leadY)) {
+            if (covered(current)) {
                 const encoded = JSON.stringify(current)
                 if (canvas.dataset.camera !== encoded) canvas.dataset.camera = encoded
                 return
@@ -168,7 +139,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
             busy = true
             submittedAt = performance.now()
             worker!.postMessage({
-                id: ++version, camera: current, skipEmpty: true, liveInk: !notes, leadX, leadY,
+                id: ++version, camera: current, skipEmpty: true, liveInk: !notes,
                 retain: notes ? {baseId:publishedNotes} : undefined,
             } satisfies InkRequest)
         }
@@ -225,7 +196,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
                 const evaluatedArea = overlap(evaluated(source, data.coverage))
                 const losesVisibleInk = backing && overlap(backing) && !overlap(source) &&
                     evaluatedArea < current.width * current.height
-                return covered(current, leadX, leadY) || data.empty || !evaluatedArea || losesVisibleInk || losesCoverage
+                return covered(current) || data.empty || !evaluatedArea || losesVisibleInk || losesCoverage
             }
             if (superseded()) {
                 data.bitmap?.close()
@@ -343,8 +314,6 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
                 scene.every((s, i) => s.line === next[i]!.line && s.argb === next[i]!.argb)) return
             const keepBatch = !notes && !nextNotes && rgb === foreground && ownsPaint.get() === 'batch' && next.length >= 160
             if (!published || (!(notes && nextNotes) && !keepBatch)) hide()
-            lastCamera = undefined
-            leadX = leadY = 0
             scene = next
             foreground = rgb
             notes = nextNotes
@@ -375,17 +344,7 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
             worker?.postMessage({ revision: ++revision, order, insert, foreground, notes } satisfies InkRequest, insert.map(s => s.stroke.points.buffer as ArrayBuffer))
             paint()
         }
-        // Import creates all records in one transaction. Claim the initial
-        // eligible batch before React prepares thousands of duplicate SVGs.
-        const onImport = () => {
-            if (scene.length || failed) return
-            reload()
-            if (eligible && !failed && !surfaceLost) {
-                claimPaint()
-                paint()
-            }
-        }
-        controller.onPaperProInkImported = onImport
+        controller.onPaperProInkImported = reload
         // Store history listeners are delivered on the next tldraw frame.
         // Submit exact text work from the committed record change so the
         // worker has time to paint before that same frame reaches the screen.
@@ -425,13 +384,6 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
                 cameraQueued = false
                 if (!eligible || failed || surfaceLost || notes) return
                 const current = viewportCamera(editor)
-                leadX = leadY = 0
-                if (lastCamera?.scale === current.scale) {
-                    leadX = Math.max(-current.width, Math.min(current.width, (lastCamera.x - current.x) * 2))
-                    leadY = Math.max(-current.height, Math.min(current.height, (lastCamera.y - current.y) * 2))
-                }
-                lastCamera = current
-                cameraChangedAt = performance.now()
                 if (backing) place(canvas, backing, current, true)
                 paint(current)
             })
@@ -448,9 +400,9 @@ export function PaperProInk({ controller, confirmedBlank }: { controller: Studio
         canvas.addEventListener('contextrestored', restored)
         const resize = schedule
         window.addEventListener('resize', resize)
-        onImport()
+        reload()
         return () => {
-            if (controller.onPaperProInkImported === onImport) controller.onPaperProInkImported = undefined
+            if (controller.onPaperProInkImported === reload) controller.onPaperProInkImported = undefined
             stopDoc()
             stopText?.()
             stopEdit?.()

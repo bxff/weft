@@ -121,20 +121,34 @@ test('supported notebook ink uses the native surface at both paper sizes', async
             })
             expect(selectable).toBe(true)
             if (doc === dense) {
-                // Move one line below its neighbours on every animation frame.
-                // The ink bounds must follow it before the edit stops.
-                const heights = await nativeCanvas.evaluate(async (c: HTMLCanvasElement) => {
+                // Move one line on every animation frame. Check pixels since
+                // the retained canvas keeps the same dimensions while editing.
+                const frames = await nativeCanvas.evaluate(async (c: HTMLCanvasElement) => {
                     const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
                     const s = e.getSelectedShapes()[0]!
+                    const center = e.getShapePageBounds(s)!.center
+                    const viewport = e.getViewportScreenBounds()
+                    e.setCamera({x: viewport.w / 2 - center.x, y: viewport.h / 2 - center.y, z: 1}, {immediate: true})
+                    const probe = new OffscreenCanvas(64, 192).getContext('2d', {willReadFrequently: true})!
                     const observed = new Set<number>()
                     for (let i = 1; i <= 36; i++) {
-                        e.updateShape({id: s.id, type: s.type, y: s.y + i * 6})
+                        e.updateShape({id: s.id, type: s.type, y: s.y + i * 3})
                         await new Promise(requestAnimationFrame)
-                        observed.add(c.height)
+                        const rect = c.getBoundingClientRect()
+                        if (!rect.width || !rect.height) continue
+                        const sx = c.width / rect.width, sy = c.height / rect.height
+                        const x = viewport.x + viewport.w / 2 - rect.x - 32
+                        const y = viewport.y + viewport.h / 2 - rect.y - 96
+                        probe.clearRect(0, 0, 64, 192)
+                        probe.drawImage(c, x * sx, y * sy, 64 * sx, 192 * sy, 0, 0, 64, 192)
+                        const { data } = probe.getImageData(0, 0, 64, 192)
+                        let hash = 0
+                        for (let j = 3; j < data.length; j += 4) hash = Math.imul(hash ^ data[j]!, 16_777_619)
+                        observed.add(hash)
                     }
                     return observed.size
                 })
-                expect(heights).toBeGreaterThan(3)
+                expect(frames).toBeGreaterThan(3)
             }
         } else {
             await expect(svgInk.first()).toBeAttached()
@@ -156,9 +170,14 @@ test('supported notebook ink uses the native surface at both paper sizes', async
 })
 
 for (const cold of [false, true]) {
-    test(`a held gesture reveals offscreen ink with ${cold ? 'delayed' : 'immediate'} worker replies`, async ({ page }) => {
+    test(`a held gesture reveals offscreen ink with ${cold ? 'delayed worker replies' : 'the default renderer'}`, async ({ page }) => {
         if (cold) {
             await page.addInitScript(() => {
+                const getContext = HTMLCanvasElement.prototype.getContext
+                HTMLCanvasElement.prototype.getContext = function(this: HTMLCanvasElement, type: string, ...options: unknown[]) {
+                    if (type === 'webgl2' && this.hasAttribute('data-weft-paper-pro-ink')) return null
+                    return Reflect.apply(getContext, this, [type, ...options])
+                } as typeof getContext
                 const BrowserWorker = window.Worker
                 window.Worker = class extends BrowserWorker {
                     constructor(url: string | URL, options?: WorkerOptions) {
@@ -307,9 +326,21 @@ test.describe('high-density notebook camera', () => {
         await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
         const canvas = page.locator('canvas[data-original-surface]')
-        expect(await canvas.evaluate(c => c.dispatchEvent(new Event('contextlost', {cancelable:true})))).toBe(true)
-        await expect(canvas).not.toHaveAttribute('data-camera', /./)
-        await canvas.dispatchEvent('contextrestored')
+        const retained = await canvas.evaluate(c => !!c.closest('[data-retained-page-ink]'))
+        if (retained) {
+            await canvas.evaluate((c: HTMLCanvasElement) => {
+                const loss = c.getContext('webgl2')?.getExtension('WEBGL_lose_context')
+                if (loss) loss.loseContext()
+                else c.dispatchEvent(new Event('webglcontextlost'))
+            })
+            await expect(canvas).toHaveCount(0)
+            await expect(page.locator('[data-retained-page-ink]')).toHaveCount(0)
+            await expect(detail).toBeVisible()
+        } else {
+            expect(await canvas.evaluate(c => c.dispatchEvent(new Event('contextlost', {cancelable:true})))).toBe(true)
+            await expect(canvas).not.toHaveAttribute('data-camera', /./)
+            await canvas.dispatchEvent('contextrestored')
+        }
         await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
     })
