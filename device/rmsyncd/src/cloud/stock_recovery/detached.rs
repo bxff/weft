@@ -32,7 +32,11 @@ pub(in crate::cloud) fn physical_pages(store: &Store) -> io::Result<BTreeSet<(St
             let child = child?;
             let name = child.file_name();
             let Some(name) = name.to_str() else { continue };
-            if let Some(page) = name.strip_suffix(".rm").filter(|key| uuid(key)) {
+            if let Some(page) = name
+                .strip_suffix(".rm")
+                .or_else(|| name.strip_suffix(".rm.remote"))
+                .filter(|key| uuid(key))
+            {
                 if !child.file_type()?.is_file() {
                     return Err(io::Error::other("invalid stock page file"));
                 }
@@ -56,6 +60,7 @@ pub(in crate::cloud) fn archive(
     doc: &str,
     page: &str,
     native: bool,
+    remote: bool,
     assets: &[&str],
 ) -> io::Result<PathBuf> {
     let invalid = || io::Error::other("invalid stock recovery source");
@@ -72,6 +77,11 @@ pub(in crate::cloud) fn archive(
     if native {
         let file = regular_file(&directory, OsStr::new(&native_name), MAX_PAGE_BYTES)?;
         files.push((native_name, file, MAX_PAGE_BYTES));
+    }
+    if remote {
+        let name = format!("{page}.rm.remote");
+        let file = regular_file(&directory, OsStr::new(&name), MAX_PAGE_BYTES)?;
+        files.push((name, file, MAX_PAGE_BYTES));
     }
     let asset_dir = document.join(page);
     if !assets.is_empty() && asset_dir.canonicalize()? != document.canonicalize()?.join(page) {

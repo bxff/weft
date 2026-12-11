@@ -1683,6 +1683,7 @@ async fn retry_pending_stock_pages(state: &AppState, client: &reqwest::Client, c
 #[derive(PartialEq, Eq)]
 struct StockPageStamp {
     native: Option<crate::store::FileStamp>,
+    remote: Option<crate::store::FileStamp>,
     assets: Vec<(String, crate::store::FileStamp)>,
     detached: bool,
 }
@@ -1724,20 +1725,30 @@ fn known_stock_assets(cloud: &CloudState, store: &Store, doc: &str, page: &str, 
 }
 
 #[cfg(target_os = "linux")]
+fn stock_file_stamp(path: &Path) -> Option<Option<crate::store::FileStamp>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Some(Some(crate::store::FileStamp::from_metadata(&meta)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn stock_page_stamp(store: &Store, doc: &str, page: &str, detached: bool) -> Option<StockPageStamp> {
-    let native = match store.page_path(doc, page).symlink_metadata() {
-        Ok(meta) if meta.is_file() => Some(crate::store::FileStamp::from_metadata(&meta)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        _ => return None,
-    };
-    Some(StockPageStamp { native, assets: stock_asset_stamps(store, doc, page)?, detached })
+    let path = store.page_path(doc, page);
+    Some(StockPageStamp {
+        remote: stock_file_stamp(&path.with_extension("rm.remote"))?,
+        native: stock_file_stamp(&path)?,
+        assets: stock_asset_stamps(store, doc, page)?,
+        detached,
+    })
 }
 
 #[cfg(target_os = "linux")]
 fn archive_stock_page(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> bool {
     let Some(root) = cloud.stock_recovery_dir.as_deref() else { return false };
     let names: Vec<_> = stamp.assets.iter().map(|(name, _)| name.as_str()).collect();
-    match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), &names) {
+    match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), stamp.remote.is_some(), &names) {
         Ok(_) => stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp),
         Err(error) => {
             eprintln!("cloud: stock page {doc}/{page} still needs a local recovery copy ({error})");
@@ -1759,7 +1770,7 @@ fn pending_stock_generations_intact(state: &AppState, cloud: &CloudState) -> boo
         }
         intact = false;
         if let Some(stamp) = stock_page_stamp(&state.store, doc, page, true) {
-            if stamp.native.is_some() || !stamp.assets.is_empty() {
+            if stamp.native.is_some() || stamp.remote.is_some() || !stamp.assets.is_empty() {
                 // The replacement can be kept without settling the older
                 // generation named by the journal.
                 archive_stock_page(state, cloud, doc, page, &stamp);
@@ -1798,7 +1809,7 @@ async fn capture_stock_generation(
             continue;
         }
         let Some(stamp) = stock_page_stamp(&state.store, &doc, &page, true) else { return false };
-        if stamp.native.is_none() && stamp.assets.is_empty() {
+        if stamp.native.is_none() && stamp.remote.is_none() && stamp.assets.is_empty() {
             continue;
         }
         let key = format!("{doc}/{page}");
@@ -1818,7 +1829,7 @@ async fn capture_stock_generation(
         }
         let known = digest.as_deref().is_some_and(|digest| retained_stock_page(cloud, &key, digest))
             && known_stock_assets(cloud, &state.store, &doc, &page, &stamp.assets);
-        if !known && !archive_stock_page(state, cloud, &doc, &page, &stamp) {
+        if (stamp.remote.is_some() || !known) && !archive_stock_page(state, cloud, &doc, &page, &stamp) {
             return false;
         }
         if pending && !settle_stock_capture(cloud, &key) {
@@ -1835,18 +1846,35 @@ async fn capture_stock_generation(
         return false;
     }
     for doc in docs {
-        if excluded.contains(&doc.id) || cloud.sync_window.holds(&doc.id) {
-            continue;
-        }
+        let held = excluded.contains(&doc.id) || cloud.sync_window.holds(&doc.id);
         for page in &doc.pages {
+            if held {
+                let remote = state.store.page_path(&doc.id, &page.id).with_extension("rm.remote");
+                match stock_file_stamp(&remote) {
+                    Some(None) => continue,
+                    Some(Some(_)) => {}
+                    None => return false,
+                }
+            }
             let Some(stamp) = stock_page_stamp(&state.store, &doc.id, &page.id, false) else { return false };
             let key = format!("{}/{}", doc.id, page.id);
-            present.insert(key.clone());
+            if !held {
+                present.insert(key.clone());
+            }
             if stamps.get(&key) == Some(&stamp) {
                 continue;
             }
+            // Stock can overwrite its conflict sibling on any subsequent
+            // batch. Keep these bytes locally without treating them as a merge.
+            let has_remote = stamp.remote.is_some();
+            if has_remote && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp) {
+                return false;
+            }
+            if held {
+                continue;
+            }
             if stamp.native.is_none() {
-                if !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+                if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                     && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
                 {
                     return false;
@@ -1869,7 +1897,7 @@ async fn capture_stock_generation(
                     return false;
                 }
             }
-            if assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
+            if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                 && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
             {
                 return false;
@@ -5144,26 +5172,34 @@ mod tests {
         assert!(pending_stock_pages(&cloud).is_empty());
         assert_eq!(writes.load(Ordering::Relaxed), 3);
 
-        // The stock index did not publish either orphan. Keep their data on
-        // the tablet and do not create relay pages from filesystem entries.
+        // Keep uncatalogued bytes and stock's conflict siblings locally.
         let detached_doc = "22222222-2222-4222-a222-222222222222";
         let detached_page = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let remote_only = "cccccccc-cccc-4ccc-accc-cccccccccccc";
         let orphan = state.store.page_path(detached_doc, STAMP_PAGE);
+        let detached_remote = state.store.page_path(detached_doc, remote_only).with_extension("rm.remote");
+        let live_remote = path.with_extension("rm.remote");
         let sidecar = state.store.xochitl_dir.join(detached_doc).join(detached_page);
         std::fs::create_dir_all(&sidecar).unwrap();
         std::fs::write(&orphan, b"uncatalogued native bytes").unwrap();
         std::fs::write(sidecar.join("image.png"), b"uncatalogued image bytes").unwrap();
+        std::fs::write(&detached_remote, b"uncatalogued remote version").unwrap();
+        std::fs::write(&live_remote, b"catalogued remote version").unwrap();
         let archive = dir.path().join("stock-recovery/detached");
         crate::store::fail_directory_sync_once(&archive);
         assert!(!capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
         assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
         assert_eq!(writes.load(Ordering::Relaxed), 3);
         let captures = std::fs::read_dir(&archive).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
-        assert_eq!(captures.len(), 2);
+        assert_eq!(captures.len(), 4);
         std::fs::write(orphan, b"later stock data").unwrap();
         std::fs::remove_file(sidecar.join("image.png")).unwrap();
+        std::fs::remove_file(detached_remote).unwrap();
+        std::fs::remove_file(live_remote).unwrap();
         for (name, expected) in [(format!("{STAMP_PAGE}.rm"), b"uncatalogued native bytes".as_slice()),
-            ("image.png".to_owned(), b"uncatalogued image bytes".as_slice())] {
+            ("image.png".to_owned(), b"uncatalogued image bytes".as_slice()),
+            (format!("{remote_only}.rm.remote"), b"uncatalogued remote version".as_slice()),
+            (format!("{STAMP_PAGE}.rm.remote"), b"catalogued remote version".as_slice())] {
             assert!(captures.iter().any(|capture| std::fs::read(capture.join(&name)).ok().as_deref() == Some(expected)));
         }
         server.abort();
