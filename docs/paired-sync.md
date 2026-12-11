@@ -2,11 +2,19 @@
 
 Paired sync lets the same notebook reach Weft and reMarkable Cloud. It is an opt-in setup for the Paper Pro on verified firmware. The standard installer still uses Weft alone.
 
-Weft's companion talks to the tablet editor on D-Bus. It starts the original reMarkable sync process with a private D-Bus connection and a separate copy of the library. That process uses the tablet's reMarkable sign-in to sync with the official apps. Both library copies use the same Weft relay account.
+You open the notebook in the tablet editor as usual. Weft keeps a second library on the tablet for the original reMarkable sync process, which uses your existing reMarkable sign-in. The two libraries share notebook IDs, and both sync with the same Weft relay account. This gives each process its own files to write.
 
-## When edits meet
+## When edits conflict
 
-Weft merges supported changes when it can establish where both edits started. Separate strokes can survive together, and an erase follows the ink it removed. When Weft cannot establish a common revision or safely combine changes, it keeps the incoming copy for recovery. The current page stays available while you decide which version to use.
+If you add a stroke on the tablet and another in Weft from the same version of a page, Weft can keep both. When reMarkable Cloud sends a change to an existing page, Weft can merge new strokes when it can verify the starting page and prove the incoming ink was added. A reMarkable edit that removes ink or changes the page structure needs recovery review.
+
+Suppose you draw a circle in Weft, then reMarkable sends back a page with a new underline and no circle. Someone might have underlined an older copy before the circle arrived, or they might have erased the circle. Weft knows which file it last installed on the tablet. The file from reMarkable can come from a different version of the page.
+
+When a merge is unsafe, Weft keeps its current page and retains the incoming version for recovery, including its linked images. If it can’t save the competing version yet, Weft holds the change and can pause reMarkable Cloud sync. The tablet and browser can still sync through Weft.
+
+The reMarkable sync process can also leave its own conflict copies. Weft archives copies still present at the end of a sync batch before the next batch can replace them.
+
+Open the affected page in Weft and look for a saved draft. Choose **Download relay draft** to keep a copy. A notebook bundle also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
 
 Changes to folders and page order use notebook and page IDs. Weft checks the current catalogue before moving items or projecting a new page order. An incomplete catalogue cannot delete a notebook by omission.
 
