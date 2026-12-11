@@ -17,6 +17,8 @@ const MAX_PENDING: usize = 1024 * 1024;
 
 #[cfg(target_os = "linux")]
 pub(super) mod detached;
+#[cfg(target_os = "linux")]
+pub(super) mod install;
 
 /// Persist the exact observed generation before asking the relay to handle it.
 /// Restart must leave the private library parked until these pages are safe.
@@ -92,6 +94,11 @@ impl ObservationJournal {
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &String> {
         self.record.pages.keys()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn scope(&self) -> &str {
+        &self.record.scope
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -281,6 +288,20 @@ fn prepare_archive_directory(root: &Path) -> io::Result<()> {
         return Err(io::Error::other("stock archive is not private"));
     }
     crate::store::sync_directory(root.parent().ok_or_else(|| io::Error::other("missing stock archive parent"))?)
+}
+
+#[cfg(target_os = "linux")]
+fn read_exact_local(dir: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+    use std::{ffi::OsStr, fs::File};
+    let dir = File::open(dir)?;
+    let mut bytes = Vec::new();
+    crate::native_capture::regular_file(&dir, OsStr::new(name), limit)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("stock install file is too large"));
+    }
+    Ok(bytes)
 }
 
 pub(super) async fn upload_stock_recovery(
