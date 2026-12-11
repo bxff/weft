@@ -15,16 +15,29 @@ use crate::{
 
 use super::{linked_live_asset, prepare_archive_directory};
 
-/// Enumerate physical page files and their sidecar directories independently
-/// from `.metadata` and `.content`, which stock can remove or replace.
-pub(in crate::cloud) fn physical_pages(store: &Store) -> io::Result<BTreeSet<(String, String)>> {
+/// Find physical pages and preserve stock's alternate catalogue files before
+/// the live catalogue is read. Stock can replace those files on its next pass.
+pub(in crate::cloud) fn capture_inventory(
+    store: &Store,
+    recovery: &Path,
+) -> io::Result<BTreeSet<(String, String)>> {
     let mut pages = BTreeSet::new();
+    let mut conflicts = BTreeSet::new();
     for entry in fs::read_dir(&store.xochitl_dir)? {
         let entry = entry?;
         let doc = entry.file_name();
-        let Some(doc) = doc.to_str().filter(|key| uuid(key)) else {
+        let Some(name) = doc.to_str() else { continue };
+        if let Some(doc) = name
+            .strip_suffix(".metadata.remote")
+            .or_else(|| name.strip_suffix(".content.remote"))
+            .filter(|key| uuid(key))
+        {
+            conflicts.insert(doc.to_owned());
+        }
+        if !uuid(name) {
             continue;
-        };
+        }
+        let doc = name;
         if !entry.file_type()?.is_dir() {
             return Err(io::Error::other("invalid stock document directory"));
         }
@@ -48,6 +61,26 @@ pub(in crate::cloud) fn physical_pages(store: &Store) -> io::Result<BTreeSet<(St
                 pages.insert((doc.to_owned(), name.to_owned()));
             }
         }
+    }
+    let directory = File::open(&store.xochitl_dir)?;
+    for doc in conflicts {
+        let mut files = Vec::new();
+        let mut has_remote = false;
+        for extension in ["metadata.remote", "content.remote", "metadata", "content"] {
+            let name = format!("{doc}.{extension}");
+            match regular_file(&directory, OsStr::new(&name), MAX_PAGE_BYTES) {
+                Ok(file) => {
+                    has_remote |= extension.ends_with(".remote");
+                    files.push((name, file, MAX_PAGE_BYTES));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !has_remote {
+            return Err(io::Error::other("stock catalogue conflict changed during capture"));
+        }
+        archive_files(recovery, &doc, None, files)?;
     }
     Ok(pages)
 }
@@ -97,6 +130,16 @@ pub(in crate::cloud) fn archive(
         )?;
         files.push(((*name).to_owned(), file, MAX_ASSET_BYTES));
     }
+    archive_files(root, doc, Some(page), files)
+}
+
+fn archive_files(
+    root: &Path,
+    doc: &str,
+    page: Option<&str>,
+    files: Vec<(String, File, u64)>,
+) -> io::Result<PathBuf> {
+    let invalid = || io::Error::other("invalid stock recovery source");
     let digests = files
         .iter()
         .map(|(name, file, limit)| {
@@ -106,9 +149,11 @@ pub(in crate::cloud) fn archive(
     if digests.is_empty() || digests.len() != files.len() {
         return Err(invalid());
     }
-    let manifest = serde_json::to_vec(&serde_json::json!({
-        "version": 1, "doc": doc, "page": page, "sha256": digests,
-    }))?;
+    let manifest = match page {
+        Some(page) => serde_json::json!({"version": 1, "doc": doc, "page": page, "sha256": digests}),
+        None => serde_json::json!({"version": 1, "doc": doc, "sha256": digests}),
+    };
+    let manifest = serde_json::to_vec(&manifest)?;
     prepare_archive_directory(root)?;
     // The relay retry scans direct JSON children only. These raw files stay local.
     let root = root.join("detached");

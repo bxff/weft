@@ -1798,11 +1798,18 @@ async fn capture_stock_generation(
     if cloud.asset_install_intents_unavailable || cloud.page_install_intents_unavailable {
         return false;
     }
+    let Some(recovery_root) = cloud.stock_recovery_dir.as_deref() else { return false };
+    let physical = match stock_recovery::detached::capture_inventory(&state.store, recovery_root) {
+        Ok(physical) => physical,
+        Err(error) => {
+            eprintln!("cloud: cannot retain stock inventory ({error})");
+            return false;
+        }
+    };
     let Some(exclusions) = fetch_exclusions(client, config).await else { return false };
     let Ok(docs) = state.store.read_authoritative_documents() else { return false };
     let excluded = expand_exclusions(&docs, &exclusions);
     let live: HashSet<_> = docs.iter().flat_map(|doc| doc.pages.iter().map(move |page| (doc.id.as_str(), page.id.as_str()))).collect();
-    let Ok(physical) = stock_recovery::detached::physical_pages(&state.store) else { return false };
     let mut present = HashSet::new();
     for (doc, page) in physical {
         if live.contains(&(doc.as_str(), page.as_str())) {
@@ -5133,10 +5140,18 @@ mod tests {
         };
         let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = writes.clone();
+        let inventories = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reported = inventories.clone();
         let relay = Router::new()
             .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({ "docs": [] })) }))
             .route("/api/documents", head(|| async { (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, "0")]) })
-                .patch(|| async { (StatusCode::OK, [(INVENTORY_REVISION, STAMP_DOC)]) }))
+                .patch(move |Json(body): Json<serde_json::Value>| {
+                    let reported = reported.clone();
+                    async move {
+                        reported.lock().unwrap().push(body["documents"].clone());
+                        (StatusCode::OK, [(INVENTORY_REVISION, STAMP_DOC)])
+                    }
+                }))
             .route("/api/documents/{doc}/pages/{page}/rm-observed", put(move |body: Bytes| {
                 let attempt = count.fetch_add(1, Ordering::Relaxed);
                 async move {
@@ -5179,27 +5194,41 @@ mod tests {
         let orphan = state.store.page_path(detached_doc, STAMP_PAGE);
         let detached_remote = state.store.page_path(detached_doc, remote_only).with_extension("rm.remote");
         let live_remote = path.with_extension("rm.remote");
+        let remote_catalogue = state.store.xochitl_dir.join(format!("{STAMP_DOC}.metadata.remote"));
         let sidecar = state.store.xochitl_dir.join(detached_doc).join(detached_page);
+        let alternate_metadata = br#"{"visibleName":"Stock conflict","parent":"","type":"DocumentType"}"#;
         std::fs::create_dir_all(&sidecar).unwrap();
         std::fs::write(&orphan, b"uncatalogued native bytes").unwrap();
         std::fs::write(sidecar.join("image.png"), b"uncatalogued image bytes").unwrap();
         std::fs::write(&detached_remote, b"uncatalogued remote version").unwrap();
         std::fs::write(&live_remote, b"catalogued remote version").unwrap();
+        std::fs::write(&remote_catalogue, alternate_metadata).unwrap();
         let archive = dir.path().join("stock-recovery/detached");
+        let reported_before = inventories.lock().unwrap().len();
+        cloud.accepted_inventory_body = None;
         crate::store::fail_directory_sync_once(&archive);
         assert!(!capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
+        assert_eq!(inventories.lock().unwrap().len(), reported_before);
         assert!(capture_stock_generation(&state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new()).await);
+        let reported = inventories.lock().unwrap();
+        assert_eq!(reported.len(), reported_before + 1);
+        let docs = reported.last().unwrap().as_array().unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0]["id"], STAMP_DOC);
+        assert_eq!(docs[0]["name"], "Original");
         assert_eq!(writes.load(Ordering::Relaxed), 3);
         let captures = std::fs::read_dir(&archive).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
-        assert_eq!(captures.len(), 4);
+        assert_eq!(captures.len(), 5);
         std::fs::write(orphan, b"later stock data").unwrap();
         std::fs::remove_file(sidecar.join("image.png")).unwrap();
         std::fs::remove_file(detached_remote).unwrap();
         std::fs::remove_file(live_remote).unwrap();
+        std::fs::remove_file(remote_catalogue).unwrap();
         for (name, expected) in [(format!("{STAMP_PAGE}.rm"), b"uncatalogued native bytes".as_slice()),
             ("image.png".to_owned(), b"uncatalogued image bytes".as_slice()),
             (format!("{remote_only}.rm.remote"), b"uncatalogued remote version".as_slice()),
-            (format!("{STAMP_PAGE}.rm.remote"), b"catalogued remote version".as_slice())] {
+            (format!("{STAMP_PAGE}.rm.remote"), b"catalogued remote version".as_slice()),
+            (format!("{STAMP_DOC}.metadata.remote"), alternate_metadata.as_slice())] {
             assert!(captures.iter().any(|capture| std::fs::read(capture.join(&name)).ok().as_deref() == Some(expected)));
         }
         server.abort();
