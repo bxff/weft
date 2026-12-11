@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
-import { fromBufferPromise, openPromise } from 'yauzl'
+import { openPromise } from 'yauzl'
 
 export const USB_ORIGIN = 'http://10.11.99.1'
 export const USB_IMPORT_LIMIT = 100_000_000
@@ -32,6 +32,7 @@ export type SavedDocument = {
     archiveBytes?: number
     archiveSha256?: string
     archiveType?: string
+    payloadDigest?: string
     overUsbImportLimit?: boolean
     error?: string
 }
@@ -248,11 +249,59 @@ function fingerprint(items: StockItem[]): string {
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
 
-async function inspectArchive(input: string | Buffer, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal, comparePayload = false) {
+function object(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function stockPayloadHash(documentId: string, content: Record<string, unknown>, files: Map<string, string>) {
+    // Stock import assigns new page IDs. Use each page's catalogue position
+    // for both references and filenames while retaining the order and .rm bytes.
+    const catalogue = object(content.cPages)
+    const pages = Array.isArray(catalogue.pages) ? catalogue.pages.map(page => object(page).id) : content.pages
+    const pageIds = new Map<string, string>()
+    if (Array.isArray(pages)) {
+        for (const [position, id] of pages.entries()) {
+            if (typeof id !== 'string' || !UUID.test(id)) throw Error('Native document has an invalid page ID')
+            if (pageIds.has(id)) throw Error('Native document has duplicate page IDs')
+            pageIds.set(id, `page:${position}`)
+        }
+    }
+    const pageId = (id: unknown) => typeof id === 'string' && pageIds.has(id) ? [pageIds.get(id)] : id
+    const replaceReferences = (rows: unknown[], key: string) => rows.map(row => {
+        const fields = object(row)
+        return Object.hasOwn(fields, key) ? { ...fields, [key]: pageId(fields[key]) } : row
+    })
+    if (Array.isArray(content.pages)) content.pages = content.pages.map(pageId)
+    if (Array.isArray(catalogue.pages)) catalogue.pages = replaceReferences(catalogue.pages, 'id')
+    if (Array.isArray(content.pageTags)) content.pageTags = replaceReferences(content.pageTags, 'pageId')
+    const lastOpened = object(catalogue.lastOpened)
+    if (Object.hasOwn(lastOpened, 'value')) lastOpened.value = pageId(lastOpened.value)
+
+    const canonicalContent = JSON.stringify(content, (_key, value: unknown) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a === b ? 0 : 1)) : value)
+    const payload = [canonicalContent]
+    for (const [path, hash] of files) {
+        const suffix = path.slice(documentId.length)
+        if (path.startsWith(documentId) && suffix.startsWith('/')) {
+            const page = suffix.slice(1, 37)
+            const rest = suffix.slice(37)
+            if (pageIds.has(page) && (rest.startsWith('.') || rest.startsWith('/'))) {
+                payload.push(JSON.stringify(['page', pageIds.get(page), rest, hash]))
+                continue
+            }
+        }
+        const name = path.startsWith(documentId) && (suffix.startsWith('.') || suffix.startsWith('/'))
+            ? ['document', suffix] : ['other', path]
+        payload.push(JSON.stringify([name, hash]))
+    }
+    return createHash('sha256').update(JSON.stringify(payload.sort())).digest('hex')
+}
+
+async function inspectArchive(input: string, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal, comparePayload = false) {
     signal?.throwIfAborted()
-    const options = { autoClose: false }
-    const zip = typeof input === 'string' ? await openPromise(input, options) : await fromBufferPromise(input, options)
-    const payload: string[] = []
+    const zip = await openPromise(input, { autoClose: false })
+    const payload = new Map<string, string>()
     const entries = new Map<string, number>()
     const metadataName = `${document.id}.metadata`
     const contentName = `${document.id}.content`
@@ -266,9 +315,7 @@ async function inspectArchive(input: string | Buffer, document: Pick<StockItem, 
             const isHeader = entry.fileName === contentName || entry.fileName === metadataName
             if (isHeader && entry.uncompressedSize > 16 * 1024 * 1024) throw Error('Native document metadata is unexpectedly large')
             let checksum = 0
-            // Import can assign a new document ID and regenerate .metadata.
-            // Compare every other file independently of ZIP order or compression.
-            const hash = comparePayload && entry.fileName !== metadataName && !entry.fileName.endsWith('/')
+            const hash = comparePayload && !isHeader && !entry.fileName.endsWith('/')
                 ? createHash('sha256') : undefined
             const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
@@ -279,12 +326,7 @@ async function inspectArchive(input: string | Buffer, document: Pick<StockItem, 
                 if (isHeader) chunks.push(chunk)
             }
             if (checksum !== entry.crc32) throw Error('Archive checksum did not match')
-            if (hash) {
-                const suffix = entry.fileName.slice(document.id.length)
-                const name = entry.fileName.startsWith(document.id) && (suffix.startsWith('.') || suffix.startsWith('/'))
-                    ? ['document', suffix] : ['other', entry.fileName]
-                payload.push(JSON.stringify([name, hash.digest('hex')]))
-            }
+            if (hash) payload.set(entry.fileName, hash.digest('hex'))
             if (isHeader) {
                 const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid native document metadata')
@@ -308,7 +350,7 @@ async function inspectArchive(input: string | Buffer, document: Pick<StockItem, 
     }
     return {
         archiveType: typeof fileType === 'string' ? fileType : 'unknown',
-        payloadDigest: comparePayload ? createHash('sha256').update(JSON.stringify(payload.sort())).digest('hex') : undefined,
+        payloadDigest: comparePayload ? stockPayloadHash(document.id, content, payload) : undefined,
     }
 }
 
@@ -341,10 +383,6 @@ async function exportDocument(origin: string, output: string, document: Pick<Sto
     } finally {
         await rm(temporary, { force: true })
     }
-}
-
-export async function stockPayloadDigest(archive: Buffer, document: StockItem, signal?: AbortSignal): Promise<string> {
-    return (await inspectArchive(archive, document, signal, true)).payloadDigest!
 }
 
 export async function readStockPayloadDigest(origin: string, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal): Promise<string> {
@@ -494,7 +532,7 @@ export async function saveStockBackup(options: {
 }
 
 /** Verify today's local archive bytes against the inventory saved by this backup. */
-export async function verifyStockBackup(output: string, signal?: AbortSignal): Promise<BackupReport> {
+export async function verifyStockBackup(output: string, signal?: AbortSignal, comparePayload = false): Promise<BackupReport> {
     const root = await realpath(output)
     const manifestPath = join(root, 'manifest.json')
     if (await realpath(manifestPath) !== manifestPath || (await stat(manifestPath)).size > 32 * 1024 * 1024) {
@@ -551,7 +589,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
-            const { archiveType } = await inspectArchive(filename, document, signal)
+            const { archiveType, payloadDigest } = await inspectArchive(filename, document, signal, comparePayload)
             // The checksum and ZIP reader open the path separately. Confirm
             // they checked the file that still occupies this backup slot.
             const currentPath = await realpath(filename)
@@ -562,7 +600,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             }
             signal?.throwIfAborted()
             totalArchiveBytes += archiveBytes
-            documents.push({ ...prior, archiveType, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
+            documents.push({ ...prior, archiveType, payloadDigest, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
         } catch (error) {
             documents.push({ document, error: describe(error) })
         }
