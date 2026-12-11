@@ -1,4 +1,4 @@
-use super::{read_exact_local, stage_stock_recovery_bytes};
+use super::{capture_stock_recovery_bytes, publish_stock_bundle, read_exact_local, StockPayload};
 use crate::{
     cloud::{
         bounded_json, legacy_asset_matches, send_paced, stock_observation_approved, AppState,
@@ -197,17 +197,15 @@ struct Refusal {
     recovery_unavailable: bool,
 }
 
-fn preserve_assets(
+fn capture_assets(
     directory: &Path,
-    root: &Path,
     doc: &str,
     page: &str,
     basis: &str,
     sibling: &FrozenSibling,
     names: &[String],
-) -> io::Result<()> {
-    stage_stock_recovery_bytes(
-        root,
+) -> io::Result<StockPayload> {
+    capture_stock_recovery_bytes(
         doc,
         page,
         basis,
@@ -225,8 +223,7 @@ fn preserve_assets(
             }
             Err(io::Error::other("archived stock sibling asset changed"))
         },
-    )?;
-    Ok(())
+    )
 }
 
 pub(in crate::cloud) fn pending(cloud: &CloudState, key: &str) -> bool {
@@ -318,7 +315,7 @@ async fn replay_capture(
     {
         return true;
     }
-    let (accepted, names) = match response.status().as_u16() {
+    let (mut accepted, names) = match response.status().as_u16() {
         200 if response
             .headers()
             .get(NATIVE_SYNC_PROOF)
@@ -349,6 +346,64 @@ async fn replay_capture(
         }
         _ => return true,
     };
+    let mut payload = None;
+    if !accepted && !names.is_empty() && names.iter().all(|name| sibling.assets.contains_key(name))
+    {
+        let Ok(bundle) = capture_assets(
+            &directory,
+            doc,
+            page,
+            &pending.basis.revision,
+            &sibling,
+            &names,
+        ) else {
+            return true;
+        };
+        let response = publish_stock_bundle(
+            client,
+            config,
+            bundle.body.clone(),
+            doc,
+            page,
+            (&pending.basis.revision, &pending.basis.sha256),
+            Some(id),
+        )
+        .await;
+        if !stock_observation_approved(cloud) {
+            return false;
+        }
+        let Some(response) = response else {
+            return true;
+        };
+        match response.status().as_u16() {
+            200 if response
+                .headers()
+                .get(CAPTURE_ID)
+                .and_then(|value| value.to_str().ok())
+                == Some(id)
+                && response
+                    .headers()
+                    .get(NATIVE_SYNC_PROOF)
+                    .is_some_and(|value| value == "1") =>
+            {
+                let Some(ack) = bounded_json::<PageUploadAck>(response, 12 * 1024).await else {
+                    return true;
+                };
+                if !ack.is_valid_for(&sibling.digest)
+                    || ack.verified_native_sha().is_none()
+                    || ack.observed_assets.as_ref() != Some(&names)
+                {
+                    return true;
+                }
+                accepted = true;
+            }
+            // A definite refusal leaves the same bytes eligible for ordinary
+            // recovery. An ambiguous reply leaves the frozen capture queued.
+            400 | 404 | 405 | 413 | 422 => {}
+            _ => return true,
+        }
+        payload = Some(bundle);
+    }
     if names.iter().all(|name| sibling.assets.contains_key(name)) {
         let mut needs_recovery = !accepted && !names.is_empty();
         for name in names.iter().filter(|_| accepted) {
@@ -367,24 +422,33 @@ async fn replay_capture(
             }
         }
         if needs_recovery
-            && preserve_assets(
-                &directory,
-                root,
-                doc,
-                page,
-                &pending.basis.revision,
-                &sibling,
-                &names,
-            )
-            .is_err()
+            && payload
+                .map_or_else(
+                    || {
+                        capture_assets(
+                            &directory,
+                            doc,
+                            page,
+                            &pending.basis.revision,
+                            &sibling,
+                            &names,
+                        )
+                    },
+                    Ok,
+                )
+                .and_then(|bundle| bundle.stage(root))
+                .is_err()
         {
-            return false;
+            return true;
         }
     }
     // Incomplete generations stay in the detached archive. A later capture
     // with the missing images has a different ID and can be replayed.
     if !stock_observation_approved(cloud) {
         return false;
+    }
+    if accepted && !names.is_empty() {
+        super::super::suppress_stale_stock_thumbnail(&state.store, cloud, doc, page);
     }
     let pending = cloud
         .stock_siblings_pending
@@ -499,37 +563,58 @@ mod tests {
         queue(&mut cloud, &state_path, DOC, PAGE, &archive).unwrap();
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let received = attempts.clone();
-        let router = Router::new().route(
-            "/api/documents/{doc}/pages/{page}/rm-scene",
-            put(move |headers: HeaderMap, bytes: Bytes| {
-                let received = received.clone();
-                async move {
-                    let capture_id = headers[CAPTURE_ID].to_str().unwrap().to_owned();
-                    let mut received = received.lock().unwrap();
-                    received.push((
-                        capture_id.clone(),
-                        headers["x-base-revision"].clone(),
-                        headers["x-weft-native-base-sha256"].clone(),
-                        bytes.to_vec(),
-                        headers[ASSET_DIGESTS].clone(),
-                    ));
-                    if received.len() == 1 {
-                        return StatusCode::BAD_GATEWAY.into_response();
+        let router = Router::new()
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm-scene",
+                put(move |headers: HeaderMap, bytes: Bytes| {
+                    let received = received.clone();
+                    async move {
+                        let capture_id = headers[CAPTURE_ID].to_str().unwrap().to_owned();
+                        let mut received = received.lock().unwrap();
+                        received.push((
+                            capture_id.clone(),
+                            headers["x-base-revision"].clone(),
+                            headers["x-weft-native-base-sha256"].clone(),
+                            bytes.to_vec(),
+                            headers[ASSET_DIGESTS].clone(),
+                        ));
+                        if received.len() == 1 {
+                            return StatusCode::BAD_GATEWAY.into_response();
+                        }
+                        (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            [(CAPTURE_ID, capture_id)],
+                            Json(serde_json::json!({ "recoveryAssets": ["image.png"] })),
+                        )
+                            .into_response()
                     }
-                    (
-                        [
-                            (CAPTURE_ID, capture_id),
-                            (NATIVE_SYNC_PROOF, "1".to_owned()),
-                        ],
-                        Json(serde_json::json!({
-                            "revision": "ops:2+2", "nativeSha256": sha256_hex(b"merged scene"),
-                            "observedAssets": ["image.png"], "merged": true,
-                        })),
-                    )
-                        .into_response()
-                }
-            }),
-        );
+                }),
+            )
+            .route(
+                "/api/documents/{doc}/pages/{page}/rm-scene-bundle",
+                put(
+                    move |headers: HeaderMap, Json(bundle): Json<serde_json::Value>| async move {
+                        let capture_id = headers[CAPTURE_ID].to_str().unwrap().to_owned();
+                        assert_eq!(headers["x-base-revision"], "ops:1+1");
+                        assert_eq!(bundle["pages"][0]["nativeSha256"], sha256_hex(BRANCH));
+                        assert_eq!(
+                            bundle["pages"][0]["assets"][0]["sha256"],
+                            sha256_hex(b"captured asset")
+                        );
+                        (
+                            [
+                                (CAPTURE_ID, capture_id),
+                                (NATIVE_SYNC_PROOF, "1".to_owned()),
+                            ],
+                            Json(serde_json::json!({
+                                "revision": "ops:2+2", "nativeSha256": sha256_hex(b"merged scene"),
+                                "observedAssets": ["image.png"], "merged": true,
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = CloudConfig {
             url: format!("http://{}", listener.local_addr().unwrap()),

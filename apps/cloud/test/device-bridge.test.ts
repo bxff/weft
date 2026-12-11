@@ -293,6 +293,102 @@ test('a stock scene can publish only the exact captured image and an accepted re
     }
 })
 
+test.each([true, false])('a stock image bundle atomically fills only a new placement (sidecar: %s)', async sidecar => {
+    const relay = startCloud({ port: 0 })
+    const { store } = relay
+    const doc = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+    const page = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'
+    const oldPage = 'bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbc'
+    const copy = 'cccccccc-cccc-4ccc-cccc-cccccccccccc'
+    const uuid = 'eeeeeeee-eeee-4eee-eeee-eeeeeeeeeeee'
+    const file = `${uuid}.png`
+    const photo = Uint8Array.of(1, 2, 3)
+    const token = store.mintDeviceToken(U, 'stock image bundle')
+    const sha = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+    const send = (pageId: string, basis: { revision: string; bytes: Uint8Array }, bytes: Uint8Array, pixels = photo) =>
+        fetch(`http://127.0.0.1:${relay.port}/api/documents/${doc}/pages/${pageId}/rm-scene-bundle`, {
+            method: 'PUT', headers: {
+                connection: 'close', 'x-device-token': token, 'content-type': 'application/json',
+                'x-base-revision': basis.revision, 'x-weft-native-base-sha256': sha(basis.bytes),
+                ...(sidecar && { 'x-weft-stock-capture-id': 'a'.repeat(64) }),
+            },
+            body: JSON.stringify({
+                sourceDoc: doc, sourcePage: pageId, baseRevision: basis.revision, version: 1,
+                notebook: { id: copy, type: 'notebook', name: 'Recovery', parent: '', pages: [{ id: pageId }] },
+                pages: [{ id: pageId, overlay: { shapes: [] }, nativeBase64: Buffer.from(bytes).toString('base64'),
+                    nativeSha256: sha(bytes),
+                    assets: [{ name: file, sha256: sha(pixels), base64: Buffer.from(pixels).toString('base64') }] }],
+            }),
+        })
+    try {
+        store.putSnapshot(U, doc, page, encodeSnapshotFixture(RmDocument.empty(TABLET_AUTHOR).serialize()))
+        const basis = store.reconstructDevicePage(U, doc, page)
+        store.putThumbnail(U, doc, page, Uint8Array.of(9))
+        const branch = RmDocument.parse(basis.bytes)
+        const timestamp = crdtId(branch.resolveAuthor(TABLET_AUTHOR), branch.maxClock() + 1)
+        branch.blocks.push({
+            type: 'sceneImageInfo', version: { min: 3, current: 3 }, extraData: new Uint8Array(),
+            images: [{ uuid, filename: lww(timestamp, file), flags: lww(timestamp, Uint8Array.of(17, 0)) }],
+        })
+        branch.appendImage({
+            kind: 'image', uuid: lww(timestamp, uuidToBytesLE(uuid)), timestamp, filename: null,
+            vertices: [0, 300, 0, 0, 200, 300, 1, 0, 200, 600, 1, 1, 0, 600, 0, 1],
+            indices: [0, 1, 2, 2, 3, 0],
+        }, { authorUuid: TABLET_AUTHOR })
+        const captured = branch.serialize()
+        const badBasis = { ...basis, bytes: Uint8Array.of(1) }
+        const bad = await send(page, badBasis, captured)
+        expect(bad.status).toBe(422)
+        await bad.body?.cancel()
+        expect(store.getAsset(U, doc, page, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(basis)
+
+        store.putSnapshot(U, doc, oldPage, encodeSnapshotFixture(captured))
+        const existing = store.reconstructDevicePage(U, doc, oldPage)
+        const oldPlacement = await send(oldPage, existing, captured)
+        expect(oldPlacement.status).toBe(422)
+        await oldPlacement.body?.cancel()
+        expect(store.getAsset(U, doc, oldPage, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, oldPage)).toEqual(existing)
+
+        const quotaFailure = new Error('quota refused combined page and image')
+        expect(() => store.applyDevicePut(U, doc, page, captured, basis.revision, 'test',
+            (before, after) => {
+                expect(after).toBeGreaterThan(before)
+                expect(store.getAsset(U, doc, page, file)).toEqual(photo)
+                throw quotaFailure
+            }, true, {
+                baseSha256: sha(basis.bytes), historyToken: token, stockMerge: 'scene',
+                observedAssets: [file], assetDigests: new Map([[file, sha(photo)]]),
+                bundleAssets: [{ name: file, bytes: photo }],
+            })).toThrow(quotaFailure)
+        expect(store.getAsset(U, doc, page, file)).toBeNull()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(basis)
+        expect(store.getThumbnail(U, doc, page)?.bytes).toEqual(Uint8Array.of(9))
+
+        const saved = await send(page, basis, captured)
+        expect(saved.status).toBe(200)
+        expect(await saved.json()).toMatchObject({ observedAssets: [file] })
+        const committed = store.reconstructDevicePage(U, doc, page)
+        expect(committed.revision).not.toBe(basis.revision)
+        expect(store.getAsset(U, doc, page, file)).toEqual(photo)
+        expect(store.getThumbnail(U, doc, page)).toBeNull()
+        expect([...RmDocument.parse(committed.bytes).tree().walk()].some(([, item]) =>
+            item.kind === 'image' && item.filename === file)).toBe(true)
+
+        const retry = await send(page, basis, captured)
+        expect(retry.status).toBe(200)
+        expect(await retry.json()).toMatchObject({ revision: committed.revision })
+        const replacement = await send(page, basis, captured, Uint8Array.of(4))
+        expect(replacement.status).toBe(422)
+        await replacement.body?.cancel()
+        expect(store.reconstructDevicePage(U, doc, page)).toEqual(committed)
+        expect(store.getAsset(U, doc, page, file)).toEqual(photo)
+    } finally {
+        relay.stop()
+    }
+})
+
 test.each([
     ['native', false], ['browser', false], ['native', true], ['browser', true],
 ] as const)('a save cannot acknowledge different ink under an undone stroke ID (%s, duplicate=%s)', async (publisher, duplicate) => {

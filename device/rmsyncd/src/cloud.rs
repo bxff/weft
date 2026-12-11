@@ -1481,10 +1481,33 @@ async fn push_native_page(
     // A pre-upgrade pushed digest is a candidate, not an accepted relay
     // binding. An opted-in relay must verify it before inferring deletions.
     let candidate = last_pushed.filter(|sha| valid_ops_revision(&base) && recovery::is_digest(sha));
-    if let Some(sha) = accepted.or(archived.as_deref()).or(candidate) {
+    let proposed_basis = accepted.or(archived.as_deref()).or(candidate);
+    if let Some(sha) = proposed_basis {
         request = request.header("x-weft-native-base-sha256", sha);
     }
+    #[cfg(target_os = "linux")]
+    let bundle_basis = cloud.partial_inventory.then(|| proposed_basis.map(str::to_owned)).flatten();
     let response = send_upload(cloud, request.body(bytes)).await;
+    #[cfg(target_os = "linux")]
+    let (response, bundled_scene) = {
+        use stock_recovery::{capture_stock_scene_bundle, publish_stock_bundle};
+        let promoted = async {
+            let sha = bundle_basis.as_deref()?;
+            let Err(UploadError::PageMergeRefused(Some(refusal))) = &response else { return None };
+            if refusal.recovery_assets.is_empty() || !stock_observation_approved(cloud) {
+                return None;
+            }
+            let bundle = capture_stock_scene_bundle(&state.store, doc, page, &base, &local_rev, &refusal.recovery_assets).ok()?;
+            Some(publish_stock_bundle(client, config, bundle, doc, page, (&base, sha), None).await)
+        }.await;
+        match promoted {
+            Some(Some(accepted)) if accepted.status().as_u16() == 200 &&
+                accepted.headers().get(NATIVE_SYNC_PROOF).is_some_and(|value| value == "1") => (Ok(accepted), true),
+            Some(Some(refused)) if matches!(refused.status().as_u16(), 400 | 401 | 403 | 404 | 405 | 413 | 422 | 507) => (response, false),
+            Some(_) => return false,
+            None => (response, false),
+        }
+    };
     if !stock_observation_approved(cloud) {
         return false;
     }
@@ -1584,6 +1607,10 @@ async fn push_native_page(
             }
             if !settle_stock_capture(cloud, &key) {
                 return false;
+            }
+            #[cfg(target_os = "linux")]
+            if bundled_scene {
+                suppress_stale_stock_thumbnail(&state.store, cloud, doc, page);
             }
             if stock_observation_approved(cloud) {
                 push_thumbnail(state, client, config, cloud, doc, page).await;
@@ -2386,6 +2413,18 @@ async fn legacy_asset_matches(
     })
 }
 
+fn thumbnail_path(store: &Store, doc: &str, page: &str) -> PathBuf {
+    store.xochitl_dir.join(format!("{doc}.thumbnails")).join(format!("{page}.png"))
+}
+
+#[cfg(target_os = "linux")]
+fn suppress_stale_stock_thumbnail(store: &Store, cloud: &mut CloudState, doc: &str, page: &str) {
+    if let Ok(meta) = std::fs::metadata(thumbnail_path(store, doc, page)) {
+        let mtime = meta.modified().ok().and_then(mtime_value_ms).unwrap_or(0);
+        cloud.thumbnails.insert(format!("{doc}/{page}"), mtime);
+    }
+}
+
 /// Push xochitl's own rendered page thumbnail (<doc>.thumbnails/<page>.png) so
 /// the hosted library shows the same preview the tablet shows. Best-effort:
 /// a missing thumbnail (page never opened) is simply skipped.
@@ -2400,22 +2439,13 @@ async fn push_thumbnail(
     if cloud.sync_window.holds(doc) {
         return;
     }
-    let path = state
-        .store
-        .xochitl_dir
-        .join(format!("{doc}.thumbnails"))
-        .join(format!("{page}.png"));
+    let path = thumbnail_path(&state.store, doc, page);
     // Dedup by file mtime so we don't re-push unchanged thumbnails each
     // reconcile. Skip silently if there's no thumbnail yet (page never opened).
     let Ok(meta) = std::fs::metadata(&path) else {
         return;
     };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let mtime = meta.modified().ok().and_then(mtime_value_ms).unwrap_or(0);
     let key = format!("{doc}/{page}");
     if cloud.thumbnails.get(&key) == Some(&mtime) {
         return; // already pushed this version
