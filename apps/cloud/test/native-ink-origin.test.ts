@@ -231,7 +231,7 @@ test('native ink preserves exact root text and rejects competing typed changes',
 test('a text reanchor preserves cumulative pen saves and the relay redirects late erases', async () => {
     const authority = crypto.randomUUID()
     const dir = mkdtempSync(join(tmpdir(), 'weft-reanchor-test-'))
-    const options = { port: 0, db: join(dir, 'relay.db'), experimentalNativeBranch: true, guardedSaveEpoch: authority }
+    const options = { port: 0, db: join(dir, 'relay.db'), experimentalNativeBranch: true, pairedSync: true as const, guardedSaveEpoch: authority }
     let relay = startCloud(options)
     try {
         const original = RmDocument.empty(tablet)

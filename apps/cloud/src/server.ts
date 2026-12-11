@@ -248,6 +248,7 @@ type CloudOptions = {
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
   experimentalNativeBranch?: boolean;
+  pairedSync?: true | { account: string; device: string };
   nativeTextConvergence?: boolean;
 };
 
@@ -268,6 +269,11 @@ export async function startCloudWithDeletionWitness(opts: CloudOptions = {}): Pr
 function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWitness; snapshot: WitnessSnapshot }): CloudServer {
   const staticDir = opts.staticDir;
   const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
+  const pairedAccount = process.env.WEFT_PAIRED_SYNC_ACCOUNT;
+  const pairedDevice = process.env.WEFT_PAIRED_SYNC_DEVICE_SHA256;
+  const pairedSync = opts.pairedSync ?? (pairedAccount && pairedDevice && /^[a-f0-9]{64}$/.test(pairedDevice)
+    ? { account: pairedAccount, device: pairedDevice }
+    : selfHostEnabled() && process.env.WEFT_PAIRED_SYNC === "1");
   const nativeTextConvergence = opts.nativeTextConvergence ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE === "1");
   // Keep the same live relay authority as specialized placements. A restored
   // database can reuse an old snapshot number, but never this process nonce.
@@ -935,9 +941,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const nativeInkOrigin = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/native-ink-(origin|continuation)$/.exec(path);
       const nativeContinuation = nativeInkOrigin?.[3] === "continuation";
       const nativeOriginHeaders = { "cache-control": "private, no-store" };
-      if (nativeInkOrigin && !experimentalNativeBranch) {
-        return json({ error: "native-origin-disabled" }, 403, nativeOriginHeaders);
-      }
+      const pairedTitle = /^\/api\/documents\/([^/]+)\/stock-title$/.exec(path);
       const stockNew = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-new$/.exec(path);
       const stockNative = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/stock-native$/.exec(path);
       const stockReceiptHeaders = { "cache-control": "private, no-store" };
@@ -947,7 +951,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const scopedNative = nativeParentsRequired || pageMatch?.[3] === "native-branch-v2";
       const pairedInbox = req.headers.get("x-weft-paired-inbox") === "1";
       // Disabled staged imports must not touch tablet authentication timestamps.
-      if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
+      if ((pageMatch?.[3] === "native-branch-v2" || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
         return json({ error: "native-branch-disabled" }, 403);
       }
 
@@ -975,6 +979,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         (!!guardedSavesAccount && guardedSavesAccount === user));
       if (!deleteAccount && !billingPath && path !== "/api/account/export" && store.isAccountFenced(user)) {
         return json({ error: "account-closed" }, 410, stockNative || stockNew ? stockReceiptHeaders : deletionHeaders);
+      }
+      const admitPaired = auth.via === "device" && (pairedSync === true ||
+        !!pairedSync && pairedSync.account === user && pairedSync.device === deviceKeyOf(req));
+      if (!admitPaired && (path.startsWith("/api/paired/") || pairedTitle || stockNew ||
+          stockNative || nativeInkOrigin || nativeParentsRequired || pairedInbox)) {
+        return json({ error: nativeInkOrigin ? "native-origin-disabled" : "paired-sync-disabled" }, 403, stockReceiptHeaders);
       }
       // Tablet SYNC-LOOP heartbeat (per device — one live tablet must not
       // mask a dead sibling). Touched on EVERY device-authed request, not
@@ -2423,7 +2433,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json(saved.state, 200, headers);
       }
 
-      const pairedTitle = /^\/api\/documents\/([^/]+)\/stock-title$/.exec(path);
       if (pairedTitle && (req.method === "GET" || req.method === "PATCH")) {
         const headers = { "cache-control": "private, no-store" };
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
@@ -3376,7 +3385,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 ...(pairedInbox && { "x-weft-paired-inbox": "1" }),
                 ...(confirmed && { "x-weft-native-base-verified": "1" }),
                 ...(confirmed && ancestry !== null && { "x-weft-native-ancestry": ancestry }),
-                ...(confirmed && experimentalNativeBranch && {
+                ...(confirmed && admitPaired && {
                   "x-weft-snapshot-authority": snapshotAuthority, "x-weft-native-continuation": "1",
                 }),
               };

@@ -192,7 +192,7 @@ test.each([false, true])('a staged anchor edit preserves a concurrent page and s
 
 test('overlapping native saves preserve concurrent browser ink and never replay erased strokes', async () => {
     const authority = crypto.randomUUID()
-    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
+    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, pairedSync: true, guardedSaveEpoch: authority, port: 0 })
     try {
         const key = [user, docId, pageId] as const
         const { store } = relay

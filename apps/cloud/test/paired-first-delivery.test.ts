@@ -6,7 +6,7 @@ import { startCloud } from '../src/server'
 
 test('first delivery offers new Weft entries without changing the tablet inventory', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'weft-first-delivery-'))
-    const relay = startCloud({ db: join(directory, 'relay.db'), port: 0 })
+    const relay = startCloud({ db: join(directory, 'relay.db'), port: 0, pairedSync: true })
     const owner = 'first-delivery-owner'
     const device = relay.store.mintDeviceToken(owner, 'tablet')
     const current = 'b1111111-1111-4111-a111-111111111111'
@@ -64,7 +64,7 @@ test('first delivery offers new Weft entries without changing the tablet invento
 
 
 test('isolated reports protect creations and move existing notebooks through a parent revision', async () => {
-    const relay = startCloud({ db: ':memory:', port: 0 })
+    const relay = startCloud({ db: ':memory:', port: 0, pairedSync: true })
     const owner = 'isolated-catalogue-owner'
     const token = relay.store.mintDeviceToken(owner, 'tablet')
     const folder = 'b1111111-1111-4111-a111-111111111111'
@@ -130,5 +130,38 @@ test('isolated reports protect creations and move existing notebooks through a p
     } finally {
         relay.stop()
         relay.store.close()
+    }
+})
+
+test('hosted paired routes admit only the selected account and device', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'weft-paired-admission-'))
+    const options = { db: join(directory, 'relay.db'), port: 0 }
+    let relay = startCloud(options)
+    const owner = 'paired-owner'
+    const tablet = relay.store.mintDeviceToken(owner, 'paired')
+    const sibling = relay.store.mintDeviceToken(owner, 'ordinary')
+    const other = relay.store.mintDeviceToken('other-owner', 'other')
+    const catalogue = (token: string, path = '/api/paired/catalogue') => relay.fetch(
+        new Request(`http://localhost${path}`, { method: 'HEAD', headers: { 'x-device-token': token } }),
+    )
+    try {
+        expect((await catalogue(tablet)).status).toBe(403)
+        relay.stop()
+        relay.store.close()
+        const device = new Bun.CryptoHasher('sha256').update(tablet).digest('hex')
+        relay = startCloud({ ...options, pairedSync: { account: owner, device } })
+        const allowed = await catalogue(tablet)
+        expect(allowed.status).toBe(204)
+        expect(allowed.headers.get('x-weft-inventory-revision')).toBeTruthy()
+        for (const token of [sibling, other]) {
+            const denied = await catalogue(token)
+            expect(denied.status).toBe(403)
+            expect(denied.headers.has('x-weft-inventory-revision')).toBe(false)
+            expect((await catalogue(token, '/api/documents')).status).toBe(204)
+        }
+    } finally {
+        relay.stop()
+        relay.store.close()
+        rmSync(directory, { recursive: true, force: true })
     }
 })

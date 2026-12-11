@@ -13,7 +13,7 @@ test('paired title CAS preserves scope, rejects ABA, and recovers a durable rece
     const db = join(directory, 'relay.db')
     const previousDevMode = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    let relay = startCloud({ db, port: 0 })
+    let relay = startCloud({ db, port: 0, pairedSync: true })
     const device = relay.store.mintDeviceToken(user, 'paired tablet')
     const otherDevice = relay.store.mintDeviceToken(user, 'same-account tablet')
     const stranger = relay.store.mintDeviceToken('another-account', 'another-account tablet')
@@ -93,7 +93,7 @@ test('paired title CAS preserves scope, rejects ABA, and recovers a durable rece
         expect((await web('Newer browser title')).status).toBe(200)
         relay.stop()
         relay.store.close()
-        relay = startCloud({ db, port: 0 })
+        relay = startCloud({ db, port: 0, pairedSync: true })
         const replay = await write(committed)
         expect(await replay.json()).toEqual({ ...receipt, replayed: true })
         expect(await (await write(unchanged)).json()).toMatchObject({

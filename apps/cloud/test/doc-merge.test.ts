@@ -445,7 +445,7 @@ test("device inventory revisions reject delayed snapshots and recheck authority 
 });
 
 test("paired inventory reconciles reported notebooks and preserves absent ones across retries and rollback", async () => {
-  const server = startCloud({ port: 0 });
+  const server = startCloud({ port: 0, pairedSync: true });
   const account = "paired-catalogue";
   const token = server.store.mintDeviceToken(account, "tablet");
   const revision = (reply: Response) => reply.headers.get("x-weft-inventory-revision")!;
@@ -504,7 +504,7 @@ test("paired inventory reconciles reported notebooks and preserves absent ones a
 });
 
 test("paired move offers require an agreed parent and preserve a different native move", async () => {
-  const server = startCloud({ port: 0 });
+  const server = startCloud({ port: 0, pairedSync: true });
   const user = "paired-move-offer";
   const token = server.store.mintDeviceToken(user, "tablet");
   const scope = server.store.syncExclusionsRevision(user);
@@ -562,7 +562,7 @@ test("paired move offers require an agreed parent and preserve a different nativ
 });
 
 test("paired creations bind complete unknown documents to their exact ordered payloads", async () => {
-  const server = startCloud({ port: 0 });
+  const server = startCloud({ port: 0, pairedSync: true });
   const user = "paired-creations";
   const token = server.store.mintDeviceToken(user, "tablet");
   const scope = server.store.syncExclusionsRevision(user);
@@ -664,7 +664,7 @@ test("paired creations bind complete unknown documents to their exact ordered pa
 test("paired page lists preserve concurrent native additions and require an exact intermediate offer echo", async () => {
   const previousDev = process.env.CLOUD_DEV_USER;
   process.env.CLOUD_DEV_USER = "1";
-  const server = startCloud({ port: 0 });
+  const server = startCloud({ port: 0, pairedSync: true });
   const user = "paired-page-lists";
   const token = server.store.mintDeviceToken(user, "tablet");
   const sibling = server.store.mintDeviceToken(user, "sibling");
@@ -859,7 +859,7 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
 });
 
 test("authenticated exclusion sidecar hides a moved folder and its other-device descendants until it moves back", async () => {
-  const server = startCloud({ port: 0, experimentalNativeBranch: true });
+  const server = startCloud({ port: 0, pairedSync: true, experimentalNativeBranch: true });
   const account = "excluded-sidecar-move";
   const device = server.store.mintDeviceToken(account, "source tablet");
   const sibling = server.store.mintDeviceToken(account, "other tablet");

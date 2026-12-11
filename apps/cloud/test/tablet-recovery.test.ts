@@ -32,7 +32,7 @@ function imageDocument(missing: string) {
 test('tablet recovery pins overlay, native content and mutable asset versions', async () => {
     const previous = process.env.HOST
     process.env.HOST = '127.0.0.1'
-    const cloud = startCloud({ port: 0, db: ':memory:' })
+    const cloud = startCloud({ port: 0, db: ':memory:', pairedSync: true })
     try {
         const root = 'http://127.0.0.1:' + cloud.port + '/api'
         const url = root + '/documents/' + doc + '/pages/' + page

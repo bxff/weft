@@ -37,7 +37,7 @@ test('stock intake retains unproven changes and checks prior receipts across a r
     const db = join(directory, 'relay.db')
     const previousDevMode = process.env.CLOUD_DEV_USER
     process.env.CLOUD_DEV_USER = '1'
-    let relay = startCloud({ db, port: 0 })
+    let relay = startCloud({ db, port: 0, pairedSync: true })
     const token = relay.store.mintDeviceToken(user, 'stock tablet')
     const peer = 'stock-intake-peer'
     const peerToken = relay.store.mintDeviceToken(peer, 'another tablet')
@@ -149,7 +149,7 @@ test('stock intake retains unproven changes and checks prior receipts across a r
 
         relay.stop()
         relay.store.close()
-        relay = startCloud({ db, port: 0 })
+        relay = startCloud({ db, port: 0, pairedSync: true })
         const heldReceipt = { status: 'held', captureId: staleId, sha256: sha256(stale) }
         const preflightReceipt = await preflight(staleId, sha256(stale))
         expect(preflightReceipt.status).toBe(200)
@@ -191,7 +191,7 @@ test('discovers one stock notebook atomically and refuses excluded, stale or uns
     const directory = mkdtempSync(join(tmpdir(), 'weft-stock-discovery-'))
     const db = join(directory, 'relay.db')
     const options = { db, port: 0 }
-    let relay = startCloud(options)
+    let relay = startCloud({ ...options, pairedSync: true })
     const account = 'stock-discovery-owner'
     const token = relay.store.mintDeviceToken(account, 'source tablet')
     const peer = relay.store.mintDeviceToken(account, 'sibling tablet')
@@ -321,7 +321,7 @@ test('discovers one stock notebook atomically and refuses excluded, stale or uns
 
         relay.stop()
         relay.store.close()
-        relay = startCloud(options)
+        relay = startCloud({ ...options, pairedSync: true })
         const legacyInventory = await inventory('PUT')
         expect(legacyInventory.status).toBe(409)
         expect(legacyInventory.headers.get('x-weft-inventory-revision')).toBe(discoveredRevision)

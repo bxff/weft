@@ -28,7 +28,7 @@ function pen(before: Uint8Array, x: number) {
 
 test('native ink requires a scoped current-editor grant and retains receipts across restart', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'weft-native-origin-relay-'))
-    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true, nativeTextConvergence: true }
+    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true, pairedSync: true as const, nativeTextConvergence: true }
     let authority = crypto.randomUUID()
     let relay = startCloud({ ...opts, guardedSaveEpoch: authority })
     const tablet = relay.store.mintDeviceToken(account, 'paired tablet')
@@ -243,7 +243,7 @@ test('native ink requires a scoped current-editor grant and retains receipts acr
 
 test('a paired receipt enrolls the exact canonical bytes for the next editor save', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'weft-native-continuation-'))
-    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true }
+    const opts = { db: join(directory, 'relay.db'), port: 0, experimentalNativeBranch: true, pairedSync: true as const }
     const authority = crypto.randomUUID()
     let relay = startCloud({ ...opts, guardedSaveEpoch: authority })
     const tablet = relay.store.mintDeviceToken(account, 'paired tablet')
@@ -324,7 +324,7 @@ test('a paired receipt enrolls the exact canonical bytes for the next editor sav
 
 test('an unchanged legacy page can enroll and publish its first witnessed save', async () => {
     const authority = crypto.randomUUID()
-    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, pairedSync: true, guardedSaveEpoch: authority })
     const token = relay.store.mintDeviceToken(account, 'tablet')
     const ancestry = { 'x-weft-native-ancestry': 'root' }
     const send = (method: string, path: string, body: object | Uint8Array, headers = {}) =>
@@ -373,7 +373,7 @@ test('an unchanged legacy page can enroll and publish its first witnessed save',
 
 test('observed saves leave legacy overlays intact', async () => {
     const authority = crypto.randomUUID()
-    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, pairedSync: true, guardedSaveEpoch: authority })
     const token = relay.store.mintDeviceToken(account, 'tablet')
     const base = pen(RmDocument.empty(author).serialize(), 1)
     const sha256 = hash(base)
@@ -410,7 +410,7 @@ test('observed saves leave legacy overlays intact', async () => {
 
 test('paired recovery confirms the ordered folder chain after a move', async () => {
     const authority = crypto.randomUUID()
-    const relay = startCloud({ port: 0, experimentalNativeBranch: true, guardedSaveEpoch: authority })
+    const relay = startCloud({ port: 0, experimentalNativeBranch: true, pairedSync: true, guardedSaveEpoch: authority })
     const token = relay.store.mintDeviceToken(account, 'tablet')
     const [outer, inner] = [crypto.randomUUID(), crypto.randomUUID()]
     const bytes = pen(RmDocument.empty(author).serialize(), 1)
