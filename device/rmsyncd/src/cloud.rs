@@ -26,6 +26,7 @@ use stock_recovery::{retry_stock_recovery, stage_stock_recovery, upload_stock_re
 
 const ASSET_LINEAGE: &str = "x-weft-asset-lineage";
 const CLIENT_ID: &str = "rmsyncd";
+const NATIVE_SCENE_MERGE: &str = "x-weft-native-scene-merge";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 const NATIVE_HISTORY: &str = "x-weft-native-history";
 const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
@@ -193,6 +194,12 @@ struct CloudState {
     stock_recovery_after: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     stock_retained_assets: HashMap<String, String>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_pending: HashMap<String, stock_recovery::sibling::Pending>,
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    stock_siblings_seen: HashMap<String, String>,
     #[serde(skip)]
     stock_recovery_held: Option<Arc<AtomicBool>>,
     #[serde(skip)]
@@ -1027,7 +1034,11 @@ async fn retry_document_reloads(state: &AppState) {
     }
 }
 
-fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
+fn save(path: &Path, cloud: &mut CloudState) -> bool {
+    save_inner(path, cloud, false)
+}
+
+fn save_inner(path: &Path, cloud: &mut CloudState, durable: bool) -> bool {
     // The feed cursor and deferred pages must be one atomic update. Neither a
     // failed write nor a crash may save the cursor without the deferred edit.
     let retire = cloud.asset_install_intents.iter().chain(cloud.page_install_intents.iter())
@@ -1039,7 +1050,7 @@ fn save(path: &PathBuf, cloud: &mut CloudState) -> bool {
             crate::store::sync_directory(native_dir)?;
         }
         let json = serde_json::to_vec(cloud).map_err(std::io::Error::other)?;
-        if retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending
+        if durable || retire || cloud.applied_meta_pending.is_some() || cloud.inventory_capability_pending
             || cloud.page_projection_pending || stock_install_pending(cloud)
         {
             crate::store::atomic_write_durable(path, &json)
@@ -1454,6 +1465,9 @@ async fn push_native_page(
         .header("x-client-id", CLIENT_ID)
         .header(NATIVE_SYNC_PROOF, "1")
         .header(NATIVE_HISTORY, "1");
+    if cloud.partial_inventory {
+        request = request.header(NATIVE_SCENE_MERGE, "1");
+    }
     let accepted = cloud.accepted_native_sha(&key, &base);
     let archived = (accepted.is_none() && valid_ops_revision(&base))
         .then(|| recovered_native_sha(cloud, doc, page, &base)).flatten();
@@ -1790,13 +1804,18 @@ fn stock_page_stamp(store: &Store, doc: &str, page: &str, detached: bool) -> Opt
 
 #[cfg(target_os = "linux")]
 fn archive_stock_page(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> bool {
-    let Some(root) = cloud.stock_recovery_dir.as_deref() else { return false };
+    capture_stock_archive(state, cloud, doc, page, stamp).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn capture_stock_archive(state: &AppState, cloud: &CloudState, doc: &str, page: &str, stamp: &StockPageStamp) -> Option<PathBuf> {
+    let root = cloud.stock_recovery_dir.as_deref()?;
     let names: Vec<_> = stamp.assets.iter().map(|(name, _)| name.as_str()).collect();
     match stock_recovery::detached::archive(&state.store, root, doc, page, stamp.native.is_some(), stamp.remote.is_some(), &names) {
-        Ok(_) => stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp),
+        Ok(path) => (stock_page_stamp(&state.store, doc, page, stamp.detached).as_ref() == Some(stamp)).then_some(path),
         Err(error) => {
             eprintln!("cloud: stock page {doc}/{page} still needs a local recovery copy ({error})");
-            false
+            None
         }
     }
 }
@@ -1912,14 +1931,19 @@ async fn capture_stock_generation(
             if !held {
                 present.insert(key.clone());
             }
-            if stamps.get(&key) == Some(&stamp) {
+            let pending_sibling = stock_recovery::sibling::pending(cloud, &key);
+            if !pending_sibling && stamps.get(&key) == Some(&stamp) {
                 continue;
             }
-            // Stock can overwrite its conflict sibling on any subsequent
-            // batch. Keep these bytes locally without treating them as a merge.
             let has_remote = stamp.remote.is_some();
-            if has_remote && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp) {
-                return false;
+            if has_remote && stamps.get(&key) != Some(&stamp) {
+                let Some(archive) = capture_stock_archive(state, cloud, &doc.id, &page.id, &stamp) else { return false };
+                if !held {
+                    if let Err(error) = stock_recovery::sibling::queue(cloud, state_path, &doc.id, &page.id, &archive) {
+                        eprintln!("cloud: could not record stock sidecar {key} ({error})");
+                        return false;
+                    }
+                }
             }
             if held {
                 continue;
@@ -1928,6 +1952,9 @@ async fn capture_stock_generation(
                 if !has_remote && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                     && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
                 {
+                    return false;
+                }
+                if !stock_recovery::sibling::replay(state, client, config, cloud, state_path, &doc.id, &page.id).await {
                     return false;
                 }
                 stamps.insert(key, stamp);
@@ -1951,6 +1978,9 @@ async fn capture_stock_generation(
             if !has_remote && assets_changed && !known_stock_assets(cloud, &state.store, &doc.id, &page.id, &stamp.assets)
                 && !archive_stock_page(state, cloud, &doc.id, &page.id, &stamp)
             {
+                return false;
+            }
+            if !stock_recovery::sibling::replay(state, client, config, cloud, state_path, &doc.id, &page.id).await {
                 return false;
             }
             stamps.insert(key, stamp);

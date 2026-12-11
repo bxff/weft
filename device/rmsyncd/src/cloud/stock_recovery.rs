@@ -19,6 +19,8 @@ const MAX_PENDING: usize = 1024 * 1024;
 pub(super) mod detached;
 #[cfg(target_os = "linux")]
 pub(super) mod install;
+#[cfg(target_os = "linux")]
+pub(super) mod sibling;
 
 /// Persist the exact observed generation before asking the relay to handle it.
 /// Restart must leave the private library parked until these pages are safe.
@@ -194,25 +196,37 @@ pub(super) fn stage_stock_recovery(
     revision: &str,
     names: &[String],
 ) -> std::io::Result<StockBundle> {
-    let invalid = || {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid stock recovery files",
-        )
-    };
-    if !crate::native_capture::uuid(doc)
-        || !crate::native_capture::uuid(page)
-        || names.is_empty()
-        || names.len() > 128
-    {
-        return Err(invalid());
-    }
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stock recovery files");
     let (native, digest) = store.read_page(doc, page).ok_or_else(invalid)?;
-    if digest != revision {
+    if digest != revision || names.is_empty() {
         return Err(invalid());
     }
     let directory = store.xochitl_dir.join(doc).join(page);
     if directory.canonicalize()? != store.xochitl_dir.canonicalize()?.join(doc).join(page) {
+        return Err(invalid());
+    }
+    stage_stock_recovery_bytes(root, doc, page, base, &native, revision, names, |name, remaining| {
+        let (path, info) = linked_live_asset(&directory.join(name)).ok_or_else(invalid)?;
+        if info.len() == 0 || info.len() > remaining as u64 {
+            return Err(invalid());
+        }
+        let bytes = read_live_asset(&path).ok_or_else(invalid)?;
+        (bytes.len() as u64 == info.len()).then_some(bytes).ok_or_else(invalid)
+    })
+}
+
+fn stage_stock_recovery_bytes(
+    root: &Path,
+    doc: &str,
+    page: &str,
+    base: &str,
+    native: &[u8],
+    digest: &str,
+    names: &[String],
+    read_asset: impl Fn(&str, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<StockBundle> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid stock recovery files");
+    if !crate::native_capture::uuid(doc) || !crate::native_capture::uuid(page) || names.len() > 128 {
         return Err(invalid());
     }
     let mut paths = names.iter().collect::<Vec<_>>();
@@ -222,20 +236,15 @@ pub(super) fn stage_stock_recovery(
     let limit = (MAX_STOCK_RECOVERY / 4) * 3;
     let mut fingerprint = String::from(doc);
     fingerprint.push_str(page);
-    fingerprint.push_str(&digest);
+    fingerprint.push_str(digest);
     let mut assets = Vec::new();
     let mut digests = Vec::new();
     for name in paths {
         if !crate::store::valid_asset_filename(name) {
             return Err(invalid());
         }
-        let local = directory.join(name);
-        let (path, info) = linked_live_asset(&local).ok_or_else(invalid)?;
-        if info.len() == 0 || info.len() > (limit.saturating_sub(raw_size) as u64) {
-            return Err(invalid());
-        }
-        let bytes = read_live_asset(&path).ok_or_else(invalid)?;
-        if bytes.len() as u64 != info.len() {
+        let bytes = read_asset(name, limit.saturating_sub(raw_size))?;
+        if bytes.is_empty() || bytes.len() > limit.saturating_sub(raw_size) {
             return Err(invalid());
         }
         raw_size += bytes.len();
@@ -262,7 +271,7 @@ pub(super) fn stage_stock_recovery(
         "notebook": { "id": id, "type": "notebook", "name": "Recovered stock page", "parent": "",
             "pages": [{ "id": page, "template": "Blank" }] },
         "pages": [{ "id": page, "overlay": { "shapes": [] }, "nativeBase64": STANDARD.encode(native),
-            "nativeSha256": revision, "assets": assets }],
+            "nativeSha256": digest, "assets": assets }],
     }))?;
     if body.len() > MAX_STOCK_RECOVERY {
         return Err(invalid());
