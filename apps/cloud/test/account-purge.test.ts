@@ -232,3 +232,47 @@ test("refuses to erase against a receipt table with an unreviewed schema", () =>
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a rollback can erase paired ink rows and leaves the other account intact", () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-account-paired-rollback-"));
+  const path = join(root, "relay.db");
+  let store = new CloudStore(path);
+  try {
+    const original = connection(store);
+    original.run(`CREATE TABLE IF NOT EXISTS page_native_ink_origins (
+      user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL, device TEXT NOT NULL,
+      enrollment TEXT NOT NULL, active INTEGER NOT NULL, state TEXT NOT NULL, size INTEGER NOT NULL,
+      PRIMARY KEY (user_id, doc, page, device, enrollment)
+    ) WITHOUT ROWID`);
+    for (const account of [target, other]) {
+      original.run("INSERT INTO page_native_ink_origins VALUES (?, ?, ?, 'tablet', 'first', 1, '{}', 2)", [account, doc, page]);
+    }
+    close(store);
+    store = new CloudStore(path);
+    store.stageAccountPurge(target);
+    const db = connection(store);
+    expect(db.query("SELECT user_id FROM page_native_ink_origins").all()).toEqual([{ user_id: other }]);
+    expect(() => db.run("UPDATE page_native_ink_origins SET user_id=? WHERE user_id=?", [target, other]))
+      .toThrow("Account is fenced");
+  } finally {
+    close(store);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("purge refuses a paired account key with case-insensitive collation", () => {
+  const store = new CloudStore(":memory:");
+  try {
+    const db = connection(store);
+    db.run("DROP TABLE IF EXISTS page_native_ink_origins");
+    db.run("CREATE TRIGGER page_native_ink_origins AFTER INSERT ON documents BEGIN SELECT 1; END");
+    db.run(`CREATE TABLE page_native_ink_origins (
+      user_id TEXT COLLATE NOCASE NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
+      PRIMARY KEY (user_id, doc, page)
+    ) WITHOUT ROWID`);
+    expect(() => store.stageAccountPurge(target)).toThrow("Relay native ink schema changed");
+    expect(store.isAccountFenced(target)).toBe(false);
+  } finally {
+    close(store);
+  }
+});
