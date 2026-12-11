@@ -700,7 +700,10 @@ fn spawn_replica(
         // Allow one early follow-up for transient upload failures, not a new
         // permanent/battery-consuming retry loop (successful uploads dedup).
         let mut startup_sweeps_left = 2u8;
-        if push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
+        // The stock checkpoint has already published inventory and captured
+        // incoming pages. Leave its housekeeping sweep to the regular loop so
+        // the first vendor batch can start as soon as we release the guard.
+        if !partial_inventory && push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
             sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await;
             if let Some(exclusions) = exclusions.as_ref() {
                 sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await;
@@ -723,6 +726,9 @@ fn spawn_replica(
         let mut next_page_pull = tokio::time::Instant::now();
         #[cfg(target_os = "linux")]
         drop(initial_projection);
+        if partial_inventory {
+            tick.reset_after(Duration::from_secs(pull_secs));
+        }
         loop {
             tokio::select! {
                 event = events.recv() => {
