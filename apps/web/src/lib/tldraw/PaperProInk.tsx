@@ -177,15 +177,14 @@ export function PaperProInk({ controller }: { controller: StudioController }) {
                 return
             }
             const source: NotesCamera = data.camera ?? requested
-            const overlap = (v: NotesCamera) => {
+            const overlap = (v: NotesCamera, inset = 0) => {
                 const ratio = current.scale / v.scale
                 const left = current.x - v.x * ratio, top = current.y - v.y * ratio
-                return Math.max(0, Math.min(current.width, left + v.width * ratio) - Math.max(0, left)) *
-                    Math.max(0, Math.min(current.height, top + v.height * ratio) - Math.max(0, top))
+                return Math.max(0, Math.min(current.width, left + v.width * ratio) - Math.max(0, left) - inset) *
+                    Math.max(0, Math.min(current.height, top + v.height * ratio) - Math.max(0, top) - inset)
             }
             const farther = backing && publishedRevision === revision &&
-                Math.abs(Math.log(backing.scale / current.scale)) <= Math.abs(Math.log(source.scale / current.scale)) &&
-                overlap(source) < overlap(backing)
+                overlap(source) < overlap(backing, 1)
             if (moved && (covered(current) || data.empty || !overlap(source) || farther)) {
                 data.bitmap?.close()
                 paint()

@@ -23,7 +23,8 @@ export function inkViewport(canvas: HTMLCanvasElement) {
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image)
             gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST)
             image.close()
-            return true
+            return !gl.isContextLost() && gl.drawingBufferWidth === width &&
+                gl.drawingBufferHeight === height && gl.getError() === gl.NO_ERROR
         },
         dispose() {
             gl.deleteTexture(texture)

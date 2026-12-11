@@ -220,46 +220,62 @@ for (const cold of [false, true]) {
     })
 }
 
-test('grain updates during a pinch and stays still when the fingers stop', async ({ page }) => {
-    const { RmDocument, Pen } = await import('../packages/rm-format/src/index')
-    const notebook = '11111111-1111-4111-a111-111111111111'
-    const sheet = crypto.randomUUID()
-    const doc = RmDocument.parse(await inkRm(1))
-    const stroke = doc.blocks.find(block => block.type === 'sceneLineItem')
-    if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing synthetic stroke')
-    stroke.line.tool = Pen.PENCIL_2
-    const listing = await (await page.request.get('/api/documents')).json()
-    listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
-    await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
-    await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
-    await page.goto(`/app/${notebook}/${sheet}`)
-    const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
-    await expect(detail).toBeVisible()
-    const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
-        const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
-        const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
-        const v = e.getViewportScreenBounds()
-        e.inputs.setIsPinching(held)
-        e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
-    }, {z, held})
-    await setView(2, false)
-    await expect.poll(() => detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(2 * RM_SCALE, 8)
-    const clip = { x:745, y:376, width:110, height:148 }
-    const atScale = (z: number) => expect.poll(() =>
-        detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(z * RM_SCALE, 8)
-    // Start well below the target and reverse without lifting the fingers.
-    // Each publication must contain the pixels generated for that camera.
-    for (const z of [0.4, 2.55, 2.4, 2.41]) {
-        await setView(z, true)
-        await atScale(z)
-    }
-    const held = await page.screenshot({clip})
-    await setView(0.6, false)
-    await atScale(0.6)
-    expect(await page.screenshot({clip})).not.toEqual(held)
-    await setView(2.41, false)
-    await atScale(2.41)
-    expect(await page.screenshot({clip})).toEqual(held)
+test.describe('high-density notebook camera', () => {
+    test.use({deviceScaleFactor:3, viewport:{width:1600, height:900}})
+
+    test('grain updates during a pinch and stays still when the fingers stop', async ({ page }) => {
+        const { RmDocument, Pen } = await import('../packages/rm-format/src/index')
+        const notebook = '11111111-1111-4111-a111-111111111111'
+        const sheet = crypto.randomUUID()
+        const doc = RmDocument.parse(await inkRm(1))
+        const stroke = doc.blocks.find(block => block.type === 'sceneLineItem')
+        if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing synthetic stroke')
+        stroke.line.tool = Pen.PENCIL_2
+        const listing = await (await page.request.get('/api/documents')).json()
+        listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
+        await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
+        await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
+        await page.goto(`/app/${notebook}/${sheet}`)
+        const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+        await expect(detail).toBeVisible()
+        const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
+            const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+            const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
+            const v = e.getViewportScreenBounds()
+            e.inputs.setIsPinching(held)
+            e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
+        }, {z, held})
+        await setView(2, false)
+        await expect.poll(() => detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(2 * RM_SCALE * 3, 8)
+        const clip = { x:745, y:376, width:110, height:148 }
+        const atScale = (z: number) => expect.poll(() =>
+            detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(z * RM_SCALE * 3, 8)
+        // Start well below the target and reverse without lifting the fingers.
+        // Each publication must contain the pixels generated for that camera.
+        for (const z of [0.4, 2.55, 2.4, 2.41]) {
+            await setView(z, true)
+            await atScale(z)
+        }
+        const held = await page.screenshot({clip})
+        await setView(0.6, false)
+        await atScale(0.6)
+        expect(await page.screenshot({clip})).not.toEqual(held)
+        await setView(2.41, false)
+        await atScale(2.41)
+        expect(await page.screenshot({clip})).toEqual(held)
+        const lost = await detail.evaluate(c => {
+            const ext = (c as HTMLCanvasElement).getContext('webgl2')?.getExtension('WEBGL_lose_context')
+            if (!ext) return false
+            c.dataset.originalContext = '1'
+            ext.loseContext()
+            return true
+        })
+        if (lost) {
+            await expect(page.locator('canvas[data-original-context]')).toHaveCount(0)
+            await atScale(2.41)
+            expect(await page.screenshot({clip})).toEqual(held)
+        }
+    })
 })
 
 test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page }) => {
