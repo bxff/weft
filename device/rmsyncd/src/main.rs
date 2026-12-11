@@ -176,16 +176,26 @@ async fn main() {
             arg("--stock-snapshot"),
             arg("--migration-id"),
         ) else {
-            eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID");
+            eprintln!("Usage: rmsyncd --prepare-paired-migration DIRECTORY --editor-snapshot DIRECTORY --stock-snapshot DIRECTORY --migration-id UUID [--stock-working DIRECTORY]");
             std::process::exit(2);
         };
+        let stock_working = arg("--stock-working");
+        if flag("--stock-working") && stock_working.is_none() {
+            eprintln!("--stock-working requires a directory");
+            std::process::exit(2);
+        }
         match native_capture::migration::prepare(
             Path::new(&output),
             Path::new(&editor),
             Path::new(&stock),
             &xochitl_dir,
             &id,
-        ) {
+        ).and_then(|mut receipt| {
+            if let Some(working) = stock_working {
+                receipt.stage_stock(Path::new(&working), Path::new(&editor), Path::new(&stock), &xochitl_dir)?;
+            }
+            Ok(receipt)
+        }) {
             Ok(receipt) => println!("{}", serde_json::json!(receipt)),
             Err(error) => {
                 eprintln!("paired migration: {error}");

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::store::{sha256_hex, FileStamp};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::{BTreeMap, BTreeSet}, os::unix::fs::PermissionsExt};
 
 const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
@@ -18,7 +18,7 @@ fn free_bytes(dir: &File) -> io::Result<u64> {
     Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
 }
 
-#[derive(PartialEq, Eq, Serialize)]
+#[derive(Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Entry {
     Directory,
@@ -50,6 +50,8 @@ struct Migration {
 pub(crate) struct Receipt {
     directory: PathBuf,
     manifest_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_directory: Option<PathBuf>,
     equal_local: usize,
     divergent: usize,
     held: usize,
@@ -153,6 +155,7 @@ pub(crate) fn prepare(
     let mut receipt = Receipt {
         directory,
         manifest_sha256: sha256_hex(&encoded),
+        working_directory: None,
         equal_local: 0,
         divergent: 0,
         held: 0,
@@ -169,6 +172,102 @@ pub(crate) fn prepare(
         }
     }
     Ok(receipt)
+}
+
+impl Receipt {
+    pub(crate) fn stage_stock(
+        &mut self, target: &Path, editor_snapshot: &Path, stock_snapshot: &Path, live: &Path,
+    ) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct ArchivedStock {
+            version: u8,
+            stock: Inventory,
+        }
+
+        let archive = CaptureDirectory::open(&self.directory)?;
+        let editor_snapshot = CaptureDirectory::open(editor_snapshot)?;
+        let stock_snapshot = CaptureDirectory::open(stock_snapshot)?;
+        let encoded = read_small(&archive.file, OsStr::new(MANIFEST), MANIFEST_LIMIT)?;
+        if sha256_hex(&encoded) != self.manifest_sha256 {
+            return Err(invalid("migration manifest changed"));
+        }
+        let mut record: ArchivedStock = serde_json::from_slice(&encoded)?;
+        if record.version != 1 {
+            return Err(invalid("unsupported migration manifest"));
+        }
+        let stock = retained_side(&archive.file, &archive.path, "stock")?;
+        let name = target.file_name().ok_or_else(|| invalid("missing stock working directory name"))?;
+        let parent = CaptureDirectory::open(
+            target.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+        )?;
+        require_private(&parent.file, "stock working parent must be private")?;
+        let target = parent.path.join(name);
+        for directory in [&archive.path, &editor_snapshot.path, &stock_snapshot.path] {
+            if overlaps(&target, directory)? {
+                return Err(invalid("stock working directory overlaps a migration input"));
+            }
+        }
+        for native in [live, Path::new(LIVE_ROOT)] {
+            let native = fs::canonicalize(native).or_else(|error| {
+                if error.kind() == io::ErrorKind::NotFound { std::path::absolute(native) } else { Err(error) }
+            })?;
+            if overlaps(&target, &native)? {
+                return Err(invalid("stock working directory must be outside the live store"));
+            }
+        }
+        let check_working = |working: &CaptureDirectory| -> io::Result<()> {
+            check_roots(&[&archive, &editor_snapshot, &stock_snapshot, working], live)?;
+            #[cfg(target_os = "linux")]
+            match fs::canonicalize(live) {
+                Ok(live) => { open_stock_library(&working.path, &live)?; }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => require_stock_working_path(&working.path)?,
+                Err(error) => return Err(error),
+            }
+            #[cfg(not(target_os = "linux"))]
+            require_stock_working_path(&working.path)?;
+            Ok(())
+        };
+        let _lock = InboxLock::take(&parent.file)?;
+        let index = Path::new(".tree");
+        if let Some(file) = optional_directory(&parent.file, name)? {
+            let existing = CaptureDirectory { file, path: target.clone() };
+            check_working(&existing)?;
+            require_private(&existing.file, "stock working directory must be private")?;
+            if scan(&stock, None)? != record.stock {
+                return Err(invalid("archived stock files changed"));
+            }
+            record.stock.remove(index);
+            if scan(&existing, None)? != record.stock {
+                return Err(invalid("stock working directory already exists with different contents"));
+            }
+            existing.file.sync_all()?;
+        } else {
+            let draft = tempfile::Builder::new()
+                .prefix(".paired-stock-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in(&parent.path)?;
+            let staged = CaptureDirectory::open(draft.path())?;
+            check_working(&staged)?;
+            if scan(&stock, Some(&staged.file))? != record.stock {
+                return Err(invalid("archived stock files changed"));
+            }
+            // Stock must establish its own prior index with the signed-in account.
+            if record.stock.remove(index).is_some() {
+                fs::remove_file(staged.path.join(index))?;
+            }
+            if scan(&staged, None)? != record.stock {
+                return Err(invalid("stock copy differs from the migration archive"));
+            }
+            check_working(&staged)?;
+            staged.file.sync_all()?;
+            parent.check_path()?;
+            let draft_name = draft.path().file_name().ok_or_else(|| invalid("missing stock draft name"))?;
+            rename_new(&parent.file, draft_name, name)?;
+        }
+        parent.file.sync_all()?;
+        self.working_directory = Some(target);
+        Ok(())
+    }
 }
 
 fn retained_side(parent: &File, path: &Path, name: &str) -> io::Result<CaptureDirectory> {
@@ -511,8 +610,9 @@ mod tests {
         fs::write(editor.join(folder), local).unwrap();
         fs::write(editor.join(one_sided), local).unwrap();
         fs::write(stock.join(folder), official).unwrap();
+        fs::write(stock.join(".tree"), b"old index").unwrap();
 
-        let first = prepare(&output, &editor, &stock, &live, id).unwrap();
+        let mut first = prepare(&output, &editor, &stock, &live, id).unwrap();
         assert_eq!(first.divergent, 1);
         assert_eq!(first.editor_only, 1);
         assert_eq!(
@@ -525,6 +625,22 @@ mod tests {
         );
         let retry = prepare(&output, &editor, &stock, &live, id).unwrap();
         assert_eq!(retry.manifest_sha256, first.manifest_sha256);
+
+        let working = output.join("working");
+        assert!(first.stage_stock(&stock, &editor, &stock, &live).is_err());
+        first.stage_stock(&working, &editor, &stock, &live).unwrap();
+        first.stage_stock(&working, &editor, &stock, &live).unwrap();
+        assert_eq!(fs::read(working.join(folder)).unwrap(), official);
+        assert!(!working.join(".tree").exists());
+        assert_eq!(fs::read(first.directory.join("stock/.tree")).unwrap(), b"old index");
+        fs::write(working.join(folder), b"working copy changed").unwrap();
+        assert!(first.stage_stock(&working, &editor, &stock, &live).is_err());
+        assert_eq!(fs::read(working.join(folder)).unwrap(), b"working copy changed");
+        fs::write(first.directory.join("stock").join(folder), b"altered archive").unwrap();
+        let rejected = output.join("altered");
+        assert!(first.stage_stock(&rejected, &editor, &stock, &live).is_err());
+        assert!(!rejected.exists());
+        fs::write(first.directory.join("stock").join(folder), official).unwrap();
 
         fs::write(stock.join(folder), local).unwrap();
         assert!(prepare(&output, &editor, &stock, &live, id).is_err());

@@ -554,8 +554,22 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
     Ok(directory.file)
 }
 
+fn require_stock_working_path(path: &Path) -> io::Result<()> {
+    for dir in path.ancestors() {
+        for name in ["migration.json", "reconciliation.json"] {
+            match dir.join(name).symlink_metadata() {
+                Ok(_) => return Err(invalid("stock requires a working copy")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, File)> {
+    require_stock_working_path(path)?;
     let stock = CaptureDirectory::open(path)?;
     let editor = CaptureDirectory::open(live)?;
     if stock.path != path || editor.path != live {

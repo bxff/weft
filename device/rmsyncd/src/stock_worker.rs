@@ -40,15 +40,6 @@ pub(crate) struct Library {
 
 impl Library {
     pub(crate) fn open(working: &Path, live: &Path) -> io::Result<Self> {
-        for dir in working.ancestors() {
-            for name in ["migration.json", "reconciliation.json"] {
-                match dir.join(name).symlink_metadata() {
-                    Ok(_) => return Err(io::Error::other("stock requires a working copy")),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    Err(error) => return Err(error),
-                }
-            }
-        }
         let (source, target) = crate::native_capture::open_stock_library(working, live)?;
         let pinned = PathBuf::from(format!("/proc/self/fd/{}", source.as_raw_fd()));
         verify_members(pinned)?;
