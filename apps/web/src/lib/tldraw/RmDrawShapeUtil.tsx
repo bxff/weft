@@ -37,6 +37,10 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         return geometry
     }
 
+    override isPaintedOnCanvas(shape: TLDrawShape) {
+        return !!shape.meta.rmPointData && paperProPaint(this.editor).get() === 'batch'
+    }
+
     override component(shape: TLDrawShape) {
         if (shape.meta.rmPointData && paperProPaint(this.editor).get()) return <></>
         return this.tabletInk(shape, true)?.element ?? super.component(shape)

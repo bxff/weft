@@ -14,7 +14,18 @@ const activationHeader = 'x-weft-notebook-activated'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
+const notesModuleDirectory = `${base}/fonts/native-profile/`
+const notesModules = new Set(files.filter(path => path.startsWith(notesModuleDirectory) &&
+    /^[a-f0-9]{64}\/notes-[a-f0-9]{64}\.wasm$/.test(path.slice(notesModuleDirectory.length))))
 const publicAssets = new Set([environment, ...immutable, ...fonts])
+
+// Vite emits the ink workers after SvelteKit collects its build list.
+// Each worker must match its manifest digest before offline use.
+const rendererWorkerDirectory = `${base}/_app/immutable/workers/`
+function isRendererWorker(path: string): boolean {
+    return path.startsWith(rendererWorkerDirectory) &&
+        /^(?:paper-pro|ink-band)\.worker-[\w-]+\.js$/.test(path.slice(rendererWorkerDirectory.length))
+}
 
 async function fetchPublicFile(path: string, alreadyRequested = false, refresh = false): Promise<Response> {
     const cache = refresh ? 'reload' : alreadyRequested || immutable.has(path) ? 'force-cache'
@@ -52,8 +63,9 @@ async function notebookManifest(): Promise<{ assets: string[]; stableHashes: Rec
     const { assets, stableHashes } = manifest
     if (manifest.version !== version || !Array.isArray(assets) ||
         !entryPaths.every(path => !!path && assets.includes(path)) ||
-        !assets.every((path): path is string => typeof path === 'string' && path !== environment && publicAssets.has(path)) ||
-        ![environment, ...assets.filter(path => !immutable.has(path))]
+        !assets.every((path): path is string => typeof path === 'string' && path !== environment &&
+            (publicAssets.has(path) || isRendererWorker(path) || notesModules.has(path))) ||
+        ![environment, ...assets.filter(path => !immutable.has(path) || isRendererWorker(path))]
             .every(path => /^[a-f0-9]{64}$/.test(stableHashes?.[path] ?? ''))) {
         throw new Error('The offline notebook manifest is not for this build')
     }
@@ -232,6 +244,9 @@ worker.addEventListener('fetch', (event) => {
         // worker is still active. Never inject that old worker's environment
         // into the new page, or replace the old cache's own offline copy.
         event.respondWith(fetchPublicFile(environment).catch(async () => (await cached(environment)) ?? Response.error()))
+    } else if (!url.search && (isRendererWorker(url.pathname) || notesModules.has(url.pathname))) {
+        // Only the install manifest may cache the verified renderer binaries.
+        event.respondWith(cached(url.pathname).then(response => response ?? fetch(request)))
     } else if (!url.search && publicAssets.has(url.pathname)) {
         event.respondWith(cacheAsset(url.pathname).catch(() => fetch(request)))
     }

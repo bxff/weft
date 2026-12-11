@@ -8,7 +8,15 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     const manifest = '/_app/offline-notebook.json'
     const listing = await request.get(manifest)
     expect(listing.ok()).toBe(true)
-    const { assets: startup } = await listing.json() as { assets: string[] }
+    const { assets: startup, stableHashes } = await listing.json() as {
+        assets: string[]; stableHashes: Record<string, string>
+    }
+    const rendererWorkers = ['paper-pro', 'ink-band'].map(name => {
+        const path = startup.find(path => path.startsWith('/_app/immutable/workers/' + name + '.worker-') && path.endsWith('.js'))
+        expect(path, name + ' should be available offline').toBeTruthy()
+        expect(stableHashes[path!]).toMatch(/^[a-f0-9]{64}$/)
+        return path!
+    })
     const notebookNode = startup.find(path => path.startsWith('/_app/immutable/nodes/') && !path.includes('/nodes/0.'))!
     expect(notebookNode).toBeTruthy()
     const paths = ['/service-worker.js', '/_app/env.js', shell, manifest, ...startup]
@@ -51,6 +59,29 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
         expect(requests).toContain(shell)
         expect(requests).toContain(cleanShell)
         expect(requests).toContain(manifest)
+        for (const path of rendererWorkers) expect(requests).toContain(path)
+        await page.context().setOffline(true)
+        const cached = await page.evaluate(async paths => Promise.all(paths.map(async path => {
+            const response = await fetch(path)
+            const digest = await crypto.subtle.digest('SHA-256', await response.arrayBuffer())
+            return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+        })), rendererWorkers)
+        expect(cached).toEqual(rendererWorkers.map(path => stableHashes[path]))
+        const frame = await page.evaluate(path => new Promise<{ id: number; pixels: number[] }>((resolve, reject) => {
+            const worker = new Worker(path, { type: 'module' })
+            worker.onmessage = ({ data }) => {
+                worker.terminate()
+                if (data.error) reject(new Error(data.error))
+                else resolve({ id: data.id, pixels: Array.from(data.pixels) })
+            }
+            worker.onerror = event => {
+                worker.terminate()
+                reject(new Error(event.message || 'The offline ink worker failed to start'))
+            }
+            worker.postMessage({ id: 1, camera: { x: 0, y: 0, width: 1, height: 1, scale: 1 } })
+        }), rendererWorkers[0]!)
+        expect(frame).toEqual({ id: 1, pixels: [0, 0, 0, 0] })
+        await page.context().setOffline(false)
         expect(await page.evaluate(async (path) => {
             const response = await caches.match(path)
             return response ? { redirected: response.redirected, type: response.headers.get('content-type') } : null

@@ -1,6 +1,5 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { docsUrl } from '$lib/settings'
     import { currentUserLabel } from '$lib/auth'
     import {
         listKeys,
@@ -134,7 +133,7 @@
             Everything that can access your account: tokens from
             <span style="color: var(--gray-b)">devices</span> you've paired and
             <span style="color: var(--gray-b)">API keys</span> you create for your own apps. Both
-            use the same weft API. See the <a href={docsUrl()} class="wf-link">API reference</a>.
+            use the same weft API. See the <a href="/docs/api" class="wf-link">API reference</a>.
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">

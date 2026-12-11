@@ -21,6 +21,7 @@
     "typescript": "^5.9.3"
   },
   "patchedDependencies": {
-    "tldraw@5.7.0": "patches/tldraw@5.7.0.patch"
+    "tldraw@5.7.0": "patches/tldraw@5.7.0.patch",
+    "@tldraw/editor@5.7.0": "patches/@tldraw%2Feditor@5.7.0.patch"
   }
 }

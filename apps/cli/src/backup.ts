@@ -1,15 +1,16 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
-import { lstat, mkdir, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
-import { get, type IncomingMessage } from 'node:http'
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
+import { get, request, type IncomingMessage, type RequestOptions } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
 import { openPromise } from 'yauzl'
 
-const USB_ORIGIN = 'http://10.11.99.1'
-const USB_IMPORT_LIMIT = 100_000_000
+export const USB_ORIGIN = 'http://10.11.99.1'
+export const USB_IMPORT_LIMIT = 100_000_000
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const CONNECT_HELP =
     'Connect and unlock your tablet, then turn on USB web interface in Settings › General settings › Storage.'
@@ -31,6 +32,7 @@ export type SavedDocument = {
     archiveBytes?: number
     archiveSha256?: string
     archiveType?: string
+    payloadDigest?: string
     overUsbImportLimit?: boolean
     error?: string
 }
@@ -61,7 +63,7 @@ export function bytes(n: number | bigint): string {
     return `${new Intl.NumberFormat('en').format(n)} bytes`
 }
 
-function display(path: string[]): string {
+export function displayStockPath(path: string[]): string {
     // Escape terminal control sequences and make ambiguous names (such as "Math/1") visible.
     return path.map((segment) => JSON.stringify(segment).replace(/[\u007f-\u009f\p{Cf}]/gu, (char) =>
         `\\u{${char.codePointAt(0)!.toString(16)}}`)).join(' / ')
@@ -123,23 +125,90 @@ async function showAvailableSpace(output: string, reported: bigint): Promise<big
     return available
 }
 
-function readUsb(origin: string, path: string, signal?: AbortSignal): Promise<IncomingMessage> {
-    // Only fixed-origin GETs, no proxy, cookies, discovery or redirects.
+function requestUsb(
+    origin: string, path: string, signal?: AbortSignal,
+    upload?: { parts: Buffer[]; headers: RequestOptions['headers'] },
+): Promise<IncomingMessage> {
+    // Fixed-origin requests with no proxy, cookies, discovery or redirects.
     return new Promise((resolveResponse, reject) => {
-        const req = get(origin + path, { agent: false, signal, headers: { 'Accept-Encoding': 'identity' } }, (response) => {
-            if (response.statusCode !== 200) {
+        const options: RequestOptions = {
+            agent: false, signal, headers: { 'Accept-Encoding': 'identity', ...upload?.headers },
+        }
+        const onResponse = (response: IncomingMessage) => {
+            const status = response.statusCode ?? 0
+            if (upload ? status < 200 || status >= 300 : status !== 200) {
                 response.destroy()
                 reject(Error(`USB interface returned HTTP ${response.statusCode}`))
                 return
             }
             resolveResponse(response)
-        })
+        }
+        const req = upload ? request(origin + path, { ...options, method: 'POST' }, onResponse)
+            : get(origin + path, options, onResponse)
         const connectTimer = setTimeout(() => req.destroy(Error('Could not connect to the stock USB interface')), 10_000)
         req.on('error', reject)
         req.on('response', () => clearTimeout(connectTimer))
         req.on('close', () => clearTimeout(connectTimer))
         req.on('socket', (socket) => socket.once('connect', () => clearTimeout(connectTimer)))
         req.setTimeout(30_000, () => req.destroy(Error('USB transfer timed out (30 seconds without data)')))
+        if (upload) {
+            for (const part of upload.parts) req.write(part)
+            req.end()
+        }
+    })
+}
+
+export async function uploadStockArchive(origin: string, filename: string, archive: Buffer, signal?: AbortSignal) {
+    // The filename comes from a validated local backup path and cannot contain
+    // header delimiters or control characters.
+    const boundary = `weft-${randomUUID()}`
+    const start = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
+    const end = Buffer.from(`\r\n--${boundary}--\r\n`)
+    const response = await requestUsb(origin, '/upload', signal, {
+        parts: [start, archive, end],
+        headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            'Content-Length': start.length + archive.length + end.length,
+            Origin: origin,
+            Referer: `${origin}/`,
+        },
+    })
+    for await (const _chunk of response) { /* Consume the response before reading the destination. */ }
+    if (!response.complete) throw Error('USB upload response was interrupted')
+}
+
+type StockFolderEntry = Omit<StockItem, 'sourcePath' | 'localPath'> & { name: string }
+
+export async function listStockFolder(origin: string, folderId: string, signal?: AbortSignal): Promise<StockFolderEntry[]> {
+    const response = await requestUsb(origin, `/documents/${folderId}`, signal)
+    const chunks: Buffer[] = []
+    let length = 0
+    for await (const chunk of response) {
+        length += chunk.length
+        if (length > 32 * 1024 * 1024) throw Error('USB folder listing is unexpectedly large')
+        chunks.push(chunk)
+    }
+    const rows: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (!Array.isArray(rows)) throw Error('USB interface did not return a folder listing')
+    const seen = new Set<string>()
+    return rows.map((row) => {
+        const name = row?.VisibleName ?? row?.VissibleName
+        if (!row || typeof row.ID !== 'string' || !UUID.test(row.ID) || typeof name !== 'string' ||
+            (row.Type !== 'CollectionType' && row.Type !== 'DocumentType')) {
+            throw Error('USB interface returned an unrecognized library entry')
+        }
+        const id = row.ID.toLowerCase()
+        if (seen.has(id) || (typeof row.Parent === 'string' && row.Parent.toLowerCase() !== folderId)) {
+            throw Error('The folder listing changed or returned the same item twice')
+        }
+        seen.add(id)
+        return {
+            id, name, kind: row.Type === 'CollectionType' ? 'folder' : 'document',
+            fileType: typeof row.fileType === 'string' ? row.fileType : null,
+            tabletBytes: byteEstimate(row.sizeInBytes),
+            revision: typeof row.Version === 'number' || typeof row.Version === 'string' ? row.Version : null,
+            modified: typeof row.ModifiedClient === 'string' ? row.ModifiedClient : null,
+        }
     })
 }
 
@@ -150,29 +219,11 @@ export async function scanStockLibrary(origin = USB_ORIGIN, signal?: AbortSignal
     for (let i = 0; i < pending.length; i++) {
         const folder = pending[i]!
         try {
-            const response = await readUsb(origin, `/documents/${folder.id}`, signal)
-            const chunks: Buffer[] = []
-            let length = 0
-            for await (const chunk of response) {
-                length += chunk.length
-                if (length > 32 * 1024 * 1024) throw Error('USB folder listing is unexpectedly large')
-                chunks.push(chunk)
-            }
-            const rows: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-            if (!Array.isArray(rows)) throw Error('USB interface did not return a folder listing')
             const used = new Set<string>()
-            for (const row of rows) {
-                const name = row?.VisibleName ?? row?.VissibleName
-                if (!row || typeof row.ID !== 'string' || !UUID.test(row.ID) || typeof name !== 'string' ||
-                    (row.Type !== 'CollectionType' && row.Type !== 'DocumentType')) {
-                    throw Error('USB interface returned an unrecognized library entry')
-                }
-                const id = row.ID.toLowerCase()
-                if (seen.has(id) || (typeof row.Parent === 'string' && row.Parent.toLowerCase() !== folder.id)) {
-                    throw Error('The folder listing changed or returned the same item twice')
-                }
+            for (const { name, ...item } of await listStockFolder(origin, folder.id, signal)) {
+                const { id, kind } = item
+                if (seen.has(id)) throw Error('The folder listing changed or returned the same item twice')
                 seen.add(id)
-                const kind = row.Type === 'CollectionType' ? 'folder' : 'document'
                 const sourcePath = [...folder.path, name]
                 const leaf = safeName(name)
                 const ext = kind === 'document' ? '.rmdoc' : ''
@@ -182,17 +233,11 @@ export async function scanStockLibrary(origin = USB_ORIGIN, signal?: AbortSignal
                 }
                 used.add(local.normalize('NFKC').toLowerCase())
                 const localPath = `${folder.local}/${local}`
-                result.push({
-                    id, kind, sourcePath, localPath,
-                    fileType: typeof row.fileType === 'string' ? row.fileType : null,
-                    tabletBytes: byteEstimate(row.sizeInBytes),
-                    revision: typeof row.Version === 'number' || typeof row.Version === 'string' ? row.Version : null,
-                    modified: typeof row.ModifiedClient === 'string' ? row.ModifiedClient : null,
-                })
+                result.push({ ...item, sourcePath, localPath })
                 if (kind === 'folder') pending.push({ id, path: sourcePath, local: localPath })
             }
         } catch (error) {
-            const name = folder.path.length ? display(folder.path) : 'My files'
+            const name = folder.path.length ? displayStockPath(folder.path) : 'My files'
             throw Error(`Could not list ${name}: ${describe(error)}. ${CONNECT_HELP}`)
         }
     }
@@ -204,9 +249,59 @@ function fingerprint(items: StockItem[]): string {
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
 
-async function verifyArchive(filename: string, document: StockItem, signal?: AbortSignal): Promise<string> {
+function object(value: unknown): Record<string, unknown> {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function stockPayloadHash(documentId: string, content: Record<string, unknown>, files: Map<string, string>) {
+    // Stock import assigns new page IDs. Use each page's catalogue position
+    // for both references and filenames while retaining the order and .rm bytes.
+    const catalogue = object(content.cPages)
+    const pages = Array.isArray(catalogue.pages) ? catalogue.pages.map(page => object(page).id) : content.pages
+    const pageIds = new Map<string, string>()
+    if (Array.isArray(pages)) {
+        for (const [position, id] of pages.entries()) {
+            if (typeof id !== 'string' || !UUID.test(id)) throw Error('Native document has an invalid page ID')
+            if (pageIds.has(id)) throw Error('Native document has duplicate page IDs')
+            pageIds.set(id, `page:${position}`)
+        }
+    }
+    const pageId = (id: unknown) => typeof id === 'string' && pageIds.has(id) ? [pageIds.get(id)] : id
+    const replaceReferences = (rows: unknown[], key: string) => rows.map(row => {
+        const fields = object(row)
+        return Object.hasOwn(fields, key) ? { ...fields, [key]: pageId(fields[key]) } : row
+    })
+    if (Array.isArray(content.pages)) content.pages = content.pages.map(pageId)
+    if (Array.isArray(catalogue.pages)) catalogue.pages = replaceReferences(catalogue.pages, 'id')
+    if (Array.isArray(content.pageTags)) content.pageTags = replaceReferences(content.pageTags, 'pageId')
+    const lastOpened = object(catalogue.lastOpened)
+    if (Object.hasOwn(lastOpened, 'value')) lastOpened.value = pageId(lastOpened.value)
+
+    const canonicalContent = JSON.stringify(content, (_key, value: unknown) =>
+        value && typeof value === 'object' && !Array.isArray(value)
+            ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a === b ? 0 : 1)) : value)
+    const payload = [canonicalContent]
+    for (const [path, hash] of files) {
+        const suffix = path.slice(documentId.length)
+        if (path.startsWith(documentId) && suffix.startsWith('/')) {
+            const page = suffix.slice(1, 37)
+            const rest = suffix.slice(37)
+            if (pageIds.has(page) && (rest.startsWith('.') || rest.startsWith('/'))) {
+                payload.push(JSON.stringify(['page', pageIds.get(page), rest, hash]))
+                continue
+            }
+        }
+        const name = path.startsWith(documentId) && (suffix.startsWith('.') || suffix.startsWith('/'))
+            ? ['document', suffix] : ['other', path]
+        payload.push(JSON.stringify([name, hash]))
+    }
+    return createHash('sha256').update(JSON.stringify(payload.sort())).digest('hex')
+}
+
+async function inspectArchive(input: string, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal, comparePayload = false) {
     signal?.throwIfAborted()
-    const zip = await openPromise(filename, { autoClose: false })
+    const zip = await openPromise(input, { autoClose: false })
+    const payload = new Map<string, string>()
     const entries = new Map<string, number>()
     const metadataName = `${document.id}.metadata`
     const contentName = `${document.id}.content`
@@ -220,14 +315,18 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
             const isHeader = entry.fileName === contentName || entry.fileName === metadataName
             if (isHeader && entry.uncompressedSize > 16 * 1024 * 1024) throw Error('Native document metadata is unexpectedly large')
             let checksum = 0
+            const hash = comparePayload && !isHeader && !entry.fileName.endsWith('/')
+                ? createHash('sha256') : undefined
             const chunks: Buffer[] = []
             const stream = await zip.openReadStreamPromise(entry)
             if (signal) addAbortSignal(signal, stream)
             for await (const chunk of stream) {
                 checksum = crc32(chunk, checksum)
+                hash?.update(chunk)
                 if (isHeader) chunks.push(chunk)
             }
             if (checksum !== entry.crc32) throw Error('Archive checksum did not match')
+            if (hash) payload.set(entry.fileName, hash.digest('hex'))
             if (isHeader) {
                 const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw Error('Invalid native document metadata')
@@ -249,14 +348,17 @@ async function verifyArchive(filename: string, document: StockItem, signal?: Abo
     if ((fileType === 'pdf' || fileType === 'epub') && !entries.get(`${document.id}.${fileType}`)) {
         throw Error('Archive is missing the original document')
     }
-    return typeof fileType === 'string' ? fileType : 'unknown'
+    return {
+        archiveType: typeof fileType === 'string' ? fileType : 'unknown',
+        payloadDigest: comparePayload ? stockPayloadHash(document.id, content, payload) : undefined,
+    }
 }
 
-async function exportDocument(origin: string, output: string, document: StockItem, signal?: AbortSignal) {
+async function exportDocument(origin: string, output: string, document: Pick<StockItem, 'id' | 'fileType' | 'localPath'>, signal?: AbortSignal, comparePayload = false) {
     const destination = join(output, document.localPath)
     const temporary = join(output, `.${document.id}.partial`)
     try {
-        const response = await readUsb(origin, `/download/${document.id}/rmdoc`, signal)
+        const response = await requestUsb(origin, `/download/${document.id}/rmdoc`, signal)
         const hash = createHash('sha256')
         const checksum = new Transform({
             transform(chunk, _encoding, done) {
@@ -266,7 +368,7 @@ async function exportDocument(origin: string, output: string, document: StockIte
         })
         await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
         if (!response.complete) throw Error('USB response was interrupted')
-        const archiveType = await verifyArchive(temporary, document, signal)
+        const { archiveType, payloadDigest } = await inspectArchive(temporary, document, signal, comparePayload)
         signal?.throwIfAborted()
         const file = await open(temporary, 'r+')
         let measured: number
@@ -277,9 +379,20 @@ async function exportDocument(origin: string, output: string, document: StockIte
             await file.close()
         }
         await rename(temporary, destination)
-        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex') }
+        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex'), ...(payloadDigest ? { payloadDigest } : {}) }
     } finally {
         await rm(temporary, { force: true })
+    }
+}
+
+export async function readStockPayloadDigest(origin: string, document: Pick<StockItem, 'id' | 'fileType'>, signal?: AbortSignal): Promise<string> {
+    const scratch = await mkdtemp(join(tmpdir(), 'weft-verify-restore-'))
+    try {
+        // ZIP verification needs random access. Use one temporary file even
+        // when an exported archive is too large to keep alongside the upload.
+        return (await exportDocument(origin, scratch, { ...document, localPath: 'readback.rmdoc' }, signal, true)).payloadDigest!
+    } finally {
+        await rm(scratch, { recursive: true, force: true })
     }
 }
 
@@ -305,7 +418,7 @@ export async function backupLibrary(options: {
     const available = output ? await showAvailableSpace(output, reported) : null
     if (options.dryRun) {
         for (const document of documents) {
-            console.log(`  ${display(document.sourcePath)}: ${document.tabletBytes === null ? 'unknown size' : bytes(document.tabletBytes) + ' on tablet'}`)
+            console.log(`  ${displayStockPath(document.sourcePath)}: ${document.tabletBytes === null ? 'unknown size' : bytes(document.tabletBytes) + ' on tablet'}`)
         }
         console.log('Scan only: no archives downloaded. Do not reset based on this scan.')
         return 'scan'
@@ -356,7 +469,7 @@ export async function saveStockBackup(options: {
     let overLimit = 0
     const results: SavedDocument[] = []
     for (const [index, document] of documents.entries()) {
-        const prefix = `[${index + 1}/${documents.length}] ${display(document.sourcePath)}`
+        const prefix = `[${index + 1}/${documents.length}] ${displayStockPath(document.sourcePath)}`
         try {
             const archive = await exportDocument(origin, output, document, signal)
             const { archiveBytes } = archive
@@ -419,7 +532,7 @@ export async function saveStockBackup(options: {
 }
 
 /** Verify today's local archive bytes against the inventory saved by this backup. */
-export async function verifyStockBackup(output: string, signal?: AbortSignal): Promise<BackupReport> {
+export async function verifyStockBackup(output: string, signal?: AbortSignal, comparePayload = false): Promise<BackupReport> {
     const root = await realpath(output)
     const manifestPath = join(root, 'manifest.json')
     if (await realpath(manifestPath) !== manifestPath || (await stat(manifestPath)).size > 32 * 1024 * 1024) {
@@ -476,7 +589,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             const hash = createHash('sha256')
             for await (const chunk of createReadStream(filename, { signal })) hash.update(chunk)
             if (hash.digest('hex') !== prior.archiveSha256) throw Error('The saved archive checksum no longer matches')
-            const archiveType = await verifyArchive(filename, document, signal)
+            const { archiveType, payloadDigest } = await inspectArchive(filename, document, signal, comparePayload)
             // The checksum and ZIP reader open the path separately. Confirm
             // they checked the file that still occupies this backup slot.
             const currentPath = await realpath(filename)
@@ -487,7 +600,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal): P
             }
             signal?.throwIfAborted()
             totalArchiveBytes += archiveBytes
-            documents.push({ ...prior, archiveType, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
+            documents.push({ ...prior, archiveType, payloadDigest, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
         } catch (error) {
             documents.push({ document, error: describe(error) })
         }

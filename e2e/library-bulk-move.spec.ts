@@ -2,7 +2,7 @@ import { expect, test, type APIRequestContext, type BrowserContext, type Page } 
 
 type Item = { id: string; name: string; type: 'folder' | 'notebook' | 'pdf'; parent: string; pages: { id: string }[]; lastModified: number }
 
-async function fixture(request: APIRequestContext, context: BrowserContext, origin: string) {
+async function fixture(request: APIRequestContext, context: BrowserContext, origin: string, archiveName = 'Archive') {
     const user = 'bulk-library-' + crypto.randomUUID()
     const headers = { authorization: 'Bearer dev:' + user }
     const item = (name: string, type: Item['type'], parent = ''): Item => ({
@@ -11,7 +11,7 @@ async function fixture(request: APIRequestContext, context: BrowserContext, orig
     })
     const source = item('Fieldwork', 'folder')
     const child = item('Survey sheets', 'folder', source.id)
-    const archive = item('Archive', 'folder')
+    const archive = item(archiveName, 'folder')
     const destination = item('2026', 'folder', archive.id)
     const notebook = item('Field notebook', 'notebook')
     const reference = item('Site plan', 'pdf')
@@ -180,6 +180,26 @@ test('adds selection through existing menus without replacing or moving normal c
     expect(await card.boundingBox()).toEqual(cardBefore)
 })
 
+
+test('folder selection controls fit beside both short and wrapped names', async ({ request, context, page, baseURL }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const fx = await fixture(request, context, baseURL!, 'Weft paired sync check')
+    await page.goto('/library')
+    for (const folder of [fx.source, fx.archive]) {
+        const tile = named(page, folder.name)
+        await tile.hover()
+        const select = named(page, `Select ${folder.name}`)
+        await expect(select).toHaveCSS('opacity', '1')
+        const [tileBox, nameBox, checkBox] = await Promise.all([
+            tile.boundingBox(), tile.locator('.wf-library-folder-name').boundingBox(), select.boundingBox(),
+        ])
+        expect(checkBox!.y).toBeCloseTo(tileBox!.y, 1)
+        expect(checkBox!.height).toBeCloseTo(tileBox!.height, 1)
+        expect(nameBox!.x + nameBox!.width).toBeLessThanOrEqual(checkBox!.x)
+    }
+    await named(page, `Select ${fx.archive.name}`).click()
+    await expect(named(page, fx.archive.name)).toHaveAttribute('aria-pressed', 'true')
+})
 
 test.describe('folder selection on touch', () => {
     test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } })

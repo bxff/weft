@@ -1,3 +1,4 @@
+import { applyPaperProView, type PaperProView } from './page-camera'
 /**
  * Binds a tldraw Editor to an OfflineSession. View->engine: store changes
  * project to ink and apply as LocalOps. Engine->view: ViewPatches mutate the
@@ -1565,21 +1566,34 @@ export class StudioController {
     private readonly inkLineSources = new Map<string, Line>()
     private readonly inkImageQuads = new Map<string, readonly number[]>()
 
+    applyPaperProView(view: PaperProView) {
+        applyPaperProView(this.editor, view, window.devicePixelRatio)
+    }
+
     onPaperProInkImported?: () => void
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
-    private paintColors?: { document: OfflineSession['document']; values: Map<Line, number | undefined> }
+    private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }
+
+    hasPageMetadata(meta: PageMeta): boolean {
+        return meta.pages.some(page => page.id === this.opts.pageId)
+    }
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
-    paperProInkScene(): { strokes: NativeStroke[]; foreground?: { rgb: number; zIndex: number } } | undefined {
+    paperProInkScene(withTextPaint = false): {
+        strokes: NativeStroke[]
+        foreground?: { rgb: number; zIndex: number }
+        textZIndex?: number
+    } | undefined {
         if (!this.session || this.disposed) return
         const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
         const document = this.session.document
         if (this.paintColors?.document !== document) {
-            const values = new Map<Line, number | undefined>()
+            const values = new Map<string, number | undefined>()
+            const resolver = new RefResolver(document)
             for (const b of document.blocks) {
-                if (b.type === 'sceneLineItem' && b.line?.color === PenColor.HIGHLIGHT) {
-                    values.set(b.line, readViewerInkArgb(b.extraValueData))
-                }
+                if (b.type !== 'sceneLineItem' || b.line?.color !== PenColor.HIGHLIGHT) continue
+                const ref = resolver.toRef(b.itemId)
+                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
             }
             this.paintColors = { document, values }
         }
@@ -1595,13 +1609,13 @@ export class StudioController {
                 if (shape.meta.rmBrush) return
                 // Blank paragraph and heading records carry native ink anchors even
                 // when the column has no glyphs, list markers or other paint.
-                if (shape.type === 'device-text' && shape.id !== this.editor.getEditingShapeId() &&
+                if (shape.type === 'device-text' &&
                     shape.props.richText.content.every(node => {
                         if (!node || typeof node !== 'object' || !('type' in node)) return false
                         if (node.type !== 'paragraph' && node.type !== 'heading') return false
                         return !('content' in node) || (Array.isArray(node.content) && !node.content.length)
                     })) continue
-                if (shape.type === 'device-text' && !firstInk && shape.id !== this.editor.getEditingShapeId()) {
+                if (shape.type === 'device-text' && !firstInk) {
                     textBelow = true
                     continue
                 }
@@ -1611,7 +1625,7 @@ export class StudioController {
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
-            const argb = this.paintColors.values.get(line)
+            const argb = this.paintColors.values.get(key)
             if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
             let origin = this.nativePaintBounds.get(line)
@@ -1636,6 +1650,12 @@ export class StudioController {
                 placed = origin.placement.line
             }
             strokes.push({ line: placed, argb })
+        }
+        if (withTextPaint) {
+            if (!textBelow) return
+            const text = this.editor.getRenderingShapes().find(shape => shape.id === 'shape:device-text')
+            if (!text) return
+            return { strokes, textZIndex: text.index }
         }
         if (!textBelow || !firstInk) return { strokes }
         // A one-color source-over group can retain its exact coverage above live

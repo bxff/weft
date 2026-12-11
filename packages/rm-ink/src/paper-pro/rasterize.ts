@@ -19,6 +19,8 @@ export type NativeCamera = {
   shaderGrid?: ShaderGrid;
 };
 
+export type NativeRasterRegion = { left: number; top: number; right: number; bottom: number };
+
 export type NativeStroke = { line: Line; argb?: number };
 
 type NativeBrush = "pencil" | "fineliner" | "mechanical-pencil" | "shader" | "grain" | "highlighter";
@@ -35,6 +37,11 @@ const brushForTool: Partial<Record<Pen, NativeBrush>> = {
   [Pen.PAINTBRUSH_2]: "grain",
   [Pen.HIGHLIGHTER_2]: "highlighter",
 };
+
+export function hasPaperProGrain(tool: Pen): boolean {
+  const brush = brushForTool[tool];
+  return brush === "pencil" || brush === "mechanical-pencil" || brush === "grain" || brush === "shader";
+}
 
 export function supportsPaperProInk(tool: Pen, color: PenColor, argb?: number): boolean {
   return brushForTool[tool] !== undefined && lookupViewerColor(tool, color, argb) !== undefined;
@@ -119,10 +126,89 @@ function* layers(
   }
 }
 
+// Paint one layer on the same stored-alpha plane as the compiled brushes.
+export function paintReferenceStroke(stroke: NativeStroke, camera: NativeCamera, backing: Uint8ClampedArray, alpha?: Uint8Array) {
+  return compositePaperProInk(layers([stroke], camera, PAPER_PRO_PERMUTATION), camera, backing, undefined, alpha);
+}
+
 // The opaque presentation buffer is separate from xochitl's stored backing alpha.
 export function rasterizePaperProInk(
   strokes: readonly NativeStroke[],
   camera: NativeCamera,
+  backing?: Uint8ClampedArray,
+  region?: NativeRasterRegion,
+) {
+  return compositePaperProInk(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing, region);
+}
+
+/** Advance one ordered stroke at a time so background rendering can yield to a viewport request. */
+export function progressivePaperProInk(strokes: readonly NativeStroke[], camera: NativeCamera, backing: Uint8ClampedArray) {
+  return compositePasses(layers(strokes, camera, PAPER_PRO_PERMUTATION), camera, backing);
+}
+
+type RetainedLayer = { layer: RasterLayer; bounds: NativeRasterRegion };
+
+// Retain at most one camera's spans in the editor. Span generation can cost
+// more than compositing even a small text change through a dense ink page.
+export function retainPaperProInk(strokes: readonly NativeStroke[], camera: NativeCamera) {
+  const byteBudget = 8 * 1024 * 1024;
+  let retained: RetainedLayer[] | null | undefined;
+
+  function* capture() {
+    let bytes = 0;
+    let next: RetainedLayer[] | null = [];
+    for (const layer of layers(strokes, camera, PAPER_PRO_PERMUTATION)) {
+      if (next) {
+        const bounds = {left:Infinity,top:Infinity,right:-Infinity,bottom:-Infinity};
+        for (const [y, x, alpha] of layer.spans) {
+          bytes += alpha.length * 8 + 64;
+          bounds.left = Math.min(bounds.left, x);
+          bounds.right = Math.max(bounds.right, x + alpha.length);
+          bounds.top = Math.min(bounds.top, y);
+          bounds.bottom = Math.max(bounds.bottom, y + 1);
+        }
+        bytes += 128;
+        if (bytes > byteBudget) next = null;
+        else if (layer.spans.length) next.push({layer,bounds});
+      }
+      yield layer;
+    }
+    retained = next;
+  }
+
+  function* reuse(entries: RetainedLayer[], region?: NativeRasterRegion) {
+    for (const {layer,bounds} of entries) {
+      if (!region || (bounds.left < region.right && bounds.right > region.left &&
+          bounds.top < region.bottom && bounds.bottom > region.top)) yield layer;
+    }
+  }
+
+  return (backing?: Uint8ClampedArray, region?: NativeRasterRegion) => {
+    const source = retained ? reuse(retained, region) :
+      retained === null ? layers(strokes, camera, PAPER_PRO_PERMUTATION) : capture();
+    return compositePaperProInk(source, camera, backing, region);
+  };
+}
+
+function compositePaperProInk(
+  source: Iterable<RasterLayer>,
+  camera: NativeCamera,
+  backing?: Uint8ClampedArray,
+  region?: NativeRasterRegion,
+  storedAlpha?: Uint8Array,
+) {
+  const passes = compositePasses(source, camera, backing, region, storedAlpha);
+  let pass = passes.next();
+  while (!pass.done) pass = passes.next();
+  return pass.value;
+}
+
+function* compositePasses(
+  source: Iterable<RasterLayer>,
+  camera: NativeCamera,
+  backing?: Uint8ClampedArray,
+  region?: NativeRasterRegion,
+  storedAlpha?: Uint8Array,
 ) {
   const { width, height } = camera;
   if (
@@ -148,8 +234,16 @@ export function rasterizePaperProInk(
   ) {
     throw new RangeError("Invalid Paper Pro Shader tile grid");
   }
-  const data = new Uint8ClampedArray(width * height * 4).fill(255);
-  let storedAlpha: Uint8Array | undefined;
+  const {left,top,right,bottom} = region ?? {left:0,top:0,right:width,bottom:height};
+  if (![left,top,right,bottom].every(Number.isInteger) ||
+      left < 0 || top < 0 || right <= left || bottom <= top || bottom > height || right > width) {
+    throw new RangeError("Invalid Paper Pro raster region");
+  }
+  const stride = right - left;
+  const pixels = stride * (bottom - top);
+  if (backing && backing.length !== pixels * 4) throw new RangeError("Invalid Paper Pro raster backing");
+  const data = backing ?? new Uint8ClampedArray(pixels * 4).fill(255);
+
   const divide255Word = (value: number) =>
     (value + ((value + 257) >>> 8)) >>> 8;
   const multiplyChannel = (
@@ -158,13 +252,17 @@ export function rasterizePaperProInk(
     source: number,
     keep: number,
   ) => divide255Word(source * (255 - a + destination) + destination * keep);
-  for (const layer of layers(strokes, camera, PAPER_PRO_PERMUTATION)) {
+  for (const layer of source) {
     if (layer.kind === "copy" && layer.color[3] !== 255 && !storedAlpha) {
-      storedAlpha = new Uint8Array(width * height).fill(255);
+      storedAlpha = new Uint8Array(pixels).fill(255);
     }
-    for (const [y, left, alpha] of layer.spans) {
-      let i = (y * width + left) * 4;
-      for (const coverage of alpha) {
+    for (const [y, start, alpha] of layer.spans) {
+      if (y < top || y >= bottom) continue;
+      const drawLeft = Math.max(left, start);
+      const drawRight = Math.min(right, start + alpha.length);
+      let i = ((y - top) * stride + drawLeft - left) * 4;
+      for (let x = drawLeft; x < drawRight; x++) {
+        const coverage = alpha[x - start]!;
         if (coverage === 0) {
           i += 4;
           continue;
@@ -256,6 +354,7 @@ export function rasterizePaperProInk(
         i += 4;
       }
     }
+    yield;
   }
   return data;
 }

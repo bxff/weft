@@ -186,7 +186,8 @@ test('settings: show actual PDF and EPUB availability separately from exclusion'
     ].map(([id, type, parent]) => ({ id, name: id, type, parent, lastModified: 1, pages: [] }))
     expect((await put('/api/documents', JSON.stringify({ documents }))).ok).toBeTruthy()
     for (const id of ['present', 'book', 'skip', 'inside']) {
-        expect((await put(`/api/documents/${id}/file`, new Uint8Array([1, 2, 3]))).ok).toBeTruthy()
+        const bytes = id === 'book' ? new Uint8Array(1536) : id === 'skip' ? new Uint8Array(1024 ** 2) : new Uint8Array([1, 2, 3])
+        expect((await put(`/api/documents/${id}/file`, bytes)).ok).toBeTruthy()
     }
     expect((await put('/api/sync-exclusions', JSON.stringify({ docs: ['skip'] }))).ok).toBeTruthy()
 
@@ -197,6 +198,10 @@ test('settings: show actual PDF and EPUB availability separately from exclusion'
     await expect(storage.getByTestId('residency-chip-present')).toHaveText('PDF available')
     await expect(storage.getByTestId('residency-chip-missing')).toHaveText('PDF unavailable')
     await expect(storage.getByTestId('residency-chip-book')).toHaveText('Preview available')
+    const row = (id: string) => storage.locator('label').filter({ has: page.getByTestId(`sync-toggle-${id}`) })
+    await expect(row('present').getByText('3 B', { exact: true })).toBeVisible()
+    await expect(row('book').getByText('1.5 KB', { exact: true })).toBeVisible()
+    await expect(row('skip').getByText('1.0 MB', { exact: true })).toBeVisible()
     await expect(storage.getByTestId('residency-chip-skip')).toHaveText('PDF available')
     await expect(storage.getByTestId('source-exclusion-skip')).toHaveText('Excluded from sync')
     await storage.getByTestId('sync-expand-folder').click()
@@ -283,9 +288,17 @@ test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     await expect(page.getByTestId('sync-status')).toHaveText('synced', {
         timeout: 30_000,
     })
-    await expect
-        .poll(async () => page.locator('.tl-shape').count(), { timeout: 30_000 })
-        .toBeGreaterThan(50) // ink came from the cloud store fixture
+    // Dense pages keep every imported stroke in the editor and paint on one canvas.
+    await expect.poll(() => page.evaluate(() => {
+        const editor = (window as unknown as { __weftEditor?: import('tldraw').Editor }).__weftEditor
+        return editor?.getCurrentPageShapes().filter(shape => shape.type === 'draw' && shape.meta.rmPointData).length ?? 0
+    })).toBeGreaterThan(50)
+    const ink = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+    await expect(ink).toBeVisible()
+    expect(await ink.evaluate((canvas: HTMLCanvasElement) => {
+        const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
+        return pixels.some((alpha, i) => i % 4 === 3 && alpha > 0 && pixels[i - 3]! < 240)
+    })).toBe(true)
 
     await page.keyboard.press('d')
     const canvas = page.locator('.tl-canvas')
@@ -327,6 +340,7 @@ test('API key management UI: create, copy-once, list, revoke', async ({ page }) 
     page.on('dialog', (d) => void d.accept())
     await enterCloudMode(page, 'keymgmt-user')
     await page.goto('/settings/keys')
+    await expect(page.getByRole('link', { name: 'API reference' })).toHaveAttribute('href', '/docs/api')
 
     await page.getByTestId('key-label').fill('my calendar app')
     await page.getByTestId('key-create').click()
