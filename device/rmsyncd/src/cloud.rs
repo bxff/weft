@@ -1550,6 +1550,7 @@ async fn push_native_page(
                 return false;
             }
             let merged = ack.merged.unwrap_or(false);
+            let stock_page_is_exact = !merged && canonical == Some(local_rev.as_str());
             let stock_bundle = if cloud.partial_inventory {
                 let Some(names) = ack.observed_assets.as_ref() else { return false };
                 if names.is_empty() {
@@ -1579,7 +1580,13 @@ async fn push_native_page(
             }
             cloud.pushed.insert(key.clone(), local_rev.clone());
             eprintln!("cloud: pushed {doc}/{page}");
-            push_assets(state, client, config, cloud, doc, page).await;
+            let stock_assets = cloud.partial_inventory.then(|| {
+                // On a merged reply the observed names describe the upload,
+                // which can differ from the names on the installed page.
+                stock_bundle.as_ref().filter(|_| stock_page_is_exact)
+                    .map_or(&[][..], |bundle| bundle.assets.as_slice())
+            });
+            push_page_assets(state, client, config, cloud, doc, page, stock_assets).await;
             if !stock_observation_approved(cloud) {
                 return false;
             }
@@ -2070,8 +2077,7 @@ async fn finish_stock_install(state: &AppState, cloud: &mut CloudState, state_pa
     true
 }
 
-/// Image pages carry sibling asset files (E26: <doc>/<page>/<file>): the
-/// page bytes reference them by filename, so they travel WITH the page.
+/// Reconcile files written by the editor using its ordinary directory scan.
 async fn push_assets(
     state: &AppState,
     client: &reqwest::Client,
@@ -2080,6 +2086,23 @@ async fn push_assets(
     doc: &str,
     page: &str,
 ) {
+    push_page_assets(state, client, config, cloud, doc, page, None).await;
+}
+
+/// A stock directory can also hold images used only by a conflict sibling.
+/// Only a canonical page acknowledgment and its frozen files permit stock PUTs.
+async fn push_page_assets(
+    state: &AppState,
+    client: &reqwest::Client,
+    config: &CloudConfig,
+    cloud: &mut CloudState,
+    doc: &str,
+    page: &str,
+    stock_assets: Option<&[(String, String)]>,
+) {
+    if cloud.partial_inventory != stock_assets.is_some() || stock_assets.is_some_and(|assets| assets.is_empty()) {
+        return;
+    }
     if stock_install_pending(cloud) || cloud.sync_window.holds(doc) {
         return;
     }
@@ -2101,6 +2124,13 @@ async fn push_assets(
         if !crate::store::valid_asset_filename(name) {
             continue;
         }
+        let stock_digest = match stock_assets {
+            Some(assets) => match assets.iter().find(|(file, _)| file == name) {
+                Some((_, digest)) => Some(digest.as_str()),
+                None => continue,
+            },
+            None => None,
+        };
         // Skip confirmed bytes, even when a harmless metadata change means
         // the local file generation needs rechecking. Failed uploads retry.
         let key = format!("{doc}/{page}/{name}");
@@ -2141,10 +2171,19 @@ async fn push_assets(
             continue;
         }
         let digest = crate::store::sha256_hex(&bytes);
+        if stock_digest.is_some_and(|captured| captured != digest) {
+            continue;
+        }
         if confirmed.as_ref() == Some(&digest) {
             if let Some(stamp) = stamp {
                 cloud.asset_file_stamps.insert(key, stamp);
             }
+            continue;
+        }
+        if stock_digest.is_some() && confirmed.is_some() {
+            // The ACK proves a reference to this name, not permission to
+            // replace an existing image placement. The stock bundle retains
+            // the alternative when the relay already owns a different file.
             continue;
         }
         if cloud.asset_install_intents.as_ref().is_some_and(|intents| {
@@ -2243,7 +2282,11 @@ async fn retry_asset_uploads(
     let excluded = expand_exclusions(&docs, &cloud.exclusions.iter().cloned().collect());
     for doc in docs.iter().filter(|doc| !excluded.contains(&doc.id)) {
         for page in doc.pages.iter().filter(|page| pages.contains(&format!("{}/{}", doc.id, page.id))) {
-            push_assets(state, client, config, cloud, &doc.id, &page.id).await;
+            if cloud.partial_inventory {
+                push_native_page(state, client, config, cloud, &doc.id, &page.id, true).await;
+            } else {
+                push_assets(state, client, config, cloud, &doc.id, &page.id).await;
+            }
         }
     }
 }
@@ -5340,6 +5383,116 @@ mod tests {
             (format!("{STAMP_DOC}.metadata.remote"), alternate_metadata.as_slice())] {
             assert!(captures.iter().any(|capture| std::fs::read(capture.join(&name)).ok().as_deref() == Some(expected)));
         }
+        server.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stock_capture_delivers_sidecar_only_images_through_the_scene_bundle() {
+        use axum::{body::Bytes, extract::Path as RoutePath, http::{HeaderMap, StatusCode}, response::IntoResponse,
+            routing::{get, head, put}, Json, Router};
+
+        const CANONICAL: &[u8] = b"canonical stock page";
+        const CONFLICT: &[u8] = b"stock conflict sibling";
+        let (dir, store) = stamped_store();
+        let page = store.page_path(STAMP_DOC, STAMP_PAGE);
+        std::fs::create_dir(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, CANONICAL).unwrap();
+        std::fs::write(page.with_extension("rm.remote"), CONFLICT).unwrap();
+        let canonical_image = b"canonical image";
+        let sidecar_image = b"image belonging only to conflict sibling";
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "canonical.png", canonical_image).unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "sidecar.png", sidecar_image).unwrap();
+        store.write_asset(STAMP_DOC, STAMP_PAGE, "hosted.png", b"different stock bytes").unwrap();
+        let state = AppState {
+            store, dbus: None, events: tokio::sync::broadcast::channel(8).0,
+            firmware: String::new(), model: String::new(), templates_dir: PathBuf::new(),
+        };
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scene_writes = writes.clone();
+        let asset_writes = writes.clone();
+
+        let router = Router::new()
+            .route("/api/sync-exclusions", get(|| async { Json(serde_json::json!({ "docs": [] })) }))
+            .route("/api/documents", head(|| async { (StatusCode::NO_CONTENT, [(INVENTORY_REVISION, "0")]) })
+                .patch(|| async { (StatusCode::OK, [(INVENTORY_REVISION, STAMP_DOC)]) }))
+            .route("/api/documents/{doc}/pages/{page}/rm-observed", put(|body: Bytes| async move {
+                assert_eq!(body.as_ref(), CANONICAL);
+                let digest = crate::store::sha256_hex(&body);
+                ([(NATIVE_SYNC_PROOF, "1"), (NATIVE_HISTORY, "1")], Json(serde_json::json!({
+                    "revision": digest, "nativeSha256": digest, "observedAssets": ["canonical.png", "hosted.png"],
+                })))
+            }))
+            .route("/api/documents/{doc}/pages/{page}/assets/{name}/replace", put(
+                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>, headers: HeaderMap, body: Bytes| {
+                    let asset_writes = asset_writes.clone();
+                    async move {
+                        assert_eq!(headers.get("if-none-match").and_then(|value| value.to_str().ok()), Some("*"));
+                        asset_writes.lock().unwrap().push(name);
+                        let etag = format!("{0}{1}{0}", '"', crate::store::sha256_hex(&body));
+                        (StatusCode::OK, [("etag", etag)])
+                    }
+                }))
+            .route("/api/documents/{doc}/pages/{page}/assets/{name}", get(
+                move |RoutePath((_, _, name)): RoutePath<(String, String, String)>| async move {
+                    let bytes: &[u8] = match name.as_str() {
+                        "canonical.png" => canonical_image,
+                        "sidecar.png" => sidecar_image,
+                        "hosted.png" => b"relay-owned bytes",
+                        _ => unreachable!("unexpected asset {name}"),
+                    };
+                    (StatusCode::OK, [("etag", format!("{0}{1}{0}", '"', crate::store::sha256_hex(bytes)))])
+                }))
+            .route("/api/documents/{doc}/pages/{page}/rm-scene", put(|headers: HeaderMap, body: Bytes| async move {
+                assert_eq!(body.as_ref(), CONFLICT);
+                let id = headers["x-weft-stock-capture-id"].clone();
+                (StatusCode::UNPROCESSABLE_ENTITY, [("x-weft-stock-capture-id", id)],
+                    Json(serde_json::json!({ "recoveryAssets": ["sidecar.png"] }))).into_response()
+            }))
+            .route("/api/documents/{doc}/pages/{page}/rm-scene-bundle", put(
+                move |headers: HeaderMap, Json(bundle): Json<serde_json::Value>| {
+                    let scene_writes = scene_writes.clone();
+                    async move {
+                        assert_eq!(bundle["pages"][0]["assets"][0]["name"], "sidecar.png");
+                        assert_eq!(bundle["pages"][0]["assets"][0]["sha256"], crate::store::sha256_hex(sidecar_image));
+                        assert_eq!(bundle["pages"][0]["nativeSha256"], crate::store::sha256_hex(CONFLICT));
+                        scene_writes.lock().unwrap().push("scene-bundle".to_owned());
+                        let id = headers["x-weft-stock-capture-id"].to_str().unwrap().to_owned();
+                        ([(NATIVE_SYNC_PROOF, "1".to_owned()), ("x-weft-stock-capture-id", id)], Json(serde_json::json!({
+                            "revision": "ops:1+1", "nativeSha256": crate::store::sha256_hex(b"merged page"),
+                            "merged": true, "observedAssets": ["sidecar.png"],
+                        })))
+                    }
+                }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = CloudConfig { url: format!("http://{}", listener.local_addr().unwrap()), token: "device".into() };
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let journal = dir.path().join("journal.json");
+        let state_path = dir.path().join("state.json");
+        let mut cloud = CloudState {
+            partial_inventory: true,
+            stock_recovery_dir: Some(dir.path().join("stock-recovery")),
+            stock_observations: Some(ObservationJournal::open(journal, "paired".into()).unwrap()),
+            ..CloudState::default()
+        };
+        let key = format!("{STAMP_DOC}/{STAMP_PAGE}");
+        let base = crate::store::sha256_hex(CANONICAL);
+        cloud.remember_native(&key, base.clone(), Some(base.clone()));
+        cloud.pushed.insert(key.clone(), base);
+        cloud.asset_digests.insert(format!("{key}/hosted.png"), crate::store::sha256_hex(b"relay-owned bytes"));
+        let online = std::sync::atomic::AtomicU64::new(0);
+        assert!(capture_stock_generation(
+            &state, &client, &config, &mut cloud, &state_path, &online, &mut HashMap::new(),
+        ).await);
+        assert_eq!(*writes.lock().unwrap(), ["canonical.png", "scene-bundle"]);
+        // The periodic and outstanding-intent paths must keep the same bound,
+        // even after the canonical write has already been recorded in state.
+        push_assets(&state, &client, &config, &mut cloud, STAMP_DOC, STAMP_PAGE).await;
+        cloud.asset_upload_wakes.insert(key);
+        retry_asset_uploads(&state, &client, &config, &mut cloud).await;
+        assert_eq!(*writes.lock().unwrap(), ["canonical.png", "scene-bundle"]);
+        assert!(cloud.stock_siblings_pending.is_empty());
         server.abort();
     }
 
