@@ -1021,7 +1021,6 @@
                             <button
                                 class="wf-library-folder bulk-folder"
                                 id={`library-folder-${folder.id}`}
-                                title={folder.name}
                                 data-drop-target={dropTarget === folder.id}
                                 data-bulk-selected={selecting && selected.includes(folder.id)}
                                 aria-pressed={selecting ? selected.includes(folder.id) : undefined}
@@ -1047,7 +1046,13 @@
                                 }}
                             >
                                 <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
-                                <span class="wf-library-folder-name">{folder.name}</span>
+                                <span
+                                    class="wf-library-folder-name"
+                                    onpointerenter={event => {
+                                        const name = event.currentTarget
+                                        name.title = name.scrollHeight > name.clientHeight ? folder.name : ''
+                                    }}
+                                >{folder.name}</span>
                                 {#if selecting}
                                     <span class="bulk-check bulk-folder-check" data-checked={selected.includes(folder.id)} aria-hidden="true">
                                         {#if selected.includes(folder.id)}<Check size={14} strokeWidth={2.5} />{/if}
@@ -1374,7 +1379,7 @@
     .bulk-primary { background: var(--library-control); }
     .bulk-feedback { margin-bottom: 1rem; font-size: 0.875rem; color: var(--library-muted); }
     .bulk-feedback[role='alert'] { color: #8c321e; }
-    .bulk-folder-wrap { position: relative; min-width: 0; }
+    .bulk-folder-wrap { position: relative; display: grid; min-width: 0; }
     .bulk-folder { width: 100%; -webkit-touch-callout: none; }
     .bulk-folder-entry {
         position: absolute;
@@ -1384,7 +1389,6 @@
         width: 2.5rem;
         place-items: center;
         border-radius: 8px;
-        background: var(--library-control);
         color: #30342e;
         opacity: 0;
         pointer-events: none;
@@ -1396,9 +1400,11 @@
         outline-offset: -2px;
         pointer-events: auto;
     }
+    .bulk-folder-wrap:has(.bulk-folder-entry:focus-visible) .bulk-folder { padding-inline-end: 2.75rem; }
     @media (hover: hover) {
+        .bulk-folder-wrap:has(.bulk-folder-entry) .bulk-folder { padding-inline-end: 2.75rem; }
         .bulk-folder-wrap:is(:hover, :focus-within) .bulk-folder-entry { opacity: 1; pointer-events: auto; }
-        .bulk-folder-entry:hover { background: var(--library-selection); }
+        .bulk-folder-wrap:has(.bulk-folder-entry:hover) .bulk-folder { background: var(--library-selection); }
     }
     .bulk-card-select { position: absolute; inset: 0; z-index: 1; width: 100%; border-radius: 8px; cursor: pointer; }
     .bulk-card-select:focus-visible, .bulk-action:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
