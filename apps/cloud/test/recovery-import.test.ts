@@ -142,6 +142,9 @@ test("stock conflict recovery restores the submitted image without replacing the
     const { currentNative: _incoming, ...captured } = raw!;
     const native = Buffer.from(captured.nativeBase64, "base64");
     const current = cloud.store.putPage(user, doc, pageId, "", native, "tablet");
+    cloud.store.putDocuments(user, JSON.stringify({ documents: [
+      { id: doc, name: "Scratch", type: "notebook", parent: "", pages: [{ id: pageId, template: "Blank" }] },
+    ] }));
     cloud.store.putAsset(user, doc, pageId, filename, replacementImage);
     const fork = RmDocument.parse(native);
     fork.blocks.splice(fork.blocks.findIndex(block => block.type === "sceneLineItem"), 1);
@@ -182,6 +185,18 @@ test("stock conflict recovery restores the submitted image without replacing the
     const download = await fetch(draftUrl, { headers: owner });
     expect(download.headers.get("content-disposition")).toContain(".weft-recovery.json");
     expect(Buffer.from(await download.arrayBuffer())).toEqual(Buffer.from(draft.bytes));
+    const reviewed = await fetch(draftUrl + "/current", { headers: owner });
+    const combined = await fetch(draftUrl + "/combine", {
+      method: "POST", headers: { ...owner, "if-match": reviewed.headers.get("etag")! },
+    });
+    expect(combined.status).toBe(201);
+    const combinedCopy = await combined.json();
+    expect(combinedCopy.pages).toBe(2);
+    const [first, second] = JSON.parse(cloud.store.getDocuments(user)).documents
+      .find((document: { id: string }) => document.id === combinedCopy.id).pages;
+    expect(cloud.store.getAsset(user, combinedCopy.id, first.id, filename)).toEqual(replacementImage);
+    expect(cloud.store.getAsset(user, combinedCopy.id, second.id, filename)).toEqual(checkpointImage);
+    expect(cloud.store.getPage(user, doc, pageId)?.bytes).toEqual(new Uint8Array(native));
     const restore = (headers: Record<string, string>) => fetch(draftUrl + "/restore", { method: "POST", headers });
     expect((await restore({ authorization: "Bearer dev:other-user" })).status).toBe(404);
     expect((await restore(headers)).status).toBe(403);
@@ -197,6 +212,59 @@ test("stock conflict recovery restores the submitted image without replacing the
     cloud.stop();
     if (previous === undefined) delete process.env.CLOUD_DEV_USER;
     else process.env.CLOUD_DEV_USER = previous;
+  }
+});
+
+test("combining compatible drafts copies both strokes to one page and checks the current revision", async () => {
+  const cloud = startCloud({ port: 0, db: ":memory:" });
+  try {
+    const user = "combine-owner";
+    const token = cloud.store.mintDeviceToken(user, "stock");
+    const live = RmDocument.empty(author);
+    live.appendLine(line(100), { authorUuid: author });
+    const native = live.serialize();
+    const saved = RmDocument.empty(author);
+    saved.appendLine(line(200), { authorUuid: notebookId });
+    cloud.store.putDocuments(user, JSON.stringify({ documents: [
+      { id: notebookId, name: "Scratch", type: "notebook", parent: "", pages: [{ id: pageId, template: "Blank" }] },
+    ] }));
+    cloud.store.putPage(user, notebookId, pageId, "", native, "tablet");
+    const draft = cloud.store.retainStockObservation(user, notebookId, pageId, digest(native), { rm: saved.serialize() }, () => {});
+    const url = `http://127.0.0.1:${cloud.port}/api/snapshot-recovery/${draft}/combine`;
+    // The dev account session exercises the same account-scoped route as the browser.
+    const priorDev = process.env.CLOUD_DEV_USER;
+    process.env.CLOUD_DEV_USER = "1";
+    try {
+      const owner = { authorization: `Bearer dev:${user}` };
+      const reviewed = () => fetch(url.replace(/combine$/, "current"), { headers: owner });
+      const post = (etag: string, headers: Record<string, string> = owner) =>
+        fetch(url, { method: "POST", headers: { ...headers, "if-match": etag } });
+      const old = await reviewed();
+      expect(old.status).toBe(200);
+      const oldTag = old.headers.get("etag")!;
+      expect((await post(oldTag, { "x-device-token": token })).status).toBe(403);
+      cloud.store.putOverlay(user, notebookId, pageId, JSON.stringify(overlay));
+      expect((await post(oldTag)).status).toBe(409);
+      cloud.store.putOverlay(user, notebookId, pageId, JSON.stringify({ shapes: [] }));
+      const etag = (await reviewed()).headers.get("etag")!;
+      const result = await post(etag);
+      expect(result.status).toBe(201);
+      const copy = await result.json();
+      expect(copy.pages).toBe(1);
+      const [page] = JSON.parse(cloud.store.getDocuments(user)).documents
+        .find((document: { id: string }) => document.id === copy.id).pages;
+      const merged = RmDocument.parse(cloud.store.getPage(user, copy.id, page.id)!.bytes);
+      expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === "line" ? [item.points[0]!.x] : []).sort())
+        .toEqual([100, 200]);
+      cloud.store.putOverlay(user, notebookId, pageId, JSON.stringify(overlay));
+      expect(await (await post(etag)).json()).toEqual(copy);
+      expect(cloud.store.getPage(user, notebookId, pageId)?.bytes).toEqual(native);
+    } finally {
+      if (priorDev === undefined) delete process.env.CLOUD_DEV_USER;
+      else process.env.CLOUD_DEV_USER = priorDev;
+    }
+  } finally {
+    cloud.stop();
   }
 });
 

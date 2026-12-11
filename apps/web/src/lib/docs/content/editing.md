@@ -17,7 +17,7 @@ Open **History** and select the version you want. Restoring it adds a new entry 
 
 ## Recover a reMarkable edit
 
-Open **Cloud sync** on the affected page. If there’s a [saved draft](/docs/paired-sync#when-edits-conflict), choose **Compare handwriting** for an ink preview where available. Choose **Download relay draft** to save the full copy. For a notebook copy, **Restore as notebook** saves a separate notebook in **My files**.
+Open **Cloud sync** on the affected page and choose **Review saved drafts**. Select a draft to [compare the two versions](/docs/paired-sync#when-edits-conflict), or choose **Download** to save the full copy. **Combine** saves a new notebook. It combines compatible ink on one page, or saves the two versions on separate pages.
 
 ## Download your notes
 

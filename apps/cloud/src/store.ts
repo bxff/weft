@@ -3580,8 +3580,8 @@ export class CloudStore {
   }
 
   readLegacySnapshotRecovery(user: string, id: string) {
-    const draft = this.db.query<{ sha256: string; bytes: Uint8Array; reason: RetainedSnapshotReason }, [string, string]>(`
-      SELECT sha256, bytes, reason FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
+    const draft = this.db.query<{ doc: string; page: string; sha256: string; bytes: Uint8Array; reason: RetainedSnapshotReason }, [string, string]>(`
+      SELECT doc, page, sha256, bytes, reason FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?
     `).get(user, id);
     if (draft && sha256hex(draft.bytes) !== draft.sha256) {
       throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));

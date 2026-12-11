@@ -27,14 +27,15 @@ export function relaySnapshotRecovery(scope: GuardedPageScope, doc: string, page
     const current = () => !!owner && !signal.aborted && window.location.pathname === pathname &&
         guardedPageScope()?.key === scope.key && libraryViewScope() === owner
 
-    async function request<T>(path: string, method: 'GET' | 'DELETE' | 'POST', parse: (response: Response) => Promise<T>): Promise<T | null> {
+    async function request<T>(path: string, method: 'GET' | 'DELETE' | 'POST', parse: (response: Response) => Promise<T>,
+        ifMatch?: string): Promise<T | null> {
         if (!current()) return null
         const bearer = await guardedBearer(scope)
         if (!current()) return null
         if (!bearer || libraryViewScope(bearer) !== owner) throw new Error('Snapshot recovery requires a current account session')
         const response = await fetch(`${scope.relay}${path}`, {
             method, signal, redirect: 'error', cache: 'no-store', credentials: 'omit',
-            headers: { authorization: `Bearer ${bearer}` },
+            headers: { authorization: `Bearer ${bearer}`, ...(ifMatch && { 'if-match': `"${ifMatch}"` }) },
         })
         if (!current() || libraryViewScope(bearer) !== owner) return null
         const result = await parse(response)
@@ -73,6 +74,14 @@ export function relaySnapshotRecovery(scope: GuardedPageScope, doc: string, page
                 return bytes
             })
         },
+        readCurrent(draft: RelaySnapshotDraft) {
+            if (!idPattern.test(draft.id)) throw new Error('Invalid saved draft')
+            return request(`${route}/${draft.id}/current`, 'GET', async response => {
+                const etag = /^"([a-f0-9]{64})"$/.exec(response.headers.get('etag') ?? '')?.[1]
+                if (!response.ok || !etag) return null
+                return { etag, bytes: new Uint8Array(await response.arrayBuffer()) }
+            })
+        },
         restore(draft: RelaySnapshotDraft) {
             if (draft.reason !== 'stock-notebook' || !idPattern.test(draft.id)) throw new Error('Invalid recovery notebook')
             return request(`${route}/${draft.id}/restore`, 'POST', async response => {
@@ -81,6 +90,17 @@ export function relaySnapshotRecovery(scope: GuardedPageScope, doc: string, page
                 if (typeof body.id !== 'string' || !idPattern.test(body.id)) throw new Error('Invalid restored notebook ID')
                 return body.id
             })
+        },
+        combine(draft: RelaySnapshotDraft, current: string) {
+            if (!idPattern.test(draft.id)) throw new Error('Invalid saved draft')
+            return request(`${route}/${draft.id}/combine`, 'POST', async response => {
+                const body = await response.json() as { id?: unknown; pages?: unknown; error?: unknown } | null
+                if (!response.ok) throw new Error(typeof body?.error === 'string' ? body.error : 'Couldn’t combine these versions.')
+                if (typeof body?.id !== 'string' || !idPattern.test(body.id) || typeof body.pages !== 'number') {
+                    throw new Error('Invalid combined notebook')
+                }
+                return { id: body.id, pages: body.pages }
+            }, current)
         },
         remove(draft: RelaySnapshotDraft) {
             if (!idPattern.test(draft.id)) throw new Error('Invalid snapshot recovery ID')

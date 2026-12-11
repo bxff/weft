@@ -41,6 +41,7 @@ import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } fr
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
 import { createBillingPreview, type BillingProvider } from "./billing-preview";
 import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, type RecoveryImport } from "./recovery-import";
+import { combineRecoveryDraft } from "./recovery-combine";
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
@@ -456,7 +457,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const CORS = {
     "access-control-allow-origin": "*",
     "access-control-allow-headers":
-      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence, x-weft-inventory-base",
+      "authorization, content-type, x-base-revision, x-client-id, x-device-token, x-api-key, range, if-match, if-none-match, x-if-snapshot-seq-gt, x-weft-recovery, x-weft-native-sha256, x-snapshot-publication-id, x-snapshot-base-seq, x-op-batch-id, x-weft-save-epoch, x-weft-snapshot-authority, x-weft-publication-id, x-weft-publication-base, x-weft-publication-asset-sha256, x-weft-native-text-convergence, x-weft-inventory-base",
     "access-control-allow-methods": "GET, HEAD, PUT, POST, PATCH, DELETE, OPTIONS",
     // headers pdf.js + client caches read cross-origin (Range, revalidation etags)
     "access-control-expose-headers":
@@ -2529,8 +2530,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
       }
 
-      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+)(\/restore)?)?$/.exec(path);
-      if (snapshotRecovery && (snapshotRecovery[2] ? req.method === "POST"
+      const snapshotRecovery = /^\/api\/snapshot-recovery(?:\/([^/]+)(?:\/(restore|combine|current))?)?$/.exec(path);
+      if (snapshotRecovery && (snapshotRecovery[2] === "current" ? req.method === "GET" : snapshotRecovery[2] ? req.method === "POST"
         : req.method === "GET" || (req.method === "DELETE" && snapshotRecovery[1]))) {
         const headers = { "cache-control": "private, no-store" };
         if (auth.via === "device" || auth.via === "apikey") return json({ error: "Account session required" }, 403, headers);
@@ -2544,7 +2545,33 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           }
           const draft = isAuthority(id) ? store.readLegacySnapshotRecovery(user, id) : null;
           if (!draft) return json({ error: "not found" }, 404, headers);
-          if (snapshotRecovery[2]) {
+          if (snapshotRecovery[2] === "current") {
+            const current = store.readRecoveryPage(user, draft.doc, draft.page, null, null);
+            if (!current?.body?.nativeBase64) return json({ error: "page not found" }, 404, headers);
+            if (Buffer.byteLength(current.body.nativeBase64, "base64") > 8 * 1024 * 1024) {
+              return json({ error: "Page is too large to preview." }, 413, headers);
+            }
+            return new Response(Buffer.from(current.body.nativeBase64, "base64"), { headers: {
+              ...CORS, ...headers, "content-type": "application/octet-stream", etag: current.etag,
+            } });
+          }
+          if (snapshotRecovery[2] === "combine") {
+            const expected = /^"([a-f0-9]{64})"$/.exec(req.headers.get("if-match") ?? "")?.[1];
+            if (!expected) return json({ error: "Open the current page before combining this draft." }, 428, headers);
+            try {
+              const combined = combineRecoveryDraft(store, user, id, draft, `"${expected}"`, (parent, bytes) => {
+                const blocked = storageGuard(user, bytes, parent);
+                if (blocked) throw blocked;
+              });
+              if (combined.created) emit(user, { type: "doc.list.changed" });
+              return json({ id: combined.id, pages: combined.pages }, combined.created ? 201 : 200, headers);
+            } catch (error) {
+              if (error instanceof Response) return error;
+              if (error instanceof ImportError) return json({ error: error.message }, error.status, headers);
+              throw error;
+            }
+          }
+          if (snapshotRecovery[2] === "restore") {
             if (draft.reason !== "stock-notebook") return json({ error: "not found" }, 404, headers);
             try {
               const { notebook, pages } = parseRecoveryImport(JSON.parse(new TextDecoder().decode(draft.bytes)));

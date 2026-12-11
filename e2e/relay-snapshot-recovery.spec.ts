@@ -39,6 +39,12 @@ function replyDrafts(route: Route, doc: string, page: string) {
     } })
 }
 
+async function review(page: Page) {
+    await page.getByTestId('sync-toggle').click()
+    await page.getByRole('button', { name: 'Review saved drafts' }).click()
+    return page.getByRole('dialog', { name: 'Saved drafts' })
+}
+
 test('relay drafts are read on demand, downloaded exactly, and removed only after confirmation', async ({ page, baseURL }) => {
     let lists = 0, removes = 0
     page.on('request', request => {
@@ -56,30 +62,27 @@ test('relay drafts are read on demand, downloaded exactly, and removed only afte
         return route.fulfill({ status: 200, body: bytes, headers: { etag: `"${sha256}"` } })
     })
     expect(lists).toBe(0)
-    await page.getByTestId('sync-toggle').click()
-    const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
-    await panel.getByRole('button', { name: 'Compare handwriting' }).click()
+    const panel = await review(page)
     await expect(panel.getByRole('img', { name: 'Handwriting on the current page' })).toBeVisible()
     await expect(panel.getByRole('img', { name: 'Handwriting in the saved draft' })).toBeVisible()
     await expect.poll(() => panel.getByRole('img').evaluateAll(images => new Set(images
         .map(image => image as HTMLImageElement)
         .filter(image => image.naturalWidth > 0).map(image => image.src)).size)).toBe(2)
-    await panel.getByRole('button', { name: 'Close comparison' }).click()
     const download = page.waitForEvent('download')
-    await panel.getByRole('button', { name: 'Download relay draft' }).click()
+    await panel.getByRole('button', { name: 'Download', exact: true }).click()
     const file = await download
     expect(file.suggestedFilename()).toBe(`${sheet}-${id}.weft-snapshot`)
     expect(await readFile((await file.path())!)).toEqual(bytes)
     expect(lists).toBe(1)
 
-    const remove = panel.getByRole('button', { name: 'Remove relay draft' })
+    const remove = panel.getByRole('button', { name: 'Remove draft', exact: true })
     await remove.click()
     await panel.getByRole('button', { name: 'Cancel' }).click()
     expect(removes).toBe(0)
     await expect(remove).toBeVisible()
     await remove.click()
     await panel.getByRole('button', { name: 'Confirm removal' }).click()
-    await expect(panel).toHaveCount(0)
+    await expect(panel).toContainText('No saved drafts')
     expect(removes).toBe(1)
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
 })
@@ -90,7 +93,7 @@ test('a relay without recovery leaves a healthy sync panel usable', async ({ pag
     const list = page.waitForResponse(response => new URL(response.url()).pathname === '/api/snapshot-recovery')
     await page.getByTestId('sync-toggle').click()
     await list
-    await expect(page.getByRole('region', { name: 'Relay snapshot drafts' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Review saved drafts' })).toHaveCount(0)
     await expect(page.getByTestId('sync-panel')).toContainText('This browser has no edits waiting to upload.')
 })
 
@@ -105,9 +108,8 @@ test('changing accounts during removal confirmation sends no delete', async ({ p
     const otherTab = await context.newPage()
     try {
         await otherTab.goto('/')
-        await page.getByTestId('sync-toggle').click()
-        const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
-        await panel.getByRole('button', { name: 'Remove relay draft' }).click()
+        const panel = await review(page)
+        await panel.getByRole('button', { name: 'Remove draft', exact: true }).click()
         await expect(panel.getByRole('button', { name: 'Confirm removal' })).toBeVisible()
         await otherTab.evaluate(() => localStorage.setItem('weft-dev-user', 'other-fixture-account'))
         await expect(panel).toHaveCount(0)
@@ -122,9 +124,14 @@ for (const change of ['account', 'relay', 'page'] as const) test(`changing the $
     const started = new Promise<void>(resolve => { begin = resolve })
     const blocked = new Promise<void>(resolve => { release = resolve })
     const requestFinished = new Promise<void>(resolve => { finished = resolve })
+    let preview = true
     await page.route(`${recovery}/${id}`, async route => {
         expect(route.request().headers().authorization).toBe('Bearer dev:e2e')
         expect(new URL(route.request().url()).origin).toBe(new URL(baseURL!).origin)
+        if (preview) {
+            preview = false
+            return route.fulfill({ status: 200, body: bytes, headers: { etag: `"${sha256}"` } })
+        }
         begin()
         await blocked
         try { await route.fulfill({ status: 200, body: bytes, headers: { etag: `"${sha256}"` } }) }
@@ -133,9 +140,9 @@ for (const change of ['account', 'relay', 'page'] as const) test(`changing the $
     })
     let downloads = 0
     page.on('download', () => { downloads++ })
-    await page.getByTestId('sync-toggle').click()
-    const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
-    await panel.getByRole('button', { name: 'Download relay draft' }).click()
+    const panel = await review(page)
+    await expect(panel.getByRole('img', { name: 'Handwriting in the saved draft' })).toBeVisible()
+    await panel.getByRole('button', { name: 'Download', exact: true }).click()
     try {
         await started
         if (change === 'page') await page.goto(`/app/${doc}/${crypto.randomUUID()}`)

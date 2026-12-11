@@ -1398,7 +1398,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             </span>
         )}
         {syncOpen && !conflictDraft && (
-            <div data-testid="sync-panel" className="wf-panel wf-sync-panel">
+            <div data-testid="sync-panel" className="wf-panel">
                 <div className="wf-panel-head">Cloud sync</div>
                 <div className="wf-panel-body" style={panelProse}>
                     {tabletStale && <p>A tablet has not checked in for over a minute.</p>}

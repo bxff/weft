@@ -17,7 +17,7 @@ When a merge is unsafe, Weft keeps its current page and retains the incoming ver
 
 The reMarkable sync process can also leave its own conflict copies. Weft archives copies still present at the end of a sync batch before the next batch can replace them.
 
-Open **Cloud sync** on the affected page in Weft. If there’s a saved draft, choose **Compare handwriting** for an ink preview where available or **Download relay draft** to save the full copy. A notebook copy also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
+Open **Cloud sync** on the affected page in Weft and choose **Review saved drafts**. Select a draft to preview its ink and typed text. Use **Combine** on a blank notebook to save compatible ink on one page or preserve both versions as separate pages in a new notebook. **Download** saves the full draft, and **Restore as notebook** saves a notebook copy in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
 
 Changes to folders and page order use notebook and page IDs. Weft checks the current catalogue before moving items or projecting a new page order. An incomplete catalogue cannot delete a notebook by omission.
 
