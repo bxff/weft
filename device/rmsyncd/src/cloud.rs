@@ -2408,9 +2408,13 @@ async fn legacy_asset_matches(
     url: &str,
     digest: &str,
 ) -> bool {
-    client.get(url).header("x-device-token", &config.token).send().await.is_ok_and(|response| {
-        response.status() == reqwest::StatusCode::OK && asset_response_digest(&response) == Some(digest)
-    })
+    client.get(url)
+        .header("x-device-token", &config.token)
+        .header("if-none-match", format!("\"{digest}\""))
+        .send().await.is_ok_and(|response| {
+            matches!(response.status(), reqwest::StatusCode::OK | reqwest::StatusCode::NOT_MODIFIED)
+                && asset_response_digest(&response) == Some(digest)
+        })
 }
 
 fn thumbnail_path(store: &Store, doc: &str, page: &str) -> PathBuf {
