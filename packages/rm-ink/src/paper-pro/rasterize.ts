@@ -126,6 +126,11 @@ function* layers(
   }
 }
 
+// Paint one layer on the same stored-alpha plane as the compiled brushes.
+export function paintReferenceStroke(stroke: NativeStroke, camera: NativeCamera, backing: Uint8ClampedArray, alpha?: Uint8Array) {
+  return compositePaperProInk(layers([stroke], camera, PAPER_PRO_PERMUTATION), camera, backing, undefined, alpha);
+}
+
 // The opaque presentation buffer is separate from xochitl's stored backing alpha.
 export function rasterizePaperProInk(
   strokes: readonly NativeStroke[],
@@ -190,8 +195,9 @@ function compositePaperProInk(
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
   region?: NativeRasterRegion,
+  storedAlpha?: Uint8Array,
 ) {
-  const passes = compositePasses(source, camera, backing, region);
+  const passes = compositePasses(source, camera, backing, region, storedAlpha);
   let pass = passes.next();
   while (!pass.done) pass = passes.next();
   return pass.value;
@@ -202,6 +208,7 @@ function* compositePasses(
   camera: NativeCamera,
   backing?: Uint8ClampedArray,
   region?: NativeRasterRegion,
+  storedAlpha?: Uint8Array,
 ) {
   const { width, height } = camera;
   if (
@@ -236,7 +243,7 @@ function* compositePasses(
   const pixels = stride * (bottom - top);
   if (backing && backing.length !== pixels * 4) throw new RangeError("Invalid Paper Pro raster backing");
   const data = backing ?? new Uint8ClampedArray(pixels * 4).fill(255);
-  let storedAlpha: Uint8Array | undefined;
+
   const divide255Word = (value: number) =>
     (value + ((value + 257) >>> 8)) >>> 8;
   const multiplyChannel = (

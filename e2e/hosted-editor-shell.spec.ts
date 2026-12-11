@@ -11,7 +11,7 @@ test('Pages-style clean URLs still let the offline worker install', async ({ pag
     const { assets: startup, stableHashes } = await listing.json() as {
         assets: string[]; stableHashes: Record<string, string>
     }
-    const rendererWorkers = ['paper-pro', 'ink-band', 'ink-display'].map(name => {
+    const rendererWorkers = ['paper-pro', 'ink-band'].map(name => {
         const path = startup.find(path => path.startsWith('/_app/immutable/workers/' + name + '.worker-') && path.endsWith('.js'))
         expect(path, name + ' should be available offline').toBeTruthy()
         expect(stableHashes[path!]).toMatch(/^[a-f0-9]{64}$/)

@@ -49,6 +49,7 @@ test('supported notebook ink uses the native surface at both paper sizes', async
     const existing = RmDocument.parse(bytes)
     const classic = RmDocument.parse(bytes)
     const scene = RmDocument.parse(bytes)
+    const dense = RmDocument.parse(await inkRm(180))
     for (const [doc, paperSize] of [[classic, [1404, 1872]], [scene, [1620, 2160]]] as const) {
         doc.blocks.push({
             type: 'sceneInfo', version: { min: 0, current: 1 }, extraData: new Uint8Array(),
@@ -67,6 +68,7 @@ test('supported notebook ink uses the native surface at both paper sizes', async
         { doc: scene, width: 2160, left: -1080, margin: 312, template: 'LS Lines small', nativeInk: false },
         { doc: existing, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
         { doc: classic, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
+        { doc: dense, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: true },
         { doc: legacy, width: 1404, left: 0, margin: null, template: 'Blank', nativeInk: false },
         { doc: scene, width: 2160, left: -1080, margin: null, template: 'Blank', nativeInk: true },
     ].map(item => ({ ...item, id: crypto.randomUUID() }))
@@ -106,6 +108,34 @@ test('supported notebook ink uses the native surface at both paper sizes', async
                 return new Uint32Array(data.buffer).some(pixel => pixel !== 0)
             })).toBe(true)
             await expect(svgInk).toHaveCount(0)
+            await expect(page.locator('.tl-shape[data-shape-type="draw"]')).toHaveCount(doc === dense ? 0 : 1)
+            const selectable = await page.evaluate(() => {
+                const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+                const s = e.getCurrentPageShapes().find(shape => shape.type === 'draw')!
+                const points = e.getShapeGeometry(s).vertices
+                const pt = e.getShapePageTransform(s).applyToPoint(points[0]!)
+                const hit = e.getShapeAtPoint(pt, { margin: 4, renderingOnly: true })
+                if (!hit || hit.type !== 'draw') return false
+                e.select(hit.id)
+                return e.getSelectedShapeIds().includes(hit.id)
+            })
+            expect(selectable).toBe(true)
+            if (doc === dense) {
+                // Move one line below its neighbours on every animation frame.
+                // The ink bounds must follow it before the edit stops.
+                const heights = await nativeCanvas.evaluate(async (c: HTMLCanvasElement) => {
+                    const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+                    const s = e.getSelectedShapes()[0]!
+                    const observed = new Set<number>()
+                    for (let i = 1; i <= 36; i++) {
+                        e.updateShape({id: s.id, type: s.type, y: s.y + i * 6})
+                        await new Promise(requestAnimationFrame)
+                        observed.add(c.height)
+                    }
+                    return observed.size
+                })
+                expect(heights).toBeGreaterThan(3)
+            }
         } else {
             await expect(svgInk.first()).toBeAttached()
             await expect(nativeCanvas).toHaveCount(0)
@@ -235,18 +265,6 @@ test.describe('high-density notebook camera', () => {
         listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
         await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
         await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
-        // Capture the display worker at its real canvas-transfer boundary.
-        // Its failure notification remounts the same native pixels on 2D.
-        await page.addInitScript(() => {
-            const send = Worker.prototype.postMessage
-            Worker.prototype.postMessage = function(this: Worker, message: unknown, ...rest: unknown[]) {
-                if (Array.isArray(message) && message[0] instanceof OffscreenCanvas) {
-                    window.addEventListener('fail-ink-display', () =>
-                        this.dispatchEvent(new MessageEvent('message', {data:false})), {once:true})
-                }
-                return Reflect.apply(send, this, [message, ...rest])
-            } as typeof send
-        })
         await page.goto(`/app/${notebook}/${sheet}`)
         const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
         await expect(detail).toBeVisible()
@@ -277,16 +295,23 @@ test.describe('high-density notebook camera', () => {
         await setView(2.41, false)
         await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
-        const displayWorker = page.workers().some(worker => worker.url().includes('ink-display.worker'))
-        if (displayWorker) {
-            await detail.evaluate(c => {
-                c.dataset.originalContext = '1'
-                window.dispatchEvent(new Event('fail-ink-display'))
-            })
-            await expect(page.locator('canvas[data-original-context]')).toHaveCount(0)
-            await atScale(2.41)
-            expect(await page.screenshot({clip})).toEqual(held)
+        // Paint and camera placement stay on the same SDK surface throughout
+        // the gesture, including after reversing at the maximum zoom.
+        await detail.evaluate(c => { c.dataset.originalSurface = 'true' })
+        for (const z of [8, 7.9, 7.97]) {
+            await setView(z, true)
+            await atScale(z)
+            await expect(detail).toHaveAttribute('data-original-surface', 'true')
         }
+        await setView(2.41, false)
+        await atScale(2.41)
+        expect(await page.screenshot({clip})).toEqual(held)
+        const canvas = page.locator('canvas[data-original-surface]')
+        expect(await canvas.evaluate(c => c.dispatchEvent(new Event('contextlost', {cancelable:true})))).toBe(true)
+        await expect(canvas).not.toHaveAttribute('data-camera', /./)
+        await canvas.dispatchEvent('contextrestored')
+        await atScale(2.41)
+        expect(await page.screenshot({clip})).toEqual(held)
     })
 })
 

@@ -6,7 +6,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./pure": "./src/pure.ts",
-    "./paper-pro": "./src/paper-pro/index.ts"
+    "./paper-pro": "./src/paper-pro/index.ts",
+    "./paper-pro/compiled": "./src/paper-pro/compiled-ink.ts",
+    "./native/ink.wasm": "./native/ink.wasm"
   },
   "dependencies": {
     "@weft/rm-format": "workspace:*",

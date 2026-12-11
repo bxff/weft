@@ -149,3 +149,36 @@ test("Paper Pro Marker crosses a tile edge", () => {
     "c55d8e7877c3b658d9261bcc46ed994a0724ec09270e7a357acdd098f3a31596",
   );
 });
+
+test("compiled ink preserves device pixels across tile edges, alpha layers and zoom", async () => {
+  const { compiledInk } = await import("../src/paper-pro/compiled-ink");
+  const paint = compiledInk(new WebAssembly.Module(await Bun.file(new URL("../native/ink.wasm", import.meta.url)).arrayBuffer()));
+  const stack = pens.flatMap(([, tool], index) => [
+    stroke(tool, PenColor.HIGHLIGHT, index % 2 === 0, 0x806993bc),
+    stroke(tool, PenColor.HIGHLIGHT, index % 2 === 1, 0xff282f41),
+  ]);
+  for (const z of [0.83, 1.37, 3.28, 8, 18.15]) {
+    const view = { ...camera, x: 71, y: 63 - Math.round(30 * z), scale: z, rasterScale: z };
+    const expected = rasterizePaperProInk(stack, view);
+    expect(paint(stack, view)).toEqual(expected);
+    const transparent = expected.slice();
+    const rgb = new Uint32Array(transparent.buffer);
+    for (let i = 0; i < rgb.length; i++) if (rgb[i] === 0xffffffff) rgb[i] = 0;
+    expect(paint(stack, view, {})).toEqual(transparent);
+  }
+  for (const pen of [Pen.MARKER_2, Pen.PAINTBRUSH_2]) {
+    const tapered = stroke(pen, PenColor.HIGHLIGHT, false, 0x800532ff);
+    tapered.line.points = [0, 16, 0].map((width, i) => ({
+      x: 17.5 + 8 * i, y: 26.5, width, speed: 20, pressure: 190, direction: 0,
+    }));
+    const view = { width: 64, height: 64, x: -5, y: -14, scale: 1 };
+    expect(paint([tapered], view)).toEqual(rasterizePaperProInk([tapered], view));
+  }
+  const extreme = stroke(Pen.PENCIL_2);
+  extreme.line.startingLength = 2 ** 38;
+  expect(paint([extreme], camera)).toBeUndefined();
+  const outside = stroke(Pen.MARKER_2);
+  outside.line.points[0]!.x = 2 ** 31 + 500;
+  expect(paint([outside], camera)).toBeUndefined();
+  expect(paint([marker], { ...camera, rasterScale: 1 + 2 ** -25 })).toBeUndefined();
+});

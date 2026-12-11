@@ -1,0 +1,79 @@
+diff --git a/dist-cjs/index.d.ts b/dist-cjs/index.d.ts
+index 3c17b9d1f4231a18258e954cda5cafc13c93f0d9..625b75970ad9e6b84f1da72113eb3ecc63ad2da7 100644
+--- a/dist-cjs/index.d.ts
++++ b/dist-cjs/index.d.ts
+@@ -6952,6 +6952,8 @@ export declare abstract class ShapeUtil<Shape extends TLShape = TLShape> {
+      */
+     toBackgroundSvg?(shape: Shape, ctx: SvgExportContext): null | Promise<null | ReactElement> | ReactElement;
+     /* Excluded from this release type: expandSelectionOutlinePx */
++    /** Omit the individual DOM wrapper while a canvas component paints this shape. */
++    isPaintedOnCanvas?(shape: Shape): boolean;
+     /**
+      * Return elements to be added to the \<defs\> section of the canvases SVG context. This can be
+      * used to define SVG content (e.g. patterns & masks) that can be referred to by ID from svg
+diff --git a/dist-cjs/lib/components/default-components/DefaultCanvas.js b/dist-cjs/lib/components/default-components/DefaultCanvas.js
+index d7ce53b0a14722fe0134f240b773074d33b261a9..ca13a919ce5df1a682720bbdb74cb471def436b9 100644
+--- a/dist-cjs/lib/components/default-components/DefaultCanvas.js
++++ b/dist-cjs/lib/components/default-components/DefaultCanvas.js
+@@ -170,7 +170,7 @@ function GridWrapper() {
+ function ShapesLayer({ canvasRef }) {
+   const editor = (0, import_useEditor.useEditor)();
+   const debugSvg = (0, import_state_react.useValue)("debug svg", () => import_debug_flags.debugFlags.debugSvg.get(), [import_debug_flags.debugFlags]);
+-  const renderingShapes = (0, import_state_react.useValue)("rendering shapes", () => editor.getRenderingShapes(), [editor]);
++  const renderingShapes = (0, import_state_react.useValue)("rendering shapes", () => editor.getRenderingShapes().filter(({ shape, util }) => !util.isPaintedOnCanvas?.(shape)), [editor]);
+   return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_useShapeCulling.ShapeCullingProvider, { children: [
+     renderingShapes.map(
+       (result) => debugSvg ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_react.Fragment, { children: [
+diff --git a/dist-esm/index.d.mts b/dist-esm/index.d.mts
+index 3c17b9d1f4231a18258e954cda5cafc13c93f0d9..625b75970ad9e6b84f1da72113eb3ecc63ad2da7 100644
+--- a/dist-esm/index.d.mts
++++ b/dist-esm/index.d.mts
+@@ -6952,6 +6952,8 @@ export declare abstract class ShapeUtil<Shape extends TLShape = TLShape> {
+      */
+     toBackgroundSvg?(shape: Shape, ctx: SvgExportContext): null | Promise<null | ReactElement> | ReactElement;
+     /* Excluded from this release type: expandSelectionOutlinePx */
++    /** Omit the individual DOM wrapper while a canvas component paints this shape. */
++    isPaintedOnCanvas?(shape: Shape): boolean;
+     /**
+      * Return elements to be added to the \<defs\> section of the canvases SVG context. This can be
+      * used to define SVG content (e.g. patterns & masks) that can be referred to by ID from svg
+diff --git a/dist-esm/lib/components/default-components/DefaultCanvas.mjs b/dist-esm/lib/components/default-components/DefaultCanvas.mjs
+index 6d092c067fcafdd9ec033112688d1402b8cb9b27..3c48371b1989dda5856cb87d5be9fe765c193fdf 100644
+--- a/dist-esm/lib/components/default-components/DefaultCanvas.mjs
++++ b/dist-esm/lib/components/default-components/DefaultCanvas.mjs
+@@ -137,7 +137,7 @@ function GridWrapper() {
+ function ShapesLayer({ canvasRef }) {
+   const editor = useEditor();
+   const debugSvg = useValue("debug svg", () => debugFlags.debugSvg.get(), [debugFlags]);
+-  const renderingShapes = useValue("rendering shapes", () => editor.getRenderingShapes(), [editor]);
++  const renderingShapes = useValue("rendering shapes", () => editor.getRenderingShapes().filter(({ shape, util }) => !util.isPaintedOnCanvas?.(shape)), [editor]);
+   return /* @__PURE__ */ jsxs(ShapeCullingProvider, { children: [
+     renderingShapes.map(
+       (result) => debugSvg ? /* @__PURE__ */ jsxs(Fragment2, { children: [
+diff --git a/src/lib/components/default-components/DefaultCanvas.tsx b/src/lib/components/default-components/DefaultCanvas.tsx
+index 32747ed04d5271e1522bcc219193e00a240a0fb2..f74fb5a528d11083657a8ea77246de140cf943c5 100644
+--- a/src/lib/components/default-components/DefaultCanvas.tsx
++++ b/src/lib/components/default-components/DefaultCanvas.tsx
+@@ -168,7 +168,7 @@ function GridWrapper() {
+ function ShapesLayer({ canvasRef }: { canvasRef: { readonly current: HTMLDivElement | null } }) {
+ 	const editor = useEditor()
+ 	const debugSvg = useValue('debug svg', () => debugFlags.debugSvg.get(), [debugFlags])
+-	const renderingShapes = useValue('rendering shapes', () => editor.getRenderingShapes(), [editor])
++	const renderingShapes = useValue('rendering shapes', () => editor.getRenderingShapes().filter(({ shape, util }) => !util.isPaintedOnCanvas?.(shape)), [editor])
+ 
+ 	return (
+ 		<ShapeCullingProvider>
+diff --git a/src/lib/editor/shapes/ShapeUtil.ts b/src/lib/editor/shapes/ShapeUtil.ts
+index 32bee1319cd3d084d2a830299cc50c8af6fa04c0..2fbc7f79ee4a217f65819629c137b358cd2ffa4b 100644
+--- a/src/lib/editor/shapes/ShapeUtil.ts
++++ b/src/lib/editor/shapes/ShapeUtil.ts
+@@ -632,6 +632,9 @@ export abstract class ShapeUtil<Shape extends TLShape = TLShape> {
+ 		return 0
+ 	}
+ 
++	/** Omit the individual DOM wrapper while a canvas component paints this shape. */
++	isPaintedOnCanvas?(shape: Shape): boolean
++
+ 	/**
+ 	 * Return elements to be added to the \<defs\> section of the canvases SVG context. This can be
+ 	 * used to define SVG content (e.g. patterns & masks) that can be referred to by ID from svg
