@@ -56,6 +56,10 @@ function isSequence(value: unknown, minimum: number): value is number {
 export interface HttpTransportOptions {
     /** e.g. "http://10.11.99.1:9000" — defaults to same-origin. */
     baseUrl?: string
+    /** Alternate same-origin gateway for the browser's read-only manifest. */
+    documentListBaseUrl?: string
+    /** Same-origin gateway for checkpoint and operation reads only. */
+    pageReadBaseUrl?: string
     /** Bearer token supplier (Clerk JWT) for hosted mode. */
     getAuthToken?: () => Promise<string | null> | string | null
     /** Local account and relay scope, verified against the bearer being sent. */
@@ -242,9 +246,10 @@ export class HttpTransport implements Transport {
     async listDocuments(canSend?: (token: string | null | undefined) => boolean): Promise<DocumentInfo[]> {
         const init: RequestInit = {
             cache: 'no-store',
+            ...(this.opts.documentListBaseUrl !== undefined && { credentials: 'omit' }),
         }
         const read = { scope: null as string | null, cached: null as typeof this.catalogue }
-        const r = await this.fetchOk('/api/documents', init, this.base, canSend, scope => {
+        const r = await this.fetchOk('/api/documents', init, this.opts.documentListBaseUrl, canSend, scope => {
             read.scope = scope
             if (scope !== null && this.catalogue?.scope === scope) {
                 read.cached = this.catalogue
@@ -373,6 +378,15 @@ export class HttpTransport implements Transport {
         if (expected !== undefined && actual !== expected) throw new EngineFailure({ _tag: 'Unauthorized' })
     }
 
+    private pageReadUrl(doc: string, page: string, resource: 'snapshot' | 'ops'): { base: string; path: string } {
+        const id = /^[\w-]{1,128}$/
+        const gateway = this.opts.pageReadBaseUrl
+        if (gateway && id.test(doc) && id.test(page)) {
+            return { base: gateway, path: `/api/page-read/${doc}/${page}/${resource}` }
+        }
+        return { base: this.base, path: `/api/documents/${doc}/pages/${page}/${resource}` }
+    }
+
     async opsSince(
         doc: string,
         page: string,
@@ -390,8 +404,9 @@ export class HttpTransport implements Transport {
         let sawAuthority = false
         let completeHead = true
         let scope: string | null | undefined
+        const { base, path } = this.pageReadUrl(doc, page, 'ops')
         for (;;) {
-            const r = await this.fetchOk(`/api/documents/${doc}/pages/${page}/ops?since=${cursor}`, {}, this.base, undefined,
+            const r = await this.fetchOk(`${path}?since=${cursor}`, {}, base, undefined,
                 observeAuthority || expectedReadScope !== undefined ? (actual) => {
                     this.verifyReadScope(actual, expectedReadScope)
                     scope = scope === undefined || scope === actual ? actual : null
@@ -479,12 +494,13 @@ export class HttpTransport implements Transport {
         expectedReadScope?: string,
     ): Promise<{ seq: number; opSeq: number; revert?: boolean; complete?: boolean; bytes: Uint8Array } | null> {
         let scope: string | null = null
+        const { base, path } = this.pageReadUrl(doc, page, 'snapshot')
         const r = await this.fetchOk(
-            `/api/documents/${doc}/pages/${page}/snapshot`,
+            path,
             ifSeqGt !== undefined
                 ? { headers: { 'x-if-snapshot-seq-gt': String(ifSeqGt) } }
                 : {},
-            this.base, undefined, observeAuthority || expectedReadScope !== undefined ? actual => {
+            base, undefined, observeAuthority || expectedReadScope !== undefined ? actual => {
                 this.verifyReadScope(actual, expectedReadScope)
                 scope = actual
             } : undefined,

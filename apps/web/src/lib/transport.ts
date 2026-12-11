@@ -1,12 +1,18 @@
 /** Transport singleton. The app always talks to a cloud server (hosted or
  *  self-hosted) with a bearer token; the tablet is a sync agent, not an app server. */
 import { HttpTransport, EngineFailure, type DocumentInfo, type Transport } from '@weft/sync-engine'
-import { connection, watchRelayChange } from './settings'
+import { connection, isManagedHosted, watchRelayChange } from './settings'
 import { getAuthToken, guardedBearer, isKnownSignedOut, libraryViewScope, type GuardedPageScope } from './auth'
 import { cacheDocumentList, clearCachedDocumentList, readCachedDocumentList } from './library-cache'
 
 let instance: { relay: string; transport: HttpTransport } | null = null
 let relayWatcher: AbortController | null = null
+
+function hostedReadBaseUrl(): string | undefined {
+    if (import.meta.env.PUBLIC_WEFT_READ_GATEWAY === '1' && isManagedHosted()) {
+        return window.location.origin
+    }
+}
 
 export function transport(): HttpTransport {
     const relay = connection().cloudUrl
@@ -17,6 +23,8 @@ export function transport(): HttpTransport {
         const transport = new HttpTransport({
             baseUrl: relay,
             scopeForBearer: libraryViewScope,
+            documentListBaseUrl: hostedReadBaseUrl(),
+            pageReadBaseUrl: hostedReadBaseUrl(),
             getAuthToken: async () => {
                 if (connection().cloudUrl !== relay) throw new EngineFailure({ _tag: 'Unauthorized' })
                 const token = await getAuthToken()
@@ -34,6 +42,7 @@ export function guardedPageTransport(scope: GuardedPageScope, lifetime: AbortSig
     const transport = new HttpTransport({
         baseUrl: scope.relay,
         scopeForBearer: libraryViewScope,
+        pageReadBaseUrl: hostedReadBaseUrl(),
         getAuthToken: async () => {
             const bearer = active ? await guardedBearer(scope) : null
             if (!active || !bearer) throw new EngineFailure({ _tag: 'Unauthorized' })

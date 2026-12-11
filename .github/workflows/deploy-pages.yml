@@ -96,6 +96,7 @@ jobs:
         env:
           PUBLIC_CLOUD_URL: ${{ vars.PUBLIC_CLOUD_URL }}
           PUBLIC_WEFT_PAGES_ORIGIN: https://weft.page
+          PUBLIC_WEFT_READ_GATEWAY: ${{ vars.PUBLIC_WEFT_READ_GATEWAY }}
           PUBLIC_HOSTED_IMAGE_RECOVERY: ${{ vars.PUBLIC_HOSTED_IMAGE_RECOVERY }}
           PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ vars.PUBLIC_CLERK_PUBLISHABLE_KEY }}
           PUBLIC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
@@ -107,8 +108,7 @@ jobs:
           bun run build
           test -s build/index.html
           test -s build/library.html
-          test ! -e build/_worker.js
-          test ! -e build/_routes.json
+          node ../../scripts/prepare-pages-library.mjs
           node ../../scripts/pages-smoke.mjs stamp build "$DEPLOY_SHA"
 
       - name: Install the pinned deploy tool without credentials
