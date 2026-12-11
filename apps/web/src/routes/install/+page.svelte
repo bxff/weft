@@ -228,17 +228,32 @@
 
         <h2 id="restore" class="setup-step">4. Restore and check your notebooks.</h2>
         <p class="mt-2 mb-3">
-            If you reset the tablet, follow the setup assistant until My files appears. To restore
-            cloud-synced files, re-pair with the same <a href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud" class="wf-link" target="_blank" rel="noreferrer">reMarkable account</a>.
-            Reconnect USB, unlock the tablet, and turn the USB web interface back on in
-            <strong>Settings › General › Storage</strong>. Open <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">10.11.99.1</a>
-            in your computer’s browser. Drag the <code class="wf-icode">.rmdoc</code> files for any missing notebooks
-            from your backup folder into that page. This uses reMarkable’s USB import (up to 100 MB per file),
-            not the Weft CLI.
+            After the reset, finish setup until My files appears. If you use reMarkable Cloud, re-pair
+            with the same <a href="https://support.remarkable.com/articles/Knowledge/Pair-your-reMarkable-with-the-cloud" class="wf-link" target="_blank" rel="noreferrer">reMarkable account</a>
+            and let it sync before importing missing files.
+        </p>
+        <p class="my-2">
+            Reconnect USB and turn on the USB web interface in <strong>Settings › General › Storage</strong>.
+            Keep the tablet awake and close any browser tab showing the USB library before running the restore.
+        </p>
+        <p class="my-2">
+            Use the folder created by <code class="wf-icode">weft backup</code>. Recreate its folder structure
+            on the tablet, or add <code class="wf-icode">--to-root</code> to put all documents in My files.
+            Preview the restore first.
+        </p>
+        <ShellCommand command={'bunx @bxff/weft restore --input "$HOME/reMarkable backup" --dry-run'} />
+        <p class="my-2">
+            Run the same command without <code class="wf-icode">--dry-run</code> and confirm to import.
+            Weft reads back each import to check that its original files and native ink survived.
+            The USB importer supports files up to 100 MB each.
         </p>
         <p class="my-2">
             Open the restored notebooks on the tablet. Check their pages and ink before continuing.
             Keep the backup on your computer.
+        </p>
+        <p class="my-2">
+            To import selected files manually, drag their <code class="wf-icode">.rmdoc</code> archives onto
+            <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the tablet’s USB library</a>.
         </p>
 
         {/if}
