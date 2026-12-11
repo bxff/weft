@@ -52,6 +52,9 @@ export function pencilStrokeSpans(
           y: camera.y - y,
         },
         table,
+        0.75,
+        true,
+        { left: -x, top: -y, right: camera.width - x, bottom: camera.height - y },
       );
       for (const [row, left, coverage] of tileSpans) {
         const screenRow = y + row;
@@ -242,13 +245,18 @@ function pencilTileSpans(
   table: Uint8Array,
   feather = 0.75,
   finished = true,
+  clip?: { left: number; top: number; right: number; bottom: number },
 ): RasterSpan[] {
   const filled = new Set<number>();
   const originX = f32(camera.x);
   const originY = f32(camera.y);
   const visit = (x: number, y: number, varying: PencilVaryings) => {
-    if (pencilWritesPixel(table, x, y, originX, originY, 1, varying)) {
-      filled.add(y * camera.width + x);
+    // A tile can straddle the viewport or a worker band. Keep its mesh and
+    // interpolation origin intact while shading only visible destinations.
+    if (clip && (x < clip.left || y < clip.top || x >= clip.right || y >= clip.bottom)) return;
+    const pixel = y * camera.width + x;
+    if (!filled.has(pixel) && pencilWritesPixel(table, x, y, originX, originY, 1, varying)) {
+      filled.add(pixel);
     }
   };
   function quad(from: Section, to: Section, join = false) {

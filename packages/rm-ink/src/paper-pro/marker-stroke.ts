@@ -245,9 +245,8 @@ export function grainStrokeSpans(
       }
       if (previousSection) roundCap(previous, previousSection, false);
       for (const [y, row] of rows) {
-        const left = row.findIndex((alpha) => alpha > 0);
-        let right = row.length - 1;
-        while (right >= left && row[right] === 0) right--;
+        const left = row.indexOf(255);
+        const right = row.lastIndexOf(255);
         spans.push([
           y + tileY,
           left + tileX,
