@@ -7,6 +7,8 @@ precision highp float;
 layout(location=0) in uvec3 ids;
 uniform highp sampler2D dataTex;
 uniform highp sampler2D points;
+uniform highp usampler2D palette;
+uniform bool directGrain;
 uniform vec2 tile;
 uniform vec2 viewport;
 uniform vec2 origin;
@@ -42,6 +44,11 @@ bool project(uint id,out vec2 p,out vec4 v){
 void main(){
     bool valid=project(ids.x,p0,v0);valid=project(ids.y,p1,v1)&&valid;valid=project(ids.z,p2,v2)&&valid;
     if(!valid){gl_Position=vec4(-2.,-2.,0.,1.);return;}
+    if(directGrain){
+        uint index=uint(getAttr(int(ids.x>>10)).w)*2u;
+        uvec3 rgb=texelFetch(palette,ivec2(index&255u,index>>8),0).rgb;
+        color=all(equal(rgb,uvec3(255u)))?vec4(0.):vec4(vec3(rgb)/255.,1.);
+    }
     vec2 lo=floor(min(min(p0,p1),p2)) + tile + origin;
     vec2 hi=ceil(max(max(p0,p1),p2)) + tile + origin;
     vec2 xy=vec2((gl_VertexID&1)==1?hi.x:lo.x,gl_VertexID>=2?hi.y:lo.y);
@@ -229,6 +236,8 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     gl.uniform1i(gl.getUniformLocation(program, 'dataTex'), 1)
     gl.uniform1i(gl.getUniformLocation(program, 'points'), 2)
     gl.uniform1i(gl.getUniformLocation(program, 'grainGrid'), 3)
+    gl.uniform1i(gl.getUniformLocation(program, 'palette'), 4)
+    const directGrain = gl.getUniformLocation(program, 'directGrain')
     const tile = gl.getUniformLocation(program, 'tile')
     type Bounds = { l: number; r: number; t: number; b: number; pad: number }
     type Projection = { texture: WebGLTexture; key: string; used: number }
@@ -292,6 +301,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
     let extraProjectionBytes = 0
     let frame = 0
     let allocated = false
+    let needsCompositing = true
     function newProjection(rows: number): Projection {
         const texture = gl!.createTexture()
         if (!texture || rows > maxSize) throw RangeError('Ink projection exceeds GPU capacity')
@@ -326,7 +336,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             const old = new Map(chunks.map((c) => [c.firstId, c]))
             chunks = []
             const ids = new Map(scene.map((s, i) => [s, i + 1]))
-            ops.load(scene)
+            needsCompositing = ops.load(scene)
             const strokes = scene.filter(gpuGrain)
             for (let base = 0; base < strokes.length; base += 48) {
                 const vertices: number[] = [],
@@ -520,6 +530,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
         },
         paint(v: NativeCamera) {
             if (
+                v.width > maxSize || v.height > maxSize ||
                 !Number.isFinite(v.scale) ||
                 v.scale <= 0 ||
                 Math.max(Math.abs(v.x) + v.width, Math.abs(v.y) + v.height) * 7 >= 2 ** 24 ||
@@ -529,8 +540,12 @@ export function meshSurface(canvas: HTMLCanvasElement) {
             )
                 throw RangeError('Ink exceeds retained scan range')
             frame++
-            ops.begin(v)
+            // With grain meshes alone, each surviving fragment replaces the last one.
+            // Resolve its palette entry on the mesh and skip the viewport-wide pass.
+            if (needsCompositing) ops.begin(v)
+            else gl.bindFramebuffer(gl.FRAMEBUFFER, null)
             gl.useProgram(program)
+            gl.uniform1i(directGrain, Number(!needsCompositing))
             gl.disable(gl.BLEND)
             gl.viewport(0, 0, v.width, v.height)
             gl.clearColor(0, 0, 0, 0)
@@ -701,7 +716,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                     }
                 }
             gl.disable(gl.SCISSOR_TEST)
-            ops.finish(v)
+            if (needsCompositing) ops.finish(v)
             if (allocated) {
                 allocated = false
                 if (gl.getError() !== gl.NO_ERROR) throw Error('Ink geometry allocation failed')

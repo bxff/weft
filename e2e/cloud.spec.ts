@@ -296,7 +296,9 @@ test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     const ink = page.locator('[data-weft-ink-ready] canvas[data-camera]')
     await expect(ink).toBeVisible()
     expect(await ink.evaluate((canvas: HTMLCanvasElement) => {
-        const pixels = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data
+        const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d')!
+        copy.drawImage(canvas, 0, 0)
+        const pixels = copy.getImageData(0, 0, canvas.width, canvas.height).data
         return pixels.some((alpha, i) => i % 4 === 3 && alpha > 0 && pixels[i - 3]! < 240)
     })).toBe(true)
 

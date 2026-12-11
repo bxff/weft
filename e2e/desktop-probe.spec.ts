@@ -285,6 +285,7 @@ test.describe('high-density notebook camera', () => {
         await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
         await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
         await page.goto(`/app/${notebook}/${sheet}`)
+        await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
         const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
         await expect(detail).toBeVisible()
         const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {

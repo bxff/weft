@@ -331,9 +331,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                 gl.UNSIGNED_BYTE,
                 bytes,
             )
+            return count > 0
         },
         begin(v: NativeCamera) {
-            if (v.width > maxSize || v.height > maxSize) throw RangeError('Ink viewport exceeds GPU capacity')
             if (width !== v.width || h !== v.height) {
                 width = v.width
                 h = v.height
