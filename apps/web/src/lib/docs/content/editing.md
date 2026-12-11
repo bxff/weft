@@ -17,7 +17,7 @@ Open **History** and select the version you want. Restoring it adds a new entry 
 
 ## Recover a reMarkable edit
 
-With [paired sync](/docs/paired-sync#when-edits-conflict), a conflicting reMarkable edit can appear as a saved draft when you open the affected page. Choose **Download relay draft** to keep a copy. If **Restore as notebook** is available, it saves a separate notebook in **My files**.
+Open **Cloud sync** on the affected page. If there’s a [saved draft](/docs/paired-sync#when-edits-conflict), choose **Compare handwriting** for an ink preview where available. Choose **Download relay draft** to save the full copy. For a notebook copy, **Restore as notebook** saves a separate notebook in **My files**.
 
 ## Download your notes
 

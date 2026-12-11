@@ -1,11 +1,20 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Page, type Route } from '@playwright/test'
+import { Pen, PenColor, RmDocument, crdtId } from '../packages/rm-format/src'
+import { polylineToPoints } from '../packages/rm-ink/src/pure'
+import { encodeSnapshot } from '../packages/sync-engine/src'
 
 test.use({ serviceWorkers: 'block' })
 
 const id = 'aaaaaaaa-0000-4000-a000-000000000001'
-const bytes = Buffer.from('snapshot bytes')
+const draft = RmDocument.empty(id)
+draft.appendLine({
+    kind: 'line', color: PenColor.BLACK, tool: Pen.FINELINER_2,
+    thicknessScale: 1, startingLength: 0, timestamp: crdtId(0, 1), moveId: null,
+    points: polylineToPoints([{ x: 40, y: 60 }, { x: 100, y: 60 }], { width: 8 }),
+}, { authorUuid: id })
+const bytes = Buffer.from(encodeSnapshot(draft.serialize(), { shapes: [] }))
 const sha256 = createHash('sha256').update(bytes).digest('hex')
 const recovery = '**/api/snapshot-recovery'
 
@@ -49,6 +58,13 @@ test('relay drafts are read on demand, downloaded exactly, and removed only afte
     expect(lists).toBe(0)
     await page.getByTestId('sync-toggle').click()
     const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
+    await panel.getByRole('button', { name: 'Compare handwriting' }).click()
+    await expect(panel.getByRole('img', { name: 'Handwriting on the current page' })).toBeVisible()
+    await expect(panel.getByRole('img', { name: 'Handwriting in the saved draft' })).toBeVisible()
+    await expect.poll(() => panel.getByRole('img').evaluateAll(images => new Set(images
+        .map(image => image as HTMLImageElement)
+        .filter(image => image.naturalWidth > 0).map(image => image.src)).size)).toBe(2)
+    await panel.getByRole('button', { name: 'Close comparison' }).click()
     const download = page.waitForEvent('download')
     await panel.getByRole('button', { name: 'Download relay draft' }).click()
     const file = await download

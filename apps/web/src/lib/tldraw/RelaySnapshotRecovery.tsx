@@ -1,15 +1,17 @@
 import { useCallback, useLayoutEffect, useState } from 'react'
 import { watchGuardedPageScope, type GuardedPageScope } from '../auth'
 import { relaySnapshotRecovery, type RelaySnapshotDraft } from '../relay-snapshot-recovery'
+import { recoveryInkPreview } from './recovery-ink-preview'
 
 type Recovery = ReturnType<typeof relaySnapshotRecovery>
 type RecoveryPage = NonNullable<Awaited<ReturnType<Recovery['list']>>>
 
-export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, downloadBytes }: {
+export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, currentPageBytes, downloadBytes }: {
     scope: GuardedPageScope
     docId: string
     pageId: string
     notebookSignal?: AbortSignal
+    currentPageBytes: () => Uint8Array | null
     downloadBytes: (bytes: Uint8Array, filename: string, mime: string) => void
 }) {
     const [client, setClient] = useState<Recovery | null>(null)
@@ -17,6 +19,10 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
     const [busy, setBusy] = useState(false)
     const [message, setMessage] = useState<string | null>(null)
     const [confirming, setConfirming] = useState<string | null>(null)
+    const [comparison, setComparison] = useState<{
+        id: string
+        images?: ReturnType<typeof recoveryInkPreview>
+    } | null>(null)
 
     const load = useCallback(async (recovery: Recovery, before?: number) => {
         setBusy(true)
@@ -39,6 +45,7 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
         setClient(null)
         setDraftPage(null)
         setConfirming(null)
+        setComparison(null)
         if (notebookSignal?.aborted) return
         const lifetime = new AbortController()
         const recovery = relaySnapshotRecovery(scope, docId, pageId, lifetime.signal)
@@ -47,6 +54,7 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
             setClient(null)
             setDraftPage(null)
             setConfirming(null)
+            setComparison(null)
         }
         notebookSignal?.addEventListener('abort', invalidate, { once: true, signal: lifetime.signal })
         watchGuardedPageScope(() => { if (!recovery.current()) invalidate() }, lifetime.signal)
@@ -56,6 +64,27 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
         }
         return () => lifetime.abort()
     }, [scope, docId, pageId, notebookSignal, load])
+
+    async function compare(recovery: Recovery, draft: RelaySnapshotDraft) {
+        if (comparison?.id === draft.id) {
+            setComparison(null)
+            return
+        }
+        setComparison({ id: draft.id })
+        setBusy(true)
+        setMessage(null)
+        try {
+            const bytes = await recovery.download(draft)
+            if (!recovery.current()) return
+            const live = currentPageBytes()
+            const images = live && bytes && recoveryInkPreview(live, bytes, pageId, draft.reason === 'stock-notebook')
+            setComparison({ id: draft.id, images })
+        } catch {
+            if (recovery.current()) setComparison({ id: draft.id, images: null })
+        } finally {
+            if (recovery.current()) setBusy(false)
+        }
+    }
 
     async function download(recovery: Recovery, draft: RelaySnapshotDraft) {
         setBusy(true)
@@ -78,6 +107,7 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
         setMessage(null)
         try {
             if (await recovery.remove(draft) && recovery.current()) {
+                setComparison(previous => previous?.id === draft.id ? null : previous)
                 setDraftPage(previous => previous && {
                     ...previous,
                     drafts: previous.drafts.filter(row => row.id !== draft.id),
@@ -105,22 +135,53 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
 
     if (!client?.current() || (!busy && !message && !draftPage?.drafts.length && !draftPage?.nextBefore)) return null
     return (
-        <section aria-label="Relay snapshot drafts">
-            {draftPage?.drafts.length ? <p>The relay kept these edits as separate drafts.</p> : null}
-            {draftPage?.drafts.map(draft => <div key={draft.id}>
-                <p>
-                    <time dateTime={new Date(draft.createdAt).toISOString()}>{new Date(draft.createdAt).toLocaleString()}</time>{' '}
-                    <button type="button" disabled={busy} onClick={() => void download(client, draft)}>Download relay draft</button>{' '}
-                    {draft.reason === 'stock-notebook' && <button type="button" disabled={busy}
-                        onClick={() => void restore(client, draft)}>Restore as notebook</button>}{' '}
-                    <button type="button" disabled={busy} onClick={() => setConfirming(draft.id)}>Remove relay draft</button>
-                </p>
-                {confirming === draft.id && <div role="group" aria-label="Confirm draft removal">
-                    Remove this saved draft from the relay?{' '}
-                    <button type="button" disabled={busy} onClick={() => void remove(client, draft)}>Confirm removal</button>{' '}
-                    <button type="button" onClick={() => setConfirming(null)}>Cancel</button>
-                </div>}
-            </div>)}
+        <section className="wf-recovery" aria-label="Relay snapshot drafts">
+            {draftPage?.drafts.length ? <>
+                <h3>Saved drafts</h3>
+                <p>Your current page stays open in the editor.</p>
+            </> : null}
+            {draftPage?.drafts.map(draft => {
+                const notebook = draft.reason === 'stock-notebook'
+                const selected = comparison?.id === draft.id ? comparison : null
+                const saved = new Date(draft.createdAt)
+                return <div className="wf-recovery-draft" key={draft.id}>
+                    <div className="wf-recovery-draft-head">
+                        <strong>{notebook ? 'Notebook copy' : 'Page draft'}</strong>
+                        <time dateTime={saved.toISOString()}>{saved.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time>
+                    </div>
+                    {notebook && <p>Restoring saves a separate notebook in My files.</p>}
+                    <div className="wf-recovery-actions">
+                        <button type="button" disabled={busy} aria-expanded={!!selected}
+                            onClick={() => void compare(client, draft)}>{selected ? 'Close comparison' : 'Compare handwriting'}</button>
+                        <button type="button" disabled={busy} onClick={() => void download(client, draft)}>Download relay draft</button>
+                        {notebook && <button type="button" disabled={busy}
+                            onClick={() => void restore(client, draft)}>Restore as notebook</button>}
+                        <button type="button" disabled={busy} onClick={() => setConfirming(draft.id)}>Remove relay draft</button>
+                    </div>
+                    {selected && <div aria-live="polite">
+                        {selected.images ? <>
+                            <div className="wf-recovery-compare">
+                                <figure>
+                                    <figcaption>Current page</figcaption>
+                                    <img src={selected.images.current} alt="Handwriting on the current page" />
+                                </figure>
+                                <figure>
+                                    <figcaption>Saved draft</figcaption>
+                                    <img src={selected.images.saved} alt="Handwriting in the saved draft" />
+                                </figure>
+                            </div>
+                            <p>Ink preview. Text, images, and page backgrounds are omitted.</p>
+                        </> : <p>{selected.images === null ? 'Handwriting preview unavailable. You can still download the draft.' : 'Loading handwriting…'}</p>}
+                    </div>}
+                    {confirming === draft.id && <div role="group" aria-label="Confirm draft removal">
+                        <p>Remove this saved draft from the relay?</p>
+                        <div className="wf-recovery-actions">
+                            <button type="button" disabled={busy} onClick={() => void remove(client, draft)}>Confirm removal</button>
+                            <button type="button" onClick={() => setConfirming(null)}>Cancel</button>
+                        </div>
+                    </div>}
+                </div>
+            })}
             {draftPage?.nextBefore != null && (
                 <button type="button" disabled={busy} onClick={() => void load(client, draftPage.nextBefore!)}>Show older drafts</button>
             )}
