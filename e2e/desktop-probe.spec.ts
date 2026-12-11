@@ -100,7 +100,9 @@ test('supported notebook ink uses the native surface at both paper sizes', async
         if (nativeInk) {
             await expect(nativeCanvas).toHaveAttribute('data-camera', /"scale":/)
             expect(await nativeCanvas.evaluate((canvas: HTMLCanvasElement) => {
-                const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height)
+                const copy = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d')!
+                copy.drawImage(canvas, 0, 0)
+                const { data } = copy.getImageData(0, 0, canvas.width, canvas.height)
                 return new Uint32Array(data.buffer).some(pixel => pixel !== 0)
             })).toBe(true)
             await expect(svgInk).toHaveCount(0)
@@ -124,7 +126,7 @@ test('supported notebook ink uses the native surface at both paper sizes', async
 })
 
 for (const cold of [false, true]) {
-    test(`a held gesture reveals offscreen ink with ${cold ? 'pending' : 'ready'} overview`, async ({ page }) => {
+    test(`a held gesture reveals offscreen ink with ${cold ? 'delayed' : 'immediate'} worker replies`, async ({ page }) => {
         if (cold) {
             await page.addInitScript(() => {
                 const BrowserWorker = window.Worker
@@ -132,10 +134,7 @@ for (const cold of [false, true]) {
                     constructor(url: string | URL, options?: WorkerOptions) {
                         super(url, options)
                         this.addEventListener('message', event => {
-                            if (event.data?.overview !== undefined) {
-                                event.stopImmediatePropagation()
-                                event.data.bitmap.close()
-                            } else if (event.data?.empty && document.body.dataset.delayEmpty) {
+                            if (event.data?.empty && document.body.dataset.delayEmpty) {
                                 event.stopImmediatePropagation()
                                 document.addEventListener('release-empty-frame', () => {
                                     delete document.body.dataset.delayEmpty
@@ -157,19 +156,19 @@ for (const cold of [false, true]) {
         await page.goto(`/app/${doc}/${sheet}`)
         const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink]')
         await expect(detail).toHaveAttribute('data-camera', /"scale":/)
-        if (!cold) await expect(page.locator('[data-weft-paper-pro-overview]')).toHaveAttribute('width', /^[1-9]/)
-        const target = await page.evaluate(() => {
+        const target = await page.evaluate(outsidePaper => {
             const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
             const stroke = e.getCurrentPageShapes().find(s => s.type === 'draw')!
-            const { x, y } = e.getShapePageBounds(stroke)!.center
+            if (outsidePaper) e.updateShape({id:stroke.id, type:stroke.type, x:stroke.x + 2400})
+            const { x, y } = e.getShapePageBounds(stroke.id)!.center
             const { w, h } = e.getViewportScreenBounds()
             e.setCamera({x: 5000, y: 5000, z: 2}, {immediate: true})
             return {x: w / 6 - x, y: h / 6 - y, z: 3}
-        })
+        }, cold)
         const clip = { x: 750, y: 400, width: 100, height: 100 }
         const blank = () => detail.evaluate((c: HTMLCanvasElement) => {
-            const view = JSON.parse(c.dataset.camera!)
-            return view.x === Math.round(10000 * devicePixelRatio) && view.y === view.x
+            const view = c.dataset.camera && JSON.parse(c.dataset.camera)
+            return !!view && view.x === Math.round(10000 * devicePixelRatio) && view.y === view.x
         })
         await expect.poll(blank).toBe(true)
         const darkPixels = async () => {
@@ -194,7 +193,7 @@ for (const cold of [false, true]) {
             e.setCamera(camera, {immediate: true})
         }, target)
         await expect.poll(darkPixels).toBeGreaterThan(60)
-        expect(await blank()).toBe(!cold)
+        await expect.poll(blank).toBe(false)
         await page.evaluate(() => {
             (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor.inputs.setIsPinching(false)
         })
@@ -221,45 +220,74 @@ for (const cold of [false, true]) {
     })
 }
 
-test('grain updates during a pinch and stays still when the fingers stop', async ({ page }) => {
-    const { RmDocument, Pen } = await import('../packages/rm-format/src/index')
-    const notebook = '11111111-1111-4111-a111-111111111111'
-    const sheet = crypto.randomUUID()
-    const doc = RmDocument.parse(await inkRm(1))
-    const stroke = doc.blocks.find(block => block.type === 'sceneLineItem')
-    if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing synthetic stroke')
-    stroke.line.tool = Pen.PENCIL_2
-    const listing = await (await page.request.get('/api/documents')).json()
-    listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
-    await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
-    await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
-    await page.clock.install()
-    await page.goto(`/app/${notebook}/${sheet}`)
-    const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
-    await expect(detail).toBeVisible()
-    const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
-        const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
-        const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
-        const v = e.getViewportScreenBounds()
-        e.inputs.setIsPinching(held)
-        e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
-    }, {z, held})
-    await setView(2, false)
-    await expect.poll(() => detail.evaluate(c => JSON.parse(c.dataset.camera!).scale)).toBeCloseTo(2 * RM_SCALE, 8)
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 500))
-    const preview = page.locator('[data-weft-paper-pro-preview]')
-    const clip = { x:745, y:376, width:110, height:148 }
-    for (const z of [2.3, 2.55, 2.4]) {
-        await setView(z, true)
-        await page.clock.runFor(48)
-        expect(await preview.isVisible()).toBe(true)
-    }
-    const moving = await page.screenshot({clip})
-    await page.clock.runFor(160)
-    expect(await page.screenshot({clip})).toEqual(moving)
-    await preview.evaluate(c => (c as HTMLCanvasElement).getContext('webgl2')!.getExtension('WEBGL_lose_context')!.loseContext())
-    await expect(detail).toBeVisible()
-    await expect(preview).toBeHidden()
+test.describe('high-density notebook camera', () => {
+    test.use({deviceScaleFactor:3, viewport:{width:1600, height:900}})
+
+    test('grain updates during a pinch and stays still when the fingers stop', async ({ page }) => {
+        const { RmDocument, Pen } = await import('../packages/rm-format/src/index')
+        const notebook = '11111111-1111-4111-a111-111111111111'
+        const sheet = crypto.randomUUID()
+        const doc = RmDocument.parse(await inkRm(1))
+        const stroke = doc.blocks.find(block => block.type === 'sceneLineItem')
+        if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing synthetic stroke')
+        stroke.line.tool = Pen.PENCIL_2
+        const listing = await (await page.request.get('/api/documents')).json()
+        listing.documents.find((item: { id: string }) => item.id === notebook).pages.push({id: sheet, template: 'Blank'})
+        await page.route(url => url.pathname === '/api/documents', route => route.fulfill({json: listing}))
+        await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
+        // Capture the display worker at its real canvas-transfer boundary.
+        // Its failure notification remounts the same native pixels on 2D.
+        await page.addInitScript(() => {
+            const send = Worker.prototype.postMessage
+            Worker.prototype.postMessage = function(this: Worker, message: unknown, ...rest: unknown[]) {
+                if (Array.isArray(message) && message[0] instanceof OffscreenCanvas) {
+                    window.addEventListener('fail-ink-display', () =>
+                        this.dispatchEvent(new MessageEvent('message', {data:false})), {once:true})
+                }
+                return Reflect.apply(send, this, [message, ...rest])
+            } as typeof send
+        })
+        await page.goto(`/app/${notebook}/${sheet}`)
+        const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+        await expect(detail).toBeVisible()
+        const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
+            const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+            const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
+            const v = e.getViewportScreenBounds()
+            e.inputs.setIsPinching(held)
+            e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
+        }, {z, held})
+        await setView(2, false)
+        const clip = { x:745, y:376, width:110, height:148 }
+        const atScale = (z: number) => expect.poll(() => page.evaluate(() => {
+            const current = document.querySelector<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]')
+            return current?.dataset.camera ? JSON.parse(current.dataset.camera).scale : NaN
+        })).toBeCloseTo(z * RM_SCALE * 3, 8)
+        await atScale(2)
+        // Start well below the target and reverse without lifting the fingers.
+        // Each publication must contain the pixels generated for that camera.
+        for (const z of [0.4, 2.55, 2.4, 2.41]) {
+            await setView(z, true)
+            await atScale(z)
+        }
+        const held = await page.screenshot({clip})
+        await setView(0.6, false)
+        await atScale(0.6)
+        expect(await page.screenshot({clip})).not.toEqual(held)
+        await setView(2.41, false)
+        await atScale(2.41)
+        expect(await page.screenshot({clip})).toEqual(held)
+        const displayWorker = page.workers().some(worker => worker.url().includes('ink-display.worker'))
+        if (displayWorker) {
+            await detail.evaluate(c => {
+                c.dataset.originalContext = '1'
+                window.dispatchEvent(new Event('fail-ink-display'))
+            })
+            await expect(page.locator('canvas[data-original-context]')).toHaveCount(0)
+            await atScale(2.41)
+            expect(await page.screenshot({clip})).toEqual(held)
+        }
+    })
 })
 
 test('tablet-width guides show while ZOOMING (camera trigger)', async ({ page }) => {

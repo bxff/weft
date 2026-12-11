@@ -23,6 +23,25 @@ function speedThreshold(rawSpeed: number): number {
   );
 }
 
+// Marker geometry only reaches a recorded point's radius. Skip tiles that
+// cannot contain any vertex; keep Paintbrush's separate native culling rule.
+function markerBounds(line: Line, camera: PencilCamera) {
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const point of line.points) {
+    const r = Math.abs(point.width) / 8;
+    left = Math.min(left, point.x - r);
+    top = Math.min(top, point.y - r);
+    right = Math.max(right, point.x + r);
+    bottom = Math.max(bottom, point.y + r);
+  }
+  return {
+    left: Math.floor(left * camera.scale + camera.x) - 2,
+    top: Math.floor(top * camera.scale + camera.y) - 2,
+    right: Math.ceil(right * camera.scale + camera.x) + 2,
+    bottom: Math.ceil(bottom * camera.scale + camera.y) + 2,
+  };
+}
+
 /** Paintbrush v2 uses the same grain and mesh as Marker v2, with different point inputs. */
 function paintbrushPoint(
   point: Point,
@@ -65,7 +84,7 @@ export function grainStrokeSpans(
   const paintbrush = line.tool === Pen.PAINTBRUSH_2;
   const bounds = paintbrush
     ? nominalStrokeBounds(line, camera, 15)
-    : { left: 0, top: 0, right: camera.width, bottom: camera.height };
+    : markerBounds(line, camera);
   const firstX =
     originX + Math.floor((Math.max(0, bounds.left) - originX) / width) * width;
   const firstY =
@@ -226,9 +245,8 @@ export function grainStrokeSpans(
       }
       if (previousSection) roundCap(previous, previousSection, false);
       for (const [y, row] of rows) {
-        const left = row.findIndex((alpha) => alpha > 0);
-        let right = row.length - 1;
-        while (right >= left && row[right] === 0) right--;
+        const left = row.indexOf(255);
+        const right = row.lastIndexOf(255);
         spans.push([
           y + tileY,
           left + tileX,

@@ -90,7 +90,7 @@ export function withNotebookOfflineManifest(adapter) {
             const workers = await readdir('build/_app/immutable/workers')
             const rendererWorkers = []
             for (const worker of workers) {
-                if (!/^paper-pro\.worker-[\w-]+\.js$/.test(worker)) continue
+                if (!/^(?:paper-pro|ink-band|ink-display)\.worker-[\w-]+\.js$/.test(worker)) continue
                 const path = immutable + 'workers/' + worker
                 rendererWorkers.push(path)
                 assets.add(path)
