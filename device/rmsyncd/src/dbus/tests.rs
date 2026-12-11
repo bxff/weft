@@ -68,7 +68,8 @@ fn selects_supported_interfaces_without_firmware_metadata() {
     let prefixed = [
         b"\xff\xfe<interface name='unrelated'/>".as_slice(),
         updated.as_bytes(),
-    ].concat();
+    ]
+    .concat();
     assert_eq!(
         Profile::from_stock_interface(&prefixed),
         Some(Profile::Current)
@@ -124,6 +125,76 @@ async fn private_bus() -> Option<(Child, String)> {
     .unwrap();
     assert!(!address.trim().is_empty());
     Some((child, address.trim().to_owned()))
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stock_controls_keep_the_vendor_wire_arguments() {
+    use crate::dbus::StockControl;
+
+    struct Stock(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+    #[zbus::interface(name = "no.remarkable.sync.Synchronizer")]
+    impl Stock {
+        #[zbus(name = "releaseEntryLock")]
+        fn unlock(&self, id: EntryId) {
+            assert_eq!(id.0, DOC.as_bytes());
+            self.0.lock().unwrap().push("release");
+        }
+
+        #[zbus(name = "requestAbortAndCleanup")]
+        fn abort(&self) {
+            self.0.lock().unwrap().push("abort");
+        }
+
+        #[zbus(name = "setAvailableDiskSpace")]
+        fn disk(&self, bytes: i64) {
+            assert_eq!(bytes, 5 * 1024 * 1024 * 1024);
+            self.0.lock().unwrap().push("disk");
+        }
+
+        #[zbus(name = "networkAvailabilityChanged")]
+        fn network(&self, available: bool) {
+            assert!(!available);
+            self.0.lock().unwrap().push("network");
+        }
+    }
+
+    let Some((_daemon, address)) = private_bus().await else {
+        return;
+    };
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _server = Builder::address(address.as_str())
+        .unwrap()
+        .name(SERVICE)
+        .unwrap()
+        .serve_at(PATH, Stock(calls.clone()))
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let connection = Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let proxy = Proxy::new(&connection, SERVICE, PATH, INTERFACE)
+        .await
+        .unwrap();
+    for command in [
+        StockControl::DiskSpace(5 * 1024 * 1024 * 1024),
+        StockControl::Network(false),
+        StockControl::ReleaseEntryLock((DOC.as_bytes().to_vec(),)),
+        StockControl::AbortAndCleanup,
+    ] {
+        timeout(TIMEOUT, command.send(&proxy))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["disk", "network", "release", "abort"]
+    );
 }
 
 async fn describe(connection: &zbus::Connection) -> String {

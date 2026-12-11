@@ -1,4 +1,4 @@
-use super::{EntryId, ExecuteRequest, Paths, PATH};
+use super::{EntryId, ExecuteRequest, Paths, StockControl, PATH};
 use zbus::message::Header;
 use zbus::{interface, Connection, SignalContext};
 
@@ -9,6 +9,28 @@ type ProgressStats = (i32, i32, f64, i32, i32, bool, i32);
 pub(super) struct Synchronizer {
     #[cfg(target_os = "linux")]
     pub(super) peer: Option<std::sync::Arc<crate::paired::Peer>>,
+}
+
+impl Synchronizer {
+    async fn stock_control(
+        &self,
+        conn: &Connection,
+        header: &Header<'_>,
+        control: StockControl,
+    ) -> zbus::fdo::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = &self.peer {
+            let worker = peer.worker_controls();
+            let editor = authorize(conn, header).await?;
+            return peer
+                .control(editor, header.primary().serial_num().get(), control, worker)
+                .await
+                .map_err(|_| zbus::fdo::Error::Failed("stock sync control failed".into()));
+        }
+        let _ = (conn, header, control);
+        // Weft-only mode has no stock worker or stock entry locks.
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -57,6 +79,8 @@ impl Synchronizer {
         #[cfg(target_os = "linux")]
         if let Some(peer) = &self.peer {
             authorize(conn, &header).await?;
+            // Editor requests describe the live library. Stock scans its own
+            // reconciled library once the current checkpoint has been saved.
             peer.request();
             return Ok(());
         }
@@ -65,13 +89,36 @@ impl Synchronizer {
     }
 
     #[zbus(name = "releaseEntryLock")]
-    fn release_entry_lock(&self, _id: EntryId) {}
+    async fn release_entry_lock(
+        &self,
+        id: EntryId,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.stock_control(conn, &header, StockControl::ReleaseEntryLock(id))
+            .await
+    }
 
     #[zbus(name = "requestAbortAndCleanup")]
-    fn request_abort_and_cleanup(&self) {}
+    async fn request_abort_and_cleanup(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.stock_control(conn, &header, StockControl::AbortAndCleanup)
+            .await
+    }
 
     #[zbus(name = "setAvailableDiskSpace")]
-    fn set_available_disk_space(&self, _available: i64) {}
+    async fn set_available_disk_space(
+        &self,
+        available: i64,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.stock_control(conn, &header, StockControl::DiskSpace(available))
+            .await
+    }
 
     #[zbus(name = "setProtocolFlag")]
     async fn set_protocol_flag(
@@ -91,7 +138,15 @@ impl Synchronizer {
     }
 
     #[zbus(name = "networkAvailabilityChanged")]
-    fn network_availability_changed(&self, _available: bool) {}
+    async fn network_availability_changed(
+        &self,
+        available: bool,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.stock_control(conn, &header, StockControl::Network(available))
+            .await
+    }
 
     #[zbus(name = "triggerReload")]
     async fn trigger_reload(

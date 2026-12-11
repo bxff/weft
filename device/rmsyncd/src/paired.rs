@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex, MutexGuard, Notify};
 use zbus::{fdo, names::OwnedUniqueName, Connection, Proxy};
 
-use crate::stock_worker::{Lease, Library, Worker};
+use crate::{
+    dbus::StockControl,
+    stock_worker::{Lease, Library, Worker},
+};
 
 pub(crate) type Auth = (bool, Vec<u8>, ((i32,), String));
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -117,6 +120,7 @@ pub(crate) struct Peer {
     session: Mutex<Session>,
     editor: Arc<watch::Sender<EditorState>>,
     pub(crate) recovery_held: Arc<AtomicBool>,
+    worker_controls: Arc<watch::Sender<Option<WorkerControls>>>,
     requested: Notify,
 }
 
@@ -140,6 +144,23 @@ struct EditorState {
     auth_order: u32,
     flag: Option<u32>,
     flag_order: u32,
+    disk_space: Option<(u32, i64)>,
+    network: Option<(u32, bool)>,
+}
+
+impl StockControl {
+    pub(crate) async fn send(self, stock: &Proxy<'_>) -> zbus::Result<()> {
+        match self {
+            Self::ReleaseEntryLock(id) => stock.call("releaseEntryLock", &(id,)).await,
+            Self::AbortAndCleanup => stock.call("requestAbortAndCleanup", &()).await,
+            Self::DiskSpace(available) => stock.call("setAvailableDiskSpace", &(available,)).await,
+            Self::Network(available) => {
+                stock
+                    .call("networkAvailabilityChanged", &(available,))
+                    .await
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -162,6 +183,12 @@ impl ObservationAdmission {
 
     pub(crate) fn current(&self) -> bool {
         self.matches(&self.editor.borrow())
+    }
+
+    fn require_current(&self) -> io::Result<()> {
+        self.current()
+            .then_some(())
+            .ok_or_else(|| io::Error::other("editor handoff changed"))
     }
 
     pub(crate) async fn revoked(&self) {
@@ -218,12 +245,56 @@ struct Active {
     connection: Connection,
     owner: OwnedUniqueName,
     editor: Editor,
+    admission: ObservationAdmission,
+    controls: Arc<watch::Sender<Option<WorkerControls>>>,
+    disk_order: Option<u32>,
+    network_order: Option<u32>,
     status: Option<tokio::task::JoinHandle<()>>,
     refresh: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Clone)]
+pub(crate) struct WorkerControls {
+    connection: Connection,
+    owner: OwnedUniqueName,
+    editor: Editor,
+}
+
+impl Active {
+    async fn apply_environment(
+        &mut self,
+        state: &EditorState,
+        admission: &ObservationAdmission,
+    ) -> Result<(), Error> {
+        let stock = Proxy::new(&self.connection, self.owner.as_str(), PATH, INTERFACE).await?;
+        if let Some((order, available)) = state
+            .disk_space
+            .filter(|(order, _)| Some(*order) != self.disk_order)
+        {
+            admission.require_current()?;
+            tokio::time::timeout(
+                CALL_TIMEOUT,
+                StockControl::DiskSpace(available).send(&stock),
+            )
+            .await??;
+            self.disk_order = Some(order);
+        }
+        if let Some((order, available)) = state
+            .network
+            .filter(|(order, _)| Some(*order) != self.network_order)
+        {
+            admission.require_current()?;
+            tokio::time::timeout(CALL_TIMEOUT, StockControl::Network(available).send(&stock))
+                .await??;
+            self.network_order = Some(order);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Active {
     fn drop(&mut self) {
+        self.controls.send_replace(None);
         self.refresh.abort();
         if let Some(status) = &self.status {
             status.abort();
@@ -254,6 +325,7 @@ impl Peer {
             session: Mutex::default(),
             editor: Arc::new(watch::Sender::new(EditorState::default())),
             recovery_held: Arc::new(AtomicBool::new(false)),
+            worker_controls: Arc::new(watch::Sender::new(None)),
             requested: Notify::new(),
         })
     }
@@ -272,6 +344,59 @@ impl Peer {
             true
         });
         self.request();
+    }
+
+    pub(crate) async fn control(
+        &self,
+        editor: Editor,
+        order: u32,
+        control: StockControl,
+        worker: Option<WorkerControls>,
+    ) -> Result<(), Error> {
+        if matches!(
+            control,
+            StockControl::DiskSpace(_) | StockControl::Network(_)
+        ) {
+            self.editor.send_if_modified(|state| {
+                if !state.select(editor) {
+                    return false;
+                }
+                match control {
+                    StockControl::DiskSpace(bytes)
+                        if state
+                            .disk_space
+                            .is_none_or(|(previous, _)| order > previous) =>
+                    {
+                        state.disk_space = Some((order, bytes));
+                    }
+                    StockControl::Network(available)
+                        if state.network.is_none_or(|(previous, _)| order > previous) =>
+                    {
+                        state.network = Some((order, available));
+                    }
+                    _ => return false,
+                }
+                true
+            });
+            self.request();
+            return Ok(());
+        }
+        // Use this worker's private connection even while Execute or shutdown
+        // is awaiting its reply. A later worker owns a different connection.
+        if let Some(target) = worker.filter(|target| target.editor == editor) {
+            let current =
+                self.editor.borrow().process.as_ref() == Some(&editor) && editor.is_running();
+            if current {
+                let stock =
+                    Proxy::new(&target.connection, target.owner.as_str(), PATH, INTERFACE).await?;
+                tokio::time::timeout(CALL_TIMEOUT, control.send(&stock)).await??;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn worker_controls(&self) -> Option<WorkerControls> {
+        self.worker_controls.borrow().clone()
     }
 
     pub(crate) fn handoff(&self, editor: Editor, order: u32, auth: Auth) -> io::Result<()> {
@@ -401,7 +526,9 @@ impl Peer {
             return Ok(());
         }
         let state = self.editor.borrow().clone();
-        let (Some(editor), Some(auth), Some(flag)) = (state.process, state.auth, state.flag) else {
+        let (Some(editor), Some(auth), Some(flag)) =
+            (state.process.clone(), state.auth.clone(), state.flag)
+        else {
             session.stop().await?;
             return Ok(());
         };
@@ -415,7 +542,7 @@ impl Peer {
             || session
                 .active
                 .as_ref()
-                .is_some_and(|active| active.editor != editor)
+                .is_some_and(|active| active.editor != editor || !active.admission.current())
         {
             session.stop().await?;
             if !current_editor {
@@ -429,9 +556,25 @@ impl Peer {
                 return Ok(());
             }
         }
+        let admission = ObservationAdmission {
+            editor: self.editor.clone(),
+            process: editor.clone(),
+            auth_order: state.auth_order,
+            flag_order: state.flag_order,
+        };
         // A successful reply and a timeout both leave a generation to inspect.
         // The first run also scans any generation left by a daemon restart.
-        if session.active.is_some() || !session.captured {
+        if let Some(active) = session.active.as_mut() {
+            if active
+                .status
+                .as_ref()
+                .is_some_and(|status| !status.is_finished())
+            {
+                active.apply_environment(&state, &admission).await?;
+            }
+            return Ok(());
+        }
+        if !session.captured {
             return Ok(());
         }
         if !crate::stock_service_excluded() {
@@ -455,28 +598,31 @@ impl Peer {
             connection,
             owner,
             editor: editor.clone(),
+            admission: admission.clone(),
+            controls: self.worker_controls.clone(),
+            disk_order: None,
+            network_order: None,
             status: None,
             refresh,
         });
         let active = session.active.as_mut().expect("stock worker started");
-        let proxy = Proxy::new(&active.connection, active.owner.as_str(), PATH, INTERFACE).await?;
+        let connection = active.connection.clone();
+        let owner = active.owner.clone();
+        let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
         let request = tokio::time::timeout(CALL_TIMEOUT, async {
-            let still_approved = |current: &EditorState| {
-                current.process.as_ref() == Some(&editor)
-                    && current.auth.is_some()
-                    && current.auth_order == state.auth_order
-                    && current.flag_order == state.flag_order
-                    && editor.is_running()
-            };
-            if !still_approved(&self.editor.borrow()) {
-                return Err(io::Error::other("editor handoff changed").into());
-            }
+            admission.require_current()?;
             proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
+            admission.require_current()?;
             proxy.call::<_, _, ()>("authTokenChanged", &(auth,)).await?;
+            admission.require_current()?;
+            self.worker_controls.send_replace(Some(WorkerControls {
+                connection: connection.clone(),
+                owner: owner.clone(),
+                editor: editor.clone(),
+            }));
+            active.apply_environment(&state, &admission).await?;
             let statuses = proxy.receive_signal("syncStatusChanged").await?;
-            if !still_approved(&self.editor.borrow()) {
-                return Err(io::Error::other("editor handoff changed").into());
-            }
+            admission.require_current()?;
             let work = (
                 Vec::<String>::new(),
                 Vec::<String>::new(),

@@ -17,6 +17,14 @@ type ExecuteRequest = (Vec<String>, Vec<String>, Vec<String>, bool);
 type EntryId = (Vec<u8>,);
 type Paths = (Vec<Vec<u8>>,);
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum StockControl {
+    ReleaseEntryLock(EntryId),
+    AbortAndCleanup,
+    DiskSpace(i64),
+    Network(bool),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Legacy,
