@@ -49,6 +49,7 @@ test('relay drafts are read on demand, downloaded exactly, and removed only afte
     expect(lists).toBe(0)
     await page.getByTestId('sync-toggle').click()
     const panel = page.getByRole('region', { name: 'Relay snapshot drafts' })
+    await expect(panel).toContainText('The current page stays in place.')
     const download = page.waitForEvent('download')
     await panel.getByRole('button', { name: 'Download relay draft' }).click()
     const file = await download
@@ -75,7 +76,10 @@ test('a relay without recovery leaves a healthy sync panel usable', async ({ pag
     await page.getByTestId('sync-toggle').click()
     await list
     await expect(page.getByRole('region', { name: 'Relay snapshot drafts' })).toHaveCount(0)
-    await expect(page.getByTestId('sync-panel')).toContainText('This browser has no edits waiting to upload.')
+    const syncPanel = page.getByTestId('sync-panel')
+    await expect(syncPanel).toContainText('This browser has no edits waiting to upload.')
+    await expect(syncPanel.getByRole('button', { name: 'Download relay draft' })).toHaveCount(0)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 test('changing accounts during removal confirmation sends no delete', async ({ page, context, baseURL }) => {

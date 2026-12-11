@@ -106,7 +106,7 @@ export function RelaySnapshotRecovery({ scope, docId, pageId, notebookSignal, do
     if (!client?.current() || (!busy && !message && !draftPage?.drafts.length && !draftPage?.nextBefore)) return null
     return (
         <section aria-label="Relay snapshot drafts">
-            {draftPage?.drafts.length ? <p>The relay kept these edits as separate drafts.</p> : null}
+            {draftPage?.drafts.length ? <p>Weft saved these drafts for recovery. The current page stays in place.</p> : null}
             {draftPage?.drafts.map(draft => <div key={draft.id}>
                 <p>
                     <time dateTime={new Date(draft.createdAt).toISOString()}>{new Date(draft.createdAt).toLocaleString()}</time>{' '}
