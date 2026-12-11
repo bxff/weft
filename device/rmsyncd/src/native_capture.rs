@@ -542,6 +542,35 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
     Ok(directory.file)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, File)> {
+    let stock = CaptureDirectory::open(path)?;
+    let editor = CaptureDirectory::open(live)?;
+    if stock.path != path || editor.path != live {
+        return Err(invalid("stock and editor libraries require canonical paths"));
+    }
+    check_roots(&[&stock], live)?;
+    require_private(&stock.file, "stock working copy must be private")?;
+    mounts::require_same_mount(&editor.file, &stock.file)?;
+    let table = mounts::Table::open()?;
+    for root in [path, live] {
+        table.reject_mounts_below(root)?;
+    }
+    Ok((stock.file, editor.file))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_replica_state_roots(editor: &Path, stock: &Path, working: &Path) -> io::Result<()> {
+    let editor_dir = CaptureDirectory::open(editor)?;
+    let stock_dir = CaptureDirectory::open(stock)?;
+    let working = CaptureDirectory::open(working)?;
+    if editor_dir.path != editor || stock_dir.path != stock {
+        return Err(invalid("replica state directories require canonical paths"));
+    }
+    require_private(&stock_dir.file, "stock replica state must be private")?;
+    check_roots(&[&editor_dir, &stock_dir, &working], Path::new(LIVE_ROOT))
+}
+
 fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
     let source = CaptureDirectory::open(input)?;
     let spool = CaptureDirectory::open(spool)?;
@@ -1414,6 +1443,14 @@ mod mounts {
     }
 
     impl Table {
+        #[cfg(target_os = "linux")]
+        pub(super) fn reject_mounts_below(&self, path: &Path) -> io::Result<()> {
+            if self.mounts.iter().any(|mount| mount.point != path && mount.point.starts_with(path)) {
+                return Err(invalid("native library contains a separate mount"));
+            }
+            Ok(())
+        }
+
         #[cfg(target_os = "linux")]
         pub(super) fn open() -> io::Result<Self> {
             let root = mount_id(&directory(Path::new("/"))?)?;

@@ -298,17 +298,23 @@ pub async fn start(profile: Profile) -> zbus::Result<Bus> {
     Ok(bus)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) async fn start_paired(peer: Arc<crate::paired::Peer>) -> zbus::Result<Bus> {
+    start_current(
+        Builder::system()?.name(SERVICE)?,
+        current::Synchronizer { peer: Some(peer) },
+    ).await
+}
+
+async fn start_current(builder: Builder<'_>, service: current::Synchronizer) -> zbus::Result<Bus> {
+    let conn = builder.serve_at(PATH, service)?.build().await?;
+    Ok(Bus { conn: Arc::new(conn), profile: Profile::Current })
+}
+
 async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
     let builder = builder.name(SERVICE)?;
     if profile == Profile::Current {
-        let conn = builder
-            .serve_at(PATH, current::Synchronizer)?
-            .build()
-            .await?;
-        return Ok(Bus {
-            conn: Arc::new(conn),
-            profile,
-        });
+        return start_current(builder, current::Synchronizer::default()).await;
     }
 
     let sync = Synchronizer {

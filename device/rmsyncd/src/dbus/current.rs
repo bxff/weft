@@ -1,22 +1,67 @@
 use super::{EntryId, ExecuteRequest, Paths, PATH};
+use zbus::message::Header;
 use zbus::{interface, Connection, SignalContext};
 
 type AuthResult = (bool, Vec<u8>, ((i32,), String));
 type ProgressStats = (i32, i32, f64, i32, i32, bool, i32);
 
-pub(super) struct Synchronizer;
+#[derive(Default)]
+pub(super) struct Synchronizer {
+    #[cfg(target_os = "linux")]
+    pub(super) peer: Option<std::sync::Arc<crate::paired::Peer>>,
+}
+
+#[cfg(target_os = "linux")]
+async fn authorize(
+    conn: &Connection,
+    header: &Header<'_>,
+) -> zbus::fdo::Result<crate::paired::Editor> {
+    if let Some(sender) = header.sender() {
+        if let Some(editor) = crate::paired::editor_sender(conn, sender).await {
+            return Ok(editor);
+        }
+    }
+    Err(zbus::fdo::Error::AccessDenied(
+        "editor sender required".into(),
+    ))
+}
 
 #[interface(name = "no.remarkable.sync.Synchronizer")]
 #[allow(dead_code)] // The editor discovers the available signals through introspection.
 impl Synchronizer {
     #[zbus(name = "authTokenChanged")]
-    fn auth_token_changed(&self, _result: AuthResult) {
-        // Weft authenticates separately with its relay.
+    async fn auth_token_changed(
+        &self,
+        result: AuthResult,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = &self.peer {
+            let editor = authorize(conn, &header).await?;
+            peer.handoff(editor, header.primary().serial_num().get(), result)
+                .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
+            return Ok(());
+        }
+        let _ = (result, conn, header);
+        Ok(())
     }
 
     #[zbus(name = "execute")]
-    fn execute(&self, _request: ExecuteRequest) {
-        // The watcher and relay drive Weft sync independently of editor requests.
+    async fn execute(
+        &self,
+        _request: ExecuteRequest,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = &self.peer {
+            authorize(conn, &header).await?;
+            peer.request();
+            return Ok(());
+        }
+        let _ = (conn, header);
+        Ok(())
     }
 
     #[zbus(name = "releaseEntryLock")]
@@ -29,7 +74,21 @@ impl Synchronizer {
     fn set_available_disk_space(&self, _available: i64) {}
 
     #[zbus(name = "setProtocolFlag")]
-    fn set_protocol_flag(&self, _flag: u32) {}
+    async fn set_protocol_flag(
+        &self,
+        flag: u32,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> zbus::fdo::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(peer) = &self.peer {
+            let editor = authorize(conn, &header).await?;
+            peer.set_protocol_flag(editor, header.primary().serial_num().get(), flag);
+            return Ok(());
+        }
+        let _ = (flag, conn, header);
+        Ok(())
+    }
 
     #[zbus(name = "networkAvailabilityChanged")]
     fn network_availability_changed(&self, _available: bool) {}

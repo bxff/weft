@@ -178,6 +178,8 @@ struct CloudState {
     #[serde(skip)]
     accepted_inventory_body: Option<(u64, String)>,
     #[serde(skip)]
+    partial_inventory: bool,
+    #[serde(skip)]
     sync_window: sync_window::SyncWindow,
     /// "doc/page" -> last cloud revision we are based on
     revisions: HashMap<String, String>,
@@ -454,10 +456,16 @@ struct SyncReplica {
     state: AppState,
     config: CloudConfig,
     state_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    stock: Option<Arc<crate::paired::Peer>>,
 }
 
 pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
-    let replica = SyncReplica { state, config, state_path };
+    let replica = SyncReplica {
+        state, config, state_path,
+        #[cfg(target_os = "linux")]
+        stock: None,
+    };
     spawn_replicas(replica.config.clone(), vec![replica]);
 }
 
@@ -483,11 +491,49 @@ fn spawn_replicas(config: CloudConfig, replicas: Vec<SyncReplica>) {
         .timeout(Duration::from_secs(600))
         .build()
         .expect("reqwest client");
-    for (replica, wake) in replicas.into_iter().zip(wakes) {
+    for (index, (replica, wake)) in replicas.into_iter().zip(wakes).enumerate() {
         spawn_replica(
-            replica, client.clone(), wake, online_since.clone(), connection_epoch.clone(),
+            replica, client.clone(), wake, online_since.clone(), connection_epoch.clone(), index != 0,
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn spawn_paired(
+    editor: (AppState, CloudConfig, PathBuf),
+    stock: (AppState, CloudConfig, PathBuf),
+    peer: Arc<crate::paired::Peer>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (editor_state, config, editor_path) = editor;
+    let (mut stock_state, stock_config, stock_path) = stock;
+    if config.url != stock_config.url || config.token == stock_config.token || stock_state.dbus.is_some() {
+        return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
+    }
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?
+        .head(format!("{}/api/documents", config.url))
+        .header("x-device-token", &config.token)
+        .header("x-weft-replica-token", &stock_config.token)
+        .send().await?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT
+        || response.headers().get("x-weft-replica-verified").is_none_or(|value| value != "1")
+    {
+        return Err(std::io::Error::other("relay did not verify the paired device credentials").into());
+    }
+    let state_root = |path: &PathBuf| path.parent().map(Path::to_path_buf)
+        .ok_or_else(|| std::io::Error::other("replica is missing a state directory"));
+    peer.library.verify_replica_separation(
+        &editor_state.store.xochitl_dir, &stock_state.store.xochitl_dir,
+        &state_root(&editor_path)?, &state_root(&stock_path)?,
+    )?;
+    stock_state.store = stock_state.store.with_stock_index();
+    spawn_replicas(config.clone(), vec![
+        SyncReplica { state: editor_state, config, state_path: editor_path, stock: None },
+        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, stock: Some(peer) },
+    ]);
+    Ok(())
 }
 
 fn spawn_replica(
@@ -496,12 +542,47 @@ fn spawn_replica(
     wake: Arc<RelayWake>,
     online_since: Arc<std::sync::atomic::AtomicU64>,
     connection_epoch: Arc<std::sync::atomic::AtomicU64>,
+    partial_inventory: bool,
 ) {
-    let SyncReplica { mut state, config, state_path } = replica;
+    let SyncReplica {
+        mut state, config, state_path,
+        #[cfg(target_os = "linux")]
+        stock,
+    } = replica;
     if state.dbus.is_some() {
         state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
     }
     tokio::spawn(async move {
+        // Every pass that can change the private replica excludes the genuine
+        // writer, including upload paths that immediately pull a merged page.
+        macro_rules! stock_projection {
+            ($name:ident, $failed:expr) => {
+                #[cfg(target_os = "linux")]
+                let $name = if let Some(peer) = stock.as_ref() {
+                    match peer.project().await {
+                        Ok(guard) => Some(guard),
+                        Err(_) => $failed,
+                    }
+                } else {
+                    None
+                };
+            };
+        }
+        #[cfg(target_os = "linux")]
+        let initial_projection = if let Some(peer) = stock.as_ref() {
+            loop {
+                peer.wait_ready().await;
+                match peer.project().await {
+                    Ok(guard) => break Some(guard),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => return,
+                }
+            }
+        } else {
+            None
+        };
         let identity = cloud_identity(&config);
         let mut cloud: CloudState = match std::fs::read_to_string(&state_path) {
             Ok(raw) => match serde_json::from_str(&raw) {
@@ -524,6 +605,7 @@ fn spawn_replica(
         };
         cloud = reconcile_state_identity(cloud, &identity);
         cloud.inventory_connection = connection_epoch;
+        cloud.partial_inventory = partial_inventory;
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
         if retry_asset_reloads(&state, &mut cloud).await {
@@ -586,6 +668,8 @@ fn spawn_replica(
         let mut ticks: u64 = 0;
         let mut page_pull_pending = false;
         let mut next_page_pull = tokio::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        drop(initial_projection);
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -598,6 +682,7 @@ fn spawn_replica(
                         // 403 them anyway. Folder-excluded docs still fall through
                         // to the server's 403 backstop.
                         if !cloud.exclusions.iter().any(|e| e == &doc) {
+                            stock_projection!(_projection, continue);
                             push_page(&state, &client, &config, &mut cloud, &doc, &page).await;
                             save(&state_path, &mut cloud);
                         }
@@ -611,11 +696,13 @@ fn spawn_replica(
                 }
                 _ = tokio::time::sleep_until(next_page_pull), if page_pull_pending => {
                     page_pull_pending = false;
+                    stock_projection!(_projection, continue);
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
                     save(&state_path, &mut cloud);
                     next_page_pull = tokio::time::Instant::now() + Duration::from_millis(700);
                 }
                 _ = wake.assets.notified() => {
+                    stock_projection!(_projection, continue);
                     // Assets can change without an .rm revision. Sweep their
                     // lightweight validators, never hash every local image.
                     reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
@@ -624,6 +711,7 @@ fn spawn_replica(
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
                 _ = wake.docs.notified() => {
+                    stock_projection!(_projection, continue);
                     if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake.assets.notify_one();
@@ -631,6 +719,7 @@ fn spawn_replica(
                     pull_last_opened(&state, &client, &config, &mut cloud.sync_window).await;
                 }
                 _ = tick.tick() => {
+                    stock_projection!(_projection, continue);
                     ticks += 1;
                     retry_document_reloads(&state).await;
                     if cloud.asset_install_intents_unavailable {
@@ -1190,7 +1279,7 @@ async fn push_page(
     let Some((bytes, local_rev)) = state.store.read_page(doc, page) else {
         return true; // no file: nothing to sync
     };
-    let base = cloud.revisions.get(&key).cloned().unwrap_or_default();
+    let known_base = cloud.revisions.get(&key).cloned().unwrap_or_default();
     let last_pushed = cloud.pushed.get(&key).map(String::as_str);
     if cloud.page_install_intents_unavailable || cloud.page_install_intents.as_ref().is_some_and(|intents| {
         intents.proves(&key, &local_rev, last_pushed)
@@ -1199,12 +1288,19 @@ async fn push_page(
         // if its rename triggered an ordinary tablet change notification.
         return false;
     }
-    if should_skip_push(&base, last_pushed, &local_rev) {
+    if should_skip_push(&known_base, last_pushed, &local_rev) {
         return true; // already in sync (see should_skip_push for the two regimes)
     }
+    let base = known_base;
     // An older relay ignores unknown headers on /rm. Once this pairing has
     // confirmed history support, an old replica must reject the write itself.
-    let route = if cloud.native_history { "rm-with-history" } else { "rm" };
+    let route = if cloud.partial_inventory {
+        "rm-observed"
+    } else if cloud.native_history {
+        "rm-with-history"
+    } else {
+        "rm"
+    };
     let url = format!("{}/api/documents/{doc}/pages/{page}/{route}", config.url);
     let mut request = client.put(&url)
         .header("x-device-token", &config.token)
@@ -3625,7 +3721,7 @@ async fn pin_inventory(
     }
     // Older routers either leave HEAD unsupported or automatically use the
     // ordinary GET route. After a revision has been seen, neither is safe.
-    if !cloud.inventory_revision_required
+    if !cloud.partial_inventory && !cloud.inventory_revision_required
         && !response.headers().contains_key(INVENTORY_REVISION)
         && matches!(response.status(),
             reqwest::StatusCode::OK | reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED)
@@ -3754,8 +3850,9 @@ async fn push_documents(
     if reported_bases.is_empty() && cloud.accepted_inventory_body.as_ref() == Some(&digest) {
         return true;
     }
-    let mut request = client
-        .put(format!("{}/api/documents", config.url))
+    let endpoint = format!("{}/api/documents", config.url);
+    let inventory = if cloud.partial_inventory { client.patch(endpoint) } else { client.put(endpoint) };
+    let mut request = inventory
         .header("x-device-token", &config.token)
         .header("x-weft-sync-window", "1")
         .header("content-type", "application/json");

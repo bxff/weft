@@ -6,8 +6,12 @@ mod ab_survival;
 mod cloud;
 mod dbus;
 mod native_capture;
+#[cfg(target_os = "linux")]
+mod paired;
 mod recovery;
 mod server;
+#[cfg(target_os = "linux")]
+mod stock_worker;
 mod store;
 #[cfg(any(test, feature = "legacy-relay-updates"))]
 mod update;
@@ -292,6 +296,27 @@ async fn main() {
         .trim()
         .to_string();
 
+    #[cfg(target_os = "linux")]
+    let paired = match arg("--paired-profile") {
+        Some(path) if !no_dbus && stock_override.is_none() && xochitl_dir == live_root => {
+            let opened = paired::Profile::load(Path::new(&path)).and_then(|profile| {
+                let peer = std::sync::Arc::new(paired::Peer::open(&profile, live_root)?);
+                Ok((profile, peer))
+            });
+            match opened {
+                Ok(profile) => Some(profile),
+                Err(error) => {
+                    eprintln!("paired sync: {error}");
+                    std::process::exit(78);
+                }
+            }
+        }
+        _ if flag("--paired-profile") => {
+            eprintln!("paired sync: a profile requires the live tablet service");
+            std::process::exit(78);
+        }
+        _ => None,
+    };
     let dbus = if no_dbus {
         None
     } else {
@@ -309,7 +334,19 @@ async fn main() {
             eprintln!("rmsyncd: tablet sync held because rm-sync.service is not confirmed masked and inactive");
             std::process::exit(78);
         }
-        match dbus::start(profile).await {
+        #[cfg(target_os = "linux")]
+        let service = if let Some((_, peer)) = &paired {
+            if profile != dbus::Profile::Current {
+                eprintln!("paired sync: unsupported editor protocol");
+                std::process::exit(78);
+            }
+            dbus::start_paired(peer.clone()).await
+        } else {
+            dbus::start(profile).await
+        };
+        #[cfg(not(target_os = "linux"))]
+        let service = dbus::start(profile).await;
+        match service {
             Ok(conn) => Some(conn),
             Err(error) => {
                 eprintln!("rmsyncd: cannot claim the editor D-Bus service: {error}");
@@ -360,14 +397,31 @@ async fn main() {
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
-    if let Some(config) = cloud::load_config(&cloud_config_path) {
-        let state_path = cloud_config_path.with_file_name("cloud-state.json");
-        #[cfg(feature = "legacy-relay-updates")]
-        let update_config = config.clone();
-        cloud::spawn(state.clone(), config, state_path);
+    let config = cloud::load_config(&cloud_config_path);
+    let state_path = cloud_config_path.with_file_name("cloud-state.json");
+    #[cfg(target_os = "linux")]
+    let stock_watcher = if let Some((profile, peer)) = paired {
+        let Some(config) = config.clone() else {
+            eprintln!("paired sync: Weft pairing is missing");
+            std::process::exit(78);
+        };
+        match profile.attach(peer, state.clone(), config, state_path.clone()).await {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                eprintln!("paired sync: {error}");
+                std::process::exit(78);
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let stock_watcher = None::<notify::RecommendedWatcher>;
+    if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
         // Keep the legacy relay updater for source/relay builds only.
         #[cfg(feature = "legacy-relay-updates")]
-        update::spawn(update_config);
+        update::spawn(config.clone());
+        cloud::spawn(state.clone(), config, state_path);
     }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real

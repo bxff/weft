@@ -2969,7 +2969,7 @@ export class CloudStore {
     originClient = "rmsyncd",
     checkStorage?: (before: number, after: number) => void,
     sharedTablet = false,
-    nativeProof?: { baseSha256: string | null; historyToken?: string },
+    nativeProof?: { baseSha256: string | null; historyToken?: string; appendOnly?: boolean },
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const publish = () => this.publishPage(user, doc, page, () => {
       const historyToken = nativeProof?.historyToken;
@@ -3040,7 +3040,7 @@ export class CloudStore {
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-    nativeProof?: { baseSha256: string | null },
+    nativeProof?: { baseSha256: string | null; appendOnly?: boolean },
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
@@ -3065,6 +3065,12 @@ export class CloudStore {
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const headDoc = RmDocument.parse(prev);
+    // A stock download can have a different history from the installed
+    // revision it replaced. The claimed basis can prove an ink append, but
+    // cannot authorize removing a stroke or replacing page structure.
+    if (nativeProof?.appendOnly && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
+      throw new SharedTabletBaseUnavailable();
+    }
     const submittedBytes = bytes;
     let submittedDoc: RmDocument | undefined;
     if (causalBase) {
@@ -3436,22 +3442,8 @@ export class CloudStore {
     | { kind: "account-fenced" } {
     return this.publishPage(user, doc, page, () => {
       if (this.isAccountFenced(user)) return { kind: "account-fenced" };
-      const scope = [user, doc, page, baseRevision] as const;
-      let sha256: string | undefined;
-      if (this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
-          WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) {
-        sha256 = sha256hex(bytes);
-        const retained = this.db.query<
-          { id: string; bytes: Uint8Array; reason: SnapshotRefusalReason }, [string, string, string, string, string]
-        >(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
-           WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256);
-        if (retained) {
-          if (Buffer.compare(retained.bytes, bytes) !== 0) {
-            throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
-          }
-          return { kind: "retained-refusal", id: retained.id, reason: retained.reason };
-        }
-      }
+      const retained = this.findRetainedSnapshot(user, doc, page, baseRevision, bytes);
+      if (retained) return { kind: "retained-refusal", ...retained };
       // The archive is charged for the exact body this guard already admits.
       const blocked = checkStorage();
       if (blocked !== null) return { kind: "blocked", response: blocked };
@@ -3460,12 +3452,47 @@ export class CloudStore {
       } catch (error) {
         const reason = snapshotRefusalReason(error);
         if (!reason) throw error;
-        const id = crypto.randomUUID();
-        this.db.run(`INSERT INTO page_legacy_snapshot_recovery
-          (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
-          [user, doc, page, id, baseRevision, sha256 ?? sha256hex(bytes), reason, Date.now(), bytes]);
+        const id = this.insertRetainedSnapshot(user, doc, page, baseRevision, bytes, reason);
         return { kind: "retained-refusal", id, reason };
       }
+    });
+  }
+
+  private findRetainedSnapshot(user: string, doc: string, page: string, base: string, bytes: Uint8Array) {
+    const scope = [user, doc, page, base] as const;
+    if (!this.db.query(`SELECT 1 FROM page_legacy_snapshot_recovery
+        WHERE user_id=? AND doc=? AND page=? AND base_revision=? LIMIT 1`).get(...scope)) return null;
+    const retained = this.db.query<{ id: string; bytes: Uint8Array; reason: SnapshotRefusalReason },
+      [string, string, string, string, string]>(`SELECT id, bytes, reason FROM page_legacy_snapshot_recovery
+        WHERE user_id=? AND doc=? AND page=? AND base_revision=? AND sha256=?`).get(...scope, sha256hex(bytes));
+    if (!retained) return null;
+    if (Buffer.compare(retained.bytes, bytes) !== 0) {
+      throw new CheckpointUnavailableError(new Error("Refused snapshot integrity mismatch"));
+    }
+    return { id: retained.id, reason: retained.reason };
+  }
+
+  private insertRetainedSnapshot(
+    user: string, doc: string, page: string, base: string, bytes: Uint8Array, reason: SnapshotRefusalReason,
+  ) {
+    const id = crypto.randomUUID();
+    this.db.run(`INSERT INTO page_legacy_snapshot_recovery
+      (user_id, doc, page, id, base_revision, sha256, reason, created_at, bytes) VALUES (?,?,?,?,?,?,?,?,?)`,
+      [user, doc, page, id, base, sha256hex(bytes), reason, Date.now(), bytes]);
+    return id;
+  }
+
+  retainStockObservation(
+    user: string, doc: string, page: string, base: string, rm: Uint8Array,
+    checkStorage: (bytes: number) => void,
+  ) {
+    return this.publishPage(user, doc, page, () => {
+      if (this.isAccountFenced(user)) return null;
+      const bytes = encodeSnapshot(rm, { shapes: [] });
+      const retained = this.findRetainedSnapshot(user, doc, page, base, bytes);
+      if (retained) return retained.id;
+      checkStorage(bytes.length);
+      return this.insertRetainedSnapshot(user, doc, page, base, bytes, "concurrent-native-scene");
     });
   }
 

@@ -933,7 +933,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|overlay|native-branch|native-branch-v2)$/.exec(path);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|overlay|native-branch|native-branch-v2)$/.exec(path);
       const scopedNative = pageMatch?.[3] === "native-branch-v2";
       // Disabled staged imports must not touch tablet authentication timestamps.
       if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
@@ -1387,9 +1387,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const token = auth.via === "device" ? req.headers.get("x-device-token") : null;
         const headers = { ...CORS, "cache-control": "no-store" };
         if (!token) return new Response(null, { status: 403, headers });
+        const replica = req.headers.get("x-weft-replica-token");
+        if (replica !== null && (replica === token || store.userForDeviceToken(replica) !== user)) {
+          return new Response(null, { status: 403, headers });
+        }
         const inventory = store.deviceInventoryState(user, token);
         if (!inventory) return new Response(null, { status: 401, headers });
-        return new Response(null, { status: 204, headers: { ...headers, "x-weft-inventory-revision": inventory.revision } });
+        return new Response(null, { status: 204, headers: {
+          ...headers, "x-weft-inventory-revision": inventory.revision,
+          ...(replica !== null && { "x-weft-replica-verified": "1" }),
+        } });
       }
       if (path === "/api/documents" && req.method === "GET") {
         // The DAEMON (device) needs the full authoritative tree (it manages it);
@@ -2924,7 +2931,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
         const uploadBranch = kind === "native-branch" || scopedNative;
-        const historyUpload = kind === "rm-with-history";
+        const stockObservation = kind === "rm-observed";
+        const historyUpload = kind === "rm-with-history" || stockObservation;
         if (kind === "rm" || uploadBranch || historyUpload) {
           if (req.method === "GET" && (kind === "rm" || scopedNative)) {
             if (scopedNative) {
@@ -3026,6 +3034,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
                 baseSha256: req.headers.get("x-weft-native-base-sha256"),
+                ...(stockObservation && { appendOnly: true }),
                 ...(historyToken && { historyToken }),
               }
               : undefined;
@@ -3055,7 +3064,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               return json({ error: "unauthorized" }, 401);
             }
             const sharedTablet = auth.via === "device" &&
-              (store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
+              (stockObservation || store.hasMultipleDeviceClients(user) || store.requiresSharedTabletMerge(user, doc, page));
             // First upload (nothing to merge) is still a blob. The first
             // shared, changed write pins that exact common base before it
             // can be replaced. Single-tablet and opaque client paths stay as
@@ -3082,6 +3091,22 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                   // binds a new daemon's deferred pull to this exact relay head.
                   const currentRevision = store.isOpModePage(user, doc, page)
                     ? store.deviceRevision(user, doc, page) : store.getPage(user, doc, page)?.revision;
+                  if (stockObservation) {
+                    let recoveryId: string | null;
+                    try {
+                      recoveryId = store.retainStockObservation(user, doc, page, base, body.bytes, bytes => {
+                        const blocked = storageGuard(user, bytes, doc);
+                        if (blocked) throw blocked;
+                      });
+                    } catch (retentionError) {
+                      if (retentionError instanceof Response) return retentionError;
+                      throw retentionError;
+                    }
+                    if (!recoveryId) return json({ error: "unauthorized" }, 401);
+                    return json({
+                      error: "Stock page kept for review", reason: "missing-tablet-base", currentRevision, recoveryId,
+                    }, 422, { ...proofHeaders, "x-weft-snapshot-recovery-id": recoveryId });
+                  }
                   if (textRefusal) return json({ error: textRefusal, reason: textRefusal, currentRevision }, 422);
                   const missing = error instanceof SharedTabletBaseUnavailable;
                   return json({

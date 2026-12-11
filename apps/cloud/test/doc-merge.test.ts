@@ -356,6 +356,7 @@ test("device inventory revisions reject delayed snapshots and recheck authority 
   const account = "inventory-revision";
   const token = server.store.mintDeviceToken(account, "tablet");
   const sibling = server.store.mintDeviceToken(account, "sibling");
+  const other = server.store.mintDeviceToken("other-account", "other");
   const url = "http://localhost/api/documents";
   const revision = (response: Response) => response.headers.get("x-weft-inventory-revision");
   const send = (method: string, credential?: string, body?: BodyInit, base?: string) => {
@@ -390,6 +391,14 @@ test("device inventory revisions reject delayed snapshots and recheck authority 
     expect(initial.status).toBe(204);
     expect(initial.headers.get("cache-control")).toBe("no-store");
     expect(revision(initial)).toBe("0");
+    expect(initial.headers.get("x-weft-replica-verified")).toBeNull();
+    const checkReplica = (replica: string) => server.fetch(new Request(url, {
+      method: "HEAD", headers: { "x-device-token": token, "x-weft-replica-token": replica },
+    }));
+    expect((await checkReplica(sibling)).headers.get("x-weft-replica-verified")).toBe("1");
+    for (const incompatible of [token, other, "revoked-token"]) {
+      expect((await checkReplica(incompatible)).status).toBe(403);
+    }
 
     const seeded = await send("PUT", token, set([a]));
     expect(seeded.status).toBe(200);

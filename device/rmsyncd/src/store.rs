@@ -24,6 +24,7 @@ pub struct Store {
     /// .tree and the second clobbers the first's hash patch. Always taken AFTER
     /// the page lock (order page -> tree, no deadlock).
     tree_lock: Arc<Mutex<()>>,
+    stock_owns_index: bool,
     document_reloads: Option<document_reload::Queue>,
 }
 
@@ -180,8 +181,15 @@ impl Store {
             xochitl_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
+            stock_owns_index: false,
             document_reloads: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_stock_index(mut self) -> Self {
+        self.stock_owns_index = true;
+        self
     }
 
     pub(crate) fn with_document_reload_queue(mut self, path: PathBuf) -> Self {
@@ -616,6 +624,11 @@ impl Store {
     }
 
     async fn finish_page_write(&self, doc: &str, page: &str, old_hash: Option<&[u8; 32]>, new_hash: &[u8; 32]) {
+        // Stock computes its own hash and metadata changes before uploading
+        // from the private library. Only direct editor writes need a refresh.
+        if self.stock_owns_index {
+            return;
+        }
         let _tree_guard = self.tree_lock.lock().await;
         if let Err(e) = self.patch_tree(doc, page, old_hash, new_hash, None) {
             eprintln!("store: .tree patch skipped: {e}");
