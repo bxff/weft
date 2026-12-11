@@ -57,12 +57,9 @@ impl EditorProcess {
     }
 
     #[cfg(test)]
-    pub(crate) fn fixture() -> Self {
-        Self::pin(
-            std::process::id(),
-            Executable::at(std::path::Path::new("/proc/self/exe")).unwrap(),
-        )
-        .unwrap()
+    pub(crate) fn fixture(pid: u32) -> Self {
+        let path = format!("/proc/{pid}/exe");
+        Self::pin(pid, Executable::at(std::path::Path::new(&path)).unwrap()).unwrap()
     }
 
     pub(crate) fn invocation(self) -> Option<String> {

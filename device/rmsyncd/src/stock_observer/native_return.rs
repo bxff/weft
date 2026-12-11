@@ -748,7 +748,13 @@ mod tests {
         let context = sha256_hex(b"root");
         let name = format!("{DOC}.{PAGE}.{digest}.{context}");
         queue.stage(DOC, PAGE, "root", &context, BODY).unwrap();
-        let sender = NativeReturn::new(writes.clone(), Some(EditorProcess::fixture())).unwrap();
+        let editor_process = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let editor = EditorProcess::fixture(editor_process.id().unwrap());
+        let sender = NativeReturn::new(writes.clone(), Some(editor)).unwrap();
         sender
             .deliver(&queue.directory, &outbox, None)
             .await
@@ -781,7 +787,7 @@ mod tests {
             .await
             .unwrap();
         assert!(outbox.join(&name).exists());
-        let reopened = NativeReturn::new(writes.clone(), Some(EditorProcess::fixture())).unwrap();
+        let reopened = NativeReturn::new(writes.clone(), Some(editor)).unwrap();
         reopened
             .deliver(&queue.directory, &outbox, None)
             .await
@@ -793,7 +799,7 @@ mod tests {
             .await
             .unwrap();
         assert!(outbox.join(&name).exists());
-        NativeReturn::new(writes, Some(EditorProcess::fixture()))
+        NativeReturn::new(writes, Some(editor))
             .unwrap()
             .deliver(&queue.directory, &outbox, None)
             .await
