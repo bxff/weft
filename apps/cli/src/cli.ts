@@ -671,6 +671,8 @@ async function setup(): Promise<void> {
 async function setupPaired(profile: string): Promise<void> {
     const { pairedDirectory, pairedGenerator } = await import('./paired-service')
     const contents = readFileSync(profile, 'utf8')
+    const installedRelay = `${INSTALL_DIR}/cloud.json`
+    const usesInstalledRelay = JSON.parse(contents)?.relayConfig === installedRelay
     if (!DRY && flags.release === undefined && !existsSync(DAEMON_BIN)) {
         throw Error('Use --release with a paired tablet release or build the Paper Pro daemon with paired-broker.')
     }
@@ -696,7 +698,12 @@ for directory in /home /home/root ${INSTALL_DIR}; do
 done
 if [ ! -e ${pairedDirectory} ] && [ ! -L ${pairedDirectory} ]; then mkdir ${pairedDirectory}; fi
 private_install_directory ${pairedDirectory} || { echo 'Unsafe paired service directory.' >&2; exit 1; }
-mkdir ${deployment}
+${usesInstalledRelay ? `# Legacy installations could leave this pairing file readable.
+if [ -f ${installedRelay} ] && [ ! -L ${installedRelay} ] &&
+    [ "$(stat -c '%u:%h' ${installedRelay})" = 0:1 ]; then
+    chmod 600 ${installedRelay}
+fi
+` : ''}mkdir ${deployment}
 `))
         setupStep('deploy paired daemon', scp(binary, `${deployment}/rmsyncd`))
         setupStep('stage paired profile', run(
