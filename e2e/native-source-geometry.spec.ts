@@ -307,8 +307,8 @@ test('flushing a different photo keeps Undo behind a deferred tablet change', as
         }] : []) ?? []
     })
     const image = async (uuid: string) => (await canvas()).find(shape => shape.uuid === uuid)!
-    const nativeX = async (uuid: string) => {
-        const bytes = new Uint8Array(await (await page.request.get(path)).body())
+    const nativeX = async (uuid: string, saved?: number[]) => {
+        const bytes = new Uint8Array(saved ?? await (await page.request.get(path)).body())
         for (const [, item] of RmDocument.parse(bytes).tree().walk()) {
             if (item.kind === 'image' && bytesToUuidLE(item.uuid.value) === uuid) return item.vertices[0]!
         }
@@ -343,12 +343,18 @@ test('flushing a different photo keeps Undo behind a deferred tablet change', as
     await devicePut(token, doc, sheet, tablet.serialize(), head.headers()['x-rm-revision'])
     await expect.poll(async () => (await image(witness))?.x).toBeCloseTo(c.x + 45 * RM_SCALE)
     expect((await image(selected)).x).toBeCloseTo(250 * RM_SCALE)
-    await page.evaluate(({ id, x }) => {
-        const editor = (window as unknown as { __weftEditor: Editor }).__weftEditor
+    const saved = await page.evaluate(async ({ id, x }) => {
+        const { __weftEditor: editor, __weftController: controller } = window as unknown as {
+            __weftEditor: Editor
+            __weftController: { flush(): Promise<void>; exportRmBytes(): Uint8Array }
+        }
         editor.run(() => editor.updateShape({ id, type: 'image', x }), { history: 'ignore' })
-        // SDK 5.6 projects native gestures on pointer-up before applying deferred source updates.
         editor.inputs.getIsPointing = () => false
+        // Let the deferred refresh run before the SDK delivers this frame’s move.
+        await controller.flush()
+        return Array.from(controller.exportRmBytes())
     }, { id: a.id, x: 50 * RM_SCALE })
+    expect(await nativeX(moved, saved)).toBeCloseTo(50)
     await expect.poll(() => nativeX(moved)).toBeCloseTo(50)
     await expect.poll(async () => (await image(selected)).x).toBeCloseTo(295 * RM_SCALE)
     expect((await image(selected)).generation).toBe(b.generation + 1)

@@ -2273,6 +2273,8 @@ export class StudioController {
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
         if (this.disposed) return
+        // A pending refresh can fire between pointer-up and the next frame.
+        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
         const missingFonts = this.missingProjectionFonts()
         if (missingFonts.size) {
             for (const key of missingFonts) {
@@ -2465,6 +2467,8 @@ export class StudioController {
             if (this.editor.inputs.getIsPointing()) {
                 this.schedule()
             } else {
+                // Another drag may have landed while this batch was saving.
+                this.editor.store._flushHistory()
                 this.pendingAnchorReflow = false
                 this.refreshTextLayout()
             }
@@ -4242,7 +4246,7 @@ export class StudioController {
         if (this.disposed || !this.replicaScopeCurrent()) return
         // A peer update can land before the SDK delivers this frame's user
         // changes. Record those edits before resolving their display gaps.
-        if (this.opts.replica?.guardedSaves || this.browserOrderTies.size) this.editor.store._flushHistory()
+        this.editor.store._flushHistory()
         let inkChanged = false
         let visibilityChanged = false
         let orderChanged = false
