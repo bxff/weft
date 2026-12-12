@@ -299,12 +299,13 @@ test.describe('high-density notebook camera', () => {
         const clip = { x:745, y:376, width:110, height:148 }
         const atScale = async (z: number) => {
             const scale = z * RM_SCALE * 3
-            // Observe the published surface on each frame, including after context loss.
+            // Software rendering at 4800 × 2700 can take several seconds at
+            // maximum zoom. Leave time to report the last camera on failure.
             await page.waitForFunction(expected => {
                 const canvas = document.querySelector<HTMLCanvasElement>('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]')
                 return canvas?.checkVisibility({ visibilityProperty: true }) &&
                     Math.abs(JSON.parse(canvas.dataset.camera!).scale - expected) < 5e-9
-            }, scale, { timeout: 5000 }).catch(async error => {
+            }, scale, { timeout: 15_000 }).catch(async error => {
                 const camera = await detail.getAttribute('data-camera', { timeout: 1000 }).catch(() => null)
                 throw new Error(`Zoom ${z} expected scale ${scale}, last published camera ${camera}`, { cause: error })
             })
