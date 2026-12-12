@@ -181,6 +181,10 @@ impl Home<'_> {
     }
 }
 
+fn book_writer(replica: &str, library: &str) -> String {
+    Vault::id(format!("writer/1/{replica}/{library}").as_bytes())[..32].into()
+}
+
 impl Enrollment {
     fn open(
         self,
@@ -202,8 +206,7 @@ impl Enrollment {
         let mut relay = sync.map(|c| c.connect(&library, from)).transpose()?;
         let nested = matches!(home, Home::Library(_));
         if let Some(r) = relay.as_mut().filter(|_| nested) {
-            r.writer =
-                Vault::id(format!("writer/1/{}/{}", r.writer, library).as_bytes())[..32].into();
+            r.writer = book_writer(&r.writer, &library);
         }
         let joining = relay.as_mut().filter(|r| r.from.is_some());
         let dir = root.join(match &joining {
@@ -554,7 +557,11 @@ impl Notebook {
 // directory has no document UUID. Only scopes and tips leave the tablet.
 type Registry = Arc<Mutex<BTreeMap<String, (String, Arc<relay::Signal>)>>>;
 
-fn start(mut book: Notebook, state: &crate::server::AppState, registry: &Registry) {
+fn start(
+    mut book: Notebook,
+    state: &crate::server::AppState,
+    registry: &Registry,
+) -> tokio::task::JoinHandle<()> {
     let signal = relay::Signal::new(&book.journal.lock().unwrap());
     registry.lock().unwrap().insert(
         book.document.clone(),
@@ -563,20 +570,31 @@ fn start(mut book: Notebook, state: &crate::server::AppState, registry: &Registr
     let state = state.clone();
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
     tokio::spawn(async move {
-        if let Some(mut relay) = book.relay.take() {
-            while let Err(e) = book.join(&mut relay, &state).await {
+        let mut connection = book.relay.take();
+        if let Some(relay) = &mut connection {
+            while let Err(e) = book.join(relay, &state).await {
                 eprintln!("Encrypted enrollment pending: {e}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
-            tokio::spawn(relay::run(relay, book.journal.clone(), signal.clone()));
         }
-        loop {
-            if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
-                eprintln!("Encrypted notebook pending: {e}");
+        // A registration handoff must stop both halves of this writer.
+        let log = book.journal.clone();
+        let exchange = async {
+            if let Some(relay) = connection {
+                relay::run(relay, log, signal.clone()).await;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
-        }
-    });
+        };
+        let local = async {
+            loop {
+                if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
+                    eprintln!("Encrypted notebook pending: {e}");
+                }
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
+            }
+        };
+        tokio::join!(exchange, local);
+    })
 }
 
 pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {

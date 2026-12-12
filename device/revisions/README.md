@@ -49,7 +49,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. If the tablet already has a copy of a notebook, the files must match exactly.
+Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. An existing notebook can join from its original registered version or the latest one. All its files must match the same version. If two tablets start from the same copy while offline, Weft brings their later edits into one history when they reconnect.
 
 Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
 

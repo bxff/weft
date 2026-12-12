@@ -195,11 +195,7 @@ impl Directory {
                     tokio::spawn(relay::poll(sync.clone(), registry.clone()));
                     poll = false;
                 }
-                let delay = if pull || self.pending.is_empty() {
-                    5
-                } else {
-                    1
-                };
+                let delay = if pull || self.enrolling() == 0 { 5 } else { 1 };
                 tokio::select! {
                     _ = signal.wake.notified() => pull = true,
                     _ = signal.received.notified(), if !pull => {},
@@ -228,7 +224,7 @@ impl Directory {
         }
         // Give a bulk import one second to collect other completed books.
         let ready = additions.iter().filter(|e| e.book.is_some()).count();
-        if batch && !changed && ready < self.pending.len() {
+        if batch && !changed && ready < self.enrolling() {
             return Ok(false);
         }
         entries.extend(additions);
@@ -284,10 +280,25 @@ impl Directory {
             if entry.book.is_none() {
                 visible.insert(entry.document.clone());
             }
+            if self
+                .pending
+                .get(&entry.document)
+                .and_then(|p| p.download.as_ref())
+                .is_some_and(|t| !t.is_finished())
+            {
+                continue;
+            }
             if !self.opened.contains_key(&entry.document) {
                 match self.enroll(entry, parent, sync, state, registry).await {
                     Ok(open) => {
-                        self.dirty |= self.pending.remove(&entry.document).is_some();
+                        if self
+                            .pending
+                            .get(&entry.document)
+                            .is_some_and(|p| p.joined.is_none())
+                        {
+                            self.pending.remove(&entry.document);
+                            self.dirty = true;
+                        }
                         self.opened.insert(entry.document.clone(), open);
                     }
                     Err(e) => eprintln!("Encrypted library pending: {e}"),
@@ -314,7 +325,7 @@ impl Directory {
     }
 
     async fn enroll(
-        &self,
+        &mut self,
         entry: &Entry,
         parent: &str,
         sync: &relay::Connection,
@@ -322,23 +333,43 @@ impl Directory {
         registry: &Registry,
     ) -> io::Result<Option<OpenBook>> {
         let doc = &entry.document;
-        if let Some((id, local)) = self.pending.iter().find(|(id, pending)| {
+        let mut transfer = false;
+        if let Some((id, local)) = self.pending.iter_mut().find(|(id, pending)| {
             id.eq_ignore_ascii_case(doc)
-                || entry
-                    .book
-                    .as_ref()
-                    .is_some_and(|b| b.library == pending.library)
+                || entry.book.as_ref().is_some_and(|b| {
+                    b.library == pending.library
+                        || pending
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.library == b.library)
+                })
         }) {
             let book = entry.book.as_ref().ok_or_else(invalid)?;
-            if id != doc
-                || local.library != book.library
-                || local.key != book.key
-                || local.kind != book.kind
-            {
+            if id != doc || local.kind != book.kind {
                 return Err(invalid());
             }
-            if let Some(log) = &local.log {
-                return Ok(Some(OpenBook::new(book, log)));
+            transfer = local.library != book.library;
+            if transfer {
+                if local.key == book.key {
+                    return Err(invalid());
+                }
+                if local.target.is_none() {
+                    local.target = Some(book.clone());
+                    self.dirty = true;
+                }
+                if local.target.as_ref() != Some(book) {
+                    return Err(invalid());
+                }
+                if self.dirty {
+                    self.persist_enrollment()?;
+                }
+            } else {
+                if local.key != book.key || local.target.is_some() {
+                    return Err(invalid());
+                }
+                if let Some(log) = &local.log {
+                    return Ok(Some(OpenBook::new(book, log)));
+                }
             }
         }
         if let Some(book) = &entry.book {
@@ -356,6 +387,24 @@ impl Directory {
                     Some(book.kind.clone()),
                 )
             })?;
+            if transfer {
+                let pending = self.pending.get_mut(doc).ok_or_else(invalid)?;
+                let fresh = pending.joined.is_none();
+                pending
+                    .handoff(
+                        &mut child,
+                        book,
+                        &self.relay.writer,
+                        entry.indexed.as_deref(),
+                    )
+                    .await?;
+                if fresh {
+                    // A failed sync can follow a successful rename. Keep both
+                    // writers stopped until the same decision is durable.
+                    self.dirty = true;
+                    self.persist_enrollment()?;
+                }
+            }
             let open = OpenBook::new(book, &child.journal);
             open.indexed.lock().unwrap().clone_from(&entry.indexed);
             child.indexed = Some(open.indexed.clone());

@@ -10,6 +10,15 @@ pub(super) struct Pending {
     pub kind: String,
     #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
+    #[serde(skip)]
+    task: Option<tokio::task::JoinHandle<()>>,
+    // Keep the key to the original captures after switching to another scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Book>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<String>,
+    #[serde(skip)]
+    pub download: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -40,7 +49,78 @@ impl Pending {
             key: hex::encode(random()?),
             kind: kind.into(),
             log: None,
+            task: None,
+            target: None,
+            joined: None,
+            download: None,
         })
+    }
+
+    pub(super) async fn handoff(
+        &mut self,
+        child: &mut Notebook,
+        key: &Book,
+        replica: &str,
+        indexed: Option<&str>,
+    ) -> io::Result<()> {
+        let relay = child.relay.as_ref().ok_or_else(invalid)?;
+        if let Some(tip) = &self.joined {
+            if !child
+                .journal
+                .lock()
+                .unwrap()
+                .history()
+                .on_branch(&relay.writer, tip)
+            {
+                return Err(io::Error::other("Incomplete transferred notebook"));
+            }
+            return Ok(());
+        }
+        let source = self.log.as_ref().ok_or_else(invalid)?;
+        let listed = indexed.unwrap_or(&key.revision);
+        if !child.journal.lock().unwrap().history().is_confirmed(listed) {
+            // A slow or unavailable notebook must not block library discovery.
+            let mut remote = child.relay.take().ok_or_else(invalid)?;
+            let log = child.journal.clone();
+            let pin = listed.to_owned();
+            self.download = Some(tokio::spawn(async move {
+                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                if let Err(e) = remote.bootstrap(&log, &pin).await {
+                    eprintln!("Encrypted registration pending: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }));
+            return Err(io::Error::other("Fetching registered notebook"));
+        }
+        let old = book_writer(replica, &self.library);
+        let (count, tip) = tokio::task::block_in_place(|| {
+            let prior = source.lock().unwrap();
+            let mut target = child.journal.lock().unwrap();
+            if !target
+                .history()
+                .live_range(&key.library, &key.revision, listed)
+            {
+                return Err(invalid());
+            }
+            verify_member(&target, &key.revision, &child.document, Some(&key.kind))?;
+            target.enroll_from(&relay.writer, &key.revision, &prior, &old)?;
+            let task = self.task.as_ref().ok_or_else(invalid)?;
+            task.abort();
+            let count = prior.ids().len();
+            Ok::<_, io::Error>((
+                count,
+                target.history().head(&relay.writer).ok_or_else(invalid)?,
+            ))
+        })?;
+        // A capture already executing on the blocking pool can finish after
+        // cancellation. Let the next pass include that save before switching.
+        let task = self.task.take().unwrap();
+        let _ = task.await;
+        if self.log.take().unwrap().lock().unwrap().ids().len() != count {
+            return Err(io::Error::other("Notebook changed during registration"));
+        }
+        self.joined = Some(tip);
+        Ok(())
     }
 
     fn confirmed(&self, doc: &str) -> io::Result<Option<Entry>> {
@@ -81,6 +161,19 @@ impl Pending {
 }
 
 impl Directory {
+    pub(super) fn enrolling(&self) -> usize {
+        self.pending.values().filter(|p| p.joined.is_none()).count()
+    }
+
+    pub(super) fn persist_enrollment(&mut self) -> io::Result<()> {
+        self.journal
+            .lock()
+            .unwrap()
+            .save_enrollment(&self.relay.writer, &serde_json::to_vec(&self.pending)?)?;
+        self.dirty = false;
+        Ok(())
+    }
+
     fn discover(&mut self, doc: String, store: &Store) -> io::Result<Option<Entry>> {
         let path = store.xochitl_dir.join(format!("{doc}.metadata"));
         let bytes = read(&path)?;
@@ -125,7 +218,12 @@ impl Directory {
             .iter()
             .filter_map(|entry| entry.book.as_ref().map(|book| &book.library))
             .collect();
-        known.extend(self.pending.values().map(|book| &book.library));
+        for p in self.pending.values() {
+            known.insert(&p.library);
+            if let Some(target) = &p.target {
+                known.insert(&target.library);
+            }
+        }
         for file in fs::read_dir(&self.path)? {
             let file = file?;
             let scope = file.file_name().into_string().map_err(|_| invalid())?;
@@ -161,13 +259,12 @@ impl Directory {
             }
         }
         if self.dirty {
-            self.journal
-                .lock()
-                .unwrap()
-                .save_enrollment(&self.relay.writer, &serde_json::to_vec(&self.pending)?)?;
-            self.dirty = false;
+            self.persist_enrollment()?;
         }
         for (doc, pending) in &mut self.pending {
+            if pending.joined.is_some() {
+                continue;
+            }
             if pending.log.is_none() {
                 let enrollment = Enrollment {
                     document: doc.clone(),
@@ -183,13 +280,12 @@ impl Directory {
                 ) {
                     Ok(book) => {
                         pending.log = Some(book.journal.clone());
-                        start(book, state, registry);
+                        pending.task = Some(start(book, state, registry));
                     }
                     Err(e) => eprintln!("Encrypted capture pending: {e}"),
                 }
             }
-            // A competing registration must not take over a local writer.
-            // Continue capturing it even when its scope cannot be published.
+            // Follow a competing registration only after a verified handoff.
             if registered.contains(&doc.to_ascii_lowercase()) {
                 continue;
             }
