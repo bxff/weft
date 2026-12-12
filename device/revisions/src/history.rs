@@ -260,6 +260,10 @@ impl History {
         }
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
     pub fn head(&self, branch: &str) -> Option<String> {
         self.heads.get(branch).cloned()
     }
@@ -317,6 +321,12 @@ impl History {
             return Err("Revision too large");
         }
         self.vault.seal(Kind::Revision, &plain)
+    }
+
+    /// Derive routing from the authenticated packet even for an offline retry.
+    pub fn routing(&self, id: &str, sealed: &[u8]) -> Result<Vec<String>, &'static str> {
+        let h = decode(&self.vault, id, sealed)?.header;
+        Ok(vec![h.branch, h.parent])
     }
 
     pub fn ingest(
