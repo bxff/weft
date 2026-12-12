@@ -155,6 +155,7 @@ mod tests {
     }
 }
 
+pub mod catalogue;
 mod history;
 #[cfg(unix)]
 pub use history::disk::{Delivery, Journal};

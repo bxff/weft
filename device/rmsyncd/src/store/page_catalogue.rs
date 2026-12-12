@@ -9,11 +9,11 @@ use std::{
 use crate::native_capture::{exchange_entries, regular_file, uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use weft_revisions::catalogue::{deleted, live_order, notebook_pages, position, MAX_PAGES};
 
 use super::{sha256_hex, sync_directory, PageEntry, Store};
 
 const MAX_CATALOGUE: u64 = 32 << 20;
-const MAX_PAGES: usize = 4096;
 const STAGED_PREFIX: &str = ".weft-catalogue-";
 
 #[derive(Deserialize)]
@@ -46,46 +46,6 @@ fn deferred() -> io::Error {
         io::ErrorKind::WouldBlock,
         "native notebook catalogue changed or is unsupported",
     )
-}
-
-fn position(page: &Value) -> Option<&str> {
-    page.pointer("/idx/value")?.as_str().filter(|key| {
-        (2..=64).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_lowercase())
-    })
-}
-
-fn deleted(page: &Value) -> Option<bool> {
-    match page.pointer("/deleted/value").and_then(Value::as_u64) {
-        None if page.get("deleted").is_none() => Some(false),
-        Some(0) => Some(false),
-        Some(1) => Some(true),
-        _ => None,
-    }
-}
-
-fn live_order(content: &Value) -> Option<Vec<String>> {
-    if content["fileType"] != "notebook" || content["formatVersion"].as_u64() != Some(2) {
-        return None;
-    }
-    let pages = content.pointer("/cPages/pages")?.as_array()?;
-    if pages.len() > MAX_PAGES {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let mut order = Vec::new();
-    for page in pages {
-        let id = page["id"]
-            .as_str()
-            .filter(|id| uuid(id) && seen.insert(*id))?;
-        if !deleted(page)? {
-            order.push((position(page)?, id));
-        }
-    }
-    order.sort_unstable();
-    if order.is_empty() || order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return None;
-    }
-    Some(order.into_iter().map(|(_, id)| id.to_owned()).collect())
 }
 
 fn next_position(position: &str) -> Option<String> {
@@ -234,7 +194,7 @@ impl Store {
             return None;
         }
         let (_, bytes) = read_leaf(&self.xochitl_dir, &format!("{doc}.content")).ok()?;
-        live_order(&serde_json::from_slice(&bytes).ok()?)
+        notebook_pages(&bytes).ok()
     }
 
     /// The staging name holds the proposed bytes before the swap and the

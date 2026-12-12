@@ -2255,6 +2255,7 @@ dependencies = [
  "hex",
  "postcard",
  "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "wasm-bindgen",

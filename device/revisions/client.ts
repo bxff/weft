@@ -1,7 +1,7 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, notebook_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -383,6 +383,12 @@ export class Notebook {
             }
             if (rows.length < 128) return
         }
+    }
+
+    async pages(tip: string) {
+        const content = await this.read(tip, 'content')
+        if (!content) throw Error('Missing notebook catalogue')
+        return notebook_pages(content)
     }
 
     async read(tip: string, key: string) {

@@ -221,7 +221,10 @@ test('the companion captures offline undo and image replacements, then reconcile
         writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
         writeFileSync(join(live, document + '.content'), JSON.stringify({
             fileType: 'notebook', formatVersion: 2,
-            cPages: { pages: [{ id: page, idx: { value: 'aa' } }, { id: second, idx: { value: 'bb' } }] },
+            cPages: { pages: [
+                { id: second, idx: { value: 'bb' } }, { id: crypto.randomUUID(), deleted: { value: 1 } },
+                { id: page, idx: { value: 'aa' } },
+            ] },
         }))
         writeFileSync(received, blank)
         writeFileSync(ink, blank)
@@ -351,6 +354,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             const recover = (file: string) => Notebook.recover(file, relay, async () => script, new MemoryStorage())
             const recovered = await recover(keyFile)
             expect(recovered.tip).toBe(combined)
+            expect(await recovered.book.pages(combined)).toEqual([page, second])
             expect(await recovered.book.read(combined, second + '/ink')).toEqual(drawn)
             const copy = join(root, 'peer')
             cpSync(live, copy, { recursive: true })
