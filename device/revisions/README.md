@@ -53,7 +53,9 @@ Choose **Open notebook** to draw, type or edit layers. Use the page menu to inse
 
 Choose **History** to see earlier versions of this page. **Restore** saves the selected version as a new edit, including its photos. Other pages stay where they are.
 
-**Sync** uploads saved edits and merges tablet changes in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. It can also combine new pen strokes on the same page when both writers kept the default layer and earlier ink intact. Pages with text, images or browser shapes still need the browser for overlapping edits.
+While the notebook is open, Weft sends saved edits and checks for updates. A change from another device appears when you finish drawing or typing. Choose **Sync** to check immediately.
+
+Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. It can also combine new pen strokes on the same page when both writers kept the default layer and earlier ink intact. Pages with text, images or browser shapes still need the browser for overlapping edits.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 

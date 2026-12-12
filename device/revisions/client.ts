@@ -17,6 +17,23 @@ export { init, Action, Changes, IdbStorage, MemoryStorage }
 export type NotebookKey = { relay: string; library: string; key: string }
 type Header = { id: string; parent: string; branch: string }
 type Token = () => Promise<string>
+
+// Cancelling one exchange must not cancel a shared credential refresh.
+async function credential(token: Token, signal?: AbortSignal) {
+    if (!signal) return token()
+    signal.throwIfAborted()
+    let abort: () => void
+    const stopped = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason)
+        signal.addEventListener('abort', abort)
+    })
+    try {
+        return await Promise.race([token(), stopped])
+    } finally {
+        signal.removeEventListener('abort', abort!)
+    }
+}
+
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 const decode = (value: Uint8Array) => JSON.parse(new TextDecoder().decode(value))
 const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, pair => parseInt(pair, 16))
@@ -123,6 +140,7 @@ export class Notebook {
     private writes = Promise.resolve()
     private displayed?: string
     private signal?: AbortSignal
+    private exchanging = false
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         this.library = credential.library
@@ -226,13 +244,16 @@ export class Notebook {
         return value
     }
 
-    private async request(path: string, body?: Uint8Array, parent?: string, legacy?: { base: string; token: Token }) {
-        const token = await (legacy ? legacy.token() : this.token())
+    private async request(path: string, signal?: AbortSignal, { body, parent, legacy }: {
+        body?: Uint8Array; parent?: string | undefined; legacy?: { base: string; token: Token }
+    } = {}) {
+        signal = signal && this.signal ? AbortSignal.any([signal, this.signal]) : signal ?? this.signal
+        const token = await credential(legacy?.token ?? this.token, signal)
         if (!token || this.closed) throw Error('Notebook is locked')
         if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
         if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
         const response = await fetch((legacy?.base ?? this.url) + path, {
-            method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: this.signal ?? null,
+            method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
         })
@@ -276,13 +297,16 @@ export class Notebook {
     editorTip(live = this.library) {
         const head = this.head(live)
         if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
-        return this.head(this.editorId) ?? this.displayed ?? head
+        return this.tips.get(this.editorId) ?? this.displayed ?? head
     }
 
     // A restore must see any edit saved by another tab before it sends.
-    private async withEditor<T>(work: () => Promise<T>) {
+    private async withEditor<T>(work: () => Promise<T>, ifAvailable = false) {
         if (this.store instanceof IdbStorage && globalThis.navigator?.locks) {
-            return navigator.locks.request(this.prefix + 'editor', work)
+            return navigator.locks.request(this.prefix + 'editor', { ifAvailable }, lock => {
+                if (!lock) throw Error('Editor is busy')
+                return work()
+            })
         }
         if (busyEditors.has(this.store)) throw Error('Editor is busy')
         busyEditors.add(this.store)
@@ -318,29 +342,40 @@ export class Notebook {
         })
     }
 
-    async exchangeEditor(live = this.library) {
-        await this.flushDraft(this.editorId)
-        return this.sync(live)
+    async exchangeEditor(live = this.library, signal?: AbortSignal) {
+        if (this.exchanging) throw Error('Sync in progress')
+        this.exchanging = true
+        try {
+            await this.flushDraft(this.editorId, signal)
+            return await this.sync(live, signal)
+        } finally {
+            this.exchanging = false
+        }
     }
 
+    get editorAuthor() { return bytesToUuidLE(bytes(this.editorId)) }
+
     editorUpdate() {
-        if (this.head(this.editorId)) return this.index.adoption_target(this.editorId)
         const live = this.head(this.library)
+        const observed = this.head(this.editorId)
+        if (observed !== this.tips.get(this.editorId)) return live
+        if (observed) return this.index.adoption_target(this.editorId)
         return this.displayed && this.displayed !== live ? live : undefined
     }
 
     // Called when the canvas is idle. The editor may have saved again since
     // the exchange finished, in which case the old proposal is obsolete.
     adoptEditor(parent: string, target: string) {
-        return this.edit(async () => {
+        return this.withEditor(() => this.write(async () => {
             if (!target || parent !== this.editorTip() || target !== this.editorUpdate()) throw Error('Page changed')
-            if (!this.head(this.editorId)) {
-                await this.checkEditor()
+            const writer = await this.checkEditor(true)
+            if (!writer) {
                 this.displayed = target
                 return target
             }
-            return this.append(this.editorId, parent, new Changes(), Action.Adopt, target)
-        })
+            if (!this.index.adoption_target(this.editorId)) return writer
+            return this.append(this.editorId, writer, new Changes(), Action.Adopt, target)
+        }), true)
     }
 
     async syncEditor(live = this.library) {
@@ -380,9 +415,9 @@ export class Notebook {
         return id
     }
 
-    async flushDraft(writer: string) {
+    async flushDraft(writer: string, signal?: AbortSignal) {
         for (const [id, branch] of [...this.unsent]) {
-            if (branch === writer && this.unsent.has(id)) await this.publish(id)
+            if (branch === writer && this.unsent.has(id)) await this.publish(id, signal)
         }
     }
 
@@ -428,7 +463,7 @@ export class Notebook {
             !sameBytes(await this.read(live, 'document') ?? null, new TextEncoder().encode(document)) ||
             !(await this.pages(live)).includes(page)) throw Error('Wrong notebook or page')
         const base = relay + '/api/documents/' + document + '/pages/' + page
-        const get = (path: string) => this.request(path, undefined, undefined, { base, token: source.token })
+        const get = (path: string) => this.request(path, undefined, { legacy: { base, token: source.token } })
         type Point = { kind: 'snapshot' | 'op' | 'revert'; seq: number; snapSeq?: number }
         const inventory = async () => ({
             history: await (await get('/history?limit=5000')).json(),
@@ -545,8 +580,8 @@ export class Notebook {
 
     // Reproducible proposals need no separate outbox. Both inputs are
     // already durable and a lost reply is resolved by the next pull.
-    async sync(live: string) {
-        await this.pull()
+    async sync(live: string, signal?: AbortSignal) {
+        await this.pull(true, signal)
         const held: string[] = []
         for (const source of this.index.replica_tips()) {
             if (this.unsent.has(source)) continue
@@ -576,7 +611,7 @@ export class Notebook {
                 }
                 const sealed = this.index.prepare(live, parent, Action.Merge, source, changes)
                 try {
-                    await this.send(Vault.id(sealed), sealed, [live, parent, source])
+                    await this.send(Vault.id(sealed), sealed, [live, parent, source], signal)
                     break
                 } catch (error) {
                     if (error === 'Concurrent page retirement' || error === 'Overlapping edits') {
@@ -584,7 +619,7 @@ export class Notebook {
                         break
                     }
                     if (retry || (error as { status?: number })?.status !== 409) throw error
-                    await this.pull()
+                    await this.pull(true, signal)
                 }
             }
         }
@@ -601,50 +636,50 @@ export class Notebook {
         return [...this.unsent.keys(), ...(await this.store.keys(path)).map(key => key.slice(path.length))]
     }
 
-    async publish(id: string) {
+    async publish(id: string, signal?: AbortSignal) {
         const local = this.unsent.has(id)
         if (!local && this.index.contains(id)) {
             // A restored relay can have our latest cursor but lack an earlier fork.
-            if (Vault.id(await (await this.request('/' + id)).bytes()) !== id) throw Error('Missing accepted revision')
-            await this.confirm(id)
+            if (Vault.id(await (await this.request('/' + id, signal)).bytes()) !== id) throw Error('Missing accepted revision')
+            await this.confirm(id, signal)
         } else {
             const sealed = await this.required(local ? id : 'pending/' + id)
             const route = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
-            await this.send(id, sealed, route)
+            await this.send(id, sealed, route, signal)
         }
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], verifyLostReply = false) {
+    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false) {
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         try {
-            const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
+            const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
             if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
         } catch (error) {
             // Never replay a restore on a newer head after a lost reply.
             if (!verifyLostReply) throw error
         }
-        await this.confirm(id)
+        await this.confirm(id, signal)
     }
 
-    private async confirm(id: string) {
-        await this.pull(false)
+    private async confirm(id: string, signal?: AbortSignal) {
+        await this.pull(false, signal)
         if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
     }
 
-    pull(inline = true) {
-        const sync = this.pulls.then(() => this.receive(inline))
+    pull(inline = true, signal?: AbortSignal) {
+        const sync = this.pulls.then(() => this.receive(inline, signal))
         this.pulls = sync.catch(() => {})
         return sync
     }
 
-    private async receive(inline: boolean) {
+    private async receive(inline: boolean, signal?: AbortSignal) {
         while (true) {
             const query = new URLSearchParams()
             if (this.last) query.set('after', this.last)
             if (inline) query.set('inline', '1')
-            const feed = await this.request('?' + query)
+            const feed = await this.request('?' + query, signal)
             const rows: (Header & { packet?: string })[] = await feed.json()
             if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
             for (const { id, branch, parent, packet } of rows) {
@@ -658,7 +693,7 @@ export class Notebook {
                     if (decoded.length > 1024 || btoa(decoded) !== packet) throw Error('Invalid inline revision')
                     sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
                 }
-                sealed ??= new Uint8Array(await (await this.request('/' + id)).arrayBuffer())
+                sealed ??= new Uint8Array(await (await this.request('/' + id, signal)).arrayBuffer())
                 await this.write(async () => {
                     if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
                     if (this.unsent.has(parent)) throw Error('Missing draft parent')
@@ -721,12 +756,20 @@ export class Notebook {
         return (await this.edit(() => this.savePage(parent, page, ops))).revision
     }
 
-    private async checkEditor() {
-        const [tip, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
-        const writer = this.head(this.editorId)
-        if (writer !== this.tips.get(this.editorId) || !sameBytes(cursor, this.cursor) ||
-            !sameBytes(tip, writer ? encode(writer) : null)) throw Error('Sync your changes in the other tab')
-        return writer
+    private async checkEditor(follow = false) {
+        const [raw, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
+        const previous = this.tips.get(this.editorId)
+        const stale = Error('Sync your changes in the other tab')
+        if (!sameBytes(cursor, this.cursor)) throw stale
+        if (this.head(this.editorId) === previous && sameBytes(raw, previous ? encode(previous) : null)) return previous
+        // A second tab may already have synced the revision we're about to
+        // display. Join its writer only after the relay accepted that exact tip.
+        const saved = follow && await this.savedEditor()
+        if (!saved || previous && this.editorId !== saved.writer || this.head(saved.writer) !== saved.tip ||
+            !this.index.is_replica(saved.writer) || this.unsent.has(saved.tip) || this.index.needs_merge(saved.tip)) throw stale
+        this.editorId = saved.writer
+        this.tips.set(saved.writer, saved.tip)
+        return saved.tip
     }
 
     // Pin the live head a reader saw. A preview never follows the writer
@@ -749,7 +792,7 @@ export class Notebook {
             const changes = this.index.page_restore(parent, source, page)
             const sealed = this.index.prepare(this.library, parent, Action.Restore, source, changes)
             const id = Vault.id(sealed)
-            await this.send(id, sealed, [this.library, parent], true)
+            await this.send(id, sealed, [this.library, parent], undefined, true)
             return id
         })
     }
@@ -758,7 +801,7 @@ export class Notebook {
         const revision = preview ?? this.editorTip()
         if (!preview && !this.head(this.editorId)) this.displayed = revision
         return {
-            revision, ...await this.page(revision, page), authorUuid: bytesToUuidLE(bytes(this.editorId)),
+            revision, ...await this.page(revision, page), authorUuid: this.editorAuthor,
             commit: async (parent, ops, photo) => {
                 if (preview !== undefined) throw Error('Read-only page')
                 const view = await this.edit(() => this.savePage(parent, page, ops, photo, true))
@@ -781,7 +824,7 @@ export class Notebook {
         }
         this.requireParent(parent, fromCanvas)
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
-        const authorUuid = bytesToUuidLE(bytes(this.editorId))
+        const authorUuid = this.editorAuthor
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
         let imageMoves: ApplyResult['imageMoves']
         if (typeof edit === 'string') {
@@ -830,7 +873,7 @@ export class Notebook {
         const before = await this.read(parent, 'content')
         if (!before) throw Error('Reopen the notebook before moving pages')
         this.requireParent(parent)
-        const actor = bytesToUuidLE(bytes(this.editorId))
+        const actor = this.editorAuthor
         const add = change && 'add' in change ? change.add : undefined
         const retire = change && 'retire' in change ? change.retire : undefined
         const after = revise_pages(before, pages, actor, add, retire)

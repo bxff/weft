@@ -2238,6 +2238,12 @@ export class StudioController {
         }
     }
 
+    get idleNotebook() {
+        if (this.opts.notebook && !this.opts.notebook.preview && !this.disposed && this.initialCameraReady.get() &&
+            !this.editor.inputs.getIsPointing() && !this.hasUnsavedEdits && !this.session.pendingCount) return this.session
+        return undefined
+    }
+
     completeNavigationGesture(): void {
         if (!this.disposed && this.editor?.inputs.getIsPointing()) this.editor.complete()
     }

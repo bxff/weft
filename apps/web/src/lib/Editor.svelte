@@ -113,6 +113,10 @@
     let navigation = 0
     let historyEntry = ''
 
+    export function idleNotebook() {
+        return controller?.idleNotebook
+    }
+
     export async function save() {
         controller?.completeNavigationGesture()
         controller?.blurForNavigation()

@@ -1306,7 +1306,18 @@ export class OfflineSession {
     }
 
     private async commitJournal(ops: LocalOp[], photo?: Uint8Array) {
-        const view = await this.journal!.commit(this.baseRevision, ops, photo)
+        this.installJournal(await this.journal!.commit(this.baseRevision, ops, photo))
+    }
+
+    refreshJournal(parent: string, view: PageView) {
+        if (!this.journal || this.disposed || this.localEdit || this.pendingCount || this.baseRevision !== parent) {
+            throw Error('Page changed during refresh')
+        }
+        this.installJournal(view)
+        this.opts.onPatch({ type: 'document-replaced' })
+    }
+
+    private installJournal(view: PageView & { imageMoves?: Map<ImageMoveOp, ItemRef> }) {
         this.baseRevision = view.revision
         this.baseDoc = view.doc
         this.overlay = view.overlay

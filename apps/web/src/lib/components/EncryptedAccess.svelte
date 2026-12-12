@@ -20,6 +20,11 @@
             restorePage(page: string, parent: string, source: string): Promise<string>
             editorPage(page: string, preview?: string): Promise<NotebookPage['journal']>
             read(tip: string, key: string): Promise<Uint8Array | undefined>
+            readonly editorAuthor: string
+            exchangeEditor(live?: string, signal?: AbortSignal): Promise<string[]>
+            editorUpdate(): string | undefined
+            adoptEditor(parent: string, target: string): Promise<string>
+            page(tip: string, page: string): Promise<Pick<NotebookPage['journal'], 'doc' | 'overlay'>>
             syncEditor(): Promise<string[]>
             close(): void
         }
@@ -45,7 +50,81 @@
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
 
-    onDestroy(() => session?.book.close())
+    let background: { stop: AbortController; task: Promise<void> } | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+
+    onDestroy(() => {
+        clearTimeout(timer)
+        background?.stop.abort()
+        canvas = undefined
+        session?.book.close()
+    })
+
+    function schedule(delay = 5000) {
+        clearTimeout(timer)
+        if (!canvas || preview || !access.current()) return
+        timer = setTimeout(() => {
+            timer = undefined
+            if (!background && !busy && canvas && session && !preview && access.current() && !document.hidden && navigator.onLine) {
+                const stop = new AbortController()
+                const task = exchange(session, canvas, displayed, stop.signal).finally(() => {
+                    if (background?.stop !== stop) return
+                    background = undefined
+                    if (!timer) schedule()
+                })
+                background = { stop, task }
+            } else schedule()
+        }, delay)
+    }
+
+    function syncStatus(held: string[]) {
+        return held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
+            : 'Synced with Weft.'
+    }
+
+    async function exchange(opened: Session, view: NotebookPage, parent: string, signal: AbortSignal) {
+        const { book } = opened
+        const current = () => !signal.aborted && access.current() && canvas === view && displayed === parent && !busy
+        try {
+            const held = await book.exchangeEditor(undefined, signal)
+            if (!current() || !editor?.idleNotebook()) return
+            const target = book.editorUpdate()
+            if (target) {
+                // Keep accepting input throughout the download. A pen stroke
+                // or an unfinished text edit defers only the local handoff.
+                const page = pages[index]!
+                const order = await book.pages(target)
+                const next = order.indexOf(page)
+                const data = next < 0 ? undefined : await book.page(target, page)
+                const idle = editor?.idleNotebook()
+                if (!current() || idle?.localRevision !== parent) return
+                busy = true
+                try {
+                    const revision = await book.adoptEditor(parent, target)
+                    if (!access.current() || canvas !== view) return
+                    if (!data || book.editorAuthor !== view.journal.authorUuid) await readPage()
+                    else {
+                        displayed = revision
+                        pages = order
+                        index = next
+                        try {
+                            idle.refreshJournal(parent, { revision, ...data })
+                        } catch {
+                            // A failed projection must reopen the adopted page,
+                            // never accept another edit against the old scene.
+                            await readPage()
+                        }
+                    }
+                } finally {
+                    busy = false
+                }
+            }
+            files = { keyFile: opened.keyFile }
+            status = syncStatus(held)
+        } catch {
+            if (current() && editor?.idleNotebook()) status = 'Sync paused. Weft will retry.'
+        }
+    }
 
     function done() {
         session?.book.close()
@@ -63,7 +142,6 @@
         if (!page) throw Error()
         const journal = await book.editorPage(page, version ?? history?.versions[0])
         if (!access.current()) return
-        let assetRevision = journal.revision
         preview = history
         displayed = journal.revision
         index = next
@@ -71,22 +149,23 @@
         const view: NotebookPage = {
             preview: !!history,
             current: access.current,
-            asset: name => book.read(assetRevision, page + '/' + name),
+            asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
             journal: {
                 ...journal,
                 async commit(parent, ops, photo) {
                     const saved = await journal.commit(parent, ops, photo)
-                    assetRevision = saved.revision
                     if (canvas === view && saved.revision !== parent) {
                         displayed = saved.revision
                         status = 'Saved in this browser.'
+                        schedule(650)
                     }
                     return saved
                 },
             },
         }
         canvas = view
+        schedule(650)
     }
 
     type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | number
@@ -98,8 +177,10 @@
         const { scope, token, pair, current, signal } = access
         let saving = !!canvas && !preview
         try {
+            background?.stop.abort()
             if (editor && saving) await editor.save()
             saving = false
+            await background?.task
             if (!current()) return
             if (action instanceof File) {
                 if (action.size > 4096) throw Error()
@@ -127,6 +208,7 @@
                 await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
             } else if (action === 'close') {
                 canvas = undefined
+                clearTimeout(timer)
                 files = { keyFile: session!.keyFile }
             } else if (action === 'back') {
                 await readPage()
@@ -143,8 +225,7 @@
                     const history = await book.editorHistory(page)
                     await readPage(undefined, history)
                 } else if (canvas) await readPage()
-                status = held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
-                    : 'Synced with Weft.'
+                status = syncStatus(held)
             } else {
                 await readPage(action === 'open' ? undefined : action)
             }
@@ -172,6 +253,9 @@
         setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     }
 </script>
+
+<svelte:window ononline={() => schedule(0)} />
+<svelte:document onvisibilitychange={() => { if (!document.hidden) schedule(0) }} />
 
 {#if load}
     {#if canvas && session}
