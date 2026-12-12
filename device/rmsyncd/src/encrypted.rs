@@ -48,6 +48,30 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid encrypted notebook")
 }
 
+// A relink can replace cloud.json. The journals beside it survive the
+// replacement and must never be followed by an ordinary library upload.
+pub fn require_legacy(path: &Path) -> io::Result<()> {
+    let config = std::path::absolute(path)?;
+    let parent = config.parent().ok_or_else(invalid)?;
+    let installed = Path::new("/home/root/weft");
+    let extra = (installed != parent && installed.try_exists()?).then_some(installed);
+    for dir in std::iter::once(parent).chain(extra) {
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_prefix("history-")) else {
+                continue;
+            };
+            let hex = |s: &str| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit());
+            if hex(id) || id.split_once('-').is_some_and(|(a, b)| hex(a) && hex(b)) {
+                return Err(io::Error::other(
+                    "Encrypted history requires an encrypted profile",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn load(path: &Path, live: &Path) -> io::Result<Vec<Notebook>> {
     let mut file = match File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

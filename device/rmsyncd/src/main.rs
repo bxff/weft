@@ -395,20 +395,19 @@ async fn main() {
             std::process::exit(78);
         }
     };
-    #[cfg(target_os = "linux")]
-    let config = if let Some((profile, _)) = &paired {
-        match profile.editor_config(&cloud_config_path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                eprintln!("paired sync: {error}");
-                std::process::exit(78);
-            }
+    let config = (|| {
+        if !books.is_empty() {
+            return Ok(None);
         }
-    } else {
+        #[cfg(target_os = "linux")]
+        if let Some((profile, _)) = &paired {
+            return profile.editor_config(&cloud_config_path).map(Some);
+        }
         cloud::load_config(&cloud_config_path)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let config = cloud::load_config(&cloud_config_path);
+    })().unwrap_or_else(|error| {
+        eprintln!("rmsyncd: {error}");
+        std::process::exit(78);
+    });
     let dbus = if no_dbus {
         None
     } else {

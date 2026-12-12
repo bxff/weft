@@ -214,7 +214,18 @@ async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
 
 const INSTALL_DIR = '/home/root/weft'
 const PAIRED_GENERATOR = '/usr/local/lib/systemd/system-generators/weft-paired'
-const requireWeftOnly = `if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
+const requireLegacy = `refuse_plaintext() {
+    echo 'This installation uses encrypted notebooks. Keep the encrypted profile and history together.' >&2
+    exit 1
+}
+for journal in ${INSTALL_DIR}/history-${'?'.repeat(32)} ${INSTALL_DIR}/history-${'?'.repeat(32)}-${'?'.repeat(32)}; do
+    if [ -e "$journal" ] || [ -L "$journal" ]; then refuse_plaintext; fi
+done
+if [ -f ${INSTALL_DIR}/cloud.json ]; then
+    if grep -qF '"encrypted"' ${INSTALL_DIR}/cloud.json; then refuse_plaintext; else [ "$?" = 1 ] || exit 1; fi
+fi`
+const requireWeftOnly = `${requireLegacy}
+if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
     echo 'Use weft setup --weft-only before changing the Weft-only installation.' >&2
     exit 1
 fi`
@@ -747,6 +758,7 @@ async function switchPairedService(paired?: { deployment: string; config: string
     const generator = pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT, paired)
     const activate = `set -eu
 ${setupActivationLock}
+${requireLegacy}
 generator=${PAIRED_GENERATOR}
 if [ -L "$generator" ] || { [ -e "$generator" ] &&
     { [ ! -f "$generator" ] || ! grep -qxE '# weft-sync-mode=(paired|weft-only)' "$generator"; }; }; then

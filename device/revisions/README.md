@@ -26,7 +26,9 @@ HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=1 bun apps/cloud/src/server.ts \
 
 [Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
 
-To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Set `PROFILE` to the path of the downloaded profile. The companion stores encrypted history beside it.
+To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
+
+Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
 ```sh
 device/target/release/rmsyncd --no-dbus --port 0 \

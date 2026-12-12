@@ -151,6 +151,7 @@ async fn ws_wake_loop(
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct CloudConfig {
     pub url: String,
     pub token: String,
@@ -421,9 +422,11 @@ fn mtime_value_ms(value: std::time::SystemTime) -> Option<u64> {
     value.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_millis() as u64)
 }
 
-pub fn load_config(path: &PathBuf) -> Option<CloudConfig> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+pub fn load_config(path: &Path) -> std::io::Result<Option<CloudConfig>> {
+    let Ok(bytes) = std::fs::read(path) else { return Ok(None) };
+    let Ok(config) = serde_json::from_slice(&bytes) else { return Ok(None) };
+    crate::encrypted::require_legacy(path)?;
+    Ok(Some(config))
 }
 
 /// Identity of the cloud a state file was built against: hash(url|token).
@@ -1303,7 +1306,7 @@ pub async fn publish_native_branch(
     let scoped = ["version", "destination", "capture"]
         .iter()
         .any(|field| fields.contains_key(*field));
-    let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let config = load_config(config_path)?.ok_or("invalid relay configuration")?;
     let (manifest, relay, route, authority) = if scoped {
         let scoped: ScopedNativeBranchManifest = serde_json::from_slice(&manifest_bytes)?;
         if scoped.version != 2 {

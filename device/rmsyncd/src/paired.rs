@@ -87,6 +87,7 @@ impl Profile {
     }
 
     pub(crate) fn editor_config(&self, path: &Path) -> io::Result<crate::cloud::CloudConfig> {
+        crate::encrypted::require_legacy(path)?;
         let bytes = read_private_config(path)?;
         if self
             .editor_config_sha256

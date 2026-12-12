@@ -321,6 +321,13 @@ test('the companion captures offline undo and image replacements, then reconcile
             const draft = profile.sync.replica
             expect(createTabletEnrollment(relay, document, token).profile.sync.replica).not.toBe(draft)
             expect(keyFile).not.toContain(token)
+            // An older link command can overwrite a profile, but the local
+            // journal must prevent it from turning on plaintext uploads.
+            writeFileSync(config, JSON.stringify({ url: relay, token }))
+            child = start()
+            await wait(() => child?.exitCode != null || unexpected)
+            expect(child.exitCode).toBe(78)
+            expect(unexpected).toBe(false)
             rmSync(config)
             writeFileSync(config, JSON.stringify(profile), { mode: 0o600, flag: 'wx' })
             child = start()
