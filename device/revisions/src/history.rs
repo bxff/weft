@@ -175,6 +175,7 @@ pub enum Action {
     Fork,
     Merge,
     Restore,
+    Adopt,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -241,6 +242,74 @@ impl History {
             .and_then(|file| file.value)
     }
 
+    fn base_at(&self, source: &str, head: &str) -> Result<String, &'static str> {
+        let draft = &self.entries.get(source).ok_or(STALE)?.header.branch;
+        if draft == &self.live {
+            return Err(STALE);
+        }
+        let (start, live) = self.origin(source)?;
+        let merged = self
+            .path(head)
+            .take_while(|(id, _)| *id != live)
+            .map(|(_, e)| &e.header)
+            .find(|h| h.action == Action::Merge && &self.entries[&h.source].header.branch == draft);
+        if let Some(h) = merged {
+            // A delayed receipt for the previous writer state can arrive
+            // after the live version that this writer has since installed.
+            if start != live && self.path(start).any(|(id, _)| id == h.source) {
+                return Ok(start.to_owned());
+            }
+            // This draft has a single linear history. An older tip was already included.
+            return Ok(if self.path(source).any(|(id, _)| id == h.source) {
+                h.source.clone()
+            } else {
+                source.into()
+            });
+        }
+        Ok(start.to_owned())
+    }
+
+    // Where this writer last took its complete contents from the live branch.
+    fn origin<'a>(&'a self, tip: &'a str) -> Result<(&'a str, &'a str), &'static str> {
+        self.path(tip)
+            .find_map(|(id, entry)| {
+                let h = &entry.header;
+                if h.action == Action::Adopt {
+                    Some((id, h.source.as_str()))
+                } else if h.branch == self.live {
+                    Some((id, id))
+                } else {
+                    None
+                }
+            })
+            .ok_or(STALE)
+    }
+
+    fn adopt(&self, h: &Header) -> Result<Files, &'static str> {
+        let (start, live) = self.origin(&h.parent)?;
+        let previous = &self.entries[&h.parent];
+        if h.source == live
+            || !self.path(&h.source).any(|(id, _)| id == live)
+            || (previous.header.action != Action::Fork || !previous.files.is_empty())
+                && self.base_at(&h.parent, &h.source)? != h.parent
+        {
+            return Err(STALE);
+        }
+        let mut files = Files::new();
+        for (tip, stop) in [(&h.parent, start), (&h.source, live)] {
+            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                for key in entry.files.keys() {
+                    files.entry(key.clone()).or_insert_with(|| File {
+                        value: self.version(&h.source, key),
+                        from_source: true,
+                    });
+                }
+            }
+        }
+        files.retain(|key, file| file.value != self.version(&h.parent, key));
+        Ok(files)
+    }
+
     // A merge refers to the frozen draft. Peers derive the same file links
     // from its ancestry, so an unchanged photo never needs a second upload.
     fn integrate(
@@ -253,11 +322,7 @@ impl History {
         if base == source {
             return Err(STALE);
         }
-        let fork = self
-            .path(source)
-            .find(|(_, r)| r.header.branch == self.live)
-            .ok_or(STALE)?
-            .0;
+        let (start, fork) = self.origin(source)?;
         let mut groups = BTreeMap::new();
         for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
             for key in entry.files.keys() {
@@ -270,8 +335,8 @@ impl History {
         let mut overlaps = Vec::new();
         let mut excluded = BTreeSet::new();
         let mut restored = BTreeSet::new();
-        for tip in [source, parent] {
-            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != fork) {
+        for (tip, stop) in [(source, start), (parent, fork)] {
+            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
                 for (key, file) in &entry.files {
                     let Some(keys) = groups.get_mut(page(key)) else {
                         continue;
@@ -358,6 +423,15 @@ impl History {
                         .is_some_and(|p| p.header.branch == self.live)
             }
             Action::Merge => live && follows,
+            Action::Adopt => {
+                !live
+                    && follows
+                    && changes.is_empty()
+                    && self
+                        .entries
+                        .get(&h.source)
+                        .is_some_and(|e| e.header.branch == self.live)
+            }
             Action::Restore => {
                 follows
                     && !changes.0.is_empty()
@@ -366,6 +440,9 @@ impl History {
         };
         if !valid {
             return Err(STALE);
+        }
+        if h.action == Action::Adopt {
+            return self.adopt(h);
         }
         if !changes.0.is_sorted_by(|a, b| a.0 < b.0) {
             return Err(INVALID);
@@ -431,30 +508,9 @@ impl History {
         self.heads.get(branch).cloned()
     }
 
-    // Drafts only flow into the live branch. An earlier merge remains part
-    // of its ancestry after restore, even if all of its visible ink is gone.
+    // Merging and adopting are both durable, even after a live restore.
     pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
-        let draft = &self.entries.get(source).ok_or(STALE)?.header.branch;
-        if draft == &self.live {
-            return Err(STALE);
-        }
-        let head = self.heads.get(&self.live).ok_or(STALE)?;
-        let merged = self
-            .path(head)
-            .map(|(_, e)| &e.header)
-            .find(|h| h.action == Action::Merge && &self.entries[&h.source].header.branch == draft);
-        if let Some(h) = merged {
-            // This draft has a single linear history. An older tip was already included.
-            return Ok(if self.path(source).any(|(id, _)| id == h.source) {
-                h.source.clone()
-            } else {
-                source.into()
-            });
-        }
-        self.path(source)
-            .find(|(_, e)| e.header.branch == self.live)
-            .map(|(id, _)| id.into())
-            .ok_or(STALE)
+        self.base_at(source, self.heads.get(&self.live).ok_or(STALE)?)
     }
 
     /// Exact native pages that need three-way reconciliation on the client.
@@ -474,7 +530,10 @@ impl History {
         changes: Changes,
     ) -> Result<Vec<u8>, &'static str> {
         // A fork already frozen on a peer may arrive after the live branch advanced.
-        if action == Action::Fork && self.heads.get(&self.live) != Some(&parent) {
+        let live = self.heads.get(&self.live);
+        if action == Action::Fork && live != Some(&parent)
+            || action == Action::Adopt && live != Some(&source)
+        {
             return Err(STALE);
         }
         let packet = Packet {

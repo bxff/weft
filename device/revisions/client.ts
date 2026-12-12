@@ -133,6 +133,11 @@ export class Notebook {
         return this.stage(live, parent, changes, Action.Merge, source)
     }
 
+    // Call only once the local editor has installed this exact live revision.
+    stageAdoption(writer: string, parent: string, live: string) {
+        return this.stage(writer, parent, new Changes(), Action.Adopt, live)
+    }
+
     async pending() {
         const path = this.prefix + 'pending/'
         return (await this.store.keys(path)).map(key => key.slice(path.length))

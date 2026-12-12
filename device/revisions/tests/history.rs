@@ -263,3 +263,44 @@ fn integrating_a_draft_reuses_its_original_files_and_respects_later_restores() {
         "Overlapping edits"
     );
 }
+
+#[test]
+fn a_writer_can_only_adopt_after_its_edits_reach_the_live_version() {
+    let mut log = history();
+    let live = "01".repeat(16);
+    let writer = "02".repeat(16);
+    let mut save = |branch: &str, parent: &str, action, source: &str, changes| {
+        let bytes = log.prepare(branch.into(), parent.into(), action, source.into(), changes)?;
+        let id = Vault::id(&bytes);
+        log.ingest(branch, parent, &id, &bytes)?;
+        Ok::<_, &'static str>(id)
+    };
+    let root = save(&live, "new", Edit, "", page(None, Some(b"A"))).unwrap();
+    let fork = save(&writer, &root, Fork, "", Changes::new()).unwrap();
+    let mut add = Changes::new();
+    add.put("p/photo".into(), None, Some(vec![4; 8192]))
+        .unwrap();
+    let photo = save(&live, &root, Edit, "", add).unwrap();
+    let installed = save(&writer, &fork, Adopt, &photo, Changes::new()).unwrap();
+    assert!(save(&writer, &installed, Adopt, &photo, Changes::new()).is_err());
+    let pen = save(&writer, &installed, Edit, "", page(Some(b"A"), Some(b"AB"))).unwrap();
+    // Another peer acknowledged the old empty fork after installation.
+    let late = save(&live, &photo, Merge, &fork, Changes::new()).unwrap();
+    let mut remove = Changes::new();
+    remove
+        .put("p/photo".into(), Some(vec![4; 8192]), None)
+        .unwrap();
+    let removed = save(&live, &late, Restore, &root, remove).unwrap();
+    assert!(save(&writer, &pen, Adopt, &removed, Changes::new()).is_err());
+    let merged = save(&live, &removed, Merge, &pen, Changes::new()).unwrap();
+    let installed2 = save(&writer, &pen, Adopt, &merged, Changes::new()).unwrap();
+    let mut replace = Changes::new();
+    replace.put("p/photo".into(), None, Some(vec![8])).unwrap();
+    let next = save(&writer, &installed2, Edit, "", replace).unwrap();
+    let latest = save(&live, &merged, Merge, &next, Changes::new()).unwrap();
+    assert_eq!(log.merge_base(&installed).unwrap(), installed);
+    assert_eq!(log.merge_base(&installed2).unwrap(), installed2);
+    assert_eq!(log.replay(&pen, "p/photo").unwrap(), [photo]);
+    assert!(log.replay(&installed2, "p/photo").unwrap().is_empty());
+    assert_eq!(log.replay(&latest, "p/photo").unwrap(), [next]);
+}
