@@ -1,14 +1,34 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { EncryptedRevisions } from "../src/encrypted-revisions";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { streamNotebookExport } from "../src/account-export";
 import { startCloud } from "../src/server";
 
-const library = "01".repeat(16), main = "02".repeat(16), draft = "03".repeat(16);
+const library = "80".repeat(16), main = "00".repeat(16), draft = "ff".repeat(16);
 const digest = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 // The relay checks framing and ciphertext integrity. Only clients can validate the tag.
 const packet = (n: number) => Buffer.concat([Buffer.of(1), Buffer.alloc(64, n)]);
+
+test("a preview relay can continue a branch written with text IDs", () => {
+  const db = new Database(":memory:");
+  try {
+    db.exec(`CREATE TABLE encrypted_revisions (
+      user_id TEXT, library TEXT, seq INTEGER, branch TEXT, parent TEXT, id TEXT, bytes BLOB,
+      PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id))`);
+    const id = digest(packet(1));
+    db.run("INSERT INTO encrypted_revisions VALUES ('u', ?, 1, ?, 'new', ?, ?)", [library, main, id, packet(1)]);
+    const log = EncryptedRevisions.open(db, true, false)!;
+    const next = { library, branch: main, parent: id, id: digest(packet(2)), bytes: packet(2) };
+    expect(log.append("u", next, () => null)).toEqual({ id: next.id, head: next.id });
+    expect(log.since("u", library, [id])).toEqual([{ id: next.id, branch: main, parent: id }]);
+    expect([...log.export("u")].map(row => row.id)).toEqual([id, next.id]);
+  } finally {
+    db.close();
+  }
+});
 
 test("one encrypted history survives forks, offline catch-up, retries, export and account deletion", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-revisions-"));
