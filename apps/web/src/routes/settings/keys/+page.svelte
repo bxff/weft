@@ -7,8 +7,7 @@
         revokeKey,
         listDevices,
         revokeDevice,
-        type ApiKey,
-        type Device,
+        type AccessEntry,
     } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -17,12 +16,12 @@
     let error = $state<string | null>(null)
     let signedIn = $state(false)
 
-    let devices = $state<Device[]>([])
-    let keys = $state<ApiKey[]>([])
+    let devices = $state<AccessEntry[]>([])
+    let keys = $state<AccessEntry[]>([])
 
     let newLabel = $state('')
     let creating = $state(false)
-    let freshSecret = $state<string | null>(null)
+    let fresh = $state<{ id: string; key: string } | null>(null)
     let confirming = $state<string | null>(null)
     let copiedId = $state<string | null>(null)
 
@@ -47,8 +46,8 @@
         if (!newLabel.trim()) return
         creating = true
         try {
-            const { key } = await createKey(newLabel.trim())
-            freshSecret = key
+            fresh = await createKey(newLabel.trim())
+            copiedId = null
             newLabel = ''
             await refresh()
         } catch (e) {
@@ -63,6 +62,7 @@
         try {
             if (kind === 'device') await revokeDevice(id)
             else await revokeKey(id)
+            if (fresh?.id === id) fresh = null
             await refresh()
         } catch (e) {
             error = String(e instanceof Error ? e.message : e)
@@ -93,7 +93,7 @@
     }
 </script>
 
-{#snippet row(kind: 'device' | 'key', id: string, label: string, token: string, preview: string, used: number | null)}
+{#snippet row(kind: 'device' | 'key', id: string, label: string, preview: string, used: number | null)}
     <li class="flex items-center justify-between gap-4 py-3.5">
         <div class="min-w-0">
             <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
@@ -102,7 +102,6 @@
             </div>
         </div>
         <div class="flex shrink-0 items-center gap-4 text-[11px] uppercase tracking-wider">
-            <button class="cursor-pointer transition hover:text-[var(--gray-f)]" style="color: var(--gray-7)" onclick={() => void copy(token, id)} data-testid="copy-token">{copiedId === id ? 'Copied' : 'Copy'}</button>
             {#if confirming === id}
                 <span class="flex items-center gap-3">
                     <button onclick={() => void doRevoke(kind, id)} class="cursor-pointer" style="color: var(--red)" data-testid="revoke-confirm">Confirm</button>
@@ -130,10 +129,8 @@
         {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
 
         <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            Everything that can access your account: tokens from
-            <span style="color: var(--gray-b)">devices</span> you've paired and
-            <span style="color: var(--gray-b)">API keys</span> you create for your own apps. Both
-            use the same weft API. See the <a href="/docs/api" class="wf-link">API reference</a>.
+            Manage paired tablets and API keys. Revoke access if you lose a tablet or stop using an app.
+            See the <a href="/docs/api" class="wf-link">API reference</a>.
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
@@ -154,19 +151,19 @@
                 Pair a device →
             </a>
         </div>
-        {#if freshSecret}
+        {#if fresh}
             <div class="mt-4 border p-4" style="border-color: var(--blue); border-radius: var(--radius); background: var(--gray-0)">
-                <p class="text-[13px]" style="color: var(--blue)">Copy it now: the full key won't be shown again.</p>
+                <p class="text-[13px]" style="color: var(--blue)">Copy this key now. You won’t see it again after you leave this page.</p>
                 <div class="mt-2 flex items-center gap-2">
-                    <code class="wf-icode flex-1 overflow-x-auto py-2 text-[12px]" data-testid="key-secret">{freshSecret}</code>
-                    <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(freshSecret!, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
+                    <code class="wf-icode flex-1 overflow-x-auto py-2 text-[12px]" data-testid="key-secret">{fresh.key}</code>
+                    <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
                 </div>
             </div>
         {/if}
 
         {#if all.length}
             <ul class="mt-8 divide-y border-t" style="border-color: var(--gray-2)">
-                {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.token, r.preview, r.lastUsedAt)}{/each}
+                {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.preview, r.lastUsedAt)}{/each}
             </ul>
         {:else}
             <p class="mt-8 text-gray-7">No devices or keys yet.</p>

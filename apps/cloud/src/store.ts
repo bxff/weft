@@ -887,6 +887,8 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_excluded_present') WHERE name='verified_ancestry'").get()) {
       this.db.run("ALTER TABLE device_excluded_present ADD COLUMN verified_ancestry INTEGER NOT NULL DEFAULT 0");
     }
+    // Older pairings may never have made an observation that assigned an ID.
+    this.db.run("UPDATE device_tokens SET id=lower(hex(randomblob(16))) WHERE id IS NULL");
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
       this.db.run("ALTER TABLE device_tokens ADD COLUMN inventory_revision TEXT NOT NULL DEFAULT '0'");
     }
@@ -2747,14 +2749,9 @@ export class CloudStore {
   }
 
   private observationDevice(user: string, token: string) {
-    const row = this.db.query<{ id: string | null }, [string, string]>(
+    return this.db.query<{ id: string }, [string, string]>(
       "SELECT id FROM device_tokens WHERE user_id=? AND token=?",
-    ).get(user, token);
-    if (!row) return null;
-    if (row.id) return row.id;
-    const id = crypto.randomUUID();
-    this.db.run("UPDATE device_tokens SET id=? WHERE user_id=? AND token=?", [id, user, token]);
-    return id;
+    ).get(user, token)?.id ?? null;
   }
 
   private offerNativeObservation(
@@ -7196,36 +7193,19 @@ export class CloudStore {
     ).get(user);
   }
 
-  /** A user's paired devices. Returns the full token (owner-only session) so
-   *  the UI can mask it but still offer copy; never rendered on screen raw. */
-  listDeviceTokens(userId: string): {
-    id: string;
-    label: string;
-    token: string;
-    preview: string;
-    createdAt: number;
-    lastUsedAt: number | null;
-  }[] {
-    return (
-      this.db
-        .query(
-          "SELECT token, id, label, created_at, last_used_at FROM device_tokens WHERE user_id=? ORDER BY created_at DESC",
-        )
-        .all(userId) as {
-        token: string;
-        id: string;
-        label: string;
-        created_at: number;
-        last_used_at: number | null;
-      }[]
-    ).map((r) => ({
-      id: r.id,
-      label: r.label,
-      token: r.token,
-      preview: `${r.token.slice(0, 12)}…${r.token.slice(-4)}`,
-      createdAt: r.created_at,
-      lastUsedAt: r.last_used_at,
-    }));
+  private accessList(user: string, table: "device_tokens" | "api_keys") {
+    const field = table === "device_tokens" ? "token" : "key";
+    return this.db.query<{
+      id: string; label: string; preview: string; createdAt: number; lastUsedAt: number | null;
+    }, [string]>(`
+      SELECT id, label, created_at AS createdAt, last_used_at AS lastUsedAt,
+             substr(${field}, 1, 12) || '…' || substr(${field}, -4) AS preview
+      FROM ${table} WHERE user_id=? ORDER BY created_at DESC
+    `).all(user);
+  }
+
+  listDeviceTokens(user: string) {
+    return this.accessList(user, "device_tokens");
   }
 
   /** Revoke a device token by id. Returns the deleted RAW token (so the caller
@@ -7281,36 +7261,8 @@ export class CloudStore {
     return row.user_id;
   }
 
-  /** Keys for a user. Returns the full key (owner-only session) so the UI can
-   *  mask it but still offer copy; the raw value is never rendered on screen. */
-  listApiKeys(userId: string): {
-    id: string;
-    label: string;
-    token: string;
-    preview: string;
-    createdAt: number;
-    lastUsedAt: number | null;
-  }[] {
-    return (
-      this.db
-        .query(
-          "SELECT id, key, label, created_at, last_used_at FROM api_keys WHERE user_id=? ORDER BY created_at DESC",
-        )
-        .all(userId) as {
-        id: string;
-        key: string;
-        label: string;
-        created_at: number;
-        last_used_at: number | null;
-      }[]
-    ).map((r) => ({
-      id: r.id,
-      label: r.label,
-      token: r.key,
-      preview: `${r.key.slice(0, 12)}…${r.key.slice(-4)}`,
-      createdAt: r.created_at,
-      lastUsedAt: r.last_used_at,
-    }));
+  listApiKeys(user: string) {
+    return this.accessList(user, "api_keys");
   }
 
   /** Revoke an API key by id. Returns the deleted RAW key (so the caller can

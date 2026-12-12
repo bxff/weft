@@ -6,19 +6,9 @@
 import { apiBase } from './settings'
 import { getAuthToken } from './auth'
 
-export interface ApiKey {
+export interface AccessEntry {
     id: string
     label: string
-    token: string
-    preview: string
-    createdAt: number
-    lastUsedAt: number | null
-}
-
-export interface Device {
-    id: string
-    label: string
-    token: string
     preview: string
     createdAt: number
     lastUsedAt: number | null
@@ -35,10 +25,10 @@ async function authed(path: string, init: RequestInit = {}): Promise<Response> {
     })
 }
 
-export async function listKeys(): Promise<ApiKey[]> {
+export async function listKeys(): Promise<AccessEntry[]> {
     const r = await authed('/api/keys')
     if (!r.ok) throw new Error(`list keys: ${r.status}`)
-    return ((await r.json()) as { keys: ApiKey[] }).keys
+    return ((await r.json()) as { keys: AccessEntry[] }).keys
 }
 
 /** Returns the full secret (shown to the user once). */
@@ -59,10 +49,10 @@ export async function revokeKey(id: string): Promise<void> {
 
 // paired devices (tablet pairing tokens)
 
-export async function listDevices(): Promise<Device[]> {
+export async function listDevices(): Promise<AccessEntry[]> {
     const r = await authed('/api/devices')
     if (!r.ok) throw new Error(`list devices: ${r.status}`)
-    return ((await r.json()) as { devices: Device[] }).devices
+    return ((await r.json()) as { devices: AccessEntry[] }).devices
 }
 
 export async function revokeDevice(id: string): Promise<void> {

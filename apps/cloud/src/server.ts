@@ -81,7 +81,7 @@ function stockAssetDigests(header: string | null): Map<string, string> | undefin
 
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
- *  its last_used stays fresh. Browser (session/ticket) sockets carry neither. */
+ *  its last_used stays fresh. Session sockets carry neither. */
 type WSData = {
   userId: string;
   deviceToken: string | null;
@@ -392,7 +392,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // on a WS upgrade, so rather than put the session JWT in ?token= (recoverable
   // from proxy/CDN logs), the browser POSTs /api/ws-ticket for an opaque nonce
   // and connects with ?ticket=. Nonces are consumed on use and expire fast.
-  const wsTickets = new Map<string, { userId: string; expires: number }>();
+  const wsTickets = new Map<string, WSData & { expires: number }>();
   const WS_TICKET_TTL_MS = 30_000;
   // userId -> device -> last time that device's sync loop fetched exclusions.
   // In-memory: a restart reads as "no heartbeat yet" (web treats as unknown,
@@ -420,6 +420,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // Close every live socket of `userId` whose auth identity matches `pred`:
   // drops a revoked device token / API key's stream now, not on the next tick.
   const closeSockets = (userId: string, pred: (d: WSData) => boolean) => {
+    for (const [ticket, data] of wsTickets) {
+      if (data.userId === userId && pred(data)) wsTickets.delete(ticket);
+    }
     const set = sockets.get(userId);
     if (!set) return;
     for (const ws of [...set]) if (pred(ws.data)) ws.close();
@@ -430,7 +433,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     closeSockets(user, () => true);
     for (const source of sourceStreams.get(user) ?? []) source.destroy();
     syncHeartbeats.delete(user);
-    for (const [ticket, identity] of wsTickets) if (identity.userId === user) wsTickets.delete(ticket);
     for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
   };
 
@@ -814,7 +816,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         // sign with the dedicated JWT secret, never the password
         return json({
           token: await signSelfHostToken(jwtSigningSecret(store)),
-        });
+        }, 200, { "cache-control": "no-store" });
       }
 
       // Optional legacy invite-link sign-up. The join page can POST
@@ -900,7 +902,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const ticket = new URL(inv.url).searchParams.get("ticket") ?? "";
         return json({
           url: `${portalUrl}/sign-up?__clerk_ticket=${encodeURIComponent(ticket)}`,
-        });
+        }, 200, { "cache-control": "no-store" });
       }
 
       // Static SPA (single-origin / e2e): anything not under /api or /ws,
@@ -974,12 +976,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // session JWT in the URL. Resolve it here (authenticate() only knows
       // headers/JWTs). Consume the nonce unconditionally — even an expired one
       // is spent, so a leaked ticket is never reusable.
+      let ticketIdentity: WSData | undefined;
       if (!auth && path === "/ws") {
         const ticket = url.searchParams.get("ticket");
         if (ticket) {
           const t = wsTickets.get(ticket);
           wsTickets.delete(ticket);
           if (t && t.expires > Date.now()) {
+            ticketIdentity = t;
             auth = { userId: t.userId, via: "ticket" };
           }
         }
@@ -1277,33 +1281,25 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         });
       }
 
-      // #70: mint a single-use WS auth ticket. Any authenticated caller can mint
-      // one for THEMSELVES; the browser uses it to open /ws?ticket= without ever
-      // putting its session JWT in a URL. Lazy-sweep expired nonces on mint.
-      if (path === "/api/ws-ticket" && req.method === "POST") {
+      // Tickets keep the issuing credential so revocation reaches both
+      // outstanding tickets and the connections opened with them.
+      if (path === "/ws" || (path === "/api/ws-ticket" && req.method === "POST")) {
+        const data = ticketIdentity ?? {
+          userId: user,
+          deviceToken: auth.via === "device" ? req.headers.get("x-device-token") : null,
+          apiKey: auth.via === "apikey" ? apiKeyOf(req) : null,
+        };
+        if (path === "/ws") {
+          if (srv.upgrade(req, { data })) return undefined as never;
+          return new Response("upgrade failed", { status: 400 });
+        }
+        const now = Date.now();
         if (wsTickets.size > 10_000) {
-          const now = Date.now();
           for (const [k, v] of wsTickets) if (v.expires <= now) wsTickets.delete(k);
         }
         const ticket = crypto.randomUUID();
-        wsTickets.set(ticket, {
-          userId: user,
-          expires: Date.now() + WS_TICKET_TTL_MS,
-        });
-        return json({ ticket });
-      }
-
-      if (path === "/ws") {
-        // Tag the socket with whichever long-lived credential authenticated it
-        // (if any) so its last_used stays fresh while held open (#52/#66) and a
-        // revoke can find + close it (#65). Browser (session/ticket) sockets
-        // carry neither.
-        const deviceToken =
-          auth.via === "device" ? req.headers.get("x-device-token") : null;
-        const apiKey = auth.via === "apikey" ? apiKeyOf(req) : null;
-        if (srv.upgrade(req, { data: { userId: user, deviceToken, apiKey } }))
-          return undefined as never;
-        return new Response("upgrade failed", { status: 400 });
+        wsTickets.set(ticket, { ...data, expires: now + WS_TICKET_TTL_MS });
+        return json({ ticket }, 200, { "cache-control": "no-store" });
       }
 
       // pairing: browser (Clerk/session) mints a token the tablet daemon uses.
@@ -1324,7 +1320,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (gate) return gate;
         }
         const token = store.mintDeviceToken(user, body.label ?? "tablet");
-        return json({ token });
+        return json({ token }, 200, { "cache-control": "no-store" });
       }
 
       // API keys: third-party clients act on THIS user's notes. Key
@@ -1335,7 +1331,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ error: "key management requires sign-in" }, 403);
         }
         if (req.method === "GET")
-          return json({ keys: store.listApiKeys(user) });
+          return json({ keys: store.listApiKeys(user) }, 200, { "cache-control": "no-store" });
         if (req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as {
             label?: string;
@@ -1343,7 +1339,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (witnessedAccountClosed(user)) return accountClosed();
           const { id, key } = store.mintApiKey(user, body.label ?? "api key");
           // the secret is returned ONCE, on creation
-          return json({ id, key });
+          return json({ id, key }, 200, { "cache-control": "no-store" });
         }
       }
       const keyMatch = /^\/api\/keys\/([A-Za-z0-9-]+)$/.exec(path);
@@ -1380,7 +1376,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         if (req.method === "GET") {
           store.pruneStaleDeviceTokens();
-          return json({ devices: store.listDeviceTokens(user) });
+          return json({ devices: store.listDeviceTokens(user) }, 200, { "cache-control": "no-store" });
         }
       }
       const deviceMatch = /^\/api\/devices\/([A-Za-z0-9-]+)$/.exec(path);
@@ -3480,8 +3476,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     },
     websocket: {
       open(ws) {
-        if (stopping || store.isAccountFenced(ws.data.userId)) {
-          ws.close(1008, "account closed");
+        const { userId, deviceToken, apiKey } = ws.data;
+        const active = () => (!deviceToken || store.userForDeviceToken(deviceToken) === userId) &&
+          (!apiKey || store.userForApiKey(apiKey) === userId);
+        if (stopping || store.isAccountFenced(userId) || !active()) {
+          ws.close(1008, "access closed");
           return;
         }
         const set = sockets.get(ws.data.userId) ?? new Set();
@@ -3498,27 +3497,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         set.add(ws);
         sockets.set(ws.data.userId, set);
-        // While the connection is held open, periodically (a) refresh the
-        // credential's last_used — the client authenticates ONCE at connect, so
-        // an idle-but-connected tablet (#52) or API client (#66) would otherwise
-        // read "days ago"; and (b) re-validate it: userForDeviceToken/
-        // userForApiKey return null once the row is deleted (revoke or stale
-        // prune), so we close the socket — a backstop to the immediate
-        // close-on-revoke above (#65). Browser sockets have neither credential.
-        const dt = ws.data.deviceToken;
-        const ak = ws.data.apiKey;
-        const refresh = dt
-          ? () => {
-              if (!store.userForDeviceToken(dt)) ws.close();
-            }
-          : ak
-            ? () => {
-                if (!store.userForApiKey(ak)) ws.close();
-              }
-            : null;
-        if (refresh) {
-          refresh();
-          wsTimers.set(ws, setInterval(refresh, 60_000));
+        // Keep last_used current and catch credentials pruned outside this process.
+        if (deviceToken || apiKey) {
+          wsTimers.set(ws, setInterval(() => { if (!active()) ws.close(); }, 60_000));
         }
       },
       message() {},

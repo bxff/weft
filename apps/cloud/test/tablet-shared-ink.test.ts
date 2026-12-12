@@ -63,7 +63,7 @@ function relay(root: string, user: string) {
             return (await response.json() as { token: string }).token
         },
         async revoke(token: string) {
-            const device = cloud.store.listDeviceTokens(user).find(t => t.token === token)!
+            const device = cloud.store.listDeviceTokens(user).find(t => t.preview === `${token.slice(0, 12)}…${token.slice(-4)}`)!
             const response = await fetch(origin + '/api/devices/' + device.id, { method: 'DELETE', headers })
             expect(response.ok).toBe(true)
         },

@@ -5,8 +5,9 @@ description: Create notebooks, edit page text, and read native pages over HTTP.
 
 ## Connect
 
-Create a key in [Devices & API keys](/settings/keys) and export it as `WEFT_API_KEY`.
-Copy the key when you create it. Weft shows it in full only once. It can read and edit your notebooks, so keep it on your machine or server.
+Create a key in [Access](/settings/keys) and copy it before you leave the page.
+Save it as `WEFT_API_KEY` on your machine or server. A key can read and edit your notebooks.
+If you lose it, revoke it in Access and create another.
 
 List your notebooks (use your relay’s URL if you self-host).
 

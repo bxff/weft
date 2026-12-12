@@ -469,7 +469,8 @@ describe('API keys: per-user, sign-in-gated, isolated', () => {
         const list = (await (
             await fetch(`${base}/api/keys`, { headers: authed('dev:alice') })
         ).json()) as { keys: { id: string; preview: string }[] }
-        expect(list.keys.some((k) => k.id === id && !k.preview.includes(key.slice(12, 20)))).toBe(true)
+        expect(list.keys.find(k => k.id === id)?.preview).toBe(`${key.slice(0, 12)}…${key.slice(-4)}`)
+        expect(JSON.stringify(list)).not.toContain(key)
 
         // revoke -> the key stops working
         const del = await fetch(`${base}/api/keys/${id}`, {
