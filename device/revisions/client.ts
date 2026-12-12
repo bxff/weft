@@ -104,6 +104,8 @@ function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array,
     return result
 }
 
+const busyEditors = new WeakSet<KeyValueStorage>()
+
 export class Notebook {
     private readonly history: History
     private readonly library: string
@@ -275,9 +277,19 @@ export class Notebook {
         return this.head(this.editorId) ?? head
     }
 
+    // A restore must see any edit saved by another tab before it sends.
+    private async withEditor<T>(work: () => Promise<T>) {
+        if (this.store instanceof IdbStorage && globalThis.navigator?.locks) {
+            return navigator.locks.request(this.prefix + 'editor', work)
+        }
+        if (busyEditors.has(this.store)) throw Error('Editor is busy')
+        busyEditors.add(this.store)
+        try { return await work() } finally { busyEditors.delete(this.store) }
+    }
+
     saveEdit(parent: string, changes: Changes) {
         const writer = this.editorId
-        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, '')
+        return this.withEditor(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, ''))
     }
 
     async syncEditor(live = this.library) {
@@ -341,7 +353,10 @@ export class Notebook {
 
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
         if (action === Action.Merge) await this.checkPages(parent, source)
-        if (this.tips.has(branch)) return this.append(branch, parent, changes, action, source)
+        if (this.tips.has(branch)) {
+            const append = () => this.append(branch, parent, changes, action, source)
+            return branch === this.editorId ? this.withEditor(append) : append()
+        }
         if (!this.index.live_contains(branch, parent) &&
             (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditor())?.writer === branch)) {
             throw Error('Reopen this draft')
@@ -551,11 +566,16 @@ export class Notebook {
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[]) {
+    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], verifyLostReply = false) {
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
-        const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
-        if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
+        try {
+            const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
+            if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
+        } catch (error) {
+            // Never replay a restore on a newer head after a lost reply.
+            if (!verifyLostReply) throw error
+        }
         await this.confirm(id)
     }
 
@@ -649,11 +669,39 @@ export class Notebook {
         return (await this.savePage(parent, page, ops)).revision
     }
 
-    async editorPage(page: string): Promise<PageJournal> {
-        const revision = this.editorTip()
+    // Pin the live head a reader saw. A preview never follows the writer
+    // when another tab saves a newer version.
+    async editorHistory(page: string) {
+        const parent = this.head(this.library)
+        if (!parent || !(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
+        const [tip, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
+        const writer = this.head(this.editorId)
+        if (!sameBytes(cursor, this.cursor) || !sameBytes(tip, writer ? encode(writer) : null) ||
+            parent !== this.head(this.library) || writer && (this.index.needs_merge(writer) || this.index.adoption_target(this.editorId))) {
+            throw Error('Sync your changes before restoring this page')
+        }
+        return { parent, versions: this.versions(parent, page) }
+    }
+
+    async restorePage(page: string, parent: string, source: string) {
+        if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Restore requires Web Locks')
+        return this.withEditor(async () => {
+            const history = await this.editorHistory(page)
+            if (parent !== history.parent || history.versions.indexOf(source) <= 0) throw Error('Page history changed')
+            const changes = this.index.page_restore(parent, source, page)
+            const sealed = this.index.prepare(this.library, parent, Action.Restore, source, changes)
+            const id = Vault.id(sealed)
+            await this.send(id, sealed, [this.library, parent], true)
+            return id
+        })
+    }
+
+    async editorPage(page: string, preview?: string): Promise<PageJournal> {
+        const revision = preview ?? this.editorTip()
         return {
             revision, ...await this.page(revision, page), authorUuid: bytesToUuidLE(bytes(this.editorId)),
             commit: async (parent, ops, photo) => {
+                if (preview !== undefined) throw Error('Read-only page')
                 const view = await this.savePage(parent, page, ops, photo)
                 return { ...view, overlay: view.overlay! }
             },

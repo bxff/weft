@@ -346,10 +346,17 @@ test('the companion captures offline undo and image replacements, then reconcile
         const endpoint = 'http://127.0.0.1:' + cloud.port
         const token = cloud.store.mintDeviceToken('user', 'tablet', true)
         const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
-        let dropped = false, unexpected = false, withheld = ''
+        let dropped = false, loseRestore = false, unexpected = false, withheld = ''
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
             const url = new URL(req.url)
-            if (req.headers.get('authorization')) return fetch(endpoint + url.pathname + url.search, req)
+            if (req.headers.get('authorization')) {
+                const response = await fetch(endpoint + url.pathname + url.search, req)
+                if (loseRestore && req.method === 'PUT' && response.ok) {
+                    loseRestore = false
+                    return new Response(null, { status: 502 })
+                }
+                return response
+            }
             // Simulate an older relay with a missing packet.
             if (withheld) url.searchParams.delete('inline')
             if (withheld && url.pathname.endsWith('/' + withheld)) return new Response(null, { status: 503 })
@@ -668,8 +675,8 @@ test('the companion captures offline undo and image replacements, then reconcile
                 .rejects.toBe('Invalid page order')
             expect(await web.syncEditor()).toEqual([])
             await resume(puts + 1, retry)
-            const content = await Bun.file(join(retry, document + '.content')).bytes()
-            expect(content).toEqual(await web.read(movedCover, 'content'))
+            const content = (await web.read(movedCover, 'content'))!
+            await wait(async () => Buffer.from(await Bun.file(join(retry, document + '.content')).bytes()).equals(content))
             expect(await web.pages(reduced)).toEqual([second, added])
             expect(await Bun.file(join(folder, added, placement.filename)).bytes()).toEqual(image)
             expect(await Bun.file(join(folder, added + '.rm')).bytes()).toEqual(await web.read(written, added + '/ink'))
@@ -679,16 +686,29 @@ test('the companion captures offline undo and image replacements, then reconcile
                 .rejects.toBe('No saved page at this revision')
             await stop()
             const withPhoto = web.head(library)!
-            const without = await web.stageRestore(library, withPhoto, [...packets.keys()][0]!, second)
-            await web.publish(without)
+            const reader = await recover(keyFile)
+            const { parent: viewed, versions } = await reader.book.editorHistory(second)
+            expect(viewed).toBe(withPhoto)
+            expect(versions.at(-1)).toBe([...packets.keys()][0]!)
+            const preview = await reader.book.editorPage(second, versions.at(-1)!)
+            expect(preview.doc.serialize()).toEqual(blank)
+            await expect(preview.commit(viewed, [])).rejects.toThrow('Read-only')
+            loseRestore = true
+            const without = await reader.book.restorePage(second, viewed, preview.revision)
+            expect(loseRestore).toBe(false)
+            expect(reader.book.head(library)).toBe(without)
+            expect(await reader.book.pending()).toEqual([])
+            reader.book.close()
+            await web.pull()
             const asset = join(folder, second, 'photo.png')
             await resume(puts + 1, retry)
+            await wait(async () => !await Bun.file(asset).exists())
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
-            expect(await Bun.file(asset).exists()).toBe(false)
             expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
             await stop()
             await web.publish(await web.stageRestore(library, without, withPhoto, second))
             await resume(puts + 1, retry)
+            await wait(async () => Buffer.from(await Bun.file(join(folder, second + '.rm')).bytes()).equals(drawn))
             expect(await Bun.file(asset).bytes()).toEqual(image)
             await stop()
             // A photo already shared by both editors must not block later ink.
@@ -950,8 +970,9 @@ test('offline text writers keep distinct authors and preserve the native ink', a
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
     const { key } = relay.store.mintApiKey('u', 'text', true)
-    const open = () => Notebook.open(credential, async () => key, new MemoryStorage())
-    const a = await open(), b = await open()
+    const disk = new MemoryStorage()
+    const open = (storage = new MemoryStorage()) => Notebook.open(credential, async () => key, storage)
+    const a = await open(disk), b = await open()
     try {
         const page = crypto.randomUUID(), live = credential.library
         const seed = new Changes()
@@ -1060,16 +1081,23 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         expect(overlay.shapes.map(s => s.shapeId).sort()).toEqual(['shape:label', 'shape:other'])
         expect(lines(doc.serialize())).toHaveLength(lines(ink).length + 3)
         expect((await b.page(second, page)).overlay.shapes).toHaveLength(1)
+        const history = await a.editorHistory(page)
         const cleared = await b.saveOps(b.editorTip(), page, [{ type: 'remove-shape', shapeId: shape.shapeId, version: { ts: 2, actor: 'b' } }])
         expect((await b.page(cleared, page)).overlay.shapes.map(s => s.shapeId)).toEqual(['shape:other'])
         expect((await b.page(drawn, page)).overlay.shapes).toEqual([overlay.shapes[0]!])
         expect(await b.syncEditor()).toEqual([])
+        await expect(a.restorePage(page, history.parent, root)).rejects.toThrow()
+        expect(await a.pending()).toEqual([bad])
         expect(await a.syncEditor()).toEqual([])
         const reopened = await a.page(a.editorTip(), page)
         expect(auditOverlay(reopened.doc, reopened.overlay)).toEqual([])
         const visible = (data: Uint8Array) => lines(data).filter(line => line.line)
         expect(visible(reopened.doc.serialize())).toHaveLength(visible(ink).length + 2)
+        const tab = await open(disk)
+        const preview = await tab.editorHistory(page)
         const offline = await a.saveText(a.editorTip(), page, before + 'α offline')
+        await expect(tab.restorePage(page, preview.parent, root)).rejects.toThrow('Sync your changes')
+        tab.close()
         const removed = new Changes()
         removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))
         const retired = await b.stage(live, b.head(live)!, removed)
@@ -1078,6 +1106,7 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         expect(await a.syncEditor()).toEqual([offline])
         await expect(a.stage(live, retired, new Changes(), Action.Merge, offline))
             .rejects.toBe('Concurrent page retirement')
+        await expect(a.editorHistory(page)).rejects.toThrow('no longer')
         expect(a.head(live)).toBe(retired)
         expect(await a.text(offline, page)).toBe(before + 'α offline')
     } finally {

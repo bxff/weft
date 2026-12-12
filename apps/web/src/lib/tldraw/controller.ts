@@ -163,6 +163,7 @@ export type NotebookReplica = {
 }
 
 export interface NotebookPage {
+    preview?: boolean
     journal: import('@weft/sync-engine').PageJournal
     current(): boolean
     asset(name: string): Promise<Uint8Array | undefined>
@@ -2049,7 +2050,8 @@ export class StudioController {
             if (this.disposed || !this.replicaScopeCurrent() || loading.signal.aborted || !url) return
             const live = this.editor.getAsset(id)
             if (live?.type === 'image' && live.props.name === filename && live.props.src !== url) {
-                this.remote(() => this.editor.updateAssets([{ ...live, props: { ...live.props, src: url } }]))
+                // An authenticated image may finish loading in a read-only preview.
+                this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src: url } }]))
             }
         }
         const load = this.opts.notebook ? this.notebookImage(this.opts.notebook, filename) : fetchDataUrl(path, asset.props.mimeType ?? 'image/png', (url) => {

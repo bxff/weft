@@ -5,6 +5,7 @@
     import { onDestroy } from 'svelte'
 
     type Files = { keyFile: string; profile?: string }
+    type PageHistory = { parent: string; versions: string[] }
     type Session = {
         document: string
         keyFile: string
@@ -15,7 +16,9 @@
             editorTip(): string
             saveOrder(parent: string, pages: string[], change: { add: string } | { retire: string }): Promise<string>
             pages(tip: string): Promise<string[]>
-            editorPage(page: string): Promise<NotebookPage['journal']>
+            editorHistory(page: string): Promise<PageHistory>
+            restorePage(page: string, parent: string, source: string): Promise<string>
+            editorPage(page: string, preview?: string): Promise<NotebookPage['journal']>
             read(tip: string, key: string): Promise<Uint8Array | undefined>
             syncEditor(): Promise<string[]>
             close(): void
@@ -36,7 +39,8 @@
     let session = $state.raw<Session>()
     let pages = $state<string[]>([])
     let index = $state(0)
-    let displayed = ''
+    let displayed = $state('')
+    let preview = $state.raw<PageHistory>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
@@ -51,19 +55,21 @@
         notebook = error = status = ''
     }
 
-    async function readPage(requested?: number) {
+    async function readPage(requested?: number, history?: PageHistory, version?: string) {
         const book = session!.book
-        const order = await book.pages(book.editorTip())
+        const order = await book.pages(history?.parent ?? book.editorTip())
         const next = requested ?? Math.max(0, order.indexOf(pages[index]!))
         const page = order[next]
         if (!page) throw Error()
-        const journal = await book.editorPage(page)
+        const journal = await book.editorPage(page, version ?? history?.versions[0])
         if (!access.current()) return
         let assetRevision = journal.revision
+        preview = history
         displayed = journal.revision
         index = next
         pages = order
         const view: NotebookPage = {
+            preview: !!history,
             current: access.current,
             asset: name => book.read(assetRevision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
@@ -83,15 +89,16 @@
         canvas = view
     }
 
-    async function run(action: 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | File | number) {
+    type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | number
+    async function run(action: Action) {
         if (!load || !access.current() || busy) return
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
         const { scope, token, pair, current, signal } = access
-        let saving = !!canvas
+        let saving = !!canvas && !preview
         try {
-            if (editor) await editor.save()
+            if (editor && saving) await editor.save()
             saving = false
             if (!current()) return
             if (action instanceof File) {
@@ -121,10 +128,21 @@
             } else if (action === 'close') {
                 canvas = undefined
                 files = { keyFile: session!.keyFile }
-            } else if (action === 'sync') {
-                const held = await session!.book.syncEditor()
+            } else if (action === 'back') {
+                await readPage()
+            } else if (preview && typeof action === 'number') {
+                await readPage(index, preview, preview.versions[action])
+            } else if (action === 'sync' || action === 'history' || action === 'restore') {
+                const { book } = session!
+                const page = pages[index]!
+                if (action === 'restore') await book.restorePage(page, preview!.parent, displayed)
+                const held = await book.syncEditor()
+                if (!current()) return
                 files = { keyFile: session!.keyFile }
-                if (canvas) await readPage()
+                if (action === 'history') {
+                    const history = await book.editorHistory(page)
+                    await readPage(undefined, history)
+                } else if (canvas) await readPage()
                 status = held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
                     : 'Synced with Weft.'
             } else {
@@ -134,6 +152,9 @@
         } catch {
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
                 : action instanceof File ? 'Couldn’t verify this key with the current account.'
+                : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
+                : action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
+                : action === 'back' ? 'Couldn’t reopen this page.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
                 : action === 'open' || typeof action === 'number' ? 'Couldn’t open this page.' : 'Couldn’t create the tablet profile.'
@@ -156,19 +177,41 @@
     {#if canvas && session}
         <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
             <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
-                <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
-                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
-                    onchange={event => {
-                        const next = event.currentTarget.selectedIndex
-                        event.currentTarget.selectedIndex = index
-                        void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
-                    }}>
-                    {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
-                    <option value="add">Add page</option>
-                    <option value="remove" disabled={pages.length === 1}>Remove page…</option>
-                </select>
-                <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
-                <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
+                {#if preview}
+                    <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
+                    <select class="bg-transparent" aria-label="Page version" disabled={busy} value={displayed}
+                        onchange={event => {
+                            const next = event.currentTarget.selectedIndex
+                            event.currentTarget.value = displayed
+                            void run(next)
+                        }}>
+                        {#each preview.versions as id, i}
+                            <option value={id}>{i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}</option>
+                        {/each}
+                    </select>
+                    {#if displayed !== preview.versions[0]}
+                        {#if navigator.locks}
+                            <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
+                        {:else}
+                            <span class="text-xs">This browser can only preview versions.</span>
+                        {/if}
+                    {/if}
+                {:else}
+                    <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
+                    <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
+                        onchange={event => {
+                            const next = event.currentTarget.selectedIndex
+                            event.currentTarget.selectedIndex = index
+                            void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
+                        }}>
+                        {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
+                        <option value="add">Add page</option>
+                        <option value="remove" disabled={pages.length === 1}>Remove page…</option>
+                    </select>
+                    <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
+                    <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
+                    <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
+                {/if}
             </header>
             <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
                 {#key canvas}

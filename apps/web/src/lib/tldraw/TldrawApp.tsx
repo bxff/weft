@@ -1260,7 +1260,10 @@ export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootst
                 // fresh page = fresh undo stack: never undo across a page
                 // switch or undo the initial render into an empty page.
                 editor.clearHistory()
-                if (!notebook) stopWorkerRegistration = registerNotebookWorker()
+                if (notebook?.preview) {
+                    editor.updateInstanceState({ isReadonly: true })
+                    editor.setCurrentTool('hand')
+                } else if (!notebook) stopWorkerRegistration = registerNotebookWorker()
                 setReadyController(controller)
             })
             .catch((e: unknown) => {
@@ -1575,6 +1578,7 @@ export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootst
                     options={{ ...weftRendererOptions.options, actionShortcutsLocation: 'toolbar' }}
                     assetUrls={editorAssets}
                     onMount={setEditor}
+                    hideUi={!!notebook?.preview}
                     components={components}
                     overrides={uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
@@ -1583,7 +1587,7 @@ export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootst
                     {/* SDK layout slots unmount in focus mode. Notebook actions
                         and save status stay accessible through our header. */}
                     {!notebook && <WeftMainMenu />}
-                    {dock}
+                    {!notebook?.preview && dock}
                 </Tldraw>
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>
