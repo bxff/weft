@@ -507,11 +507,13 @@ impl History {
     // Every branch advances linearly, so all of its accepted revisions are
     // ancestors of the current tip. A draft receipt cannot pin a live page.
     pub fn live_contains(&self, branch: &str, id: &str) -> bool {
-        branch == self.live
-            && self
-                .entries
-                .get(id)
-                .is_some_and(|e| e.header.branch == branch)
+        branch == self.live && self.on_branch(branch, id)
+    }
+
+    pub fn on_branch(&self, branch: &str, id: &str) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|e| e.header.branch == branch)
     }
 
     pub fn head(&self, branch: &str) -> Option<String> {
@@ -586,6 +588,10 @@ impl History {
         let files = self.validate(&packet)?;
         self.install(id, packet.header, files);
         Ok(())
+    }
+
+    pub fn source(&self, id: &str) -> Option<String> {
+        self.entries.get(id).map(|e| e.header.source.clone())
     }
 
     pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {

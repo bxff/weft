@@ -54,6 +54,8 @@ export class Notebook {
     private readonly url: string
     private readonly prefix: string
     private cursor: Uint8Array | null = null
+    private readonly tips = new Map<string, string>()
+    private readonly unsent = new Map<string, string>()
     private count = 0
     private last = ''
     private installing = false
@@ -83,6 +85,11 @@ export class Notebook {
                     book.last = row.id
                 }
                 if (last !== book.last) throw Error('Incomplete history')
+            }
+            const drafts = book.prefix + 'draft/'
+            for (const name of await store.keys(drafts)) {
+                const tip = decode(await book.required(name.slice(book.prefix.length)))
+                await book.resumeDraft(name.slice(drafts.length), tip)
             }
             return book
         } catch (error) {
@@ -153,9 +160,63 @@ export class Notebook {
         return response
     }
 
+    // One durable pointer per local writer. The authenticated parent links
+    // already give us the queue in order, even after a lost upload receipt.
+    private async resumeDraft(writer: string, tip: string) {
+        if (typeof tip !== 'string') throw Error('Invalid draft tip')
+        const chain: [string, string][] = []
+        for (let id = tip; !this.history.contains(id);) {
+            if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid draft tip')
+            const [branch, parent] = this.history.routing(id, await this.required(id))
+            if (branch !== writer || !parent) throw Error('Wrong draft branch')
+            chain.push([id, parent])
+            id = parent
+        }
+        for (const [id, parent] of chain.reverse()) {
+            this.history.ingest(writer, parent, id, await this.required(id))
+            this.unsent.set(id, writer)
+        }
+        if (!this.history.on_branch(writer, tip) || this.history.live_contains(writer, tip)) throw Error('Invalid draft tip')
+        this.tips.set(writer, tip)
+    }
+
+    async saveDraft(writer: string, parent: string, changes: Changes) {
+        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, '')
+    }
+
+    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string) {
+        const sealed = this.index.prepare(writer, parent, action, source, changes)
+        const id = Vault.id(sealed)
+        const tip = this.tips.get(writer)
+        if (!this.cursor) throw Error('Missing draft base')
+        const outcome = await this.store.commitSave?.({
+            expected: [tip ? encode(tip) : null, this.cursor],
+            checkpoint: [[this.prefix + 'draft/' + writer, encode(id)], [this.prefix + 'cursor', this.cursor]],
+            queue: { key: this.prefix + id, bytes: sealed },
+            mayWrite: () => !this.closed,
+        })
+        if (outcome !== 'committed') throw Error('Cannot advance draft')
+        if (this.closed) throw Error('Notebook is closed')
+        this.history.ingest(writer, parent, id, sealed)
+        this.tips.set(writer, id)
+        this.unsent.set(id, writer)
+        return id
+    }
+
+    async flushDraft(writer: string) {
+        for (const [id, branch] of [...this.unsent]) {
+            if (branch === writer && this.unsent.has(id)) await this.publish(id)
+        }
+    }
+
     // Flush a frozen request before any network I/O. Its ciphertext ID is
     // stable across retries and different tabs never overwrite each other.
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
+        if (this.tips.has(branch)) return this.append(branch, parent, changes, action, source)
+        if (!this.index.live_contains(branch, parent) && await this.store.get(this.prefix + 'draft/' + branch)) {
+            throw Error('Reopen this draft')
+        }
+        if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
         if (!this.store.setStrict) throw Error('Durable saves unavailable')
         const sealed = this.index.prepare(branch, parent, action, source, changes)
         const id = Vault.id(sealed)
@@ -166,6 +227,7 @@ export class Notebook {
     // Integrate this exact draft tip. The caller can retry after a lost reply
     // without replaying the draft on top of a newer edit or restore.
     async stageMerge(live: string, parent: string, source: string) {
+        if (this.unsent.has(source)) throw Error('Publish the draft first')
         const base = this.mergeBase(source)
         if (base === source) return
         const changes = new Changes()
@@ -193,17 +255,19 @@ export class Notebook {
 
     async pending() {
         const path = this.prefix + 'pending/'
-        return (await this.store.keys(path)).map(key => key.slice(path.length))
+        return [...this.unsent.keys(), ...(await this.store.keys(path)).map(key => key.slice(path.length))]
     }
 
     async publish(id: string) {
-        const sealed = await this.required('pending/' + id)
+        const local = this.unsent.has(id)
+        const sealed = local ? await this.required(id) : await this.required('pending/' + id)
         const [branch, parent] = this.index.routing(id, sealed)
+        if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
         if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
         await this.pull()
-        if (!this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
-        await this.store.delete(this.prefix + 'pending/' + id)
+        if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
+        if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
     pull() {
@@ -220,15 +284,18 @@ export class Notebook {
             for (const { id, branch, parent } of rows) {
                 if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
                     typeof parent !== 'string' || typeof branch !== 'string') throw Error('Invalid revision header')
-                const sealed = await this.store.get(this.prefix + 'pending/' + id) ??
+                const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
+                const sealed = local ?? staged ??
                     new Uint8Array(await (await this.request('/' + id)).arrayBuffer())
-                if (this.index.contains(id)) throw Error('Duplicate revision')
+                if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
+                if (this.unsent.has(parent)) throw Error('Missing draft parent')
                 this.history.ingest(branch, parent, id, sealed)
                 this.installing = true
                 const cursor = encode({ count: this.count + 1, last: id })
                 try {
+                    if (this.unsent.has(this.history.source(id)!)) throw Error('Missing draft source')
                     const outcome = await this.store.commitSave?.({
-                        expected: [this.cursor, null],
+                        expected: [this.cursor, local],
                         checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
                         queue: { key: this.prefix + 'entry/' + this.count, bytes: encode({ id, branch, parent }) },
                         mayWrite: () => !this.closed,
@@ -243,6 +310,7 @@ export class Notebook {
                     this.close()
                     throw error
                 }
+                this.unsent.delete(id)
                 this.installing = false
                 this.count++
                 this.cursor = cursor
