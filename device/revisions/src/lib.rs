@@ -204,6 +204,7 @@ mod tests {
 
 pub mod catalogue;
 mod history;
+pub mod ink;
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay;
 #[cfg(unix)]

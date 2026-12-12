@@ -342,14 +342,25 @@ impl Relay {
         log.check_pages(&parent, &source)?;
         let mut changes = Changes::new();
         for key in h.merge_inputs(&parent, &source).map_err(io::Error::other)? {
-            if key != "metadata" {
-                return Err(io::Error::other("Overlapping edits"));
-            }
             let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
             let base = h.merge_base(&source).map_err(io::Error::other)?;
-            changes
-                .resolve_metadata(&read(&base)?, &read(&source)?, read(&parent)?)
-                .map_err(io::Error::other)?;
+            let live = read(&parent)?;
+            if key == "metadata" {
+                changes.resolve_metadata(&read(&base)?, &read(&source)?, live)
+            } else {
+                let conflict = || io::Error::other("Overlapping edits");
+                let page = key.strip_suffix("/ink").ok_or_else(conflict)?;
+                let overlay = format!("{page}/overlay");
+                for tip in [&base, &source, &parent] {
+                    if log.read(tip, &overlay)?.is_some() {
+                        return Err(conflict());
+                    }
+                }
+                let ink = crate::ink::merge_appends(&read(&base)?, &read(&source)?, &live)
+                    .ok_or_else(conflict)?;
+                changes.resolve(key, live, ink)
+            }
+            .map_err(io::Error::other)?;
         }
         let bytes = h
             .prepare(

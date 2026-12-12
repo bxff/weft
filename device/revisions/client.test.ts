@@ -3,7 +3,8 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, write
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import { History, Vault } from '../target/revisions/weft_revisions.js'
+import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
+import { History, Vault, merge_appends } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
@@ -599,6 +600,35 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(join(retry, document + '.content')).bytes()).toEqual(await web.read(reordered, 'content'))
             await stop()
             await web.syncEditor()
+            // Only the tablet is online when the two pen saves meet.
+            const tablet = RmDocument.parse(drawn), browserPage = RmDocument.parse(drawn)
+            draw(tablet, 30)
+            const author = crypto.randomUUID()
+            draw(browserPage, 40, author)
+            draw(browserPage, 50, author)
+            const draftInk = browserPage.serialize(), localInk = tablet.serialize()
+            const mergedInk = mergeNativeEdits(drawn, draftInk, localInk)
+            if (!mergedInk.ok) throw Error(mergedInk.reason)
+            expect(merge_appends(drawn, draftInk, localInk)).toEqual(mergedInk.bytes)
+            expect(merge_appends(drawn, draftInk, draftInk)).toBeUndefined()
+            const invalid = draftInk.slice()
+            new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
+            expect(merge_appends(drawn, invalid, localInk)).toBeUndefined()
+            const change = new Changes()
+            change.put(page + '/ink', drawn, draftInk)
+            const pending = await web.saveEdit(web.editorTip(), change)
+            await web.publish(pending)
+            const path = join(folder, page + '.rm')
+            writeFileSync(path, localInk)
+            child = start(retry)
+            await wait(async () => Buffer.from(await Bun.file(path).bytes()).equals(mergedInk.bytes))
+            await stop()
+            await web.pull()
+            const penTip = web.head(library)!
+            expect(web.mergeBase(pending)).toBe(pending)
+            expect(await web.read(penTip, page + '/ink')).toEqual(mergedInk.bytes)
+            expect(await web.read(pending, page + '/ink')).toEqual(draftInk)
+            await web.syncEditor()
             const added = crypto.randomUUID()
             const prior = web.editorTip()
             await expect(web.saveOrder(prior, [second])).rejects.toBe('Invalid page order')
@@ -620,14 +650,14 @@ test('the companion captures offline undo and image replacements, then reconcile
             await expect(web.saveOrder(movedCover, [added, second, page.toUpperCase()], { add: page.toUpperCase() }))
                 .rejects.toBe('Invalid page order')
             expect(await web.syncEditor()).toEqual([])
-            await resume(29, retry)
+            await resume(puts + 1, retry)
             const content = await Bun.file(join(retry, document + '.content')).bytes()
             expect(content).toEqual(await web.read(movedCover, 'content'))
             expect(await web.pages(reduced)).toEqual([second, added])
             expect(await Bun.file(join(folder, added, placement.filename)).bytes()).toEqual(image)
             expect(await Bun.file(join(folder, added + '.rm')).bytes()).toEqual(await web.read(written, added + '/ink'))
-            expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(drawn)
-            expect(await web.read(prior, page + '/ink')).toEqual(drawn)
+            expect(await Bun.file(path).bytes()).toEqual(mergedInk.bytes)
+            expect(await web.read(prior, page + '/ink')).toEqual(mergedInk.bytes)
             await expect(web.stageRestore(library, web.head(library)!, current, added))
                 .rejects.toBe('No saved page at this revision')
             await stop()
@@ -635,13 +665,13 @@ test('the companion captures offline undo and image replacements, then reconcile
             const without = await web.stageRestore(library, withPhoto, [...packets.keys()][0]!, second)
             await web.publish(without)
             const asset = join(folder, second, 'photo.png')
-            await resume(30, retry)
+            await resume(puts + 1, retry)
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
             expect(await Bun.file(asset).exists()).toBe(false)
             expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
             await stop()
             await web.publish(await web.stageRestore(library, without, withPhoto, second))
-            await resume(31, retry)
+            await resume(puts + 1, retry)
             expect(await Bun.file(asset).bytes()).toEqual(image)
             await stop()
             // A photo already shared by both editors must not block later ink.
@@ -720,11 +750,11 @@ test('the companion captures offline undo and image replacements, then reconcile
     }
 }, 30_000)
 
-const draw = (doc: RmDocument, x: number) => doc.appendLine({
+const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID()) => doc.appendLine({
     kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
     moveId: null, thicknessScale: 2, startingLength: 0,
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
-}, { authorUuid: crypto.randomUUID() })
+}, { authorUuid })
 
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })

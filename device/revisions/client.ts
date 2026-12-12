@@ -10,7 +10,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move, valid_image, merge_appends } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -432,11 +432,16 @@ export class Notebook {
                     changes.resolve_metadata(prior, incoming, current)
                     continue
                 }
+                const overlay = key.replace(/\/ink$/, '/overlay')
+                const versions = await triple(overlay)
+                const ink = versions.some(Boolean) ? undefined : merge_appends(prior, incoming, current)
+                if (ink) {
+                    changes.resolve(key, current, ink)
+                    continue
+                }
                 const result = mergeNativeEdits(prior, incoming, current)
                 if (!result.ok) throw new NativeConflict(result.reason)
                 changes.resolve(key, current, result.bytes)
-                const overlay = key.replace(/\/ink$/, '/overlay')
-                const versions = await triple(overlay)
                 const shapes = mergeShapes(result.bytes, ...versions)
                 if (inputs.has(overlay)) changes.resolve(overlay, versions[2]!, encode(shapes))
             }

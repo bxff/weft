@@ -5,24 +5,7 @@ use crate::{
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
 use weft_revisions::catalogue::{check_catalogue, metadata_parent, valid_image, PageChanges};
-use weft_revisions::Delivery;
-
-fn framed(page: &[u8]) -> bool {
-    let Some(mut data) = page.strip_prefix(b"reMarkable .lines file, version=6          ") else {
-        return false;
-    };
-    if data.is_empty() {
-        return false;
-    }
-    while let Some((header, rest)) = data.split_at_checked(8) {
-        let length = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        if header[4] != 0 || length > rest.len() {
-            return false;
-        }
-        data = &rest[length..];
-    }
-    data.is_empty()
-}
+use weft_revisions::{ink::framed, Delivery};
 
 pub(super) enum Target<'a> {
     Asset(&'a str, &'a str),
