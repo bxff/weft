@@ -252,13 +252,27 @@ function isErase(item: SceneItem): boolean {
 }
 
 function mergeSceneItems(
-    base: Map<string, SceneItem>, local: Map<string, SceneItem>, head: Map<string, SceneItem>,
+    base: Map<string, SceneItem>, local: Map<string, SceneItem>, head: Map<string, SceneItem>, draft?: RmBlock[],
 ): { items: Map<string, SceneItem>; additions: SceneItem[] } {
     const result = new Map(head)
     const additions: SceneItem[] = []
     const baseRanges = sceneRanges(base.values())
     const headRanges = sceneRanges(head.values())
-    sceneRanges(local.values())
+    const localRanges = sceneRanges(local.values())
+    if (draft) {
+        const parents: CrdtId[] = []
+        // A native undo can remove the line record entirely. Only the writer's
+        // own predecessor proves which of the missing lines it actually saw.
+        for (const [key, item] of base) {
+            if (item.deletedLength || coveringItem(localRanges, item.itemId)) continue
+            requireProof(item.type === 'sceneLineItem' && item.line, 'Missing native scene item')
+            if (head.has(key)) {
+                parents.push(item.parentId)
+                local.set(key, { ...item, deletedLength: 1, line: null })
+            }
+        }
+        verifyScene(draft, local, [], [], parents)
+    }
     for (const [key, incoming] of local) {
         const original = coveringItem(baseRanges, incoming.itemId)
         const current = coveringItem(headRanges, incoming.itemId)
@@ -312,17 +326,64 @@ function mergeSceneItems(
     return { items: result, additions }
 }
 
-/** A removed membership would also hide every live item below that group. */
-function verifyErasedGroups(
-    base: ReadonlyMap<string, SceneItem>, head: ReadonlyMap<string, SceneItem>, result: ReadonlyMap<string, SceneItem>,
-    previousBlocks: RmBlock[], headBlocks: RmBlock[],
-): void {
+// A group erase can leave new ink in the file but outside the visible tree.
+// Keep the original membership only if the other writer added a stroke
+// through that link and the erasing writer had not seen it.
+function keepEditedLayers(
+    base: Map<string, SceneItem>, draft: Map<string, SceneItem>, head: Map<string, SceneItem>,
+    result: Map<string, SceneItem>, previousBlocks: RmBlock[], tablet: RmBlock[], headBlocks: RmBlock[],
+): CrdtId[] {
+    const erased = new Map<string, SceneItem>()
+    for (const [key, item] of base) {
+        if (item.type === 'sceneGroupItem' && item.nodeId && !item.deletedLength && result.get(key)?.deletedLength) {
+            erased.set(crdtIdKey(item.nodeId), item)
+        }
+    }
+    if (!erased.size) return []
+    const attached = new Map<string, CrdtId>()
+    for (const item of result.values()) {
+        if (item.type === 'sceneGroupItem' && item.nodeId && !item.deletedLength) {
+            attached.set(crdtIdKey(item.nodeId), item.parentId)
+        }
+    }
+    const touched: CrdtId[] = []
+    for (const [side, other, blocks] of [[draft, head, tablet], [head, draft, headBlocks]] as const) {
+        const fresh = [...side.values()].filter(item => {
+            const key = crdtIdKey(item.itemId)
+            return item.type === 'sceneLineItem' && item.line && !item.deletedLength && !base.has(key) && !other.has(key)
+        })
+        if (!fresh.length) continue
+        verifyScene(blocks, side, fresh, [], [])
+        const visited = new Set([crdtIdKey(ROOT_ID)])
+        for (const { parentId } of fresh) {
+            touched.push(parentId)
+            let node = crdtIdKey(parentId)
+            while (!visited.has(node)) {
+                visited.add(node)
+                // Follow a move before considering the old parent.
+                const parent = attached.get(node)
+                if (parent) {
+                    node = crdtIdKey(parent)
+                    continue
+                }
+                const link = erased.get(node)
+                requireProof(link, 'Missing native layer')
+                const key = crdtIdKey(link.itemId)
+                const erase = result.get(key)!
+                requireProof(equalBlock(side.get(key), link) && isErase(erase) && erase.deletedLength === 1
+                    && crdtIdEquals(link.parentId, erase.parentId), 'Ambiguous native layer erase')
+                result.set(key, link)
+                attached.set(node, link.parentId)
+                node = crdtIdKey(link.parentId)
+            }
+        }
+    }
     const removed: CrdtId[] = []
     for (const [key, item] of head) {
         if (item.type === 'sceneGroupItem' && item.deletedLength === 0 && item.nodeId
-            && result.get(key)!.deletedLength > 0) removed.push(item.nodeId)
+            && result.get(key)!.deletedLength > 0 && !attached.has(crdtIdKey(item.nodeId))) removed.push(item.nodeId)
     }
-    if (removed.length === 0) return
+    if (removed.length === 0) return touched
     const children = byNode([...head.values()].filter(item => item.deletedLength === 0), item => item.parentId)
     const previousLayers = layerRecords(previousBlocks)
     const currentLayers = layerRecords(headBlocks)
@@ -334,11 +395,14 @@ function verifyErasedGroups(
         requireProof(equivalentBlocks(previousLayers.get(node) ?? [], currentLayers.get(node) ?? []),
             'Native layer erase would hide a concurrent edit')
         for (const child of children.get(node) ?? []) {
+            if (child.type === 'sceneGroupItem' && child.nodeId && result.get(crdtIdKey(child.itemId))?.deletedLength
+                && attached.has(crdtIdKey(child.nodeId))) continue
             requireProof(equalBlock(base.get(crdtIdKey(child.itemId)), child),
                 'Native layer erase would hide a concurrent edit')
             if (child.type === 'sceneGroupItem' && child.nodeId) removed.push(child.nodeId)
         }
     }
+    return touched
 }
 
 function equivalentBlocks(a: RmBlock[], b: RmBlock[]): boolean {
@@ -770,7 +834,18 @@ function verifyScene(
  * record is never interpreted as an erase.
  */
 export function mergeNativePages(
-    base: Uint8Array, local: Uint8Array, remote: Uint8Array, { verifiedImageAssets }: NativePageMergeOptions = {},
+    base: Uint8Array, local: Uint8Array, remote: Uint8Array, options: NativePageMergeOptions = {},
+): NativePageMergeResult {
+    return mergeScenes(base, local, remote, options, false)
+}
+
+/** The draft is a complete save descended from this writer's exact previous file. */
+export function mergeNativeEdits(base: Uint8Array, draft: Uint8Array, live: Uint8Array) {
+    return mergeScenes(base, draft, live, {}, true)
+}
+
+function mergeScenes(
+    base: Uint8Array, local: Uint8Array, remote: Uint8Array, { verifiedImageAssets }: NativePageMergeOptions, exact: boolean,
 ): NativePageMergeResult {
     try {
         const rawBase = parsePage(base)
@@ -802,17 +877,19 @@ export function mergeNativePages(
 
         const oldText = singleton(previous, 'rootText')
         const headText = singleton(head, 'rootText')
-        const mergedText = mergeRootText(oldText, singleton(tablet, 'rootText'), headText, order)
+        const draftText = singleton(tablet, 'rootText')
+        if (exact && oldText) requireProof(draftText, 'Missing native root text')
+        const mergedText = mergeRootText(oldText, draftText, headText, order)
         const { replacements, additions: structure } = mergeStructure(previous, tablet, head, order)
         if (headText && mergedText) replacements.set(headText, mergedText)
         const previousItems = sceneItems(previous)
         const headItems = sceneItems(head)
-        const { items, additions } = mergeSceneItems(previousItems, sceneItems(tablet), headItems)
-        verifyErasedGroups(previousItems, headItems, items, previous, head)
+        const draftItems = sceneItems(tablet)
+        const { items, additions } = mergeSceneItems(previousItems, draftItems, headItems, exact ? tablet : undefined)
+        const touchedLayers = keepEditedLayers(previousItems, draftItems, headItems, items, previous, tablet, head)
         const imageRegistry = mergeImageRegistry(previous, tablet, head, additions, verifiedImageAssets)
         if (imageRegistry.replace && imageRegistry.with) replacements.set(imageRegistry.replace, imageRegistry.with)
         else if (imageRegistry.with) structure.push(imageRegistry.with)
-        const touchedLayers: CrdtId[] = []
         for (const [before, after] of replacements) {
             if (after.type === 'treeNode' && !equalBlock(before, after)) touchedLayers.push(after.nodeId)
             if (before.type === 'sceneInfo' && after.type === 'sceneInfo'

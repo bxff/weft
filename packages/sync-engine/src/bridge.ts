@@ -17,8 +17,9 @@
  * NEW tablet items (and tombstones xochitl made).
  */
 
+import { sameBytes } from './storage.js'
 import {
-    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeLegacyRootTextInto, mergeRootTextInto,
+    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, mergeNativePages, mergeLegacyRootTextInto, mergeRootTextInto,
     rootTextStateKey, rootTextUnresolvedMergeSlots, verifyOpaqueRootText, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
     type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
     type SceneTombstoneItemBlock, type TreeNodeBlock, type RootTextMergeLineage,
@@ -307,100 +308,31 @@ export function diffDocuments(prevDoc: RmDocument | null, nextDoc: RmDocument): 
     return { ops, complete }
 }
 
-/**
- * Tombstones for strokes the CLOUD has live but the tablet (authoritative for
- * its own ink) no longer has AT ALL. xochitl's undo removes a block outright
- * (not a tombstone), so diffToOps never saw the deletion and the stroke lived
- * on in the cloud forever, so the tablet and cloud never converged.
- *
- * Deciding "absence = deletion" has two regimes, best first:
- *
- *  - CAUSAL BASE (`causalBaseRm`, the reconstruction at the daemon's
- *    x-base-revision — the exact state its file descends from): an item is a
- *    device deletion iff it was LIVE AT THE BASE and is absent from the
- *    device file. Items the cloud gained after the base (concurrent web ink,
- *    a revert resurrecting old-clock items, a late-flushed op from another
- *    session of the same author) are never touched. This is exact — no
- *    inference.
- *  - VERSION VECTOR (fallback when the base can't be reconstructed, e.g. its
- *    snapshot was pruned): the tablet has SEEN past this item's clock for its
- *    author, so its absence is treated as observed-and-removed. Heuristic: a
- *    same-author item that arrives out of clock order (two sessions sharing
- *    an author id, or a revert) can be falsely tombstoned — which is exactly
- *    why the causal base is preferred.
- *
- * USE ONLY in the device-authoritative direction (deviceRm is the source of
- * truth) — never to reconcile two peers, where absence is ambiguous.
- */
+// Tablet undo can remove a stroke without leaving a tombstone. A missing
+// stroke only proves undo if it was live in the tablet's exact starting file.
 export function deviceRemovedTombstones(
     cloudRm: Uint8Array | null,
     deviceRm: Uint8Array,
-    causalBaseRm?: Uint8Array | null,
+    causalBaseRm: Uint8Array,
 ): TombstoneOp[] {
     if (!cloudRm) return []
-    const cloudDoc = RmDocument.parse(cloudRm)
-    const deviceDoc = RmDocument.parse(deviceRm)
-    const cloud = lineItems(cloudDoc)
-    const erased = sceneTombstones(deviceDoc)
-    const device = lineItems(deviceDoc, erased)
-    if (causalBaseRm) {
-        // keys lowercased throughout this branch: base, cloud and device files
-        // may register the same author uuid with different casing in their
-        // author tables, and a case mismatch here would fabricate a tombstone
-        const liveAtBase = liveLineKeys(causalBaseRm)
-        const onDevice = new Set([...device.keys(), ...sceneTombstones(deviceDoc).keys()])
-        const out: TombstoneOp[] = []
-        for (const [key, state] of cloud) {
-            if (state.dead || !state.block.line || onDevice.has(key.toLowerCase())) continue
-            if (liveAtBase.has(key.toLowerCase())) {
-                out.push({ op: 'tombstone', id: idToOpRef(cloudDoc, state.block.itemId) })
-            }
-        }
-        return out
-    }
-    const seen = deviceSeenClocks(deviceDoc)
+    const cloud = RmDocument.parse(cloudRm)
+    const device = RmDocument.parse(deviceRm)
+    const erased = sceneTombstones(device)
+    const present = lineItems(device, erased)
+    const live = liveLineKeys(causalBaseRm)
     const out: TombstoneOp[] = []
-    for (const [key, state] of cloud) {
-        if (state.dead || !state.block.line || device.has(key) || erased.has(key)) continue
-        const ref = idToOpRef(cloudDoc, state.block.itemId)
-        const a = ref.author?.toLowerCase()
-        if (!a) continue
-        const max = seen.get(a)
-        if (max !== undefined && ref.clock <= max) out.push({ op: 'tombstone', id: ref })
+    for (const [key, { block, dead }] of lineItems(cloud)) {
+        if (!dead && block.line && live.has(key) && !present.has(key) && !erased.has(key)) {
+            out.push({ op: 'tombstone', id: idToOpRef(cloud, block.itemId) })
+        }
     }
     return out
 }
 
-/** Per-author max clock observed anywhere in a device file (anchor sentinels
- *  excluded) — the version vector both fallback paths share. */
-function deviceSeenClocks(deviceDoc: RmDocument): Map<string, number> {
-    const seen = new Map<string, number>()
-    const SENTINEL = 2 ** 48
-    for (const b of deviceDoc.blocks) {
-        const id = (b as { itemId?: CrdtId }).itemId
-        if (!id || id.part1 === 0 || id.part2 >= SENTINEL) continue
-        const uuid = deviceDoc.authorTable().get(id.part1)?.toLowerCase()
-        if (!uuid) continue
-        if (id.part2 > (seen.get(uuid) ?? 0)) seen.set(uuid, id.part2)
-    }
-    return seen
-}
-
-/**
- * How to interpret an item that the PUBLISHER's file lacks entirely:
- *  - 'never': the publisher keeps tombstones for everything it deletes (our
- *    web client), so absence only ever means "never seen" — always re-add.
- *  - {base}: absence is a deletion iff the item was LIVE in the exact state
- *    the publisher's file descends from (the daemon's x-base-revision
- *    reconstruction) — exact, never drops a late-flushed or revert-restored
- *    item.
- *  - 'vector': legacy per-author max-clock heuristic (fallback when the base
- *    cannot be rebuilt); can falsely treat out-of-clock-order arrivals as
- *    deletions.
- *  - {browserBaseRm}: browser omissions still mean "never seen", but the relay
- *    can tell which ink it removed since the browser's confirmed checkpoint.
- */
-export type AbsencePolicy = 'never' | 'vector' | { baseRm: Uint8Array } | { browserBaseRm: Uint8Array }
+// Only tablets can signal undo by omission. A browser checkpoint lets us
+// recognize ink removed on the relay since the browser last saw the page.
+export type AbsencePolicy = 'never' | { baseRm: Uint8Array } | { browserBaseRm: Uint8Array }
 
 /** Lowercased `${authorUuid}:${clock}` keys of LIVE line items — author
  *  tables may register the same uuid with different casing across files. */
@@ -436,14 +368,10 @@ function lineValue(d: RmDocument, b: SceneLineItemBlock): string {
     })
 }
 
-function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
-    return a.length === b.length && a.every((byte, index) => byte === b[index])
-}
-
 function sameInkLine(base: RmDocument, before: SceneLineItemBlock, branch: RmDocument, after: SceneLineItemBlock): boolean {
     return lineValue(base, before) === lineValue(branch, after)
-        && sameLineExtension(before.extraData, after.extraData)
-        && sameLineExtension(before.extraValueData, after.extraValueData)
+        && sameBytes(before.extraData, after.extraData)
+        && sameBytes(before.extraValueData, after.extraValueData)
 }
 
 export class InkIdentityConflict extends Error {}
@@ -808,10 +736,6 @@ function sameImageRef(a: CrdtId, aa: ReadonlyMap<number, string>, b: CrdtId, ba:
     return key !== undefined && key === portableId(b, ba)
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-    return a.length === b.length && a.every((byte, index) => byte === b[index])
-}
-
 function sameImagePlacement(
     a: SceneImageItemBlock, aa: ReadonlyMap<number, string>,
     b: SceneImageItemBlock, ba: ReadonlyMap<number, string>,
@@ -1058,6 +982,41 @@ function keepConcurrentImageAdditions(
     }
 }
 
+// A stroke replay alone cannot distinguish an erased layer from an absent
+// parent. Resolve the membership in the tablet's author slots before applying
+// the snapshot's independent ink, text and image policies.
+function keepEditedLayerLinks(
+    tablet: RmDocument, relay: RmDocument, ancestor: RmDocument,
+    base: Uint8Array, cloud: Uint8Array, incoming: Uint8Array,
+) {
+    const before = ancestor.authorTable()
+    const groups = new Set(ancestor.blocks.flatMap(b => b.type === 'sceneGroupItem' && b.nodeId && !b.deletedLength
+        ? [portableId(b.itemId, before)] : []))
+    const erased = new Set<string>()
+    for (const doc of [tablet, relay]) {
+        const authors = doc.authorTable()
+        for (const item of doc.blocks) {
+            if (item.type !== 'sceneGroupItem' || !item.deletedLength) continue
+            const key = portableId(item.itemId, authors)
+            if (key && groups.has(key)) erased.add(key)
+        }
+    }
+    if (!erased.size) return
+    const result = mergeNativePages(base, cloud, incoming)
+    if (!result.ok) throw new InkIdentityConflict(result.reason)
+    const links = new Map(RmDocument.parse(result.bytes).blocks.flatMap(b =>
+        b.type === 'sceneGroupItem' ? [[crdtIdKey(b.itemId), b] as const] : []))
+    const authors = tablet.authorTable()
+    for (const [index, item] of tablet.blocks.entries()) {
+        if (item.type !== 'sceneGroupItem' || !erased.has(portableId(item.itemId, authors) ?? '')) continue
+        const link = links.get(crdtIdKey(item.itemId))
+        if (!link || ![link.parentId, link.nodeId, link.leftId, link.rightId].every(ref => !ref || portableId(ref, authors))) {
+            throw new InkIdentityConflict('Unknown layer membership author')
+        }
+        tablet.blocks[index] = link
+    }
+}
+
 /**
  * CRDT-merge for snapshot publication: union `other` (the server's current
  * reconstruction — edits the publisher may not have seen) INTO `base` (the
@@ -1076,10 +1035,10 @@ function keepConcurrentImageAdditions(
 export function mergeForSnapshot(
     baseRm: Uint8Array,
     otherRm: Uint8Array | null,
-    absence: AbsencePolicy = 'vector',
+    absence: AbsencePolicy = 'never',
     textLineage?: RootTextMergeLineage,
 ): Uint8Array {
-    if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) {
+    if (!otherRm || sameBytes(baseRm, otherRm)) {
         if (textLineage) textLineage.result = textLineage.relay ?? textLineage.publisher
         return baseRm
     }
@@ -1103,26 +1062,18 @@ export function mergeForSnapshot(
         if (tabletBase) keepRestoredInk(baseDoc, otherDoc, liveAtBase)
         keepPhysicalInkRemovals(baseDoc, otherDoc, liveAtBase)
     }
+    if (tabletBase && ancestorDoc && tabletBase !== otherRm) {
+        keepEditedLayerLinks(baseDoc, otherDoc, ancestorDoc, tabletBase, otherRm, baseRm)
+    }
     mergeSceneErasures(baseDoc, otherDoc)
     removeDuplicateLiveInk(baseDoc, otherDoc)
     const { ops } = diffDocuments(baseDoc, otherDoc)
     if (ops.length > 0) {
-        // The union re-adds strokes `otherRm` has that `baseRm` lacks, to protect
-        // CONCURRENT edits the base hasn't pulled yet. But "absent" is ambiguous:
-        // a stroke the publisher AUTHORED and then DELETED (xochitl's undo
-        // removes the block outright) is also absent — re-adding it resurrects
-        // a phantom. The AbsencePolicy decides.
-        const seen = absence === 'vector' ? deviceSeenClocks(baseDoc) : null
         const inkOps = ops
             .filter((o): o is AddItemOp | TombstoneOp => o.op === 'add' || o.op === 'tombstone')
-            .filter((o) => {
-                if (o.op === 'tombstone') return true // deletions always apply
-                if (absence === 'never' || browserBase) return true
-                const a = o.id.author?.toLowerCase()
-                if (!a) return true // system author: keep
-                if (liveAtBase) return !liveAtBase.has(`${a}:${o.id.clock}`)
-                const max = seen!.get(a)
-                return max === undefined || o.id.clock > max
+            .filter(o => {
+                if (o.op === 'tombstone' || !tabletBase || !o.id.author) return true
+                return !liveAtBase?.has(`${o.id.author.toLowerCase()}:${o.id.clock}`)
             })
         applyInkDeltas(baseDoc, inkOps)
         if (replayedLines) {
@@ -1132,10 +1083,11 @@ export function mergeForSnapshot(
                 }
             }
         }
-        // reparent lines whose group does not exist here
+        // A detached layer still owns its old strokes. Moving them to the
+        // first visible layer would bring back deliberately hidden ink.
         const validParents = new Set<string>()
         for (const b of baseDoc.blocks) {
-            if (b.type === 'sceneGroupItem' && b.nodeId) {
+            if ((b.type === 'sceneGroupItem' || (tabletBase && b.type === 'treeNode')) && b.nodeId) {
                 validParents.add(`${b.nodeId.part1}:${b.nodeId.part2}`)
             }
         }

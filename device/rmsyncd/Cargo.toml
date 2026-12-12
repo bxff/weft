@@ -11,6 +11,7 @@ default = ["legacy-relay-updates"]
 legacy-relay-updates = []
 
 [dependencies]
+weft-revisions = { path = "../revisions" }
 tokio = { version = "1", features = ["full"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 roxmltree = "0.20"

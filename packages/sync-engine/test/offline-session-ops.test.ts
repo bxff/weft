@@ -1674,11 +1674,9 @@ describe('snapshot adoption audits the overlay (2026-07-09: tablet erase buried 
         }
     }
 
-    /** Publishes what a device push produces: tombstone ops for the trailing
-     *  glyph appended to the log, then a snapshot of the erased rm with the
-     *  overlay untouched, stamped at the new head, so an adopter's cursor
-     *  jumps past the tombstone ops. */
-    async function publishInconsistentSnapshot(daemon: FakeDaemon, from: OfflineSession) {
+    // A tablet can publish just the erase or include a snapshot at the new
+    // head. Readers of the snapshot skip the erase in the log.
+    async function eraseLastGlyph(daemon: FakeDaemon, from: OfflineSession, snapshot: boolean) {
         const { RmDocument, crdtId } = await import('@weft/rm-format')
         const { encodeSnapshot } = await import('../src/snapshot')
         const { encodeOp } = await import('../src/ops')
@@ -1693,7 +1691,7 @@ describe('snapshot adoption audits the overlay (2026-07-09: tablet erase buried 
             tombs.push(encodeOp({ op: 'tombstone', id: { author: ref.authorUuid, clock: ref.clock } }))
         }
         await daemon.appendOps(DOC, PAGE, tombs, null)
-        await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(doc.serialize(), overlay))
+        if (snapshot) await daemon.putSnapshot(DOC, PAGE, encodeSnapshot(doc.serialize(), overlay))
     }
 
     test('a FRESH client bootstrapping from the snapshot emits the D8 trailing repair', async () => {
@@ -1701,7 +1699,7 @@ describe('snapshot adoption audits the overlay (2026-07-09: tablet erase buried 
         const a = await openSession(daemon, new MemoryStorage(), 'client-A', AUTHOR_A)
         await a.apply([textShapeOp(3)])
         await settle(a)
-        await publishInconsistentSnapshot(daemon, a)
+        await eraseLastGlyph(daemon, a, true)
 
         const patches: ViewPatch[] = []
         const b = await openSession(daemon, new MemoryStorage(), 'client-B', AUTHOR_B, patches)
@@ -1716,8 +1714,9 @@ describe('snapshot adoption audits the overlay (2026-07-09: tablet erase buried 
         b.dispose()
     })
 
-    test('a LIVE client adopting the superseding snapshot emits the repair too', async () => {
+    test.each(['snapshot', 'log'])('a live client repairs the last glyph once from the %s', async source => {
         const daemon = new FakeDaemon()
+        daemon.subscribe = () => () => {}
         const a = await openSession(daemon, new MemoryStorage(), 'client-A', AUTHOR_A)
         await a.apply([textShapeOp(3)])
         await settle(a)
@@ -1727,14 +1726,12 @@ describe('snapshot adoption audits the overlay (2026-07-09: tablet erase buried 
         await settle(b)
         patches.length = 0
 
-        await publishInconsistentSnapshot(daemon, a)
-        await settle(b)
-        const repair = patches.find((p) => p.type === 'shape-edited')
-        expect(repair).toBeTruthy()
-        expect((repair as { edit: { kind: string; removedGlyphIndices: number[] } }).edit).toEqual({
-            kind: 'text-truncate-glyphs',
-            removedGlyphIndices: [2],
-        })
+        await eraseLastGlyph(daemon, a, source === 'snapshot')
+        await b.reconcile()
+        expect(patches.filter(p => 'shapeId' in p && p.shapeId === 'shape:txt')).toEqual([{
+            type: 'shape-edited', shapeId: 'shape:txt',
+            edit: { kind: 'text-truncate-glyphs', removedGlyphIndices: [2] },
+        }])
         a.dispose()
         b.dispose()
     })

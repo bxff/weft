@@ -271,7 +271,7 @@ export async function fetchThumbnail(
 // URL. Data URLs are larger (base64 in memory), so this cache is smaller.
 const MAX_DATA = 64
 
-function blobToDataUrl(blob: Blob): Promise<string> {
+export function blobToDataUrl(blob: Blob): Promise<string> {
     return new Promise<string>((resolve, reject) => {
         const fr = new FileReader()
         fr.onload = () => resolve(fr.result as string)

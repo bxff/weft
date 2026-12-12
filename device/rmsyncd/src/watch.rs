@@ -1,13 +1,11 @@
-//! Filesystem watcher: detect xochitl writes to .rm files and broadcast
-//! page.changed events. xochitl writes temp-then-rename, so react to
-//! create/modify and debounce per page (a save touches the file several times).
+//! Xochitl saves through a temporary file. Coalesce the resulting events
+//! before notifying sync which notebook or page changed.
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+pub(crate) use weft_revisions::catalogue::uuid as is_uuid;
 
 use crate::server::AppState;
 
@@ -33,44 +31,28 @@ pub fn start(state: AppState) -> notify::Result<notify::RecommendedWatcher> {
             }
         }
     })?;
-    watcher.watch(&state.store.xochitl_dir, RecursiveMode::Recursive)?;
+    let root = state.store.xochitl_dir.canonicalize()?;
+    watcher.watch(&root, RecursiveMode::Recursive)?;
 
-    let pending: Arc<Mutex<HashMap<PathBuf, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
-
-    // Debounce + emit. Do not remove entries up front (read-after-remove race
-    // loses a write landing between collection and read): drop an entry after
-    // emit only if its timestamp is unchanged, so a concurrent re-insert re-emits.
-    let emit_state = state.clone();
-    let emit_pending = pending.clone();
+    // One owner for the debounce map. Writes during a probe wait in rx.
     tokio::spawn(async move {
+        let mut pending = HashMap::new();
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let due: Vec<(PathBuf, Instant)> = {
-                let map = emit_pending.lock().await;
-                let now = Instant::now();
-                map.iter()
-                    .filter(|(_, t)| now.duration_since(**t) >= DEBOUNCE)
-                    .map(|(p, t)| (p.clone(), *t))
-                    .collect()
-            };
-            for (path, stamp) in due {
-                let done = emit_change(&emit_state, &path).await;
-                let mut map = emit_pending.lock().await;
-                if map.get(&path) == Some(&stamp) {
-                    if done {
-                        map.remove(&path);
-                    } else {
-                        // transient read failure (xochitl mid-rename): retry
-                        map.insert(path.clone(), Instant::now());
-                    }
+            tokio::select! {
+                path = rx.recv() => {
+                    let Some(path) = path else { return };
+                    pending.insert(path, Instant::now());
+                }
+                _ = tick.tick(), if !pending.is_empty() => {
+                    pending.retain(|path, stamp| {
+                        if stamp.elapsed() < DEBOUNCE { return true; }
+                        *stamp = Instant::now();
+                        !emit_change(&state, &root, path)
+                    });
                 }
             }
-        }
-    });
-
-    tokio::spawn(async move {
-        while let Some(path) = rx.recv().await {
-            pending.lock().await.insert(path, Instant::now());
         }
     });
 
@@ -79,18 +61,23 @@ pub fn start(state: AppState) -> notify::Result<notify::RecommendedWatcher> {
 
 /// Returns true when the event is fully handled (or permanently skippable);
 /// false means a transient failure the debounce loop should retry.
-async fn emit_change(state: &AppState, path: &Path) -> bool {
-    // metadata/content change (rename/create/move): refresh the doc list
-    if matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("metadata") | Some("content")
-    ) {
-        let _ = state
-            .events
-            .send(serde_json::json!({ "type": "doc.list.changed" }).to_string());
+fn emit_change(state: &AppState, root: &Path, path: &Path) -> bool {
+    if path.parent() == Some(root) {
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("metadata" | "content")
+        ) {
+            if let Some(doc) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| is_uuid(s))
+            {
+                let _ = state.events.send((doc.to_owned(), None));
+            }
+        }
         return true;
     }
-    let Some((doc, page)) = doc_page_of(&state.store.xochitl_dir, path) else {
+    let Some((doc, page)) = doc_page_of(root, path) else {
         return true;
     };
     // existence probe only: the consumer (cloud.rs push loop) re-hashes the
@@ -102,14 +89,7 @@ async fn emit_change(state: &AppState, path: &Path) -> bool {
         // mid-rename / transient: retry
         Err(_) => return false,
     }
-    let _ = state.events.send(
-        serde_json::json!({
-            "type": "page.changed",
-            "doc": doc,
-            "page": page,
-        })
-        .to_string(),
-    );
+    let _ = state.events.send((doc, Some(page)));
     true
 }
 
@@ -127,15 +107,6 @@ fn doc_page_of(root: &Path, path: &Path) -> Option<(String, String)> {
         return None;
     }
     Some((doc, page))
-}
-
-pub(crate) fn is_uuid(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
 }
 
 #[cfg(test)]

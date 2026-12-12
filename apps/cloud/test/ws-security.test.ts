@@ -63,74 +63,50 @@ function waitUpgradeFails(ws: WebSocket, ms = 3000): Promise<boolean> {
     })
 }
 
-describe('#65 revoked device token closes its live WS immediately', () => {
-    test('DELETE /api/devices/:id tears down the tablet event stream', async () => {
-        const user = 'dev:rev-device'
-        // pair -> raw device token
-        const pair = await fetch(`${base}/api/pair`, {
-            method: 'POST',
-            headers: authed(user),
-            body: '{}',
-        })
-        const { token } = (await pair.json()) as { token: string }
-        expect(token.startsWith('chd_')).toBe(true)
-
-        // open the daemon's event-stream WS authed by the device token (header)
-        const ws = new WebSocket(`${wsBase}/ws`, {
-            // @ts-expect-error bun supports headers on client WS
-            headers: { 'x-device-token': token },
-        })
-        await waitOpen(ws)
-
-        // find the device id (session-listed) for this token
-        const devices = (await (
-            await fetch(`${base}/api/devices`, { headers: authed(user) })
-        ).json()) as { devices: { id: string; token: string }[] }
-        const id = devices.devices.find((d) => d.token === token)!.id
-
-        // revoke via the DELETE endpoint -> #65 closeSockets should drop it NOW
-        const closed = waitClose(ws)
-        const del = await fetch(`${base}/api/devices/${id}`, {
-            method: 'DELETE',
-            headers: authed(user),
-        })
-        expect(del.status).toBe(200)
-        expect(await closed).toBe(true)
-        // and the token no longer authenticates a fresh REST call
-        expect(
-            (await fetch(`${base}/api/documents`, { headers: { 'x-device-token': token } })).status,
-        ).toBe(401)
+test.each(['devices', 'keys'] as const)('revoking a credential closes its sockets and tickets (%s)', async kind => {
+    const owner = authed('dev:rev-' + kind)
+    const device = kind === 'devices'
+    const create = await fetch(base + (device ? '/api/pair' : '/api/keys'), {
+        method: 'POST', headers: owner, body: JSON.stringify({ label: 'stream' }),
     })
-})
+    expect(create.headers.get('cache-control')).toBe('no-store')
+    const { token, key } = await create.json()
+    const secret = device ? token : key
+    expect(secret.startsWith(device ? 'chd_' : 'chk_')).toBe(true)
+    const headers = { [device ? 'x-device-token' : 'x-api-key']: secret }
+    const endpoint = `${base}/api/${kind}`
+    const list = await (await fetch(endpoint, { headers: owner })).json()
+    expect(list[kind]).toHaveLength(1)
+    const [entry] = list[kind]
+    expect(Object.keys(entry).sort()).toEqual(['createdAt', 'id', 'label', 'lastUsedAt', 'preview'])
+    expect(JSON.stringify(list)).not.toContain(secret)
 
-describe('#65 revoked api key closes its live WS immediately', () => {
-    test('DELETE /api/keys/:id tears down the api-key event stream', async () => {
-        const user = 'dev:rev-key'
-        const mint = await fetch(`${base}/api/keys`, {
-            method: 'POST',
-            headers: { ...authed(user), 'content-type': 'application/json' },
-            body: JSON.stringify({ label: 'stream' }),
-        })
-        const { id, key } = (await mint.json()) as { id: string; key: string }
-        expect(key.startsWith('chk_')).toBe(true)
-
-        const ws = new WebSocket(`${wsBase}/ws`, {
-            // @ts-expect-error bun supports headers on client WS
-            headers: { 'x-api-key': key },
-        })
-        await waitOpen(ws)
-
-        const closed = waitClose(ws)
-        const del = await fetch(`${base}/api/keys/${id}`, {
-            method: 'DELETE',
-            headers: authed(user),
-        })
-        expect(del.status).toBe(200)
-        expect(await closed).toBe(true)
-        expect(
-            (await fetch(`${base}/api/documents`, { headers: { 'x-api-key': key } })).status,
-        ).toBe(401)
-    })
+    async function ticketUrl(auth: Record<string, string>) {
+        const r = await fetch(`${base}/api/ws-ticket`, { method: 'POST', headers: auth })
+        expect(r.status).toBe(200)
+        expect(r.headers.get('cache-control')).toBe('no-store')
+        return `${wsBase}/ws?ticket=${(await r.json()).ticket}`
+    }
+    // @ts-expect-error Bun supports headers on client WebSockets
+    const direct = new WebSocket(`${wsBase}/ws`, { headers })
+    await waitOpen(direct)
+    const viaTicket = new WebSocket(await ticketUrl(headers))
+    await waitOpen(viaTicket)
+    const unused = await ticketUrl(headers)
+    const session = await ticketUrl(owner)
+    const sibling = await fetch(`${base}/api/keys`, { method: 'POST', headers: owner, body: '{}' })
+    const other = await ticketUrl({ 'x-api-key': (await sibling.json()).key })
+    const closed = Promise.all([waitClose(direct), waitClose(viaTicket)])
+    const del = await fetch(endpoint + '/' + entry.id, { method: 'DELETE', headers: owner })
+    expect(del.status).toBe(200)
+    expect(await closed).toEqual([true, true])
+    expect(await waitUpgradeFails(new WebSocket(unused))).toBe(true)
+    expect((await fetch(`${base}/api/documents`, { headers })).status).toBe(401)
+    for (const url of [session, other]) {
+        const remaining = new WebSocket(url)
+        await waitOpen(remaining)
+        remaining.close()
+    }
 })
 
 describe('#70 single-use WS auth ticket', () => {

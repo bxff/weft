@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["rmsyncd"]
+members = ["rmsyncd", "revisions"]
 
 [profile.release]
 opt-level = "s"

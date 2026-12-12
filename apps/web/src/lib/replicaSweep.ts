@@ -13,7 +13,7 @@
  * session open (recency) and close (size) so the sweep can total without
  * reading hundreds of MB.
  */
-import type { KeyValueStorage } from '@weft/sync-engine'
+import { isPageOverlay, type KeyValueStorage } from '@weft/sync-engine'
 import { idb } from './idb'
 
 type ReplicaScope = {
@@ -134,9 +134,7 @@ async function hasPendingWork(storage: KeyValueStorage, key: string): Promise<bo
 
 const record = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value)
-const version = (value: unknown) => record(value) && Number.isFinite(value.ts) && typeof value.actor === 'string'
 const checkpointKeys = new Set(['baseRevision', 'opCursor', 'lastSnapshotSeq', 'relayAuthority', 'overlay', 'overlayDirty', 'pendingOps'])
-const shapeKinds = new Set<unknown>(['text', 'geo', 'arrow', 'line', 'draw-native'])
 const strictDecoder = new TextDecoder('utf-8', { fatal: true })
 
 /** Only an unambiguous guarded checkpoint is safe to refetch. Keep old,
@@ -150,15 +148,7 @@ function isGuardedCheckpointState(bytes: Uint8Array): boolean {
         typeof state.relayAuthority !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(state.relayAuthority) ||
         (state.overlayDirty !== undefined && state.overlayDirty !== false) ||
         (state.pendingOps !== undefined && (!Array.isArray(state.pendingOps) || state.pendingOps.length !== 0))) return false
-    const overlay = state.overlay
-    if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false
-    if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
-    return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
-        'props' in shape && Number.isFinite(shape.x) && Number.isFinite(shape.y) && Number.isFinite(shape.rotation) &&
-        (shape.state === 'live' || shape.state === 'detached') && version(shape.version) && typeof shape.renderRevision === 'string' &&
-        Array.isArray(shape.rendered) && shape.rendered.every(part => record(part) && typeof part.partKey === 'string' &&
-            typeof part.contentHash === 'string' && Array.isArray(part.items) && part.items.every(item =>
-                record(item) && typeof item.authorUuid === 'string' && Number.isSafeInteger(item.clock))))
+    return isPageOverlay(state.overlay)
 }
 
 export const primaryLockName = (key: string) => 'weft-page:' + key

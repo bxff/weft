@@ -1,4 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { RmDocument } from '../packages/rm-format/src'
 
 test.use({ serviceWorkers: 'block' })
 
@@ -33,9 +34,11 @@ async function withReplicaIndexHeld(tab: Page, run: () => Promise<void>) {
 }
 
 async function seedPressure(page: Page, active: string) {
-    await page.evaluate(async active => {
+    const native = [...RmDocument.empty(crypto.randomUUID()).serialize()]
+    await page.evaluate(async ({ active, native }) => {
         const db = await new Promise<IDBDatabase>((resolve, reject) => {
-            const open = indexedDB.open('weft')
+            const open = indexedDB.open('weft', 1)
+            open.onupgradeneeded = () => open.result.createObjectStore('pages')
             open.onsuccess = () => resolve(open.result)
             open.onerror = () => reject(open.error)
         })
@@ -44,30 +47,34 @@ async function seedPressure(page: Page, active: string) {
         const enc = new TextEncoder()
         // Deliberately overstate the two sizes to exercise LRU without a 200MB fixture.
         for (const key of [active, 'idle/page']) {
-            store.put(new Uint8Array(), 'page/' + key + '/base')
-            store.put(enc.encode('{}'), 'page/' + key + '/state')
+            store.put(new Uint8Array(native), 'page/' + key + '/base')
+            store.put(enc.encode(JSON.stringify({ baseRevision: '1', overlay: { shapes: [] } })), 'page/' + key + '/state')
         }
         store.put(enc.encode(JSON.stringify({ [active]: { at: 1, bytes: 220e6 },
-            'idle/page': { at: 2, bytes: 100e6 } })), 'meta/replica-index')
+            'idle/page': { at: 2, bytes: 100e6 }, 'missing/page': { at: 3, bytes: 1 } })), 'meta/replica-index')
         await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error) })
         db.close()
-    }, active)
+    }, { active, native })
 }
 
-async function checkpointPresence(page: Page, active: string) {
-    return page.evaluate(async active => {
+async function checkpointPresence(page: Page, active: string, afterSweep = false) {
+    return page.evaluate(async ({ active, afterSweep }) => {
         const db = await new Promise<IDBDatabase>(resolve => {
             const open = indexedDB.open('weft')
             open.onsuccess = () => resolve(open.result)
         })
-        const rows = await new Promise<IDBValidKey[]>(resolve => {
-            const keys = db.transaction('pages').objectStore('pages').getAllKeys()
-            keys.onsuccess = () => resolve(keys.result)
-        })
+        const tx = db.transaction('pages')
+        const store = tx.objectStore('pages')
+        const keys = store.getAllKeys()
+        const index = store.get('meta/replica-index')
+        await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error) })
         db.close()
+        // Without Web Locks the sweep still removes stale index entries.
+        if (afterSweep && JSON.parse(new TextDecoder().decode(index.result))['missing/page']) return null
+        const rows = keys.result
         return [active, 'idle/page'].map(key => ['base', 'state'].map(kind =>
             rows.includes('page/' + key + '/' + kind)))
-    }, active)
+    }, { active, afterSweep })
 }
 
 test('an editor waits for a sweep to release its page', async ({ context, page, baseURL }) => {
@@ -246,10 +253,9 @@ test('a follower adopts pending work when promoted before its session opens', as
 test('a browser without cross-tab locks keeps its persistent cache', async ({ context, page, baseURL }) => {
     const { active } = await setup(context, baseURL!)
     await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }))
-    await page.goto('/library')
-    await page.waitForFunction(async () => (await indexedDB.databases()).some(db => db.name === 'weft'))
+    await page.goto('/api/health')
     await seedPressure(page, active)
-    await page.reload()
+    await page.goto('/library')
     await expect(page.getByRole('heading').first()).toBeVisible()
-    expect(await checkpointPresence(page, active)).toEqual([[true, true], [true, true]])
+    await expect.poll(() => checkpointPresence(page, active, true)).toEqual([[true, true], [true, true]])
 })

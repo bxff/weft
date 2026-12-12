@@ -7,7 +7,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
@@ -81,7 +80,7 @@ async fn ws_wake_loop(
             Ok(Ok((stream, _))) => {
                 backoff = 1;
                 online_since.store(sync_window::now_ms().unwrap_or(0), std::sync::atomic::Ordering::Release);
-                eprintln!("cloud: ws connected -> {ws_url}");
+                eprintln!("cloud: ws connected");
                 // A reconnect may mean the server restarted with new push logic.
                 // Bust the doc-list digest so the next tick re-pushes once
                 // (idempotent), otherwise a server-side fix waits for the tablet
@@ -151,6 +150,7 @@ async fn ws_wake_loop(
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct CloudConfig {
     pub url: String,
     pub token: String,
@@ -421,9 +421,23 @@ fn mtime_value_ms(value: std::time::SystemTime) -> Option<u64> {
     value.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_millis() as u64)
 }
 
-pub fn load_config(path: &PathBuf) -> Option<CloudConfig> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+pub fn config_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> std::io::Result<T> {
+    // Serde also accepts positional arrays for structs. A profile must name its fields.
+    bytes.trim_ascii_start().starts_with(b"{").then(|| serde_json::from_slice(bytes).ok())
+        .flatten().ok_or_else(|| std::io::Error::other("invalid relay configuration"))
+}
+
+pub fn ordinary_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) && !token.starts_with("che_")
+}
+
+pub fn parse_config(path: &Path, bytes: &[u8]) -> std::io::Result<CloudConfig> {
+    let config: CloudConfig = config_object(bytes)?;
+    if !ordinary_token(&config.token) || relay_url(&config.url).is_err() {
+        return Err(std::io::Error::other("invalid ordinary relay configuration"));
+    }
+    crate::encrypted::require_legacy(path)?;
+    Ok(config)
 }
 
 /// Identity of the cloud a state file was built against: hash(url|token).
@@ -752,7 +766,7 @@ fn spawn_replica(
             .and_then(|v| v.parse().ok())
             .unwrap_or(15);
         let mut tick = tokio::time::interval(Duration::from_secs(pull_secs));
-        eprintln!("cloud: sync loop active -> {}", config.url);
+        eprintln!("cloud: sync loop active");
 
         // Initial full sync: push the doc list, then every page/thumbnail the
         // cloud is missing. Existing notebooks emit no change event, so without
@@ -797,11 +811,7 @@ fn spawn_replica(
         loop {
             tokio::select! {
                 event = events.recv() => {
-                    let Ok(raw) = event else { continue };
-                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-                    if value.get("type").and_then(|t| t.as_str()) == Some("page.changed") {
-                        let doc = value.get("doc").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let page = value.get("page").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if let Ok((doc, Some(page))) = event {
                         // Skip a directly-excluded doc's edits: the server would
                         // 403 them anyway. Folder-excluded docs still fall through
                         // to the server's 403 backstop.
@@ -1076,32 +1086,33 @@ fn save_inner(path: &Path, cloud: &mut CloudState, durable: bool) -> bool {
     true
 }
 
-/// Send a request honoring ONE 429 Retry-After pause. The initial reconcile
-/// of a large library issues hundreds of sequential PUTs and can trip the
-/// server's per-user rate bucket; sleeping the advertised interval and
-/// retrying once paces the WHOLE loop to the server's rate (each send gates
-/// the next), so a first sync converges in a single pass instead of leaving
-/// 429'd items for later passes. Anything else (non-429, network error)
-/// returns unchanged for the caller's own handling.
+/// Retry once when rate limited or when a concurrent save interrupted
+/// source verification. Waiting for a full sweep can outlast the proof.
 async fn send_paced(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
     let retry = req.try_clone();
     let resp = req.send().await?;
-    if resp.status().as_u16() != 429 {
+    let status = resp.status().as_u16();
+    if !matches!(status, 429 | 503) {
         return Ok(resp);
     }
     let Some(retry_req) = retry else {
         return Ok(resp);
     };
-    let wait = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2)
-        .clamp(1, 30);
-    eprintln!("cloud: rate limited; pacing {wait}s before retrying");
+    let (client, request) = retry_req.build_split();
+    let request = request?;
+    let delay = resp.headers().get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let wait = match (status, delay) {
+        (429, seconds) => seconds.unwrap_or(2),
+        (503, Some(seconds)) if request.method() == reqwest::Method::PUT
+            && request.url().path().ends_with("/file")
+            && request.url().path().rsplit('/').nth(2) == Some("documents") => seconds,
+        _ => return Ok(resp),
+    }.clamp(1, 30);
+    eprintln!("cloud: HTTP {status}; pacing {wait}s before retrying");
+    drop(resp);
     tokio::time::sleep(Duration::from_secs(wait)).await;
-    retry_req.send().await
+    client.execute(request).await
 }
 
 #[derive(Debug)]
@@ -1255,7 +1266,7 @@ struct NativeBranchAck {
     authority: Option<String>,
 }
 
-fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn relay_url(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     let url = reqwest::Url::parse(url)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -1263,7 +1274,7 @@ fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> 
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("invalid native branch relay URL".into());
+        return Err("invalid relay URL".into());
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -1287,9 +1298,8 @@ pub async fn publish_native_branch(
         let invalid =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
         let file = crate::native_capture::regular_file(&dir, name.as_os_str(), max_bytes)?;
-        let mut bytes = Vec::new();
-        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        let bytes = crate::store::read_stable(&file, max_bytes, None)?;
+        if bytes.is_empty() {
             return Err(invalid());
         }
         Ok(bytes)
@@ -1303,15 +1313,14 @@ pub async fn publish_native_branch(
     let scoped = ["version", "destination", "capture"]
         .iter()
         .any(|field| fields.contains_key(*field));
-    let config = load_config(config_path).ok_or("invalid relay configuration")?;
+    let config = parse_config(config_path, &std::fs::read(config_path)?)?;
     let (manifest, relay, route, authority) = if scoped {
         let scoped: ScopedNativeBranchManifest = serde_json::from_slice(&manifest_bytes)?;
         if scoped.version != 2 {
             return Err("unsupported native branch manifest version".into());
         }
-        let relay = native_branch_relay(&config.url)?;
-        if relay != native_branch_relay(&scoped.destination.url)?
-            || config.token.is_empty()
+        let relay = relay_url(&config.url)?;
+        if relay != relay_url(&scoped.destination.url)?
             || crate::store::sha256_hex(config.token.as_bytes()) != scoped.destination.device_sha256
         {
             return Err("staged native branch relay link changed".into());
@@ -3200,11 +3209,7 @@ fn asset_response_digest(response: &reqwest::Response) -> Option<&str> {
 }
 
 fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_ASSET_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .ok()?;
-    (bytes.len() <= MAX_ASSET_BYTES).then_some(bytes)
+    crate::store::read_stable(&std::fs::File::open(path).ok()?, MAX_ASSET_BYTES as u64, None).ok()
 }
 
 enum AssetRefresh<'a> {

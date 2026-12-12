@@ -3,8 +3,8 @@
  * rmsyncd (sha256 of bytes; missing page == empty revision '').
  */
 
-import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
-import { editPageText, pageText, PageTextError, parseTextPage } from "./page-text";
+import { EncryptedRevisions, REVISION_OVERHEAD } from "./encrypted-revisions";
+import { hash as sha256hex, ImportError, validateImportParent, type DocumentImport } from "./document-import";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { canRestorePdfPages, retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
 import { SourceProofBusy, sourceStamp, sourceStampsMatch, verifySourcePressure,
@@ -46,6 +46,7 @@ import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTe
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
+  editPageText, pageText, PageTextError, parseTextPage,
   reconstructRm,
   reconstructInkState,
   isExplicitInkRef,
@@ -232,22 +233,25 @@ function parseTextLineage(encoded: string | null | undefined): RootTextLineage |
   }
 }
 
-function sha256hex(bytes: Uint8Array): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(bytes);
-  return hasher.digest("hex");
+function encryptedToken(prefix: "che_" | "chs_") {
+  return prefix + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+}
+
+// Keep the short preview shown in Settings. A downgraded relay compares
+// raw credentials and cannot recognize this pairing as a plaintext client.
+function encryptedVerifier(token: string) {
+  return token.slice(0, 12) + sha256hex(token) + token.slice(-4);
 }
 
 export function validAssetFilename(name: string): boolean {
   return name.trim() === name && /^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)$/.test(name);
 }
 
-function referencedImageFiles(document: RmDocument) {
+function referencedImageFiles(bytes: Uint8Array, strict = false) {
   const required = new Set<string>();
   const missingAssets = new Set<string>();
-  for (const [, item] of document.tree().walk()) {
-    if (item.kind !== "image") continue;
-    if (item.filename) required.add(item.filename);
+  for (const name of recoveryImageReferences(bytes, strict)) {
+    if (name) required.add(name);
     else missingAssets.add("<unresolved image>");
   }
   return { required, missingAssets };
@@ -525,17 +529,26 @@ export class CloudStore {
   private readonly hasNativeInkMoves: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
+  readonly encrypted: EncryptedRevisions | undefined;
+  private readonly usageTables = USAGE_TABLES.slice();
   private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
   private readonly nativeTextConvergence: boolean;
-  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false } = {}) {
+  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false, encrypted = false as boolean | "only", allowEncryptedOnly = true } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.readOnly = readOnly;
     this.dbPath = path;
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    try {
+      this.encrypted = EncryptedRevisions.open(this.db, !readOnly && encrypted, allowEncryptedOnly);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+    if (this.encrypted) this.usageTables.push(["encrypted_revisions", "bytes", "created"]);
     this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
@@ -882,7 +895,9 @@ export class CloudStore {
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_excluded_present') WHERE name='verified_ancestry'").get()) {
       this.db.run("ALTER TABLE device_excluded_present ADD COLUMN verified_ancestry INTEGER NOT NULL DEFAULT 0");
     }
-    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
+    // Older pairings may never have made an observation that assigned an ID.
+    this.db.run("UPDATE device_tokens SET id=lower(hex(randomblob(16))) WHERE id IS NULL");
+    if (!this.encrypted?.only && !this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
       this.db.run("ALTER TABLE device_tokens ADD COLUMN inventory_revision TEXT NOT NULL DEFAULT '0'");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {
@@ -1074,7 +1089,7 @@ export class CloudStore {
       for (const event of ["ai", "ad", "au"]) {
         this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
       }
-      for (const [table, column, cls] of USAGE_TABLES) {
+      for (const [table, column, cls] of this.usageTables) {
         ensureUsageTriggers(this.db, table, cls,
           this.usageSize(table, column, "OLD."), this.usageSize(table, column, "NEW."));
       }
@@ -1083,6 +1098,7 @@ export class CloudStore {
   }
 
   private usageSize(table: string, column: string | null, prefix: "" | "OLD." | "NEW." = ""): string {
+    if (table === "encrypted_revisions") return `(length(${prefix}bytes) + ${REVISION_OVERHEAD})`;
     if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
     if (table === "page_snapshots") return snapshotUsageSize(prefix);
     return storageBytes(column, prefix);
@@ -1092,7 +1108,7 @@ export class CloudStore {
   private recomputeUsage(): void {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
-      for (const [table, column, cls] of USAGE_TABLES) {
+      for (const [table, column, cls] of this.usageTables) {
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${this.usageSize(table, column)}), 0)
@@ -2332,7 +2348,7 @@ export class CloudStore {
         return pages.every(p => !retained.has(p.id) || this.verifyRecoveredPage(user, notebook.id, p.id))
           ? "replay" : "unverified";
       }
-      const hasRows = USAGE_TABLES.some(([table]) =>
+      const hasRows = this.usageTables.some(([table]) =>
         !!this.db.query(`SELECT 1 FROM ${table} WHERE user_id=? LIMIT 1`).get(user));
       if (receipt || list.documents.length || hasRows ||
           this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(user)) {
@@ -2741,14 +2757,9 @@ export class CloudStore {
   }
 
   private observationDevice(user: string, token: string) {
-    const row = this.db.query<{ id: string | null }, [string, string]>(
+    return this.db.query<{ id: string }, [string, string]>(
       "SELECT id FROM device_tokens WHERE user_id=? AND token=?",
-    ).get(user, token);
-    if (!row) return null;
-    if (row.id) return row.id;
-    const id = crypto.randomUUID();
-    this.db.run("UPDATE device_tokens SET id=? WHERE user_id=? AND token=?", [id, user, token]);
-    return id;
+    ).get(user, token)?.id ?? null;
   }
 
   private offerNativeObservation(
@@ -2847,11 +2858,8 @@ export class CloudStore {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
-      const prior = this.db.query<
-        { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
-      >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
-          WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
-        .get(user, doc, page, captureId, branchSha256);
+      const prior = this.nativeReceipt(user, doc, page, captureId, branchSha256,
+        proof.authority ? "native-base-unproven" : "native-authority-required");
       if (!prior && !proof.authority) {
         throw new NativeBranchConflict("native-authority-required");
       }
@@ -2915,19 +2923,10 @@ export class CloudStore {
         }
       }
       if (changed) this.recordOpChange(user, doc, page, originClient);
-      const opSeq = this.latestOpSeq(user, doc, page);
-      const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
       const merged = Buffer.compare(current.bytes, base) !== 0;
-      this.db.run(`
-        INSERT INTO page_native_branch_receipts
-         (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `, [user, doc, page, captureId, branchSha256, opSeq, snapshotSeq, merged ? 1 : 0]);
+      const revision = this.recordNativeReceipt(user, doc, page, captureId, branchSha256, merged);
       checkStorage(usage, this.usageBytes(user, "created"));
-      return {
-        kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
-        changed, merged, branchSha256,
-      };
+      return { kind: "accepted", revision, changed, merged, branchSha256 };
     });
   }
 
@@ -2985,9 +2984,7 @@ export class CloudStore {
    * publish a full snapshot (rm + current overlay) so peers re-bootstrap rather
    * than silently lose it. Returns the new op-head revision marker.
    *
-   * `baseRevision` (the daemon's x-base-revision) scopes deletion detection
-   * to the causal base when it can be reconstructed — see reconstructAtMarker
-   * and deviceRemovedTombstones for the exact-vs-heuristic split.
+   * Reconstruct the tablet's starting revision before inferring an undo.
    * Shared devices must provide that exact base and, before the first
    * requested change to a legacy page, keep it as the common snapshot.
    */
@@ -3043,7 +3040,7 @@ export class CloudStore {
       }
       const result = nativeProof?.stockMerge === "scene" && historyDevice
         ? this.mergeStockScene(user, doc, page, bytes, baseRevision, originClient, historyDevice, nativeProof)
-        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof, historyDevice ?? originClient);
       if (historyDevice && result.nativeSha256 && !nativeProof?.captureId) {
         const baseSha256 = nativeProof?.baseSha256;
         const basis = baseSha256 && parseOpMarker(baseRevision) ? { revision: baseRevision, sha256: baseSha256 } : undefined;
@@ -3077,6 +3074,31 @@ export class CloudStore {
     return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
   }
 
+  private nativeReceipt(
+    user: string, doc: string, page: string, key: string, requestHash: string, mismatch?: NativeBranchConflict["reason"],
+  ) {
+    const receipt = this.db.query<
+      { request_hash: string; op_seq: number; snapshot_seq: number; merged: number }, string[]
+    >(`SELECT request_hash, op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+       WHERE user_id=? AND doc=? AND page=? AND capture_id=?`).get(user, doc, page, key);
+    if (receipt && receipt.request_hash !== requestHash) {
+      throw mismatch ? new NativeBranchConflict(mismatch) : new SharedTabletInkConflict();
+    }
+    return receipt;
+  }
+
+  private recordNativeReceipt(
+    user: string, doc: string, page: string, key: string, requestHash: string, merged: boolean,
+  ) {
+    this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
+    const op = this.latestOpSeq(user, doc, page);
+    const snapshot = this.latestSnapshotSeq(user, doc, page);
+    this.db.run(`INSERT INTO page_native_branch_receipts
+      (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
+      [user, doc, page, key, requestHash, op, snapshot, merged ? 1 : 0]);
+    return opMarker(op, snapshot);
+  }
+
   /** A stock checkpoint identifies what was installed, not what the remote author saw. */
   private mergeStockScene(user: string, doc: string, page: string, bytes: Uint8Array, basis: string,
     client: string, device: string, proof: NativePageProof) {
@@ -3089,11 +3111,7 @@ export class CloudStore {
     const request = [basis, baseSha, digest, ...(assets?.length ? [assets] : [])];
     const requestHash = sha256hex(Buffer.from(JSON.stringify(request)));
     const key = sha256hex(Buffer.from(JSON.stringify(["stock-scene-v1", device, capture ?? requestHash])));
-    const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
-      "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
-    ).get(user, doc, page, key);
-    if (receipt) {
-      if (receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
+    if (this.nativeReceipt(user, doc, page, key, requestHash)) {
       return { revision: current.revision, nativeSha256: headSha, merged: headSha !== digest, changed: false };
     }
     const reference = this.nativeCausalBase(user, doc, page, current, basis, true);
@@ -3135,11 +3153,7 @@ export class CloudStore {
     // connected editors observe erases, overlays and native text through the same log.
     const result = this.mergeDevicePage(user, doc, page, merged.bytes, current.revision, client, true, { baseSha256: headSha });
     if (result.nativeSha256 !== sha256hex(merged.bytes)) throw new SharedTabletInkConflict();
-    this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
-    this.db.run(`INSERT INTO page_native_branch_receipts
-      (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
-      [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
-        result.nativeSha256 !== digest ? 1 : 0]);
+    this.recordNativeReceipt(user, doc, page, key, requestHash, result.nativeSha256 !== digest);
     const invalidatedThumbnail = newNames.size > 0 && this.db.run(
       "DELETE FROM thumbnails WHERE user_id=? AND doc=? AND page=?", [user, doc, page],
     ).changes > 0;
@@ -3172,7 +3186,7 @@ export class CloudStore {
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-    nativeProof?: NativePageProof,
+    nativeProof?: NativePageProof, writer?: string,
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
@@ -3185,7 +3199,18 @@ export class CloudStore {
       throw new SharedTabletBaseUnavailable();
     }
     const unchanged = Buffer.compare(prev, bytes) === 0;
-    if (unchanged && !nativeProof) return { revision, changed: false, merged: false };
+    if (unchanged && !nativeProof && baseRevision === revision) return { revision, changed: false, merged: false };
+    // A lost reply may be retried after a restore or before the tablet adopts
+    // its re-keyed ink. Only a complete basis distinguishes a retry from redo.
+    const identified = writer !== undefined && !nativeProof?.stockMerge &&
+      (parseOpMarker(baseRevision)?.snapSeq !== undefined || /^[0-9a-f]{64}$/.test(baseRevision));
+    const digest = identified ? sha256hex(bytes) : "";
+    const capture = identified ? sha256hex(Buffer.from(JSON.stringify([
+      "tablet-v1", writer, baseRevision, nativeProof ? nativeProof.baseSha256 : false, digest,
+    ]))) : null;
+    if (capture && this.nativeReceipt(user, doc, page, capture, digest)) {
+      return { revision, changed: false, merged: !unchanged, ...(nativeProof && { nativeSha256: sha256hex(prev) }) };
+    }
     const causalBase = this.nativeCausalBase(user, doc, page, before, baseRevision, nativeProof !== undefined);
     // A restored relay can reuse both counters for different bytes. Bind the
     // claimed base before using it to infer removals or acknowledging a retry.
@@ -3193,7 +3218,14 @@ export class CloudStore {
     if (nativeProof && baseRevision && (!causalBase || sha256hex(causalBase) !== baseSha)) {
       throw new SharedTabletBaseUnavailable();
     }
-    if (unchanged) return { revision, changed: false, merged: false, nativeSha256: sha256hex(prev) };
+    if (unchanged) {
+      // A second writer may have submitted the same change. Without its
+      // receipt a late retry could reinstate the change after a restore.
+      if (capture && baseRevision !== revision && (!causalBase || Buffer.compare(bytes, causalBase) !== 0)) {
+        this.recordNativeReceipt(user, doc, page, capture, digest, false);
+      }
+      return { revision, changed: false, merged: false, ...(nativeProof && { nativeSha256: sha256hex(prev) }) };
+    }
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const headDoc = RmDocument.parse(prev);
@@ -3263,29 +3295,8 @@ export class CloudStore {
     if (unmatchedErases.length && hasLiveUnmatchedInk(nextDoc, unmatchedErases)) throw new SharedTabletInkConflict();
     const { ops: rawOps, complete } = diffDocuments(headDoc, nextDoc);
     const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
-    // diffToOps can't represent a device UNDO (xochitl removes the block
-    // outright, not as a tombstone), so a stroke deleted on the tablet lived
-    // on in the cloud forever and the two NEVER converged (weft-cal23 ghost
-    // 4:529). Emit explicit tombstones for cloud-live strokes the tablet has
-    // seen-and-removed so the deletion propagates as a real op.
-    //
-    // An EMPTY baseRevision makes no causal claim at all (fresh pairing, a
-    // reset cloud-state.json, a re-pair): absence then means "never had it",
-    // never "deleted it" — running the vector heuristic here false-deleted
-    // web ink LIBRARY-WIDE after one state reset (attack panel H2). No base,
-    // no absence-deletions; explicit eraser tombstones still flow above.
-    //
-    // A present-but-UNRECONSTRUCTABLE base (its replay range truncated by
-    // retention) gets the same refusal, not the version-vector guess: the
-    // vector heuristic could tombstone a stroke a web revert restored or a
-    // late op re-introduced (attack panel H3/H4 — the last false-deletion
-    // window). Deletions must come from EXACT provenance or not at all;
-    // the cost is only that a beyond-retention device's absence-deletions
-    // don't auto-propagate (its explicit eraser tombstones still do).
-    // Moot today (RETENTION_KEEP_ALL); load-bearing the day truncation is
-    // enabled. If that day comes, add device-base PINNING (clamp the floor
-    // to the oldest base a live device token still holds) so real undo
-    // propagation survives.
+    // A fresh pairing or a pruned base leaves no proof of an undo.
+    // Explicit eraser operations still apply through the diff above.
     const removals = causalBase
       ? deviceRemovedTombstones(prev, bytes, causalBase)
       : [];
@@ -3377,10 +3388,12 @@ export class CloudStore {
     // byte equality — the merge re-serializes, so bytes always differ and a
     // byte compare would make every push trigger a spurious pull + tablet
     // file rewrite + reload.
+    const merged = erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after);
+    if (capture) this.recordNativeReceipt(user, doc, page, capture, digest, merged);
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
+      merged,
       ...(nativeProof && { nativeSha256: sha256hex(checkpointChanged ? after : replay) }),
     };
   }
@@ -3709,6 +3722,24 @@ export class CloudStore {
     return this.db.run("DELETE FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?", [user, id]).changes > 0;
   }
 
+  snapshotReceipt(user: string, doc: string, page: string, id: string) {
+    return this.db.query<
+      { request_hash: string; base_seq: number; seq: number; merged: number },
+      [string, string, string, string]
+    >(`SELECT request_hash, base_seq, seq, merged FROM page_snapshot_receipts
+       WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, id);
+  }
+
+  recordSnapshotReceipt(user: string, doc: string, page: string, id: string,
+    digest: string, base: number, seq: number, merged: boolean) {
+    this.db.run(
+      `INSERT INTO page_snapshot_receipts
+         (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user, doc, page, id, digest, base, seq, merged ? 1 : 0],
+    );
+  }
+
   /** Accept a client snapshot and its delivery marker in one publication.
    * Receipt matching precedes the base check: a retry of an accepted request
    * is an acknowledgement, even after another writer advanced the page. */
@@ -3732,12 +3763,7 @@ export class CloudStore {
       let guardedCheckpoint: ReturnType<CloudStore["latestSnapshotReference"]> = null;
       let staleText: StaleRootText | null = null;
       if (publication) {
-        const receipt = this.db.query<
-          { request_hash: string; base_seq: number; seq: number; merged: number },
-          [string, string, string, string]
-        >(`SELECT request_hash, base_seq, seq, merged FROM page_snapshot_receipts
-           WHERE user_id=? AND doc=? AND page=? AND publication_id=?`)
-          .get(user, doc, page, publication.id);
+        const receipt = this.snapshotReceipt(user, doc, page, publication.id);
         if (receipt) {
           if (receipt.request_hash !== requestHash || receipt.base_seq !== publication.baseSeq) {
             return { kind: "reused" };
@@ -3798,12 +3824,7 @@ export class CloudStore {
         if (!saved) return { kind: "stale", currentSeq: guardedCheckpoint?.seq ?? 0 };
         const { seq, merged } = saved;
         if (publication) {
-          this.db.run(
-            `INSERT INTO page_snapshot_receipts
-               (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [user, doc, page, publication.id, requestHash, publication.baseSeq, seq, merged ? 1 : 0],
-          );
+          this.recordSnapshotReceipt(user, doc, page, publication.id, requestHash!, publication.baseSeq, seq, merged);
         }
         this.recordOpChange(user, doc, page, "web");
         return { kind: "accepted", seq, merged, duplicate: false };
@@ -4101,7 +4122,9 @@ export class CloudStore {
       const base = this.nativeCausalBase(user, doc, page, { bytes: current.rm, revision: marker }, baseMarker, false);
       if (!base || sha256hex(base) !== digest) throw new PageTextError(409, "Base revision unavailable. Read the page again.");
       const next = parseTextPage(current.rm);
+      // HTTP writes allocate from the current page clock under the writer lock.
       const changed = editPageText(base === current.rm ? next : parseTextPage(base), next, draft,
+        "c10d0000-0000-4000-a000-000000000003",
         this.checkpointTextLineage(user, doc, page, baseMarker), current.metadata.textLineage);
       let seq = this.latestSnapshotSeq(user, doc, page);
       let rm = current.rm;
@@ -4431,7 +4454,7 @@ export class CloudStore {
         `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests])))}"`;
       let etag = etagFor();
       if (!hasLegacyAsset && knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
-      const { required, missingAssets } = referencedImageFiles(RmDocument.parse(native));
+      const { required, missingAssets } = referencedImageFiles(native);
       const assets = [];
       const legacyDigests = [];
       for (const row of rows) {
@@ -4478,7 +4501,7 @@ export class CloudStore {
     };
   }
 
-  private exactAssetCatalogue(user: string, doc: string, page: string) {
+  exactAssetCatalogue(user: string, doc: string, page: string) {
     const rows = this.assetCatalogueRows(user, doc, page);
     return {
       files: rows.map(({ file }) => file),
@@ -4515,13 +4538,7 @@ export class CloudStore {
 
       let references: ReturnType<typeof referencedImageFiles> | undefined;
       try {
-        const document = RmDocument.parse(native.bytes);
-        // Preserve ordinary legacy sync for images the current codec cannot
-        // inspect. An opaque image or group is no proof of an empty list.
-        const opaque = document.blocks.some(block => block.type === "raw" &&
-          (block.blockType === BlockType.SceneImageItem || block.blockType === BlockType.SceneImageInfo ||
-            block.blockType === BlockType.SceneGroupItem));
-        if (!opaque) references = referencedImageFiles(document);
+        references = referencedImageFiles(native.bytes, true);
       } catch {
         // Unknown .rm formats, including pre-v6 blobs, stay importable.
       }
@@ -6461,6 +6478,25 @@ export class CloudStore {
       .get(user, doc, page);
   }
 
+  // A single reviewed page can be restored once. A new review after a
+  // successful restore has a different revision, even at the same target.
+  restoreToken(user: string, doc: string, page: string, authority: string) {
+    const head = this.latestOpSeq(user, doc, page);
+    const snapshot = this.latestSnapshotSeq(user, doc, page);
+    // A legacy blob may still be waiting for space to seed its first checkpoint.
+    if (!head && !snapshot) return undefined;
+    return sha256hex(Buffer.from(JSON.stringify([authority, user, doc, page, head, snapshot])));
+  }
+
+  pageHistory(user: string, doc: string, page: string, limit: number, authority: string) {
+    return this.db.transaction(() => ({
+      points: this.historyPoints(user, doc, page, limit),
+      head: this.latestOpSeq(user, doc, page),
+      floor: this.truncationFloor(user, doc, page),
+      restoreToken: this.restoreToken(user, doc, page, authority),
+    }))();
+  }
+
   // ----- history + time-travel + revert (#51, D3: "snapshot + N diffs") -----
   // The op log (page_ops) + checkpoints (page_snapshots) already ARE the full
   // history: no separate event store. Reconstruct at op seq T = the latest
@@ -7076,16 +7112,19 @@ export class CloudStore {
     return secret;
   }
 
-  mintDeviceToken(userId: string, label: string): string {
-    const token = `chd_${crypto.randomUUID().replaceAll("-", "")}`;
+  mintDeviceToken(userId: string, label: string, encrypted = false): string {
+    const token = encrypted ? encryptedToken("che_")
+      : "chd_" + crypto.randomUUID().replaceAll("-", "");
     this.db.run(
       "INSERT INTO device_tokens (token, id, user_id, label, created_at) VALUES (?,?,?,?,?)",
-      [token, crypto.randomUUID(), userId, label, Date.now()],
+      [encrypted ? encryptedVerifier(token) : token, crypto.randomUUID(), userId, label, Date.now()],
     );
     return token;
   }
 
-  userForDeviceToken(token: string): string | null {
+  userForDeviceToken(token: string, encrypted = false): string | null {
+    if (encrypted !== token.startsWith("che_")) return null;
+    if (encrypted) token = encryptedVerifier(token);
     const row = this.db
       .query("SELECT user_id FROM device_tokens WHERE token=?")
       .get(token) as { user_id: string } | null;
@@ -7115,7 +7154,7 @@ export class CloudStore {
   /** Setup visibility without reading any device credentials. */
   tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
     const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
-      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=? AND token NOT GLOB 'che_*'",
     ).get(userId)!;
     return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
   }
@@ -7129,45 +7168,26 @@ export class CloudStore {
    * records last_used_at before reaching the write route. */
   hasMultipleDeviceClients(user: string): boolean {
     return !!this.db.query(
-      "SELECT 1 FROM device_tokens WHERE user_id=? AND last_used_at IS NOT NULL LIMIT 1 OFFSET 1",
+      "SELECT 1 FROM device_tokens WHERE user_id=? AND token NOT GLOB 'che_*' AND last_used_at IS NOT NULL LIMIT 1 OFFSET 1",
     ).get(user);
   }
 
-  /** A user's paired devices. Returns the full token (owner-only session) so
-   *  the UI can mask it but still offer copy; never rendered on screen raw. */
-  listDeviceTokens(userId: string): {
-    id: string;
-    label: string;
-    token: string;
-    preview: string;
-    createdAt: number;
-    lastUsedAt: number | null;
-  }[] {
-    return (
-      this.db
-        .query(
-          "SELECT token, id, label, created_at, last_used_at FROM device_tokens WHERE user_id=? ORDER BY created_at DESC",
-        )
-        .all(userId) as {
-        token: string;
-        id: string;
-        label: string;
-        created_at: number;
-        last_used_at: number | null;
-      }[]
-    ).map((r) => ({
-      id: r.id,
-      label: r.label,
-      token: r.token,
-      preview: `${r.token.slice(0, 12)}…${r.token.slice(-4)}`,
-      createdAt: r.created_at,
-      lastUsedAt: r.last_used_at,
-    }));
+  private accessList(user: string, table: "device_tokens" | "api_keys") {
+    const field = table === "device_tokens" ? "token" : "key";
+    return this.db.query<{
+      id: string; label: string; preview: string; createdAt: number; lastUsedAt: number | null;
+    }, [string]>(`
+      SELECT id, label, created_at AS createdAt, last_used_at AS lastUsedAt,
+             substr(${field}, 1, 12) || '…' || substr(${field}, -4) AS preview
+      FROM ${table} WHERE user_id=? ORDER BY created_at DESC
+    `).all(user);
   }
 
-  /** Revoke a device token by id. Returns the deleted RAW token (so the caller
-   *  can close any live WebSocket still authenticated with it, #65), or null if
-   *  no such token belonged to this user. */
+  listDeviceTokens(user: string) {
+    return this.accessList(user, "device_tokens");
+  }
+
+  /** Returns the stored credential. Only ordinary tokens can own sockets. */
   revokeDeviceToken(userId: string, id: string): string | null {
     const row = this.db
       .query("SELECT token FROM device_tokens WHERE id=? AND user_id=?")
@@ -7193,18 +7213,19 @@ export class CloudStore {
 
   // --- API keys: third-party clients acting on a user's notes ---
 
-  mintApiKey(userId: string, label: string): { id: string; key: string } {
+  mintApiKey(userId: string, label: string, encrypted = false): { id: string; key: string } {
     const id = crypto.randomUUID();
-    const key = `chk_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
+    const key = encrypted ? encryptedToken("chs_") : `chk_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
     this.db.run(
       "INSERT INTO api_keys (id, key, user_id, label, created_at) VALUES (?,?,?,?,?)",
-      [id, key, userId, label, Date.now()],
+      [id, encrypted ? encryptedVerifier(key) : key, userId, label, Date.now()],
     );
     return { id, key };
   }
 
-  userForApiKey(key: string): string | null {
-    if (!key.startsWith("chk_")) return null;
+  userForApiKey(key: string, encrypted = false): string | null {
+    if (!key.startsWith(encrypted ? "chs_" : "chk_")) return null;
+    if (encrypted) key = encryptedVerifier(key);
     const row = this.db
       .query("SELECT user_id FROM api_keys WHERE key=?")
       .get(key) as { user_id: string } | null;
@@ -7218,41 +7239,11 @@ export class CloudStore {
     return row.user_id;
   }
 
-  /** Keys for a user. Returns the full key (owner-only session) so the UI can
-   *  mask it but still offer copy; the raw value is never rendered on screen. */
-  listApiKeys(userId: string): {
-    id: string;
-    label: string;
-    token: string;
-    preview: string;
-    createdAt: number;
-    lastUsedAt: number | null;
-  }[] {
-    return (
-      this.db
-        .query(
-          "SELECT id, key, label, created_at, last_used_at FROM api_keys WHERE user_id=? ORDER BY created_at DESC",
-        )
-        .all(userId) as {
-        id: string;
-        key: string;
-        label: string;
-        created_at: number;
-        last_used_at: number | null;
-      }[]
-    ).map((r) => ({
-      id: r.id,
-      label: r.label,
-      token: r.key,
-      preview: `${r.key.slice(0, 12)}…${r.key.slice(-4)}`,
-      createdAt: r.created_at,
-      lastUsedAt: r.last_used_at,
-    }));
+  listApiKeys(user: string) {
+    return this.accessList(user, "api_keys");
   }
 
-  /** Revoke an API key by id. Returns the deleted RAW key (so the caller can
-   *  close any live WebSocket still authenticated with it, #65), or null if no
-   *  such key belonged to this user. */
+  /** Only ordinary keys can own sockets. */
   revokeApiKey(userId: string, id: string): string | null {
     const row = this.db
       .query("SELECT key FROM api_keys WHERE id=? AND user_id=?")

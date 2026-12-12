@@ -67,11 +67,10 @@ import {
     type TLUiOverrides,
 } from 'tldraw'
 
+const controllers = new WeakMap<Editor, StudioController>()
+
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
-    const win = window as typeof window & {
-        __weftController?: StudioController
-    }
-    const api = win.__weftController
+    const api = controllers.get(editor)
     if (api && !api.canEditDeviceText) return
     const begin = () => {
         if (selectTool) editor.setCurrentTool('select')
@@ -83,7 +82,7 @@ function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
     }
     if (!api) return
     void api.editRootText({ create: {} }).then(() => {
-        if (win.__weftController === api) begin()
+        if (controllers.get(editor) === api) begin()
     }).catch(() => {})
 }
 
@@ -124,7 +123,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { PAPER_PRO_SCREEN_WIDTH, StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
+import { PAPER_PRO_SCREEN_WIDTH, StudioController, pdfSourcePageIndex, type DeviceTextConflict, type NotebookPage, type NotebookReplica, type PageGeometry, type PageMeta } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { pageWidthCamera, restorePageCamera } from './page-camera'
@@ -986,6 +985,7 @@ function btn(bg: string, color: string, border: string): React.CSSProperties {
 export interface TldrawAppProps {
     docId: string
     pageId: string
+    notebook?: NotebookPage
     replica?: NotebookReplica
     requireFreshBootstrap?: boolean
     onController?: (controller: StudioController | null) => void
@@ -994,12 +994,13 @@ export interface TldrawAppProps {
     menuTarget?: HTMLElement
 }
 
-export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onController, pdfPreview, loadTemplate, menuTarget }: TldrawAppProps) {
+export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootstrap, onController, pdfPreview, loadTemplate, menuTarget }: TldrawAppProps) {
     const [status, setStatus] = useState<string>('connecting…')
     // This heartbeat reports tablet contact, not per-page delivery.
     // A null heartbeat means unknown, not disconnected.
     const [tabletStale, setTabletStale] = useState<'' | 'tablet offline' | 'a tablet offline'>('')
     useEffect(() => {
+        if (notebook) return
         let dead = false
         const check = async () => {
             try {
@@ -1035,7 +1036,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             dead = true
             clearInterval(t)
         }
-    }, [])
+    }, [notebook])
     // structured sync detail for the explainer panel (the pill was
     // owner-reported as unclear: it now opens a plain-language panel)
     const [syncDetail, setSyncDetail] = useState<{
@@ -1071,11 +1072,12 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
 
     const { controller, relay, closeScopedTransport, recoveryScope } = useMemo(
         () => {
-            const scopedTransport = replica ? guardedPageTransport(replica.account, replica.signal) : null
-            const sessionTransport = scopedTransport?.transport ?? transport()
-            const scope = replica?.account ?? guardedPageScope()
+            const scopedTransport = !notebook && replica ? guardedPageTransport(replica.account, replica.signal) : null
+            const sessionTransport = notebook ? null : scopedTransport?.transport ?? transport()
+            const scope = notebook ? null : replica?.account ?? guardedPageScope()
             const controller = new StudioController({
                 transport: sessionTransport,
+                notebook,
                 ...(replica && scopedTransport ? { replica: {
                     ...replica,
                     revoke: scopedTransport.revoke,
@@ -1083,8 +1085,8 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 docId,
                 pageId,
                 requireFreshBootstrap,
-                clientId: clientId(),
-                authorUuid: authorUuid(),
+                clientId: notebook?.journal.authorUuid ?? clientId(),
+                authorUuid: notebook?.journal.authorUuid ?? authorUuid(),
                 fontUrl: '/fonts/ShantellSans.ttf',
                 onPageAvailable: () => setAvailableController(controller),
                 onDeviceTextConflict: (draft) => {
@@ -1097,6 +1099,11 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 },
                 onLabelDrafts: setLabelDrafts,
                 onStatus: (s) => {
+                    if (notebook) {
+                        notebook.status(s.state === 'saving-locally' ? 'Saving…' :
+                            s.state === 'synced' ? 'Saved in this browser.' : 'Couldn’t save edits.')
+                        return
+                    }
                     const detail = (s as { detail?: string }).detail
                     const ops = (s as { ops?: number }).ops ?? 0
                     setSyncDetail({ controller, state: s.state, ops, detail, at: Date.now() })
@@ -1116,12 +1123,12 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 },
             })
             return {
-                controller, relay: sessionTransport.baseUrl,
+                controller, relay: sessionTransport?.baseUrl ?? '',
                 closeScopedTransport: scopedTransport?.revoke,
-                recoveryScope: scope?.relay === sessionTransport.baseUrl ? scope : null,
+                recoveryScope: sessionTransport && scope?.relay === sessionTransport.baseUrl ? scope : null,
             }
         },
-        [docId, pageId, replica, requireFreshBootstrap],
+        [docId, pageId, notebook, replica, requireFreshBootstrap],
     )
 
     const refreshSnapshotDrafts = (replica?.account.clerkAccount && !replica.guardedSaves) ||
@@ -1186,8 +1193,11 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
         if (!editor) return
         onController?.(controller)
         const live = window as unknown as { __weftEditor?: Editor; __weftController?: StudioController }
-        live.__weftEditor = editor
-        live.__weftController = controller
+        controllers.set(editor, controller)
+        if (!notebook) {
+            live.__weftEditor = editor
+            live.__weftController = controller
+        }
         setDeviceTextCommit(editor, {
             canEdit: () => controller.canEditDeviceText,
             commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
@@ -1243,19 +1253,23 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                     setCanvasPage(prev => prev?.controller === controller && !sameRect(prev.geo, next)
                         ? { ...prev, geo: next } : prev)
                 }, 2000)
-                stopCamera = restorePageCamera(editor, relay, docId, pageId,
+                if (notebook) editor.setCamera(pageWidthCamera(editor, g, 0.6))
+                else stopCamera = restorePageCamera(editor, relay, docId, pageId,
                     () => pageWidthCamera(editor, g, 0.6))
                 controller.initialCameraReady.set(true)
                 // fresh page = fresh undo stack: never undo across a page
                 // switch or undo the initial render into an empty page.
                 editor.clearHistory()
-                stopWorkerRegistration = registerNotebookWorker()
+                if (notebook?.preview) {
+                    editor.updateInstanceState({ isReadonly: true })
+                    editor.setCurrentTool('hand')
+                } else if (!notebook) stopWorkerRegistration = registerNotebookWorker()
                 setReadyController(controller)
             })
             .catch((e: unknown) => {
                 if (cancelled || replica?.signal.aborted) return
-                console.error('weft: session failed', e)
-                setFatal({ controller, detail: String(e) })
+                if (!notebook) console.error('weft: session failed', e)
+                setFatal({ controller, detail: notebook ? 'Couldn’t open this page.' : String(e) })
             })
         return () => {
             cancelled = true
@@ -1263,6 +1277,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             stopCamera?.()
             onController?.(null)
             stopWorkerRegistration?.()
+            controllers.delete(editor)
             if (live.__weftController === controller && live.__weftEditor === editor) {
                 delete live.__weftEditor
                 delete live.__weftController
@@ -1270,7 +1285,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             controller.dispose()
             closeScopedTransport?.()
         }
-    }, [closeScopedTransport, controller, docId, editor, onController, pageId, pdfPreview, relay, replica])
+    }, [closeScopedTransport, controller, docId, editor, onController, pageId, pdfPreview, relay, replica, notebook])
 
     // Stable main-menu component identity (depends only on controller+pageId),
     // so the geo/meta-driven `components` rebuild below doesn't remount the
@@ -1350,6 +1365,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
             </div>
         )}
         <LayersPanel controller={controller} />
+        {!notebook && <>
         <HistoryPanel key={`${docId}/${pageId}`} docId={docId} pageId={pageId} />
         {underlay && (
             <TemplatePanel
@@ -1536,6 +1552,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 </div>
             </div>
         )}
+        </>}
         </div>
     )
 
@@ -1561,6 +1578,7 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                     options={{ ...weftRendererOptions.options, actionShortcutsLocation: 'toolbar' }}
                     assetUrls={editorAssets}
                     onMount={setEditor}
+                    hideUi={!!notebook?.preview}
                     components={components}
                     overrides={uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
@@ -1568,8 +1586,8 @@ export function TldrawApp({ docId, pageId, replica, requireFreshBootstrap, onCon
                 >
                     {/* SDK layout slots unmount in focus mode. Notebook actions
                         and save status stay accessible through our header. */}
-                    <WeftMainMenu />
-                    {dock}
+                    {!notebook && <WeftMainMenu />}
+                    {!notebook?.preview && dock}
                 </Tldraw>
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>

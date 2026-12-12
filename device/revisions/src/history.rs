@@ -1,0 +1,1215 @@
+use super::*;
+#[cfg(unix)]
+pub(crate) mod disk;
+use indexmap::IndexMap;
+use lz4_flex::block;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const ROOT: &str = "new";
+const STALE: &str = "Revision does not follow this history";
+const LIMIT: usize = 32 * 1024 * 1024;
+const MAX_PLAIN: usize = LIMIT - 1 - NONCE - TAG;
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+struct Fingerprint {
+    digest: [u8; 32],
+    len: u32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Patch {
+    before: Option<Fingerprint>,
+    after: Option<Fingerprint>,
+    prefix: u32,
+    suffix: u32,
+    #[serde(with = "serde_bytes")]
+    insert: Vec<u8>,
+}
+
+fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
+    bytes.map(|b| Fingerprint {
+        digest: Sha256::digest(b).into(),
+        len: b.len() as u32,
+    })
+}
+
+fn retained(a: &[u8], b: &[u8]) -> (usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix, suffix)
+}
+
+impl Patch {
+    // A restore can point at a verified version without repeating its bytes.
+    fn reference(&self, action: Action) -> bool {
+        action == Action::Restore && self.prefix == 0 && self.suffix == 0 && self.insert.is_empty()
+    }
+
+    // The output of a replacement is checked again on materialization.
+    fn valid(&self, action: Action) -> bool {
+        if self.before == self.after {
+            return action == Action::Merge
+                && self.before.is_some_and(|v| v.len == self.prefix)
+                && self.insert.is_empty()
+                && self.suffix == 0;
+        }
+        if self.reference(action) {
+            return true;
+        }
+        let retained = u64::from(self.prefix) + u64::from(self.suffix);
+        let size = retained + self.insert.len() as u64;
+        retained <= self.before.map_or(0, |f| u64::from(f.len))
+            && size <= LIMIT as u64
+            && size == self.after.map_or(0, |f| u64::from(f.len))
+            && (retained > 0 || self.after.is_none() || self.after == hash(Some(&self.insert)))
+    }
+
+    fn apply(&self, prior: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, &'static str> {
+        if hash(prior.as_deref()) != self.before {
+            return Err(STALE);
+        }
+        if self.after.is_none() {
+            return Ok(None);
+        }
+        let mut data = prior.unwrap_or_default();
+        let start = self.prefix as usize;
+        let end = data
+            .len()
+            .checked_sub(self.suffix as usize)
+            .ok_or(INVALID)?;
+        if start > end || start + self.suffix as usize + self.insert.len() > LIMIT {
+            return Err(INVALID);
+        }
+        data.splice(start..end, self.insert.iter().copied());
+        if hash(Some(&data)) != self.after {
+            return Err(INVALID);
+        }
+        Ok(Some(data))
+    }
+}
+
+// One change set covers all files in a save, including images and page order.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Default, Serialize, Deserialize)]
+pub struct Changes(Vec<(String, Patch)>);
+
+impl Changes {
+    // Retirement changes the catalogue. A page restore must keep its native file.
+    fn check_ink(&self) -> Result<(), &'static str> {
+        if self
+            .0
+            .iter()
+            .any(|(key, patch)| patch.after.is_none() && native_ink(key))
+        {
+            return Err("No saved page at this revision");
+        }
+        Ok(())
+    }
+
+    fn index(&self, key: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl Changes {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    // A verified merge can agree with the live file even when the two input
+    // files differ. Record that decision without replacing its bytes.
+    pub fn resolve(
+        &mut self,
+        key: String,
+        live: Vec<u8>,
+        merged: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        self.patch(key, Some(&live), Some(&merged), true)
+    }
+
+    pub fn resolve_metadata(
+        &mut self,
+        base: &[u8],
+        draft: &[u8],
+        live: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let merged =
+            crate::catalogue::merge_metadata(base, draft, &live).ok_or("Overlapping edits")?;
+        self.resolve("metadata".into(), live, merged)
+    }
+
+    pub fn put(
+        &mut self,
+        key: String,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        self.patch(key, before.as_deref(), after.as_deref(), false)
+    }
+}
+
+impl Changes {
+    fn patch(
+        &mut self,
+        key: String,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+        resolution: bool,
+    ) -> Result<(), &'static str> {
+        let index = self.index(&key).err().ok_or(INVALID)?;
+        if key.is_empty() {
+            return Err(INVALID);
+        }
+        if !resolution && before == after {
+            return Ok(());
+        }
+        let a = before.unwrap_or_default();
+        let b = after.unwrap_or_default();
+        if a.len().max(b.len()) > LIMIT {
+            return Err("File too large");
+        }
+        let (prefix, suffix) = retained(a, b);
+        let added = b.len() - prefix - suffix;
+        if self
+            .0
+            .iter()
+            .map(|(_, patch)| patch.insert.len())
+            .sum::<usize>()
+            + added
+            > LIMIT
+        {
+            return Err("Revision too large");
+        }
+        self.0.insert(
+            index,
+            (
+                key,
+                Patch {
+                    before: hash(before),
+                    after: hash(after),
+                    prefix: prefix as u32,
+                    suffix: suffix as u32,
+                    insert: b[prefix..b.len() - suffix].to_vec(),
+                },
+            ),
+        );
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Edit,
+    Fork,
+    Merge,
+    Restore,
+    Adopt,
+    // A device writer opts in to automatic integration. Ordinary forks
+    // remain independent until their owner explicitly merges them.
+    Replica,
+    // Internal storage for a large edit. Only its closing Edit is a revision.
+    Part,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    branch: String,
+    parent: String,
+    action: Action,
+    source: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    header: Header,
+    changes: Changes,
+}
+
+struct File {
+    value: Option<Fingerprint>,
+    from_source: bool,
+}
+type Files = BTreeMap<String, File>;
+
+struct Entry {
+    parent: Option<usize>,
+    header: Header,
+    files: Files,
+}
+
+// The first component groups a page with its images and overlay.
+// Top-level files belong to the notebook catalogue.
+fn page(key: &str) -> &str {
+    key.split_once('/').map_or("", |(id, _)| id)
+}
+
+fn native_ink(key: &str) -> bool {
+    key.strip_suffix("/ink").is_some_and(crate::catalogue::uuid)
+}
+
+struct Branch {
+    kind: Action,
+    tip: String,
+}
+
+// Keep only the index in memory. Hosts persist the sealed packets by ID.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct History {
+    vault: Vault,
+    entries: IndexMap<String, Entry>,
+    heads: BTreeMap<String, Branch>,
+    parts: BTreeMap<String, String>,
+    live: String,
+}
+
+impl History {
+    fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
+        self.encode(packet).map(|(sealed, _, _)| sealed)
+    }
+
+    fn encode(&self, packet: Packet) -> Result<(Vec<u8>, Header, Files), &'static str> {
+        let files = self.validate(&packet, true)?;
+        let mut plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
+        drop(packet.changes);
+        if plain.len() > MAX_PLAIN {
+            return Err("Revision too large");
+        }
+        // Postcard starts with the nonempty branch length. Reserve zero
+        // for an LZ4 block. Keep small edits and already compressed files raw.
+        // Bound the extra scratch allocation on the tablet.
+        if (4096..=4 * 1024 * 1024).contains(&plain.len()) {
+            let packed = block::compress_prepend_size(&plain);
+            if packed.len() < plain.len() - plain.len() / 8 {
+                plain.clear();
+                plain.push(0);
+                plain.extend(packed);
+            }
+        }
+        Ok((
+            self.vault.seal(Kind::Revision, &plain)?,
+            packet.header,
+            files,
+        ))
+    }
+
+    fn incoming(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        route: Option<(&str, &str)>,
+    ) -> Result<Option<(Header, Files)>, &'static str> {
+        let packet = decode(&self.vault, id, sealed)?;
+        if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
+            return Err(INVALID);
+        }
+        if self.contains(id) {
+            return Ok(None);
+        }
+        let files = self.validate(&packet, false)?;
+        Ok(Some((packet.header, files)))
+    }
+
+    fn install(&mut self, id: &str, header: Header, files: Files) {
+        if self.entries.is_empty() {
+            self.live.clone_from(&header.branch);
+        }
+        // Keep the physical parent for HTTP retries. The visible revision
+        // skips its storage parts and links back to the previous edit.
+        let mut parent = self.entries.get_index_of(&header.parent);
+        if header.action == Action::Part {
+            self.parts.insert(header.branch.clone(), id.into());
+        } else {
+            if self.parts.remove(&header.branch).is_some() {
+                parent = self
+                    .tip(&header.branch)
+                    .and_then(|id| self.entries.get_index_of(id));
+            }
+            self.heads
+                .entry(header.branch.clone())
+                .and_modify(|b| id.clone_into(&mut b.tip))
+                .or_insert_with(|| Branch {
+                    kind: header.action,
+                    tip: id.into(),
+                });
+        }
+        let entry = Entry {
+            parent,
+            header,
+            files,
+        };
+        self.entries.insert(id.into(), entry);
+    }
+
+    fn path(&self, id: &str) -> impl Iterator<Item = (&str, &Entry)> {
+        let mut slot = self.entries.get_index_of(id);
+        std::iter::from_fn(move || {
+            let (id, entry) = self.entries.get_index(slot?)?;
+            slot = entry.parent;
+            Some((id.as_str(), entry))
+        })
+    }
+
+    // First-parent order is newest first. A deletion must shadow older bytes.
+    fn latest_since(&self, tip: &str, stop: &str) -> BTreeMap<&str, &File> {
+        let mut files = BTreeMap::new();
+        for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+            for (key, file) in &entry.files {
+                files.entry(key.as_str()).or_insert(file);
+            }
+        }
+        files
+    }
+
+    fn revision(&self, id: &str) -> Option<&Entry> {
+        self.entries
+            .get(id)
+            .filter(|e| e.header.action != Action::Part)
+    }
+
+    fn tip(&self, branch: &str) -> Option<&String> {
+        self.heads.get(branch).map(|b| &b.tip)
+    }
+
+    fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
+        self.path(id)
+            .find_map(|(_, e)| e.files.get(key))
+            .and_then(|file| file.value)
+    }
+
+    fn base_at(&self, source: &str, head: &str) -> Result<String, &'static str> {
+        let draft = &self.revision(source).ok_or(STALE)?.header.branch;
+        if draft == &self.live {
+            return Err(STALE);
+        }
+        let (start, live) = self.origin(source)?;
+        let merged = self
+            .path(head)
+            .take_while(|(id, _)| *id != live)
+            .map(|(_, e)| &e.header)
+            .find(|h| h.action == Action::Merge && &self.entries[&h.source].header.branch == draft);
+        if let Some(h) = merged {
+            // A delayed receipt for the previous writer state can arrive
+            // after the live version that this writer has since installed.
+            if start != live && self.path(start).any(|(id, _)| id == h.source) {
+                return Ok(start.to_owned());
+            }
+            // This draft has a single linear history. An older tip was already included.
+            return Ok(if self.path(source).any(|(id, _)| id == h.source) {
+                h.source.clone()
+            } else {
+                source.into()
+            });
+        }
+        Ok(start.to_owned())
+    }
+
+    // Where this writer last took its complete contents from the live branch.
+    fn origin<'a>(&'a self, tip: &'a str) -> Result<(&'a str, &'a str), &'static str> {
+        self.path(tip)
+            .find_map(|(id, entry)| {
+                let h = &entry.header;
+                if h.action == Action::Adopt {
+                    Some((id, h.source.as_str()))
+                } else if h.branch == self.live {
+                    Some((id, id))
+                } else {
+                    None
+                }
+            })
+            .ok_or(STALE)
+    }
+
+    fn adoption(&self, writer: &str) -> Option<(Header, Files)> {
+        let header = Header {
+            branch: writer.into(),
+            parent: self.head(writer)?,
+            source: self.head(&self.live)?,
+            action: Action::Adopt,
+        };
+        let files = self.adopt(&header).ok()?;
+        (!files.is_empty()).then_some((header, files))
+    }
+
+    fn adopt(&self, h: &Header) -> Result<Files, &'static str> {
+        let (start, live) = self.origin(&h.parent)?;
+        let previous = &self.entries[&h.parent];
+        if h.source == live
+            || !self.path(&h.source).any(|(id, _)| id == live)
+            || (!matches!(previous.header.action, Action::Fork | Action::Replica)
+                || !previous.files.is_empty())
+                && self.base_at(&h.parent, &h.source)? != h.parent
+        {
+            return Err(STALE);
+        }
+        let mut files = Files::new();
+        for (tip, stop) in [(&h.parent, start), (&h.source, live)] {
+            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                for key in entry.files.keys() {
+                    files.entry(key.clone()).or_insert_with(|| File {
+                        value: self.version(&h.source, key),
+                        from_source: true,
+                    });
+                }
+            }
+        }
+        files.retain(|key, file| file.value != self.version(&h.parent, key));
+        Ok(files)
+    }
+
+    // A merge refers to the frozen draft. Peers derive the same file links
+    // from its ancestry, so an unchanged photo never needs a second upload.
+    fn integrate(
+        &self,
+        parent: &str,
+        source: &str,
+        files: &mut Files,
+        proposal: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        let base = self.merge_base(source)?;
+        if base == source {
+            return Err(STALE);
+        }
+        let (start, fork) = self.origin(source)?;
+        let mut groups = BTreeMap::new();
+        for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
+            for key in entry.files.keys() {
+                groups.entry(page(key)).or_insert_with(BTreeSet::new);
+            }
+        }
+        let mut overlaps = Vec::new();
+        // The writer may have added a photo before its last successful merge.
+        // It no longer conflicts if all three versions reference the same bytes.
+        let shared_photo = |key: &str| {
+            let Some((id, file)) = key.split_once('/') else {
+                return false;
+            };
+            if !crate::catalogue::uuid(id) || !crate::catalogue::valid_asset_filename(file) {
+                return false;
+            }
+            let prior = self.version(&base, key);
+            prior.is_some()
+                && prior == self.version(parent, key)
+                && prior == self.version(source, key)
+        };
+        let mut excluded = BTreeSet::new();
+        let mut restored = BTreeSet::new();
+        for (tip, stop) in [(source, start), (parent, fork)] {
+            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                for (key, file) in &entry.files {
+                    let Some(keys) = groups.get_mut(page(key)) else {
+                        continue;
+                    };
+                    let first = keys.insert(key);
+                    if file.value.is_none()
+                        || (first
+                            && key != "metadata"
+                            && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
+                            && !shared_photo(key))
+                        || entry.header.action == Action::Restore
+                    {
+                        excluded.insert(page(key));
+                    }
+                    if entry.header.action == Action::Restore && entry.header.branch == self.live {
+                        restored.insert(page(key));
+                    }
+                }
+            }
+        }
+        // Old receipts replay exactly. New resolutions can only name
+        // files the draft changed, even within a single page.
+        let check = proposal && !files.is_empty();
+        if check && files.contains_key("content") {
+            return Err("A merge cannot replace the catalogue");
+        }
+        for key in files.keys() {
+            let group = groups.get(page(key)).ok_or(INVALID)?;
+            if check && !group.contains(key) {
+                return Err(INVALID);
+            }
+        }
+        let replica = check && self.is_replica(&self.entries[source].header.branch);
+        for (group, keys) in groups {
+            if group == "archive" {
+                return Err("Archived history cannot replace a live page");
+            }
+            let explicit = files.keys().any(|k| page(k) == group);
+            let mut resolved = explicit;
+            // A validated rename or move is independent of the page list.
+            let mut catalogue_only = group.is_empty();
+            // Keys sort ink before overlay. An overlay resolution is valid
+            // only alongside a three-way merge of that same page's ink.
+            let mut can_resolve = false;
+            let (mut edited, mut drafted, mut different) = (false, false, false);
+            for key in keys {
+                let prior = self.version(&base, key);
+                let local = self.version(parent, key);
+                let incoming = self.version(source, key);
+                if prior != local || prior != incoming {
+                    catalogue_only &= matches!(key.as_str(), "metadata" | "content")
+                        && (prior == local || prior == incoming);
+                }
+                edited |= prior != local;
+                drafted |= prior != incoming;
+                different |= local != incoming;
+                let diverged = prior != incoming && incoming != local;
+                if key == "metadata" || key.ends_with("/ink") {
+                    can_resolve = (key == "metadata" || !group.is_empty())
+                        && !excluded.contains(group)
+                        && prior.is_some()
+                        && local.is_some()
+                        && incoming.is_some()
+                        && prior != local
+                        && diverged;
+                }
+                if let Some(result) = files.get(key) {
+                    if check && !diverged {
+                        return Err(INVALID);
+                    }
+                    if (replica || check && key == "metadata")
+                        && (!can_resolve || prior == local || result.value.is_none())
+                    {
+                        return Err(INVALID);
+                    }
+                    continue;
+                }
+                if !diverged {
+                    continue;
+                }
+                if proposal && incoming.is_none() && native_ink(key) {
+                    return Err("Overlapping edits");
+                }
+                if restored.contains(group) {
+                    return Err("Draft predates a page restore");
+                }
+                if prior != local {
+                    if !can_resolve {
+                        return Err("Overlapping edits");
+                    }
+                    overlaps.push(key.clone());
+                    resolved = true;
+                    continue;
+                }
+                files.insert(
+                    key.clone(),
+                    File {
+                        value: incoming,
+                        from_source: true,
+                    },
+                );
+            }
+            if resolved && !drafted || check && explicit && !edited && !restored.contains(group) {
+                return Err(INVALID);
+            }
+            if drafted
+                && different
+                && !resolved
+                && ((edited && !catalogue_only) || restored.contains(group))
+            {
+                return Err("Overlapping edits");
+            }
+        }
+        Ok(overlaps)
+    }
+
+    fn restore_files(&self, parent: &str, source: &str, pages: &BTreeSet<&str>) -> Changes {
+        let mut changes = Changes::new();
+        for (key, file) in self.latest_since(parent, source) {
+            if !pages.contains(page(key)) {
+                continue;
+            }
+            let before = file.value;
+            let after = self.version(source, key);
+            if before != after {
+                let patch = Patch {
+                    before,
+                    after,
+                    ..Patch::default()
+                };
+                changes.0.push((key.into(), patch));
+            }
+        }
+        changes
+    }
+
+    fn validate(
+        &self,
+        Packet { header: h, changes }: &Packet,
+        proposal: bool,
+    ) -> Result<Files, &'static str> {
+        if !identifier(&h.branch, 32) {
+            return Err(INVALID);
+        }
+        let live = h.branch == self.live;
+        let pending = self.parts.get(&h.branch);
+        let follows = pending.or_else(|| self.tip(&h.branch)) == Some(&h.parent);
+        if pending.is_some() && h.action != Action::Part {
+            if !follows || h.action != Action::Edit || h.source != h.parent || !changes.is_empty() {
+                return Err(STALE);
+            }
+            let base = self.tip(&h.branch).map_or(ROOT, String::as_str);
+            return Ok(self
+                .latest_since(&h.parent, base)
+                .into_iter()
+                .map(|(key, file)| {
+                    (
+                        key.to_owned(),
+                        File {
+                            value: file.value,
+                            from_source: true,
+                        },
+                    )
+                })
+                .collect());
+        }
+        let valid = match h.action {
+            Action::Edit | Action::Part => {
+                h.source.is_empty()
+                    && !changes.0.is_empty()
+                    && (follows || (self.entries.is_empty() && h.parent == ROOT))
+            }
+            Action::Fork | Action::Replica => {
+                h.source.is_empty()
+                    && !self.heads.contains_key(&h.branch)
+                    && self.on_branch(&self.live, &h.parent)
+            }
+            Action::Merge => live && follows,
+            Action::Adopt => {
+                !live && follows && changes.is_empty() && self.on_branch(&self.live, &h.source)
+            }
+            Action::Restore => {
+                follows
+                    && !changes.0.is_empty()
+                    && self.path(&h.parent).any(|(id, _)| id == h.source)
+            }
+        };
+        if !valid {
+            return Err(STALE);
+        }
+        if h.action == Action::Adopt {
+            return self.adopt(h);
+        }
+        if !changes.0.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(INVALID);
+        }
+        if proposal {
+            changes.check_ink()?;
+        }
+        if h.action == Action::Restore {
+            let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
+            if self
+                .restore_files(&h.parent, &h.source, &pages)
+                .0
+                .iter()
+                .any(|(key, _)| changes.index(key).is_err())
+            {
+                return Err(STALE);
+            }
+        }
+        let mut files = Files::new();
+        for (key, patch) in &changes.0 {
+            // The recovery key and the tablet profile name the same notebook
+            // for the lifetime of this journal, including on private branches.
+            if key.is_empty()
+                || (page(key) == "archive"
+                    && h.action != Action::Fork
+                    && !(h.action == Action::Edit
+                        && self
+                            .entries
+                            .get(&h.parent)
+                            .is_some_and(|e| e.files.contains_key("archive/point"))))
+                || (key == "document" && h.parent != ROOT)
+                || !patch.valid(h.action)
+                || self.version(&h.parent, key) != patch.before
+                || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
+            {
+                return Err(STALE);
+            }
+            files.insert(
+                key.clone(),
+                File {
+                    value: patch.after,
+                    from_source: patch.reference(h.action),
+                },
+            );
+        }
+        if h.action == Action::Merge
+            && !self
+                .integrate(&h.parent, &h.source, &mut files, proposal)?
+                .is_empty()
+        {
+            return Err("Overlapping edits");
+        }
+        Ok(files)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl History {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new(vault: Vault) -> Self {
+        Self {
+            vault,
+            entries: IndexMap::new(),
+            heads: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            live: String::new(),
+        }
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    // Every branch advances linearly, so all of its accepted revisions are
+    // ancestors of the current tip. A draft receipt cannot pin a live page.
+    pub fn live_contains(&self, branch: &str, id: &str) -> bool {
+        branch == self.live && self.on_branch(branch, id)
+    }
+
+    pub fn on_branch(&self, branch: &str, id: &str) -> bool {
+        self.revision(id).is_some_and(|e| e.header.branch == branch)
+    }
+
+    pub fn head(&self, branch: &str) -> Option<String> {
+        self.tip(branch).cloned()
+    }
+
+    // Merging and adopting are both durable, even after a live restore.
+    pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
+        self.base_at(source, self.tip(&self.live).ok_or(STALE)?)
+    }
+
+    pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
+        let tip = self.entries.get(source).ok_or(STALE)?;
+        Ok(
+            !(matches!(tip.header.action, Action::Replica | Action::Fork) && tip.files.is_empty())
+                && self.merge_base(source)? != source,
+        )
+    }
+
+    pub fn adoption_target(&self, writer: &str) -> Option<String> {
+        self.adoption(writer).map(|(h, _)| h.source)
+    }
+
+    pub fn forks(&self) -> Vec<String> {
+        self.heads
+            .iter()
+            .filter(|(_, b)| b.kind == Action::Fork)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn is_replica(&self, branch: &str) -> bool {
+        self.heads
+            .get(branch)
+            .is_some_and(|b| b.kind == Action::Replica)
+    }
+
+    pub fn replica_tips(&self) -> Result<Vec<String>, &'static str> {
+        let mut tips = Vec::new();
+        for b in self.heads.values() {
+            if b.kind == Action::Replica && self.needs_merge(&b.tip)? {
+                tips.push(b.tip.clone());
+            }
+        }
+        tips.sort_unstable();
+        Ok(tips)
+    }
+
+    /// A catalogue can retire a page without deleting its native file.
+    /// Request the catalogue and, for a concurrent move, the base and
+    /// metadata revision. Unrelated edits need no file reads.
+    pub fn check_pages(
+        &self,
+        parent: &str,
+        source: &str,
+        content: Option<Vec<u8>>,
+    ) -> Result<Vec<String>, &'static str> {
+        if !self.on_branch(&self.live, parent) {
+            return Err(STALE);
+        }
+        let base = self.base_at(source, parent)?;
+        let local = self.version(parent, "content");
+        let incoming = self.version(source, "content");
+        if local == incoming {
+            return Ok(vec![]);
+        }
+        let prior = self.version(&base, "content");
+        let (catalogue, edits) = if local == prior {
+            (source, parent)
+        } else if incoming == prior {
+            (parent, source)
+        } else {
+            return Err("Overlapping edits");
+        };
+        let mut required = BTreeSet::new();
+        for (key, file) in self.latest_since(edits, &base) {
+            if crate::catalogue::uuid(page(key))
+                && file.value != self.version(&base, key)
+                && file.value != self.version(catalogue, key)
+            {
+                required.insert(page(key));
+            }
+        }
+        let Some(bytes) = content else {
+            if self.version(edits, "metadata") != self.version(&base, "metadata")
+                && self.version(catalogue, "metadata") == self.version(&base, "metadata")
+            {
+                return Ok(vec![catalogue.to_owned(), base, edits.to_owned()]);
+            }
+            return Ok(if required.is_empty() {
+                vec![]
+            } else {
+                vec![catalogue.to_owned()]
+            });
+        };
+        if hash(Some(&bytes)) != self.version(catalogue, "content") {
+            return Err(INVALID);
+        }
+        for id in crate::catalogue::notebook_pages(&bytes)? {
+            required.remove(id.as_str());
+        }
+        if !required.is_empty() {
+            return Err("Concurrent page retirement");
+        }
+        Ok(vec![])
+    }
+
+    /// Files that need three-way reconciliation on the client.
+    pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
+        if self.tip(&self.live).map(String::as_str) != Some(parent) {
+            return Err(STALE);
+        }
+        self.integrate(parent, source, &mut Files::new(), true)
+    }
+
+    pub fn prepare(
+        &self,
+        branch: String,
+        parent: String,
+        action: Action,
+        source: String,
+        changes: Changes,
+    ) -> Result<Vec<u8>, &'static str> {
+        // A replica's first stroke can finish after a pull. validate() still
+        // requires its parent to be an authenticated live revision.
+        let live = self.tip(&self.live);
+        if action == Action::Part
+            || action == Action::Edit && !source.is_empty()
+            || action == Action::Fork && live != Some(&parent)
+            || action == Action::Adopt && live != Some(&source)
+        {
+            return Err(STALE);
+        }
+        self.seal(Packet {
+            header: Header {
+                branch,
+                parent,
+                action,
+                source,
+            },
+            changes,
+        })
+    }
+
+    /// Derive routing from the authenticated packet even for an offline retry.
+    pub fn routing(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        proposal: bool,
+    ) -> Result<Vec<String>, &'static str> {
+        let packet = decode(&self.vault, id, sealed)?;
+        if proposal {
+            // Indexed drafts have already advanced their branch past the parent.
+            if self.contains(id) && packet.header.action != Action::Merge {
+                packet.changes.check_ink()?;
+            } else {
+                self.validate(&packet, true)?;
+            }
+        }
+        let h = packet.header;
+        let mut route = vec![h.branch, h.parent];
+        if proposal && h.action == Action::Merge {
+            route.push(h.source);
+        }
+        Ok(route)
+    }
+
+    pub fn ingest(
+        &mut self,
+        branch: &str,
+        parent: &str,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
+        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)))? {
+            self.install(id, header, files);
+        }
+        Ok(())
+    }
+
+    /// Chronological first-parent revisions, excluding the supplied cursor.
+    /// A cursor from an unrelated branch must never silently skip a change.
+    pub fn revisions_since(
+        &self,
+        tip: &str,
+        cursor: Option<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        if self.revision(tip).is_none() {
+            return Err(STALE);
+        }
+        let mut revisions = Vec::new();
+        for (id, _) in self.path(tip) {
+            if cursor.as_deref() == Some(id) {
+                revisions.reverse();
+                return Ok(revisions);
+            }
+            revisions.push(id.to_owned());
+        }
+        if cursor.is_some() {
+            return Err(STALE);
+        }
+        revisions.reverse();
+        Ok(revisions)
+    }
+
+    pub fn changed_keys(&self, revision: &str) -> Result<Vec<String>, &'static str> {
+        Ok(self
+            .revision(revision)
+            .ok_or(STALE)?
+            .files
+            .keys()
+            .cloned()
+            .collect())
+    }
+
+    pub fn page_versions(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {
+        if self.revision(tip).is_none() || group.is_empty() || group.contains('/') {
+            return Err(INVALID);
+        }
+        Ok(self
+            .path(tip)
+            .filter(|(_, e)| e.files.keys().any(|k| page(k) == group))
+            .map(|(id, _)| id.to_owned())
+            .collect())
+    }
+
+    pub fn page_restore(
+        &self,
+        parent: &str,
+        source: &str,
+        group: &str,
+    ) -> Result<Changes, &'static str> {
+        if self.revision(parent).is_none()
+            || group.is_empty()
+            || group.contains('/')
+            || !self.path(parent).any(|(id, _)| id == source)
+        {
+            return Err(STALE);
+        }
+        let changes = self.restore_files(parent, source, &BTreeSet::from([group]));
+        if changes.is_empty() {
+            return Err(STALE);
+        }
+        changes.check_ink()?;
+        Ok(changes)
+    }
+
+    pub fn source(&self, id: &str) -> Option<String> {
+        self.entries.get(id).map(|e| e.header.source.clone())
+    }
+
+    pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {
+        if self.revision(id).is_none() {
+            return Err(STALE);
+        }
+        let mut path = Vec::new();
+        let mut ancestors = self.path(id);
+        while let Some((cursor, entry)) = ancestors.next() {
+            if let Some(file) = entry.files.get(key) {
+                if file.value.is_none() {
+                    break;
+                }
+                if file.from_source {
+                    ancestors = self.path(&entry.header.source);
+                    continue;
+                }
+                path.push(cursor.to_owned());
+            }
+        }
+        path.reverse();
+        Ok(path)
+    }
+
+    pub fn reader(&self, tip: &str, key: &str) -> Result<Reader, &'static str> {
+        let path = self.replay(tip, key)?;
+        let boundary = path.len() / 16 * 16;
+        let cache = if boundary > 0 {
+            Some(self.cache_id(&path[0], key)?)
+        } else {
+            None
+        };
+        Ok(Reader {
+            path,
+            key: key.into(),
+            cache,
+            boundary,
+            offset: 0,
+            value: None,
+        })
+    }
+
+    // A cache is disposable. Only an exact version on the replay path can
+    // substitute for the original packets, which remain available for history.
+    pub fn cache_id(&self, id: &str, key: &str) -> Result<String, &'static str> {
+        let entry = self.entries.get(id).ok_or(STALE)?;
+        let slot = entry.files.keys().position(|k| k == key).ok_or(INVALID)?;
+        Ok(format!("{id}-{slot}"))
+    }
+
+    pub fn checkpoint(&self, id: &str, key: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.verify_checkpoint(id, key, bytes)?;
+        self.vault
+            .encrypt(Kind::Data, bytes, &self.cache_id(id, key)?)
+    }
+
+    pub fn resume(&self, id: &str, key: &str, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if sealed.len() > LIMIT + 1 + NONCE + TAG {
+            return Err(INVALID);
+        }
+        let bytes = self
+            .vault
+            .decrypt(Kind::Data, sealed, &self.cache_id(id, key)?)?;
+        self.verify_checkpoint(id, key, &bytes)?;
+        Ok(bytes)
+    }
+
+    fn verify_checkpoint(&self, id: &str, key: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        let saved = self
+            .entries
+            .get(id)
+            .and_then(|e| e.files.get(key))
+            .and_then(|file| file.value);
+        if bytes.len() > LIMIT || saved != hash(Some(bytes)) {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    pub fn apply(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        key: &str,
+        before: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.entries.contains_key(id) {
+            return Err(STALE);
+        }
+        let changes = decode(&self.vault, id, sealed)?.changes;
+        let i = changes.index(key).map_err(|_| INVALID)?;
+        changes.0[i].1.apply(before)
+    }
+}
+
+/// A single replaceable checkpoint per file lineage. The offset is a hint.
+/// The exact revision on this path must authenticate the checkpoint.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct Reader {
+    path: Vec<String>,
+    key: String,
+    cache: Option<String>,
+    boundary: usize,
+    offset: usize,
+    value: Option<Vec<u8>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl Reader {
+    pub fn cache_key(&self) -> Option<String> {
+        self.cache.clone()
+    }
+
+    pub fn resume(&mut self, history: &History, cached: &[u8]) {
+        if self.offset != 0 || cached.len() < 5 {
+            return;
+        }
+        let offset = u32::from_le_bytes(cached[..4].try_into().unwrap()) as usize;
+        if offset == 0 || offset > self.boundary || !offset.is_multiple_of(16) {
+            return;
+        }
+        if let Ok(bytes) = history.resume(&self.path[offset - 1], &self.key, &cached[4..]) {
+            self.value = Some(bytes);
+            self.offset = offset;
+        }
+    }
+
+    pub fn next_id(&self) -> Option<String> {
+        self.path.get(self.offset).cloned()
+    }
+
+    pub fn step(
+        &mut self,
+        history: &History,
+        packet: &[u8],
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let id = self.path.get(self.offset).ok_or(STALE)?;
+        self.value = history.apply(id, packet, &self.key, self.value.take())?;
+        self.offset += 1;
+        if self.offset == self.boundary {
+            if let Some(value) = self
+                .value
+                .as_ref()
+                .filter(|v| v.len() + 5 + NONCE + TAG <= LIMIT)
+            {
+                if let Ok(mut bytes) = history.checkpoint(id, &self.key, value) {
+                    bytes.splice(..0, (self.offset as u32).to_le_bytes());
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn finish(self) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.offset != self.path.len() {
+            return Err(STALE);
+        }
+        Ok(self.value)
+    }
+}
+
+fn decode(vault: &Vault, id: &str, sealed: &[u8]) -> Result<Packet, &'static str> {
+    if sealed.len() > LIMIT {
+        return Err(INVALID);
+    }
+    let mut plain = vault.open(Kind::Revision, id, sealed)?;
+    if let Some(packed) = plain.strip_prefix(&[0]) {
+        let (size, data) = block::uncompressed_size(packed).map_err(|_| INVALID)?;
+        if size > MAX_PLAIN {
+            return Err(INVALID);
+        }
+        plain = block::decompress(data, size).map_err(|_| INVALID)?;
+        if plain.len() != size {
+            return Err(INVALID);
+        }
+    }
+    let (packet, rest) = postcard::take_from_bytes(&plain).map_err(|_| INVALID)?;
+    if !rest.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(packet)
+}

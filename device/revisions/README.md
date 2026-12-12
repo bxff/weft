@@ -1,0 +1,154 @@
+# Encrypted notebook preview
+
+Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
+
+Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision or a combined move and reorder. The current clients still read earlier revisions.
+
+## Try it locally
+
+From the repository root, with Bun and Rust installed, run the integration test. It starts a local relay and two companion profiles, edits a copy of a notebook and checks the files after a restart. No tablet is required.
+
+```sh
+bun install --frozen-lockfile
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.123 --locked
+sh device/revisions/build.sh
+(cd device && cargo build --release --locked -p rmsyncd)
+cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
+HOST=127.0.0.1 bun test device/revisions/client.test.ts
+```
+
+Build the site after the WebAssembly client. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
+
+```sh
+bun run --cwd apps/web build
+HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=only bun apps/cloud/src/server.ts \
+  --static-dir apps/web/build --db "$(mktemp -d)/encrypted.db"
+```
+
+Use a new database for `--db`. The relay remembers to accept only encrypted revisions after a restart or backup restore. Older builds can’t open this database.
+
+[Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
+
+To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
+
+A tablet save can span several uploads. Each file can be up to 32 MiB. The companion splits large changes into parts of about 16 MiB and encrypts each part. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.
+
+For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space.
+
+When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
+
+New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. Replace earlier script keys with an encrypted API key. Existing keys still work with the original HTTP API.
+
+Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
+
+```sh
+device/target/release/rmsyncd --no-dbus --port 0 \
+  --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
+```
+
+After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. This works for v2 notebooks in My files or an existing folder. If a copy already exists, the files must match exactly.
+
+Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. PDFs aren’t supported yet.
+
+Choose **History** to see earlier versions of this page. **Restore** saves the selected version as a new edit, including its photos. Other pages stay where they are.
+
+While the notebook is open, Weft sends saved edits and checks for updates. A change from another device appears when you finish drawing or typing. Choose **Sync** to check immediately.
+
+Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. It can also combine new pen strokes on the same page when both writers kept the default layer and earlier ink intact. Pages with text, images or browser shapes still need the browser for overlapping edits.
+
+If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
+
+## Connect another app
+
+In **Settings → Access**, choose **Encrypted notebooks** and create an API key. Copy it now. The key lets the app read and write encrypted revisions across your account. It needs a local recovery file for each notebook it opens.
+
+Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to the new key and `WEFT_KEY_FILE` to the recovery file path. Only the API key goes to the relay.
+
+### Rust
+
+On macOS or Linux, run the bridge from a checkout. It prints one JSON line per revision on the live branch. Each line lists the files that changed, including removals.
+
+```sh
+export WEFT_CACHE="$(mktemp -d)"
+cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge
+```
+
+Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
+
+To build your own integration, [start with the bridge](https://github.com/bxff/weft/blob/codex/encrypted-history/device/revisions/examples/bridge.rs). Add the SDK to your project with Cargo.
+
+```sh
+cargo add weft-revisions --git https://github.com/bxff/weft --branch codex/encrypted-history
+```
+
+`book.read(&revision, &file)?` returns the bytes at that revision or `None` for a removed file. A page’s native file is named `<page UUID>/ink`. Use `book.pages(&revision)?` for page order.
+
+To write a page from an async function, use the revision you read as the parent. A single call to `prepare` must fit in 32 MiB including the header and encryption overhead. Here `book` is mutable and `bytes` holds a complete native page.
+
+```rust
+use weft_revisions::{Action, Changes};
+
+let mut changes = Changes::new();
+changes.put(file.clone(), book.read(&revision, &file)?, Some(bytes))?;
+let packet = book.history().prepare(book.library().into(), revision, Action::Edit, String::new(), changes)?;
+let saved = book.publish(&packet).await?;
+```
+
+Keep the encrypted packet until you have the receipt. If the reply goes missing, retry the same packet. If another writer got there first, call `book.sync().await?` and read the new revision before editing again.
+
+### Bun
+
+Save this script in the repository root and set `PAGE_ID` to a page UUID.
+
+```ts
+import { init, MemoryStorage, Notebook } from './device/revisions/client'
+
+const wasm = Bun.file('device/target/revisions/weft_revisions_bg.wasm')
+await init({ module_or_path: await wasm.arrayBuffer() })
+const { book, tip } = await Notebook.recover(
+    await Bun.file(process.env.WEFT_KEY_FILE!).text(),
+    process.env.WEFT_RELAY!,
+    async () => process.env.WEFT_API_KEY!, new MemoryStorage(),
+)
+try {
+    const page = await book.read(tip, process.env.PAGE_ID + '/ink')
+    if (!page) throw Error('Page not found')
+    console.log(page.byteLength)
+} finally {
+    book.close()
+}
+```
+
+To reorder pages, pass every live page ID to `await book.saveOrder(tip, ids)`. To insert a blank page, include a fresh UUID in the list and pass `{ add: uuid }` as the third argument. The returned revision is ready to edit offline.
+
+To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its ink and images stay in history. The notebook must keep at least one page. Call `await book.syncEditor()` to send your changes.
+
+To set up a new tablet with several notebooks, call `Notebook.recover` for each one on the same relay. Pass the open sessions to `restoreTablet(deviceToken, sessions)` and save the returned profile on the new tablet. Use a fresh encrypted tablet token. Each notebook starts at its own verified revision.
+
+When catching up, clients request up to 128 revisions at a time. The relay includes encrypted packets up to 1 KiB in the same response. The client fetches larger packets separately and verifies each revision before advancing.
+
+The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
+
+### Copy earlier page versions
+
+Run a copy of your old database on a separate relay using this checkout. Leave `WEFT_ENCRYPTED_SYNC` unset there. Create an API key on that relay and set `WEFT_IMPORT_URL` and `WEFT_IMPORT_KEY` locally.
+
+Choose a page that already exists in both notebooks. The SDK reads its history from the old relay and encrypts each version on your machine. The new relay receives a separate branch. Neither live page changes.
+
+```ts
+const writer = crypto.randomUUID().replaceAll('-', '')
+const tip = await book.stageLegacyHistory(writer, documentId, pageId, {
+    relay: process.env.WEFT_IMPORT_URL!,
+    token: async () => process.env.WEFT_IMPORT_KEY!,
+})
+await book.flushDraft(writer)
+```
+
+Keep the writer ID and use the same local store to retry. Revoke the old key after the import. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
+
+Use `book.versions(tip, 'archive')` to list the revisions. Read `archive/point` at each revision for the original address. Page entries have an `archive/page` snapshot with ink and overlay. An `asset` entry records the filename and SHA-256 digest. Read the bytes at `archive/assets/<filename>` on the branch tip.
+
+The old relay keeps one file per name. An image replaced under the same name may look different from the one you saw in an earlier version. The archive preserves the file available at import. Unsent edits stay on their original device.
+
+The importer stops if a linked image is missing, the source changes or the timeline was truncated or has at least 5,000 operations. If a file already copied has changed, start a new branch. Each revision must fit in 32 MiB including encryption overhead.

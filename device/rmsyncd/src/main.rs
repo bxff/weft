@@ -5,6 +5,7 @@
 mod ab_survival;
 mod cloud;
 mod dbus;
+mod encrypted;
 mod native_capture;
 #[cfg(target_os = "linux")]
 mod paired;
@@ -20,6 +21,14 @@ mod watch;
 use futures_util::TryStreamExt;
 use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
+
+enum SyncMode {
+    Offline,
+    Ordinary(cloud::CloudConfig),
+    Encrypted(Vec<encrypted::Notebook>),
+    #[cfg(target_os = "linux")]
+    Paired(Box<paired::Profile>, std::sync::Arc<paired::Peer>, cloud::CloudConfig),
+}
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -363,44 +372,39 @@ async fn main() {
         .trim()
         .to_string();
 
-    #[cfg(target_os = "linux")]
-    let paired = match arg("--paired-profile") {
-        Some(path) if !no_dbus && stock_override.is_none() && xochitl_dir == live_root => {
-            let opened = paired::Profile::load(Path::new(&path)).and_then(|profile| {
-                let peer = std::sync::Arc::new(paired::Peer::open(&profile, live_root)?);
-                Ok((profile, peer))
-            });
-            match opened {
-                Ok(profile) => Some(profile),
-                Err(error) => {
-                    eprintln!("paired sync: {error}");
-                    std::process::exit(78);
-                }
-            }
-        }
-        _ if flag("--paired-profile") => {
-            eprintln!("paired sync: a profile requires the live tablet service");
-            std::process::exit(78);
-        }
-        _ => None,
-    };
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
-    #[cfg(target_os = "linux")]
-    let config = if let Some((profile, _)) = &paired {
-        match profile.editor_config(&cloud_config_path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                eprintln!("paired sync: {error}");
-                std::process::exit(78);
-            }
+    let mode = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(not(target_os = "linux"))]
+        if flag("--paired-profile") {
+            return Err("paired sync requires a tablet".into());
         }
-    } else {
-        cloud::load_config(&cloud_config_path)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let config = cloud::load_config(&cloud_config_path);
+        #[cfg(target_os = "linux")]
+        if flag("--paired-profile") {
+            let path = arg("--paired-profile")
+                .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
+                .ok_or("paired sync: a profile requires the live tablet service")?;
+            let profile = paired::Profile::load(Path::new(&path))?;
+            let config = profile.editor_config(&cloud_config_path)?;
+            let peer = paired::Peer::open(&profile, live_root)?;
+            return Ok(SyncMode::Paired(Box::new(profile), std::sync::Arc::new(peer), config));
+        }
+        use std::io::Read;
+        let mut file = match std::fs::File::open(&cloud_config_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMode::Offline),
+            other => other?,
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        if let Ok(profile) = cloud::config_object(&bytes) {
+            return Ok(SyncMode::Encrypted(encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?));
+        }
+        Ok(SyncMode::Ordinary(cloud::parse_config(&cloud_config_path, &bytes)?))
+    })().unwrap_or_else(|error| {
+        eprintln!("rmsyncd: {error}");
+        std::process::exit(78);
+    });
     let dbus = if no_dbus {
         None
     } else {
@@ -419,7 +423,7 @@ async fn main() {
             std::process::exit(78);
         }
         #[cfg(target_os = "linux")]
-        let service = if let Some((_, peer)) = &paired {
+        let service = if let SyncMode::Paired(_, peer, _) = &mode {
             if profile != dbus::Profile::Current {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
@@ -479,30 +483,26 @@ async fn main() {
 
     // cloud sync (enabled by `weft link` writing cloud.json)
     let state_path = cloud_config_path.with_file_name("cloud-state.json");
-    #[cfg(target_os = "linux")]
-    let stock_watcher = if let Some((profile, peer)) = paired {
-        let Some(config) = config.clone() else {
-            eprintln!("paired sync: Weft pairing is missing");
-            std::process::exit(78);
-        };
-        match profile.attach(peer, state.clone(), config, state_path.clone()).await {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
+    let _stock_watcher: Option<notify::RecommendedWatcher> = match mode {
+        SyncMode::Offline => None,
+        SyncMode::Encrypted(books) => {
+            encrypted::spawn(books, &state);
+            None
+        }
+        SyncMode::Ordinary(config) => {
+            #[cfg(feature = "legacy-relay-updates")]
+            update::spawn(config.clone());
+            cloud::spawn(state.clone(), config, state_path);
+            None
+        }
+        #[cfg(target_os = "linux")]
+        SyncMode::Paired(profile, peer, config) => {
+            Some(profile.attach(peer, state.clone(), config, state_path).await.unwrap_or_else(|error| {
                 eprintln!("paired sync: {error}");
                 std::process::exit(78);
-            }
+            }))
         }
-    } else {
-        None
     };
-    #[cfg(not(target_os = "linux"))]
-    let stock_watcher = None::<notify::RecommendedWatcher>;
-    if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
-        // Keep the legacy relay updater for source/relay builds only.
-        #[cfg(feature = "legacy-relay-updates")]
-        update::spawn(config.clone());
-        cloud::spawn(state.clone(), config, state_path);
-    }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real
     // OTA). Injects weft's unit into a staged OTA's inactive slot before the

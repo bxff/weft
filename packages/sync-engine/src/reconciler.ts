@@ -11,16 +11,12 @@ import {
     type ItemRef,
     type OverlayDocument,
     type OverlayShape,
-    type PageDiff,
     type ShapeEdit,
 } from './types'
 
-export type ReconcileDecision =
+export type AuditDecision =
     | { type: 'repair'; shapeId: string; edit: ShapeEdit }
     | { type: 'detach'; shapeId: string }
-
-export type AuditDecision =
-    | ReconcileDecision
     /** Every rendered item is gone: the tablet deleted or moved the whole
      *  shape (xochitl moves = tombstone + re-create under its own author).
      *  The overlay shape must dissolve or it ghosts forever: a live overlay
@@ -331,13 +327,8 @@ export function trailingGlyphErase(shape: OverlayShape, fullyErasedParts: string
     return removed
 }
 
-/**
- * Overlay-vs-document audit. The event-driven reconcile() only sees CHANGES;
- * this checks ABSOLUTE consistency and must run at session open and after
- * every remote pull — a page can change while no session is watching, and a
- * 'repair' patch is ephemeral (if the view dies before re-rendering, the
- * overlay keeps live shapes whose items are all tombstones).
- */
+// Run after moves on every pull and on open. A snapshot can already
+// contain an erase, and the tablet can compact away its tombstone.
 export function auditOverlay(doc: RmDocument, overlay: OverlayDocument): AuditDecision[] {
     const { live } = collectItemRefs(doc)
     const decisions: AuditDecision[] = []
@@ -376,53 +367,6 @@ export function auditOverlay(doc: RmDocument, overlay: OverlayDocument): AuditDe
             continue
         }
         decisions.push({ type: 'detach', shapeId: shape.shapeId })
-    }
-    return decisions
-}
-
-export function reconcile(diff: PageDiff, overlay: OverlayDocument): AuditDecision[] {
-    const decisions: AuditDecision[] = []
-    for (const hit of diff.overlayHits) {
-        const shape = overlay.shapes.find((s) => s.shapeId === hit.shapeId)
-        if (!shape || shape.state === 'detached') continue
-
-        // Whole shape gone: every part fully erased, none partial. The tablet
-        // deleted or moved the entire shape (a move = tombstone + re-create
-        // under xochitl's author). Dissolve it, mirroring auditOverlay. Must
-        // precede the text-repair branch below, or a whole-shape move
-        // degenerates into an empty all-glyphs-removed repair.
-        if (
-            hit.partiallyErasedParts.length === 0 &&
-            shape.rendered.length > 0 &&
-            hit.fullyErasedParts.length === shape.rendered.length
-        ) {
-            decisions.push({ type: 'remove', shapeId: hit.shapeId })
-            continue
-        }
-
-        // Partial erase within any sub-part => ambiguous => detach (visible,
-        // never silent — the UI offers re-attach / convert).
-        if (hit.partiallyErasedParts.length > 0) {
-            decisions.push({ type: 'detach', shapeId: hit.shapeId })
-            continue
-        }
-
-        // Clean TRAILING glyph erase on text => semantic repair (ABCD -> ABC).
-        // A middle-glyph hole is ambiguous (no reflow matches the surviving
-        // ink) and detaches instead — trailingGlyphErase enforces D8.
-        const trailing = trailingGlyphErase(shape, hit.fullyErasedParts)
-        if (trailing) {
-            decisions.push({
-                type: 'repair',
-                shapeId: hit.shapeId,
-                edit: { kind: 'text-truncate-glyphs', removedGlyphIndices: trailing },
-            })
-            continue
-        }
-
-        // Any other clean erase (middle-glyph hole, arrowhead, contour, ...) =>
-        // per-kind repair policies plug in here.
-        decisions.push({ type: 'detach', shapeId: hit.shapeId })
     }
     return decisions
 }

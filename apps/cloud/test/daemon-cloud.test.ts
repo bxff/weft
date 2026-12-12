@@ -1425,7 +1425,8 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
             corrupted[corrupted.length - 1] ^= 1
             const receipts = () => inspection.query('SELECT * FROM page_native_branch_receipts').all()
             const stored = receipts()
-            expect(stored).toHaveLength(2)
+            expect(stored).toHaveLength(3) // staged capture, legacy capture and ordinary tablet Undo
+            expect(stored).toContainEqual(expect.objectContaining({ request_hash: hash(current.serialize()) }))
             for (const damage of [null, corrupted]) {
                 try {
                     if (damage) writeFileSync(file, damage)
@@ -1465,7 +1466,7 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
         relay.store.setSyncExclusions(user, [DOC])
         expect(await run()).toMatchObject({ exit: 1, err: expect.stringContaining('403') })
         relay.store.setSyncExclusions(user, [])
-        const originalLink = relay.store.listDeviceTokens(user).find(link => link.token === token)!
+        const originalLink = relay.store.listDeviceTokens(user).find(link => link.label === 'synthetic tablet')!
         const arrived = Promise.withResolvers<void>()
         const authenticate = relay.store.userForDeviceToken.bind(relay.store)
         const observed = spyOn(relay.store, 'userForDeviceToken').mockImplementation(credential => {

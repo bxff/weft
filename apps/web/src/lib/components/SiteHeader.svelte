@@ -6,9 +6,11 @@
     let { signInReturnPath, libraryAccount }: { signInReturnPath?: string; libraryAccount?: Snippet } = $props()
 
     let userLabel = $state<string | null>(null)
+    let encryptedOnly = $state(false)
     let ready = $state(false)
 
     onMount(() => {
+        encryptedOnly = document.body.hasAttribute('data-encrypted-only')
         if (libraryAccount) return
         if (clerkEnabled()) {
             void currentUserLabel()
@@ -27,6 +29,8 @@
     <nav class="wf-topnav" aria-label={libraryAccount ? 'Library account' : undefined}>
         {#if libraryAccount}
             {@render libraryAccount()}
+        {:else if encryptedOnly}
+            <a href="/settings/keys" class="wf-nav">Access</a>
         {:else}
             <a href={docsUrl()} class="wf-nav">Docs</a>
             <a href="/install" class="wf-nav">Setup</a>

@@ -1,0 +1,1153 @@
+import { beforeAll, expect, test } from 'bun:test'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
+import { History, Vault, merge_appends } from '../target/revisions/weft_revisions.js'
+import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
+import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
+import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
+import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
+import { startCloud } from '../../apps/cloud/src/server'
+import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
+
+const encode = (s: string) => new TextEncoder().encode(s)
+const main = '01'.repeat(16), draft = '02'.repeat(16)
+function edit(before: string, after: string) {
+    const changes = new Changes()
+    changes.put('page/text', before ? encode(before) : undefined, encode(after))
+    return changes
+}
+
+beforeAll(async () => {
+    await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
+
+test('two encrypted clients can retry, fork and read history offline', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const endpoint = 'http://127.0.0.1:' + relay.port
+    const credential = newNotebookKey(endpoint)
+    const { key } = relay.store.mintApiKey('user', 'script', true)
+    const token = async () => key
+    const disk = new MemoryStorage()
+    const open = () => Notebook.open(credential, token, disk)
+    let drop = true, corrupt = true, damaged = ''
+    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
+        const url = new URL(request.url)
+        if (damaged && request.method === 'GET' && url.pathname.endsWith(damaged)) return new Response('bad data')
+        const response = await fetch(endpoint + url.pathname + url.search, request)
+        if (request.method === 'PUT' && response.ok && drop) {
+            drop = false
+            return new Response(null, { status: 502 })
+        }
+        if (corrupt && url.searchParams.has('inline')) {
+            corrupt = false
+            const rows = await response.json()
+            expect(rows[0].packet).toBeString()
+            rows[0].packet = 'AA=='
+            return Response.json(rows)
+        }
+        return response
+    } })
+    credential.relay = 'http://127.0.0.1:' + proxy.port
+    const a = await open()
+    const b = await Notebook.open(credential, token, new MemoryStorage())
+    try {
+        const root = await a.stage(main, 'new', edit('', 'private notes'))
+        await expect(a.publish(root)).rejects.toMatchObject({ status: 502 })
+        expect(a.head(main)).toBeUndefined()
+        // Even a locally staged packet must not mask a damaged receipt.
+        await expect(a.pull()).rejects.toBe('Invalid encrypted object')
+        expect(a.head(main)).toBeUndefined()
+        await b.pull()
+        expect(b.head(main)).toBe(root)
+        a.close()
+        const reloaded = await open()
+        expect(await reloaded.pending()).toEqual([root])
+        await reloaded.publish(root)
+        expect(await reloaded.pending()).toEqual([])
+        await b.pull()
+        expect(await b.read(root, 'page/text')).toEqual(encode('private notes'))
+        const stale = await b.stage(main, root, edit('private notes', 'other edit'))
+        const fork = await b.stage(draft, root, edit('private notes', 'draft'), Action.Fork)
+        const current = await reloaded.stage(main, root, edit('private notes', 'current'))
+        // A page read pinned before the next commit still sees its original bytes.
+        const get = disk.get.bind(disk), commit = disk.commitSave.bind(disk)
+        let resume!: () => void
+        const paused = new Promise<void>(resolve => { resume = resolve })
+        disk.get = async key => {
+            if (key.endsWith(root)) await paused
+            return get(key)
+        }
+        const reading = reloaded.read(root, 'page/text')
+        disk.commitSave = async save => {
+            expect(() => reloaded.head(main)).toThrow()
+            resume()
+            expect(await reading).toEqual(encode('private notes'))
+            return commit(save)
+        }
+        await reloaded.publish(current)
+        disk.get = get
+        disk.commitSave = commit
+        await expect(b.publish(stale)).rejects.toMatchObject({ status: 409 })
+        drop = true
+        await expect(b.publish(fork)).rejects.toMatchObject({ status: 502 })
+        await b.pull()
+        damaged = fork
+        await expect(b.publish(fork)).rejects.toThrow('Missing accepted revision')
+        expect(await b.pending()).toContain(fork)
+        damaged = ''
+        await b.publish(fork)
+        expect(await b.pending()).toEqual([stale])
+        expect(await b.sync(main)).toEqual([]) // a private fork stays separate
+        expect(b.mergeBase(fork)).toBe(root)
+        await expect(b.stageMerge(main, current, fork)).rejects.toBe('Overlapping edits')
+        expect(b.head(main)).toBe(current)
+        expect(await b.read(current, 'page/text')).toEqual(encode('current'))
+        const secondTab = await open()
+        await Promise.all([reloaded.pull(), secondTab.pull(), reloaded.pull()])
+        expect(await secondTab.read(fork, 'page/text')).toEqual(encode('draft'))
+        secondTab.close()
+        expect(await reloaded.read(fork, 'page/text')).toEqual(encode('draft'))
+        let tip = current, text = 'current'
+        for (let i = 2; i < 32; i++) {
+            tip = await reloaded.stage(main, tip, edit(text, String(i)))
+            await reloaded.publish(tip)
+            text = String(i)
+            if (i === 15 || i === 31) expect(await reloaded.read(tip, 'page/text')).toEqual(encode(text))
+        }
+        const images = new Changes()
+        images.put('second/photo', undefined, new Uint8Array(8192).fill(7))
+        const photo = await reloaded.stage('03'.repeat(16), tip, images, Action.Replica)
+        await reloaded.publish(photo)
+        expect(reloaded.forks()).toEqual([draft])
+        const ink = await reloaded.stage(main, tip, edit(text, 'peer'))
+        await reloaded.publish(ink)
+        drop = true
+        await expect(reloaded.sync(main)).rejects.toMatchObject({ status: 502 })
+        expect(await reloaded.sync(main)).toEqual([])
+        const combined = reloaded.head(main)!
+        expect(combined).not.toBe(ink)
+        expect(await reloaded.pending()).toEqual([])
+        expect(await reloaded.stageMerge(main, combined, photo)).toBeUndefined()
+        await b.pull()
+        expect(await b.read(combined, 'second/photo')).toEqual(new Uint8Array(8192).fill(7))
+        expect(await b.read(combined, 'page/text')).toEqual(encode('peer'))
+        const undo = new Changes()
+        undo.put('second/photo', new Uint8Array(8192).fill(7), undefined)
+        const deletion = await b.stage('03'.repeat(16), photo, undo)
+        await b.publish(deletion)
+        const removed = (await b.stageMerge(main, combined, deletion))!
+        await b.publish(removed)
+        await reloaded.pull()
+        expect(await reloaded.read(removed, 'second/photo')).toBeUndefined()
+        expect(await reloaded.read(removed, 'page/text')).toEqual(encode('peer'))
+        expect(await reloaded.read(tip, 'page/text')).toEqual(encode(text))
+        const writer = '03'.repeat(16)
+        const adopted = await reloaded.stageAdoption(writer, deletion, removed)
+        const advanced = await reloaded.stage(main, removed, edit('peer', 'later'))
+        await reloaded.publish(advanced)
+        await reloaded.publish(adopted)
+        expect(reloaded.mergeBase(adopted)).toBe(adopted)
+        await expect(reloaded.stageAdoption(writer, adopted, removed)).rejects.toBe('Revision does not follow this history')
+        const caches = (await disk.keys('')).filter(name => name.includes('/cache/'))
+        expect(caches).toHaveLength(1)
+        await disk.set(caches[0]!, encode('broken'))
+        reloaded.close()
+        const offline = await Notebook.open(credential, async () => { throw Error('offline') }, disk)
+        expect(offline.head(main)).toBe(advanced)
+        expect(offline.head(writer)).toBe(adopted)
+        expect(await offline.read(adopted, 'page/text')).toEqual(encode('peer'))
+        expect(await offline.read(advanced, 'page/text')).toEqual(encode('later'))
+        expect(await offline.read(combined, 'second/photo')).toEqual(new Uint8Array(8192).fill(7))
+        expect(await offline.read(tip, 'page/text')).toEqual(encode(text))
+        expect(await offline.read(root, 'page/text')).toEqual(encode('private notes'))
+        const local = '04'.repeat(16)
+        const early = await open()
+        const otherTab = await open()
+        const one = await offline.saveDraft(local, advanced, edit('later', 'first'))
+        await expect(otherTab.saveDraft(local, advanced, edit('later', 'race'))).rejects.toThrow('Cannot advance')
+        otherTab.close()
+        const two = await offline.saveDraft(local, one, edit('first', 'second'))
+        await expect(offline.stageMerge(main, advanced, two)).rejects.toThrow('Publish the draft')
+        offline.close()
+        await b.pull()
+        const peer = new Changes()
+        peer.put('third/ink', undefined, encode('cloud'))
+        await b.publish(await b.stage(main, advanced, peer))
+        const retry = await open()
+        expect(await retry.read(two, 'page/text')).toEqual(encode('second'))
+        drop = true
+        await expect(retry.flushDraft(local)).rejects.toMatchObject({ status: 502 })
+        retry.close()
+        const resumed = await open()
+        await resumed.pull()
+        await resumed.flushDraft(local)
+        expect(await resumed.pending()).toEqual([])
+        const final = (await resumed.stageMerge(main, resumed.head(main)!, two))!
+        await resumed.publish(final)
+        await b.pull()
+        expect(await b.read(one, 'page/text')).toEqual(encode('first'))
+        expect(await b.read(final, 'page/text')).toEqual(encode('second'))
+        expect(await b.read(final, 'third/ink')).toEqual(encode('cloud'))
+        await early.pull()
+        await expect(early.stageAdoption(local, two, final)).rejects.toThrow('Reopen this draft')
+        early.close()
+        const staleWriter = await open()
+        await resumed.publish(await resumed.stageAdoption(local, two, final))
+        await expect(staleWriter.saveDraft(local, two, edit('second', 'race'))).rejects.toThrow('Cannot advance')
+        staleWriter.close()
+        resumed.close()
+        await b.pull()
+        const move = new Changes()
+        move.put('fourth/ink', undefined, encode('elsewhere'))
+        const ahead = await b.stage(main, final, move)
+        await b.publish(ahead)
+        await b.publish(await b.stageAdoption(local, b.head(local)!, ahead))
+        const observer = await open()
+        await observer.pull()
+        observer.close()
+        const reopened = await open()
+        const three = await reopened.saveDraft(local, reopened.head(local)!, edit('second', 'third'))
+        expect(await reopened.read(three, 'third/ink')).toEqual(encode('cloud'))
+        reopened.close()
+        const restore = await b.stageRestore(main, ahead, combined, 'second')
+        await b.publish(restore)
+        const verify = await open()
+        await verify.pull()
+        verify.close()
+        const restored = await open()
+        const next = new Changes()
+        next.put('second/photo', new Uint8Array(8192).fill(7), encode('after restore'))
+        const latest = await b.stage(main, restore, next)
+        await b.publish(latest)
+        drop = true
+        await restored.publish(restore)
+        expect(drop).toBe(true) // The accepted restore needs no second PUT.
+        expect(restored.head(main)).toBe(latest)
+        expect(await restored.read(latest, 'second/photo')).toEqual(encode('after restore'))
+        expect(restored.versions(latest, 'second')).toEqual([latest, restore, removed, combined])
+        expect(await restored.read(restore, 'second/photo')).toEqual(new Uint8Array(8192).fill(7))
+        expect(await restored.read(restore, 'page/text')).toEqual(encode('second'))
+        expect((await disk.get(credential.relay + '/api/encrypted/' + credential.library + '/' + restore))!.length).toBeLessThan(512)
+        restored.close()
+        for (const key of await disk.keys('')) {
+            expect(Buffer.from((await disk.get(key))!).includes('private notes')).toBe(false)
+            expect(key).not.toContain(credential.key)
+        }
+        await expect(Notebook.open({ ...credential, key: newNotebookKey(endpoint).key }, token, disk)).rejects.toBeTruthy()
+    } finally {
+        a.close()
+        b.close()
+        proxy.stop(true)
+        relay.stop()
+    }
+})
+
+test('the companion captures offline undo and image replacements, then reconciles after a lost reply', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-offline-'))
+    const live = join(root, 'tablet'), document = crypto.randomUUID(), page = crypto.randomUUID()
+    const images = join(live, document, page), ink = images + '.rm'
+    const second = crypto.randomUUID(), received = join(live, document, second + '.rm')
+    const metadata = { type: 'DocumentType', parent: '', visibleName: 'Notes' }
+    const config = join(root, 'cloud.json')
+    const { key, library } = newNotebookKey('https://example.org')
+    const dir = join(root, 'history-' + library)
+    const files = () => readdirSync(dir).filter(f => !f.startsWith('.')).sort()
+    const blank = RmDocument.empty(crypto.randomUUID()).serialize()
+    const drawn = new Uint8Array(await Bun.file('fixtures/ferrari-bridge-real-page.rm').arrayBuffer())
+    const start = (folder = live) => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', folder, '--cloud-config', config], { stderr: 'pipe' })
+    let child: ReturnType<typeof start> | undefined
+    const password = process.env.WEFT_PASSWORD
+    let puts = 0
+    const stop = async () => {
+        child?.kill()
+        await child?.exited
+        child = undefined
+    }
+    const wait = async (ready: () => boolean | Promise<boolean>) => {
+        for (let i = 0; i < 160; i++) {
+            if (await ready()) return
+            if (child?.exitCode != null) throw Error(await new Response(child.stderr).text())
+            await Bun.sleep(50)
+        }
+        throw Error(`Companion stalled after ${puts} uploads`)
+    }
+    const saved = (count: number) => wait(async () =>
+        !!await Bun.file(dir).stat().catch(() => null) && files().length >= count && child?.exitCode === null)
+    const resume = async (count: number, folder = live) => {
+        child = start(folder)
+        await wait(() => puts >= count)
+    }
+    try {
+        mkdirSync(images, { recursive: true })
+        writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
+        writeFileSync(join(live, document + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2,
+            cPages: { uuids: [], pages: [
+                { id: second, idx: { value: 'bb', timestamp: '0:2' } },
+                { id: crypto.randomUUID(), deleted: { value: 1, timestamp: '0:3' } },
+                { id: page, idx: { value: 'aa', timestamp: '0:1' } },
+            ] },
+        }))
+        writeFileSync(received, blank)
+        writeFileSync(ink, blank)
+        const photo = join(images, 'photo.png')
+        writeFileSync(photo, 'before')
+        const encrypted = [{ key, library, document }]
+        for (const invalid of [
+            { url: 'http://127.0.0.1', token: 'che_' + '01'.repeat(32) },
+            ['http://127.0.0.1', 'token'],
+            { url: 'http://127.0.0.1', token: ' ' },
+            { url: 'http://127.0.0.1/?private', token: 'test' },
+            { encrypted, token: 'ignored', url: 'http://127.0.0.1' },
+            { encrypted: [...encrypted, { key, library: draft, document }] },
+            { encrypted: [...encrypted, { key, library, document: crypto.randomUUID() }] },
+        ]) {
+            writeFileSync(config, JSON.stringify(invalid), { mode: 0o600 })
+            child = start()
+            expect(await child.exited).toBe(78)
+        }
+        expect(readdirSync(root)).not.toContain('history-' + library)
+        writeFileSync(config, JSON.stringify({ encrypted }))
+        child = start()
+        await saved(1)
+        writeFileSync(ink, drawn)
+        await saved(2)
+        writeFileSync(ink, blank)
+        await saved(3)
+        await stop()
+        writeFileSync(photo, 'after')
+        child = start()
+        await saved(4)
+        const log = new History(new Vault(Buffer.from(library, 'hex'), Buffer.from(key, 'hex')))
+        const packets = new Map<string, Uint8Array>()
+        for (const name of files()) {
+            const id = name.split('.')[1]!
+            const bytes = await Bun.file(join(dir, name)).bytes()
+            log.ingest(library, log.head(library) ?? 'new', id, bytes)
+            packets.set(id, bytes)
+        }
+        const read = (seq: number, name: string) => log.replay([...packets.keys()][seq]!, page + '/' + name)
+            .reduce<Uint8Array | undefined>((prior, id) => log.apply(id, packets.get(id)!, page + '/' + name, prior), undefined)
+        expect(read(1, 'ink')).toEqual(drawn)
+        expect(read(2, 'ink')).toEqual(blank)
+        expect(read(2, 'photo.png')).toEqual(encode('before'))
+        expect(read(3, 'photo.png')).toEqual(encode('after'))
+        log.free()
+        await stop()
+
+        const legacy = startCloud({ port: 0, encryptedSync: false })
+        process.env.WEFT_PASSWORD = crypto.randomUUID()
+        const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), encryptedSync: 'only' })
+        const endpoint = 'http://127.0.0.1:' + cloud.port
+        const token = cloud.store.mintDeviceToken('user', 'tablet', true)
+        const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
+        let dropped = false, loseRestore = false, unexpected = false, withheld = ''
+        const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+            const url = new URL(req.url)
+            if (req.headers.get('authorization')) {
+                const response = await fetch(endpoint + url.pathname + url.search, req)
+                if (loseRestore && req.method === 'PUT' && response.ok) {
+                    loseRestore = false
+                    return new Response(null, { status: 502 })
+                }
+                return response
+            }
+            // Simulate an older relay with a missing packet.
+            if (withheld) url.searchParams.delete('inline')
+            if (withheld && url.pathname.endsWith('/' + withheld)) return new Response(null, { status: 503 })
+            if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
+                unexpected = true
+            const res = await fetch(endpoint + url.pathname + url.search, req)
+            if (req.method === 'PUT' && res.ok) {
+                puts++
+                if (puts > 5 && url.searchParams.get('branch') === library && !dropped) {
+                    dropped = true
+                    return new Response(null, { status: 502 })
+                }
+            }
+            return res
+        } })
+        const web = await Notebook.open({ key, library, relay: endpoint }, async () => script, new MemoryStorage())
+        try {
+            const relay = 'http://127.0.0.1:' + proxy.port
+            const { profile, keyFile } = createTabletEnrollment(relay, document, token, { relay, key, library })
+            const draft = profile.sync.replica
+            expect(createTabletEnrollment(relay, document, token).profile.sync.replica).not.toBe(draft)
+            expect(keyFile).not.toContain(token)
+            // An older link command can overwrite a profile, but the local
+            // journal must prevent it from turning on plaintext uploads.
+            for (const invalid of [
+                { url: relay, token: legacy.store.mintDeviceToken('user', 'legacy') },
+                { ...profile, sync: { ...profile.sync, token: script } },
+            ]) {
+                writeFileSync(config, JSON.stringify(invalid))
+                child = start()
+                await wait(() => child?.exitCode != null || unexpected)
+                expect(child.exitCode).toBe(78)
+                expect(unexpected).toBe(false)
+            }
+            rmSync(config)
+            writeFileSync(config, JSON.stringify(profile), { mode: 0o600, flag: 'wx' })
+            child = start()
+            await wait(() => puts === 5)
+            await stop()
+            await web.pull()
+            expect(await web.read([...packets.keys()][1]!, page + '/ink')).toEqual(drawn)
+            const browser = new Changes()
+            const overlay = second + '/overlay'
+            const shapes = encode('{"shapes":[],"tombstones":{"label":{"ts":1,"actor":"browser"}}}')
+            browser.put(overlay, undefined, shapes)
+            browser.put(second + '/ink', blank, drawn)
+            const peer = await web.stage(library, web.head(library)!, browser)
+            await web.publish(peer)
+            writeFileSync(photo, 'offline')
+            child = start()
+            await wait(() => dropped)
+            await stop()
+            // A capture error must not strand a previously committed packet.
+            rmSync(join(live, document + '.metadata'))
+            child = start()
+            await saved(8)
+            await web.pull()
+            const combined = web.head(library)!
+            expect(files().at(-1)).toEndWith(combined)
+            expect(web.mergeBase(web.head(draft)!)).toBe(web.head(draft)!)
+            expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
+            expect(await web.read(combined, second + '/ink')).toEqual(drawn)
+            expect(await web.read(peer, page + '/photo.png')).toEqual(encode('after'))
+            expect(puts).toBe(7)
+            await stop()
+            expect(await Bun.file(received).bytes()).toEqual(blank)
+            writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
+            await resume(8)
+            await web.pull()
+            const installed = web.head(draft)!
+            expect(web.mergeBase(installed)).toBe(installed)
+            expect(await web.read(installed, overlay)).toEqual(shapes)
+            expect(await Bun.file(received).bytes()).toEqual(drawn)
+            expect(await Bun.file(ink).bytes()).toEqual(blank)
+            expect(await Bun.file(photo).text()).toBe('offline')
+            expect(await Bun.file(join(live, document + '.metadata')).json()).toEqual(metadata)
+            await stop()
+            child = start()
+            await Bun.sleep(500)
+            expect(files()).toHaveLength(9)
+            expect(puts).toBe(8)
+            expect(unexpected).toBe(false)
+
+            const recover = (file: string) => Notebook.recover(file, relay, async () => script, new MemoryStorage())
+            const recovered = await recover(keyFile)
+            expect(recovered.tip).toBe(combined)
+            expect(await recovered.book.pages(combined)).toEqual([page, second])
+            expect(await recovered.book.read(combined, second + '/ink')).toEqual(drawn)
+            const copy = join(root, 'peer')
+            cpSync(live, copy, { recursive: true })
+            const peerProfile = recovered.tabletProfile(token)
+            const swap = new Changes()
+            swap.put('document', encode(document), encode(crypto.randomUUID()))
+            await expect(recovered.book.stage(peerProfile.sync.replica, combined, swap, Action.Replica))
+                .rejects.toBe('Revision does not follow this history')
+            const pinned = recovered.keyFile
+            expect(pinned).not.toContain(script)
+            recovered.book.close()
+            await expect(recover(keyFile.replace(key, 'ab'.repeat(32)))).rejects.toBeTruthy()
+            await expect(recover(pinned.replace(combined, 'cd'.repeat(32)))).rejects.toThrow('Incomplete notebook history')
+            await expect(recover(pinned.replace(combined, installed))).rejects.toThrow('Incomplete notebook history')
+            for (const file of [
+                JSON.stringify({ ...JSON.parse(pinned), token }),
+                pinned.replace('{', '{"version":1,'),
+                keyFile.replace(',"revision":null', ''),
+                pinned.padEnd(4097),
+            ]) await expect(recover(file)).rejects.toThrow('Invalid notebook key file')
+            await expect(Notebook.recover(keyFile, endpoint, async () => { throw Error('Unexpected token request') },
+                new MemoryStorage())).rejects.toThrow('Invalid notebook key file')
+            await stop()
+            const image = await Bun.file('fixtures/test-photo.png').bytes()
+            const group = new Changes()
+            group.put(page + '/overlay', undefined, shapes)
+            group.put(page + '/ink', blank, drawn)
+            group.put(second + '/ink', drawn, blank)
+            group.put(second + '/photo.png', undefined, image)
+            group.put(page + '/photo.png', encode('offline'), image)
+            await web.publish(await web.stage(library, combined, group))
+            await resume(9)
+            expect(await Bun.file(ink).bytes()).toEqual(drawn)
+            expect(await Bun.file(received).bytes()).toEqual(blank)
+            expect(await Bun.file(photo).bytes()).toEqual(image)
+            expect(await Bun.file(join(live, document, second, 'photo.png')).bytes()).toEqual(image)
+
+            await stop()
+
+            // A new writer may only fork from the version actually on disk.
+            const peerImage = join(copy, document, page, 'photo.png')
+            const peerPage = join(copy, document, page + '.rm')
+            const blocked = async (from: string, profile: typeof peerProfile | ReturnType<typeof restoreTablet> = peerProfile,
+                folder = copy, reason = 'Encrypted enrollment pending') => {
+                const count = puts
+                writeFileSync(config, JSON.stringify('from' in profile.sync ? { ...profile, sync: { ...profile.sync, from } } : profile))
+                child = start(folder)
+                let log = ''
+                for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
+                    log += chunk
+                    if (log.includes(reason)) break
+                }
+                expect(log).toContain(reason)
+                await stop()
+                expect(puts).toBe(count)
+                expect(await Bun.file(peerPage).bytes()).toEqual(blank)
+            }
+            withheld = combined
+            await blocked(combined)
+            withheld = ''
+            await blocked(installed) // another writer's draft
+            rmSync(peerImage)
+            await blocked(combined)
+            writeFileSync(peerImage, 'other')
+            await blocked(combined)
+            writeFileSync(peerImage, 'offline')
+            await resume(11, copy)
+            await stop()
+            expect(await Bun.file(peerPage).bytes()).toEqual(drawn)
+            expect(await Bun.file(peerImage).bytes()).toEqual(image)
+            writeFileSync(peerPage, blank)
+            await resume(13, copy)
+            await web.pull()
+            expect(await web.read(web.head(library)!, page + '/ink')).toEqual(blank)
+            expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
+            expect(web.mergeBase(web.head(peerProfile.sync.replica)!)).toBe(web.head(peerProfile.sync.replica)!)
+            await stop()
+
+            const fresh = join(root, 'fresh')
+            mkdirSync(fresh)
+            const latest = await recover(keyFile)
+            const freshProfile = restoreTablet(token, [latest])
+            expect(() => restoreTablet(token, [latest, latest])).toThrow('Duplicate notebook')
+            latest.book.close()
+            writeFileSync(config, JSON.stringify(freshProfile))
+            await resume(14, fresh)
+            await stop()
+            expect(await Bun.file(join(fresh, document + '.metadata')).json()).toEqual(metadata)
+            expect(await Bun.file(join(fresh, document + '.content')).bytes()).toEqual(await Bun.file(join(copy, document + '.content')).bytes())
+            for (const id of [page, second]) {
+                expect(await Bun.file(join(fresh, document, id + '.rm')).bytes()).toEqual(blank)
+                expect(await Bun.file(join(fresh, document, id, 'photo.png')).bytes()).toEqual(image)
+            }
+            expect(readdirSync(join(fresh, document)).some(name => name.startsWith('.weft-'))).toBe(false)
+            const writer = freshProfile.sync.replica
+            const webOnly = new Changes()
+            const updated = encode('{"shapes":[],"tombstones":{"label":{"ts":2,"actor":"browser"}}}')
+            webOnly.put(page + '/overlay', shapes, undefined)
+            webOnly.put(overlay, shapes, updated)
+            await web.publish(await web.stage(library, web.head(library)!, webOnly))
+            await resume(15, fresh)
+            await web.pull()
+            expect(await web.read(web.head(writer)!, overlay)).toEqual(updated)
+            expect(await web.read(web.head(writer)!, page + '/overlay')).toBeUndefined()
+            expect(await web.read(freshProfile.encrypted[0]!.from, overlay)).toEqual(shapes)
+            expect(await Bun.file(join(fresh, document, overlay)).exists()).toBe(false)
+            writeFileSync(join(fresh, document, second + '.rm'), drawn)
+            await wait(() => puts >= 17)
+            await web.pull()
+            expect(await web.read(web.head(library)!, second + '/ink')).toEqual(drawn)
+            expect(await web.read(web.head(library)!, overlay)).toEqual(updated)
+            await stop()
+
+            // Resume an interrupted enrollment only from its own pinned files.
+            const retry = join(root, 'retry'), folder = join(retry, document)
+            mkdirSync(folder, { recursive: true })
+            freshProfile.sync.replica = crypto.randomUUID().replaceAll('-', '')
+            const marker = join(folder, '.weft-enroll-' + freshProfile.sync.replica)
+            const pin = freshProfile.encrypted[0]!.from
+            writeFileSync(marker, 'wrong')
+            await blocked(pin, freshProfile, retry)
+            expect(await Bun.file(marker).text()).toBe('wrong')
+            writeFileSync(marker, pin)
+            symlinkSync(join(root, 'absent'), join(folder, page))
+            await blocked(pin, freshProfile, retry)
+            expect(await Bun.file(join(retry, document + '.metadata')).exists()).toBe(false)
+            rmSync(join(folder, page))
+            await resume(19, retry)
+            expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(drawn)
+            await stop()
+            // A folder on the receiving tablet can differ from the sender.
+            const parent = crypto.randomUUID()
+            const destination = join(retry, parent + '.metadata')
+            const meta = join(retry, document + '.metadata')
+            const moved = encode(JSON.stringify({ ...metadata, parent, version: 2, lastModified: '5' }))
+            const move = new Changes()
+            move.put('metadata', encode(JSON.stringify(metadata)), moved)
+            move.put(page + '/ink', blank, drawn)
+            writeFileSync(destination, JSON.stringify({ type: 'CollectionType', parent }))
+            await web.pull()
+            await web.publish(await web.stage(library, web.head(library)!, move))
+            await blocked(pin, freshProfile, retry, 'Encrypted notebook pending')
+            expect(await Bun.file(meta).json()).toEqual(metadata)
+            expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(blank)
+            writeFileSync(destination, JSON.stringify({ type: 'CollectionType', parent: '' }))
+            // Rename locally while the relay's move is waiting.
+            const renamed = { ...metadata, visibleName: 'Field notes', version: 2, lastModified: '4' }
+            writeFileSync(meta, JSON.stringify(renamed))
+            await resume(22, retry)
+            const merged = await Bun.file(meta).bytes()
+            expect(JSON.parse(new TextDecoder().decode(merged))).toEqual({ ...renamed, parent, version: 3, lastModified: '5' })
+            expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(drawn)
+            writeFileSync(join(folder, second + '.rm'), blank)
+            await wait(() => puts >= 24)
+            await web.pull()
+            expect(await web.read(web.head(library)!, 'metadata')).toEqual(merged)
+            expect(await web.read(web.head(library)!, second + '/ink')).toEqual(blank)
+            expect(puts).toBe(24)
+            await stop()
+            const before = web.editorTip()
+            const reordered = await web.saveOrder(before, [second, page])
+            expect(await web.saveOrder(reordered, [second, page])).toBe(reordered)
+            // The browser disconnects between publishing and merging its edit.
+            await web.publish(reordered)
+            expect(web.head(library)).toBe(before)
+            writeFileSync(join(folder, second + '.rm'), drawn)
+            const title = encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(merged)),
+                visibleName: 'Notes from the field', version: 4, lastModified: '6' }))
+            writeFileSync(meta, title)
+            await resume(28, retry)
+            await web.pull()
+            const current = web.head(library)!
+            expect(web.mergeBase(reordered)).toBe(reordered)
+            expect(await web.pages(before)).toEqual([page, second])
+            expect(await web.pages(current)).toEqual([second, page])
+            expect(await web.read(current, 'metadata')).toEqual(title)
+            expect(await web.read(current, second + '/ink')).toEqual(drawn)
+            expect(await Bun.file(join(retry, document + '.content')).bytes()).toEqual(await web.read(reordered, 'content'))
+            await stop()
+            await web.syncEditor()
+            // Only the tablet is online when the two pen saves meet.
+            const tablet = RmDocument.parse(drawn), browserPage = RmDocument.parse(drawn)
+            draw(tablet, 30)
+            const author = crypto.randomUUID()
+            draw(browserPage, 40, author)
+            draw(browserPage, 50, author)
+            const draftInk = browserPage.serialize(), localInk = tablet.serialize()
+            const mergedInk = mergeNativeEdits(drawn, draftInk, localInk)
+            if (!mergedInk.ok) throw Error(mergedInk.reason)
+            expect(merge_appends(drawn, draftInk, localInk)).toEqual(mergedInk.bytes)
+            expect(merge_appends(drawn, draftInk, draftInk)).toBeUndefined()
+            const invalid = draftInk.slice()
+            new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
+            expect(merge_appends(drawn, invalid, localInk)).toBeUndefined()
+            const change = new Changes()
+            change.put(page + '/ink', drawn, draftInk)
+            const pending = await web.saveEdit(web.editorTip(), change)
+            await web.publish(pending)
+            const path = join(folder, page + '.rm')
+            writeFileSync(path, localInk)
+            child = start(retry)
+            await wait(async () => Buffer.from(await Bun.file(path).bytes()).equals(mergedInk.bytes))
+            await stop()
+            await web.pull()
+            const penTip = web.head(library)!
+            expect(web.mergeBase(pending)).toBe(pending)
+            expect(await web.read(penTip, page + '/ink')).toEqual(mergedInk.bytes)
+            expect(await web.read(pending, page + '/ink')).toEqual(draftInk)
+            await web.syncEditor()
+            const added = crypto.randomUUID()
+            const prior = web.editorTip()
+            await expect(web.saveOrder(prior, [second])).rejects.toBe('Invalid page order')
+            const expanded = await web.saveOrder(prior, [second, added, page], { add: added })
+            const photoId = crypto.randomUUID()
+            const placement = { type: 'insert-image' as const, assetUuid: photoId, filename: photoId + '.png',
+                vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }
+            const photos = OfflineSession.fromJournal(document, added, await web.editorPage(added), { clientId: 'web', onPatch() {} })
+            await expect(photos.apply([placement])).rejects.toThrow()
+            await expect(photos.insertJournalImage({ ...placement, vertices: Array(16) }, image)).rejects.toThrow()
+            await expect(photos.insertJournalImage(placement, blank)).rejects.toThrow()
+            expect(web.editorTip()).toBe(expanded)
+            await photos.insertJournalImage(placement, image)
+            await expect(photos.insertJournalImage(placement, image)).rejects.toThrow()
+            await photos.disposeAndDrainLocalWrites()
+            const written = await web.saveText(web.editorTip(), added, 'Offline page')
+            const reduced = await web.saveOrder(written, [second, added], { retire: page })
+            const movedCover = await web.saveOrder(reduced, [added, second])
+            await expect(web.saveOrder(movedCover, [added, second, page.toUpperCase()], { add: page.toUpperCase() }))
+                .rejects.toBe('Invalid page order')
+            expect(await web.syncEditor()).toEqual([])
+            await resume(puts + 1, retry)
+            const content = (await web.read(movedCover, 'content'))!
+            await wait(async () => Buffer.from(await Bun.file(join(retry, document + '.content')).bytes()).equals(content))
+            expect(await web.pages(reduced)).toEqual([second, added])
+            expect(await Bun.file(join(folder, added, placement.filename)).bytes()).toEqual(image)
+            expect(await Bun.file(join(folder, added + '.rm')).bytes()).toEqual(await web.read(written, added + '/ink'))
+            expect(await Bun.file(path).bytes()).toEqual(mergedInk.bytes)
+            expect(await web.read(prior, page + '/ink')).toEqual(mergedInk.bytes)
+            await expect(web.stageRestore(library, web.head(library)!, current, added))
+                .rejects.toBe('No saved page at this revision')
+            await stop()
+            const withPhoto = web.head(library)!
+            const reader = await recover(keyFile)
+            const { parent: viewed, versions } = await reader.book.editorHistory(second)
+            expect(viewed).toBe(withPhoto)
+            expect(versions.at(-1)).toBe([...packets.keys()][0]!)
+            const preview = await reader.book.editorPage(second, versions.at(-1)!)
+            expect(preview.doc.serialize()).toEqual(blank)
+            await expect(preview.commit(viewed, [])).rejects.toThrow('Read-only')
+            loseRestore = true
+            const without = await reader.book.restorePage(second, viewed, preview.revision)
+            expect(loseRestore).toBe(false)
+            expect(reader.book.head(library)).toBe(without)
+            expect(await reader.book.pending()).toEqual([])
+            reader.book.close()
+            await web.pull()
+            const asset = join(folder, second, 'photo.png')
+            await resume(puts + 1, retry)
+            await wait(async () => !await Bun.file(asset).exists())
+            expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
+            expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
+            await stop()
+            await web.publish(await web.stageRestore(library, without, withPhoto, second))
+            await resume(puts + 1, retry)
+            await wait(async () => Buffer.from(await Bun.file(join(folder, second + '.rm')).bytes()).equals(drawn))
+            expect(await Bun.file(asset).bytes()).toEqual(image)
+            await stop()
+            // A photo already shared by both editors must not block later ink.
+            const pen = async (parent: string, x: number) => {
+                const ink = added + '/ink'
+                const bytes = (await web.read(parent, ink))!
+                const doc = RmDocument.parse(bytes)
+                draw(doc, x)
+                const changes = new Changes()
+                changes.put(ink, bytes, doc.serialize())
+                return changes
+            }
+            const base = web.head(library)!
+            await web.saveEdit(web.editorTip(), await pen(web.editorTip(), 10))
+            await web.publish(await web.stage(library, base, await pen(base, 20)))
+            expect(await web.syncEditor()).toEqual([])
+            const liveTip = web.head(library)!
+            const archive = crypto.randomUUID().replaceAll('-', '')
+            const originals = [(await web.read(written, added + '/ink'))!, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
+            const snapshots = originals.map(bytes => legacy.store.putSnapshot('user', document, second, bytes))
+            const old = legacy.store.mintApiKey('user', 'import')
+            const open = (keyForRelay: string) => Notebook.open({ key, library, relay: endpoint }, async () => keyForRelay, new MemoryStorage())
+            const wrong = await open(old.key)
+            await expect(wrong.pull()).rejects.toThrow('encrypted API key')
+            wrong.close()
+            const importer = await open(script)
+            await importer.pull()
+            let changeSource = true
+            const tokenForImport = async () => {
+                if (changeSource && importer.head(archive)) {
+                    changeSource = false
+                    legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
+                }
+                return old.key
+            }
+            const copyHistory = (relay = 'http://127.0.0.1:' + legacy.port) =>
+                importer.stageLegacyHistory(archive, document, second, { relay, token: tokenForImport })
+            await expect(copyHistory(endpoint + '/')).rejects.toThrow('separate source')
+            await expect(copyHistory()).rejects.toThrow('Missing image')
+            expect(importer.head(archive)).toBeUndefined()
+            legacy.store.putAsset('user', document, second, placement.filename, image)
+            await expect(copyHistory()).rejects.toThrow('Page history changed during import')
+            const partial = importer.head(archive)
+            const replaced = image.slice()
+            replaced[32] = replaced[32]! ^ 1
+            legacy.store.putAsset('user', document, second, placement.filename, replaced)
+            await expect(copyHistory()).rejects.toThrow('History point changed')
+            legacy.store.putAsset('user', document, second, placement.filename, image)
+            await copyHistory()
+            await importer.flushDraft(archive)
+            importer.close()
+            const restored = await recover(keyFile)
+            try {
+                expect(restored.tip).toBe(liveTip)
+                const merged = await restored.book.page(liveTip, added)
+                expect(merged.doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : []).sort())
+                    .toEqual([10, 20])
+                expect(await restored.book.read(liveTip, added + '/' + placement.filename)).toEqual(image)
+                expect(restored.book.forks()).toEqual([archive])
+                const copied = restored.book.head(restored.book.forks()[0]!)!
+                const history = restored.book.versions(copied, 'archive').reverse()
+                expect(history).toHaveLength(5)
+                expect(history[2]).toBe(partial)
+                expect(await restored.book.read(copied, 'archive/assets/' + placement.filename)).toEqual(image)
+                expect(await Promise.all(history.slice(1, 3).map(id => restored.book.read(id, 'archive/page')))).toEqual(originals)
+                await expect(restored.book.stageMerge(library, liveTip, copied))
+                    .rejects.toBe('Archived history cannot replace a live page')
+            } finally { restored.book.close() }
+            expect(unexpected).toBe(false)
+            cloud.store.revokeApiKey('user', id)
+            await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
+        } finally {
+            web.close()
+            proxy.stop(true)
+            cloud.stop()
+            cloud.store.close()
+            legacy.stop()
+            legacy.store.close()
+        }
+    } finally {
+        if (password === undefined) delete process.env.WEFT_PASSWORD
+        else process.env.WEFT_PASSWORD = password
+        if (child) await stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)
+
+const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID()) => doc.appendLine({
+    kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+    moveId: null, thicknessScale: 2, startingLength: 0,
+    points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
+}, { authorUuid })
+
+test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const { key } = cloud.store.mintApiKey('user', 'script', true)
+    const book = await Notebook.open(credential, async () => key, new MemoryStorage())
+    const file = 'page/ink'
+    const save = async (branch: string, parent: string, doc: RmDocument, action = Action.Edit, source = '') => {
+        const change = new Changes()
+        change.put(file, parent === 'new' ? undefined : await book.read(parent, file), doc.serialize())
+        const id = await book.stage(branch, parent, change, action, source)
+        await book.publish(id)
+        return id
+    }
+    const read = async (id: string) => RmDocument.parse((await book.read(id, file))!)
+    const positions = (doc: RmDocument) => doc.blocks.flatMap(b =>
+        b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : [])
+    try {
+        const blank = RmDocument.empty(crypto.randomUUID())
+        const root = await save(main, 'new', blank)
+        const web = await read(root), tablet = await read(root)
+        expect(draw(web, 10).itemId).toEqual(draw(tablet, 20).itemId)
+        const first = await save(draft, root, tablet, Action.Replica)
+        const current = await save(main, root, web)
+        const otherClient = await Notebook.open(credential, async () => key, new MemoryStorage())
+        try {
+            await otherClient.pull()
+            expect(await Promise.all([book.sync(main), otherClient.sync(main)])).toEqual([[], []])
+            expect(otherClient.head(main)).toBe(book.head(main))
+        } finally {
+            otherClient.close()
+        }
+        const both = book.head(main)!
+        expect(book.versions(both, 'page')).toEqual([both, current, root])
+        expect(positions(await read(both))).toEqual([10, 20])
+        const peerBranch = '03'.repeat(16)
+        const peerFork = await book.stage(peerBranch, both, new Changes(), Action.Fork)
+        await book.publish(peerFork)
+        // Native Undo can physically remove a block, without writing a tombstone.
+        const undo = await save(draft, first, blank)
+        const readFile = book.read.bind(book)
+        let parallel: Promise<string[]> | undefined
+        book.read = async (id, key) => {
+            book.read = readFile
+            parallel = book.sync(main)
+            await parallel
+            return readFile(id, key)
+        }
+        expect(await book.sync(main)).toEqual([])
+        expect(await parallel).toEqual([])
+        const joined = book.head(main)!
+        expect(positions(await read(joined))).toEqual([10])
+        expect(positions(await read(first))).toEqual([20])
+        expect(await book.stageMerge(main, joined, undo)).toBeUndefined()
+        // The same removal arrived explicitly from a third peer. The resulting
+        // file already matches, but the new branch still needs a merge receipt.
+        const peer = await read(both)
+        const ink = peer.blocks.find(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === 20)
+        if (ink?.type !== 'sceneLineItem') throw Error('Missing tablet line')
+        peer.tombstone(ink.itemId)
+        const peerTip = await save(peerBranch, peerFork, peer)
+        const other = await read(joined)
+        draw(other, 40)
+        const newer = await save(main, joined, other)
+        const duplicate = (await book.stageMerge(main, newer, peerTip))!
+        await book.publish(duplicate)
+        expect(await book.read(duplicate, file)).toEqual(await book.read(newer, file))
+        const detour = await save(draft, undo, web)
+        const back = await save(draft, detour, tablet, Action.Restore, first)
+        await expect(book.stageMerge(main, duplicate, back)).rejects.toBe('Overlapping edits')
+        await expect(book.stageRestore(main, duplicate, first, 'page')).rejects.toBeTruthy()
+        const restored = await book.stageRestore(main, duplicate, root, 'page')
+        await book.publish(restored)
+        expect(await book.read(restored, file)).toEqual(await book.read(root, file))
+        expect(book.versions(restored, 'page')[0]).toBe(restored)
+        draw(tablet, 30)
+        const late = await save(draft, back, tablet)
+        await expect(book.stageMerge(main, restored, late)).rejects.toBe('Draft predates a page restore')
+        const bypass = new Changes()
+        bypass.resolve(file, blank.serialize(), tablet.serialize())
+        await expect(book.stage(main, restored, bypass, Action.Merge, late)).rejects.toBe('Invalid encrypted object')
+        const separate = new Changes()
+        separate.put('other/ink', undefined, web.serialize())
+        await book.publish(await book.stage('04'.repeat(16), restored, separate, Action.Replica))
+        expect(await book.sync(main)).toEqual([late])
+        const head = book.head(main)!
+        expect(await book.read(head, 'other/ink')).toEqual(web.serialize())
+        expect(await book.read(head, file)).toEqual(blank.serialize())
+        expect(await book.sync(main)).toEqual([late])
+        expect(book.head(main)).toBe(head)
+        expect(await book.pending()).toEqual([])
+    } finally {
+        book.close()
+        cloud.stop()
+    }
+})
+
+test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
+    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test', true))
+    const { key, library, document } = profile.encrypted[0]!
+    const { key: script } = relay.store.mintApiKey('u', 'editor', true)
+    const token = async () => script
+    const tablet = await Notebook.open({ key, library, relay: origin }, token, new MemoryStorage())
+    const stop = new AbortController()
+    const open = (local = false) => Notebook.recover(keyFile, origin, token, disk, stop.signal, local ? 'local' : 'online')
+    try {
+        const seed = edit('', 'before')
+        seed.put('document', undefined, encode(document))
+        const root = await tablet.stage(library, 'new', seed)
+        await tablet.publish(root)
+        const cache = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
+        try {
+            const file = join(cache, 'key')
+            writeFileSync(file, keyFile, { mode: 0o600 })
+            const dir = join(cache, 'journal')
+            mkdirSync(dir)
+            const bridge = async (...args: string[]) => {
+                const bin = fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url))
+                const child = Bun.spawn([bin, ...args], { env: {
+                    WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: dir,
+                } })
+                const output = await new Response(child.stdout).text()
+                if (await child.exited) throw Error('Bridge failed')
+                return output.trim()
+            }
+            expect(JSON.parse(await bridge())).toEqual({ revision: root, files: ['document', 'page/text'] })
+            expect(await bridge(root)).toBe('')
+            await expect(bridge('ff'.repeat(32))).rejects.toThrow('Bridge failed')
+        } finally {
+            rmSync(cache, { recursive: true, force: true })
+        }
+        const { book: first } = await open(), { book: second } = await open(true)
+        const saved = await first.saveEdit(root, edit('before', 'local'))
+        await expect(second.saveEdit(root, edit('before', 'other tab'))).rejects.toThrow('Cannot advance')
+        first.close()
+        const changes = new Changes()
+        changes.put('other/ink', undefined, encode('concurrent'))
+        await tablet.publish(await tablet.stage(library, root, changes))
+        const { book } = await open(true)
+        expect(book.editorTip(library)).toBe(saved)
+        expect(book.head(library)).toBe(root)
+        expect(await book.syncEditor(library)).toEqual([])
+        const joined = book.editorTip(library)
+        expect(await book.read(joined, 'page/text')).toEqual(encode('local'))
+        expect(await book.read(joined, 'other/ink')).toEqual(encode('concurrent'))
+        expect(await book.pending()).toEqual([])
+        await second.pull()
+        const writer = relay.store.encrypted!.since('u', library, root)!.find(row => row.id === saved)!.branch
+        await expect(second.stageAdoption(writer, joined, book.head(library)!)).rejects.toThrow('Reopen this draft')
+        second.close()
+        book.close()
+        const { book: again } = await open()
+        await again.syncEditor(library)
+        expect(again.editorTip(library)).toBe(joined)
+        stop.abort()
+        await expect(again.saveEdit(joined, edit('local', 'late'))).rejects.toThrow()
+        again.close()
+    } finally {
+        tablet.close()
+        relay.stop()
+    }
+})
+
+test('offline text writers keep distinct authors and preserve the native ink', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const { key } = relay.store.mintApiKey('u', 'text', true)
+    const disk = new MemoryStorage(), otherDisk = new MemoryStorage()
+    const open = (storage = new MemoryStorage()) => Notebook.open(credential, async () => key, storage)
+    const a = await open(disk), b = await open(otherDisk)
+    try {
+        const page = crypto.randomUUID(), live = credential.library
+        const seed = new Changes()
+        const other = { id: crypto.randomUUID(), idx: { value: 'bb' } }
+        const content = { fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'aa' } }, other] } }
+        seed.put('content', undefined, encode(JSON.stringify(content)))
+        const ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+        seed.put(page + '/ink', undefined, ink)
+        const root = await a.stage(live, 'new', seed)
+        await a.publish(root)
+        await b.pull()
+        const before = await a.text(root, page)
+        await expect(a.saveText(root, page, '\ud800')).rejects.toThrow()
+        await expect(a.saveOps(root, page, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: '\ud800' }] }])).rejects.toThrow()
+        await expect(a.saveText(root, crypto.randomUUID(), 'gone')).rejects.toThrow()
+        const override = new Changes()
+        override.put('content', encode(JSON.stringify(content)), undefined)
+        const rename = new Changes()
+        rename.put('metadata', undefined, encode('new name'))
+        const draft = await a.stage('ab'.repeat(16), root, rename, Action.Fork)
+        await a.publish(draft)
+        await expect(a.stage(live, root, override, Action.Merge, draft)).rejects.toBe('A merge cannot replace the catalogue')
+        const textSession = OfflineSession.fromJournal('test', page, await a.editorPage(page), {
+            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
+        })
+        const typedFirst = textSession.applyStableLocalBatch(stage => stage({
+            type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α' }],
+        }))
+        const next = textSession.apply([], () => expect(textSession.document.rootTextBlock).toBeTruthy())
+        await Promise.all([typedFirst, next, textSession.disposeAndDrainLocalWrites()])
+        const x = textSession.localRevision!
+        expect(a.editorTip()).toBe(x)
+        await expect(textSession.applyStableLocalBatch(() => {})).rejects.toThrow('Page closed')
+        const column = await b.editorPage(page)
+        const reader = await open(otherDisk)
+        await reader.editorPage(page)
+        await a.syncEditor(live)
+        const peer = a.head(live)!
+        // The first keystroke finishes while the other browser's new live
+        // revision is between validation and its durable local commit.
+        const persist = otherDisk.commitSave.bind(otherDisk)
+        let typing!: ReturnType<typeof column.commit>
+        otherDisk.commitSave = save => {
+            if (save.checkpoint[1][0].endsWith(peer)) typing = column.commit(root, [
+                { type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'β' }] },
+            ])
+            return persist(save)
+        }
+        expect(await b.exchangeEditor()).toEqual([])
+        otherDisk.commitSave = persist
+        const y = (await typing).revision
+        expect(b.editorTip()).toBe(y)
+        await reader.pull()
+        expect(reader.editorUpdate()).toBe(peer)
+        await expect(reader.saveText(root, page, 'stale')).rejects.toThrow('Page changed')
+        await expect(reader.adoptEditor(root, peer)).rejects.toThrow('other tab')
+        expect(reader.editorTip()).toBe(root)
+        await expect(b.adoptEditor(root, peer)).rejects.toThrow('Page changed')
+        await expect(b.saveText(root, page, 'stale')).rejects.toBeTruthy()
+        expect(await b.syncEditor(live)).toEqual([])
+        const tip = b.head(live)!
+        await reader.syncEditor()
+        expect(reader.editorTip()).toBe(b.editorTip())
+        expect(reader.editorAuthor).toBe(b.editorAuthor)
+        expect([before + 'αβ', before + 'βα']).toContain(await b.text(tip, page))
+        expect(await a.text(x, page)).toBe(before + 'α')
+        expect(await b.text(y, page)).toBe(before + 'β')
+        const lines = (data: Uint8Array) => RmDocument.parse(data).blocks.filter(b => b.type === 'sceneLineItem')
+        expect(lines(ink).length).toBeGreaterThan(0)
+        expect(lines((await b.read(tip, page + '/ink'))!)).toEqual(lines(ink))
+        await a.syncEditor()
+        const shape = {
+            shapeId: 'shape:label', kind: 'text' as const, props: { text: 'I' }, x: 10, y: 20, rotation: 0,
+            renderRevision: 'I', version: { ts: 1, actor: 'a' },
+        }
+        const points = polylineToPoints([{ x: 10, y: 20 }, { x: 10, y: 40 }], { width: 40 })
+        const label = { type: 'upsert-shape' as const, shape, parts: [{ partKey: 'glyph:0', strokes: [{ points, color: 'black' }] }] }
+        const invalid = new Changes()
+        invalid.put(page + '/overlay', undefined, encode('{"shapes":[],"tombstones":[]}'))
+        const bad = await a.saveDraft(crypto.randomUUID().replaceAll('-', ''), tip, invalid)
+        await expect(a.page(bad, page)).rejects.toThrow('Invalid page overlay')
+        await expect(a.saveOps(a.editorTip(), page, [{ ...label, shape: { ...shape, props: undefined } }])).rejects.toThrow('Invalid page overlay')
+        const otherLabel = { ...label, shape: { ...shape, shapeId: 'shape:other', version: { ts: 1, actor: 'b' } } }
+        const second = await b.saveOps(b.editorTip(), page, [otherLabel])
+        const journal = await a.editorPage(page)
+        const commit = journal.commit
+        journal.commit = async () => { throw Error('Storage full') }
+        const options = {
+            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
+            imagePublicationScope: () => { throw Error('Unexpected plaintext storage') },
+        }
+        const session = OfflineSession.fromJournal('test', page, journal, options)
+        expect(session.imagePlacementAuthority).toBeNull()
+        const withExtra = { ...label, shape: { ...shape, props: { text: 'I', unused: undefined } } }
+        await expect(session.apply([withExtra])).rejects.toThrow('Storage full')
+        expect(a.editorTip()).toBe(journal.revision)
+        expect(session.pendingCount).toBe(1)
+        journal.commit = commit
+        await session.savePending()
+        await session.reconcile()
+        expect(session.pendingCount).toBe(0)
+        const drawn = a.editorTip()
+        expect(session.document.serialize()).toEqual(await a.read(drawn, page + '/ink'))
+        expect(session.currentOverlay).toStrictEqual((await a.page(drawn, page)).overlay)
+        expect(await a.saveOps(drawn, page, [label])).toBe(drawn)
+        await expect(a.saveOps(tip, page, [label])).rejects.toThrow()
+        const typed = await a.saveText(drawn, page, before + 'γ')
+        await expect(session.apply([label])).rejects.toThrow('Page changed')
+        expect(a.editorTip()).toBe(typed)
+        await session.disposeAndDrainLocalWrites()
+        expect(await a.read(typed, page + '/overlay')).toEqual(await a.read(drawn, page + '/overlay'))
+        // A second projection of the same shape would leave unowned native ink.
+        const collision = new Changes()
+        const fork = (await b.page(second, page)).overlay
+        fork.shapes[0]!.shapeId = shape.shapeId
+        collision.put(page + '/overlay', undefined, encode(JSON.stringify(fork)))
+        collision.put(page + '/ink', await b.read(tip, page + '/ink'), await b.read(second, page + '/ink'))
+        const stale = await a.stage('da'.repeat(16), tip, collision, Action.Fork)
+        await a.publish(stale)
+        // A native stroke reaches the relay while both browsers are offline.
+        const pen = RmDocument.parse((await a.read(tip, page + '/ink'))!)
+        draw(pen, 75)
+        const stroke = new Changes()
+        stroke.put(page + '/ink', await a.read(tip, page + '/ink'), pen.serialize())
+        await a.publish(await a.stage(live, tip, stroke))
+        expect(await a.syncEditor()).toEqual([])
+        await expect(a.stageMerge(live, a.head(live)!, stale)).rejects.toThrow('Conflicting shape projections')
+        expect(await b.syncEditor()).toEqual([])
+        const { doc, overlay } = await b.page(b.editorTip(), page)
+        expect(overlay.shapes[0]?.props).toEqual({ text: 'I' })
+        expect(auditOverlay(doc, overlay)).toEqual([])
+        expect(overlay.shapes.map(s => s.shapeId).sort()).toEqual(['shape:label', 'shape:other'])
+        expect(lines(doc.serialize())).toHaveLength(lines(ink).length + 3)
+        expect((await b.page(second, page)).overlay.shapes).toHaveLength(1)
+        await reader.exchangeEditor()
+        expect(reader.editorUpdate()).toBe(b.head(live))
+        await reader.syncEditor()
+        expect(reader.editorTip()).toBe(b.editorTip())
+        reader.close()
+        const history = await a.editorHistory(page)
+        const cleared = await b.saveOps(b.editorTip(), page, [{ type: 'remove-shape', shapeId: shape.shapeId, version: { ts: 2, actor: 'b' } }])
+        expect((await b.page(cleared, page)).overlay.shapes.map(s => s.shapeId)).toEqual(['shape:other'])
+        expect((await b.page(drawn, page)).overlay.shapes).toEqual([overlay.shapes[0]!])
+        expect(await b.syncEditor()).toEqual([])
+        await expect(a.restorePage(page, history.parent, root)).rejects.toThrow()
+        expect(await a.pending()).toEqual([bad])
+        expect(await a.syncEditor()).toEqual([])
+        const reopened = await a.page(a.editorTip(), page)
+        expect(auditOverlay(reopened.doc, reopened.overlay)).toEqual([])
+        const visible = (data: Uint8Array) => lines(data).filter(line => line.line)
+        expect(visible(reopened.doc.serialize())).toHaveLength(visible(ink).length + 2)
+        const tab = await open(disk)
+        const preview = await tab.editorHistory(page)
+        const offline = await a.saveText(a.editorTip(), page, before + 'α offline')
+        await expect(tab.restorePage(page, preview.parent, root)).rejects.toThrow('Sync your changes')
+        tab.close()
+        const removed = new Changes()
+        removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))
+        const gesture = await a.editorPage(page)
+        const retired = await b.stage(live, b.head(live)!, removed)
+        await b.publish(retired)
+        await expect(b.saveText(b.editorTip(), page, 'hidden')).rejects.toThrow('Page was retired')
+        expect(await a.syncEditor()).toEqual([offline])
+        await expect(a.stage(live, retired, new Changes(), Action.Merge, offline))
+            .rejects.toBe('Concurrent page retirement')
+        await expect(a.editorHistory(page)).rejects.toThrow('no longer')
+        expect(a.head(live)).toBe(retired)
+        expect(await a.text(offline, page)).toBe(before + 'α offline')
+        const kept = await gesture.commit(offline, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'λ' }] }])
+        expect(await a.syncEditor()).toEqual([kept.revision])
+        expect(await a.text(kept.revision, page)).toContain('λ')
+        expect(await a.pages(a.head(live)!)).toEqual([other.id])
+    } finally {
+        a.close()
+        b.close()
+        relay.stop()
+    }
+})

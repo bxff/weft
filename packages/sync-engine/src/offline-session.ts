@@ -6,8 +6,9 @@
 
 import { decodePublicationBytes, encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
 import { assertNoOpaqueRootText, RmDocument, RootTextWireConflict, type CrdtId } from '@weft/rm-format'
-import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
-import { diffPage, snapshotKnownState } from './differ'
+import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, hasLayer, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
+import { diffPage } from './differ'
+import { collectItemRefs } from './refs'
 import {
     applyInkDeltas,
     compareVersion,
@@ -22,7 +23,7 @@ import {
     type TombstoneOp,
 } from './ops'
 import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot, encodeSnapshotBatch } from './snapshot'
-import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
+import { applyMoveRewrites, auditOverlay } from './reconciler'
 import { isImagePublicationAuthority, decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent, ImagePublicationRefused, holdImage, type HeldImage } from './image-publication'
 import { sameBytes, type KeyValueStorage, type StoragePair } from './storage'
 import type { ObservedCheckpoint, ObserveOperationAuthority, OpRecord, PageEvent, Transport } from './transport'
@@ -219,6 +220,13 @@ export type SyncStatus =
     | { state: 'held'; ops: number; detail?: string }
     | { state: 'error'; detail: string }
 
+type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
+
+export interface PageJournal extends PageView {
+    authorUuid: string
+    commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & { imageMoves?: Map<ImageMoveOp, ItemRef> }>
+}
+
 export interface OfflineSessionOptions extends ApplyOptions {
     clientId: string
     onPatch: (patch: ViewPatch) => void
@@ -344,13 +352,41 @@ export class OfflineSession {
     private cachePrimary = true
 
     private constructor(
-        private readonly storage: KeyValueStorage,
-        private readonly transport: Transport,
+        private readonly replica: { storage: KeyValueStorage; transport: Transport } | null,
         readonly docId: string,
         readonly pageId: string,
         private readonly opts: OfflineSessionOptions,
     ) {
         this.scopedTextOwner = opts.guardedSaves ? null : opts.snapshotRecoveryScope?.() ?? null
+    }
+
+    private get storage() {
+        if (!this.replica) throw Error('This page stores its own revisions')
+        return this.replica.storage
+    }
+
+    private get transport() {
+        if (!this.replica) throw Error('This page syncs with its notebook')
+        return this.replica.transport
+    }
+
+    /** A locally committed editor revision can still be waiting for sync. */
+    get localRevision() { return this.journal ? this.baseRevision : undefined }
+
+    private journal?: PageJournal
+    private committedMoves: Map<ImageMoveOp, ItemRef> | undefined
+
+    // The notebook owns persistence and sync. Use the same editor queue and
+    // native text planner without opening a second page cache or connection.
+    static fromJournal(docId: string, pageId: string, journal: PageJournal,
+        { clientId, onPatch }: Pick<OfflineSessionOptions, 'clientId' | 'onPatch'>) {
+        const session = new OfflineSession(null, docId, pageId, { clientId, onPatch, authorUuid: journal.authorUuid })
+        session.journal = journal
+        session.baseDoc = journal.doc
+        session.baseRevision = journal.revision
+        session.overlay = journal.overlay
+        session.bootstrapped = true
+        return session
     }
 
     private key(suffix: string): string {
@@ -364,7 +400,7 @@ export class OfflineSession {
         pageId: string,
         opts: OfflineSessionOptions,
     ): Promise<OfflineSession> {
-        const session = new OfflineSession(storage, transport, docId, pageId, opts)
+        const session = new OfflineSession({ storage, transport }, docId, pageId, opts)
         session.cachePrimary = opts.cachePrimary ?? true
         session.freshBootstrapRequired = opts.requireFreshBootstrap === true
         await session.load()
@@ -428,6 +464,7 @@ export class OfflineSession {
     }
 
     private eligibleExactCheckpoint(): ScopedExactCheckpoint | undefined {
+        if (this.journal) return
         const proof = this.currentExactCheckpoint()
         return !this.opts.guardedSaves && !this.disposed && !this.pendingOps.length && !this.publication &&
             !!this.storage.setStrict && !!this.storage.commitSave && !!this.transport.publishBrowserSave &&
@@ -560,12 +597,9 @@ export class OfflineSession {
                     await hold(key, record, true)
                     return false
                 }
-                if (image.layer) {
-                    const id = layerRefToId(this.baseDoc, image.layer)
-                    if (!id || !this.baseDoc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)) {
-                        await hold(key, record, true)
-                        return false
-                    }
+                if (image.layer && !hasLayer(this.baseDoc, image.layer)) {
+                    await hold(key, record, true)
+                    return false
                 }
                 const photo = await this.photoStorage.get(this.photoKey(key))
                 if (!ready()) return false
@@ -848,6 +882,7 @@ export class OfflineSession {
 
     /** Keep queue mutations ordered while a transfer waits for storage commit. */
     private writePending<T>(fn: () => Promise<T>): Promise<T> {
+        if (this.journal && this.disposed) return Promise.reject(Error('Page closed'))
         const write = this.pendingWrites.then(fn)
         this.pendingWrites = write.then(() => {}, () => {})
         return write
@@ -1105,6 +1140,7 @@ export class OfflineSession {
     imageMoveTarget(op: ImageMoveOp): ItemRef | undefined {
         const { doc } = this.buildView()
         if (this.viewIncr?.doc === doc) return this.viewIncr.imageMoves?.get(op)
+        return this.committedMoves?.get(op)
     }
 
     get currentOverlay(): OverlayDocument {
@@ -1260,13 +1296,46 @@ export class OfflineSession {
             ? scope : undefined
     }
 
+    // A photo and its placement commit together. Keep the bytes out of
+    // the ordinary operation queue, including when storage is full.
+    insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {
+        return this.writePending(async () => {
+            if (!this.journal || this.pendingOps.length) throw Error('Save pending edits before adding a photo')
+            await this.commitJournal([op], bytes)
+        })
+    }
+
+    private async commitJournal(ops: LocalOp[], photo?: Uint8Array) {
+        this.installJournal(await this.journal!.commit(this.baseRevision, ops, photo))
+    }
+
+    refreshJournal(parent: string, view: PageView) {
+        if (!this.journal || this.disposed || this.localEdit || this.pendingCount || this.baseRevision !== parent) {
+            throw Error('Page changed during refresh')
+        }
+        this.installJournal(view)
+        this.opts.onPatch({ type: 'document-replaced' })
+    }
+
+    private installJournal(view: PageView & { imageMoves?: Map<ImageMoveOp, ItemRef> }) {
+        this.baseRevision = view.revision
+        this.baseDoc = view.doc
+        this.overlay = view.overlay
+        this.committedMoves = view.imageMoves
+        this.pendingOps = []
+        this.pendingVersion++
+        this.viewIncr = null
+    }
+
     /** Reconcile must not publish the in-memory queue until its local write
      *  commits. A failed write leaves the edits for an explicit save retry or
      *  a later apply, both of which persist the entire queue. */
     private async commitPendingEdits(): Promise<void> {
         this.assertOrdinarySnapshotWritable()
         this.pendingLocallyCommitted = false
-        await this.persistPending()
+        if (this.journal) {
+            if (this.pendingOps.length) await this.commitJournal(this.pendingOps)
+        } else await this.persistPending()
         this.pendingLocallyCommitted = true
     }
 
@@ -1381,7 +1450,8 @@ export class OfflineSession {
         }
     }
 
-    private validateRootTextCreation(op: LocalOp): void {
+    private validateLocalOp(op: LocalOp): void {
+        if (this.journal && op.type === 'insert-image') throw Error('An image requires its file')
         if (op.type === 'edit-root-text' && op.create && !this.baseDoc.rootTextBlock) {
             assertNoOpaqueRootText(this.baseDoc)
         }
@@ -1404,7 +1474,7 @@ export class OfflineSession {
         try {
             await this.writePending(async () => {
                 this.assertOrdinarySnapshotWritable()
-                for (const op of captured) this.validateRootTextCreation(op)
+                for (const op of captured) this.validateLocalOp(op)
                 beforeEnqueue?.()
                 if (this.canStageExactLayer && captured.length && captured.every(op => op.type === 'create-layer')) {
                     const proof = this.currentExactCheckpoint()!
@@ -1444,7 +1514,7 @@ export class OfflineSession {
                     fenced.add(basis)
                     next[index] = { ...op, expectedTextBasis: nativeTextPlanBasis(basis.document) }
                 }
-                if (next.some(op => op.type === 'edit-root-text' && op.expectedTextBasis !== undefined)) {
+                if (!this.journal && next.some(op => op.type === 'edit-root-text' && op.expectedTextBasis !== undefined)) {
                     // A failed write must not leave a partially enqueued rich
                     // plan in memory for the next commit to enqueue again.
                     const pending = [...this.pendingOps, ...next]
@@ -1465,7 +1535,7 @@ export class OfflineSession {
         } finally {
             for (const op of captured) if (op.type === 'edit-root-text') this.releaseCapturedRootText(op)
         }
-        if (this.disposed) return
+        if (this.disposed || this.journal) return
         this.status({ state: 'pending', ops: this.pendingOps.length })
         if (this.localPublishTimer) clearTimeout(this.localPublishTimer)
         if (publishDelayMs > 0) {
@@ -1524,8 +1594,8 @@ export class OfflineSession {
      * view, but the local edit never waits for the relay. */
     async applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T,
         nativeText?: { renderedBasis: string; exactBasis?: object }): Promise<T> {
-        const previous = this.localEdit ?? this.pendingWrites
-        const work = previous.catch(() => {}).then(() => this.writePending(async () => {
+        // Reserve the same queue slot as apply() before another edit or close.
+        const work = this.writePending(async () => {
             this.assertOrdinarySnapshotWritable()
             const start = this.pendingOps.length
             const wasCommitted = this.pendingLocallyCommitted
@@ -1535,7 +1605,7 @@ export class OfflineSession {
             const mayStageTyped = !!exactBasis && this.exactTypedSaveBasis === exactBasis
             try {
                 const result = plan((op) => {
-                    this.validateRootTextCreation(op)
+                    this.validateLocalOp(op)
                     if (op.type === 'edit-root-text' && !op.textIntentId &&
                         (this.currentScopedTextOwner() || this.publication?.scopedLayers ||
                             (this.ordinarySnapshotOffered && this.opts.ordinarySnapshotScope?.()))) {
@@ -1573,13 +1643,13 @@ export class OfflineSession {
                 this.pendingLocallyCommitted = wasCommitted
                 throw error
             }
-        }))
+        })
         const gate = work.finally(() => {
             if (this.localEdit === gate) this.localEdit = null
         })
         this.localEdit = gate
         const { result, changed } = await gate
-        if (changed && !this.disposed) {
+        if (changed && !this.disposed && !this.journal) {
             this.status({ state: 'pending', ops: this.pendingOps.length })
             void this.reconcile()
         }
@@ -1588,7 +1658,7 @@ export class OfflineSession {
 
     /** Push local edits and pull peer changes, serialized for this page. */
     reconcile(): Promise<void> {
-        if (this.disposed) return Promise.resolve()
+        if (this.disposed || this.journal) return Promise.resolve()
         if (this.localEdit) {
             return this.localEdit.catch(() => {}).then(() => this.reconcile())
         }
@@ -2754,7 +2824,7 @@ export class OfflineSession {
             // this checkpoint. Compare ink after the tail has established ownership.
             const priorInk = replace && !publishReplacement && !canonicalGuarded &&
                 batch.some(op => op.op === 'add' || op.op === 'tombstone')
-                ? snapshotKnownState(this.baseDoc) : null
+                ? collectItemRefs(this.baseDoc) : null
             if (records.length) {
                 this.applyOpBatch(batch, carryErases, collectReplacement, notifyPatch, notifyBatch)
                 this.opCursor = records[records.length - 1]!.seq
@@ -2879,7 +2949,7 @@ export class OfflineSession {
         return earlyTail ? { scope: readScope } : skipTail ? 'live' : false
     }
 
-    /** Apply a decoded op batch: ink via the proven differ/reconcile path
+    /** Apply a decoded op batch: ink via the differ and overlay audit
      *  (foreign-only patches, overlay repair/detach), overlay via the wall-clock
      *  LWW register (mergeOverlayOp, D7). A patch is emitted only when the merge
      *  actually changed the live overlay — a STALE op (lower version) or our own
@@ -2947,7 +3017,7 @@ export class OfflineSession {
 
     /** Diff a fresh remote doc against our base; ADOPT it; then emit patches. */
     private integrateRemote(remote: RmDocument, emit: (patch: ViewPatch) => void): void {
-        const known = snapshotKnownState(this.baseDoc)
+        const known = collectItemRefs(this.baseDoc)
         // device MOVES (tombstone + re-add with moveId) first: rewrite the
         // overlay refs to the successors so the diff below never classifies
         // a move as an erase (text truncation, spurious detach)
@@ -2966,18 +3036,6 @@ export class OfflineSession {
         if (diff.foreignAdds.length > 0) emit({ type: 'ink-added', items: diff.foreignAdds })
         if (diff.foreignDeletes.length > 0) {
             emit({ type: 'ink-removed', items: diff.foreignDeletes })
-        }
-        for (const decision of reconcilePolicy(diff, this.overlay)) {
-            if (decision.type === 'repair') {
-                emit({ type: 'shape-edited', shapeId: decision.shapeId, edit: decision.edit })
-            } else if (decision.type === 'remove') {
-                this.overlay.shapes = this.overlay.shapes.filter((s) => s.shapeId !== decision.shapeId)
-                emit({ type: 'shape-removed', shapeId: decision.shapeId })
-            } else {
-                const shape = this.overlay.shapes.find((s) => s.shapeId === decision.shapeId)
-                if (shape) shape.state = 'detached'
-                emit({ type: 'shape-detached', shapeId: decision.shapeId })
-            }
         }
         this.runAudit(emit, { reconciledMoves: rewrites })
     }

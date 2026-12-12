@@ -25,13 +25,14 @@ import {
   type StoredFailureReport,
 } from "./store";
 import {
+  apiKeyOf,
   authenticate,
   isRecentClerkSession,
   selfHostEnabled,
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
+import { MAX_TEXT_UNITS, PageTextError, decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { SourceProofBusy } from "./source-pressure";
 import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
@@ -44,7 +45,6 @@ import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, t
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
-import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -81,7 +81,7 @@ function stockAssetDigests(header: string | null): Map<string, string> | undefin
 
 /** Per-connection WebSocket state: user plus whichever long-lived credential
  *  (if any) authenticated the socket, so a revoke can find and close it and
- *  its last_used stays fresh. Browser (session/ticket) sockets carry neither. */
+ *  its last_used stays fresh. Session sockets carry neither. */
 type WSData = {
   userId: string;
   deviceToken: string | null;
@@ -210,7 +210,7 @@ const notebookPage = /^\/app\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/?$/;
 const prerenderedPage = /^\/(?:docs(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
 const acceptsHtml = /^(?:[^,]*,)*\s*text\/html\s*(?=[;,]|$)(?![^,]*;\s*q\s*=\s*0(?:\.0*)?\s*(?:[;,]|$))[^,]*(?:,.*)?$/i;
 
-async function serveStatic(dir: string, pathname: string, req: Request): Promise<Response> {
+async function serveStatic(dir: string, pathname: string, req: Request, encryptedOnly = false): Promise<Response> {
   const rel = pathname === "/" ? "/index.html" : pathname;
   if (rel.includes("..")) return new Response("bad path", { status: 400 });
   let path = dir + rel;
@@ -248,6 +248,11 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   const assetHeaders = rel.startsWith("/_app/immutable/")
     ? { ...headers, "cache-control": "public, max-age=31536000, immutable" }
     : headers;
+  // Route links through the relay too, including links in prerendered docs.
+  if (encryptedOnly && file.type.startsWith("text/html")) {
+    const html = (await file.text()).replace(/<body\b/, "<body data-encrypted-only data-sveltekit-reload");
+    return new Response(html, { headers: { ...headers, "cache-control": "no-store" } });
+  }
   const encodings = acceptedEncodings(req, ["br", "gzip", "identity"]);
   if (encodings[0] === "gzip" && encodings[1] === "br") {
     const offered = acceptedEncodings(req);
@@ -274,6 +279,7 @@ type CloudOptions = {
   testClerkJwtKey?: string;
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
+  encryptedSync?: boolean | "only";
   experimentalNativeBranch?: boolean;
   nativeTextConvergence?: boolean;
 };
@@ -325,7 +331,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
   const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-  const store = new CloudStore(dbPath, { nativeTextConvergence });
+  const mode = opts.encryptedSync ?? process.env.WEFT_ENCRYPTED_SYNC;
+  const preview = mode === true || mode === "1";
+  const store = new CloudStore(dbPath, {
+    nativeTextConvergence, encrypted: mode === "only" ? "only" : preview, allowEncryptedOnly: selfHostEnabled(),
+  });
+  const only = store.encrypted?.only;
+  const encrypted = only || preview;
   store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
   if (process.env.CLERK_SECRET_KEY || CAPACITY_BYTES > 0 || process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.trim() ||
       process.env.WEFT_RETENTION_CAPSULE_DIR) {
@@ -390,7 +402,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // on a WS upgrade, so rather than put the session JWT in ?token= (recoverable
   // from proxy/CDN logs), the browser POSTs /api/ws-ticket for an opaque nonce
   // and connects with ?ticket=. Nonces are consumed on use and expire fast.
-  const wsTickets = new Map<string, { userId: string; expires: number }>();
+  const wsTickets = new Map<string, WSData & { expires: number }>();
   const WS_TICKET_TTL_MS = 30_000;
   // userId -> device -> last time that device's sync loop fetched exclusions.
   // In-memory: a restart reads as "no heartbeat yet" (web treats as unknown,
@@ -401,10 +413,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
    *  (never stored raw). Null when the header is absent. */
   const deviceKeyOf = (req: Request): string | null => {
     const t = req.headers.get("x-device-token");
-    if (!t) return null;
-    const h = new Bun.CryptoHasher("sha256");
-    h.update(t);
-    return h.digest("hex");
+    return t ? hash(t) : null;
   };
 
   const emit = (userId: string, event: object) => {
@@ -418,6 +427,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   // Close every live socket of `userId` whose auth identity matches `pred`:
   // drops a revoked device token / API key's stream now, not on the next tick.
   const closeSockets = (userId: string, pred: (d: WSData) => boolean) => {
+    for (const [ticket, data] of wsTickets) {
+      if (data.userId === userId && pred(data)) wsTickets.delete(ticket);
+    }
     const set = sockets.get(userId);
     if (!set) return;
     for (const ws of [...set]) if (pred(ws.data)) ws.close();
@@ -428,18 +440,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     closeSockets(user, () => true);
     for (const source of sourceStreams.get(user) ?? []) source.destroy();
     syncHeartbeats.delete(user);
-    for (const [ticket, identity] of wsTickets) if (identity.userId === user) wsTickets.delete(ticket);
     for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
-  };
-
-  // The API key on a request, mirroring authenticate(): x-api-key header or a
-  // `Bearer chk_...`. Tags an api-key WS so revoke can find it.
-  const apiKeyOf = (req: Request): string | null => {
-    const headerKey = req.headers.get("x-api-key");
-    if (headerKey) return headerKey;
-    const authz = req.headers.get("authorization");
-    const bearer = authz?.startsWith("Bearer ") ? authz.slice(7) : null;
-    return bearer?.startsWith("chk_") ? bearer : null;
   };
 
   const json = (
@@ -812,7 +813,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         // sign with the dedicated JWT secret, never the password
         return json({
           token: await signSelfHostToken(jwtSigningSecret(store)),
-        });
+        }, 200, { "cache-control": "no-store" });
+      }
+
+      if (only) {
+        if (path === "/" || /^\/(?:library|install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
+          return new Response(null, { status: 302, headers: { location: "/settings/keys" } });
+        }
+        if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
+            !(req.method === "POST" && (path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&
+            !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices")) &&
+            !(req.method === "DELETE" && /^\/api\/(keys|devices)\/[a-zA-Z0-9-]+$/.test(path))) {
+          return json({ error: "encrypted notebooks only" }, 404);
+        }
       }
 
       // Optional legacy invite-link sign-up. The join page can POST
@@ -898,7 +911,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const ticket = new URL(inv.url).searchParams.get("ticket") ?? "";
         return json({
           url: `${portalUrl}/sign-up?__clerk_ticket=${encodeURIComponent(ticket)}`,
-        });
+        }, 200, { "cache-control": "no-store" });
       }
 
       // Static SPA (single-origin / e2e): anything not under /api or /ws,
@@ -910,7 +923,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         !path.startsWith("/api/") &&
         path !== "/ws"
       ) {
-        return serveStatic(staticDir, path, req);
+        return serveStatic(staticDir, path, req, only);
       }
 
       const deleteAccount = path === "/api/account" && req.method === "DELETE";
@@ -972,12 +985,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // session JWT in the URL. Resolve it here (authenticate() only knows
       // headers/JWTs). Consume the nonce unconditionally — even an expired one
       // is spent, so a leaked ticket is never reusable.
+      let ticketIdentity: WSData | undefined;
       if (!auth && path === "/ws") {
         const ticket = url.searchParams.get("ticket");
         if (ticket) {
           const t = wsTickets.get(ticket);
           wsTickets.delete(ticket);
           if (t && t.expires > Date.now()) {
+            ticketIdentity = t;
             auth = { userId: t.userId, via: "ticket" };
           }
         }
@@ -1002,7 +1017,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // a stalled loop (the 53-min WS-alive-but-dead incident) still goes
       // stale — WS liveness never touches this.
       let touchDevice: (() => void) | undefined;
-      if (auth.via === "device") {
+      if (auth.via === "device" && !path.startsWith("/api/encrypted/")) {
         const k = deviceKeyOf(req);
         if (k) {
           let m = syncHeartbeats.get(user);
@@ -1019,6 +1034,44 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (path.startsWith("/api/encrypted/")) {
+        const revisions = store.encrypted;
+        const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
+        if (!encrypted || !revisions || !match) return json({ error: "not found" }, 404);
+        const library = match[1]!, id = match[2];
+        const headers = { ...CORS, "cache-control": "private, no-store" };
+        if (req.method === "GET" && !id) {
+          const rows = revisions.since(user, library, url.searchParams.get("after"), Number(url.searchParams.get("inline")));
+          return rows ? json(rows, 200, headers) : json({ error: "Unknown revision" }, 409, headers);
+        }
+        if (req.method === "GET" && id) {
+          const row = revisions.read(user, library, id);
+          return row ? new Response(Buffer.from(row.bytes), { headers: { ...headers, "content-type": "application/octet-stream" } })
+            : json({ error: "not found" }, 404, headers);
+        }
+        if (req.method !== "PUT" || !id) return json({ error: "method not allowed" }, 405);
+        const branch = url.searchParams.get("branch");
+        const parent = req.headers.get("x-base-revision");
+        if (!branch || !/^[a-f0-9]{32}$/.test(branch) || !parent ||
+            (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent))) {
+          return json({ error: "Invalid branch or parent" }, 400);
+        }
+        const body = await readBytes(req, MAX_RM, touchDevice);
+        if ("error" in body) return body.error;
+        if (store.isAccountFenced(user)) return accountClosed();
+        const { bytes } = body;
+        if (bytes.length < 41 || bytes[0] !== 1 || hash(bytes) !== id) {
+          return json({ error: "Invalid encrypted revision" }, 400);
+        }
+        if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
+            (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user)) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        const result = revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
+        if (result instanceof Response) return result;
+        return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
+      }
 
       const freeWindow = syncWindow.free(user);
       const retentionHeaders = { "cache-control": "private, no-store", vary: "Authorization, X-Device-Token" };
@@ -1237,33 +1290,25 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         });
       }
 
-      // #70: mint a single-use WS auth ticket. Any authenticated caller can mint
-      // one for THEMSELVES; the browser uses it to open /ws?ticket= without ever
-      // putting its session JWT in a URL. Lazy-sweep expired nonces on mint.
-      if (path === "/api/ws-ticket" && req.method === "POST") {
+      // Tickets keep the issuing credential so revocation reaches both
+      // outstanding tickets and the connections opened with them.
+      if (path === "/ws" || (path === "/api/ws-ticket" && req.method === "POST")) {
+        const data = ticketIdentity ?? {
+          userId: user,
+          deviceToken: auth.via === "device" ? req.headers.get("x-device-token") : null,
+          apiKey: auth.via === "apikey" ? apiKeyOf(req) : null,
+        };
+        if (path === "/ws") {
+          if (srv.upgrade(req, { data })) return undefined as never;
+          return new Response("upgrade failed", { status: 400 });
+        }
+        const now = Date.now();
         if (wsTickets.size > 10_000) {
-          const now = Date.now();
           for (const [k, v] of wsTickets) if (v.expires <= now) wsTickets.delete(k);
         }
         const ticket = crypto.randomUUID();
-        wsTickets.set(ticket, {
-          userId: user,
-          expires: Date.now() + WS_TICKET_TTL_MS,
-        });
-        return json({ ticket });
-      }
-
-      if (path === "/ws") {
-        // Tag the socket with whichever long-lived credential authenticated it
-        // (if any) so its last_used stays fresh while held open (#52/#66) and a
-        // revoke can find + close it (#65). Browser (session/ticket) sockets
-        // carry neither.
-        const deviceToken =
-          auth.via === "device" ? req.headers.get("x-device-token") : null;
-        const apiKey = auth.via === "apikey" ? apiKeyOf(req) : null;
-        if (srv.upgrade(req, { data: { userId: user, deviceToken, apiKey } }))
-          return undefined as never;
-        return new Response("upgrade failed", { status: 400 });
+        wsTickets.set(ticket, { ...data, expires: now + WS_TICKET_TTL_MS });
+        return json({ ticket }, 200, { "cache-control": "no-store" });
       }
 
       // pairing: browser (Clerk/session) mints a token the tablet daemon uses.
@@ -1271,7 +1316,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // device-token caller must NOT mint (durable, revocation-proof) device
       // tokens. Same containment as /api/keys and /api/devices; without this an
       // api key silently upgrades to a device token that outlives its revocation.
-      if (path === "/api/pair" && req.method === "POST") {
+      const encryptedPair = encrypted && path === "/api/pair/encrypted";
+      if ((path === "/api/pair" || encryptedPair) && req.method === "POST") {
         if (auth.via === "apikey" || auth.via === "device") {
           return json({ error: "pairing requires sign-in" }, 403);
         }
@@ -1283,27 +1329,28 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const gate = atCapacity(user);
           if (gate) return gate;
         }
-        const token = store.mintDeviceToken(user, body.label ?? "tablet");
-        return json({ token });
+        const token = store.mintDeviceToken(user, body.label ?? "tablet", encryptedPair);
+        return json({ token }, 200, { "cache-control": "no-store" });
       }
 
       // API keys: third-party clients act on THIS user's notes. Key
       // management requires a session/SSO login — an API key cannot
       // mint or list keys (containment).
-      if (path === "/api/keys") {
+      const encryptedKey = encrypted && path === "/api/keys/encrypted" && req.method === "POST";
+      if (path === "/api/keys" || encryptedKey) {
         if (auth.via === "apikey" || auth.via === "device") {
           return json({ error: "key management requires sign-in" }, 403);
         }
         if (req.method === "GET")
-          return json({ keys: store.listApiKeys(user) });
+          return json({ keys: store.listApiKeys(user), ...(encrypted ? { encryptedSync: true, encryptedOnly: only || undefined } : {}) }, 200, { "cache-control": "no-store" });
         if (req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as {
             label?: string;
           };
           if (witnessedAccountClosed(user)) return accountClosed();
-          const { id, key } = store.mintApiKey(user, body.label ?? "api key");
+          const { id, key } = store.mintApiKey(user, body.label ?? "api key", encryptedKey);
           // the secret is returned ONCE, on creation
-          return json({ id, key });
+          return json({ id, key }, 200, { "cache-control": "no-store" });
         }
       }
       const keyMatch = /^\/api\/keys\/([A-Za-z0-9-]+)$/.exec(path);
@@ -1340,7 +1387,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         if (req.method === "GET") {
           store.pruneStaleDeviceTokens();
-          return json({ devices: store.listDeviceTokens(user) });
+          return json({ devices: store.listDeviceTokens(user) }, 200, { "cache-control": "no-store" });
         }
       }
       const deviceMatch = /^\/api\/devices\/([A-Za-z0-9-]+)$/.exec(path);
@@ -1350,14 +1397,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const revoked = store.revokeDeviceToken(user, deviceMatch[1]!);
         // #65: drop the tablet's live event-stream socket NOW on revoke.
-        if (revoked) {
+        if (revoked && !revoked.startsWith("che_")) {
           closeSockets(user, (d) => d.deviceToken === revoked);
           // an unpaired device must not pin state forever: its doc manifest
           // (deletion authority), excluded-present rows (ghost-exclusion
           // pruning) and heartbeat all die with the token
-          const h = new Bun.CryptoHasher("sha256");
-          h.update(revoked);
-          const key = h.digest("hex");
+          const key = hash(revoked);
           store.dropDeviceState(user, key);
           syncHeartbeats.get(user)?.delete(key);
         }
@@ -2037,7 +2082,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return catalogue ? json(catalogue, 200, headers)
             : json({ reason: "native-asset-basis-changed" }, 412, headers);
         }
-        return json(store.assetCatalogue(user, doc, page));
+        return json(auth.via === "apikey"
+          ? store.exactAssetCatalogue(user, doc, page)
+          : store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old
@@ -2825,67 +2872,42 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         // `floor` (#52): points below it are unreachable (their ops were
         // truncated by retention) — a UI can grey out / hide restore for
         // them. 0 (keep-all, the default) = every point is reachable.
-        return json({
-          points: store.historyPoints(user, doc, page, limit),
-          head: store.latestOpSeq(user, doc, page),
-          floor: store.truncationFloor(user, doc, page),
-        });
+        return json(store.pageHistory(user, doc, page, limit, snapshotAuthority));
       }
 
-      // State at a past op seq: the reconstructed .rm (+ overlay) at `seq`.
-      // DELIBERATE public API surface (documented in docs/api-reference.md)
-      // for third-party/api-key tooling — no first-party client calls it.
-      const atMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/at$/.exec(
-        path,
-      );
+      const atMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/at$/.exec(path);
       if (atMatch && req.method === "GET") {
         const { doc, page } = pageParams(atMatch);
-        const seqParam = url.searchParams.get("seq");
-        const seq = Number(seqParam);
-        if (seqParam === null || !Number.isInteger(seq) || seq < 0) {
-          return json({ error: "seq must be a non-negative integer" }, 400);
+        const ops = url.searchParams.getAll("seq");
+        const snapshots = url.searchParams.getAll("snapshot");
+        const seq = Number(ops[0] ?? snapshots[0]);
+        if (ops.length + snapshots.length !== 1 || !Number.isInteger(seq) || seq < 0 ||
+            (snapshots.length && (!/^\d+$/.test(snapshots[0]!) || !Number.isSafeInteger(seq)))) {
+          return json({ error: "Choose one history point" }, 400);
+        }
+        const send = (bytes: Uint8Array, cursor: number) => new Response(bytes as unknown as BodyInit, {
+          headers: {
+            ...CORS, "content-type": "application/octet-stream", "cache-control": "no-store",
+            [snapshots.length ? "x-snapshot-seq" : "x-snapshot-op-seq"]: String(cursor),
+          },
+        });
+        // Tablet saves can share an operation cursor. Read the original
+        // checkpoint without reverting the live page or seeding a new one.
+        if (snapshots.length) {
+          const bytes = store.getSnapshotBytes(user, doc, page, seq, true);
+          return bytes ? send(bytes, seq) : json({ error: "snapshot not found" }, 404);
         }
         if (!seedSnapshotForRead(user, doc, page)) {
           const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
-          if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
-            "content-type": "application/octet-stream", "x-snapshot-op-seq": "0", ...CORS,
-          } });
+          if (legacy) return send(legacy, 0);
         }
-        let state: ReturnType<typeof store.stateAt>;
         try {
-          state = store.stateAt(user, doc, page, seq);
+          const state = store.stateAt(user, doc, page, seq);
+          return send(encodeSnapshot(state.rm, state.overlay), Math.min(seq, store.latestOpSeq(user, doc, page)));
         } catch (e) {
-          // Below the truncation floor (#52): the ops to rebuild this point
-          // were deleted by retention — refuse rather than answer with a
-          // wrong reconstruct.
-          if (e instanceof BelowFloorError) {
-            return json(
-              {
-                error:
-                  "seq predates the retained history (ops truncated by retention)",
-                floorSeq: e.floorSeq,
-              },
-              410,
-            );
-          }
-          throw e;
+          if (!(e instanceof BelowFloorError)) throw e;
+          return json({ error: "seq predates the retained history (ops truncated by retention)", floorSeq: e.floorSeq }, 410);
         }
-        // Return the framed snapshot container (rm + overlay), matching the
-        // /snapshot channel's opaque layout, plus the op seq it reflects.
-        // stateAt clamps seq>head to head, so report the EFFECTIVE seq — a
-        // header advertising a seq that doesn't exist would mislead a
-        // time-travel UI using it as a cursor.
-        const effectiveSeq = Math.min(seq, store.latestOpSeq(user, doc, page));
-        return new Response(
-          encodeSnapshot(state.rm, state.overlay) as unknown as BodyInit,
-          {
-            headers: {
-              "content-type": "application/octet-stream",
-              "x-snapshot-op-seq": String(effectiveSeq),
-              ...CORS,
-            },
-          },
-        );
       }
 
       // Clear older history below the page's truncation floor. Live bytes
@@ -2906,44 +2928,44 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/revert$/.exec(path);
       if (revertMatch && req.method === "POST") {
         const { doc, page } = pageParams(revertMatch);
-        const body = (await req.json().catch(() => ({}))) as {
-          toSeq?: unknown;
-          toSnapshot?: unknown;
-        };
+        const body = await req.json().catch(() => null);
         if (witnessedAccountClosed(user)) return accountClosed();
+        if (!body || (body.toSeq === undefined) === (body.toSnapshot === undefined)) {
+          return json({ error: "Choose one history point" }, 400);
+        }
+        const snapshot = body.toSnapshot !== undefined;
+        const target = snapshot ? body.toSnapshot : body.toSeq;
+        const token = body.restoreToken;
+        if (!Number.isSafeInteger(target) || target < 0 ||
+            (token !== undefined && (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)))) {
+          return json({ error: "Invalid history point or restore token" }, 400);
+        }
+        const id = token && `restore:${token}`;
+        const source = `${snapshot ? "snapshot" : "op"}:${target}`;
         const result = withCheckpointMetadataQuota(user, doc, page, () => {
-          store.seedSnapshotFromBlob(user, doc, page);
-          // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
-          // address tablet-authored history (every daemon push folds a snapshot
-          // at the same op head, typically 0), so checkpoint rows restore via
-          // this branch; { toSeq } below stays for edit-run rows.
-          if (body.toSnapshot !== undefined) {
-            const snapSeq = Number(body.toSnapshot);
-            if (!Number.isInteger(snapSeq) || snapSeq < 0) {
-              return json(
-                { error: "toSnapshot must be a non-negative integer" },
-                400,
-              );
+          if (id) {
+            const receipt = store.snapshotReceipt(user, doc, page, id);
+            if (receipt?.request_hash === source) {
+              return json({ snapshotSeq: receipt.seq, opHead: receipt.base_seq });
             }
-            const bytes = store.getSnapshotBytes(user, doc, page, snapSeq, true);
-            if (!bytes) {
-              return json(
-                { error: "snapshot not found (it may have been pruned)" },
-                404,
-              );
+            if (receipt || token !== store.restoreToken(user, doc, page, snapshotAuthority)) {
+              return json({ error: "Page changed since history was opened" }, 409);
             }
-            {
-              const g = storageGuard(user, bytes.length);
-              if (g) return g;
-            }
-            const result = store.revertToSnapshot(user, doc, page, snapSeq);
-            if (!result) return json({ error: "snapshot not found" }, 404);
-            store.recordOpChange(user, doc, page, "web");
-            return result;
           }
-          const toSeq = Number(body.toSeq);
-          if (!Number.isInteger(toSeq) || toSeq < 0) {
-            return json({ error: "toSeq must be a non-negative integer" }, 400);
+          const admit = (bytes: number) => storageGuard(user, bytes + (id ? saveReceiptBytes(user, doc, page) : 0));
+          const publish = (saved: ReturnType<CloudStore["revertTo"]>) => {
+            if (id) store.recordSnapshotReceipt(user, doc, page, id, source, saved.opHead, saved.snapshotSeq, false);
+            store.recordOpChange(user, doc, page, "web");
+            return saved;
+          };
+          store.seedSnapshotFromBlob(user, doc, page);
+          if (snapshot) {
+            const bytes = store.getSnapshotBytes(user, doc, page, target, true);
+            if (!bytes) return json({ error: "snapshot not found (it may have been pruned)" }, 404);
+            const refused = admit(bytes.length);
+            if (refused) return refused;
+            const saved = store.revertToSnapshot(user, doc, page, target);
+            return saved ? publish(saved) : json({ error: "snapshot not found" }, 404);
           }
           // A revert republishes the past state as a snapshot (~1 page of
           // .rm + overlay); budget it against quota like other snapshot writes.
@@ -2951,7 +2973,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           // point is unreachable; reverting to it would restore wrong bytes).
           let past: ReturnType<typeof store.stateAt>;
           try {
-            past = store.stateAt(user, doc, page, toSeq);
+            past = store.stateAt(user, doc, page, target);
           } catch (e) {
             if (e instanceof BelowFloorError) {
               return json(
@@ -2965,16 +2987,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             throw e;
           }
-          {
-            const g = storageGuard(
-              user,
-              past.rm.length + JSON.stringify(past.overlay).length,
-            );
-            if (g) return g;
-          }
-          const result = store.revertTo(user, doc, page, toSeq);
-          store.recordOpChange(user, doc, page, "web");
-          return result;
+          return admit(past.rm.length + JSON.stringify(past.overlay).length) ??
+            publish(store.revertTo(user, doc, page, target));
         });
         if (result instanceof Response) return result;
         emit(user, {
@@ -3452,8 +3466,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     },
     websocket: {
       open(ws) {
-        if (stopping || store.isAccountFenced(ws.data.userId)) {
-          ws.close(1008, "account closed");
+        const { userId, deviceToken, apiKey } = ws.data;
+        const active = () => (!deviceToken || store.userForDeviceToken(deviceToken) === userId) &&
+          (!apiKey || store.userForApiKey(apiKey) === userId);
+        if (stopping || store.isAccountFenced(userId) || !active()) {
+          ws.close(1008, "access closed");
           return;
         }
         const set = sockets.get(ws.data.userId) ?? new Set();
@@ -3470,27 +3487,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         set.add(ws);
         sockets.set(ws.data.userId, set);
-        // While the connection is held open, periodically (a) refresh the
-        // credential's last_used — the client authenticates ONCE at connect, so
-        // an idle-but-connected tablet (#52) or API client (#66) would otherwise
-        // read "days ago"; and (b) re-validate it: userForDeviceToken/
-        // userForApiKey return null once the row is deleted (revoke or stale
-        // prune), so we close the socket — a backstop to the immediate
-        // close-on-revoke above (#65). Browser sockets have neither credential.
-        const dt = ws.data.deviceToken;
-        const ak = ws.data.apiKey;
-        const refresh = dt
-          ? () => {
-              if (!store.userForDeviceToken(dt)) ws.close();
-            }
-          : ak
-            ? () => {
-                if (!store.userForApiKey(ak)) ws.close();
-              }
-            : null;
-        if (refresh) {
-          refresh();
-          wsTimers.set(ws, setInterval(refresh, 60_000));
+        // Keep last_used current and catch credentials pruned outside this process.
+        if (deviceToken || apiKey) {
+          wsTimers.set(ws, setInterval(() => { if (!active()) ws.close(); }, 60_000));
         }
       },
       message() {},

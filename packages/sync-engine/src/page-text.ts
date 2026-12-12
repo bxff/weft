@@ -3,8 +3,6 @@ import {
     linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId, type RootTextLineage,
 } from '@weft/rm-format'
 
-// All API writes allocate from the current page's clock under the writer lock.
-const API_AUTHOR = 'c10d0000-0000-4000-a000-000000000003'
 const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
 export const MAX_TEXT_UNITS = 32_768
 const MAX_NATIVE_POSITIONS = 131_072
@@ -50,8 +48,8 @@ function characters(doc: RmDocument, text: string, lineage: RootTextLineage | un
     })
 }
 
-export function editPageText(base: RmDocument, current: RmDocument, draft: string,
-    baseLineage: RootTextLineage | undefined, currentLineage: RootTextLineage | undefined): boolean {
+export function editPageText(base: RmDocument, current: RmDocument, draft: string, authorUuid: string,
+    baseLineage?: RootTextLineage, currentLineage?: RootTextLineage): boolean {
     const original = pageText(base)
     if (original === draft) return false
     const source = characters(base, original, baseLineage).filter(c => c.value !== null)
@@ -95,7 +93,7 @@ export function editPageText(base: RmDocument, current: RmDocument, draft: strin
     try {
         if (!current.rootTextBlock) createRootText(current)
         if (deletes.length) deleteText(current, deletes)
-        for (const run of inserts) insertText(current, run.after, run.text, { authorUuid: API_AUTHOR })
+        for (const run of inserts) insertText(current, run.after, run.text, { authorUuid })
     } catch {
         throw new PageTextError(422, 'Native page cannot represent this edit')
     }

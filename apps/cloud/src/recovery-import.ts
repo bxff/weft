@@ -1,5 +1,5 @@
-import { RmDocument } from "@weft/rm-format";
-import type { OverlayDocument } from "@weft/sync-engine";
+import { recoveryImageReferences, type OverlayDocument } from "@weft/sync-engine";
+export { recoveryImageReferences };
 
 type RecoveryPage = {
   id: string;
@@ -27,11 +27,6 @@ const record = (value: unknown): Record<string, unknown> | null =>
     ? value as Record<string, unknown>
     : null;
 const hash = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-
-export function recoveryImageReferences(bytes: Uint8Array) {
-  return [...RmDocument.parse(bytes).tree().walk()]
-    .flatMap(([, item]) => item.kind === "image" ? [item.filename] : []);
-}
 
 function reject(message: string): never { throw new Error(message); }
 

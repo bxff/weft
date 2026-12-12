@@ -91,30 +91,37 @@ export function isRecentClerkSession(auth: AuthContext, now = Math.floor(Date.no
         now - session.issued + session.firstFactorAgeMinutes * 60 < 4 * 60
 }
 
+function bearerToken(req: Request) {
+    const value = req.headers.get('authorization')
+    return value?.startsWith('Bearer ') ? value.slice(7) : null
+}
+
+export function apiKeyOf(req: Request) {
+    const token = bearerToken(req)
+    return req.headers.get('x-api-key') ?? (token && /^ch[ks]_/.test(token) ? token : null)
+}
+
 export async function authenticate(
     req: Request, store: CloudStore, testClerkJwtKey?: string,
 ): Promise<AuthContext | null> {
+    const url = new URL(req.url)
+    const encrypted = url.pathname.startsWith('/api/encrypted/')
     const deviceToken = req.headers.get('x-device-token')
     if (deviceToken) {
-        const userId = store.userForDeviceToken(deviceToken)
+        const userId = store.userForDeviceToken(deviceToken, encrypted)
         return userId ? { userId, via: 'device' } : null
     }
 
-    // Third-party API clients: x-api-key (or `Bearer chk_...`).
-    const headerKey = req.headers.get('x-api-key')
-    const authHeader = req.headers.get('authorization')
-    const bearer = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null
-    const apiKey = headerKey ?? (bearer?.startsWith('chk_') ? bearer : null)
+    const apiKey = apiKeyOf(req)
     if (apiKey) {
-        const userId = store.userForApiKey(apiKey)
+        const userId = store.userForApiKey(apiKey, encrypted)
         return userId ? { userId, via: 'apikey' } : null
     }
 
     // Browsers cannot set headers on WS upgrades: /ws (only /ws, to keep tokens
     // out of logged paths) carries the bearer as a ?token= query param.
-    const url = new URL(req.url)
     const queryToken = url.pathname === '/ws' ? url.searchParams.get('token') : null
-    const token = bearer ?? queryToken
+    const token = bearerToken(req) ?? queryToken
     if (!token) return null
 
     // Dev/CI token, only when no real auth is configured, so a stray

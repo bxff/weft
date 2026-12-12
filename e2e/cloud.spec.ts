@@ -352,6 +352,10 @@ test('API key management UI: create, copy-once, list, revoke', async ({ page }) 
 
     // shown once; the list must not expose the full secret
     await expect(page.getByText('my calendar app')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('my calendar app')).toBeVisible()
+    await expect(page.getByTestId('key-secret')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Copy' })).toHaveCount(0)
     const bodyText = await page.locator('ul').textContent()
     expect(bodyText).not.toContain(secret!.slice(12, 30))
 

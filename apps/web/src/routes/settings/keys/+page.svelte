@@ -1,71 +1,98 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { currentUserLabel } from '$lib/auth'
-    import {
-        listKeys,
-        createKey,
-        revokeKey,
-        listDevices,
-        revokeDevice,
-        type ApiKey,
-        type Device,
-    } from '$lib/keys'
+    import { signOut, getAuthToken, guardedPageScope, watchGuardedPageScope } from '$lib/auth'
+    import { accessFor, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
+    import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
 
     let loading = $state(true)
     let error = $state<string | null>(null)
-    let signedIn = $state(false)
+    let access = $state.raw<ReturnType<typeof accessFor>>()
 
-    let devices = $state<Device[]>([])
-    let keys = $state<ApiKey[]>([])
+    let devices = $state<AccessEntry[]>([])
+    let keys = $state<AccessEntry[]>([])
 
+    let encryptedSync = $state<boolean>()
+    let encryptedOnly = $state(false)
+    let keyScope = $state('encrypted')
     let newLabel = $state('')
     let creating = $state(false)
-    let freshSecret = $state<string | null>(null)
+    let fresh = $state<{ id: string; key: string } | null>(null)
     let confirming = $state<string | null>(null)
     let copiedId = $state<string | null>(null)
 
     onMount(() => {
-        void (async () => {
-            signedIn = (await currentUserLabel()) !== null
-            if (signedIn) await refresh()
-            loading = false
-        })()
+        const lifetime = new AbortController()
+        function select() {
+            if (lifetime.signal.aborted) return
+            const scope = guardedPageScope()
+            if (!loading && scope?.key === access?.scope.key) return
+            access?.close()
+            access = scope ? accessFor(scope) : undefined
+            fresh = confirming = copiedId = error = null
+            newLabel = ''
+            devices = []
+            keys = []
+            encryptedSync = undefined
+            encryptedOnly = document.body.hasAttribute('data-encrypted-only')
+            keyScope = 'encrypted'
+            creating = loading = false
+            if (access) void refresh()
+        }
+        void getAuthToken().catch(() => null).then(() => {
+            select()
+            watchGuardedPageScope(select, lifetime.signal)
+        })
+        return () => { lifetime.abort(); access?.close() }
     })
 
     async function refresh() {
+        const session = access
+        if (!session) return
         try {
-            ;[devices, keys] = await Promise.all([listDevices(), listKeys()])
+            const [tablets, response] = await Promise.all([session.devices(), session.keys()])
+            if (!session.current()) return
+            devices = tablets.devices
+            keys = response.keys
+            // A relay downgrade must never redirect a pending key request to the ordinary API.
+            encryptedSync ||= response.encryptedSync === true
+            encryptedOnly ||= response.encryptedOnly === true
             error = null
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         }
     }
 
     async function create() {
-        if (!newLabel.trim()) return
+        const session = access
+        if (!session || encryptedSync === undefined || !newLabel.trim()) return
         creating = true
         try {
-            const { key } = await createKey(newLabel.trim())
-            freshSecret = key
+            const result = await session.create(newLabel.trim(), encryptedOnly || (encryptedSync && keyScope === 'encrypted'))
+            if (!session.current()) return
+            fresh = result
+            copiedId = null
             newLabel = ''
             await refresh()
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         } finally {
-            creating = false
+            if (session.current()) creating = false
         }
     }
 
     async function doRevoke(kind: 'device' | 'key', id: string) {
+        const session = access
+        if (!session) return
         confirming = null
         try {
-            if (kind === 'device') await revokeDevice(id)
-            else await revokeKey(id)
+            await session.revoke(kind, id)
+            if (!session.current()) return
+            if (fresh?.id === id) fresh = null
             await refresh()
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         }
     }
 
@@ -93,16 +120,15 @@
     }
 </script>
 
-{#snippet row(kind: 'device' | 'key', id: string, label: string, token: string, preview: string, used: number | null)}
+{#snippet row(kind: 'device' | 'key', id: string, label: string, preview: string, used: number | null)}
     <li class="flex items-center justify-between gap-4 py-3.5">
         <div class="min-w-0">
             <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
             <div class="mt-0.5 text-[11.5px]" style="color: var(--gray-7)">
-                {kind === 'device' ? 'device' : 'api key'} · <code>{preview}</code> · {fmtUsed(used)}
+                {kind === 'device' ? 'device' : preview.startsWith('chs_') ? 'encrypted API key' : 'API key'} · <code>{preview}</code> · {fmtUsed(used)}
             </div>
         </div>
         <div class="flex shrink-0 items-center gap-4 text-[11px] uppercase tracking-wider">
-            <button class="cursor-pointer transition hover:text-[var(--gray-f)]" style="color: var(--gray-7)" onclick={() => void copy(token, id)} data-testid="copy-token">{copiedId === id ? 'Copied' : 'Copy'}</button>
             {#if confirming === id}
                 <span class="flex items-center gap-3">
                     <button onclick={() => void doRevoke(kind, id)} class="cursor-pointer" style="color: var(--red)" data-testid="revoke-confirm">Confirm</button>
@@ -123,21 +149,26 @@
 
     {#if loading}
         <p class="text-gray-7">Loading…</p>
-    {:else if !signedIn}
+    {:else if !access}
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Sign in to manage access</h2>
-        <a href="/settings" class="wf-link mt-4 inline-block">Go to sign in →</a>
+        <a href={encryptedOnly ? "/login" : "/settings"} class="wf-link mt-4 inline-block">Go to sign in →</a>
     {:else}
         {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
 
+        {#if encryptedOnly}
+            <button class="wf-link mb-4" onclick={() => void signOut()}>Sign out</button>
+        {/if}
         <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            Everything that can access your account: tokens from
-            <span style="color: var(--gray-b)">devices</span> you've paired and
-            <span style="color: var(--gray-b)">API keys</span> you create for your own apps. Both
-            use the same weft API. See the <a href="/docs/api" class="wf-link">API reference</a>.
+            Manage paired tablets and API keys. Revoke access if you lose a tablet or stop using an app.
+            {#if encryptedOnly}
+                API keys can read and write encrypted revisions. Opening a notebook also takes its recovery key.
+            {:else}
+                See the <a href="/docs/api" class="wf-link">API reference</a>.
+            {/if}
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
-            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex gap-3">
+            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex flex-wrap items-center gap-3">
                 <input
                     bind:value={newLabel}
                     placeholder="New API key name (e.g. my-app)"
@@ -145,28 +176,40 @@
                     class="w-72 border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
                 />
-                <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={creating || !newLabel.trim()} data-testid="key-create">
+                {#if encryptedSync && !encryptedOnly}
+                    <select aria-label="API key access" bind:value={keyScope} disabled={creating} class="text-sm text-gray-b">
+                        <option value="encrypted">Encrypted notebooks</option>
+                        <option value="ordinary">Unencrypted notebooks</option>
+                    </select>
+                {/if}
+                <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={encryptedSync === undefined || creating || !newLabel.trim()} data-testid="key-create">
                     {creating ? 'Creating…' : 'Create API key →'}
                 </button>
             </form>
-            <span class="text-gray-6">or</span>
-            <a href="/install" class="wf-link cursor-pointer whitespace-nowrap" data-testid="pair-button">
-                Pair a device →
-            </a>
+            {#if encryptedSync !== undefined && !encryptedOnly}
+                <span class="text-gray-6">or</span>
+                <a href="/install" class="wf-link cursor-pointer whitespace-nowrap" data-testid="pair-button">
+                    Pair a device →
+                </a>
+            {/if}
         </div>
-        {#if freshSecret}
+        {#if fresh}
             <div class="mt-4 border p-4" style="border-color: var(--blue); border-radius: var(--radius); background: var(--gray-0)">
-                <p class="text-[13px]" style="color: var(--blue)">Copy it now: the full key won't be shown again.</p>
+                <p class="text-[13px]" style="color: var(--blue)">Copy this key now. You won’t see it again after you leave this page.</p>
                 <div class="mt-2 flex items-center gap-2">
-                    <code class="wf-icode flex-1 overflow-x-auto py-2 text-[12px]" data-testid="key-secret">{freshSecret}</code>
-                    <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(freshSecret!, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
+                    <code class="wf-icode flex-1 overflow-x-auto py-2 text-[12px]" data-testid="key-secret">{fresh.key}</code>
+                    <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
                 </div>
             </div>
         {/if}
 
+        {#if encryptedSync}
+            {#key access}<EncryptedAccess {access} {refresh} />{/key}
+        {/if}
+
         {#if all.length}
             <ul class="mt-8 divide-y border-t" style="border-color: var(--gray-2)">
-                {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.token, r.preview, r.lastUsedAt)}{/each}
+                {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.preview, r.lastUsedAt)}{/each}
             </ul>
         {:else}
             <p class="mt-8 text-gray-7">No devices or keys yet.</p>

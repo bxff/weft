@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const cli = join(import.meta.dir, '../src/cli.ts')
-const old = JSON.stringify({ url: 'https://old.example', token: 'old-test-token' })
+const legacy = JSON.stringify({ url: 'https://old.example', token: 'old-test-token' })
 const token = 'new-test-token'
 const args = ['link', '--cloud', 'https://new.example///', '--token', token]
 
 test.each([
     'success', 'restart', 'health', 'unlinked-health', 'active-check',
-    'partial-upload', 'signal', 'lock-busy', 'replace-fails', 'restore-fails', 'no-service', 'dry-run',
+    'partial-upload', 'signal', 'lock-busy', 'replace-fails', 'restore-fails', 'no-service', 'dry-run', 'encrypted', 'history',
 ])('link changes the config only after a complete upload and rolls back failed activation (%s)', scenario => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-relink-'))
     const path = (name: string) => join(dir, name)
@@ -19,6 +19,8 @@ test.each([
         const previouslyLinked = scenario !== 'unlinked-health'
         mkdirSync(path('home/root/weft'), { recursive: true })
         mkdirSync(path('run'))
+        const old = scenario === 'encrypted' ? JSON.stringify({ encrypted: [{ key: 'private-test-key' }] }) : legacy
+        if (scenario === 'history') mkdirSync(path('home/root/weft/history-' + 'ab'.repeat(16)))
         if (previouslyLinked) writeFileSync(config, old, { mode: 0o600 })
         if (scenario === 'lock-busy') mkdirSync(path('run/weft-setup-activation.busy'))
         // Keep the fake tablet independent of tools installed on the runner.
@@ -104,6 +106,11 @@ case "$CASE" in *health) exit 1 ;; esac
             if (scenario === 'unlinked-health') expect(service).toContain('stop weft.service')
             if (['restart', 'health', 'active-check', 'signal', 'restore-fails'].includes(scenario)) {
                 expect(service.match(/restart weft.service/g)).toHaveLength(2)
+            }
+            if (scenario === 'encrypted' || scenario === 'history') {
+                expect(output).toContain('encrypted notebooks')
+                expect(output).not.toContain('private-test-key')
+                expect(service).toBe('')
             }
             if (scenario === 'partial-upload') expect(output).toContain('upload was interrupted')
             if (scenario === 'lock-busy') expect(output).toContain('Could not lock setup activation')

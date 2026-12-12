@@ -18,7 +18,7 @@ import { apiBase, clerkPublishableKey, watchRelayChange } from '../settings'
 import { getAuthToken, hostedAccountRequest, localPreferenceOwner, selfHostJwt } from '../auth'
 import { ago, authorLabel, groupTimeline, type HistoryPoint, type TimelineRow } from './history-timeline'
 
-type HistoryScope = { relay: string; provider: string; owner: string; revoked?: true }
+type HistoryScope = { relay: string; provider: string; owner: string; revoked?: true; restoreToken?: string }
 const scopeChanged = 'The account or relay changed. Reopen history before trying again.'
 
 function historyScope(): HistoryScope | null {
@@ -141,9 +141,10 @@ function HistoryDialog({ docId, pageId }: { docId: string; pageId: string }) {
                 points: HistoryPoint[]
                 head: number
                 floor?: number
+                restoreToken?: string
             }
             if (!stillSelected(scope)) throw new Error(scopeChanged)
-            setLoadedScope(scope)
+            setLoadedScope({ ...scope, restoreToken: body.restoreToken })
             setRows(groupTimeline(body.points))
             setHead(body.head)
             setFloor(body.floor ?? 0)
@@ -166,9 +167,12 @@ function HistoryDialog({ docId, pageId }: { docId: string; pageId: string }) {
         if (target) headers['content-type'] = 'application/json'
         const r = await fetch(
             `${scope.relay}/api/documents/${docId}/pages/${pageId}/${action}`,
-            { method: 'POST', headers, redirect: 'error', body: target && JSON.stringify(target) },
+            { method: 'POST', headers, redirect: 'error', body: target && JSON.stringify({ ...target, restoreToken: scope.restoreToken }) },
         )
         if (!stillSelected(scope)) throw new Error(scopeChanged)
+        if (action === 'revert' && r.status === 409) {
+            throw new Error('This page changed. Reopen history to review the latest version.')
+        }
         if (!r.ok) throw new Error(`${action} ${r.status}`)
         return r
     }, [docId, pageId])

@@ -323,14 +323,8 @@ fn prepare_archive_directory(root: &Path) -> io::Result<()> {
 fn read_exact_local(dir: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     use std::{ffi::OsStr, fs::File};
     let dir = File::open(dir)?;
-    let mut bytes = Vec::new();
-    crate::native_capture::regular_file(&dir, OsStr::new(name), limit)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other("stock install file is too large"));
-    }
-    Ok(bytes)
+    let file = crate::native_capture::regular_file(&dir, OsStr::new(name), limit)?;
+    crate::store::read_stable(&file, limit, None)
 }
 
 fn read_stock_bundle(path: &Path) -> Option<Vec<u8>> {

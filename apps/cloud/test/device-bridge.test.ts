@@ -9,7 +9,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCloud } from '../src/server'
-import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
+import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP, SharedTabletBaseUnavailable } from '../src/store'
 import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, lww, uuidToBytesLE, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, SceneEraseAuthorConflict, type Op, type OverlayDocument } from '@weft/sync-engine'
@@ -71,7 +71,7 @@ function webStroke(doc: RmDocument, overlay: OverlayDocument, shapeId: string, l
     return deltas
 }
 
-function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Array {
+function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR, parentId?: ReturnType<typeof crdtId>): Uint8Array {
     const doc = RmDocument.parse(rm)
     doc.appendLine(
         {
@@ -84,7 +84,7 @@ function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Ar
             moveId: null,
             points: polylineToPoints(line, { width: 8 }),
         },
-        { authorUuid: author },
+        parentId ? { authorUuid: author, parentId } : { authorUuid: author },
     )
     doc.normalizeLayout()
     return doc.serialize()
@@ -157,6 +157,45 @@ test('browser, tablet and stock strokes converge in every delivery order', () =>
         const starts = RmDocument.parse(bytes).blocks.flatMap(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength
             ? [b.line.points[0]!.x] : []).sort((a, b) => a - b)
         expect(starts).toEqual([10, 20, 30])
+    }
+})
+
+test('a concurrent tablet stroke stays in the deleted layer in either arrival order', () => {
+    const store = new CloudStore(':memory:')
+    try {
+        for (const order of ['ink-first', 'erase-first', 'unrelated', 'unrelated-first']) {
+            const initial = RmDocument.empty(TABLET_AUTHOR)
+            const layer = initial.defaultLayerId()!
+            const unrelated = order.startsWith('unrelated')
+            const target = unrelated ? initial.createLayer('Other', { authorUuid: TABLET_AUTHOR }) : layer
+            const bytes = unrelated ? tabletDraw(initial.serialize(), [{ x: 1, y: 1 }, { x: 2, y: 2 }]) : initial.serialize()
+            const ink = tabletDraw(bytes, [{ x: 20, y: 3 }, { x: 21, y: 6 }], WEB_AUTHOR, target)
+            const erase = (page: RmDocument) => {
+                const link = page.blocks.find(b => b.type === 'sceneGroupItem')!
+                link.nodeId = null
+                link.deletedLength = 1
+                return page.serialize()
+            }
+            const versions = [ink, erase(RmDocument.parse(bytes))]
+            store.putSnapshot(U, D, order, encodeSnapshotFixture(bytes))
+            const { revision } = store.reconstructDevicePage(U, D, order)
+            if (order === 'erase-first' || order === 'unrelated') versions.reverse()
+            for (const input of [...versions, ...versions]) {
+                store.applyDevicePut(U, D, order, input, revision)
+            }
+            const current = store.reconstructDevicePage(U, D, order)
+            const doc = RmDocument.parse(current.bytes)
+            expect(doc.layers().map(l => l.nodeId)).toEqual([target])
+            expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(1)
+            const parents = doc.blocks.flatMap(b => b.type === 'sceneLineItem' ? [b.parentId] : [])
+            expect(parents).toEqual(unrelated ? expect.arrayContaining([layer, target]) : [target])
+            if (unrelated) continue
+            store.applyDevicePut(U, D, order, erase(doc), current.revision)
+            const deleted = RmDocument.parse(store.reconstructDevicePage(U, D, order).bytes)
+            expect(deleted.layers().map(l => l.nodeId)).not.toContainEqual(layer)
+        }
+    } finally {
+        store.close()
     }
 })
 
@@ -1717,6 +1756,40 @@ test('stale browser snapshots cannot restore duplicate wire copies of undone ink
     expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([30])
 })
 
+test('retrying tablet ink and undo after a restore respects the restored page across restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-native-retry-'))
+    const path = join(dir, 'relay.db')
+    let store = new CloudStore(path)
+    try {
+        const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+        const drawn = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+        const read = () => store.reconstructDevicePage(U, D, P)
+        for (const [start, change] of [[blank, drawn], [drawn, blank]] as const) {
+            const target = store.putSnapshot(U, D, P, encodeSnapshotFixture(start))
+            const put = (base: string, who = 'tablet') => store.applyDevicePut(U, D, P, change, base, who)
+            const base = read().revision
+            expect(put(base).changed).toBe(true)
+            expect(put(base, 'second').changed).toBe(false)
+            expect(store.revertToSnapshot(U, D, P, target)).not.toBeNull()
+            const restored = read()
+            expect(liveLineStarts(restored.bytes)).toEqual(liveLineStarts(start))
+            store.db.close()
+            store = new CloudStore(path)
+            expect(put(base)).toMatchObject({ revision: restored.revision, changed: false, merged: true })
+            expect(put(base, 'second').changed).toBe(false)
+            expect(() => store.applyDevicePut(U, D, P, change, base, 'tablet', undefined, true, {
+                baseSha256: null,
+            })).toThrow(SharedTabletBaseUnavailable)
+            expect(read()).toEqual(restored)
+            expect(put(restored.revision).changed).toBe(true)
+            expect(liveLineStarts(read().bytes)).toEqual(liveLineStarts(change))
+        }
+    } finally {
+        store.db.close()
+        rmSync(dir, { recursive: true, force: true })
+    }
+})
+
 test.each(['unchanged', 'new ink', 'new text'])('stale tablet save respects web revert (%s)', edit => {
     const s = freshStore()
     const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
@@ -2270,6 +2343,11 @@ test('CLONE COLLISION: same author uuid + same clock, different strokes - both s
 
     // web + A's stroke + B's re-keyed stroke: nothing lost
     expect(liveLines(s.reconstructDevicePage(U, D, P).bytes)).toBe(3)
+
+    // The first reply can be lost before B ever sees the re-keyed stroke.
+    expect(s.applyDevicePut(U, D, P, fileB, pullB.revision, 'rmsyncd-B')).toMatchObject({
+        changed: false, merged: true, revision: rb.revision,
+    })
 
     // idempotence after B pulls the union: pushing it back is a no-op
     const merged = s.reconstructDevicePage(U, D, P)

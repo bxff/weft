@@ -1,0 +1,612 @@
+//! The order here is capture order on this device. The relay cursor may lag
+//! behind it. Only the authenticated parents determine revision ancestry.
+use super::*;
+mod capture;
+use std::collections::HashMap;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+pub struct Delivery {
+    pub parent: String,
+    pub source: String,
+    pub keys: Vec<String>,
+    sealed: Vec<u8>,
+}
+
+const GROUP: usize = 32;
+const SMALL: usize = 2048;
+
+fn unpack(bytes: &[u8]) -> io::Result<[&[u8]; GROUP]> {
+    let (packets, tail) = postcard::take_from_bytes::<[&[u8]; GROUP]>(bytes)
+        .map_err(|_| io::Error::other(INVALID))?;
+    if !tail.is_empty() || packets.iter().any(|p| p.len() > SMALL) {
+        return Err(io::Error::other(INVALID));
+    }
+    Ok(packets)
+}
+
+pub struct Journal {
+    root: PathBuf,
+    lock: File,
+    history: History,
+    packs: HashMap<usize, PathBuf>,
+    batches: HashMap<usize, PathBuf>,
+    uncertain: bool,
+}
+
+impl Journal {
+    pub fn open(dir: &Path, vault: Vault) -> io::Result<Self> {
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other(INVALID));
+        }
+        let root = dir.canonicalize()?;
+        let lock = File::open(&root)?;
+        lock.try_lock()?;
+        let mut log = Self {
+            root,
+            lock,
+            history: History::new(vault),
+            packs: HashMap::new(),
+            batches: HashMap::new(),
+            uncertain: false,
+        };
+        let mut paths = fs::read_dir(&log.root)?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        paths.sort_unstable();
+        let mut leftovers = Vec::new();
+        for path in paths {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| io::Error::other(INVALID))?;
+            if name.starts_with(".pending-") {
+                if name.starts_with(".pending-capture-") && path.symlink_metadata()?.is_dir() {
+                    fs::remove_dir_all(path)?;
+                }
+                continue;
+            }
+            let (_, id) = name
+                .split_once('.')
+                .ok_or_else(|| io::Error::other(INVALID))?;
+            let slot = log.ids().len();
+            if let Some(last) = id.strip_prefix('@') {
+                if path != log.path(slot, id) {
+                    return Err(io::Error::other(INVALID));
+                }
+                log.load_capture(&path, last)?;
+            } else if let Some(hash) = id.strip_prefix('+') {
+                // '+' sorts before the loose files it replaces.
+                let bytes = read_pack(&path)?;
+                if !slot.is_multiple_of(GROUP)
+                    || path != log.path(slot, id)
+                    || Vault::id(&bytes) != hash
+                {
+                    return Err(io::Error::other(INVALID));
+                }
+                for sealed in unpack(&bytes)? {
+                    let key = Vault::id(sealed);
+                    if log.history.contains(&key) {
+                        return Err(io::Error::other(INVALID));
+                    }
+                    log.accept(&key, sealed, false, None)?;
+                }
+                log.packs.insert(slot / GROUP, path);
+            } else if let Some(old) = log.history.entries.get_index_of(id) {
+                // A crash may have left some loose originals beside the pack.
+                if path != log.path(old, id)
+                    || !log.packs.contains_key(&(old / GROUP))
+                    || Vault::id(&read_bounded(&path, SMALL)?) != id
+                {
+                    return Err(io::Error::other(INVALID));
+                }
+                leftovers.push(old);
+            } else {
+                if path != log.path(slot, id) {
+                    return Err(io::Error::other("Incomplete local journal"));
+                }
+                log.accept(id, &read_packet(&path)?, false, None)?;
+            }
+        }
+        // A prior process may have exited between rename and directory sync.
+        log.lock.sync_all()?;
+        log.check_root()?;
+        for slot in leftovers {
+            log.remove_original(slot)?;
+        }
+        log.compact()?;
+        Ok(log)
+    }
+
+    fn check_root(&self) -> io::Result<()> {
+        let pinned = self.lock.metadata()?;
+        let named = self.root.symlink_metadata()?;
+        if pinned.dev() != named.dev() || pinned.ino() != named.ino() {
+            return Err(io::Error::other("Journal directory changed"));
+        }
+        Ok(())
+    }
+
+    fn path(&self, slot: usize, id: &str) -> PathBuf {
+        self.root.join(format!("{slot:016x}.{id}"))
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+    pub fn ids(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &String> + std::ops::Index<usize, Output = String> {
+        self.history.entries.keys()
+    }
+
+    pub fn route(&self, id: &str) -> Option<(&str, &str)> {
+        let h = &self.history.entries.get(id)?.header;
+        Some((&h.branch, &h.parent))
+    }
+
+    // Enrollment may pin an older live revision whose exact files were
+    // verified on disk. Like an offline fork it can arrive after a newer edit.
+    pub fn fork_writer(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
+        if self.history.head(writer).is_some() || self.history.entries.is_empty() {
+            return Ok(());
+        }
+        let parent = pin
+            .map(str::to_owned)
+            .or_else(|| self.history.head(&self.history.live))
+            .ok_or_else(|| io::Error::other(STALE))?;
+        let header = Header {
+            branch: writer.into(),
+            parent,
+            action: Action::Replica,
+            source: String::new(),
+        };
+        let fork = self
+            .history
+            .seal(Packet {
+                header,
+                changes: Changes::new(),
+            })
+            .map_err(io::Error::other)?;
+        self.append(&Vault::id(&fork), &fork)
+    }
+
+    /// Compare the entire inventory at enrollment, including files absent
+    /// from this tablet. Later captures intentionally ignore missing paths.
+    pub fn keys<'a>(&'a self, tip: &'a str) -> BTreeSet<&'a str> {
+        if self.history.revision(tip).is_none() {
+            return BTreeSet::new();
+        }
+        self.history
+            .latest_since(tip, ROOT)
+            .into_iter()
+            .filter_map(|(key, file)| file.value.map(|_| key))
+            .collect()
+    }
+
+    fn remove_original(&self, slot: usize) -> io::Result<()> {
+        let id = &self.ids()[slot];
+        let path = self.path(slot, id);
+        if Vault::id(&read_bounded(&path, SMALL)?) != *id {
+            return Err(io::Error::other(INVALID));
+        }
+        self.check_root()?;
+        fs::remove_file(path)
+    }
+
+    /// Pack complete groups without changing a single encrypted receipt.
+    pub fn compact(&mut self) -> io::Result<()> {
+        'groups: for group in 0..self.history.entries.len() / GROUP {
+            if self.packs.contains_key(&group) {
+                continue;
+            }
+            let start = group * GROUP;
+            let mut packets = [const { Vec::new() }; GROUP];
+            for (i, packet) in packets.iter_mut().enumerate() {
+                if self.batches.contains_key(&(start + i)) {
+                    continue 'groups;
+                }
+                let id = &self.ids()[start + i];
+                let path = self.path(start + i, id);
+                if path.symlink_metadata()?.len() > SMALL as u64 {
+                    continue 'groups;
+                }
+                *packet = self.packet(id)?;
+            }
+            let bytes = postcard::to_allocvec(&packets).map_err(|_| io::Error::other(INVALID))?;
+            let pack = self.path(start, &format!("+{}", Vault::id(&bytes)));
+            if let Err(e) = self.persist(&pack, &bytes) {
+                if e.kind() == io::ErrorKind::StorageFull {
+                    // Even if the rename succeeded, all originals are intact.
+                    self.check_root()?;
+                    self.uncertain = false;
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            let written = read_pack(&pack)?;
+            if written != bytes || unpack(&written)? != packets {
+                return Err(io::Error::other(INVALID));
+            }
+            self.check_root()?;
+            self.packs.insert(group, pack);
+            for slot in start..start + GROUP {
+                self.remove_original(slot)?;
+            }
+            self.lock.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
+        let slot = self
+            .history
+            .entries
+            .get_index_of(id)
+            .ok_or_else(|| io::Error::other(STALE))?;
+        let bytes = if let Some(path) = self.batches.get(&slot) {
+            read_packet(path)?
+        } else if let Some(path) = self.packs.get(&(slot / GROUP)) {
+            unpack(&read_pack(path)?)?[slot % GROUP].to_vec()
+        } else {
+            read_packet(&self.path(slot, id))?
+        };
+        if Vault::id(&bytes) != id {
+            return Err(io::Error::other(INVALID));
+        }
+        Ok(bytes)
+    }
+
+    pub fn read(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let mut reader = self.history.reader(tip, key).map_err(io::Error::other)?;
+        let cache = reader
+            .cache_key()
+            .map(|name| self.root.join(format!(".pending-cache-{name}")));
+        if let Some(bytes) = cache.as_ref().and_then(|path| read_packet(path).ok()) {
+            reader.resume(&self.history, &bytes);
+        }
+        while let Some(id) = reader.next_id() {
+            let packet = self.packet(&id)?;
+            if let Some(bytes) = reader
+                .step(&self.history, &packet)
+                .map_err(io::Error::other)?
+            {
+                if let Some(path) = &cache {
+                    let _ = self.cache(path, &bytes);
+                }
+            }
+        }
+        reader.finish().map_err(io::Error::other)
+    }
+
+    fn cache(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check_root()?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempfile_in(&self.root)?;
+        temp.write_all(bytes)?;
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn check_pages(&self, parent: &str, source: &str) -> io::Result<()> {
+        let check = |bytes| {
+            self.history
+                .check_pages(parent, source, bytes)
+                .map_err(io::Error::other)
+        };
+        let read = |id, key| {
+            self.read(id, key)?
+                .ok_or_else(|| io::Error::other("Overlapping edits"))
+        };
+        let inputs = check(None)?;
+        if let Some(id) = inputs.first() {
+            let pages = read(id, "content")?;
+            if let [_, base, after] = inputs.as_slice() {
+                crate::catalogue::independent_move(
+                    &read(base, "metadata")?,
+                    &read(after, "metadata")?,
+                    &read(base, "content")?,
+                    &pages,
+                )
+                .map_err(io::Error::other)?;
+            }
+            check(Some(pages))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn submission(&self, id: &str, sealed: &[u8]) -> io::Result<Vec<String>> {
+        let route = self
+            .history
+            .routing(id, sealed, !self.history.contains(id))
+            .map_err(io::Error::other)?;
+        if let [_, parent, source] = route.as_slice() {
+            self.check_pages(parent, source)?;
+        }
+        Ok(route)
+    }
+
+    /// A missing file is an edit only when explicitly supplied as None.
+    pub fn add_change(
+        &self,
+        changes: &mut Changes,
+        parent: &str,
+        key: String,
+        after: Option<Vec<u8>>,
+    ) -> io::Result<()> {
+        if parent != ROOT && !self.history.contains(parent) {
+            return Err(io::Error::other(STALE));
+        }
+        let prior = self.history.version(parent, &key);
+        if hash(after.as_deref()) != prior {
+            let before = if prior.is_some() {
+                self.read(parent, &key)?
+            } else {
+                None
+            };
+            changes.put(key, before, after).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    /// An interrupted installation must finish before another capture can
+    /// claim those bytes as a new local edit.
+    pub fn delivery(&self, writer: &str, resume: bool) -> io::Result<Option<Delivery>> {
+        let h = &self.history;
+        let Some(parent) = h.head(writer) else {
+            return Ok(None);
+        };
+        let (source, sealed, files) = if resume {
+            let path = self.root.join(".pending-delivery");
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            let sealed = read_packet(&path)?;
+            let id = Vault::id(&sealed);
+            if h.contains(&id) {
+                self.clear_delivery()?;
+                return Ok(None);
+            }
+            let packet = decode(&h.vault, &id, &sealed).map_err(io::Error::other)?;
+            if packet.header.action != Action::Adopt || packet.header.branch != writer {
+                return Err(io::Error::other(INVALID));
+            }
+            let files = h.validate(&packet, false).map_err(io::Error::other)?;
+            (packet.header.source, sealed, files)
+        } else {
+            let Some((header, files)) = h.adoption(writer) else {
+                return Ok(None);
+            };
+            let source = header.source.clone();
+            let sealed = h
+                .seal(Packet {
+                    header,
+                    changes: Changes::new(),
+                })
+                .map_err(io::Error::other)?;
+            (source, sealed, files)
+        };
+        Ok(Some(Delivery {
+            parent,
+            source,
+            keys: files.into_keys().collect(),
+            sealed,
+        }))
+    }
+
+    pub fn stage_delivery(&mut self, delivery: &Delivery) -> io::Result<()> {
+        self.persist(&self.root.join(".pending-delivery"), &delivery.sealed)
+    }
+
+    pub fn finish_delivery(&mut self, delivery: Delivery) -> io::Result<()> {
+        self.append(&Vault::id(&delivery.sealed), &delivery.sealed)?;
+        self.clear_delivery()
+    }
+
+    fn clear_delivery(&self) -> io::Result<()> {
+        self.check_root()?;
+        fs::remove_file(self.root.join(".pending-delivery"))?;
+        self.lock.sync_all()
+    }
+
+    pub fn append(&mut self, id: &str, sealed: &[u8]) -> io::Result<()> {
+        self.accept(id, sealed, true, None)
+    }
+
+    pub fn receive(
+        &mut self,
+        id: &str,
+        sealed: &[u8],
+        branch: &str,
+        parent: &str,
+    ) -> io::Result<()> {
+        self.accept(id, sealed, true, Some((branch, parent)))
+    }
+
+    fn persist(&mut self, path: &Path, sealed: &[u8]) -> io::Result<()> {
+        if self.uncertain {
+            return Err(io::Error::other("Reopen the local journal"));
+        }
+        self.check_root()?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempfile_in(&self.root)?;
+        staged.write_all(sealed)?;
+        staged.as_file().sync_all()?;
+        self.uncertain = true;
+        staged.persist_noclobber(path).map_err(|e| e.error)?;
+        self.lock.sync_all()?;
+        self.check_root()?;
+        self.uncertain = false;
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        id: &str,
+        sealed: &[u8],
+        write: bool,
+        route: Option<(&str, &str)>,
+    ) -> io::Result<()> {
+        if self.uncertain {
+            return Err(io::Error::other("Reopen the local journal"));
+        }
+        let Some((header, files)) = self
+            .history
+            .incoming(id, sealed, route)
+            .map_err(io::Error::other)?
+        else {
+            self.packet(id)?;
+            return Ok(());
+        };
+        let slot = self.ids().len();
+        if write {
+            self.persist(&self.path(slot, id), sealed)?;
+        }
+        self.history.install(id, header, files);
+        Ok(())
+    }
+}
+
+fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, LIMIT)
+}
+
+fn read_pack(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, GROUP * (SMALL + 2))
+}
+
+fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    let stat = path.symlink_metadata()?;
+    if !stat.is_file() || stat.len() > limit as u64 {
+        return Err(io::Error::other(INVALID));
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if opened.dev() != stat.dev() || opened.ino() != stat.ino() {
+        return Err(io::Error::other(INVALID));
+    }
+    let mut bytes = Vec::with_capacity(stat.len() as usize);
+    file.take(stat.len() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stat.len() {
+        return Err(io::Error::other(INVALID));
+    }
+    Ok(bytes)
+}
+
+#[cfg(all(test, feature = "relay"))]
+fn save(
+    log: &mut Journal,
+    branch: &str,
+    parent: &str,
+    action: Action,
+    (file, bytes): (&str, &[u8]),
+) -> String {
+    let mut changes = Changes::new();
+    log.add_change(&mut changes, parent, file.into(), Some(bytes.to_vec()))
+        .unwrap();
+    let packet = log
+        .history
+        .prepare(branch.into(), parent.into(), action, String::new(), changes)
+        .unwrap();
+    let id = Vault::id(&packet);
+    log.append(&id, &packet).unwrap();
+    id
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
+    let page = "01234567-89ab-cdef-0123-456789abcdef";
+    let old = r#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[{"id":"01234567-89ab-cdef-0123-456789abcdef","idx":{"value":"aa"}}]}}"#;
+    let new = old.replace(page, "11234567-89ab-cdef-0123-456789abcdef");
+    for retirement_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+        let live = "01".repeat(16);
+        let root = save(
+            &mut log,
+            &live,
+            ROOT,
+            Action::Edit,
+            ("content", old.as_bytes()),
+        );
+        let ink = format!("{page}/ink");
+        let mut edits = [
+            ("content", new.as_bytes()),
+            (ink.as_str(), b"stroke".as_slice()),
+        ];
+        if !retirement_first {
+            edits.reverse();
+        }
+        let source = save(&mut log, &"02".repeat(16), &root, Action::Fork, edits[1]);
+        let parent = save(&mut log, &live, &root, Action::Edit, edits[0]);
+        let packet = log
+            .history
+            .prepare(
+                live,
+                parent.clone(),
+                Action::Merge,
+                source.clone(),
+                Changes::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            log.submission(&Vault::id(&packet), &packet)
+                .unwrap_err()
+                .to_string(),
+            "Concurrent page retirement"
+        );
+        // Replaying an old merge must not change an in-flight check of its inputs.
+        log.append(&Vault::id(&packet), &packet).unwrap();
+        assert!(log.submission(&Vault::id(&packet), &packet).is_ok());
+        assert!(log.check_pages(&parent, &source).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn old_merge_receipts_remain_readable_but_cannot_be_submitted_as_new_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let live = "01".repeat(16);
+    let parent = save(&mut log, &live, ROOT, Action::Edit, ("p/ink", &[1]));
+    let source = save(
+        &mut log,
+        &"02".repeat(16),
+        &parent,
+        Action::Replica,
+        ("p/ink", &[2]),
+    );
+    let mut changes = Changes::new();
+    changes
+        .put("p/ink".into(), Some(vec![1]), Some(vec![3]))
+        .unwrap();
+    let packet = Packet {
+        header: Header {
+            branch: live,
+            parent,
+            source,
+            action: Action::Merge,
+        },
+        changes,
+    };
+    let bytes = log
+        .history
+        .vault
+        .seal(Kind::Revision, &postcard::to_allocvec(&packet).unwrap())
+        .unwrap();
+    let id = Vault::id(&bytes);
+    assert!(log.history.routing(&id, &bytes, true).is_err());
+    assert!(log.submission(&id, &bytes).is_err());
+    log.append(&id, &bytes).unwrap();
+    assert_eq!(log.read(&id, "p/ink").unwrap(), Some(vec![3]));
+    assert!(log.submission(&id, &bytes).is_ok());
+}

@@ -56,11 +56,17 @@ export function decodeImageIntent(record: Uint8Array): ImageIntent {
     return validateIntent(JSON.parse(new TextDecoder().decode(record.subarray(1))))
 }
 
+export function validPlacement(data: Extract<LocalOp, { type: 'insert-image' }>) {
+    return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(data.assetUuid) &&
+        Array.isArray(data.vertices) && data.vertices.length === 16 &&
+        [...data.vertices].every(n => Number.isFinite(n) && Number.isFinite(Math.fround(n))) &&
+        [`${data.assetUuid}.png`, `${data.assetUuid}.jpg`].includes(data.filename)
+}
+
 function validateIntent(data: any): ImageIntent {
-    if (data?.type !== 'insert-image' || !/^[a-f0-9-]{36}$/.test(data.assetUuid) ||
-        (data.placementAuthority !== '' && !isImagePublicationAuthority(data.placementAuthority)) || !/^[a-f0-9]{64}$/.test(data.placementAssetHash) || !Array.isArray(data.vertices) ||
-        data.vertices.length !== 16 || !data.vertices.every(Number.isFinite) ||
-        ![`${data.assetUuid}.png`, `${data.assetUuid}.jpg`].includes(data.filename)) {
+    if (data?.type !== 'insert-image' || !validPlacement(data) ||
+        (data.placementAuthority !== '' && !isImagePublicationAuthority(data.placementAuthority)) ||
+        !/^[a-f0-9]{64}$/.test(data.placementAssetHash)) {
         throw new Error('Invalid saved image placement')
     }
     return data

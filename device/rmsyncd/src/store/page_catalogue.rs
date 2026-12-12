@@ -1,19 +1,18 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
     ffi::OsStr,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
 };
 
 use crate::native_capture::{exchange_entries, regular_file, uuid};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
+use weft_revisions::catalogue::{notebook_pages, revise};
 
 use super::{sha256_hex, sync_directory, PageEntry, Store};
 
 const MAX_CATALOGUE: u64 = 32 << 20;
-const MAX_PAGES: usize = 4096;
 const STAGED_PREFIX: &str = ".weft-catalogue-";
 
 #[derive(Deserialize)]
@@ -48,183 +47,10 @@ fn deferred() -> io::Error {
     )
 }
 
-fn position(page: &Value) -> Option<&str> {
-    page.pointer("/idx/value")?.as_str().filter(|key| {
-        (2..=64).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_lowercase())
-    })
-}
-
-fn deleted(page: &Value) -> Option<bool> {
-    match page.pointer("/deleted/value").and_then(Value::as_u64) {
-        None if page.get("deleted").is_none() => Some(false),
-        Some(0) => Some(false),
-        Some(1) => Some(true),
-        _ => None,
-    }
-}
-
-fn live_order(content: &Value) -> Option<Vec<String>> {
-    if content["fileType"] != "notebook" || content["formatVersion"].as_u64() != Some(2) {
-        return None;
-    }
-    let pages = content.pointer("/cPages/pages")?.as_array()?;
-    if pages.len() > MAX_PAGES {
-        return None;
-    }
-    let mut seen = HashSet::new();
-    let mut order = Vec::new();
-    for page in pages {
-        let id = page["id"]
-            .as_str()
-            .filter(|id| uuid(id) && seen.insert(*id))?;
-        if !deleted(page)? {
-            order.push((position(page)?, id));
-        }
-    }
-    order.sort_unstable();
-    if order.is_empty() || order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-        return None;
-    }
-    Some(order.into_iter().map(|(_, id)| id.to_owned()).collect())
-}
-
-fn next_position(position: &str) -> Option<String> {
-    let mut bytes = position.as_bytes().to_vec();
-    if let Some(index) = bytes.iter().rposition(|byte| *byte != b'z') {
-        bytes[index] += 1;
-        bytes[index + 1..].fill(b'a');
-    } else if bytes.len() < 64 {
-        bytes.push(b'm');
-    } else {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn revision(register: &Value) -> Option<(u64, u64)> {
-    let (author, counter) = register["timestamp"].as_str()?.split_once(':')?;
-    Some((author.parse().ok()?, counter.parse().ok()?))
-}
-
-fn revise(
-    mut content: Value,
-    view: &NotebookView,
-    pages: &[PageEntry],
-    actor: &str,
-) -> Option<Value> {
-    if live_order(&content)? != view.before
-        || pages.is_empty()
-        || pages.len() > MAX_PAGES
-        || !uuid(actor)
-    {
-        return None;
-    }
-    let order: HashSet<_> = pages.iter().map(|page| page.id.as_str()).collect();
-    if order.len() != pages.len()
-        || order.iter().any(|id| !uuid(id))
-        || view
-            .before
-            .iter()
-            .any(|id| !order.contains(id.as_str()) && !view.retired.contains(id))
-    {
-        return None;
-    }
-    let cover = content["coverPageNumber"]
-        .as_u64()
-        .and_then(|index| view.before.get(index as usize))
-        .and_then(|id| pages.iter().position(|page| page.id == *id));
-
-    let cp = content.get_mut("cPages")?;
-    let registry = cp.get_mut("uuids")?.as_array_mut()?;
-    let mut authors = HashMap::new();
-    let mut slots = HashSet::new();
-    for entry in registry.iter() {
-        let id = entry["first"].as_str().filter(|id| uuid(id))?;
-        let slot = entry["second"]
-            .as_u64()
-            .filter(|slot| (1..=u16::MAX.into()).contains(slot))?;
-        if !slots.insert(slot) || authors.insert(id.to_owned(), slot).is_some() {
-            return None;
-        }
-    }
-    let slot = if let Some(slot) = authors.get(actor) {
-        *slot
-    } else {
-        let slot = slots.iter().copied().max().unwrap_or(0) + 1;
-        if slot > u16::MAX.into() {
-            return None;
-        }
-        registry.push(json!({ "first": actor, "second": slot }));
-        slot
-    };
-    let original = std::mem::take(cp.get_mut("pages")?);
-    let mut tombstones = Vec::new();
-    let mut existing = BTreeMap::new();
-    let mut keys = Vec::new();
-    let mut counter = 0u64;
-    for page in original.as_array()? {
-        let id = page["id"].as_str()?.to_owned();
-        for field in ["idx", "deleted", "template"] {
-            if let Some(stamp) = page.get(field) {
-                let (owner, version) = revision(stamp)?;
-                if owner != 0 && !slots.contains(&owner) {
-                    return None;
-                }
-                counter = counter.max(version);
-            }
-        }
-        if deleted(page)? {
-            if order.contains(id.as_str()) {
-                return None;
-            }
-            tombstones.push(page.clone());
-        } else {
-            keys.push(position(page)?.to_owned());
-            existing.insert(id, page.clone());
-        }
-    }
-    keys.sort_unstable();
-    while keys.len() < pages.len() {
-        keys.push(next_position(keys.last()?)?);
-    }
-    let mut tick = || {
-        counter = counter.checked_add(1)?;
-        (counter < 1 << 48).then(|| format!("{slot}:{counter}"))
-    };
-    let mut next = Vec::new();
-    for (page, key) in pages.iter().zip(keys) {
-        let mut entry = match existing.remove(&page.id) {
-            Some(entry) => entry,
-            None => {
-                json!({ "id": page.id, "template": { "value": page.template.as_deref().unwrap_or("Blank"), "timestamp": tick()? } })
-            }
-        };
-        if position(&entry) != Some(&key) {
-            entry["idx"]["value"] = key.into();
-            entry["idx"]["timestamp"] = tick()?.into();
-        }
-        next.push(entry);
-    }
-    for mut entry in existing.into_values() {
-        entry["deleted"]["value"] = 1.into();
-        entry["deleted"]["timestamp"] = tick()?.into();
-        tombstones.push(entry);
-    }
-    next.extend(tombstones);
-    cp["pages"] = next.into();
-    content["pageCount"] = pages.len().into();
-    content["coverPageNumber"] = cover.unwrap_or(0).into();
-    Some(content)
-}
-
 fn read_leaf(root: &Path, leaf: &str) -> io::Result<(File, Vec<u8>)> {
     let dir = File::open(root)?;
     let file = regular_file(&dir, OsStr::new(leaf), MAX_CATALOGUE)?;
-    let mut bytes = Vec::new();
-    (&file).take(MAX_CATALOGUE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CATALOGUE {
-        return Err(deferred());
-    }
+    let bytes = super::read_stable(&file, MAX_CATALOGUE, None)?;
     Ok((file, bytes))
 }
 
@@ -234,7 +60,7 @@ impl Store {
             return None;
         }
         let (_, bytes) = read_leaf(&self.xochitl_dir, &format!("{doc}.content")).ok()?;
-        live_order(&serde_json::from_slice(&bytes).ok()?)
+        notebook_pages(&bytes).ok()
     }
 
     /// The staging name holds the proposed bytes before the swap and the
@@ -288,8 +114,17 @@ impl Store {
         {
             return Err(deferred());
         }
-        let next =
-            revise(serde_json::from_slice(&original)?, view, pages, actor).ok_or_else(deferred)?;
+        let next = revise(
+            serde_json::from_slice(&original)?,
+            &view.before,
+            &view.retired,
+            &pages
+                .iter()
+                .map(|p| (p.id.as_str(), p.template.as_deref()))
+                .collect::<Vec<_>>(),
+            actor,
+        )
+        .ok_or_else(deferred)?;
         let bytes = serde_json::to_vec(&next)?;
         self.record_document_reload(doc, true)?;
         file.sync_all()?;

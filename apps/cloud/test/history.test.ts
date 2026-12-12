@@ -708,7 +708,7 @@ test("GET /at?seq beyond head reports the EFFECTIVE seq in x-snapshot-op-seq", a
   const head = ((await hist.json()) as { head: number }).head;
   expect(head).toBeGreaterThan(0);
   const at = await fetch(
-    `${base}/api/documents/${HDOC}/pages/${HPAGE}/at?seq=${head + 1000}`,
+    `${base}/api/documents/${HDOC}/pages/${HPAGE}/at?seq=${head + 1000}.0`,
     { headers: h() },
   );
   expect(at.status).toBe(200);
@@ -809,6 +809,25 @@ function snapshotWithStrokes(k: number): Uint8Array {
   }
   return encodeSnapshot(doc.serialize(), overlay);
 }
+
+test("read two tablet saves at the same operation cursor without reverting the page", async () => {
+  const path = base + "/api/documents/tablet/pages/one";
+  const read = (query: string, headers = h()) => fetch(path + "/at?" + query, { headers });
+  const history = async () => (await fetch(path + "/history", { headers: h() })).json();
+  const originals = [snapshotWithStrokes(1), snapshotWithStrokes(3)];
+  const ids = originals.map(bytes => server.store.putSnapshot("history", "tablet", "one", bytes));
+  const before = await history();
+  for (const [i, id] of ids.entries()) {
+    const response = await read("snapshot=" + id);
+    expect(response.headers.get("x-snapshot-seq")).toBe(String(id));
+    expect(await response.bytes()).toEqual(originals[i]!);
+  }
+  expect(await history()).toEqual(before);
+  expect((await read("snapshot=" + ids[0], { authorization: "Bearer dev:other" })).status).toBe(404);
+  for (const query of ["seq=0&snapshot=1", "snapshot=1&snapshot=2", "snapshot="]) {
+    expect((await read(query)).status).toBe(400);
+  }
+});
 
 test("tablet-only page: distinct snapshots at op_seq 0 are addressable and restorable by snapSeq", () => {
   const s = freshStore();

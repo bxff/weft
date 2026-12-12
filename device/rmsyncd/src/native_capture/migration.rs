@@ -332,19 +332,7 @@ fn retained_side(parent: &File, path: &Path, name: &str) -> io::Result<CaptureDi
 }
 
 fn read_small(parent: &File, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
-    let file = regular_file(parent, name, limit)?;
-    let metadata = file.metadata()?;
-    if metadata.len() > limit {
-        return Err(invalid("migration record exceeds its size limit"));
-    }
-    let mut bytes = Vec::new();
-    (&file).take(metadata.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != metadata.len()
-        || FileStamp::from_metadata(&metadata) != FileStamp::from_metadata(&file.metadata()?)
-    {
-        return Err(invalid("migration record changed while reading"));
-    }
-    Ok(bytes)
+    crate::store::read_stable(&regular_file(parent, name, limit)?, limit, None)
 }
 
 fn scan(source: &CaptureDirectory, destination: Option<&File>) -> io::Result<Inventory> {

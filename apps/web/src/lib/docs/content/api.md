@@ -5,8 +5,9 @@ description: Create notebooks, edit page text, and read native pages over HTTP.
 
 ## Connect
 
-Create a key in [Devices & API keys](/settings/keys) and export it as `WEFT_API_KEY`.
-Copy the key when you create it. Weft shows it in full only once. It can read and edit your notebooks, so keep it on your machine or server.
+Open [Access](/settings/keys). If you see a choice, select **Unencrypted notebooks** for this API.
+Create a key and save it as `WEFT_API_KEY` before you leave the page.
+Anyone with the key can read and edit your notebooks. Revoke it in Access if you lose it.
 
 List your notebooks (use your relay’s URL if you self-host).
 
@@ -91,9 +92,10 @@ Fetch `GET /api/documents` again to see new folders and other changes to the not
 
 The following routes are relative to `$PAGE`.
 
-- `GET /history` returns edit and checkpoint `points`, the operation `head`, and the retention `floor`. The default limit is 1,000 operations, plus retained checkpoints.
+- `GET /history` returns edit and checkpoint `points`, the operation `head`, and the retention `floor`. Pages with history also include a `restoreToken`. The default limit is 1,000 operations, plus retained checkpoints.
 - `GET /at?seq={seq}` returns the native page and overlay at an operation sequence in a binary snapshot. A sequence below the floor returns `410`.
-- `POST /revert` restores a history point and records a new checkpoint. Send `{"toSeq":123}` for an operation or `{"toSnapshot":456}` with a checkpoint’s `snapSeq`.
+- `GET /at?snapshot={snapSeq}` reads the exact checkpoint listed in `/history`. Several tablet saves can share one operation sequence. Use `snapSeq` to tell them apart. A missing checkpoint returns `404`.
+- `POST /revert` restores a history point and records a new checkpoint. Include the `restoreToken` from `GET /history` with either `toSeq` (operation) or `toSnapshot` (checkpoint). Retrying the same request returns the original result. On `409`, fetch history and review the newer page before restoring. Older clients that omit the token can overwrite newer edits.
 
 ## Build a sync client
 

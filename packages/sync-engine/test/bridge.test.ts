@@ -440,7 +440,7 @@ test('a new anchored GROUP (treeNode with anchor) flags incomplete', () => {
     expect(diffToOps(before, after.serialize()).complete).toBe(false)
 })
 
-test('mergeForSnapshot does not resurrect a stroke the tablet DELETED (phantom fix)', () => {
+test('only the tablet’s exact starting page distinguishes undo from late ink', () => {
     // tablet drew a stroke, undid it (block removed outright), but the
     // cloud's union previously re-added it as a phantom (web-only).
     const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
@@ -469,7 +469,8 @@ test('mergeForSnapshot does not resurrect a stroke the tablet DELETED (phantom f
     ) as never
     const tabletAfter = td.serialize()
 
-    const merged = mergeForSnapshot(tabletAfter, cloud)
+    expect(liveKeys(mergeForSnapshot(tabletAfter, cloud))).toContain(aKey)
+    const merged = mergeForSnapshot(tabletAfter, cloud, { baseRm: withAB })
     const keys = liveKeys(merged)
     expect(keys).not.toContain(aKey) // deleted A not resurrected
     expect(keys).toContain(bKey) // B preserved
@@ -506,7 +507,7 @@ test('deviceRemovedTombstones converges a device UNDO the diff cannot see', () =
         (b) => !(b.type === 'sceneLineItem' && liveKeyOf(td, b.itemId) === aKey),
     ) as never
 
-    const tombs = deviceRemovedTombstones(cloud, td.serialize())
+    const tombs = deviceRemovedTombstones(cloud, td.serialize(), withAB)
     const keys = tombs.map((o) => `${o.id.author ?? 'sys'}:${o.id.clock}`)
     expect(keys).toContain(aKey) // A's deletion propagates
     // the concurrent web stroke C is not tombstoned (tablet never saw that author)

@@ -141,6 +141,25 @@ pub(crate) struct FileStamp {
     changed: (i64, i64),
 }
 
+/// Read a newly opened native file only if it stays at the expected revision.
+pub(crate) fn read_stable(file: &std::fs::File, limit: u64, expected: Option<&FileStamp>) -> io::Result<Vec<u8>> {
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native file"));
+    }
+    let changed = || io::Error::new(io::ErrorKind::WouldBlock, "native file changed during read");
+    let before = FileStamp::from_metadata(&info).ok_or_else(changed)?;
+    if expected.is_some_and(|stamp| stamp != &before) {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    file.take(info.len().saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != info.len() || FileStamp::from_metadata(&file.metadata()?) != Some(before) {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
 impl FileStamp {
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
@@ -160,20 +179,7 @@ impl FileStamp {
     }
 }
 
-/// Image asset filenames: tight allow-list, no traversal.
-pub fn valid_asset_filename(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if !matches!(ext, "png" | "jpg" | "jpeg") {
-        return false;
-    }
-    !stem.is_empty()
-        && stem.len() <= 64
-        && stem
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
+pub use weft_revisions::catalogue::valid_asset_filename;
 
 /// A doc/page id that cannot escape its store directory (defense-in-depth
 /// behind the route guards: never let a traversable segment reach the fs).
@@ -207,7 +213,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
+    pub(crate) fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
         self.editor_page_locks.then(|| qt_lock::NotebookLocks::acquire(doc)).transpose()
     }
 
@@ -259,7 +265,7 @@ impl Store {
         self.xochitl_dir.join(".tree")
     }
 
-    async fn page_lock(&self, doc: &str, page: &str) -> Arc<Mutex<()>> {
+    pub(crate) async fn page_lock(&self, doc: &str, page: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
             .entry(format!("{doc}/{page}"))
@@ -795,7 +801,7 @@ impl Store {
         if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
             return false;
         }
-        self.publish_document_metadata(doc, parent, metadata.to_string().as_bytes(), || Ok(())).is_ok()
+        self.publish_document_metadata(doc, parent, metadata.to_string().as_bytes(), 0o666, || Ok(())).is_ok()
     }
 
     /// Make one complete native catalogue. Page position keys are shared by PDF
@@ -957,7 +963,7 @@ impl Store {
             return false;
         };
         self.record_document_reload(doc, false).is_ok()
-            && self.publish_document_metadata(doc, parent, meta_json.as_bytes(), || {
+            && self.publish_document_metadata(doc, parent, meta_json.as_bytes(), 0o666, || {
                 for path in [
                     self.xochitl_dir.join(doc),
                     self.xochitl_dir.join(format!("{doc}.content")),
@@ -977,18 +983,19 @@ impl Store {
             }).is_ok()
     }
 
-    fn publish_document_metadata(
+    pub(crate) fn publish_document_metadata(
         &self,
         doc: &str,
         parent: &str,
         bytes: &[u8],
+        mode: u32,
         check: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if !safe_id(doc) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe document ID"));
         }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
-        install_new_file(&path, bytes, || {
+        install_new_file(&path, bytes, mode, || {
             check()?;
             if !self.can_apply_parent(doc, parent) {
                 return Err(std::io::Error::new(
@@ -1009,10 +1016,7 @@ impl Store {
                 return false;
             }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
-            let Ok(raw) = std::fs::read(path) else {
-                return false;
-            };
-            let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            let Ok(metadata) = read_inventory_metadata(&path) else {
                 return false;
             };
             if metadata["type"] != "CollectionType"
@@ -1571,6 +1575,25 @@ pub(crate) struct PdfCatalogue<'a> {
     pub zoom: Option<&'a ZoomInfo>,
 }
 
+fn live_pages(content: &serde_json::Value) -> Option<(Vec<&serde_json::Value>, bool)> {
+    use weft_revisions::catalogue::{deleted, ordered_pages};
+    if let Some(pages) = ordered_pages(content) {
+        return Some((pages.map(|(_, page)| page).collect(), true));
+    }
+    // PDFs and older catalogues retain their stored order.
+    let pages = content.pointer("/cPages/pages")?.as_array()?;
+    let mut live = Vec::new();
+    let mut valid = true;
+    for page in pages {
+        match deleted(page) {
+            Some(false) => live.push(page),
+            Some(true) => {}
+            None => valid = false,
+        }
+    }
+    Some((live, valid))
+}
+
 fn list_pages(
     content: &serde_json::Value,
     dir: &Path,
@@ -1582,18 +1605,9 @@ fn list_pages(
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
     // Format v2: cPages.pages = [{id, template: {value}, redir: {value}, deleted?}]
-    if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
+    if let Some((arr, valid)) = live_pages(content) {
+        verified &= valid;
         for p in arr {
-            if let Some(deleted) = p.get("deleted") {
-                match deleted["value"].as_i64() {
-                    Some(1) => continue,
-                    Some(0) => {}
-                    _ => {
-                        verified = false;
-                        continue;
-                    }
-                }
-            }
             if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
                 let template = p
                     .pointer("/template/value")
@@ -1680,26 +1694,10 @@ fn list_pages(
 /// counting only non-deleted pages — the value xochitl stores in metadata
 /// lastOpenedPage. None when the page is absent or deleted.
 fn page_index(content: &serde_json::Value, page: &str) -> Option<u64> {
-    if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
-        let mut idx: u64 = 0;
-        for p in arr {
-            if p.get("deleted").is_some_and(|reg| reg["value"].as_i64() != Some(0)) {
-                continue;
-            }
-            if p.get("id").and_then(|v| v.as_str()) == Some(page) {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-        return None;
+    if let Some((pages, _)) = live_pages(content) {
+        return pages.iter().position(|p| p["id"] == page).map(|i| i as u64);
     }
-    if let Some(arr) = content.get("pages").and_then(|v| v.as_array()) {
-        return arr
-            .iter()
-            .position(|p| p.as_str() == Some(page))
-            .map(|i| i as u64);
-    }
-    None
+    content.get("pages")?.as_array()?.iter().position(|p| p == page).map(|i| i as u64)
 }
 
 pub(crate) fn modified_since_epoch(path: &Path) -> Option<std::time::Duration> {
@@ -1734,17 +1732,9 @@ fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {
     const MAX_METADATA: u64 = 4 << 20;
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_METADATA {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue file"));
-    }
-    let mut bytes = Vec::new();
-    (&file).take(MAX_METADATA + 1).read_to_end(&mut bytes)?;
-    if FileStamp::from_metadata(&info) != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native metadata changed during read"));
-    }
+    let bytes = read_stable(&file, MAX_METADATA, None)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if bytes.len() as u64 > MAX_METADATA || !value.is_object() {
+    if !value.is_object() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue metadata"));
     }
     Ok(value)
@@ -1761,10 +1751,10 @@ pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result
     atomic_write_checked(path, bytes, true, |_| Ok(()))
 }
 
-fn install_new_file(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn install_new_file(path: &Path, bytes: &[u8], mode: u32, check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     let directory = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
     let mut staged = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o666))
+        .permissions(std::fs::Permissions::from_mode(mode))
         .tempfile_in(directory)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
@@ -1796,7 +1786,7 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-fn atomic_write_checked<T>(
+pub(crate) fn atomic_write_checked<T>(
     path: &Path,
     bytes: &[u8],
     durable_directory: bool,
@@ -1836,6 +1826,16 @@ fn atomic_write_checked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_the_inventoried_file() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let prior = FileStamp::from_metadata(&f.as_file().metadata().unwrap());
+        std::fs::write(f.path(), b"ink").unwrap();
+        assert_eq!(read_stable(f.as_file(), 3, prior.as_ref()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(read_stable(f.as_file(), 2, None).is_err());
+        assert_eq!(read_stable(f.as_file(), 3, None).unwrap(), b"ink");
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1897,8 +1897,13 @@ mod tests {
         std::fs::write(
             &content,
             serde_json::json!({
+                "fileType": "notebook", "formatVersion": 2,
                 "cPages": {
-                    "pages": [{"id": previous}, {"id": PAGE}],
+                    "pages": [
+                        {"id": PAGE, "idx": {"value": "bc"}},
+                        {"id": DOC, "idx": {"value": "ba"}, "deleted": {"value": 1}},
+                        {"id": previous, "idx": {"value": "bb"}}
+                    ],
                     "lastOpened": {"timestamp": "1:1", "value": previous}
                 },
             })
@@ -1910,6 +1915,8 @@ mod tests {
         assert!(store.apply_last_opened(DOC, PAGE, 2000));
         let native: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&content).unwrap()).unwrap();
+        let (pages, _) = list_pages(&native, root.path(), DOC);
+        assert_eq!(pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [previous, PAGE]);
         assert_eq!(native["cPages"]["lastOpened"]["value"], PAGE);
         let native_meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
@@ -2101,14 +2108,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
 
         let store = Store::new(directory.path().into());
-        let error = store.publish_document_metadata("document", "", b"new", || Ok(()))
+        let error = store.publish_document_metadata("document", "", b"new", 0o666, || Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
 
         assert!(store.create_folder("folder", "Folder", ""));
         let folder = directory.path().join("folder.metadata");
-        let error = store.publish_document_metadata("child", "folder", b"new", || {
+        let error = store.publish_document_metadata("child", "folder", b"new", 0o666, || {
             std::fs::remove_file(&folder)
         }).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);

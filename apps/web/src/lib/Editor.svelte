@@ -2,7 +2,7 @@
     import { onMount } from 'svelte'
     import { afterNavigate, beforeNavigate, goto } from '$app/navigation'
     import { navigating } from '$app/state'
-    import type { NotebookReplica, StudioController } from './tldraw/controller'
+    import type { NotebookPage, NotebookReplica, StudioController } from './tldraw/controller'
     import { replicaLockKey, useReplica } from './replicaSweep'
     import { loadNotebookEditor } from './loadNotebookEditor'
     import { readCachedDocumentList } from './library-cache'
@@ -10,8 +10,8 @@
     import type { PdfPreview } from './pdf-preview'
     import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId, replica, templateName, requireFreshBootstrap, menuTarget }: {
-        docId: string; pageId: string; replica?: NotebookReplica; templateName?: string
+    let { docId, pageId, notebook, replica, templateName, requireFreshBootstrap, menuTarget }: {
+        docId: string; pageId: string; notebook?: NotebookPage; replica?: NotebookReplica; templateName?: string
         requireFreshBootstrap?: boolean; menuTarget?: HTMLElement
     } = $props()
     const loadTemplate = createPageTemplateSource()
@@ -24,7 +24,7 @@
     // Protect the offline page as soon as its route mounts, including while
     // the editor bundle is still downloading.
     $effect.pre(() => {
-        if (downloadFailed) return
+        if (notebook || downloadFailed) return
         const key = replicaLockKey(`${docId}/${pageId}`, replica?.account.key)
         const lifetime = new AbortController()
         void useReplica(key, lifetime.signal).catch(() => {})
@@ -37,6 +37,7 @@
     let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
     let pdfOpen: { key: string; abort: AbortController; preview?: Promise<PdfPreview | null> } | undefined
     function openPdfPreview(docId: string, pageId: string) {
+        if (notebook) return
         const key = `${docId}/${pageId}`
         if (pdfOpen?.key === key) return pdfOpen.preview
         pdfOpen?.abort.abort()
@@ -102,7 +103,7 @@
         legacyHeld = false
         imageRecoveryNeedsSecureConnection = next?.interruptedImageRecovery === 'secure-connection-required'
         imageNotice = ''
-        unwatchImages = next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
+        unwatchImages = notebook ? undefined : next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
         // React can swap the persistent editor after SvelteKit has committed.
         if (next && frozen && (frozen.docId !== docId || frozen.pageId !== pageId)) resumeEditor()
         else if (next && focusObserver) restoreCanvasInput()
@@ -111,6 +112,16 @@
     let saveError = $state('')
     let navigation = 0
     let historyEntry = ''
+
+    export function idleNotebook() {
+        return controller?.idleNotebook
+    }
+
+    export async function save() {
+        controller?.completeNavigationGesture()
+        controller?.blurForNavigation()
+        await controller?.saveBeforeNavigation()
+    }
 
     async function handleImage(id: string, discard = false) {
         const source = controller
@@ -224,7 +235,7 @@
             createElement = react.createElement
             TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { docId, pageId, replica, requireFreshBootstrap, menuTarget,
+            root.render(createElement(TldrawApp, { notebook, docId, pageId, replica, requireFreshBootstrap, menuTarget,
                 onController, loadTemplate, pdfPreview: openPdfPreview(docId, pageId) }))
             console.debug(`weft:boot react-render-called +${since()}ms after nav`)
         })()
@@ -250,7 +261,7 @@
         const menu = menuTarget
         const pdfPreview = openPdfPreview(d, p)
         if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { docId: d, pageId: p, replica: current,
+            root.render(createElement(TldrawApp, { notebook, docId: d, pageId: p, replica: current,
                 requireFreshBootstrap: fresh, menuTarget: menu, onController, loadTemplate, pdfPreview }))
         }
     })

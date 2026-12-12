@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { mergeNativeEdits } from '../src/native-page-merge'
 import {
     createRootText, crdtId, deleteText, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -52,6 +53,16 @@ test('a stale omission never erases relay ink and a stale copy cannot resurrect 
     const merged = merge(base, local, head)
     expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([11, 20, 30])
     expect(merged.findLineItem(erased.itemId)?.deletedLength).toBe(1)
+})
+
+test('a missing layer declaration cannot prove a physical undo', () => {
+    const draft = RmDocument.empty(owner)
+    const live = RmDocument.parse(draft.serialize())
+    live.appendLine(line(10), { authorUuid: owner })
+    const base = live.serialize()
+    live.appendLine(line(20), { authorUuid: relay })
+    draft.blocks.splice(draft.blocks.findIndex(b => b.type === 'sceneTree'), 1)
+    expect(mergeNativeEdits(base, draft.serialize(), live.serialize()).ok).toBe(false)
 })
 
 test('explicit scene erase preserves the original placement and a concurrent head addition', () => {
@@ -200,8 +211,10 @@ for (const nested of [false, true]) {
             group.parentId = layer
             group.leftId = crdtId(0, 0)
         }
+        const old = initial.appendLine(line(10), { authorUuid: owner, parentId: parent })
         const base = initial.serialize()
         const local = RmDocument.parse(base)
+        local.tombstone(old.itemId)
         const head = RmDocument.parse(base)
         const erased = local.blocks.find(block => block.type === 'sceneGroupItem'
             && block.nodeId?.part2 === layer.part2)
@@ -209,11 +222,49 @@ for (const nested of [false, true]) {
         erased.deletedLength = 1
         erased.nodeId = null
         head.appendLine(line(20), { authorUuid: relay, parentId: parent })
-        expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-            ok: false, reason: 'Native layer erase would hide a concurrent edit',
-        })
+        if (nested) head.setLayerVisible(layer, false, { authorUuid: relay })
+        for (const reconcile of [mergeNativePages, mergeNativeEdits]) {
+            for (const [draft, live] of [[local, head], [head, local]] as const) {
+                const result = reconcile(base, draft.serialize(), live.serialize())
+                if (!result.ok) throw Error(result.reason)
+                const doc = RmDocument.parse(result.bytes)
+                expect(doc.layers().map(l => [l.nodeId, l.visible])).toEqual([[layer, !nested]])
+                expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
+                expect(reconcile(base, draft.serialize(), result.bytes)).toEqual(result)
+                const later = RmDocument.parse(result.bytes)
+                const membership = later.blocks.find(b => b.type === 'sceneGroupItem' && b.nodeId?.part2 === layer.part2)
+                if (membership?.type !== 'sceneGroupItem') throw Error('Missing membership')
+                membership.deletedLength = 1
+                membership.nodeId = null
+                const deletion = reconcile(result.bytes, later.serialize(), result.bytes)
+                if (!deletion.ok) throw Error(deletion.reason)
+                expect(RmDocument.parse(deletion.bytes).layers()).toHaveLength(0)
+            }
+        }
     })
 }
+
+test('ink follows a moved group without restoring its deleted parent', () => {
+    const moved = RmDocument.empty(owner)
+    const outer = moved.blocks.find(b => b.type === 'sceneGroupItem')!
+    const inner = moved.createLayer('Moved', { authorUuid: owner })
+    const link = moved.blocks.findLast(b => b.type === 'sceneGroupItem')!
+    link.parentId = outer.nodeId!
+    link.leftId = crdtId(0, 0)
+    const base = moved.serialize()
+    const peer = RmDocument.parse(base)
+    peer.appendLine(line(30), { authorUuid: tablet, parentId: inner })
+    const id = crdtId(link.itemId.part1, 999)
+    moved.blocks.push({ ...link, itemId: id, parentId: outer.parentId, leftId: outer.itemId })
+    for (const item of [outer, link]) {
+        item.deletedLength = 1
+        item.nodeId = null
+    }
+    for (const doc of [merge(base, moved, peer), merge(base, peer, moved)]) {
+        expect(doc.layers().map(l => l.nodeId)).toEqual([inner])
+        expect([...doc.tree().walk()].map(([, item]) => item.kind)).toEqual(['group', 'line'])
+    }
+})
 
 for (const hasRootText of [false, true]) {
     test(`cyclic text cannot be imported into a page ${hasRootText ? 'with' : 'without'} existing text`, () => {

@@ -35,12 +35,14 @@ test('tablet setup reports only the signed-in account and survives relay restart
             state: 'not-started', active: false,
         })
 
+        server.store.db.run('UPDATE device_tokens SET id=NULL WHERE token=?', [token])
         server.stop()
         server = startCloud({ port: 0, db })
         expect(await (await status(owner)).json()).toEqual({ state: 'contacted', active: false })
 
         const listed = await call('/api/devices', { headers: owner })
         const { devices } = await listed.json()
+        expect(devices[0].id).toBeString()
         expect((await call(`/api/devices/${devices[0].id}`, { method: 'DELETE', headers: owner })).status).toBe(200)
         expect(await (await status(owner)).json()).toEqual({ state: 'not-started', active: false })
     } finally {
