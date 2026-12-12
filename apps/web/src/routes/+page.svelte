@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { dev } from '$app/environment'
+    import type { Component } from 'svelte'
     import { docsUrl } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
@@ -12,6 +14,18 @@
     // Auth state for the in-body CTA (the header has its own copy).
     let userLabel = $state<string | null>(null)
     let ready = $state(false)
+    let LogoPreview = $state<Component<{ setHeaderIcon: (url: string | undefined) => void }>>()
+    let headerIcon = $state<string>()
+
+    if (dev) {
+        onMount(() => {
+            if (new URLSearchParams(location.search).has('logo-preview')) {
+                void import('$lib/components/logo-preview/LogoPreview.svelte').then((module) => {
+                    LogoPreview = module.default
+                })
+            }
+        })
+    }
 
     onMount(() => {
         if (clerkEnabled()) {
@@ -30,7 +44,10 @@
     <div
         class="mx-auto grid size-full min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] gap-4 p-4"
     >
-        <SiteHeader />
+        <SiteHeader wordmarkIcon={headerIcon} />
+        {#if dev && LogoPreview}
+            <LogoPreview setHeaderIcon={(url) => (headerIcon = url)} />
+        {/if}
 
         <main>
             <div>
