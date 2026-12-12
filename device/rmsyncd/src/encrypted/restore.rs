@@ -58,6 +58,27 @@ fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
     Ok(())
 }
 
+// A PDF or EPUB can have pages with no annotations.
+pub(super) fn complete(
+    content: &serde_json::Value,
+    kind: Option<&str>,
+    has: impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    let pages = document_order(content).ok_or_else(invalid)?;
+    let (pdf, epub) = (has("pdf"), has("epub"));
+    let actual = content["fileType"].as_str().ok_or_else(invalid)?;
+    let ready = match actual {
+        "notebook" => !pdf && !epub && pages.iter().all(|id| has(&format!("{id}/ink"))),
+        "pdf" => pdf && !epub,
+        "epub" => epub,
+        _ => false,
+    };
+    if !ready || kind.is_some_and(|k| k != actual) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Notebook {
     // Directory keys pin membership. A fresh install starts at the latest
     // confirmed save. An interrupted install must finish that exact version.
@@ -103,32 +124,10 @@ impl Notebook {
             return Err(invalid());
         }
         let content: serde_json::Value = serde_json::from_slice(&read("content")?)?;
-        let pages = document_order(&content).ok_or_else(invalid)?;
         let mut keys = native_keys(&log, pin, log.keys(pin))?;
         keys.remove("document");
         keys.remove("metadata");
-        // An unannotated PDF or EPUB page need not have a .rm file.
-        let pdf = keys.contains("pdf");
-        let epub = keys.contains("epub");
-        let complete = match content["fileType"].as_str() {
-            Some("notebook") => {
-                !pdf && !epub
-                    && pages
-                        .iter()
-                        .all(|id| keys.contains(format!("{id}/ink").as_str()))
-            }
-            Some("pdf") => pdf && !epub,
-            Some("epub") => epub,
-            _ => false,
-        };
-        if !complete
-            || self
-                .kind
-                .as_ref()
-                .is_some_and(|kind| content["fileType"] != *kind)
-        {
-            return Err(invalid());
-        }
+        complete(&content, self.kind.as_deref(), |key| keys.contains(key))?;
         if !absent(&meta)? {
             // Existing copies go through exact enrollment, never repair.
             if !absent(&folder.join(&marker))? {

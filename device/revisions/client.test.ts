@@ -927,11 +927,12 @@ test('one library key follows new books and their independent saves', async () =
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const source = newNotebookKey('http://127.0.0.1:' + relay.port)
     const foreign = newNotebookKey(source.relay)
+    let rootScope = ''
     const drop = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
         const url = new URL(req.url)
         const reply = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
         // Lose the receipt for every accepted directory write.
-        return req.method === 'PUT' && reply.ok && ![source, foreign].some(k => url.pathname.includes(k.library))
+        return req.method === 'PUT' && reply.ok && url.pathname.includes(rootScope)
             ? new Response(null, { status: 502 }) : reply
     } })
     const url = 'http://127.0.0.1:' + drop.port
@@ -950,6 +951,7 @@ test('one library key follows new books and their independent saves', async () =
     const disk = new MemoryStorage()
     const library = await Library.create(url, token, disk)
     const backup = library.keyFile
+    rootScope = JSON.parse(backup).library
     const recover = (file: string, relay = url) => Library.recover(file, relay, token, new MemoryStorage())
     const stale = await recover(backup)
     try {
@@ -1026,6 +1028,28 @@ test('one library key follows new books and their independent saves', async () =
             expect((await Bun.file(published).json()).parent).toBe(folder)
             expect(await Bun.file(join(live, folder + '.metadata')).json()).toMatchObject({ visibleName: 'Design' })
             expect(await Bun.file(join(live, document, page + '.rm')).bytes()).toEqual(drawn)
+
+            const added = crypto.randomUUID()
+            mkdirSync(join(live, added))
+            for (const suffix of ['.metadata', '.content']) cpSync(join(live, document + suffix), join(live, added + suffix))
+            writeFileSync(join(live, added, page + '.rm'), blank)
+            // The original recovery file predates both notebooks. The proxy
+            // drops the reply when the tablet publishes this registration.
+            for (let i = 0; ; i++) {
+                const latest = await recover(backup)
+                try {
+                    if (latest.list().some(e => e.document === added)) {
+                        const { book, tip } = await latest.open(added)
+                        expect(await book.read(tip, ink)).toEqual(blank)
+                        book.close()
+                        break
+                    }
+                } finally {
+                    latest.close()
+                }
+                if (i === 40) throw Error('Tablet creation did not reach the library')
+                await Bun.sleep(180)
+            }
         } finally {
             child.kill()
             await child.exited

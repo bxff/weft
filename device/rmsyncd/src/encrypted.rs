@@ -449,6 +449,13 @@ impl Notebook {
         }
         let mut journal = self.journal.lock().unwrap();
         let start = journal.ids().len();
+        if self.kind.is_some() {
+            let (path, stamp) = files.get("content").ok_or_else(invalid)?;
+            let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+            restore::complete(&content, self.kind.as_deref(), |key| {
+                files.contains_key(key)
+            })?;
+        }
         let verify = || {
             if inventory(root, &self.document)? != files {
                 return Err(io::Error::other("Notebook changed during capture"));
@@ -460,6 +467,18 @@ impl Notebook {
             .filter(|(key, (_, stamp))| self.stamps.get(*key).is_none_or(|(_, old)| old != stamp))
             .flat_map(|(key, (path, stamp))| {
                 capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+            })
+            .map(|input| {
+                let (key, bytes) = input?;
+                if self.kind.is_some() {
+                    if key.contains('/') {
+                        delivery::checked_item(&key, &bytes)?;
+                    } else if key == "metadata" {
+                        let meta = serde_json::from_slice(&bytes)?;
+                        weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                    }
+                }
+                Ok((key, bytes))
             });
         if let Some(pin) = join {
             if !journal.history().live_contains(&self.library, pin)
@@ -549,7 +568,8 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
         loop {
             match events.recv().await {
                 Ok((doc, _)) => {
-                    if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
+                    let clients = registry.lock().unwrap();
+                    if let Some((_, signal)) = clients.get(&doc).or_else(|| clients.get("")) {
                         signal.received.notify_one();
                     }
                 }

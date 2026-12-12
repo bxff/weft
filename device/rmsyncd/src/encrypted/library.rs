@@ -1,5 +1,6 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
+mod discover;
 use super::*;
 use crate::server::AppState;
 use weft_revisions::directory::{decode, Book, Entry};
@@ -19,6 +20,8 @@ pub(super) struct Directory {
     journal: Mutex<Journal>,
     relay: relay::Relay,
     opened: BTreeMap<String, Option<Book>>,
+    pending: BTreeMap<String, discover::Pending>,
+    dirty: bool,
 }
 
 impl Key {
@@ -37,11 +40,18 @@ impl Key {
         let home = Home::Standalone(live).prepare(&path)?;
         let dir = path.join("directory");
         Home::Library(&home).prepare(&dir)?;
+        let journal = Journal::open(&dir, vault)?;
+        let pending = match journal.enrollment(&relay.writer)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => BTreeMap::new(),
+        };
         Ok(Directory {
             path,
             home,
             library: self.library,
-            journal: Mutex::new(Journal::open(&dir, vault)?),
+            journal: Mutex::new(journal),
+            pending,
+            dirty: false,
             relay,
             opened: BTreeMap::new(),
         })
@@ -62,49 +72,91 @@ impl Directory {
             .insert(String::new(), (self.library.clone(), signal.clone()));
         tokio::spawn(async move {
             let pin = self.relay.from.clone().unwrap();
-            // Open existing writers from the verified cache even when offline.
-            let mut result = match self.entries(&pin) {
-                Ok(entries) => self.follow(entries, &sync, &state, &registry).await,
-                Err(_) => Ok(()),
-            };
-            // The first probe must include every cached book.
-            tokio::spawn(relay::poll(sync.clone(), registry.clone()));
+            // Resume local writers before the first relay check. A book can
+            // keep recording edits even while its first upload is pending.
+            let mut poll = true;
+            let mut pull = false;
+            let mut last_write = std::time::Instant::now();
             loop {
+                if pull {
+                    match self.relay.bootstrap(&self.journal, &pin).await {
+                        Ok(()) => pull = false,
+                        Err(e) => eprintln!("Encrypted library pull pending: {e}"),
+                    }
+                    signal.report(&self.journal.lock().unwrap());
+                }
+                let batch = last_write.elapsed() < Duration::from_secs(1);
+                let result = self
+                    .refresh(&pin, &sync, &state, &registry, batch, pull)
+                    .await;
                 match result {
-                    Ok(()) => signal.wake.notified().await,
-                    Err(error) => {
-                        eprintln!("Encrypted library pending: {error}");
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(true) => {
+                        last_write = std::time::Instant::now();
+                        signal.report(&self.journal.lock().unwrap());
+                        signal.received.notify_one();
+                    }
+                    Ok(false) => (),
+                    Err(e) => {
+                        // A lost answer or competing addition needs a new pull.
+                        pull = true;
+                        if !poll || self.journal.lock().unwrap().ids().len() != 0 {
+                            eprintln!("Encrypted directory pending: {e}");
+                        }
                     }
                 }
-                let pulled = self
-                    .relay
-                    .bootstrap(&self.journal, &pin)
-                    .await
-                    .and_then(|_| self.entries(&pin));
-                signal.report(&self.journal.lock().unwrap());
-                result = match pulled {
-                    Ok(entries) => self.follow(entries, &sync, &state, &registry).await,
-                    Err(error) => Err(error),
+                if poll {
+                    tokio::spawn(relay::poll(sync.clone(), registry.clone()));
+                    poll = false;
+                }
+                let delay = if pull || self.pending.is_empty() {
+                    5
+                } else {
+                    1
                 };
+                tokio::select! {
+                    _ = signal.wake.notified() => pull = true,
+                    _ = signal.received.notified(), if !pull => {},
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                }
             }
         });
     }
 
-    fn entries(&self, pin: &str) -> io::Result<Vec<Entry>> {
-        let journal = self.journal.lock().unwrap();
-        let head = journal.history().directory_head(pin).ok_or_else(invalid)?;
-        let bytes = journal.read(&head, "directory")?.ok_or_else(invalid)?;
-        decode(&bytes, &self.library).map_err(io::Error::other)
-    }
-
-    async fn follow(
+    async fn refresh(
         &mut self,
-        entries: Vec<Entry>,
+        pin: &str,
         sync: &relay::Connection,
         state: &AppState,
         registry: &Registry,
-    ) -> io::Result<()> {
+        batch: bool,
+        offline: bool,
+    ) -> io::Result<bool> {
+        let (head, mut entries) = self.entries(pin)?;
+        if let Err(e) = self.follow(&entries, sync, state, registry).await {
+            eprintln!("Encrypted library pending: {e}");
+        }
+        let additions = tokio::task::block_in_place(|| self.scan(&entries, sync, state, registry))?;
+        if offline || additions.is_empty() {
+            return Ok(false);
+        }
+        // Give a bulk import one second to collect other completed books.
+        let ready = additions.iter().filter(|e| e.book.is_some()).count();
+        if batch && ready < self.pending.len() {
+            return Ok(false);
+        }
+        entries.extend(additions);
+        entries.sort_by(|a, b| a.document.cmp(&b.document));
+        self.relay
+            .publish_directory(&self.journal, head, &entries)
+            .await?;
+        Ok(true)
+    }
+
+    fn entries(&self, pin: &str) -> io::Result<(String, Vec<Entry>)> {
+        let journal = self.journal.lock().unwrap();
+        let head = journal.history().directory_head(pin).ok_or_else(invalid)?;
+        let bytes = journal.read(&head, "directory")?.ok_or_else(invalid)?;
+        let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
         // A rename may change metadata. It may never substitute the keys of
         // an enrolled writer or reuse a book's scope for another document.
         let mut remaining = self.opened.len();
@@ -119,6 +171,16 @@ impl Directory {
         if remaining != 0 {
             return Err(invalid());
         }
+        Ok((head, entries))
+    }
+
+    async fn follow(
+        &mut self,
+        entries: &[Entry],
+        sync: &relay::Connection,
+        state: &AppState,
+        registry: &Registry,
+    ) -> io::Result<()> {
         let mut visible = BTreeSet::from([String::new()]);
         let mut pending = Ok(());
         for entry in entries {
@@ -134,12 +196,14 @@ impl Directory {
                 visible.insert(entry.document.clone());
             }
             if !self.opened.contains_key(&entry.document) {
-                if let Err(e) = self.enroll(&entry, parent, sync, state, registry).await {
+                if let Err(e) = self.enroll(entry, parent, sync, state, registry).await {
                     pending = Err(e);
                     continue;
                 }
+                self.dirty |= self.pending.remove(&entry.document).is_some();
+                self.opened
+                    .insert(entry.document.clone(), entry.book.clone());
             }
-            self.opened.insert(entry.document, entry.book);
         }
         pending
     }
@@ -153,6 +217,25 @@ impl Directory {
         registry: &Registry,
     ) -> io::Result<()> {
         let doc = &entry.document;
+        if let Some((id, local)) = self.pending.iter().find(|(id, pending)| {
+            id.eq_ignore_ascii_case(doc)
+                || entry
+                    .book
+                    .as_ref()
+                    .is_some_and(|b| b.library == pending.library)
+        }) {
+            let book = entry.book.as_ref().ok_or_else(invalid)?;
+            if id != doc
+                || local.library != book.library
+                || local.key != book.key
+                || local.kind != book.kind
+            {
+                return Err(invalid());
+            }
+            if local.log.is_some() {
+                return Ok(());
+            }
+        }
         if let Some(book) = &entry.book {
             let enrollment = Enrollment {
                 document: doc.clone(),
@@ -190,10 +273,7 @@ impl Directory {
                 },
             )?;
         } else {
-            let mut files = Files::new();
-            add(&mut files, "metadata".to_owned(), path.clone())?;
-            let current: serde_json::Value =
-                serde_json::from_slice(&read_stamped(&path, &files["metadata"].1)?)?;
+            let current: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
             if current["type"] != "CollectionType"
                 || current["parent"] != parent
                 || current["deleted"] == true

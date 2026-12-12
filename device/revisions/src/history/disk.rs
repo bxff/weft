@@ -517,7 +517,38 @@ impl Journal {
         Ok(())
     }
 
+    /// A tablet must keep keys for newly created books across a crash, even
+    /// before it can add them to the shared directory.
+    pub fn enrollment(&self, writer: &str) -> io::Result<Option<Vec<u8>>> {
+        self.check_root()?;
+        let bytes = match read_bounded(&self.root.join(".pending-books"), LIMIT) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        self.history
+            .vault
+            .decrypt(Kind::Data, &bytes, &format!("books/1/{writer}"))
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
+    pub fn save_enrollment(&mut self, writer: &str, bytes: &[u8]) -> io::Result<()> {
+        let sealed = self
+            .history
+            .vault
+            .encrypt(Kind::Data, bytes, &format!("books/1/{writer}"))
+            .map_err(io::Error::other)?;
+        if sealed.len() > LIMIT {
+            return Err(io::Error::other(INVALID));
+        }
+        self.write_packet(&self.root.join(".pending-books"), &sealed, true)
+    }
+
     fn persist(&mut self, path: &Path, sealed: &[u8]) -> io::Result<()> {
+        self.write_packet(path, sealed, false)
+    }
+
+    fn write_packet(&mut self, path: &Path, sealed: &[u8], replace: bool) -> io::Result<()> {
         if self.uncertain {
             return Err(io::Error::other("Reopen the local journal"));
         }
@@ -528,7 +559,12 @@ impl Journal {
         staged.write_all(sealed)?;
         staged.as_file().sync_all()?;
         self.uncertain = true;
-        staged.persist_noclobber(path).map_err(|e| e.error)?;
+        if replace {
+            staged.persist(path)
+        } else {
+            staged.persist_noclobber(path)
+        }
+        .map_err(|e| e.error)?;
         self.lock.sync_all()?;
         self.check_root()?;
         self.uncertain = false;

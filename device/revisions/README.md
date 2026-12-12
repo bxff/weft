@@ -111,7 +111,9 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
-To pair a tablet with the library, save \`library.tabletProfile(deviceToken)\` as its private profile. Create a new profile for each tablet. A new tablet downloads the latest confirmed copy of each registered notebook, including books you add later. Existing files must match. This preview skips folders in the trash. Books created on the tablet still need to be registered separately.
+A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
+
+A new tablet downloads the latest confirmed copy of each book. Existing files must match. The companion skips the trash and keeps missing documents in the encrypted library. Folder renames and moves don’t sync yet.
 
 Save this script in the repository root and set `PAGE_ID` to a page UUID.
 

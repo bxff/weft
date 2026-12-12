@@ -330,6 +330,38 @@ impl Relay {
         Ok(())
     }
 
+    /// The live directory is a compare-and-swap. Keep local enrollment
+    /// records until a subsequent pull confirms the new membership.
+    pub async fn publish_directory(
+        &mut self,
+        disk: &Mutex<Journal>,
+        parent: String,
+        entries: &[crate::directory::Entry],
+    ) -> io::Result<()> {
+        let branch = &self.feed.live;
+        let bytes = Storage::Tablet(disk).with(|log| {
+            if log.history().directory_head(&parent).as_ref() != Some(&parent) {
+                return Err(invalid());
+            }
+            let after = serde_json::to_vec(entries)?;
+            crate::directory::decode(&after, branch).map_err(io::Error::other)?;
+            let mut changes = Changes::new();
+            log.add_change(&mut changes, &parent, "directory".into(), Some(after))?;
+            log.history()
+                .prepare(
+                    branch.clone(),
+                    parent.clone(),
+                    Action::Edit,
+                    String::new(),
+                    changes,
+                )
+                .map_err(io::Error::other)
+        })?;
+        let id = Vault::id(&bytes);
+        self.feed.put(&id, branch, &parent, bytes).await?;
+        self.bootstrap(disk, &id).await
+    }
+
     /// A peer can publish during our last merge. The receipt pull confirms
     /// that tip even though it was absent from the earlier merge list.
     pub fn pending(&self, log: &Journal, held: &[String]) -> bool {

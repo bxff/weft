@@ -21,24 +21,30 @@ pub(super) enum Target<'a> {
     Source,
 }
 
+pub(super) fn checked_item<'a>(key: &'a str, bytes: &[u8]) -> io::Result<Target<'a>> {
+    let (page, file) = key
+        .split_once('/')
+        .filter(|(p, _)| uuid(p))
+        .ok_or_else(invalid)?;
+    match file {
+        "ink" if framed(bytes) => Ok(Target::Ink(page)),
+        _ if valid_image(file, bytes) => Ok(Target::Asset(page, file)),
+        _ => Err(invalid()),
+    }
+}
+
 pub(super) fn native_file<'a>(
     store: &Store,
     doc: &str,
     key: &'a str,
     bytes: &[u8],
 ) -> io::Result<(Target<'a>, PathBuf)> {
-    let (page, file) = key
-        .split_once('/')
-        .filter(|(p, _)| uuid(p))
-        .ok_or_else(invalid)?;
-    match file {
-        "ink" if framed(bytes) => Ok((Target::Ink(page), store.page_path(doc, page))),
-        _ if valid_image(file, bytes) => Ok((
-            Target::Asset(page, file),
-            store.xochitl_dir.join(doc).join(key),
-        )),
-        _ => Err(invalid()),
-    }
+    let item = checked_item(key, bytes)?;
+    let path = match item {
+        Target::Ink(page) => store.page_path(doc, page),
+        _ => store.xochitl_dir.join(doc).join(key),
+    };
+    Ok((item, path))
 }
 
 struct Change<'a> {
