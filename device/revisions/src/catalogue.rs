@@ -40,7 +40,7 @@ pub fn live_order(content: &Value) -> Option<Vec<String>> {
     for page in pages {
         let id = page["id"]
             .as_str()
-            .filter(|id| uuid(id) && seen.insert(*id))?;
+            .filter(|id| uuid(id) && seen.insert(id.to_ascii_lowercase()))?;
         if !deleted(page)? {
             order.push((position(page)?, id));
         }
@@ -206,6 +206,9 @@ pub fn revise(
         entry["deleted"]["timestamp"] = tick()?.into();
         tombstones.push(entry);
     }
+    if next.len() + tombstones.len() > MAX_PAGES {
+        return None;
+    }
     next.extend(tombstones);
     cp["pages"] = next.into();
     content["pageCount"] = pages.len().into();
@@ -214,15 +217,23 @@ pub fn revise(
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn reorder_pages(
+pub fn revise_pages(
     content: &[u8],
     order: Vec<String>,
     actor: &str,
+    add: Option<String>,
+    retire: Option<String>,
 ) -> Result<Vec<u8>, &'static str> {
     let invalid = "Invalid page order";
     let mut old: Value = serde_json::from_slice(content).map_err(|_| invalid)?;
     let before = live_order(&old).ok_or(invalid)?;
-    if before.len() != order.len() {
+    let previously: HashSet<_> = before.iter().collect();
+    let requested: HashSet<_> = order.iter().collect();
+    if (add.is_some() && retire.is_some())
+        || requested.len() != order.len()
+        || !requested.difference(&previously).copied().eq(add.iter())
+        || !previously.difference(&requested).copied().eq(retire.iter())
+    {
         return Err(invalid);
     }
     if before == order {
@@ -232,16 +243,20 @@ pub fn reorder_pages(
         old["coverPageNumber"] = 0.into();
     }
     let pages: Vec<_> = order.iter().map(|id| (id.as_str(), None)).collect();
-    let next = revise(old, &before, &[], &pages, actor).ok_or(invalid)?;
+    let next = revise(old, &before, retire.as_slice(), &pages, actor).ok_or(invalid)?;
     let bytes = serde_json::to_vec(&next).map_err(|_| invalid)?;
-    check_reorder(content, &bytes).ok_or(invalid)?;
+    check_catalogue(content, &bytes).ok_or(invalid)?;
     Ok(bytes)
 }
 
-// Several offline moves may have accumulated. Compare by stable ID and
-// allow only newer position registers, newly registered authors and the
-// cover index required to keep the same cover page.
-pub fn check_reorder(prior: &[u8], next: &[u8]) -> Option<()> {
+#[derive(Default)]
+pub struct PageChanges {
+    pub added: HashSet<String>,
+    pub retired: HashSet<String>,
+}
+
+// Compare by page ID. Several edits can arrive together after a tablet reconnects.
+pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     let mut old: Value = serde_json::from_slice(prior).ok()?;
     let mut new: Value = serde_json::from_slice(next).ok()?;
     let cover = |v: &Value| {
@@ -254,7 +269,9 @@ pub fn check_reorder(prior: &[u8], next: &[u8]) -> Option<()> {
         let index = v.get("coverPageNumber").map_or(Some(0), Value::as_u64)?;
         ids.get(usize::try_from(index).ok()?).cloned()
     };
-    if cover(&old)? != cover(&new)? {
+    let old_cover = cover(&old)?;
+    // Once the old cover is retired a subsequent reorder can move its successor.
+    if cover(&new)? != old_cover && live_order(&new)?.contains(&old_cover) {
         return None;
     }
     let (_, prior_slots) = authors(old["cPages"]["uuids"].as_array()?)?;
@@ -274,39 +291,59 @@ pub fn check_reorder(prior: &[u8], next: &[u8]) -> Option<()> {
         }
     }
     old["cPages"]["uuids"] = new["cPages"]["uuids"].clone();
-    let sorted = |v: &mut Value| {
-        let Value::Array(mut pages) = v["cPages"]["pages"].take() else {
-            return None;
-        };
-        pages.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        Some(pages)
-    };
-    let before = sorted(&mut old)?;
-    let after = sorted(&mut new)?;
-    if old != new || before.len() != after.len() {
+    let mut before = HashMap::new();
+    let Value::Array(original) = old["cPages"]["pages"].take() else {
         return None;
+    };
+    for page in original {
+        before.insert(page["id"].as_str()?.to_owned(), page);
     }
+    let after = new["cPages"]["pages"].take();
+    let mut changes = PageChanges::default();
     let mut clocks = HashSet::new();
-    for (mut prior, page) in before.into_iter().zip(after) {
-        if prior.get("idx") != page.get("idx") {
-            let (owner, version) = revision(&page["idx"])?;
-            if deleted(&prior)?
-                || page["idx"]["timestamp"] != format!("{owner}:{version}")
-                || !slots.contains(&owner)
-                || version >= 1 << 48
-                || version <= counter
+    for page in after.as_array()? {
+        let id = page["id"].as_str()?;
+        let mut prior = match before.remove(id) {
+            Some(p) if p == *page => continue,
+            Some(p) if !deleted(&p)? => p,
+            Some(_) => return None,
+            None => {
+                if !page["template"]["value"].is_string() || position(page).is_none() {
+                    return None;
+                }
+                changes.added.insert(id.to_owned());
+                json!({"id":id})
+            }
+        };
+        for field in ["idx", "deleted", "template"] {
+            if prior.get(field) == page.get(field) {
+                continue;
+            }
+            let register = &page[field];
+            let (owner, version) = revision(register)?;
+            if !slots.contains(&owner)
+                || register["timestamp"] != format!("{owner}:{version}")
+                || !(counter + 1..1 << 48).contains(&version)
                 || !clocks.insert((owner, version))
             {
                 return None;
             }
-            prior["idx"]["timestamp"] = page["idx"]["timestamp"].clone();
-            prior["idx"]["value"] = page["idx"]["value"].clone();
+            match field {
+                "deleted" if deleted(page)? => {
+                    changes.retired.insert(id.to_owned());
+                }
+                "idx" if position(page).is_some() => {}
+                "template" if changes.added.contains(id) => {}
+                _ => return None,
+            }
+            prior[field]["timestamp"] = register["timestamp"].clone();
+            prior[field]["value"] = register["value"].clone();
         }
-        if prior != page {
+        if prior != *page {
             return None;
         }
     }
-    (!clocks.is_empty()).then_some(())
+    (old == new && before.is_empty() && !clocks.is_empty()).then_some(changes)
 }
 
 pub fn document_parent(value: &Value) -> Option<&str> {
@@ -424,6 +461,8 @@ fn renaming_and_moving_commute() {
 
 #[test]
 fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
+    let reorder_pages =
+        |content: &[u8], order, actor: &str| revise_pages(content, order, actor, None, None);
     let [a, b, c, actor] = [1, 2, 3, 4].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
     let initial = json!({"fileType":"notebook","formatVersion":2,
     "cPages":{"uuids":[], "pages":[
@@ -449,7 +488,7 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
     .is_err());
     let swapped = reorder_pages(&original, vec![b.clone(), a.clone()], &actor).unwrap();
     let back = reorder_pages(&swapped, vec![a, b], &actor).unwrap();
-    assert!(check_reorder(&original, &back).is_some());
+    assert!(check_catalogue(&original, &back).is_some());
     let next: Value = serde_json::from_slice(&swapped).unwrap();
     assert_eq!(next["coverPageNumber"], 1);
     assert_eq!(next["cPages"]["pages"][2], initial["cPages"]["pages"][2]);
@@ -458,7 +497,7 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
         .as_array_mut()
         .unwrap()
         .push(json!({"first":initial["cPages"]["pages"][0]["id"],"second":65535}));
-    assert!(check_reorder(&original, extra.to_string().as_bytes()).is_none());
+    assert!(check_catalogue(&original, extra.to_string().as_bytes()).is_none());
     for (path, value) in [
         ("/coverPageNumber", json!(0)),
         ("/cPages/uuids/0/second", json!(2)),
@@ -470,7 +509,7 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
         let mut changed = next.clone();
         *changed.pointer_mut(path).unwrap() = value;
         assert!(
-            check_reorder(&original, changed.to_string().as_bytes()).is_none(),
+            check_catalogue(&original, changed.to_string().as_bytes()).is_none(),
             "{path}"
         );
     }

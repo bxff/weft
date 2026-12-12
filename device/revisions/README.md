@@ -106,7 +106,9 @@ try {
 }
 ```
 
-To move pages, pass all live page IDs in the new order to `await book.saveOrder(tip, ids)`, then call `await book.syncEditor()`. The cover follows its page. Moving a page leaves its handwriting and images in place.
+To reorder pages, pass every live page ID to `await book.saveOrder(tip, ids)`. To insert a blank page, include a fresh UUID in the list and pass `{ add: uuid }` as the third argument. The returned revision is ready to edit offline.
+
+To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its ink and images stay in history. The notebook must keep at least one page. Call `await book.syncEditor()` to send your changes.
 
 When catching up, clients request up to 128 revisions at a time. The relay includes encrypted packets up to 1 KiB in the same response. The client fetches larger packets separately and verifies each revision before advancing.
 

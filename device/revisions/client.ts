@@ -8,7 +8,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, reorder_pages } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -564,7 +564,11 @@ export class Notebook {
         const shapes = page + '/overlay'
         const prior = typeof edit === 'string' ? undefined : await this.read(parent, shapes)
         const live = this.head(this.library)!
-        if (parent !== live && !(await this.pages(live)).includes(page)) throw Error('Page was retired')
+        if (parent !== live && !(await this.pages(live)).includes(page)) {
+            // A new page can still be private to this writer.
+            const base = this.index.merge_base(parent)
+            if ((await this.pages(base)).includes(page)) throw Error('Page was retired')
+        }
         if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
         const authorUuid = bytesToUuidLE(bytes(this.editorId))
@@ -600,13 +604,17 @@ export class Notebook {
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }
 
-    async saveOrder(parent: string, pages: string[]) {
+    async saveOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
         const before = await this.read(parent, 'content')
         if (!before || parent !== this.editorTip()) throw Error('Reopen the notebook before moving pages')
-        const after = reorder_pages(before, pages, bytesToUuidLE(bytes(this.editorId)))
+        const actor = bytesToUuidLE(bytes(this.editorId))
+        const add = change && 'add' in change ? change.add : undefined
+        const retire = change && 'retire' in change ? change.retire : undefined
+        const after = revise_pages(before, pages, actor, add, retire)
         if (sameBytes(before, after)) return parent
         const changes = new Changes()
         changes.put('content', before, after)
+        if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
         return this.saveEdit(parent, changes)
     }
 
