@@ -57,7 +57,7 @@ impl Notebook {
             return Err(invalid());
         }
         let pages = notebook_pages(&read("content")?).map_err(io::Error::other)?;
-        let mut keys = log.keys(pin);
+        let mut keys = native_keys(&log, pin, log.keys(pin))?;
         keys.remove("document");
         keys.remove("metadata");
         if pages

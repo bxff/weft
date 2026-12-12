@@ -9,7 +9,7 @@ use crate::native_capture::{
 use crate::store::{sync_directory, valid_asset_filename, FileStamp};
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
     os::unix::fs::DirBuilderExt,
@@ -194,6 +194,24 @@ fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Browser shapes stay in the encrypted journal. Verify their bytes before
+// adopting the revision, but only project native files into Xochitl.
+fn native_keys<'a>(
+    log: &Journal,
+    tip: &str,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> io::Result<BTreeSet<&'a str>> {
+    let mut native = BTreeSet::new();
+    for key in keys {
+        if key.strip_suffix("/overlay").is_some_and(uuid) {
+            log.read(tip, key)?;
+        } else {
+            native.insert(key);
+        }
+    }
+    Ok(native)
+}
+
 fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
     let mut files = backing_files(root, doc)?;
     add(
@@ -279,7 +297,7 @@ impl Notebook {
         let parent = if let Some(pin) = join {
             if !journal.history().live_contains(&self.library, pin)
                 || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
-                || journal.keys(pin)
+                || native_keys(&journal, pin, journal.keys(pin))?
                     != files
                         .keys()
                         .map(String::as_str)
@@ -360,18 +378,28 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
         let writer = book.relay.as_ref().map(|r| r.writer.clone());
         tokio::spawn(async move {
             let wake = Arc::new(tokio::sync::Notify::new());
+            let received = Arc::new(tokio::sync::Notify::new());
             if let Some(mut relay) = book.relay.take() {
                 while let Err(e) = book.join(&mut relay, &state).await {
                     eprintln!("Encrypted enrollment pending: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                tokio::spawn(relay::run(relay, book.journal.clone(), wake.clone()));
+                tokio::spawn(relay::run(
+                    relay,
+                    book.journal.clone(),
+                    wake.clone(),
+                    received.clone(),
+                ));
             }
             loop {
                 if let Err(e) = book.update(&state, writer.as_deref(), &wake).await {
                     eprintln!("Encrypted notebook pending: {e}");
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+                tokio::select! {
+                    _ = events.recv() => (),
+                    _ = received.notified() => (),
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+                }
             }
         });
     }

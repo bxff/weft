@@ -134,6 +134,13 @@ impl Notebook {
         let store = &state.store;
         let doc = &self.document;
         let changes = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        if changes.is_empty() {
+            let mut log = self.journal.lock().unwrap();
+            if !resume {
+                log.stage_delivery(&delivery)?;
+            }
+            return log.finish_delivery(delivery);
+        }
         let mut guards = Vec::new();
         for page in changes
             .iter()
@@ -235,7 +242,11 @@ impl Notebook {
     fn prepare<'a>(&self, store: &Store, delivery: &'a Delivery) -> io::Result<Vec<Change<'a>>> {
         let mut changes = Vec::new();
         let log = self.journal.lock().unwrap();
-        for key in &delivery.keys {
+        for key in native_keys(
+            &log,
+            &delivery.source,
+            delivery.keys.iter().map(String::as_str),
+        )? {
             let prior = log.read(&delivery.parent, key)?.map(|b| sha256_hex(&b));
             let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
             let (page, file, path) = native_file(store, &self.document, key, &bytes)?;

@@ -337,6 +337,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.pull()
             expect(await web.read([...packets.keys()][1]!, page + '/ink')).toEqual(drawn)
             const browser = new Changes()
+            const overlay = second + '/overlay'
+            const shapes = encode('{"shapes":[],"tombstones":{"label":{"ts":1,"actor":"browser"}}}')
+            browser.put(overlay, undefined, shapes)
             browser.put(second + '/ink', blank, drawn)
             const peer = await web.stage(library, web.head(library)!, browser)
             await web.publish(peer)
@@ -366,6 +369,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.pull()
             const installed = web.head(draft)!
             expect(web.mergeBase(installed)).toBe(installed)
+            expect(await web.read(installed, overlay)).toEqual(shapes)
             expect(await Bun.file(received).bytes()).toEqual(drawn)
             expect(await Bun.file(ink).bytes()).toEqual(blank)
             expect(await Bun.file(photo).text()).toBe('offline')
@@ -403,6 +407,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await child.exited
             const image = await Bun.file('fixtures/test-photo.png').bytes()
             const group = new Changes()
+            group.put(page + '/overlay', undefined, shapes)
             group.put(page + '/ink', blank, drawn)
             group.put(second + '/ink', drawn, blank)
             group.put(second + '/photo.png', undefined, image)
@@ -478,11 +483,24 @@ test('the companion captures offline undo and image replacements, then reconcile
                 expect(await Bun.file(join(fresh, document, id, 'photo.png')).bytes()).toEqual(image)
             }
             expect(readdirSync(join(fresh, document)).some(name => name.startsWith('.weft-'))).toBe(false)
-            writeFileSync(join(fresh, document, second + '.rm'), drawn)
+            const writer = freshProfile.sync.replica
+            const webOnly = new Changes()
+            const updated = encode('{"shapes":[],"tombstones":{"label":{"ts":2,"actor":"browser"}}}')
+            webOnly.put(page + '/overlay', shapes, undefined)
+            webOnly.put(overlay, shapes, updated)
+            await web.publish(await web.stage(library, web.head(library)!, webOnly))
             child = start(fresh)
-            await wait(() => puts.length >= 16)
+            await wait(() => puts.length >= 15)
+            await web.pull()
+            expect(await web.read(web.head(writer)!, overlay)).toEqual(updated)
+            expect(await web.read(web.head(writer)!, page + '/overlay')).toBeUndefined()
+            expect(await web.read(freshProfile.sync.from, overlay)).toEqual(shapes)
+            expect(await Bun.file(join(fresh, document, overlay)).exists()).toBe(false)
+            writeFileSync(join(fresh, document, second + '.rm'), drawn)
+            await wait(() => puts.length >= 17)
             await web.pull()
             expect(await web.read(web.head(library)!, second + '/ink')).toEqual(drawn)
+            expect(await web.read(web.head(library)!, overlay)).toEqual(updated)
             child.kill()
             await child.exited
 
@@ -501,7 +519,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(join(retry, document + '.metadata')).exists()).toBe(false)
             rmSync(join(folder, page))
             child = start(retry)
-            await wait(() => puts.length >= 18)
+            await wait(() => puts.length >= 19)
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(drawn)
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
