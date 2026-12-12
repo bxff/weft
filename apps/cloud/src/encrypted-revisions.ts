@@ -26,12 +26,14 @@ export class EncryptedRevisions {
           last_used_at INTEGER, inventory_revision TEXT AS ('0')
         )`);
       }
+      // Keep the packet in a table leaf. A WITHOUT ROWID index spills even
+      // small pen edits to individual overflow pages on a 4 KiB database.
       db.exec(`
         CREATE TABLE IF NOT EXISTS encrypted_revisions (
           user_id TEXT NOT NULL, library TEXT NOT NULL, seq INTEGER NOT NULL,
           branch TEXT NOT NULL, parent TEXT NOT NULL, id TEXT NOT NULL, bytes BLOB NOT NULL,
           PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id)
-        ) WITHOUT ROWID;
+        );
         CREATE INDEX IF NOT EXISTS encrypted_heads ON encrypted_revisions(user_id, library, branch, seq);
       `);
     }).immediate());
