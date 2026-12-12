@@ -211,6 +211,22 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
     Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
 }
 
+fn verify_capture(
+    log: &Journal,
+    pin: &str,
+    inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
+) -> io::Result<()> {
+    for item in inputs {
+        let (key, bytes) = item?;
+        if !log.verify_entry(pin, &key, &bytes)? {
+            return Err(io::Error::other(
+                "Tablet differs from the recovery revision",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     let dir = File::open(path.parent().ok_or_else(invalid)?)?;
     let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
@@ -340,14 +356,7 @@ impl Notebook {
             {
                 return Err(invalid());
             }
-            for item in inputs {
-                let (key, bytes) = item?;
-                if !journal.verify_entry(pin, &key, &bytes)? {
-                    return Err(io::Error::other(
-                        "Tablet differs from the recovery revision",
-                    ));
-                }
-            }
+            verify_capture(&journal, pin, inputs)?;
             verify()?;
         } else {
             let branch = writer

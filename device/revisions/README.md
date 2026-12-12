@@ -47,9 +47,9 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. This works for v2 notebooks in My files or an existing folder. If a copy already exists, the files must match exactly.
+After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. The companion can restore notebooks, PDFs and EPUBs in My files or an existing folder. If a copy already exists, the files must match exactly.
 
-Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The SDK can read the original PDF or EPUB. The browser editor and tablet restore still require a notebook.
+Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
 
 **History** includes the edits you saved offline, even when they synced together. **Restore** brings back that version of the page and its photos. Later edits stay in history.
 

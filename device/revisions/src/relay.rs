@@ -442,7 +442,7 @@ impl Notebook {
 
     pub fn pages(&self, revision: &str) -> io::Result<Vec<String>> {
         let content = self.read(revision, "content")?.ok_or_else(invalid)?;
-        crate::catalogue::notebook_pages(&content).map_err(io::Error::other)
+        crate::catalogue::document_pages(&content).map_err(io::Error::other)
     }
 
     /// Pull all published branches. A truncated feed cannot replace local history.

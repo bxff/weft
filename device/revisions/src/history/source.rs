@@ -34,6 +34,7 @@ pub(super) fn keys(files: &Files) -> Vec<String> {
         .collect()
 }
 
+#[cfg(unix)]
 pub(super) fn unused(key: &str, bytes: &[u8]) -> bool {
     bytes.is_empty() && logical(key) != key
 }

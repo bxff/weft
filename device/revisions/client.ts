@@ -10,7 +10,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move, valid_image, valid_asset_filename, merge_appends } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, document_pages, notebook_pages, revise_pages, independent_move, valid_image, valid_asset_filename, merge_appends } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -731,7 +731,8 @@ export class Notebook {
     }
 
     private async nativePage(tip: string, page: string) {
-        if (!(await this.pages(tip)).includes(page)) throw Error('Page is no longer in this notebook')
+        const content = await this.read(tip, 'content')
+        if (!content || !notebook_pages(content).includes(page)) throw Error('Page is no longer in this notebook')
         const key = page + '/ink'
         const before = await this.read(tip, key)
         if (!before) throw Error('Missing native page')
@@ -890,7 +891,7 @@ export class Notebook {
     async pages(tip: string) {
         const content = await this.read(tip, 'content')
         if (!content) throw Error('Missing notebook catalogue')
-        return notebook_pages(content)
+        return document_pages(content)
     }
 
     async read(tip: string, key: string) {

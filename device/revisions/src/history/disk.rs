@@ -267,11 +267,11 @@ impl Journal {
             return self.read_entry(tip, key);
         }
         let mut bytes = Vec::new();
-        Ok(self.copy_source(tip, key, &mut bytes)?.then_some(bytes))
+        Ok(self.copy_file(tip, key, &mut bytes)?.then_some(bytes))
     }
 
-    /// Stream a source to a temporary file. Publish it only after success.
-    pub fn copy_source(&self, tip: &str, key: &str, mut output: impl Write) -> io::Result<bool> {
+    /// Stream a verified file to a temporary file. Publish it only after success.
+    pub fn copy_file(&self, tip: &str, key: &str, mut output: impl Write) -> io::Result<bool> {
         let Some(bytes) = self.read_entry(tip, key)? else {
             return Ok(false);
         };

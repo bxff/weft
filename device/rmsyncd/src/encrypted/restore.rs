@@ -3,9 +3,10 @@ use super::*;
 use crate::{
     native_capture::rename_new,
     server::AppState,
-    store::{install_new_file, sha256_hex, Store},
+    store::{install_new_file, Store},
 };
-use weft_revisions::catalogue::{document_parent, notebook_pages};
+use std::os::unix::fs::PermissionsExt;
+use weft_revisions::catalogue::{document_order, document_parent};
 
 pub(super) fn absent(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
@@ -33,14 +34,6 @@ impl Notebook {
         let meta = root.join(format!("{doc}.metadata"));
         let folder = root.join(doc);
         let marker = format!(".weft-enroll-{writer}");
-        if !absent(&meta)? {
-            // Existing copies go through exact enrollment, never repair.
-            if !absent(&folder.join(&marker))? {
-                owned(&folder, &marker, pin)?;
-                sync_directory(root)?;
-            }
-            return Ok(());
-        }
         let log = self.journal.lock().unwrap();
         let read = |key| log.read(pin, key)?.ok_or_else(invalid);
         if !log.history().live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
@@ -52,27 +45,43 @@ impl Notebook {
         if !store.can_apply_parent(doc, parent) {
             return Err(invalid());
         }
-        let pages = notebook_pages(&read("content")?).map_err(io::Error::other)?;
+        let content: serde_json::Value = serde_json::from_slice(&read("content")?)?;
+        let pages = document_order(&content).ok_or_else(invalid)?;
         let mut keys = native_keys(&log, pin, log.keys(pin))?;
         keys.remove("document");
         keys.remove("metadata");
-        if pages
-            .iter()
-            .any(|id| !keys.contains(format!("{id}/ink").as_str()))
-        {
+        // An unannotated PDF or EPUB page need not have a .rm file.
+        let pdf = keys.contains("pdf");
+        let epub = keys.contains("epub");
+        let complete = match content["fileType"].as_str() {
+            Some("notebook") => {
+                !pdf && !epub
+                    && pages
+                        .iter()
+                        .all(|id| keys.contains(format!("{id}/ink").as_str()))
+            }
+            Some("pdf") => pdf && !epub,
+            Some("epub") => epub,
+            _ => false,
+        };
+        if !complete {
             return Err(invalid());
+        }
+        if !absent(&meta)? {
+            // Existing copies go through exact enrollment, never repair.
+            if !absent(&folder.join(&marker))? {
+                owned(&folder, &marker, pin)?;
+                sync_directory(root)?;
+            }
+            return Ok(());
         }
         let mut targets = BTreeMap::new();
         for key in keys {
-            if matches!(key, "pdf" | "epub") {
-                return Err(invalid());
-            }
-            let bytes = read(key)?;
             let path = match key {
-                "content" | "pagedata" => root.join(format!("{doc}.{key}")),
-                _ => delivery::native_file(store, doc, key, &bytes)?.1,
+                "content" | "pagedata" | "pdf" | "epub" => root.join(format!("{doc}.{key}")),
+                _ => delivery::native_file(store, doc, key, &read(key)?)?.1,
             };
-            targets.insert(key, (path, sha256_hex(&bytes)));
+            targets.insert(key, path);
         }
         if absent(&folder)? {
             for ext in ["content", "pagedata", "pdf", "epub"] {
@@ -83,7 +92,12 @@ impl Notebook {
             let stage = tempfile::Builder::new()
                 .prefix(".weft-enroll-")
                 .tempdir_in(root)?;
-            install_new_file(&stage.path().join(&marker), pin.as_bytes(), 0o666, || Ok(()))?;
+            install_new_file(
+                &stage.path().join(&marker),
+                pin.as_bytes(),
+                0o666,
+                || Ok(()),
+            )?;
             rename_new(
                 &File::open(root)?,
                 stage.path().file_name().unwrap(),
@@ -94,7 +108,14 @@ impl Notebook {
         // directly in this enrollment's folder, with metadata still absent.
         owned(&folder, &marker, pin)?;
         sync_directory(root)?;
-        for (&key, (path, _)) in &targets {
+        // Reuse the enrollment's single staging name. An interrupted source
+        // must not consume space for a second, complete copy on retry.
+        let partial = format!("{marker}.part");
+        if !absent(&folder.join(&partial))? {
+            regular_file(&File::open(&folder)?, partial.as_ref(), MAX_SOURCE_BYTES)?;
+            fs::remove_file(folder.join(&partial))?;
+        }
+        for (&key, path) in &targets {
             let dir = path.parent().ok_or_else(invalid)?;
             if absent(dir)? {
                 fs::create_dir(dir)?;
@@ -103,16 +124,23 @@ impl Notebook {
                 return Err(invalid());
             }
             if absent(path)? {
-                install_new_file(path, &read(key)?, 0o666, || {
-                    if !absent(&meta)? {
-                        return Err(invalid());
-                    }
-                    owned(&folder, &marker, pin)
-                })?;
-            } else {
-                // A crash may have interrupted the previous directory sync.
-                sync_directory(dir)?;
+                let mut staged = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o666))
+                    .prefix(&partial)
+                    .rand_bytes(0)
+                    .tempfile_in(&folder)?;
+                if !log.copy_file(pin, key, staged.as_file_mut())? {
+                    return Err(invalid());
+                }
+                staged.as_file().sync_all()?;
+                if !absent(&meta)? {
+                    return Err(invalid());
+                }
+                owned(&folder, &marker, pin)?;
+                staged.persist_noclobber(path).map_err(|err| err.error)?;
             }
+            // Also covers a crash after the rename and before the sync.
+            sync_directory(dir)?;
         }
         sync_directory(&folder)?;
         sync_directory(root)?;
@@ -124,11 +152,12 @@ impl Notebook {
             if files.len() != targets.len() {
                 return Err(invalid());
             }
-            for (key, (target, digest)) in targets {
+            for (key, target) in targets {
                 let (path, stamp) = files.get(key).ok_or_else(invalid)?;
-                if path != &target || sha256_hex(&read_stamped(path, stamp)?) != digest {
+                if path != &target {
                     return Err(invalid());
                 }
+                verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
             }
             if files != backing_files(root, doc)? {
                 return Err(invalid());

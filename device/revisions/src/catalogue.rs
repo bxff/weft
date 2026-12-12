@@ -60,7 +60,14 @@ pub fn deleted(page: &Value) -> Option<bool> {
 
 /// Native position registers determine notebook order.
 pub fn ordered_pages(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
-    if content["fileType"] != "notebook" || content["formatVersion"].as_u64() != Some(2) {
+    if content["fileType"] != "notebook" {
+        return None;
+    }
+    positioned(content)
+}
+
+fn positioned(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
+    if content["formatVersion"].as_u64() != Some(2) {
         return None;
     }
     let pages = content.pointer("/cPages/pages")?.as_array()?;
@@ -98,6 +105,51 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
         .ok()
         .and_then(|value| live_order(&value))
         .ok_or("Unsupported notebook catalogue")
+}
+
+// Source documents and v1 notebooks can be read without granting the
+// v2 notebook editor permission to rewrite their page lists.
+pub fn document_order(content: &Value) -> Option<Vec<String>> {
+    if !matches!(content["fileType"].as_str()?, "notebook" | "pdf" | "epub") {
+        return None;
+    }
+    let valid = |v: &Value| v.as_i64().is_some_and(|n| n >= -1);
+    if content["formatVersion"] == 2 {
+        return positioned(content)?
+            .map(|(id, page)| {
+                if page.get("redir").is_some_and(|r| !valid(&r["value"])) {
+                    return None;
+                }
+                Some(id.to_owned())
+            })
+            .collect();
+    }
+    let pages = content["pages"].as_array()?;
+    let map = &content["redirectionPageMap"];
+    if (!content["formatVersion"].is_null() && content["formatVersion"] != 1)
+        || !content["cPages"].is_null()
+        || !(1..=MAX_PAGES).contains(&pages.len())
+        || !map.is_null()
+            && (map.as_array()?.len() != pages.len() || !map.as_array()?.iter().all(valid))
+    {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    pages
+        .iter()
+        .map(|page| {
+            let id = page.as_str()?;
+            (uuid(id) && seen.insert(id.to_ascii_lowercase())).then(|| id.to_owned())
+        })
+        .collect()
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn document_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
+    serde_json::from_slice(content)
+        .ok()
+        .and_then(|value| document_order(&value))
+        .ok_or("Unsupported document catalogue")
 }
 
 fn authors(registry: &[Value]) -> Option<(HashMap<String, u64>, HashSet<u64>)> {
@@ -466,6 +518,22 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
     update(&a, &result)?;
     update(&b, &result)?;
     serde_json::to_vec(&result).ok()
+}
+
+#[test]
+fn reading_a_source_does_not_enable_notebook_reordering() {
+    let id = "40000000-0000-0000-0000-000000000000";
+    let mut legacy = json!({"fileType":"epub","pages":[id],"redirectionPageMap":[0]});
+    assert_eq!(document_order(&legacy).unwrap(), [id]);
+    assert!(live_order(&legacy).is_none());
+    legacy["redirectionPageMap"] = json!([-2]);
+    assert!(document_order(&legacy).is_none());
+    let mut pdf = json!({"fileType":"pdf","formatVersion":2,
+        "cPages":{"pages":[{"id":id,"idx":{"value":"aa"},"redir":{"value":0}}]}});
+    assert_eq!(document_order(&pdf).unwrap(), [id]);
+    assert!(live_order(&pdf).is_none());
+    pdf["cPages"]["pages"][0]["id"] = json!("../other");
+    assert!(document_order(&pdf).is_none());
 }
 
 #[test]
