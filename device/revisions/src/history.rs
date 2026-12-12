@@ -856,17 +856,18 @@ impl History {
         proposal: bool,
     ) -> Result<Vec<String>, &'static str> {
         let packet = decode(&self.vault, id, sealed)?;
-        let h = &packet.header;
-        let mut route = vec![h.branch.clone(), h.parent.clone()];
-        // A local draft may be indexed before upload. Reopening its queue
-        // must still work when the next submission needs to be held.
         if proposal {
-            if h.action == Action::Merge {
-                self.validate(&packet, true)?;
-                route.push(packet.header.source);
-            } else {
+            // Indexed drafts have already advanced their branch past the parent.
+            if self.contains(id) && packet.header.action != Action::Merge {
                 packet.changes.check_ink()?;
+            } else {
+                self.validate(&packet, true)?;
             }
+        }
+        let h = packet.header;
+        let mut route = vec![h.branch, h.parent];
+        if proposal && h.action == Action::Merge {
+            route.push(h.source);
         }
         Ok(route)
     }

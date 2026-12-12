@@ -480,7 +480,7 @@ export class Notebook {
                 }
                 const sealed = this.index.prepare(live, parent, Action.Merge, source, changes)
                 try {
-                    await this.send(Vault.id(sealed), sealed)
+                    await this.send(Vault.id(sealed), sealed, [live, parent, source])
                     break
                 } catch (error) {
                     if (error === 'Concurrent page retirement' || error === 'Overlapping edits') {
@@ -508,12 +508,12 @@ export class Notebook {
     async publish(id: string) {
         const local = this.unsent.has(id)
         const sealed = local ? await this.required(id) : await this.required('pending/' + id)
-        await this.send(id, sealed)
+        const route = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
+        await this.send(id, sealed, route)
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array) {
-        const [branch, parent, source] = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
+    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[]) {
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)

@@ -307,18 +307,15 @@ impl Journal {
     }
 
     #[cfg(feature = "relay")]
-    pub(crate) fn submission(&self, id: &str, sealed: &[u8]) -> io::Result<(String, String)> {
-        let packet = decode(&self.history.vault, id, sealed).map_err(io::Error::other)?;
-        let h = &packet.header;
-        if !self.history.contains(id) {
-            self.history
-                .validate(&packet, true)
-                .map_err(io::Error::other)?;
-            if h.action == Action::Merge {
-                self.check_pages(&h.parent, &h.source)?;
-            }
+    pub(crate) fn submission(&self, id: &str, sealed: &[u8]) -> io::Result<Vec<String>> {
+        let route = self
+            .history
+            .routing(id, sealed, !self.history.contains(id))
+            .map_err(io::Error::other)?;
+        if let [_, parent, source] = route.as_slice() {
+            self.check_pages(parent, source)?;
         }
-        Ok((packet.header.branch, packet.header.parent))
+        Ok(route)
     }
 
     /// A missing file is an edit only when explicitly supplied as None.

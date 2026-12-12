@@ -444,9 +444,9 @@ impl Notebook {
     /// a lost response. AlreadyExists means another edit advanced the branch.
     pub async fn publish(&mut self, sealed: &[u8]) -> io::Result<String> {
         let id = Vault::id(sealed);
-        let (branch, parent) = self.log.submission(&id, sealed)?;
+        let route = self.log.submission(&id, sealed)?;
         self.feed
-            .put(&id, &branch, &parent, sealed.to_vec())
+            .put(&id, &route[0], &route[1], sealed.to_vec())
             .await?;
         self.sync().await?;
         if !self.feed.seen.contains(&id) {
