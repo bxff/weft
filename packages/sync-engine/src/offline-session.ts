@@ -7,7 +7,8 @@
 import { decodePublicationBytes, encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
 import { assertNoOpaqueRootText, RmDocument, RootTextWireConflict, type CrdtId } from '@weft/rm-format'
 import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, hasLayer, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
-import { diffPage, snapshotKnownState } from './differ'
+import { diffPage } from './differ'
+import { collectItemRefs } from './refs'
 import {
     applyInkDeltas,
     compareVersion,
@@ -22,7 +23,7 @@ import {
     type TombstoneOp,
 } from './ops'
 import { decodeSnapshot, decodeSnapshotBatch, encodeSnapshot, encodeSnapshotBatch } from './snapshot'
-import { applyMoveRewrites, auditOverlay, reconcile as reconcilePolicy } from './reconciler'
+import { applyMoveRewrites, auditOverlay } from './reconciler'
 import { isImagePublicationAuthority, decodeImagePublication, encodeImagePublication, type ImagePublication, decodeImageIntent, encodeImageIntent, type ImageIntent, ImagePublicationRefused, holdImage, type HeldImage } from './image-publication'
 import { sameBytes, type KeyValueStorage, type StoragePair } from './storage'
 import type { ObservedCheckpoint, ObserveOperationAuthority, OpRecord, PageEvent, Transport } from './transport'
@@ -2812,7 +2813,7 @@ export class OfflineSession {
             // this checkpoint. Compare ink after the tail has established ownership.
             const priorInk = replace && !publishReplacement && !canonicalGuarded &&
                 batch.some(op => op.op === 'add' || op.op === 'tombstone')
-                ? snapshotKnownState(this.baseDoc) : null
+                ? collectItemRefs(this.baseDoc) : null
             if (records.length) {
                 this.applyOpBatch(batch, carryErases, collectReplacement, notifyPatch, notifyBatch)
                 this.opCursor = records[records.length - 1]!.seq
@@ -2937,7 +2938,7 @@ export class OfflineSession {
         return earlyTail ? { scope: readScope } : skipTail ? 'live' : false
     }
 
-    /** Apply a decoded op batch: ink via the proven differ/reconcile path
+    /** Apply a decoded op batch: ink via the differ and overlay audit
      *  (foreign-only patches, overlay repair/detach), overlay via the wall-clock
      *  LWW register (mergeOverlayOp, D7). A patch is emitted only when the merge
      *  actually changed the live overlay — a STALE op (lower version) or our own
@@ -3005,7 +3006,7 @@ export class OfflineSession {
 
     /** Diff a fresh remote doc against our base; ADOPT it; then emit patches. */
     private integrateRemote(remote: RmDocument, emit: (patch: ViewPatch) => void): void {
-        const known = snapshotKnownState(this.baseDoc)
+        const known = collectItemRefs(this.baseDoc)
         // device MOVES (tombstone + re-add with moveId) first: rewrite the
         // overlay refs to the successors so the diff below never classifies
         // a move as an erase (text truncation, spurious detach)
@@ -3024,18 +3025,6 @@ export class OfflineSession {
         if (diff.foreignAdds.length > 0) emit({ type: 'ink-added', items: diff.foreignAdds })
         if (diff.foreignDeletes.length > 0) {
             emit({ type: 'ink-removed', items: diff.foreignDeletes })
-        }
-        for (const decision of reconcilePolicy(diff, this.overlay)) {
-            if (decision.type === 'repair') {
-                emit({ type: 'shape-edited', shapeId: decision.shapeId, edit: decision.edit })
-            } else if (decision.type === 'remove') {
-                this.overlay.shapes = this.overlay.shapes.filter((s) => s.shapeId !== decision.shapeId)
-                emit({ type: 'shape-removed', shapeId: decision.shapeId })
-            } else {
-                const shape = this.overlay.shapes.find((s) => s.shapeId === decision.shapeId)
-                if (shape) shape.state = 'detached'
-                emit({ type: 'shape-detached', shapeId: decision.shapeId })
-            }
         }
         this.runAudit(emit, { reconciledMoves: rewrites })
     }

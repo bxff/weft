@@ -99,14 +99,6 @@ export interface PageDiff {
     foreignAdds: ItemRef[]
     /** Items that became tombstoned and belong to no overlay shape. */
     foreignDeletes: ItemRef[]
-    /** Tombstoned items that belong to an overlay shape, grouped per shape. */
-    overlayHits: Array<{
-        shapeId: string
-        /** partKeys whose items are ALL tombstoned. */
-        fullyErasedParts: string[]
-        /** partKeys with some (not all) items tombstoned. */
-        partiallyErasedParts: string[]
-    }>
 }
 
 // --- engine -> view patches ---

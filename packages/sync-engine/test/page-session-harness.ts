@@ -7,9 +7,9 @@
 
 import { RmDocument, Pen } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
-import { diffPage, emptyKnownState, snapshotKnownState, type KnownState } from '../src/differ'
-import { auditOverlay, reconcile } from '../src/reconciler'
-import { RefResolver } from '../src/refs'
+import { diffPage } from '../src/differ'
+import { auditOverlay } from '../src/reconciler'
+import { collectItemRefs, RefResolver } from '../src/refs'
 import {
     EngineFailure,
     itemRefKey,
@@ -39,7 +39,7 @@ export class PageSession {
     private doc: RmDocument
     private revision: string
     private overlay: OverlayDocument
-    private known: KnownState
+    private known: ReturnType<typeof collectItemRefs>
     private writing = false
     private queue: LocalOp[] = []
     private lastWrittenRevision: string | null = null
@@ -57,7 +57,7 @@ export class PageSession {
         this.doc = doc
         this.revision = revision
         this.overlay = overlay
-        this.known = snapshotKnownState(doc)
+        this.known = collectItemRefs(doc)
         this.unsubscribe = transport.subscribe((event) => {
             void this.onRemote(event)
         })
@@ -147,7 +147,7 @@ export class PageSession {
             this.overlay = overlay
             this.revision = result.revision
             this.lastWrittenRevision = result.revision
-            this.known = snapshotKnownState(doc)
+            this.known = collectItemRefs(doc)
         } catch (e) {
             if (e instanceof EngineFailure && e.error._tag === 'StaleRevision' && attempt < maxRebases) {
                 await this.refreshFromRemote()
@@ -179,7 +179,7 @@ export class PageSession {
             if (diff.foreignDeletes.length > 0) {
                 this.opts.onPatch({ type: 'ink-removed', items: diff.foreignDeletes })
             }
-            const decisions = reconcile(diff, this.overlay)
+            const decisions = auditOverlay(doc, this.overlay)
             for (const decision of decisions) {
                 if (decision.type === 'repair') {
                     this.opts.onPatch({
@@ -205,6 +205,6 @@ export class PageSession {
 
         this.doc = doc
         this.revision = page.revision
-        this.known = snapshotKnownState(doc)
+        this.known = collectItemRefs(doc)
     }
 }
