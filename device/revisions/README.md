@@ -35,7 +35,9 @@ device/target/release/rmsyncd --no-dbus --port 0 \
 
 After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a new writer for a second copy that matches that revision exactly.
 
-**Sync changes** merges uploaded tablet edits in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. The companion alone can combine edits to different pages.
+Choose **Edit device text** and select a page. **Save locally** keeps an encrypted copy in this browser. You can keep writing offline. After a reload, reconnect and open the same key to resume.
+
+**Sync changes** uploads saved edits and merges tablet changes in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. The companion alone can combine edits to different pages.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 
