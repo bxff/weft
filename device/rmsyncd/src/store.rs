@@ -141,6 +141,25 @@ pub(crate) struct FileStamp {
     changed: (i64, i64),
 }
 
+/// Read a newly opened native file only if it stays at the expected revision.
+pub(crate) fn read_stable(file: &std::fs::File, limit: u64, expected: Option<&FileStamp>) -> io::Result<Vec<u8>> {
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native file"));
+    }
+    let changed = || io::Error::new(io::ErrorKind::WouldBlock, "native file changed during read");
+    let before = FileStamp::from_metadata(&info).ok_or_else(changed)?;
+    if expected.is_some_and(|stamp| stamp != &before) {
+        return Err(changed());
+    }
+    let mut bytes = Vec::new();
+    file.take(info.len().saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != info.len() || FileStamp::from_metadata(&file.metadata()?) != Some(before) {
+        return Err(changed());
+    }
+    Ok(bytes)
+}
+
 impl FileStamp {
     #[cfg(unix)]
     pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
@@ -1731,17 +1750,9 @@ fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {
     const MAX_METADATA: u64 = 4 << 20;
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-    let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_METADATA {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue file"));
-    }
-    let mut bytes = Vec::new();
-    (&file).take(MAX_METADATA + 1).read_to_end(&mut bytes)?;
-    if FileStamp::from_metadata(&info) != FileStamp::from_metadata(&file.metadata()?) {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "native metadata changed during read"));
-    }
+    let bytes = read_stable(&file, MAX_METADATA, None)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    if bytes.len() as u64 > MAX_METADATA || !value.is_object() {
+    if !value.is_object() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid native catalogue metadata"));
     }
     Ok(value)
@@ -1833,6 +1844,16 @@ pub(crate) fn atomic_write_checked<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requires_the_inventoried_file() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let prior = FileStamp::from_metadata(&f.as_file().metadata().unwrap());
+        std::fs::write(f.path(), b"ink").unwrap();
+        assert_eq!(read_stable(f.as_file(), 3, prior.as_ref()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(read_stable(f.as_file(), 2, None).is_err());
+        assert_eq!(read_stable(f.as_file(), 3, None).unwrap(), b"ink");
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

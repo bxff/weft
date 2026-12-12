@@ -19,9 +19,8 @@ fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
     if !folder.symlink_metadata()?.is_dir() {
         return Err(invalid());
     }
-    let mut owner = String::new();
-    regular_file(&File::open(folder)?, marker.as_ref(), 64)?.read_to_string(&mut owner)?;
-    if owner != pin {
+    let file = regular_file(&File::open(folder)?, marker.as_ref(), 64)?;
+    if crate::store::read_stable(&file, 64, None)? != pin.as_bytes() {
         return Err(invalid());
     }
     Ok(())

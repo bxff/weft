@@ -7,7 +7,6 @@ use base64::Engine;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
@@ -1299,9 +1298,8 @@ pub async fn publish_native_branch(
         let invalid =
             || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid staged file");
         let file = crate::native_capture::regular_file(&dir, name.as_os_str(), max_bytes)?;
-        let mut bytes = Vec::new();
-        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.is_empty() || bytes.len() as u64 > max_bytes {
+        let bytes = crate::store::read_stable(&file, max_bytes, None)?;
+        if bytes.is_empty() {
             return Err(invalid());
         }
         Ok(bytes)
@@ -3211,11 +3209,7 @@ fn asset_response_digest(response: &reqwest::Response) -> Option<&str> {
 }
 
 fn read_live_asset(path: &std::path::Path) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_ASSET_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .ok()?;
-    (bytes.len() <= MAX_ASSET_BYTES).then_some(bytes)
+    crate::store::read_stable(&std::fs::File::open(path).ok()?, MAX_ASSET_BYTES as u64, None).ok()
 }
 
 enum AssetRefresh<'a> {

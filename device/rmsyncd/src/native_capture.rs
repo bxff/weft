@@ -176,13 +176,7 @@ pub(crate) fn regular_file(dir: &File, name: &OsStr, limit: u64) -> io::Result<F
 
 fn manifest_bytes(dir: &File, name: &OsStr, certify: bool) -> io::Result<Vec<u8>> {
     let file = regular_file(dir, name, MAX_MANIFEST_BYTES)?;
-    let mut bytes = Vec::new();
-    (&file)
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(invalid("oversized capture manifest"));
-    }
+    let bytes = crate::store::read_stable(&file, MAX_MANIFEST_BYTES, None)?;
     if certify {
         file.sync_all()?;
     }

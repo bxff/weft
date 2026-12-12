@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
 };
 
@@ -50,11 +50,7 @@ fn deferred() -> io::Error {
 fn read_leaf(root: &Path, leaf: &str) -> io::Result<(File, Vec<u8>)> {
     let dir = File::open(root)?;
     let file = regular_file(&dir, OsStr::new(leaf), MAX_CATALOGUE)?;
-    let mut bytes = Vec::new();
-    (&file).take(MAX_CATALOGUE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CATALOGUE {
-        return Err(deferred());
-    }
+    let bytes = super::read_stable(&file, MAX_CATALOGUE, None)?;
     Ok((file, bytes))
 }
 

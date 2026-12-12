@@ -11,7 +11,7 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read},
+    io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -178,12 +178,7 @@ fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     let dir = File::open(path.parent().ok_or_else(invalid)?)?;
     let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
-    if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
-        return Err(invalid());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    crate::store::read_stable(&file, MAX_PAGE_BYTES, Some(stamp))
 }
 
 // Browser shapes stay in the encrypted journal. Verify their bytes before

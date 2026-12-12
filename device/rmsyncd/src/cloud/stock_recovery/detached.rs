@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -165,10 +165,9 @@ fn archive_files(
             return Err(invalid());
         }
         let archived = File::open(&destination)?;
-        let mut saved = Vec::new();
-        regular_file(&archived, OsStr::new("source.json"), manifest.len() as u64)?
-            .read_to_end(&mut saved)?;
-        if saved != manifest {
+        let limit = manifest.len() as u64;
+        let file = regular_file(&archived, OsStr::new("source.json"), limit)?;
+        if crate::store::read_stable(&file, limit, None)? != manifest {
             return Err(invalid());
         }
         for (file, _, limit) in &files {
