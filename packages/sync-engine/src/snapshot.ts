@@ -8,7 +8,20 @@
  * header) being mistaken for a container.
  */
 
+import { BlockType, buildTree, readBlocks } from '@weft/rm-format'
 import type { OverlayDocument } from './types'
+
+// An unreadable group can hide an image. Require a complete list for
+// migration and the tablet's first install.
+export function recoveryImageReferences(bytes: Uint8Array, strict = false) {
+    const blocks = [...readBlocks(bytes, { strictFraming: strict })]
+    if (strict && blocks.some(b => b.type === 'raw' &&
+        (b.blockType === BlockType.SceneImageItem || b.blockType === BlockType.SceneImageInfo ||
+            b.blockType === BlockType.SceneGroupItem))) throw Error('Unsupported page images')
+    const names = []
+    for (const [, item] of buildTree(blocks).walk()) if (item.kind === 'image') names.push(item.filename)
+    return names
+}
 
 const MAGIC = 0x57464e53 // 'WFNS' (weft snapshot)
 const VERSION = 1

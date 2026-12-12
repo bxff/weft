@@ -2082,7 +2082,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return catalogue ? json(catalogue, 200, headers)
             : json({ reason: "native-asset-basis-changed" }, 412, headers);
         }
-        return json(store.assetCatalogue(user, doc, page));
+        return json(auth.via === "apikey"
+          ? store.exactAssetCatalogue(user, doc, page)
+          : store.assetCatalogue(user, doc, page));
       }
 
       // New browsers never upload to the legacy writable route. An old

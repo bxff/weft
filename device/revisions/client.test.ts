@@ -690,7 +690,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.syncEditor()).toEqual([])
             const liveTip = web.head(library)!
             const archive = crypto.randomUUID().replaceAll('-', '')
-            const originals = [blank, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
+            const originals = [(await web.read(written, added + '/ink'))!, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
             const snapshots = originals.map(bytes => legacy.store.putSnapshot('user', document, second, bytes))
             const old = legacy.store.mintApiKey('user', 'import')
             const open = (keyForRelay: string) => Notebook.open({ key, library, relay: endpoint }, async () => keyForRelay, new MemoryStorage())
@@ -710,8 +710,16 @@ test('the companion captures offline undo and image replacements, then reconcile
             const copyHistory = (relay = 'http://127.0.0.1:' + legacy.port) =>
                 importer.stageLegacyHistory(archive, document, second, { relay, token: tokenForImport })
             await expect(copyHistory(endpoint + '/')).rejects.toThrow('separate source')
+            await expect(copyHistory()).rejects.toThrow('Missing image')
+            expect(importer.head(archive)).toBeUndefined()
+            legacy.store.putAsset('user', document, second, placement.filename, image)
             await expect(copyHistory()).rejects.toThrow('Page history changed during import')
             const partial = importer.head(archive)
+            const replaced = image.slice()
+            replaced[32] = replaced[32]! ^ 1
+            legacy.store.putAsset('user', document, second, placement.filename, replaced)
+            await expect(copyHistory()).rejects.toThrow('History point changed')
+            legacy.store.putAsset('user', document, second, placement.filename, image)
             await copyHistory()
             await importer.flushDraft(archive)
             importer.close()
@@ -725,9 +733,10 @@ test('the companion captures offline undo and image replacements, then reconcile
                 expect(restored.book.forks()).toEqual([archive])
                 const copied = restored.book.head(restored.book.forks()[0]!)!
                 const history = restored.book.versions(copied, 'archive').reverse()
-                expect(history).toHaveLength(4)
-                expect(history[1]).toBe(partial)
-                expect(await Promise.all(history.slice(0, 2).map(id => restored.book.read(id, 'archive/page')))).toEqual(originals)
+                expect(history).toHaveLength(5)
+                expect(history[2]).toBe(partial)
+                expect(await restored.book.read(copied, 'archive/assets/' + placement.filename)).toEqual(image)
+                expect(await Promise.all(history.slice(1, 3).map(id => restored.book.read(id, 'archive/page')))).toEqual(originals)
                 await expect(restored.book.stageMerge(library, liveTip, copied))
                     .rejects.toBe('Archived history cannot replace a live page')
             } finally { restored.book.close() }

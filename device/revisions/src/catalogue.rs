@@ -6,6 +6,7 @@ pub const MAX_PAGES: usize = 4096;
 pub const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Image asset filenames: tight allow-list, no traversal.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn valid_asset_filename(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;

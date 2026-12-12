@@ -141,6 +141,8 @@ await book.flushDraft(writer)
 
 Keep the writer ID and use the same local store to retry. Revoke the old key after the import. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
 
-Read `book.versions(tip, 'archive')` for the revision IDs. At each revision, `archive/point` holds the original history entry as JSON and `archive/page` holds the binary snapshot with its ink and overlay.
+Use `book.versions(tip, 'archive')` to list the revisions. Read `archive/point` at each revision for the original address. Page entries have an `archive/page` snapshot with ink and overlay. An `asset` entry records the filename and SHA-256 digest. Read the bytes at `archive/assets/<filename>` on the branch tip.
 
-This copies page versions only. Image files and unsent edits need a separate transfer. The importer stops if the timeline changes, has been truncated or has at least 5,000 operations. Each change, including its history entry and encryption overhead, must fit in 32 MiB.
+The old relay keeps one file per name. An image replaced under the same name may look different from the one you saw in an earlier version. The archive preserves the file available at import. Unsent edits stay on their original device.
+
+The importer stops if a linked image is missing, the source changes or the timeline was truncated or has at least 5,000 operations. If a file already copied has changed, start a new branch. Each revision must fit in 32 MiB including encryption overhead.

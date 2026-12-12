@@ -247,12 +247,11 @@ export function validAssetFilename(name: string): boolean {
   return name.trim() === name && /^[A-Za-z0-9_-]{1,64}\.(?:png|jpe?g)$/.test(name);
 }
 
-function referencedImageFiles(document: RmDocument) {
+function referencedImageFiles(bytes: Uint8Array, strict = false) {
   const required = new Set<string>();
   const missingAssets = new Set<string>();
-  for (const [, item] of document.tree().walk()) {
-    if (item.kind !== "image") continue;
-    if (item.filename) required.add(item.filename);
+  for (const name of recoveryImageReferences(bytes, strict)) {
+    if (name) required.add(name);
     else missingAssets.add("<unresolved image>");
   }
   return { required, missingAssets };
@@ -4455,7 +4454,7 @@ export class CloudStore {
         `"${sha256hex(Buffer.from(JSON.stringify([revision, nativeSha256, assetRevision, overlay, digests])))}"`;
       let etag = etagFor();
       if (!hasLegacyAsset && knownNative === nativeSha256 && ifNoneMatch === etag) return { etag, body: null };
-      const { required, missingAssets } = referencedImageFiles(RmDocument.parse(native));
+      const { required, missingAssets } = referencedImageFiles(native);
       const assets = [];
       const legacyDigests = [];
       for (const row of rows) {
@@ -4502,7 +4501,7 @@ export class CloudStore {
     };
   }
 
-  private exactAssetCatalogue(user: string, doc: string, page: string) {
+  exactAssetCatalogue(user: string, doc: string, page: string) {
     const rows = this.assetCatalogueRows(user, doc, page);
     return {
       files: rows.map(({ file }) => file),
@@ -4539,13 +4538,7 @@ export class CloudStore {
 
       let references: ReturnType<typeof referencedImageFiles> | undefined;
       try {
-        const document = RmDocument.parse(native.bytes);
-        // Preserve ordinary legacy sync for images the current codec cannot
-        // inspect. An opaque image or group is no proof of an empty list.
-        const opaque = document.blocks.some(block => block.type === "raw" &&
-          (block.blockType === BlockType.SceneImageItem || block.blockType === BlockType.SceneImageInfo ||
-            block.blockType === BlockType.SceneGroupItem));
-        if (!opaque) references = referencedImageFiles(document);
+        references = referencedImageFiles(native.bytes, true);
       } catch {
         // Unknown .rm formats, including pre-v6 blobs, stay importable.
       }
