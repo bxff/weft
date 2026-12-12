@@ -1,7 +1,7 @@
-# Local Weft icon review
+# Review Weft’s logo on the homepage
 
-Run `bun install --frozen-lockfile` and `bun run dev --host 127.0.0.1` from the checkout root. Open <http://localhost:5173/?logo-preview=1> (adjust the port if needed).
+Run `bun install --frozen-lockfile` at the repository root, then `cd apps/web` and run `bun run dev --host 127.0.0.1`. Open <http://localhost:5173/?logo-preview=1> using the port Vite prints.
 
-Click Graphite, Silver ink, Smoked glass, or Porcelain to change the current browser tab’s favicon. The existing site's wordmark stays unchanged by default. Turn on **Also show in header** to see the selected icon beside it on the real homepage. The bottom row renders the supplied PNGs at 16, 32, and 64 CSS pixels.
+Choose **Label** for a horizontal wordmark in a frame, **Offset** for staggered lettering without a frame, **Square** for the cropped icon, or **Original** to change only the favicon. Choose Graphite, Silver ink, Smoked glass or Porcelain to compare the same finish in the header and the tab.
 
-The review UI and icon imports are behind the development flag. This PR is for comparison, not for choosing a production favicon or header icon. The outlined SVGs and exact preview PNGs are kept together beside the comparison component.
+The picker is development-only. Reload without the query to return to the normal homepage. The PNGs are served directly from source in development, not copied into the production site or its offline cache.

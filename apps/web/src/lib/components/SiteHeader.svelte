@@ -3,10 +3,10 @@
     import { docsUrl } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
 
-    let { signInReturnPath, libraryAccount, wordmarkIcon }: {
+    let { signInReturnPath, libraryAccount, wordmark }: {
         signInReturnPath?: string
         libraryAccount?: Snippet
-        wordmarkIcon?: string
+        wordmark?: Snippet
     } = $props()
 
     let userLabel = $state<string | null>(null)
@@ -27,10 +27,7 @@
 </script>
 
 <header class="wf-topbar">
-    <a href="/" class="wf-wordmark select-none" class:with-icon={wordmarkIcon}>
-        {#if wordmarkIcon}<img src={wordmarkIcon} alt="" width="24" height="24" />{/if}
-        weft
-    </a>
+    <a href="/" class="wf-wordmark select-none">{#if wordmark}{@render wordmark()}{:else}weft{/if}</a>
     <nav class="wf-topnav" aria-label={libraryAccount ? 'Library account' : undefined}>
         {#if libraryAccount}
             {@render libraryAccount()}
@@ -48,11 +45,3 @@
         {/if}
     </nav>
 </header>
-
-<style>
-    .with-icon {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.5rem;
-    }
-</style>
