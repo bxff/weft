@@ -539,9 +539,15 @@ export class Notebook {
 
     async publish(id: string) {
         const local = this.unsent.has(id)
-        const sealed = local ? await this.required(id) : await this.required('pending/' + id)
-        const route = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
-        await this.send(id, sealed, route)
+        if (!local && this.index.contains(id)) {
+            // A restored relay can have our latest cursor but lack an earlier fork.
+            if (Vault.id(await (await this.request('/' + id)).bytes()) !== id) throw Error('Missing accepted revision')
+            await this.confirm(id)
+        } else {
+            const sealed = await this.required(local ? id : 'pending/' + id)
+            const route = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
+            await this.send(id, sealed, route)
+        }
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
@@ -550,6 +556,10 @@ export class Notebook {
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
         if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
+        await this.confirm(id)
+    }
+
+    private async confirm(id: string) {
         await this.pull(false)
         if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
     }

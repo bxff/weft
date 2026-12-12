@@ -33,9 +33,10 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const token = async () => key
     const disk = new MemoryStorage()
     const open = () => Notebook.open(credential, token, disk)
-    let drop = true, corrupt = true
+    let drop = true, corrupt = true, damaged = ''
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
         const url = new URL(request.url)
+        if (damaged && request.method === 'GET' && url.pathname.endsWith(damaged)) return new Response('bad data')
         const response = await fetch(endpoint + url.pathname + url.search, request)
         if (request.method === 'PUT' && response.ok && drop) {
             drop = false
@@ -91,6 +92,13 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         disk.get = get
         disk.commitSave = commit
         await expect(b.publish(stale)).rejects.toMatchObject({ status: 409 })
+        drop = true
+        await expect(b.publish(fork)).rejects.toMatchObject({ status: 502 })
+        await b.pull()
+        damaged = fork
+        await expect(b.publish(fork)).rejects.toThrow('Missing accepted revision')
+        expect(await b.pending()).toContain(fork)
+        damaged = ''
         await b.publish(fork)
         expect(await b.pending()).toEqual([stale])
         expect(await b.sync(main)).toEqual([]) // a private fork stays separate
@@ -211,7 +219,16 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         await verify.pull()
         verify.close()
         const restored = await open()
-        expect(restored.versions(restore, 'second')).toEqual([restore, removed, combined])
+        const next = new Changes()
+        next.put('second/photo', new Uint8Array(8192).fill(7), encode('after restore'))
+        const latest = await b.stage(main, restore, next)
+        await b.publish(latest)
+        drop = true
+        await restored.publish(restore)
+        expect(drop).toBe(true) // The accepted restore needs no second PUT.
+        expect(restored.head(main)).toBe(latest)
+        expect(await restored.read(latest, 'second/photo')).toEqual(encode('after restore'))
+        expect(restored.versions(latest, 'second')).toEqual([latest, restore, removed, combined])
         expect(await restored.read(restore, 'second/photo')).toEqual(new Uint8Array(8192).fill(7))
         expect(await restored.read(restore, 'page/text')).toEqual(encode('second'))
         expect((await disk.get(credential.relay + '/api/encrypted/' + credential.library + '/' + restore))!.length).toBeLessThan(512)
