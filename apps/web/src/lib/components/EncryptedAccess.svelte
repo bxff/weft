@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
     import { ChevronRight, FileText, FolderClosed, Notebook } from '@lucide/svelte'
+    import LibraryKeys from './LibraryKeys.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import Editor from '../Editor.svelte'
     import type { NotebookPage } from '../tldraw/controller'
@@ -16,6 +17,7 @@
     let { access, refresh }: { access: Access; refresh?: () => Promise<void> } = $props()
     let picker = $state<HTMLInputElement>()
     let library = $state.raw<Library>()
+    let managing = $state(false)
     let saved = $state(false)
     let profile = $state('')
     let folder = $state('')
@@ -70,7 +72,7 @@
 
     function schedule(delay = 5000) {
         clearTimeout(timer)
-        if ((!canvas && !library) || preview || !access.current()) return
+        if ((!canvas && !library) || preview || managing || !access.current()) return
         timer = setTimeout(() => {
             timer = undefined
             if (background || busy || !access.current() || document.hidden || !navigator.onLine) return schedule()
@@ -177,7 +179,7 @@
         schedule(650)
     }
 
-    type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
+    type Action = 'keys' | 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
         | { create: 'notebook' | 'folder'; name: string; document: string }
     async function run(action: Action) {
         if (!access.current() || busy) return
@@ -194,7 +196,8 @@
             if (!current()) return
             if (action instanceof File || action === 'create') {
                 if (action instanceof File && action.size > 4096) throw Error()
-                const file = action instanceof File ? await action.text() : undefined
+                const file = action instanceof File
+                    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await action.arrayBuffer()) : undefined
                 const opened = await (await load()).openBrowser(file, scope.relay, token, signal, scope.key)
                 if ('book' in opened) {
                     if (!current()) return opened.book.close()
@@ -206,6 +209,8 @@
                     list()
                 }
                 saved = file !== undefined
+            } else if (action === 'keys') {
+                managing = true
             } else if (action === 'pair') {
                 if (library) {
                     if (await library.refresh()) list()
@@ -364,7 +369,17 @@
         {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
     </div>
 {/if}
-{#if !canvas}
+{#if managing && library}
+    <section class="wf-library text-sm">
+        <div class="wf-library-toolbar">
+            <h1 class="wf-library-heading">Recovery key</h1>
+            <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
+        </div>
+        <LibraryKeys {library} {download} current={access.current}
+            changed={next => { library = next; list() }}
+            done={() => { managing = false; list(); schedule(0) }} />
+    </section>
+{:else if !canvas}
     <section class="wf-library text-sm">
         <div class="wf-library-toolbar">
             <nav class="wf-library-heading" aria-label="Folder path">
@@ -389,15 +404,18 @@
                             <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })} />
                         {/key}
                     {/if}
-                    <button class="wf-link" disabled={busy} onclick={() => {
-                        download(library ? 'library.weft-key' : 'notebook.weft-key', (library ?? session!).keyFile)
-                        saved = true
-                    }}>Save recovery key</button>
+                    {#if !saved || !library}
+                        <button class="wf-link" disabled={busy} onclick={() => {
+                            download(library ? 'library.weft-key' : 'notebook.weft-key', (library ?? session!).keyFile)
+                            saved = true
+                        }}>Save recovery key</button>
+                    {/if}
                     {#if profile}
                         <button class="wf-link" onclick={() => download('tablet.json', profile)}>Save tablet profile</button>
                         <button class="wf-nav" onclick={() => profile = ''}>Done</button>
                     {:else if saved}
                         <button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
+                        {#if library}<button class="wf-link" disabled={busy} onclick={() => run('keys')}>Manage keys</button>{/if}
                     {/if}
                     <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
                 </div>

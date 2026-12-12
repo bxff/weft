@@ -44,7 +44,7 @@ bun apps/cli/src/cli.ts setup --profile /path/to/tablet.json --no-auto-reinstall
 
 The profile stays on the tablet with its local history. To update the companion, rebuild and run the same command without `--profile`. A new download from **Add tablet** creates a different writer. Keep the original profile for this tablet.
 
-Use a fresh installation. Setup won’t replace a previous pairing. It checks the profile locally before stopping sync. If Weft detects incompatible firmware, encrypted sync pauses. A firmware update can still restore reMarkable’s own sync service. Check the tablet’s cloud settings after updating.
+To change keys, follow the [recovery key instructions](https://weft.page/docs/self-hosting#change-your-recovery-key). Setup keeps the tablet’s original pairing. It checks the profile locally before stopping sync. If Weft detects incompatible firmware, encrypted sync pauses. A firmware update can still restore reMarkable’s own sync service. Check the tablet’s cloud settings after updating.
 
 ### Run on a local copy
 

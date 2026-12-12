@@ -89,3 +89,15 @@ bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinst
 To update the companion, rebuild it and run the command again without `--profile`. This keeps the tablet’s existing keys and history.
 
 For a relay without Docker or a separately hosted frontend, see [alternative deployments](/docs/self-hosting-operations#alternative-deployments).
+
+## Change your recovery key
+
+In **My files**, choose **Manage keys → Change recovery key**. Save the new file, then select it when Weft asks. Keep both files until Weft confirms the change.
+
+Use the new key to open the library in each browser. Back up each tablet’s original `tablet.json`. Choose **Manage keys → Update tablet profile**, select the original file and save the updated copy. Install it on the same tablet.
+
+```sh
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall
+```
+
+The new key opens earlier versions too. The old key can still open earlier copies. If you lost a device, revoke its access in **Settings → Access**.

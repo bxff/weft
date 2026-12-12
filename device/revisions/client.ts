@@ -99,9 +99,9 @@ function vaultFor({ library, key }: NotebookKey) {
     return Vault.from_hex(library, key)
 }
 
-function tabletConnection(relay: string, token: string) {
+function tabletConnection(relay: string, token: string, replica = crypto.randomUUID().replaceAll('-', '')) {
     if (typeof token !== 'string' || !/^che_[0-9a-f]{64}$/.test(token)) throw Error('Invalid tablet token')
-    return { relay, token, replica: crypto.randomUUID().replaceAll('-', '') }
+    return { relay, token, replica }
 }
 
 // Save the tablet profile and separate recovery file with mode 0600.
@@ -267,6 +267,25 @@ export class Library {
         return { directory: { library, key, from: tip }, sync: tabletConnection(relay, token) }
     }
 
+    get hasChangedKey() { return this.#current.key.key.includes('.') }
+
+    // Keep this tablet's original writer and enrollment point across key changes.
+    renewTablet(file: string) {
+        const { root, key: { library, key, relay }, tip } = this.#current
+        const invalid = Error('Choose the original tablet profile for this library')
+        if (file.length > 8192 || this.#children.signal.aborted) throw invalid
+        let prior
+        try { prior = JSON.parse(file) } catch { throw invalid }
+        const directory = prior?.directory, sync = prior?.sync
+        if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(directory).length !== 3 ||
+            Object.keys(sync).length !== 3 || directory.library !== library || sync.relay !== relay ||
+            typeof directory.key !== 'string' || !key.startsWith(directory.key + '.') ||
+            typeof directory.from !== 'string' || root.directoryHead(directory.from) !== tip ||
+            typeof sync.replica !== 'string' || sync.replica === library || !/^[0-9a-f]{32}$/.test(sync.replica))
+            throw invalid
+        return { directory: { library, key, from: directory.from as string }, sync: tabletConnection(relay, sync.token, sync.replica) }
+    }
+
     list(visibleOnly = false) {
         const items = this.#current.entries.map(({ document, metadata, book }) =>
             ({ document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder' }))
@@ -429,7 +448,8 @@ export class Library {
             // writer could have saved locally in the meantime.
             for (const [scope, , , , , tips] of markers) {
                 const prefix = key.relay + '/api/encrypted/' + scope + '/'
-                if ((await store.keys(prefix + 'pending/')).length) throw Error('Publish staged changes first')
+                if ((await store.keys(prefix + 'pending/')).length)
+                    throw Object.assign(Error('Publish staged changes first'), { status: 409 })
                 for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
                     const value = await store.get(name)
                     if (value && !tips.includes(decode(value))) throw Object.assign(Error('Draft changed'), { status: 409 })
@@ -477,10 +497,18 @@ export class Library {
                 return updated
             } catch (error) {
                 updated?.close()
+                const status = (error as { status?: number })?.status
+                if (sent && !updated && (status === 409 || status === 507)) {
+                    // A retry can hit a peer's newer save. Resume with the
+                    // original key only if it still opens the live directory.
+                    await this.refresh()
+                    this.#children = new AbortController()
+                    sent = false
+                }
                 throw error
             } finally { busy = false }
         }
-        return { keyFile, activate, toJSON: () => undefined }
+        return { keyFile, activate, get submitted() { return sent }, toJSON: () => undefined }
     }
 
     close() {
