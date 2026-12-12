@@ -56,6 +56,7 @@ export class Notebook {
     private readonly url: string
     private readonly prefix: string
     private cursor: Uint8Array | null = null
+    private editorId = crypto.randomUUID().replaceAll('-', '')
     private readonly tips = new Map<string, string>()
     private readonly unsent = new Map<string, string>()
     private count = 0
@@ -93,6 +94,14 @@ export class Notebook {
                 const tip = decode(await book.required(name.slice(book.prefix.length)))
                 await book.resumeDraft(name.slice(drafts.length), tip)
             }
+            const editor = await book.savedEditor()
+            if (editor) {
+                const { writer, tip } = editor
+                if (book.tips.has(writer)) throw Error('Invalid editor writer')
+                await book.resumeDraft(writer, tip)
+                if (!book.history.is_replica(writer)) throw Error('Invalid editor branch')
+                book.editorId = writer
+            }
             return book
         } catch (error) {
             book.close()
@@ -102,7 +111,7 @@ export class Notebook {
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: 'online' | 'local' = 'online') {
         const invalid = Error('Invalid notebook key file')
         let data
         try { data = JSON.parse(file) } catch { throw invalid }
@@ -113,7 +122,7 @@ export class Notebook {
         const book = await Notebook.open({ relay, library, key }, token, store)
         try {
             if (signal) book.signal = signal
-            await book.pull()
+            if (mode === 'online') await book.pull()
             const tip = book.head(library)
             if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
             const identity = await book.read(tip, 'document')
@@ -141,7 +150,7 @@ export class Notebook {
 
     // Expose a new head only after its local transaction completes.
     private get index() {
-        if (this.closed || this.installing) throw Error('Notebook is busy or closed')
+        if (this.closed || this.installing || this.signal?.aborted) throw Error('Notebook is busy or closed')
         return this.history
     }
 
@@ -187,7 +196,46 @@ export class Notebook {
         this.tips.set(writer, tip)
     }
 
+    private async savedEditor() {
+        const bytes = await this.store.get(this.prefix + 'editor')
+        if (!bytes) return
+        const tip = decode(bytes)
+        if (typeof tip !== 'string' || !/^[0-9a-f]{64}$/.test(tip)) throw Error('Invalid editor tip')
+        const packet = await this.required(tip)
+        const [writer] = this.index.routing(tip, packet)
+        if (!writer) throw Error('Invalid editor writer')
+        return { tip, writer }
+    }
+
+    // All tabs compete for one durable editor pointer. The first successful
+    // save chooses the writer ID, which is authenticated inside that packet.
+    editorTip(live: string) {
+        const head = this.head(live)
+        if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
+        return this.head(this.editorId) ?? head
+    }
+
+    saveEdit(parent: string, changes: Changes) {
+        const writer = this.editorId
+        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, '')
+    }
+
+    async syncEditor(live: string) {
+        const writer = this.editorId
+        await this.flushDraft(writer)
+        const held = await this.sync(live)
+        const target = this.index.adoption_target(writer)
+        if (target) {
+            await this.stageAdoption(writer, this.head(writer)!, target)
+            await this.flushDraft(writer)
+        }
+        return held
+    }
+
     async saveDraft(writer: string, parent: string, changes: Changes) {
+        if (writer === this.editorId || (!this.tips.has(writer) && (await this.savedEditor())?.writer === writer)) {
+            throw Error('Reserved editor branch')
+        }
         return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, '')
     }
 
@@ -195,12 +243,13 @@ export class Notebook {
         const sealed = this.index.prepare(writer, parent, action, source, changes)
         const id = Vault.id(sealed)
         const tip = this.tips.get(writer)
+        const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
         if (!this.cursor) throw Error('Missing draft base')
         const outcome = await this.store.commitSave?.({
             expected: [tip ? encode(tip) : null, this.cursor],
-            checkpoint: [[this.prefix + 'draft/' + writer, encode(id)], [this.prefix + 'cursor', this.cursor]],
+            checkpoint: [[this.prefix + pointer, encode(id)], [this.prefix + 'cursor', this.cursor]],
             queue: { key: this.prefix + id, bytes: sealed },
-            mayWrite: () => !this.closed,
+            mayWrite: () => !this.closed && !this.signal?.aborted,
         })
         if (outcome !== 'committed') throw Error('Cannot advance draft')
         if (this.closed) throw Error('Notebook is closed')
@@ -220,7 +269,8 @@ export class Notebook {
     // stable across retries and different tabs never overwrite each other.
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
         if (this.tips.has(branch)) return this.append(branch, parent, changes, action, source)
-        if (!this.index.live_contains(branch, parent) && await this.store.get(this.prefix + 'draft/' + branch)) {
+        if (!this.index.live_contains(branch, parent) &&
+            (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditor())?.writer === branch)) {
             throw Error('Reopen this draft')
         }
         if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
@@ -363,7 +413,7 @@ export class Notebook {
                         expected: [this.cursor, local],
                         checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
                         queue: { key: this.prefix + 'entry/' + this.count, bytes: encode({ id, branch, parent }) },
-                        mayWrite: () => !this.closed,
+                        mayWrite: () => !this.closed && !this.signal?.aborted,
                     })
                     // A second tab may already have committed the same feed entry.
                     if (outcome === 'conflict') {

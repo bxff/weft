@@ -305,6 +305,17 @@ impl History {
             .ok_or(STALE)
     }
 
+    fn adoption(&self, writer: &str) -> Option<(Header, Files)> {
+        let header = Header {
+            branch: writer.into(),
+            parent: self.head(writer)?,
+            source: self.head(&self.live)?,
+            action: Action::Adopt,
+        };
+        let files = self.adopt(&header).ok()?;
+        (!files.is_empty()).then_some((header, files))
+    }
+
     fn adopt(&self, h: &Header) -> Result<Files, &'static str> {
         let (start, live) = self.origin(&h.parent)?;
         let previous = &self.entries[&h.parent];
@@ -576,18 +587,25 @@ impl History {
         )
     }
 
+    pub fn adoption_target(&self, writer: &str) -> Option<String> {
+        self.adoption(writer).map(|(h, _)| h.source)
+    }
+
+    pub fn is_replica(&self, branch: &str) -> bool {
+        self.heads
+            .get(branch)
+            .and_then(|tip| {
+                self.path(tip)
+                    .take_while(|(_, e)| e.header.branch == branch)
+                    .last()
+            })
+            .is_some_and(|(_, e)| e.header.action == Action::Replica)
+    }
+
     pub fn replica_tips(&self) -> Result<Vec<String>, &'static str> {
         let mut tips = Vec::new();
         for (branch, tip) in &self.heads {
-            if *branch == self.live || !self.needs_merge(tip)? {
-                continue;
-            }
-            let first = self
-                .path(tip)
-                .take_while(|(_, e)| e.header.branch == *branch)
-                .last()
-                .ok_or(STALE)?;
-            if first.1.header.action == Action::Replica {
+            if branch != &self.live && self.needs_merge(tip)? && self.is_replica(branch) {
                 tips.push(tip.clone());
             }
         }

@@ -542,3 +542,50 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         cloud.stop()
     }
 })
+
+test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
+    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test'))
+    const { key, library, document } = profile.encrypted[0]!
+    const { key: script } = relay.store.mintApiKey('u', 'editor')
+    const token = async () => script
+    const tablet = await Notebook.open({ key, library, relay: origin }, token, new MemoryStorage())
+    const stop = new AbortController()
+    const open = (local = false) => Notebook.recover(keyFile, origin, token, disk, stop.signal, local ? 'local' : 'online')
+    try {
+        const seed = edit('', 'before')
+        seed.put('document', undefined, encode(document))
+        const root = await tablet.stage(library, 'new', seed)
+        await tablet.publish(root)
+        const { book: first } = await open(), { book: second } = await open(true)
+        const saved = await first.saveEdit(root, edit('before', 'local'))
+        await expect(second.saveEdit(root, edit('before', 'other tab'))).rejects.toThrow('Cannot advance')
+        first.close()
+        const changes = new Changes()
+        changes.put('other/ink', undefined, encode('concurrent'))
+        await tablet.publish(await tablet.stage(library, root, changes))
+        const { book } = await open(true)
+        expect(book.editorTip(library)).toBe(saved)
+        expect(book.head(library)).toBe(root)
+        expect(await book.syncEditor(library)).toEqual([])
+        const joined = book.editorTip(library)
+        expect(await book.read(joined, 'page/text')).toEqual(encode('local'))
+        expect(await book.read(joined, 'other/ink')).toEqual(encode('concurrent'))
+        expect(await book.pending()).toEqual([])
+        await second.pull()
+        const writer = relay.store.encrypted!.since('u', library, root)!.find(row => row.id === saved)!.branch
+        await expect(second.stageAdoption(writer, joined, book.head(library)!)).rejects.toThrow('Reopen this draft')
+        second.close()
+        book.close()
+        const { book: again } = await open()
+        await again.syncEditor(library)
+        expect(again.editorTip(library)).toBe(joined)
+        stop.abort()
+        await expect(again.saveEdit(joined, edit('local', 'late'))).rejects.toThrow()
+        again.close()
+    } finally {
+        tablet.close()
+        relay.stop()
+    }
+})

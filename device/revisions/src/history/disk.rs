@@ -197,27 +197,15 @@ impl Journal {
             let files = h.validate(&packet).map_err(io::Error::other)?;
             (packet.header.source, sealed, files)
         } else {
-            let source = h.head(&h.live).ok_or_else(|| io::Error::other(STALE))?;
-            let header = Header {
-                branch: writer.into(),
-                parent: parent.clone(),
-                source: source.clone(),
-                action: Action::Adopt,
-            };
-            let Ok(files) = h.adopt(&header) else {
+            let Some((header, files)) = h.adoption(writer) else {
                 return Ok(None);
             };
-            if files.is_empty() {
-                return Ok(None);
-            }
+            let source = header.source.clone();
             let sealed = h
-                .prepare(
-                    writer.into(),
-                    parent.clone(),
-                    Action::Adopt,
-                    source.clone(),
-                    Changes::new(),
-                )
+                .seal(Packet {
+                    header,
+                    changes: Changes::new(),
+                })
                 .map_err(io::Error::other)?;
             (source, sealed, files)
         };
