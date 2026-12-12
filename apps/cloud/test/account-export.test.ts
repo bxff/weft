@@ -60,7 +60,7 @@ function nativePageWithImage() {
   return { withImage, imageFile };
 }
 
-function relayFixture(enabled: boolean, validConfig = true) {
+function relayFixture(enabled: boolean, validConfig = true, encryptedSync: false | "only" = false) {
   const root = mkdtempSync(join(tmpdir(), "weft-notebook-export-"));
   const env = {
     HOST: "127.0.0.1",
@@ -76,7 +76,7 @@ function relayFixture(enabled: boolean, validConfig = true) {
     else process.env[name] = value;
   }
   for (const [name, value] of Object.entries(env)) set(name, value);
-  const cloud = startCloud({ port: 0, db: join(root, "relay.sqlite"), testClerkJwtKey: jwtKey });
+  const cloud = startCloud({ port: 0, db: join(root, "relay.sqlite"), testClerkJwtKey: jwtKey, encryptedSync });
   return {
     cloud, base: "http://127.0.0.1:" + cloud.port,
     close() {
@@ -101,6 +101,38 @@ test("hosted export is independently disabled and requires the configured provid
     } finally {
       close();
     }
+  }
+});
+
+test("a hosted encrypted relay exports only the signed-in owner’s revisions", async () => {
+  const { base, close } = relayFixture(true, true, "only");
+  try {
+    expect(await (await fetch(base + "/api/health")).json()).toMatchObject({
+      authMode: "clerk", accountExport: true, encryptedOnly: true,
+    });
+    const scope = "01".repeat(16);
+    const headers = (sub: string) => ({ origin, authorization: "Bearer " + jwt(sub) });
+    const packet = Buffer.alloc(41, 1);
+    for (const sub of [owner, peer]) {
+      const body = sub === owner ? packet : Buffer.concat([packet, Buffer.of(2)]);
+      const id = new Bun.CryptoHasher("sha256").update(body).digest("hex");
+      const put = await fetch(base + "/api/encrypted/" + scope + "/" + id + "?branch=" + scope, {
+        method: "PUT", headers: { ...headers(sub), "x-base-revision": "new" }, body,
+      });
+      expect(put.status).toBe(200);
+    }
+    expect((await fetch(base + "/api/documents", { headers: headers(owner) })).status).toBe(404);
+    const grant = await fetch(base + "/api/account/export", { method: "POST", headers: headers(owner) });
+    expect(grant.status).toBe(200);
+    const download = await fetch(base + "/api/account/export/download", {
+      method: "POST", headers: { origin }, body: new URLSearchParams({ ticket: (await grant.json()).ticket }),
+    });
+    const files = tarEntries(await download.bytes());
+    expect(files.get("encrypted/0/content")).toEqual(packet);
+    expect(files.has("encrypted/1/content")).toBe(false);
+    expect(files.has("complete.json")).toBe(true);
+  } finally {
+    close();
   }
 });
 

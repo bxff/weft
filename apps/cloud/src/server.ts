@@ -331,7 +331,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const mode = opts.encryptedSync ?? process.env.WEFT_ENCRYPTED_SYNC;
   const preview = mode === true || mode === "1";
   const store = new CloudStore(dbPath, {
-    nativeTextConvergence, encrypted: mode === "only" ? "only" : preview, allowEncryptedOnly: selfHostEnabled(),
+    nativeTextConvergence, encrypted: mode === "only" ? "only" : preview,
+    allowEncryptedOnly: selfHostEnabled() || !!process.env.CLERK_SECRET_KEY,
   });
   const only = store.encrypted?.only;
   const encrypted = only || preview;
@@ -777,9 +778,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           firmware: "",
           model: "cloud",
           authMode,
+          ...(only && { encryptedOnly: true }),
           accountExport,
           accountDeletion: !!deletion?.ready,
-          ...(guardedSaves && guardedSavesAccount === undefined ? { guardedSaveEpoch: snapshotAuthority } : {}),
+          ...(!only && guardedSaves && guardedSavesAccount === undefined ? { guardedSaveEpoch: snapshotAuthority } : {}),
         }, 200, { "cache-control": "no-store" });
       }
 
@@ -814,12 +816,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }, 200, { "cache-control": "no-store" });
       }
 
+      const deleteAccount = path === "/api/account" && req.method === "DELETE";
+      const billingStatus = path === "/api/account/billing/status";
+      const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
       if (only) {
         if (path === "/" || /^\/(?:install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
           return new Response(null, { status: 302, headers: { location: "/library" } });
         }
         if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
-            !(req.method === "POST" && (path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&
+            !deleteAccount && !billingPath &&
+            !(req.method === "POST" && (exportPath || path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&
             !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices")) &&
             !(req.method === "DELETE" && /^\/api\/(keys|devices)\/[a-zA-Z0-9-]+$/.test(path))) {
           return json({ error: "encrypted notebooks only" }, 404);
@@ -924,20 +931,16 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return serveStatic(staticDir, path, req, only);
       }
 
-      const deleteAccount = path === "/api/account" && req.method === "DELETE";
       const deletionHeaders = { "cache-control": "no-store" };
       if (deleteAccount && (!deletionConfig || req.headers.get("origin") !== deletionConfig.origin)) {
         return json({ error: "not found" }, 404, deletionHeaders);
       }
 
-      const billingStatus = path === "/api/account/billing/status";
-      const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
       if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
         return json({ error: "not found" }, 404, billingHeaders);
       }
 
-      if ((path === "/api/account/export" || path === "/api/account/export/download") &&
-          (!accountExport || req.headers.get("origin") !== accountOrigin)) {
+      if (exportPath && (!accountExport || req.headers.get("origin") !== accountOrigin)) {
         return json({ error: "not found" }, 404, exportHeaders);
       }
 

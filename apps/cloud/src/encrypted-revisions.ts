@@ -29,7 +29,7 @@ export class EncryptedRevisions {
     // Encrypted devices never publish a plaintext inventory. Its revision is
     // immutable. Older relays cannot migrate this generated column to a writable one.
     const only = !!db.query("SELECT 1 FROM pragma_table_xinfo('device_tokens') WHERE name='inventory_revision' AND hidden=2").get();
-    if ((only || mode === "only") && !allowOnly) throw new Error("Encrypted-only sync requires WEFT_PASSWORD");
+    if ((only || mode === "only") && !allowOnly) throw new Error("Encrypted-only sync requires exactly one of WEFT_PASSWORD or CLERK_SECRET_KEY");
     if (mode === "only" && !db.query("SELECT 1 FROM pragma_database_list WHERE name='main' AND file<>''").get()) {
       throw new Error("Encrypted-only sync requires a persistent database");
     }
