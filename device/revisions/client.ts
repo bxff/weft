@@ -421,11 +421,18 @@ export async function enroll(relay: string, document: string, pair: () => Promis
     return { profile: JSON.stringify(profile), keyFile }
 }
 
-export async function verifyKey(file: string, relay: string, token: Token, signal?: AbortSignal) {
+export async function useKey(file: string, relay: string, token: Token, signal: AbortSignal,
+    action: 'check' | 'sync' | { pair: Token }) {
     await init()
     const recovered = await Notebook.recover(file, relay, token, new MemoryStorage(), signal)
     try {
-        return { keyFile: recovered.keyFile }
+        signal.throwIfAborted()
+        if (typeof action === 'object') {
+            const profile = recovered.tabletProfile(await action.pair())
+            return { keyFile: recovered.keyFile, profile: JSON.stringify(profile) }
+        }
+        const held = action === 'sync' ? (await recovered.book.sync(recovered.library)).length : undefined
+        return { keyFile: recovered.keyFile, held }
     } finally {
         recovered.book.close()
     }

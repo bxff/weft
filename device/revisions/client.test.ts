@@ -355,6 +355,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             const copy = join(root, 'peer')
             cpSync(live, copy, { recursive: true })
             const peerProfile = recovered.tabletProfile(token)
+            const swap = new Changes()
+            swap.put('document', encode(document), encode(crypto.randomUUID()))
+            await expect(recovered.book.stage(peerProfile.sync.replica, combined, swap, Action.Replica))
+                .rejects.toBe('Revision does not follow this history')
             const pinned = recovered.keyFile
             expect(pinned).not.toContain(script)
             recovered.book.close()

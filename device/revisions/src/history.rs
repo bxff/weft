@@ -504,7 +504,10 @@ impl History {
         }
         let mut files = Files::new();
         for (key, patch) in &changes.0 {
+            // The recovery key and the tablet profile name the same notebook
+            // for the lifetime of this journal, including on private branches.
             if key.is_empty()
+                || (key == "document" && h.parent != ROOT)
                 || !patch.valid(h.action)
                 || self.version(&h.parent, key) != patch.before
                 || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
