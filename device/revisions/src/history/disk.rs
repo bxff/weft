@@ -166,15 +166,10 @@ impl Journal {
     /// Compare the entire inventory at enrollment, including files absent
     /// from this tablet. Later captures intentionally ignore missing paths.
     pub fn keys<'a>(&'a self, tip: &'a str) -> BTreeSet<&'a str> {
-        let mut files = BTreeMap::new();
-        for (_, entry) in self.history.path(tip) {
-            for (key, file) in &entry.files {
-                files.entry(key.as_str()).or_insert(file.value.is_some());
-            }
-        }
-        files
+        self.history
+            .latest_since(tip, ROOT)
             .into_iter()
-            .filter_map(|(k, live)| live.then_some(k))
+            .filter_map(|(key, file)| file.value.map(|_| key))
             .collect()
     }
 

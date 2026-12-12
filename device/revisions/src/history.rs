@@ -14,7 +14,7 @@ struct Fingerprint {
     len: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Patch {
     before: Option<Fingerprint>,
     after: Option<Fingerprint>,
@@ -321,6 +321,17 @@ impl History {
         })
     }
 
+    // First-parent order is newest first. A deletion must shadow older bytes.
+    fn latest_since(&self, tip: &str, stop: &str) -> BTreeMap<&str, &File> {
+        let mut files = BTreeMap::new();
+        for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+            for (key, file) in &entry.files {
+                files.entry(key.as_str()).or_insert(file);
+            }
+        }
+        files
+    }
+
     fn tip(&self, branch: &str) -> Option<&String> {
         self.heads.get(branch).map(|b| &b.tip)
     }
@@ -566,28 +577,24 @@ impl History {
         Ok(overlaps)
     }
 
-    fn restore_files(
-        &self,
-        parent: &str,
-        source: &str,
-        pages: &BTreeSet<&str>,
-    ) -> BTreeMap<String, Patch> {
-        let mut files = BTreeMap::new();
-        for (_, entry) in self.path(parent).take_while(|(id, _)| *id != source) {
-            for (key, file) in &entry.files {
-                if pages.contains(page(key)) {
-                    files.entry(key.clone()).or_insert_with(|| Patch {
-                        before: file.value,
-                        after: self.version(source, key),
-                        prefix: 0,
-                        suffix: 0,
-                        insert: vec![],
-                    });
-                }
+    fn restore_files(&self, parent: &str, source: &str, pages: &BTreeSet<&str>) -> Changes {
+        let mut changes = Changes::new();
+        for (key, file) in self.latest_since(parent, source) {
+            if !pages.contains(page(key)) {
+                continue;
+            }
+            let before = file.value;
+            let after = self.version(source, key);
+            if before != after {
+                let patch = Patch {
+                    before,
+                    after,
+                    ..Patch::default()
+                };
+                changes.0.push((key.into(), patch));
             }
         }
-        files.retain(|_, patch| patch.before != patch.after);
-        files
+        changes
     }
 
     fn validate(
@@ -646,8 +653,9 @@ impl History {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
             if self
                 .restore_files(&h.parent, &h.source, &pages)
-                .keys()
-                .any(|k| changes.index(k).is_err())
+                .0
+                .iter()
+                .any(|(key, _)| changes.index(key).is_err())
             {
                 return Err(STALE);
             }
@@ -790,20 +798,13 @@ impl History {
         } else {
             return Err("Overlapping edits");
         };
-        let mut keys = BTreeSet::new();
-        for (_, entry) in self.path(edits).take_while(|(id, _)| *id != base) {
-            keys.extend(
-                entry
-                    .files
-                    .keys()
-                    .filter(|k| crate::catalogue::uuid(page(k))),
-            );
-        }
         let mut required = BTreeSet::new();
-        for key in keys {
-            let value = self.version(edits, key);
-            if value != self.version(&base, key) && value != self.version(catalogue, key) {
-                required.insert(page(key).to_owned());
+        for (key, file) in self.latest_since(edits, &base) {
+            if crate::catalogue::uuid(page(key))
+                && file.value != self.version(&base, key)
+                && file.value != self.version(catalogue, key)
+            {
+                required.insert(page(key));
             }
         }
         let Some(bytes) = content else {
@@ -822,7 +823,7 @@ impl History {
             return Err(INVALID);
         }
         for id in crate::catalogue::notebook_pages(&bytes)? {
-            required.remove(&id);
+            required.remove(id.as_str());
         }
         if !required.is_empty() {
             return Err("Concurrent page retirement");
@@ -958,11 +959,10 @@ impl History {
         {
             return Err(STALE);
         }
-        let files = self.restore_files(parent, source, &BTreeSet::from([group]));
-        if files.is_empty() {
+        let changes = self.restore_files(parent, source, &BTreeSet::from([group]));
+        if changes.is_empty() {
             return Err(STALE);
         }
-        let changes = Changes(files.into_iter().collect());
         changes.check_ink()?;
         Ok(changes)
     }
