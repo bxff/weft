@@ -124,17 +124,20 @@ The relay sees account activity, packet sizes and revision links. The tablet kee
 
 ### Copy earlier page versions
 
-This import needs a disposable copy of the old database running with `WEFT_ENCRYPTED_SYNC=1`. That setting keeps both APIs available. An encrypted-only relay refuses the old API.
+Run a copy of your old database on a separate relay using this checkout. Leave `WEFT_ENCRYPTED_SYNC` unset there. Create an API key on that relay and set `WEFT_IMPORT_URL` and `WEFT_IMPORT_KEY` locally.
 
-For a page that already exists in both libraries on the same relay, the JavaScript SDK can copy the old timeline into a separate encrypted branch. This sends the original notebook and page IDs to the legacy API. The live pages stay as they are. Create a second API key for **Unencrypted notebooks**, set `WEFT_IMPORT_KEY` and revoke it after the import.
+Choose a page that already exists in both notebooks. The SDK reads its history from the old relay and encrypts each version on your machine. The new relay receives a separate branch. Neither live page changes.
 
 ```ts
 const writer = crypto.randomUUID().replaceAll('-', '')
-const tip = await book.stageLegacyHistory(writer, documentId, pageId, async () => process.env.WEFT_IMPORT_KEY!)
+const tip = await book.stageLegacyHistory(writer, documentId, pageId, {
+    relay: process.env.WEFT_IMPORT_URL!,
+    token: async () => process.env.WEFT_IMPORT_KEY!,
+})
 await book.flushDraft(writer)
 ```
 
-Keep the writer ID and use the same local store to retry. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
+Keep the writer ID and use the same local store to retry. Revoke the old key after the import. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
 
 Read `book.versions(tip, 'archive')` for the revision IDs. At each revision, `archive/point` holds the original history entry as JSON and `archive/page` holds the binary snapshot with its ink and overlay.
 

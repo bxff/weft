@@ -225,6 +225,8 @@ export class Notebook {
     private async request(path: string, body?: Uint8Array, parent?: string, legacy?: { base: string; token: Token }) {
         const token = await (legacy ? legacy.token() : this.token())
         if (!token || this.closed) throw Error('Notebook is locked')
+        if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
+        if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
         const response = await fetch((legacy?.base ?? this.url) + path, {
             method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: this.signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
@@ -354,13 +356,15 @@ export class Notebook {
 
     // Copy old page containers onto a private fork. A retry verifies the
     // saved prefix before extending it. Only flushDraft contacts the new feed.
-    async stageLegacyHistory(writer: string, document: string, page: string, token: Token) {
+    async stageLegacyHistory(writer: string, document: string, page: string, source: { relay: string; token: Token }) {
+        const relay = origin(source.relay)
+        if (relay === new URL(this.url).origin) throw Error('Use a separate source relay')
         const live = this.head(this.library)
         if (!live || !uuid.test(document) || !uuid.test(page) ||
             !sameBytes(await this.read(live, 'document') ?? null, new TextEncoder().encode(document)) ||
             !(await this.pages(live)).includes(page)) throw Error('Wrong notebook or page')
-        const base = new URL(this.url).origin + '/api/documents/' + document + '/pages/' + page
-        const get = (path: string) => this.request(path, undefined, undefined, { base, token })
+        const base = relay + '/api/documents/' + document + '/pages/' + page
+        const get = (path: string) => this.request(path, undefined, undefined, { base, token: source.token })
         const inventory = async () => (await get('/history?limit=5000')).json()
         const before = await inventory()
         type Point = { kind: 'snapshot' | 'op' | 'revert'; seq: number; snapSeq?: number }

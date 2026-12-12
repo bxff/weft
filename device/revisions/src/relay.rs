@@ -40,8 +40,10 @@ pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 impl Connection {
     pub fn connect(&self, library: &str, pin: Option<String>) -> io::Result<Relay> {
         let from = pin.or_else(|| self.from.clone());
-        if self.token.is_empty()
-            || !self.token.bytes().all(|b| b.is_ascii_graphic())
+        if !self
+            .token
+            .strip_prefix("che_")
+            .is_some_and(|v| identifier(v, 64))
             || self.replica == library
             || !identifier(&self.replica, 32)
             || from.as_ref().is_some_and(|pin| !identifier(pin, 64))
@@ -379,7 +381,10 @@ impl Notebook {
         api_key: &str,
         directory: &std::path::Path,
     ) -> io::Result<Self> {
-        if api_key.is_empty() {
+        if !api_key
+            .strip_prefix("chs_")
+            .is_some_and(|v| identifier(v, 64))
+        {
             return Err(invalid());
         }
         let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;

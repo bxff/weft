@@ -311,7 +311,10 @@ test('the companion captures offline undo and image replacements, then reconcile
         child.kill()
         await child.exited
 
-        const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+        const legacy = startCloud({ port: 0, encryptedSync: false })
+        const password = process.env.WEFT_PASSWORD
+        process.env.WEFT_PASSWORD = crypto.randomUUID()
+        const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), encryptedSync: 'only' })
         const endpoint = 'http://127.0.0.1:' + cloud.port
         const token = cloud.store.mintDeviceToken('user', 'tablet', true)
         const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
@@ -352,11 +355,16 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(keyFile).not.toContain(token)
             // An older link command can overwrite a profile, but the local
             // journal must prevent it from turning on plaintext uploads.
-            writeFileSync(config, JSON.stringify({ url: relay, token: cloud.store.mintDeviceToken('user', 'legacy') }))
-            child = start()
-            await wait(() => child?.exitCode != null || unexpected)
-            expect(child.exitCode).toBe(78)
-            expect(unexpected).toBe(false)
+            for (const invalid of [
+                { url: relay, token: legacy.store.mintDeviceToken('user', 'legacy') },
+                { ...profile, sync: { ...profile.sync, token: script } },
+            ]) {
+                writeFileSync(config, JSON.stringify(invalid))
+                child = start()
+                await wait(() => child?.exitCode != null || unexpected)
+                expect(child.exitCode).toBe(78)
+                expect(unexpected).toBe(false)
+            }
             rmSync(config)
             writeFileSync(config, JSON.stringify(profile), { mode: 0o600, flag: 'wx' })
             child = start()
@@ -667,18 +675,25 @@ test('the companion captures offline undo and image replacements, then reconcile
             const liveTip = web.head(library)!
             const archive = crypto.randomUUID().replaceAll('-', '')
             const originals = [blank, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
-            const snapshots = originals.map(bytes => cloud.store.putSnapshot('user', document, second, bytes))
-            const old = cloud.store.mintApiKey('user', 'import')
-            const importer = await Notebook.open({ key, library, relay: endpoint }, async () => script, new MemoryStorage())
+            const snapshots = originals.map(bytes => legacy.store.putSnapshot('user', document, second, bytes))
+            const old = legacy.store.mintApiKey('user', 'import')
+            const open = (keyForRelay: string) => Notebook.open({ key, library, relay: endpoint }, async () => keyForRelay, new MemoryStorage())
+            const wrong = await open(old.key)
+            await expect(wrong.pull()).rejects.toThrow('encrypted API key')
+            wrong.close()
+            const importer = await open(script)
             await importer.pull()
             let changeSource = true
-            const copyHistory = () => importer.stageLegacyHistory(archive, document, second, async () => {
+            const tokenForImport = async () => {
                 if (changeSource && importer.head(archive)) {
                     changeSource = false
-                    cloud.store.revertToSnapshot('user', document, second, snapshots[0]!)
+                    legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
                 }
                 return old.key
-            })
+            }
+            const copyHistory = (relay = 'http://127.0.0.1:' + legacy.port) =>
+                importer.stageLegacyHistory(archive, document, second, { relay, token: tokenForImport })
+            await expect(copyHistory(endpoint + '/')).rejects.toThrow('separate source')
             await expect(copyHistory()).rejects.toThrow('Page history changed during import')
             const partial = importer.head(archive)
             await copyHistory()
@@ -703,6 +718,11 @@ test('the companion captures offline undo and image replacements, then reconcile
             web.close()
             proxy.stop(true)
             cloud.stop()
+            cloud.store.close()
+            legacy.stop()
+            legacy.store.close()
+            if (password === undefined) delete process.env.WEFT_PASSWORD
+            else process.env.WEFT_PASSWORD = password
         }
     } finally {
         child?.kill()
