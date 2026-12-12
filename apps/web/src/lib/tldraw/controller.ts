@@ -68,7 +68,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { nativeTextPlanBasis, RefResolver, type ImageMoveOp } from '@weft/sync-engine'
+import { nativeTextPlanBasis, pageText, RefResolver, type ImageMoveOp } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -155,6 +155,11 @@ function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
 
 export type DeviceTextConflict = { text: string; richText: TLRichText; saved: boolean }
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
+
+function plainParagraph(line: RichLine) {
+    return line.kind === 'paragraph' && (line.deviceStyle === null || line.deviceStyle === 0 || line.deviceStyle === 1) &&
+        line.indentLevel === undefined && line.segments.every(segment => !segment.bold && !segment.italic)
+}
 
 export type NotebookReplica = {
     readonly account: GuardedPageScope
@@ -2839,7 +2844,10 @@ export class StudioController {
                         // Leaving an unchanged editor should simply show the peer edit.
                         return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
                     }
-                    this.stageDeviceText(lines, (edit) => stage({ type: 'edit-root-text', ...edit }))
+                    const edit = this.planDeviceTextContent(pageText(this.session.document), lines, !!current,
+                        () => this.rootTextPositions().map(p => p.key))
+                    if (edit) stage({ type: 'edit-root-text', ...edit })
+                    this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
                     return false
                 }, renderedTextBasis === undefined ? undefined : {
                     renderedBasis: renderedTextBasis,
@@ -2864,125 +2872,6 @@ export class StudioController {
         }
     }
 
-    private stageDeviceText(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
-        try {
-            const draft = lines.map((l) => l.text).join('\n')
-            const text = this.session.document.tree().rootText
-            const current = text
-                ? linearizeRootText(text)
-                      .map((p) => p.spans.map((sp) => sp.text).join(''))
-                      .join('\n')
-                : ''
-            if (draft !== current || !text) {
-                const positions = text
-                    ? this.rootTextPositions()
-                    : ([] as { key: string }[])
-                // positions has one entry per VISIBLE code point of `current`
-                // (including the '\n' separators). Compare in code points, not
-                // UTF-16 units, so an emoji/astral char doesn't desync the map
-                // and drop the edit (#79). `current`'s only '\n' are separators.
-                const currentCp = [...current]
-                if (text && positions.length !== currentCp.length) {
-                    throw new Error('Device text position map is out of sync')
-                }
-                // Multi-region diff (Myers): touch ONLY the code points that
-                // changed, leaving untouched '\n' separators matched so their
-                // paragraph style + anchored ink survive an edit that spans two
-                // non-adjacent lines (#78). Each insert anchors after a
-                // surviving code point (never one being deleted).
-                const diff = diffCodePoints(currentCp, [...draft])
-                const deleteKeys = diff.deletes.map((i) => positions[i]!.key)
-                const inserts = diff.inserts.map((ins) => ({
-                    afterKey: ins.after >= 0 ? positions[ins.after]!.key : null,
-                    text: ins.text,
-                }))
-                stage({
-                    ...(text ? {} : { create: {} }),
-                    ...(inserts.length ? { inserts } : {}),
-                    ...(deleteKeys.length ? { deleteKeys } : {}),
-                })
-            }
-            // style pass: apply only where the node KIND differs from the
-            // stored style's kind. The deviceStyle attr (the style the node
-            // was BUILT from, carried through TipTap edits) breaks ties so
-            // BOLD/CHECKBOX/CHECKED survive splits and reorders.
-            const after = this.session.document.tree().rootText
-            if (!after) return
-            const paras = linearizeRootText(after)
-            const anchors: string[] = [crdtIdKey(END_MARKER)]
-            for (const c of rootTextCharPositions(after)) {
-                if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
-            }
-            // xochitl keys EACH paragraph's style to its opener id, which can be
-            // a TOMBSTONED char (restyle-then-retype leaves the old style on the
-            // dead opener — a first-char for para 0, a '\n' for later ones). A
-            // stale style on that shadow OVERRIDES the anchor the web writes to,
-            // so the device renders the wrong style forever even though our own
-            // read agrees with our write (no kind-diff fires). Reconcile every
-            // paragraph's shadow anchors to its target style (device-probed
-            // 2026-07-10/12, PROBE-v1..v4 / PROBE-nonfirst / PROBE-npfix).
-            const shadowsByPara = paragraphStyleShadows(after)
-            const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
-            for (let i = 0; i < Math.min(lines.length, paras.length); i++) {
-                const line = lines[i]!
-                const old = line.deviceStyle ?? paras[i]!.style
-                const prior = paras[i]!
-                const priorKind = nodeKindForParagraph(prior)
-                const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
-                const priorDepth = listDepthForParagraph(prior, priorKind)
-                const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
-                const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                    isNativeIndentedPlain(prior.style, prior.indentLevel)
-                const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
-                const write = (sameStyle && nativeList) || deeperBullet
-                    ? { value: nativeList ? prior.style : 1 }
-                    : styleForNodeKind(line.kind, old)
-                const extra = write.extra ? [...write.extra] : undefined
-                // Numbered lists ignore a carried bullet depth, but leaving it on
-                // an explicitly unlisted paragraph would turn it back into a bullet.
-                const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
-                    prior.indentLevel !== undefined
-                const indent = bullet && !sameStyle
-                    ? deeperBullet ? line.listDepth : null
-                    : unlisting ? null : undefined
-                if (!sameStyle) {
-                    styles.push([anchors[i]!, write.value, extra, indent])
-                }
-                // Reconcile this paragraph's shadow anchors. Fires independent of
-                // the kind-diff above, since the device can disagree with our
-                // anchor read while our model looks self-consistent.
-                for (const key of shadowsByPara.get(i) ?? []) {
-                    const cur = after.styles.get(key)
-                    // compare VALUE and the style EXTRA (size/indent): H2/H3 are
-                    // value 1 + a size extra, so a shadow already at value 1
-                    // (plain) still needs the extra or it renders as plain.
-                    const curExtra = cur?.extra
-                    const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
-                    const differs =
-                        !cur ||
-                        cur.value !== write.value ||
-                        (curExtra?.length ?? 0) !== (expected?.length ?? 0) ||
-                        (expected?.some((b, j) => b !== curExtra![j]) ?? false)
-                    if (differs) styles.push([key, write.value, extra, indent])
-                }
-            }
-            if (styles.length) stage({ styles })
-            // marks pass: reconcile inline bold/italic (rm format codes 1-4)
-            this.stageDeviceTextMarks(lines, stage)
-        } catch (err) {
-            if (!this.opts.notebook) console.error('weft: device-text commit failed:', err)
-            throw err
-        }
-    }
-
-    /** Stage the mark changes on the same local transaction as the draft. */
-    private stageDeviceTextMarks(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
-        const text = this.session.document.tree().rootText
-        if (!text) return
-        const marks = this.planDeviceInlineMarks(text, lines, false)
-        if (marks) stage(marks)
-    }
-
     private async commitGuardedDeviceText(
         lines: RichLine[],
         basis: NonNullable<StudioController['renderedDeviceText']>,
@@ -2990,16 +2879,13 @@ export class StudioController {
         const before = richTextToLines(basis.richText)
         const current = before.map(line => line.text).join('\n')
         const concurrent = basis.nativeBasis !== this.nativeTextSignature()
-        const plain = (lines: RichLine[]) => lines.every(line => line.kind === 'paragraph' &&
-            (line.deviceStyle === null || line.deviceStyle === 0 || line.deviceStyle === 1) &&
-            line.indentLevel === undefined && line.segments.every(segment => !segment.bold && !segment.italic))
-        const compatible = plain(before) && plain(lines) && before.length === lines.length
+        const compatible = before.every(plainParagraph) && lines.every(plainParagraph) && before.length === lines.length
         if (concurrent && JSON.stringify(before) === JSON.stringify(lines)) return
         if (concurrent && !compatible) {
             throw new Error('This text changed on the tablet while you were editing. The local draft was kept.')
         }
-        const edit = this.planDeviceTextContent(current, basis.anchorBasis.deleteKeys!, lines,
-            !!this.session.document.rootTextBlock)
+        const edit = this.planDeviceTextContent(current, lines, !!this.session.document.rootTextBlock,
+            () => basis.anchorBasis.deleteKeys!)
         // A compatible plain change doesn't replace tablet paragraph or
         // inline styles, and needs no extra planning clone.
         if (compatible) {
@@ -3009,14 +2895,7 @@ export class StudioController {
         const fence = this.nativeTextFence()
         const plan = this.session.planRootText((doc, add) => {
             if (edit) add({ type: 'edit-root-text', ...edit }, basis.anchorBasis)
-            const text = doc.rootTextBlock?.text
-            if (!text || linearizeRootText(text).length !== lines.length) {
-                throw new Error('Could not plan native paragraphs against the pinned edit')
-            }
-            const styles = this.planDeviceParagraphStyles(text, lines)
-            if (styles.length) add({ type: 'edit-root-text', styles })
-            const marks = this.planDeviceInlineMarks(text, lines, true)
-            if (marks) add({ type: 'edit-root-text', ...marks })
+            this.stageDeviceFormatting(doc.rootTextBlock?.text, lines, add)
         }, basis.anchorBasis)
         if (!plan.length) return
         try {
@@ -3035,12 +2914,13 @@ export class StudioController {
         }
     }
 
-    private planDeviceTextContent(current: string, positions: readonly string[], lines: RichLine[], hasText: boolean) {
+    private planDeviceTextContent(current: string, lines: RichLine[], hasText: boolean, keys: () => readonly string[]) {
         const draft = lines.map(line => line.text).join('\n')
         if (draft === current && hasText) return null
         // Native IDs are indexed by code points, including newline separators.
         // Untouched separators keep their paragraph style and anchored ink.
         const currentCp = [...current]
+        const positions = keys()
         if (positions.length !== currentCp.length) throw new Error('Device text position map is out of sync')
         const diff = diffCodePoints(currentCp, [...draft])
         const deleteKeys = diff.deletes.map(index => positions[index]!)
@@ -3055,11 +2935,17 @@ export class StudioController {
         }
     }
 
-    private planDeviceParagraphStyles(
-        after: Text,
+    // Use the paragraph openers and character IDs after the text edit.
+    private stageDeviceFormatting(
+        after: Text | undefined,
         lines: RichLine[],
+        stage: (edit: Extract<LocalOp, { type: 'edit-root-text' }>) => void,
     ) {
+        if (!after) throw new Error('Missing native text')
         const paras = linearizeRootText(after)
+        // TipTap displays one empty paragraph for a native column with no items.
+        if (!paras.length && lines.length === 1 && !lines[0]!.text && plainParagraph(lines[0]!)) return
+        if (paras.length !== lines.length) throw new Error('Could not plan native paragraphs against the pinned edit')
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
             if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
@@ -3074,7 +2960,7 @@ export class StudioController {
         // 2026-07-10/12, PROBE-v1..v4 / PROBE-nonfirst / PROBE-npfix).
         const shadowsByPara = paragraphStyleShadows(after)
         const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
-        for (let i = 0; i < Math.min(lines.length, paras.length); i++) {
+        for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
             const old = line.deviceStyle ?? paras[i]!.style
             const prior = paras[i]!
@@ -3119,14 +3005,9 @@ export class StudioController {
                 if (differs) styles.push(styleEdit(key))
             }
         }
-        return styles
-    }
+        if (styles.length) stage({ type: 'edit-root-text', styles })
 
-    private planDeviceInlineMarks(
-        text: Text,
-        lines: RichLine[],
-        strict: boolean,
-    ) {
+        // Inline marks refer to the same character IDs as paragraph styles.
         const target: { bold: boolean; italic: boolean }[] = []
         for (const line of lines) {
             for (const seg of line.segments) {
@@ -3138,14 +3019,11 @@ export class StudioController {
                 }
             }
         }
-        const plan = planFormatEdits(text, target)
-        if (!plan) {
-            if (strict) throw new Error('Could not plan native marks against the pinned edit')
-            console.error('weft: mark reconcile skipped (text diff not settled)')
-            return
-        }
+        const plan = planFormatEdits(after, target)
+        if (!plan) throw new Error('Could not plan native marks against the pinned edit')
         if (plan.deleteIds.length === 0 && plan.inserts.length === 0) return
-        const edits = {
+        stage({
+            type: 'edit-root-text',
             ...(plan.deleteIds.length
                 ? { deleteKeys: plan.deleteIds.map((id) => crdtIdKey(id)) }
                 : {}),
@@ -3157,8 +3035,7 @@ export class StudioController {
                       })),
                   }
                 : {}),
-        }
-        return edits
+        })
     }
 
     // ----- layers -----

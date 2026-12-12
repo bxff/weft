@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
+import type { StudioController } from '../apps/web/src/lib/tldraw/controller'
+import type { DeviceTextShape } from '../apps/web/src/lib/tldraw/DeviceTextShapeUtil'
 import { useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken } from './device-blob'
 
@@ -157,4 +159,24 @@ test('typing into a native indented heading leaves its shadow style register unt
     expect(response.ok()).toBe(true)
     const saved = RmDocument.parse(await response.body())
     expect(saved.rootTextBlock!.text.styles.get(shadowKey)).toEqual(style)
+})
+
+test('leaving an untouched empty native column preserves its bytes', async ({ page }) => {
+    const { RmDocument, createRootText } = await import('../packages/rm-format/src/index')
+    const notebook = '22222222-2222-4222-a222-222222222222'
+    const pageId = 'a0b1c2d3-0000-4000-a000-000000000095'
+    const doc = RmDocument.empty(crypto.randomUUID())
+    createRootText(doc)
+    await devicePut(await deviceToken(), notebook, pageId, doc.serialize())
+    await page.goto(`/app/${notebook}/${pageId}`)
+    await expect(page.getByTestId('sync-status')).toHaveText('synced')
+    await page.evaluate(() => {
+        const { __weftEditor, __weftController } = window as unknown as {
+            __weftEditor: Editor; __weftController: StudioController
+        }
+        const column = __weftEditor.getShape<DeviceTextShape>('shape:device-text' as TLShapeId)!
+        return __weftController.commitDeviceText(column.props.richText)
+    })
+    const response = await page.request.get(`/api/documents/${notebook}/pages/${pageId}/rm`)
+    expect(await response.body()).toEqual(Buffer.from(doc.serialize()))
 })
