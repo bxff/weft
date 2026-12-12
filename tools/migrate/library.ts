@@ -1,0 +1,84 @@
+// Offline conversion. Only sealed journals go in the cache. The recovery
+// file, kept separately, opens the directory and each notebook it contains.
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { Action, Changes, History, Vault, read_directory } from '../../device/target/revisions/weft_revisions.js'
+import { newNotebookKey } from '../../device/revisions/client'
+import { json, record } from './history'
+
+export type Item = {
+    document: string
+    metadata: string
+    book?: { content: Uint8Array; source?: string; history: Iterable<string> }
+}
+
+const bridge = resolve(import.meta.dir, '../../device/target/release/examples/bridge')
+
+async function convert(relay: string, cache: string, { document, metadata, book }: Item) {
+    if (!book) return { document, metadata }
+    const key = newNotebookKey(relay)
+    let kind: string
+    try { kind = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(book.content)).fileType }
+    catch { throw Error('Invalid notebook catalogue') }
+    const proc = Bun.spawn([bridge, '--prepare-initial'], {
+        env: { WEFT_RELAY: relay, WEFT_CACHE: join(cache, key.library), WEFT_KEY_FILE: '-',
+            ...(book.source ? { WEFT_SOURCE: book.source } : {}) },
+        stdin: 'pipe', stderr: 'inherit',
+    })
+    try {
+        const send = async (line: string) => {
+            proc.stdin.write(line)
+            await proc.stdin.flush()
+        }
+        await send(JSON.stringify({ version: 1, ...key, document, revision: null }) + '\n')
+        await send(record([['metadata', Buffer.from(metadata)], ['content', book.content]]))
+        for (const save of book.history) await send(save)
+        await send('[]\n')
+        await proc.stdin.end()
+        const revision = (await new Response(proc.stdout).text()).trim()
+        if (await proc.exited !== 0 || !/^[a-f0-9]{64}$/.test(revision)) throw Error('Notebook conversion failed')
+        return { document, metadata, book: { library: key.library, key: key.key, kind, revision } }
+    } finally {
+        if (proc.exitCode === null) proc.kill()
+        await proc.exited
+    }
+}
+
+function sync(dir: string) {
+    const fd = openSync(dir, 'r')
+    try { fsyncSync(fd) } finally { closeSync(fd) }
+}
+
+function save(path: string, bytes: Uint8Array) {
+    writeFileSync(path, bytes, { mode: 0o600, flag: 'wx', flush: true })
+    sync(dirname(path))
+}
+
+export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item>) {
+    const key = newNotebookKey(relay)
+    // The output directory must be new. Its key must live elsewhere.
+    realpathSync(dirname(file))
+    if (lstatSync(file, { throwIfNoEntry: false })) throw Error('Recovery file already exists')
+    mkdirSync(cache, { mode: 0o700 })
+    const entries = []
+    for (const item of items) entries.push(await convert(key.relay, cache, item))
+    if (!entries.length) throw Error('Empty library')
+    entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
+    const bytes = json(entries)
+    read_directory(bytes, key.library)
+    const log = new History(Vault.from_hex(key.library, key.key))
+    try {
+        const change = new Changes()
+        change.put('directory', undefined, bytes)
+        const packet = log.prepare(key.library, 'new', Action.Edit, '', change)
+        const revision = Vault.id(packet)
+        log.receive(key.library, 'new', revision, packet)
+        if (log.directory_head(revision) !== revision) throw Error('Invalid library')
+        save(join(cache, 'directory'), packet)
+        sync(dirname(cache))
+        save(file, json({ version: 2, ...key, revision }))
+        return revision
+    } finally {
+        log.free()
+    }
+}

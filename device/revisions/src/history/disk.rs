@@ -655,7 +655,7 @@ impl Journal {
     }
 }
 
-fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
+pub(crate) fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
     read_bounded(path, LIMIT)
 }
 

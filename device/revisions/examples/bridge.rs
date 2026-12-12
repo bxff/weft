@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use weft_revisions::relay::{Library, Notebook};
 
     let relay = env::var("WEFT_RELAY")?;
-    let file = fs::read(env::var("WEFT_KEY_FILE")?)?;
+    let key_file = env::var("WEFT_KEY_FILE")?;
     let cache = env::var("WEFT_CACHE")?;
     let cache = Path::new(&cache);
     let mut args = env::args().skip(1).peekable();
@@ -26,7 +26,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("Unexpected arguments".into());
     }
-    if args.peek().is_some_and(|s| s == "--prepare-initial") {
+    let preparing = args.peek().is_some_and(|s| s == "--prepare-initial");
+    let file = if preparing && key_file == "-" {
+        // An offline converter can pass a per-book key over the input pipe.
+        use std::io::{BufRead, Read};
+        let mut key = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(4097)
+            .read_until(b'\n', &mut key)?;
+        key
+    } else {
+        fs::read(key_file)?
+    };
+    if preparing {
         println!("{}", prepare::journal(&relay, &file, cache)?);
         return Ok(());
     }

@@ -641,6 +641,20 @@ pub struct Library {
     api: String,
 }
 
+impl crate::directory::Entry {
+    fn notebook(&self, relay: &str) -> io::Result<crate::RecoveryKey> {
+        let book = self.book.as_ref().ok_or_else(invalid)?;
+        Ok(crate::RecoveryKey {
+            version: 1,
+            document: self.document.clone(),
+            relay: relay.into(),
+            library: book.library.clone(),
+            key: book.key.clone(),
+            revision: Some(book.revision.clone()),
+        })
+    }
+}
+
 impl Library {
     pub async fn recover(
         relay: &str,
@@ -680,14 +694,7 @@ impl Library {
             .find(|e| e.document == document)
             .ok_or_else(invalid)?;
         let book = entry.book.as_ref().ok_or_else(invalid)?;
-        let key = crate::RecoveryKey {
-            version: 1,
-            document: document.into(),
-            relay: self.relay.clone(),
-            library: book.library.clone(),
-            key: book.key.clone(),
-            revision: Some(book.revision.clone()),
-        };
+        let key = entry.notebook(&self.relay)?;
         let child = Notebook::load(
             &self.relay,
             &self.api,
@@ -713,7 +720,7 @@ fn journal_dir(cache: &std::path::Path, scope: &str) -> io::Result<std::path::Pa
 }
 
 impl Notebook {
-    /// Upload an unpublished journal from an offline import. Only a byte-for-byte
+    /// Publish a prepared notebook or library. Only a byte-for-byte
     /// prefix can be resumed. Read back every packet before listing the notebook.
     pub async fn publish_initial(
         relay: &str,
@@ -722,12 +729,53 @@ impl Notebook {
         directory: &std::path::Path,
     ) -> io::Result<String> {
         let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        if key.version != 1 {
+        if key.version == 1 {
+            return Self::upload_initial(key, api_key, directory, None).await;
+        }
+        // The first directory holds all the notebook keys. Open the sealed
+        // revision offline so a partial upload never appears in My files.
+        let scope = &key.library;
+        let pin = key.revision.as_deref().ok_or_else(invalid)?;
+        let feed = Feed::api(relay, scope, api_key)?;
+        let sealed = crate::history::disk::read_packet(&directory.join("directory"))?;
+        let mut h =
+            crate::History::new(Vault::from_hex(scope, &key.key).map_err(io::Error::other)?);
+        h.receive(scope, "new", pin, &sealed)
+            .map_err(io::Error::other)?;
+        if h.directory_head(pin).is_none() {
             return Err(invalid());
         }
+        let bytes = h
+            .apply(pin, &sealed, "directory", None)
+            .map_err(io::Error::other)?
+            .ok_or_else(invalid)?;
+        let entries = crate::directory::decode(&bytes, scope).map_err(io::Error::other)?;
+        if entries.is_empty() || entries.iter().any(|e| e.indexed.is_some()) {
+            return Err(invalid());
+        }
+        for entry in entries.iter().filter(|e| e.book.is_some()) {
+            let child = entry.notebook(relay)?;
+            let dir = directory.join(&child.library);
+            Self::upload_initial(child, api_key, &dir, Some(entry)).await?;
+        }
+        feed.put(pin, scope, "new", sealed).await?;
+        let dir = tempfile::tempdir()?;
+        let copy = Self::load(relay, api_key, dir.path(), &key).await?;
+        if copy.log.ids().len() != 1 || copy.history().directory_head(pin).as_deref() != Some(pin) {
+            return Err(invalid());
+        }
+        Ok(pin.to_owned())
+    }
+
+    async fn upload_initial(
+        key: crate::RecoveryKey,
+        api_key: &str,
+        directory: &std::path::Path,
+        listing: Option<&crate::directory::Entry>,
+    ) -> io::Result<String> {
         let pin = key.revision.ok_or_else(invalid)?;
         let scope = &key.library;
-        let feed = Feed::api(relay, scope, api_key)?;
+        let feed = Feed::api(&key.relay, scope, api_key)?;
         let vault = || Vault::from_hex(scope, &key.key).map_err(io::Error::other);
         let mut log = Journal::open(directory, vault()?)?;
         let end = log.ids().len();
@@ -740,6 +788,15 @@ impl Notebook {
             || log.read(&pin, "document")?.as_deref() != Some(key.document.as_bytes())
         {
             return Err(invalid());
+        }
+        if let Some(entry) = listing {
+            let content: serde_json::Value =
+                serde_json::from_slice(&log.read(&pin, "content")?.ok_or_else(invalid)?)?;
+            if log.read(&pin, "metadata")?.as_deref() != Some(entry.metadata.as_bytes())
+                || content["fileType"] != entry.book.as_ref().ok_or_else(invalid)?.kind
+            {
+                return Err(invalid());
+            }
         }
         let dir = tempfile::tempdir()?;
         let mut copy = Journal::open(dir.path(), vault()?)?;
