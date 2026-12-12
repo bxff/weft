@@ -266,7 +266,7 @@ test('the companion captures offline undo and image replacements, then reconcile
         '--no-dbus', '--port', '0', '--xochitl-dir', folder, '--cloud-config', config], { stderr: 'pipe' })
     let child: ReturnType<typeof start> | undefined
     const password = process.env.WEFT_PASSWORD
-    let puts = 0
+    let uploaded = 0
     const stop = async () => {
         child?.kill()
         await child?.exited
@@ -278,13 +278,13 @@ test('the companion captures offline undo and image replacements, then reconcile
             if (child?.exitCode != null) throw Error(await new Response(child.stderr).text())
             await Bun.sleep(50)
         }
-        throw Error(`Companion stalled after ${puts} uploads`)
+        throw Error(`Companion stalled after ${uploaded} uploads`)
     }
     const saved = (count: number) => wait(async () =>
         !!await Bun.file(dir).stat().catch(() => null) && files().length >= count && child?.exitCode === null)
     const resume = async (count: number, folder = live) => {
         child = start(folder)
-        await wait(() => puts >= count)
+        await wait(() => uploaded >= count)
     }
     try {
         mkdirSync(images, { recursive: true })
@@ -354,13 +354,18 @@ test('the companion captures offline undo and image replacements, then reconcile
         }
         const token = cloud.store.mintDeviceToken('user', 'tablet', true)
         const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
-        let dropped = false, loseRestore = false, unexpected = false, withheld = ''
+        let dropped = false, unexpected = false, withheld = ''
+        let loseReply: 'batch' | 'single' | undefined
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
             const url = new URL(req.url)
+            const batch = req.method === 'POST' && url.pathname === '/api/encrypted/commit'
+            const rows: string[][] = batch ? await req.clone().json() : []
+            if (batch && (rows.length < 2 || rows.length > 128 || rows.some(row => row[0] !== library)))
+                unexpected = true
             if (req.headers.get('authorization')) {
                 const response = await fetch(endpoint + url.pathname + url.search, req)
-                if (loseRestore && req.method === 'PUT' && response.ok) {
-                    loseRestore = false
+                if (response.ok && (batch && loseReply === 'batch' || req.method === 'PUT' && loseReply === 'single')) {
+                    loseReply = undefined
                     return new Response(null, { status: 502 })
                 }
                 return response
@@ -368,12 +373,12 @@ test('the companion captures offline undo and image replacements, then reconcile
             // Simulate an older relay with a missing packet.
             if (withheld) url.searchParams.delete('inline')
             if (withheld && url.pathname.endsWith('/' + withheld)) return new Response(null, { status: 503 })
-            if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
+            if ((!batch && !url.pathname.startsWith('/api/encrypted/' + library)) || req.headers.get('x-device-token') !== token)
                 unexpected = true
             const res = await fetch(endpoint + url.pathname + url.search, req)
-            if (req.method === 'PUT' && res.ok) {
-                puts++
-                if (puts > 5 && url.searchParams.get('branch') === library && !dropped) {
+            if ((batch || req.method === 'PUT') && res.ok) {
+                uploaded += batch ? rows.length : 1
+                if (uploaded > 5 && url.searchParams.get('branch') === library && !dropped) {
                     dropped = true
                     return new Response(null, { status: 502 })
                 }
@@ -392,9 +397,9 @@ test('the companion captures offline undo and image replacements, then reconcile
                 await expect(bridge('--publish-initial')).rejects.toThrow()
             }, dir)
             await withBridge(relay, api, imported, async bridge => {
-                loseRestore = true
+                loseReply = 'batch'
                 await expect(bridge('--publish-initial')).rejects.toThrow()
-                expect(loseRestore).toBe(false)
+                expect(loseReply).toBeUndefined()
                 for (let i = 0; i < 2; i++) expect(await bridge('--publish-initial')).toBe(revision)
             }, dir)
             await withBridge(relay, api, imported, async bridge => {
@@ -418,7 +423,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             rmSync(config)
             writeFileSync(config, JSON.stringify(profile), { mode: 0o600, flag: 'wx' })
             child = start()
-            await wait(() => puts === 5)
+            await wait(() => uploaded === 5)
             await stop()
             await web.pull()
             expect(await web.read([...packets.keys()][1]!, page + '/ink')).toEqual(drawn)
@@ -444,7 +449,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
             expect(await web.read(combined, second + '/ink')).toEqual(drawn)
             expect(await web.read(peer, page + '/photo.png')).toEqual(encode('after'))
-            expect(puts).toBe(7)
+            expect(uploaded).toBe(7)
             await stop()
             expect(await Bun.file(received).bytes()).toEqual(blank)
             writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
@@ -461,7 +466,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             child = start()
             await Bun.sleep(500)
             expect(files()).toHaveLength(9)
-            expect(puts).toBe(8)
+            expect(uploaded).toBe(8)
             expect(unexpected).toBe(false)
 
             const recover = (file: string) => Notebook.recover(file, relay, async () => script, new MemoryStorage())
@@ -512,7 +517,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             const peerPage = join(copy, document, page + '.rm')
             const blocked = async (from: string, profile: typeof peerProfile | ReturnType<typeof restoreTablet> = peerProfile,
                 folder = copy, reason = 'Encrypted enrollment pending') => {
-                const count = puts
+                const count = uploaded
                 writeFileSync(config, JSON.stringify('from' in profile.sync ? { ...profile, sync: { ...profile.sync, from } } : profile))
                 child = start(folder)
                 let log = ''
@@ -522,7 +527,7 @@ test('the companion captures offline undo and image replacements, then reconcile
                 }
                 expect(log).toContain(reason)
                 await stop()
-                expect(puts).toBe(count)
+                expect(uploaded).toBe(count)
                 expect(await Bun.file(peerPage).bytes()).toEqual(blank)
             }
             withheld = combined
@@ -575,7 +580,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.read(freshProfile.encrypted[0]!.from, overlay)).toEqual(shapes)
             expect(await Bun.file(join(fresh, document, overlay)).exists()).toBe(false)
             writeFileSync(join(fresh, document, second + '.rm'), drawn)
-            await wait(() => puts >= 17)
+            await wait(() => uploaded >= 17)
             await web.pull()
             expect(await web.read(web.head(library)!, second + '/ink')).toEqual(drawn)
             expect(await web.read(web.head(library)!, overlay)).toEqual(updated)
@@ -621,11 +626,11 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(JSON.parse(new TextDecoder().decode(merged))).toEqual({ ...renamed, parent, version: 3, lastModified: '5' })
             expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(drawn)
             writeFileSync(join(folder, second + '.rm'), blank)
-            await wait(() => puts >= 24)
+            await wait(() => uploaded >= 24)
             await web.pull()
             expect(await web.read(web.head(library)!, 'metadata')).toEqual(merged)
             expect(await web.read(web.head(library)!, second + '/ink')).toEqual(blank)
-            expect(puts).toBe(24)
+            expect(uploaded).toBe(24)
             await stop()
             const before = web.editorTip()
             const reordered = await web.saveOrder(before, [second, page])
@@ -698,7 +703,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await expect(web.saveOrder(movedCover, [added, second, page.toUpperCase()], { add: page.toUpperCase() }))
                 .rejects.toBe('Invalid page order')
             expect(await web.syncEditor()).toEqual([])
-            await resume(puts + 1, retry)
+            await resume(uploaded + 1, retry)
             const content = (await web.read(movedCover, 'content'))!
             await wait(async () => Buffer.from(await Bun.file(join(retry, document + '.content')).bytes()).equals(content))
             expect(await web.pages(reduced)).toEqual([second, added])
@@ -717,21 +722,21 @@ test('the companion captures offline undo and image replacements, then reconcile
             const preview = await reader.book.editorPage(second, versions.at(-1)!)
             expect(preview.doc.serialize()).toEqual(blank)
             await expect(preview.commit(viewed, [])).rejects.toThrow('Read-only')
-            loseRestore = true
+            loseReply = 'single'
             const without = await reader.book.restorePage(second, viewed, preview.revision)
-            expect(loseRestore).toBe(false)
+            expect(loseReply).toBeUndefined()
             expect(reader.book.head(library)).toBe(without)
             expect(await reader.book.pending()).toEqual([])
             reader.book.close()
             await web.pull()
             const asset = join(folder, second, 'photo.png')
-            await resume(puts + 1, retry)
+            await resume(uploaded + 1, retry)
             await wait(async () => !await Bun.file(asset).exists())
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
             expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
             await stop()
             await web.publish(await web.stageRestore(library, without, withPhoto, second))
-            await resume(puts + 1, retry)
+            await resume(uploaded + 1, retry)
             await wait(async () => Buffer.from(await Bun.file(join(folder, second + '.rm')).bytes()).equals(drawn))
             expect(await Bun.file(asset).bytes()).toEqual(image)
             await stop()

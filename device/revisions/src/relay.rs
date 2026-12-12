@@ -163,11 +163,11 @@ impl Storage<'_> {
 }
 
 #[derive(Deserialize)]
-struct Row {
+struct Row<T = Option<String>> {
     id: String,
     branch: String,
     parent: String,
-    packet: Option<String>,
+    packet: T,
 }
 
 fn inline(body: &str) -> io::Result<Vec<u8>> {
@@ -207,6 +207,8 @@ impl Feed {
         writer: &str,
         mut initial: bool,
     ) -> io::Result<bool> {
+        let mut batch = true;
+        let mut rows = Vec::new();
         for slot in range {
             let pending = disk.with(|log| {
                 let id = &log.ids()[slot];
@@ -220,18 +222,66 @@ impl Feed {
                 if branch != writer && !initial {
                     return Err(invalid());
                 }
-                Ok(Some((
-                    id.clone(),
-                    branch.to_owned(),
-                    parent.to_owned(),
-                    log.packet(id)?,
-                )))
+                Ok(Some(Row {
+                    id: id.clone(),
+                    branch: branch.to_owned(),
+                    parent: parent.to_owned(),
+                    packet: log.packet(id)?,
+                }))
             })?;
-            if let Some((id, branch, parent, bytes)) = pending {
-                self.put(&id, &branch, &parent, bytes).await?;
+            let Some(row) = pending else { continue };
+            if batch && row.packet.len() <= SMALL {
+                rows.push(row);
+                if rows.len() == 128 {
+                    batch = self.flush(&mut rows).await?;
+                }
+            } else {
+                batch &= self.flush(&mut rows).await?;
+                self.put(&row.id, &row.branch, &row.parent, row.packet)
+                    .await?;
             }
         }
+        self.flush(&mut rows).await?;
         Ok(initial)
+    }
+
+    // Older relays accept one packet at a time. Neither receipt advances
+    // the journal until a pull confirms the resulting chain.
+    async fn flush(&self, rows: &mut Vec<Row<Vec<u8>>>) -> io::Result<bool> {
+        let group = rows.len() > 1;
+        if group {
+            let body: Vec<_> = rows
+                .iter()
+                .map(|r| {
+                    (
+                        &self.live,
+                        &r.branch,
+                        &r.parent,
+                        &r.id,
+                        STANDARD.encode(&r.packet),
+                    )
+                })
+                .collect();
+            let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
+            let request = self.client.post(url).body(serde_json::to_vec(&body)?);
+            match self.request(request, 16 << 10).await {
+                Ok(bytes) => {
+                    let ids: Vec<String> = serde_json::from_slice(&bytes)?;
+                    if !ids.iter().eq(rows.iter().map(|r| &r.id)) {
+                        return Err(invalid());
+                    }
+                    rows.clear();
+                    return Ok(true);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        for row in rows.drain(..) {
+            self.put(&row.id, &row.branch, &row.parent, row.packet)
+                .await?;
+        }
+        Ok(!group)
     }
 
     fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
