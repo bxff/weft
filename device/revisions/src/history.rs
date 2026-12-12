@@ -373,7 +373,7 @@ impl History {
                     };
                     keys.insert(key);
                     if file.value.is_none()
-                        || key.strip_prefix(page(key)) != Some("/ink")
+                        || !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
                         || entry.header.action == Action::Restore
                     {
                         excluded.insert(page(key));
@@ -400,7 +400,9 @@ impl History {
         for (group, keys) in groups {
             let explicit = files.keys().any(|k| page(k) == group);
             let mut resolved = explicit;
-            let ink_only = !group.is_empty() && !excluded.contains(group);
+            // Keys sort ink before overlay. An overlay resolution is valid
+            // only alongside a three-way merge of that same page's ink.
+            let mut ink_overlap = false;
             let (mut edited, mut drafted, mut different) = (false, false, false);
             for key in keys {
                 let prior = self.version(&base, key);
@@ -409,13 +411,21 @@ impl History {
                 edited |= prior != local;
                 drafted |= prior != incoming;
                 different |= local != incoming;
-                let native = ink_only && prior.is_some() && local.is_some() && incoming.is_some();
                 let diverged = prior != incoming && incoming != local;
+                if key.ends_with("/ink") {
+                    ink_overlap = !group.is_empty()
+                        && !excluded.contains(group)
+                        && prior.is_some()
+                        && local.is_some()
+                        && incoming.is_some()
+                        && prior != local
+                        && diverged;
+                }
                 if let Some(result) = files.get(key) {
                     if check && !diverged {
                         return Err(INVALID);
                     }
-                    if replica && (!native || prior == local || result.value.is_none()) {
+                    if replica && (!ink_overlap || prior == local || result.value.is_none()) {
                         return Err(INVALID);
                     }
                     continue;
@@ -427,7 +437,7 @@ impl History {
                     return Err("Draft predates a page restore");
                 }
                 if prior != local {
-                    if !native {
+                    if !ink_overlap {
                         return Err("Overlapping edits");
                     }
                     overlaps.push(key.clone());

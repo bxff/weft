@@ -538,6 +538,12 @@ test('the companion captures offline undo and image replacements, then reconcile
     }
 }, 30_000)
 
+const draw = (doc: RmDocument, x: number) => doc.appendLine({
+    kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+    moveId: null, thicknessScale: 2, startingLength: 0,
+    points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
+}, { authorUuid: crypto.randomUUID() })
+
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
@@ -554,11 +560,6 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
     const read = async (id: string) => RmDocument.parse((await book.read(id, file))!)
     const positions = (doc: RmDocument) => doc.blocks.flatMap(b =>
         b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : [])
-    const draw = (doc: RmDocument, x: number) => doc.appendLine({
-        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
-        moveId: null, thicknessScale: 2, startingLength: 0,
-        points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
-    }, { authorUuid: crypto.randomUUID() })
     try {
         const blank = RmDocument.empty(crypto.randomUUID())
         const root = await save(main, 'new', blank)
@@ -759,22 +760,45 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const bad = await a.saveDraft(crypto.randomUUID().replaceAll('-', ''), tip, invalid)
         await expect(a.page(bad, page)).rejects.toThrow('Invalid page overlay')
         await expect(a.saveOps(a.editorTip(), page, [{ ...label, shape: { ...shape, props: undefined } }])).rejects.toThrow('Invalid page overlay')
+        const otherLabel = { ...label, shape: { ...shape, shapeId: 'shape:other', version: { ts: 1, actor: 'b' } } }
+        const second = await b.saveOps(b.editorTip(), page, [otherLabel])
         const drawn = await a.saveOps(a.editorTip(), page, [label])
         expect(await a.saveOps(drawn, page, [label])).toBe(drawn)
         await expect(a.saveOps(tip, page, [label])).rejects.toThrow()
         const typed = await a.saveText(drawn, page, before + 'γ')
         expect(await a.read(typed, page + '/overlay')).toEqual(await a.read(drawn, page + '/overlay'))
+        // A second projection of the same shape would leave unowned native ink.
+        const collision = new Changes()
+        const fork = (await b.page(second, page)).overlay
+        fork.shapes[0]!.shapeId = shape.shapeId
+        collision.put(page + '/overlay', undefined, encode(JSON.stringify(fork)))
+        collision.put(page + '/ink', await b.read(tip, page + '/ink'), await b.read(second, page + '/ink'))
+        const stale = await a.stage('da'.repeat(16), tip, collision, Action.Fork)
+        await a.publish(stale)
+        // A native stroke reaches the relay while both browsers are offline.
+        const pen = RmDocument.parse((await a.read(tip, page + '/ink'))!)
+        draw(pen, 75)
+        const stroke = new Changes()
+        stroke.put(page + '/ink', await a.read(tip, page + '/ink'), pen.serialize())
+        await a.publish(await a.stage(live, tip, stroke))
         expect(await a.syncEditor()).toEqual([])
-        await b.syncEditor()
+        await expect(a.stageMerge(live, a.head(live)!, stale)).rejects.toThrow('Conflicting shape projections')
+        expect(await b.syncEditor()).toEqual([])
         const { doc, overlay } = await b.page(b.editorTip(), page)
         expect(overlay.shapes[0]?.props).toEqual({ text: 'I' })
         expect(auditOverlay(doc, overlay)).toEqual([])
-        expect(lines(doc.serialize())).toHaveLength(lines(ink).length + 1)
+        expect(overlay.shapes.map(s => s.shapeId).sort()).toEqual(['shape:label', 'shape:other'])
+        expect(lines(doc.serialize())).toHaveLength(lines(ink).length + 3)
+        expect((await b.page(second, page)).overlay.shapes).toHaveLength(1)
         const cleared = await b.saveOps(b.editorTip(), page, [{ type: 'remove-shape', shapeId: shape.shapeId, version: { ts: 2, actor: 'b' } }])
-        expect((await b.page(cleared, page)).overlay.shapes).toEqual([])
-        expect((await b.page(drawn, page)).overlay).toEqual(overlay)
-        await b.syncEditor()
-        await a.syncEditor()
+        expect((await b.page(cleared, page)).overlay.shapes.map(s => s.shapeId)).toEqual(['shape:other'])
+        expect((await b.page(drawn, page)).overlay.shapes).toEqual([overlay.shapes[0]!])
+        expect(await b.syncEditor()).toEqual([])
+        expect(await a.syncEditor()).toEqual([])
+        const reopened = await a.page(a.editorTip(), page)
+        expect(auditOverlay(reopened.doc, reopened.overlay)).toEqual([])
+        const visible = (data: Uint8Array) => lines(data).filter(line => line.line)
+        expect(visible(reopened.doc.serialize())).toHaveLength(visible(ink).length + 2)
         const offline = await a.saveText(a.editorTip(), page, before + 'α offline')
         const removed = new Changes()
         removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))

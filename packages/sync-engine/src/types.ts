@@ -81,6 +81,7 @@ const shapeKinds = new Set<unknown>(['text', 'geo', 'arrow', 'line', 'draw-nativ
 export function isPageOverlay(overlay: unknown): overlay is OverlayDocument {
     if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false
     if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
+    if (new Set(overlay.shapes.map(shape => shape?.shapeId)).size !== overlay.shapes.length) return false
     return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
         (shape.opacityVersion === undefined || version(shape.opacityVersion)) &&
         (shape.browserIndexVersion === undefined || version(shape.browserIndexVersion)) &&

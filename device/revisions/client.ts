@@ -1,9 +1,11 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { bytesToUuidLE } from '../../packages/rm-format/src/blocks'
+import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { applyOps, type LocalOp } from '../../packages/sync-engine/src/apply-ops'
-import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
+import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
+import { RefResolver } from '../../packages/sync-engine/src/refs'
+import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import init, { Action, Changes, History, Vault, notebook_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
@@ -62,9 +64,41 @@ function checkText(draft: string) {
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
     if (!data) return { shapes: [] }
-    const overlay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
-    if (!isPageOverlay(overlay)) throw Error('Invalid page overlay')
+    let overlay: unknown
+    try { overlay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)) }
+    catch { throw new NativeConflict('Invalid page overlay') }
+    if (!isPageOverlay(overlay)) throw new NativeConflict('Invalid page overlay')
     return overlay
+}
+
+// A shape owns the native lines it projects. Picking a shape by timestamp
+// alone can leave the other projection on the page as a second drawing.
+function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array, current?: Uint8Array) {
+    if (!prior && !incoming && !current) return
+    const left = parseOverlay(current), right = parseOverlay(incoming)
+    const result = sameBytes(prior ?? null, incoming ?? null) || sameBytes(current ?? null, incoming ?? null)
+        ? left : sameBytes(prior ?? null, current ?? null) ? right : mergeOverlayDocuments(left, right)
+    const doc = RmDocument.parse(ink)
+    const refs = new RefResolver(doc)
+    const unclaimed = new Set<string>()
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneLineItem' || !block.line || block.deletedLength) continue
+        const ref = refs.toRef(block.itemId)
+        if (ref) unclaimed.add(itemRefKey(ref))
+    }
+    const conflict = new NativeConflict('Conflicting shape projections')
+    for (const shape of result.shapes) {
+        if (shape.state !== 'live') throw conflict
+        for (const part of shape.rendered) for (const item of part.items) {
+            if (!unclaimed.delete(itemRefKey(item))) throw conflict
+        }
+    }
+    for (const shape of [...left.shapes, ...right.shapes]) {
+        for (const part of shape.rendered) for (const item of part.items) {
+            if (unclaimed.has(itemRefKey(item))) throw conflict
+        }
+    }
+    return result
 }
 
 export class Notebook {
@@ -322,17 +356,23 @@ export class Notebook {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
         const base = this.mergeBase(source)
         if (base === source) return
-        const inputs = this.index.merge_inputs(parent, source)
+        const inputs = new Set(this.index.merge_inputs(parent, source))
         const changes = new Changes()
         try {
+            const triple = (key: string) => Promise.all([
+                this.read(base, key), this.read(source, key), this.read(parent, key),
+            ])
             for (const key of inputs) {
-                const [prior, incoming, current] = await Promise.all([
-                    this.read(base, key), this.read(source, key), this.read(parent, key),
-                ])
+                if (key.endsWith('/overlay')) continue
+                const [prior, incoming, current] = await triple(key)
                 if (!prior || !incoming || !current) throw Error('Incomplete page')
                 const result = mergeNativeEdits(prior, incoming, current)
                 if (!result.ok) throw new NativeConflict(result.reason)
                 changes.resolve(key, current, result.bytes)
+                const overlay = key.replace(/\/ink$/, '/overlay')
+                const versions = await triple(overlay)
+                const shapes = mergeShapes(result.bytes, ...versions)
+                if (inputs.has(overlay)) changes.resolve(overlay, versions[2]!, encode(shapes))
             }
         } catch (error) {
             changes.free()
