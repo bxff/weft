@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import { History, Vault, merge_appends } from '../target/revisions/weft_revisions.js'
+import { History, Vault, merge_ink } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
@@ -657,6 +657,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.syncEditor()
             // Only the tablet is online when the two pen saves meet.
             const tablet = RmDocument.parse(drawn), browserPage = RmDocument.parse(drawn)
+            const previous = browserPage.blocks.find(b => b.type === 'sceneLineItem' && b.line)
+            if (previous?.type !== 'sceneLineItem') throw Error('Missing fixture stroke')
+            expect(browserPage.tombstone(previous.itemId)).toBe(true)
             draw(tablet, 30)
             const author = crypto.randomUUID()
             draw(browserPage, 40, author)
@@ -664,11 +667,12 @@ test('the companion captures offline undo and image replacements, then reconcile
             const draftInk = browserPage.serialize(), localInk = tablet.serialize()
             const mergedInk = mergeNativeEdits(drawn, draftInk, localInk)
             if (!mergedInk.ok) throw Error(mergedInk.reason)
-            expect(merge_appends(drawn, draftInk, localInk)).toEqual(mergedInk.bytes)
-            expect(merge_appends(drawn, draftInk, draftInk)).toBeUndefined()
+            expect(merge_ink(drawn, draftInk, localInk)).toEqual(mergedInk.bytes)
+            expect(RmDocument.parse(mergedInk.bytes).findLineItem(previous.itemId)?.deletedLength).toBe(1)
+            expect(merge_ink(drawn, draftInk, draftInk)).toBeUndefined()
             const invalid = draftInk.slice()
             new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
-            expect(merge_appends(drawn, invalid, localInk)).toBeUndefined()
+            expect(merge_ink(drawn, invalid, localInk)).toBeUndefined()
             const change = new Changes()
             change.put(page + '/ink', drawn, draftInk)
             const pending = await web.saveEdit(web.editorTip(), change)
@@ -818,6 +822,27 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     moveId: null, thicknessScale: 2, startingLength: 0,
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
+
+test('an erased layer keeps concurrent ink and honours the stroke erased with it', () => {
+    const original = RmDocument.empty(crypto.randomUUID())
+    const first = draw(original, 10)
+    const base = original.serialize()
+    const deleted = RmDocument.parse(base)
+    deleted.tombstone(first.itemId)
+    const link = deleted.blocks.find(b => b.type === 'sceneGroupItem')!
+    link.deletedLength = 1
+    link.nodeId = null
+    draw(original, 20)
+    const ink = original.serialize(), erase = deleted.serialize()
+    for (const [draft, head] of [[ink, erase], [erase, ink]] as const) {
+        const merged = merge_ink(base, draft, head)!
+        expect(mergeNativeEdits(base, draft, head)).toEqual({ ok: true, bytes: merged })
+        const doc = RmDocument.parse(merged)
+        expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
+    }
+    deleted.findLineItem(first.itemId)!.deletedLength = 2
+    expect(merge_ink(base, deleted.serialize(), ink)).toBeUndefined()
+})
 
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })

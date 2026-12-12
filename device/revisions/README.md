@@ -61,7 +61,7 @@ Each device remembers the last revision it received from each writer. After a re
 
 The relay can group encrypted saves by branch and see their sizes and upload times. The clients decrypt the changes and check their history. If the relay no longer recognizes one of those IDs, sync stops and keeps the local copy.
 
-Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. It can also combine new pen strokes on the same page when both writers kept the default layer and earlier ink intact. Pages with text, images or browser shapes still need the browser for overlapping edits.
+Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. On a plain page, one writer can erase an earlier stroke while another adds ink. If one removes the default layer while the other draws on it, the layer stays visible. Pages with text, images or browser shapes still need the browser for overlapping edits.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 

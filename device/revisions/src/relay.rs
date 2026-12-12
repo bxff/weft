@@ -629,7 +629,7 @@ impl Relay {
                         return Err(conflict());
                     }
                 }
-                let ink = crate::ink::merge_appends(&read(&base)?, &read(&source)?, &live)
+                let ink = crate::ink::merge_ink(&read(&base)?, &read(&source)?, &live)
                     .ok_or_else(conflict)?;
                 changes.resolve(key, live, ink)
             }

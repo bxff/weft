@@ -1,5 +1,5 @@
-//! Recognize two independent runs of pen strokes on an unchanged v6 layer.
-//! Copy the live scene verbatim. Only the incoming writer's slot can change.
+//! Merge independent strokes and explicit erases on the default v6 layer.
+//! Preserve record identities, including erased origins of subsequent strokes.
 const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 type Id = (u8, u32);
 const END: Id = (0, 0);
@@ -108,7 +108,7 @@ impl Frontier {
         data: &mut &[u8],
         base: bool,
         output: Option<(&mut Vec<u8>, u8)>,
-    ) -> Option<(u8, u32, Id)> {
+    ) -> Option<(Id, Id, usize)> {
         let start = *data;
         let mut body = body(data, 5, 2)?;
         let record = &start[..start.len() - data.len()];
@@ -123,6 +123,7 @@ impl Frontier {
         {
             return None;
         }
+        let mark = record.len() - body.len();
         tag(&mut body, 0x54)?;
         let deleted = number(&mut body)?;
         if !(base && deleted > 0 && body.is_empty()) {
@@ -156,7 +157,7 @@ impl Frontier {
         let last = item.1.checked_add(deleted.saturating_sub(1))?;
         self.left = (item.0, last);
         self.clock = self.clock.max(last);
-        Some((item.0, item.1, left))
+        Some((item, left, mark))
     }
 }
 
@@ -189,7 +190,8 @@ fn register<'a>(data: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
 }
 
 // Only the default visible layer, with an optional device view.
-fn layer(mut data: &[u8], authors: &Authors) -> Option<Frontier> {
+fn layer<'a>(input: &'a [u8], authors: &Authors) -> Option<(&'a [u8], &'a [u8])> {
+    let mut data = input;
     let mut migration = body(&mut data, 0, 1)?;
     let (author, 1) = id(&mut migration, 0x1f)? else {
         return None;
@@ -228,10 +230,53 @@ fn layer(mut data: &[u8], authors: &Authors) -> Option<Frontier> {
         require(!std::str::from_utf8(name).ok()?.starts_with('\u{feff}'))?;
         require(register(&mut record, 0x3c)? == [0x21, 1] && record.is_empty())?;
     }
+    let start = data;
     let mut group = body(&mut data, 4, 1)?;
     require(id(&mut group, 0x1f)? == ROOT && id(&mut group, 0x2f)? == (0, 13))?;
     require(id(&mut group, 0x3f)? == END && id(&mut group, 0x4f)? == END)?;
     require(group == [0x54, 0, 0, 0, 0, 0x6c, 4, 0, 0, 0, 2, 0x2f, 0, 11])?;
+    Some((
+        &input[..input.len() - start.len()],
+        &start[..start.len() - data.len()],
+    ))
+}
+
+// Only the length, deletedLength and value may differ. Compare the original
+// wire fields up to the validated deletion tag, including both origins.
+fn retained<'a>(side: &mut &'a [u8], original: &'a [u8], mark: usize) -> Option<&'a [u8]> {
+    if let Some(rest) = side.strip_prefix(original) {
+        *side = rest;
+        return Some(original);
+    }
+    let erased = side.split_off(..mark + 5)?;
+    require(
+        original[mark..].starts_with(&[0x54, 0, 0, 0, 0])
+            && erased[..4] == ((erased.len() - 8) as u32).to_le_bytes()
+            && erased[4..mark] == original[4..mark]
+            && erased[mark..] == [0x54, 1, 0, 0, 0],
+    )?;
+    Some(erased)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
+    let (old, scene_bytes) = scene(base)?;
+    let (prefix, group) = layer(scene_bytes, &old)?;
+    let mut data = &scene_bytes[prefix.len() + group.len()..];
+    let branch = |bytes| {
+        let (authors, body) = scene(bytes)?;
+        require(old.iter().all(|(k, v)| authors.get(k) == Some(v)))?;
+        let mut items = body.strip_prefix(prefix)?;
+        // The default group has four three-byte IDs after the block header.
+        let visible = retained(&mut items, group, 8 + 4 * 3)? == group;
+        Some((authors, items, visible, body.len()))
+    };
+    let (head, mut current, shown, length) = branch(live)?;
+    let (local, mut incoming, kept, _) = branch(draft)?;
+    let mut result = Vec::with_capacity(live.len());
+    result.extend(&live[..live.len() - length]);
+    result.extend(prefix);
+    result.extend(group);
     // A previous merge can leave siblings at the same origin. Check the
     // old references separately from the frontier for the next append.
     let mut end = Frontier {
@@ -241,8 +286,9 @@ fn layer(mut data: &[u8], authors: &Authors) -> Option<Frontier> {
     let mut seen = std::collections::HashSet::from([END]);
     let mut clocks = [13; 256];
     while !data.is_empty() {
-        let (slot, first, left) = end.line(&mut data, true, None)?;
-        if !authors.contains_key(&slot)
+        let start = data;
+        let ((slot, first), left, mark) = end.line(&mut data, true, None)?;
+        if !old.contains_key(&slot)
             || !seen.contains(&left)
             || first <= clocks[slot as usize].max(left.1)
         {
@@ -250,54 +296,55 @@ fn layer(mut data: &[u8], authors: &Authors) -> Option<Frontier> {
         }
         clocks[slot as usize] = end.left.1;
         seen.insert(end.left);
+        let record = &start[..start.len() - data.len()];
+        let a = retained(&mut incoming, record, mark)?;
+        let b = retained(&mut current, record, mark)?;
+        result.extend_from_slice(if a != record { a } else { b });
     }
-    Some(end)
-}
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn merge_appends(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
-    let (old, scene_bytes) = scene(base)?;
-    let frontier = layer(scene_bytes, &old)?;
-    let suffix = |bytes| {
-        let (authors, scene) = scene(bytes)?;
-        if !old.iter().all(|(k, v)| authors.get(k) == Some(v)) {
-            return None;
+    // Keep the membership when the other writer added ink through it.
+    // No new stroke may come from the side that removed the layer.
+    require(
+        (shown || (current.is_empty() && !incoming.is_empty()))
+            && (kept || (incoming.is_empty() && !current.is_empty())),
+    )?;
+    require(
+        result
+            .len()
+            .checked_add(current.len())?
+            .checked_add(incoming.len() + 33)?
+            <= 32 * 1024 * 1024,
+    )?;
+    result.extend_from_slice(current);
+    let writer = |mut tail: &[u8], authors: &Authors| {
+        let mut cursor = end;
+        let mut author = None;
+        while !tail.is_empty() {
+            let (slot, _) = cursor.line(&mut tail, false, None)?.0;
+            require(authors.contains_key(&slot) && *author.get_or_insert(slot) == slot)?;
         }
-        let tail = scene.strip_prefix(scene_bytes)?;
-        let mut end = frontier;
-        let mut data = tail;
-        let slot = end.line(&mut data, false, None)?.0;
-        let author = *authors.get(&slot)?;
-        if authors.len() != old.len() + usize::from(!old.contains_key(&slot)) {
-            return None;
-        }
-        while !data.is_empty() {
-            if end.line(&mut data, false, None)?.0 != slot {
-                return None;
-            }
-        }
-        Some((authors, author, tail))
+        let added = author.is_some_and(|slot| !old.contains_key(&slot));
+        require(authors.len() == old.len() + usize::from(added))?;
+        Some(author)
     };
-    let (head, peer, _) = suffix(live)?;
-    let (_, writer, mut tail) = suffix(draft)?;
-    if peer == writer || live.len().checked_add(tail.len() + 33)? > 32 * 1024 * 1024 {
-        return None;
-    }
-    let mut result = HEADER.to_vec();
-    let slot = if let Some((&slot, _)) = head.iter().find(|(_, uuid)| **uuid == writer) {
+    let peer = writer(current, &head)?.map(|slot| head[&slot]);
+    let Some(slot) = writer(incoming, &local)? else {
+        return Some(result);
+    };
+    let uuid = local[&slot];
+    require(peer != Some(uuid))?;
+    let slot = if let Some((&slot, _)) = head.iter().find(|(_, v)| **v == uuid) {
         slot
     } else {
         let slot = (1..=u8::MAX).find(|s| !head.contains_key(s))?;
         // One v6 AuthorIds block, prepended before any reference to this slot.
-        result.extend([25, 0, 0, 0, 0, 0, 1, 9, 1, 0x0c, 19, 0, 0, 0, 16]);
-        result.extend(writer);
-        result.extend([slot, 0]);
+        let mut author = vec![25, 0, 0, 0, 0, 0, 1, 9, 1, 0x0c, 19, 0, 0, 0, 16];
+        author.extend(uuid);
+        author.extend([slot, 0]);
+        result.splice(HEADER.len()..HEADER.len(), author);
         slot
     };
-    result.extend(&live[HEADER.len()..]);
-    let mut end = frontier;
-    while !tail.is_empty() {
-        end.line(&mut tail, false, Some((&mut result, slot)))?;
+    while !incoming.is_empty() {
+        end.line(&mut incoming, false, Some((&mut result, slot)))?;
     }
     Some(result)
 }
