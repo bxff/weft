@@ -2,7 +2,7 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
-Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision or a combined move and reorder. The current clients still read earlier revisions.
+Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision, a combined move and reorder or a restore from an offline save. The current clients still read earlier revisions.
 
 ## Try it locally
 
@@ -51,7 +51,7 @@ After the first upload, **Check a recovery key** verifies the notebook without w
 
 Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. PDFs aren’t supported yet.
 
-Choose **History** to see earlier versions of this page. **Restore** saves the selected version as a new edit, including its photos. Other pages stay where they are.
+**History** includes the edits you saved offline, even when they synced together. **Restore** brings back that version of the page and its photos. Later edits stay in history.
 
 While the notebook is open, Weft sends saved edits and checks for updates. A change from another device appears when you finish drawing or typing. Choose **Sync** to check immediately.
 

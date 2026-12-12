@@ -5,7 +5,7 @@
     import { onDestroy } from 'svelte'
 
     type Files = { keyFile: string; profile?: string }
-    type PageHistory = { parent: string; versions: string[] }
+    type PageHistory = { parent: string; versions: string[]; sources: (string | undefined)[]; matchesCurrent(id: string): boolean }
     type Session = {
         document: string
         keyFile: string
@@ -270,10 +270,14 @@
                             void run(next)
                         }}>
                         {#each preview.versions as id, i}
-                            <option value={id}>{i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}</option>
+                            {@const source = preview.sources[i]}
+                            {@const from = source ? preview.versions.indexOf(source) : -1}
+                            <option value={id}>
+                                {i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}{source ? ' · Restored' : ''}{from < 0 ? '' : ' from version ' + (preview.versions.length - from)}
+                            </option>
                         {/each}
                     </select>
-                    {#if displayed !== preview.versions[0]}
+                    {#if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
                         {#if navigator.locks}
                             <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
                         {:else}

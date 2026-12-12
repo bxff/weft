@@ -781,7 +781,9 @@ export class Notebook {
         if (parent !== this.head(this.library) || this.editorUpdate() || writer && this.index.needs_merge(writer)) {
             throw Error('Sync your changes before restoring this page')
         }
-        return { parent, versions: this.versions(parent, page) }
+        const versions = this.index.page_saves(parent, page)
+        const sources = versions.map(id => this.index.restored_from(id))
+        return { parent, versions, sources, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
     }
 
     async restorePage(page: string, parent: string, source: string) {
@@ -789,6 +791,7 @@ export class Notebook {
         return this.withEditor(async () => {
             const history = await this.editorHistory(page)
             if (parent !== history.parent || history.versions.indexOf(source) <= 0) throw Error('Page history changed')
+            if (history.matchesCurrent(source)) return parent
             const changes = this.index.page_restore(parent, source, page)
             const sealed = this.index.prepare(this.library, parent, Action.Restore, source, changes)
             const id = Vault.id(sealed)

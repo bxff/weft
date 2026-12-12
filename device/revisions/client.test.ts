@@ -871,7 +871,8 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         const detour = await save(draft, undo, web)
         const back = await save(draft, detour, tablet, Action.Restore, first)
         await expect(book.stageMerge(main, duplicate, back)).rejects.toBe('Overlapping edits')
-        await expect(book.stageRestore(main, duplicate, first, 'page')).rejects.toBeTruthy()
+        await expect(book.stageRestore(main, duplicate, detour, 'page')).rejects.toBe('Revision does not follow this history')
+        await expect(book.stageRestore(main, duplicate, peerTip, 'page')).rejects.toBe('Revision does not follow this history')
         const restored = await book.stageRestore(main, duplicate, root, 'page')
         await book.publish(restored)
         expect(await book.read(restored, file)).toEqual(await book.read(root, file))
@@ -980,6 +981,70 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         reopened.close()
     } finally {
         tablet.close()
+        relay.stop()
+    }
+})
+
+test('a new browser can restore a save from the middle of an offline edit session', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const key = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const { key: token } = relay.store.mintApiKey('u', 'history', true)
+    const open = () => Notebook.open(key, async () => token, new MemoryStorage())
+    const writer = await open(), reader = await open()
+    try {
+        const page = crypto.randomUUID(), live = key.library
+        const seed = new Changes()
+        seed.put('content', undefined, encode(JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'aa' } }] },
+        })))
+        seed.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
+        const root = await writer.stage(live, 'new', seed)
+        await writer.publish(root)
+        const saves = []
+        const photo = page + '/photo', bytes = encode('only in the offline session')
+        for (let i = 0; i < 14; ++i) {
+            saves.push(await writer.saveText(writer.editorTip(), page, 'Note ' + i))
+            if (i !== 6) continue
+            for (const added of [true, false]) {
+                const patch = new Changes()
+                patch.put(photo, added ? undefined : bytes, added ? bytes : undefined)
+                saves.push(await writer.saveEdit(writer.editorTip(), patch))
+            }
+        }
+        await writer.syncEditor()
+        const other = new Changes()
+        other.put('another/ink', undefined, encode('later'))
+        await writer.publish(await writer.stage(live, writer.head(live)!, other))
+        await reader.pull()
+        const { parent, versions } = await reader.editorHistory(page)
+        expect(versions).toEqual([writer.versions(parent, page)[0]!, ...saves.slice(0, -1).reverse(), root])
+        await expect(reader.stageRestore(live, parent, saves[7]!, 'another')).rejects.toBe('Revision does not follow this history')
+        const held = await writer.saveText(writer.editorTip(), page, 'unsynced')
+        await writer.publish(held)
+        await reader.pull()
+        await expect(reader.stageRestore(live, parent, held, page)).rejects.toBe('Revision does not follow this history')
+        const restored = await reader.restorePage(page, parent, saves[7]!)
+        // The same page also arrives from another writer after the restore.
+        const same = new Changes()
+        const ink = page + '/ink'
+        same.put(ink, await reader.read(parent, ink), await reader.read(restored, ink))
+        same.put(photo, undefined, bytes)
+        const peer = await reader.stage(draft, parent, same, Action.Replica)
+        await reader.publish(peer)
+        await reader.publish((await reader.stageMerge(live, restored, peer))!)
+        const history = await reader.editorHistory(page)
+        expect(history.versions[0]).toBe(restored)
+        expect(history.sources[0]).toBe(saves[7]!)
+        expect(history.matchesCurrent(saves[6]!)).toBe(false)
+        expect(await reader.restorePage(page, history.parent, saves[7]!)).toBe(history.parent)
+        expect(await reader.read(restored, photo)).toEqual(bytes)
+        expect(await reader.read(parent, photo)).toBeUndefined()
+        expect(await reader.text(restored, page)).toBe('Note 6')
+        expect(await reader.text(parent, page)).toBe('Note 13')
+        expect(await reader.syncEditor()).toEqual([held])
+    } finally {
+        writer.close()
+        reader.close()
         relay.stop()
     }
 })

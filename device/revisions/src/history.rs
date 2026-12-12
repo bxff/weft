@@ -628,14 +628,57 @@ impl History {
         Ok(overlaps)
     }
 
+    // A merge may publish several offline saves. Walk each replica only up
+    // to the exact tip accepted by that merge, in live publication order.
+    fn published(&self, tip: &str) -> Vec<&str> {
+        let mut rows = Vec::new();
+        let mut included = BTreeSet::new();
+        for (id, entry) in self.path(tip).collect::<Vec<_>>().into_iter().rev() {
+            if entry.header.action == Action::Merge {
+                let start = rows.len();
+                for (save, draft) in self.path(&entry.header.source) {
+                    if !self.is_replica(&draft.header.branch) || !included.insert(save) {
+                        break;
+                    }
+                    rows.push(save);
+                }
+                rows[start..].reverse();
+            }
+            rows.push(id);
+        }
+        rows
+    }
+
+    fn can_restore(&self, parent: &str, source: &str, pages: &BTreeSet<&str>) -> bool {
+        if self.path(parent).any(|(id, _)| id == source) {
+            return true;
+        }
+        // A writer's unrelated files may predate the live state. Only
+        // expose a page the writer actually saved as a restore point.
+        self.live_contains(&self.live, parent)
+            && self.revision(source).is_some_and(|entry| {
+                entry.header.action != Action::Adopt
+                    && pages.iter().all(|&group| {
+                        !group.is_empty() && entry.files.keys().any(|k| page(k) == group)
+                    })
+            })
+            && self.published(parent).contains(&source)
+    }
+
     fn restore_files(&self, parent: &str, source: &str, pages: &BTreeSet<&str>) -> Changes {
         let mut changes = Changes::new();
-        for (key, file) in self.latest_since(parent, source) {
-            if !pages.contains(page(key)) {
-                continue;
-            }
-            let before = file.value;
-            let after = self.version(source, key);
+        // A photo may have been added and removed within a single merge.
+        let current = self.latest_since(parent, ROOT);
+        let target = self.latest_since(source, ROOT);
+        for key in current
+            .keys()
+            .chain(target.keys())
+            .copied()
+            .filter(|k| pages.contains(page(k)))
+            .collect::<BTreeSet<_>>()
+        {
+            let before = current.get(key).and_then(|f| f.value);
+            let after = target.get(key).and_then(|f| f.value);
             if before != after {
                 let patch = Patch {
                     before,
@@ -693,11 +736,7 @@ impl History {
             Action::Adopt => {
                 !live && follows && changes.is_empty() && self.on_branch(&self.live, &h.source)
             }
-            Action::Restore => {
-                follows
-                    && !changes.0.is_empty()
-                    && self.path(&h.parent).any(|(id, _)| id == h.source)
-            }
+            Action::Restore => follows && !changes.0.is_empty(),
         };
         if !valid {
             return Err(STALE);
@@ -713,11 +752,12 @@ impl History {
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
-            if self
-                .restore_files(&h.parent, &h.source, &pages)
-                .0
-                .iter()
-                .any(|(key, _)| changes.index(key).is_err())
+            if !self.can_restore(&h.parent, &h.source, &pages)
+                || self
+                    .restore_files(&h.parent, &h.source, &pages)
+                    .0
+                    .iter()
+                    .any(|(key, _)| changes.index(key).is_err())
             {
                 return Err(STALE);
             }
@@ -1012,20 +1052,85 @@ impl History {
             .collect())
     }
 
+    /// Editor history includes the intermediate saves a merge incorporated.
+    /// Keep the live ID when a merge just references the last writer state.
+    pub fn page_saves(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {
+        if !self.live_contains(&self.live, tip) || group.is_empty() || group.contains('/') {
+            return Err(INVALID);
+        }
+        let mut branches = BTreeMap::new();
+        let mut saves = Vec::new();
+        let mut last = None;
+        let mut writer_save = false;
+        for id in self.published(tip) {
+            let entry = &self.entries[id];
+            let state = branches.entry(&entry.header.branch).or_insert_with(|| {
+                self.latest_since(&entry.header.parent, ROOT)
+                    .into_iter()
+                    .filter(|(key, _)| page(key) == group)
+                    .filter_map(|(key, file)| Some((key, file.value?)))
+                    .collect::<BTreeMap<_, _>>()
+            });
+            let mut changed = false;
+            for (key, file) in &entry.files {
+                if page(key) != group {
+                    continue;
+                }
+                changed = true;
+                if let Some(value) = file.value {
+                    state.insert(key, value);
+                } else {
+                    state.remove(key.as_str());
+                }
+            }
+            let live = entry.header.branch == self.live;
+            // An offline edit followed by an undo can leave the live merge
+            // with no file changes. It still marks the current page.
+            if entry.header.action == Action::Adopt || !(changed || live && writer_save) {
+                continue;
+            }
+            if last.as_ref() == Some(state) {
+                // Preserve a live restore if another writer sends the same bytes.
+                if !live || !writer_save {
+                    continue;
+                }
+                saves.pop();
+            }
+            writer_save = !live;
+            last = Some(state.clone());
+            saves.push(id.to_owned());
+        }
+        saves.reverse();
+        Ok(saves)
+    }
+
+    pub fn restored_from(&self, id: &str) -> Option<String> {
+        let entry = self.revision(id)?;
+        (entry.header.action == Action::Restore).then(|| entry.header.source.clone())
+    }
+
+    pub fn same_page(&self, parent: &str, source: &str, group: &str) -> bool {
+        parent == source
+            || self
+                .restore_files(parent, source, &BTreeSet::from([group]))
+                .is_empty()
+    }
+
     pub fn page_restore(
         &self,
         parent: &str,
         source: &str,
         group: &str,
     ) -> Result<Changes, &'static str> {
+        let pages = BTreeSet::from([group]);
         if self.revision(parent).is_none()
             || group.is_empty()
             || group.contains('/')
-            || !self.path(parent).any(|(id, _)| id == source)
+            || !self.can_restore(parent, source, &pages)
         {
             return Err(STALE);
         }
-        let changes = self.restore_files(parent, source, &BTreeSet::from([group]));
+        let changes = self.restore_files(parent, source, &pages);
         if changes.is_empty() {
             return Err(STALE);
         }
