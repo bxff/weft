@@ -44,7 +44,7 @@ function validateKey({ library, key }: NotebookKey) {
 // An existing credential can enable sync on a previously offline notebook.
 export function createTabletEnrollment(trustedRelay: string, document: string, token: string, credential = newNotebookKey(trustedRelay)) {
     validateKey(credential)
-    if (typeof document !== 'string' || !uuid.test(document) || typeof token !== 'string' || !/^chd_[0-9a-f]{32}$/.test(token)) throw Error('Invalid tablet enrollment')
+    if (typeof document !== 'string' || !uuid.test(document) || typeof token !== 'string' || !/^che_[0-9a-f]{64}$/.test(token)) throw Error('Invalid tablet enrollment')
     const { library, key } = credential
     const relay = origin(trustedRelay)
     if (relay !== origin(credential.relay)) throw Error('Unexpected relay')

@@ -27,10 +27,27 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
   const [a, b, c, d] = [1, 2, 3, 4].map(i => digest(packet(i))) as [string, string, string, string];
   try {
     const key = server.store.mintApiKey("owner", "existing script").key;
+    const pair = () => server.fetch(new Request("http://localhost/api/pair/encrypted", {
+      method: "POST", headers: { authorization: "Bearer dev:owner" },
+    }));
+    expect((await pair()).status).toBe(404);
     expect((await request()).status).toBe(404);
     server.stop();
     server = startCloud({ port: 0, db, encryptedSync: true });
     expect(server.store.userForApiKey(key)).toBe("owner");
+    const { token } = await (await pair()).json() as { token: string };
+    const tablet = (path: string, credential = token) => server.fetch(new Request("http://localhost" + path, {
+      headers: { "x-device-token": credential },
+    }));
+    const feed = "/api/encrypted/" + library;
+    for (const path of ["/api/documents", "/api/keys", "/ws"]) expect((await tablet(path)).status).toBe(401);
+    expect((await tablet(feed)).status).toBe(200);
+    expect(server.store.tabletSetupState("owner")).toBe("not-started");
+    const legacy = server.store.mintDeviceToken("owner", "ordinary");
+    expect((await tablet(feed, legacy)).status).toBe(401);
+    expect((await tablet("/api/documents", legacy)).status).toBe(200);
+    expect((await tablet(feed)).status).toBe(200);
+    expect(server.store.hasMultipleDeviceClients("owner")).toBe(false);
     expect((await put(1, b)).status).toBe(409);
     for (const invalid of [Buffer.of(1), Buffer.alloc(65, 2)]) {
       expect((await request("/" + digest(invalid) + "?branch=" + main, "owner", invalid, "new")).status).toBe(400);
@@ -57,6 +74,14 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     server.store.setUserQuota("owner", "created", used);
     server.stop();
     server = startCloud({ port: 0, db, encryptedSync: true });
+    expect((await tablet(feed)).status).toBe(200);
+    const device = server.store.listDeviceTokens("owner").find(d => d.preview.startsWith("che_"))!;
+    expect(device.preview).toBe(token.slice(0, 12) + "…" + token.slice(-4));
+    const revoked = await server.fetch(new Request("http://localhost/api/devices/" + device.id, {
+      method: "DELETE", headers: { authorization: "Bearer dev:owner" },
+    }));
+    expect(revoked.status).toBe(200);
+    expect((await tablet(feed)).status).toBe(401);
     expect((await put(4, b)).status).toBe(507);
     expect(await (await put(1, "new")).json()).toEqual({ id: a, head: b });
     expect(await (await request("?after=" + c)).json()).toEqual([]);

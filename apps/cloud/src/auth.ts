@@ -96,7 +96,7 @@ export async function authenticate(
 ): Promise<AuthContext | null> {
     const deviceToken = req.headers.get('x-device-token')
     if (deviceToken) {
-        const userId = store.userForDeviceToken(deviceToken)
+        const userId = store.userForDeviceToken(deviceToken, new URL(req.url).pathname.startsWith('/api/encrypted/'))
         return userId ? { userId, via: 'device' } : null
     }
 

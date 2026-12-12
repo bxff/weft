@@ -30,6 +30,8 @@ To run the companion on a local copy, set `TEST_LIBRARY` to the directory contai
 
 When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
 
+New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. API keys still work across both protocols.
+
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
 ```sh

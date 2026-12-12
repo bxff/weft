@@ -4,7 +4,7 @@
  */
 
 import { EncryptedRevisions, REVISION_OVERHEAD } from "./encrypted-revisions";
-import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
+import { hash as sha256hex, ImportError, validateImportParent, type DocumentImport } from "./document-import";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { canRestorePdfPages, retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
 import { SourceProofBusy, sourceStamp, sourceStampsMatch, verifySourcePressure,
@@ -233,10 +233,10 @@ function parseTextLineage(encoded: string | null | undefined): RootTextLineage |
   }
 }
 
-function sha256hex(bytes: Uint8Array): string {
-  const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update(bytes);
-  return hasher.digest("hex");
+// Keep the short preview shown in Settings. A downgraded relay compares
+// raw credentials and cannot recognize this pairing as a plaintext client.
+function encryptedVerifier(token: string) {
+  return token.slice(0, 12) + sha256hex(token) + token.slice(-4);
 }
 
 export function validAssetFilename(name: string): boolean {
@@ -7110,16 +7110,19 @@ export class CloudStore {
     return secret;
   }
 
-  mintDeviceToken(userId: string, label: string): string {
-    const token = `chd_${crypto.randomUUID().replaceAll("-", "")}`;
+  mintDeviceToken(userId: string, label: string, encrypted = false): string {
+    const token = encrypted ? "che_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")
+      : "chd_" + crypto.randomUUID().replaceAll("-", "");
     this.db.run(
       "INSERT INTO device_tokens (token, id, user_id, label, created_at) VALUES (?,?,?,?,?)",
-      [token, crypto.randomUUID(), userId, label, Date.now()],
+      [encrypted ? encryptedVerifier(token) : token, crypto.randomUUID(), userId, label, Date.now()],
     );
     return token;
   }
 
-  userForDeviceToken(token: string): string | null {
+  userForDeviceToken(token: string, encrypted = false): string | null {
+    if (encrypted !== token.startsWith("che_")) return null;
+    if (encrypted) token = encryptedVerifier(token);
     const row = this.db
       .query("SELECT user_id FROM device_tokens WHERE token=?")
       .get(token) as { user_id: string } | null;
@@ -7149,7 +7152,7 @@ export class CloudStore {
   /** Setup visibility without reading any device credentials. */
   tabletSetupState(userId: string): "not-started" | "waiting" | "contacted" {
     const row = this.db.query<{ count: number; usedAt: number | null }, [string]>(
-      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=?",
+      "SELECT COUNT(*) AS count, MAX(last_used_at) AS usedAt FROM device_tokens WHERE user_id=? AND token NOT GLOB 'che_*'",
     ).get(userId)!;
     return row.count === 0 ? "not-started" : row.usedAt === null ? "waiting" : "contacted";
   }
@@ -7163,7 +7166,7 @@ export class CloudStore {
    * records last_used_at before reaching the write route. */
   hasMultipleDeviceClients(user: string): boolean {
     return !!this.db.query(
-      "SELECT 1 FROM device_tokens WHERE user_id=? AND last_used_at IS NOT NULL LIMIT 1 OFFSET 1",
+      "SELECT 1 FROM device_tokens WHERE user_id=? AND token NOT GLOB 'che_*' AND last_used_at IS NOT NULL LIMIT 1 OFFSET 1",
     ).get(user);
   }
 
@@ -7182,9 +7185,7 @@ export class CloudStore {
     return this.accessList(user, "device_tokens");
   }
 
-  /** Revoke a device token by id. Returns the deleted RAW token (so the caller
-   *  can close any live WebSocket still authenticated with it, #65), or null if
-   *  no such token belonged to this user. */
+  /** Returns the stored credential. Only ordinary tokens can own sockets. */
   revokeDeviceToken(userId: string, id: string): string | null {
     const row = this.db
       .query("SELECT token FROM device_tokens WHERE id=? AND user_id=?")

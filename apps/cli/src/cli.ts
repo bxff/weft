@@ -1069,6 +1069,11 @@ async function restoreDuplicate(): Promise<void> {
     console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
 }
 
+if (TOKEN?.trim().startsWith('che_')) {
+    console.error('Use the encrypted tablet profile for this pairing.')
+    process.exit(1)
+}
+
 switch (command) {
     case 'setup':
         try { await setup() }

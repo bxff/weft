@@ -402,10 +402,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
    *  (never stored raw). Null when the header is absent. */
   const deviceKeyOf = (req: Request): string | null => {
     const t = req.headers.get("x-device-token");
-    if (!t) return null;
-    const h = new Bun.CryptoHasher("sha256");
-    h.update(t);
-    return h.digest("hex");
+    return t ? hash(t) : null;
   };
 
   const emit = (userId: string, event: object) => {
@@ -1007,7 +1004,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // a stalled loop (the 53-min WS-alive-but-dead incident) still goes
       // stale — WS liveness never touches this.
       let touchDevice: (() => void) | undefined;
-      if (auth.via === "device") {
+      if (auth.via === "device" && !path.startsWith("/api/encrypted/")) {
         const k = deviceKeyOf(req);
         if (k) {
           let m = syncHeartbeats.get(user);
@@ -1051,11 +1048,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if ("error" in body) return body.error;
         if (store.isAccountFenced(user)) return accountClosed();
         const { bytes } = body;
-        if (bytes.length < 41 || bytes[0] !== 1 || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
+        if (bytes.length < 41 || bytes[0] !== 1 || hash(bytes) !== id) {
           return json({ error: "Invalid encrypted revision" }, 400);
         }
         if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
-            (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!) !== user)) {
+            (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user)) {
           return json({ error: "unauthorized" }, 401);
         }
         const result = revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
@@ -1306,7 +1303,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // device-token caller must NOT mint (durable, revocation-proof) device
       // tokens. Same containment as /api/keys and /api/devices; without this an
       // api key silently upgrades to a device token that outlives its revocation.
-      if (path === "/api/pair" && req.method === "POST") {
+      const encryptedPair = encrypted && path === "/api/pair/encrypted";
+      if ((path === "/api/pair" || encryptedPair) && req.method === "POST") {
         if (auth.via === "apikey" || auth.via === "device") {
           return json({ error: "pairing requires sign-in" }, 403);
         }
@@ -1318,7 +1316,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           const gate = atCapacity(user);
           if (gate) return gate;
         }
-        const token = store.mintDeviceToken(user, body.label ?? "tablet");
+        const token = store.mintDeviceToken(user, body.label ?? "tablet", encryptedPair);
         return json({ token }, 200, { "cache-control": "no-store" });
       }
 
@@ -1385,14 +1383,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const revoked = store.revokeDeviceToken(user, deviceMatch[1]!);
         // #65: drop the tablet's live event-stream socket NOW on revoke.
-        if (revoked) {
+        if (revoked && !revoked.startsWith("che_")) {
           closeSockets(user, (d) => d.deviceToken === revoked);
           // an unpaired device must not pin state forever: its doc manifest
           // (deletion authority), excluded-present rows (ghost-exclusion
           // pruning) and heartbeat all die with the token
-          const h = new Bun.CryptoHasher("sha256");
-          h.update(revoked);
-          const key = h.digest("hex");
+          const key = hash(revoked);
           store.dropDeviceState(user, key);
           syncHeartbeats.get(user)?.delete(key);
         }

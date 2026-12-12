@@ -265,6 +265,7 @@ test('the companion captures offline undo and image replacements, then reconcile
         writeFileSync(photo, 'before')
         const encrypted = [{ key, library, document }]
         for (const invalid of [
+            { url: 'http://127.0.0.1', token: 'che_' + '01'.repeat(32) },
             { encrypted, token: 'ignored', url: 'http://127.0.0.1' },
             { encrypted: [...encrypted, { key, library: draft, document }] },
         ]) {
@@ -304,7 +305,7 @@ test('the companion captures offline undo and image replacements, then reconcile
 
         const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
         const endpoint = 'http://127.0.0.1:' + cloud.port
-        const token = cloud.store.mintDeviceToken('user', 'tablet')
+        const token = cloud.store.mintDeviceToken('user', 'tablet', true)
         const { id, key: script } = cloud.store.mintApiKey('user', 'script')
         const puts: string[] = []
         let dropped = false, unexpected = false, withheld = ''
@@ -343,7 +344,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(keyFile).not.toContain(token)
             // An older link command can overwrite a profile, but the local
             // journal must prevent it from turning on plaintext uploads.
-            writeFileSync(config, JSON.stringify({ url: relay, token }))
+            writeFileSync(config, JSON.stringify({ url: relay, token: cloud.store.mintDeviceToken('user', 'legacy') }))
             child = start()
             await wait(() => child?.exitCode != null || unexpected)
             expect(child.exitCode).toBe(78)
@@ -707,7 +708,7 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
 test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
-    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test'))
+    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test', true))
     const { key, library, document } = profile.encrypted[0]!
     const { key: script } = relay.store.mintApiKey('u', 'editor')
     const token = async () => script

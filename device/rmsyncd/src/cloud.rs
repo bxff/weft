@@ -424,7 +424,10 @@ fn mtime_value_ms(value: std::time::SystemTime) -> Option<u64> {
 
 pub fn load_config(path: &Path) -> std::io::Result<Option<CloudConfig>> {
     let Ok(bytes) = std::fs::read(path) else { return Ok(None) };
-    let Ok(config) = serde_json::from_slice(&bytes) else { return Ok(None) };
+    let Ok(config) = serde_json::from_slice::<CloudConfig>(&bytes) else { return Ok(None) };
+    if config.token.trim_start().starts_with("che_") {
+        return Err(std::io::Error::other("Use the encrypted tablet profile"));
+    }
     crate::encrypted::require_legacy(path)?;
     Ok(Some(config))
 }
