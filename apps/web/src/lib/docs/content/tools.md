@@ -50,4 +50,4 @@ bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
 
 The installer checks the binary’s GitHub provenance, architecture, tag, and source commit before uploading it. The first verified install sets a version floor. Later installs reject older releases and changes to a version’s source or binary. Verified installs use manual rollback.
 
-For a source build or a binary supplied by your relay, use plain `setup`.
+To [build from source](/docs/self-hosting#build-the-tablet-companion), run `bun apps/cli/src/cli.ts setup` from the checkout after building the companion.

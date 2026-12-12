@@ -42,7 +42,7 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. Make a companion binary available for your tablet model. [Tablet build and install instructions](#build-the-tablet-companion)
+1. [Build the tablet companion](#build-the-tablet-companion) on the computer you’ll use for setup.
 2. Open `/install` on your domain, sign in, and generate a pairing token.
 3. Follow Setup from the computer connected to your tablet.
 
@@ -68,28 +68,24 @@ For Paper Pro, install Rust with the `aarch64-unknown-linux-musl` target, Zig, a
 
 ```sh
 cd device
-cargo zigbuild --locked --no-default-features --release --target aarch64-unknown-linux-musl
+cargo zigbuild --locked --release --target aarch64-unknown-linux-musl
 cd ..
 ```
 
-Run this from the repository root to serve the binary through your relay. The packaged CLI can then download it.
+For reMarkable 1 or 2, use the `armv7-unknown-linux-musleabihf` target instead. Support for these tablets is experimental.
+
+Connect over USB. Run the command from your [setup page](/install) in the repository root.
+
+## Install an encrypted profile
+
+Use a fresh test tablet. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. It erases the tablet.
+
+Build the companion above. In **My files**, choose **Add tablet** and save `tablet.json`. This file gives the tablet access to your whole library. Keep it private.
 
 ```sh
-export WEFT_AARCH64_RELEASE="$PWD/device/target/aarch64-unknown-linux-musl/release/rmsyncd"
-docker compose -f docker-compose.yml \
-  -f docker-compose.selfhost.yml \
-  -f docker-compose.release.yml \
-  --profile tls up --build -d cloud caddy
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall
 ```
 
-The mount is read-only. If your own proxy handles HTTPS, omit `--profile tls` and `caddy`. For reMarkable 1 or 2, build `armv7-unknown-linux-musleabihf` and add a read-only mount and `WEFT_DAEMON_RELEASE_ARMV7` in a Compose override.
-
-To install from your checkout instead, use the token from your own setup page.
-
-```sh
-bun apps/cli/src/cli.ts setup --host root@10.11.99.1 --cloud https://weft.example.com --token '<TOKEN>'
-```
-
-Builds made with `--no-default-features` use manual companion updates. Update your relay before installing a companion that uses conditional image uploads. An older relay can still serve existing images. The tablet keeps new or changed images locally until it can upload them safely. [Tablet installer guide](https://github.com/bxff/weft/blob/main/device/installer/README.md)
+To update the companion, rebuild it and run the command again without `--profile`. This keeps the tablet’s existing keys and history.
 
 For a relay without Docker or a separately hosted frontend, see [alternative deployments](/docs/self-hosting-operations#alternative-deployments).

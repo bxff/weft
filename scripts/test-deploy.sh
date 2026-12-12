@@ -120,20 +120,6 @@ except BlockingIOError:
     sys.exit(1)
 MOCK
 printf '#!/bin/bash\nexit 0\n' > "$scratch/bin/sleep"
-cat > "$scratch/bin/cargo" <<'MOCK'
-#!/bin/bash
-set -eu
-[[ "$1 $2 $3" == 'zigbuild --release --target' ]]
-target="target/$4/release"
-mkdir -p "$target"
-printf 'fixture binary for %s\n' "$4" > "$target/rmsyncd"
-MOCK
-cat > "$scratch/bin/scp" <<'MOCK'
-#!/bin/bash
-set -eu
-[[ "$1" == -q && "$3" == weft-mock-manual:weft/releases/.manual-deploy.* ]]
-cp "$2" "$WEFT_TEST_HOME/${3#*:}"
-MOCK
 chmod +x "$scratch/bin/"*
 
 prepare() {
@@ -224,17 +210,19 @@ grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 grep -Fqx 'existing tablet binary' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
 grep -Fqx 'existing tablet binary armv7' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
 if grep -q '^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 
 prepare
 WEFT_TEST_EXPECT_LOCK=1 bash scripts/deploy-vps.sh
 grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"
 grep -Fqx 'installed from working tree' "$WEFT_TEST_LOG"
-grep -Fqx 'fixture binary for aarch64-unknown-linux-musl' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
-grep -Fqx 'fixture binary for armv7-unknown-linux-musleabihf' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+grep -Fqx 'existing tablet binary' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
+grep -Fqx 'existing tablet binary armv7' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 
 prepare
+mv -T -- "$WEFT_TEST_HOME/weft/releases" "$WEFT_TEST_HOME/old-releases"
+bash scripts/deploy-vps-ci.sh
 if WEFT_TEST_FAIL_MANUAL_HEALTH=1 bash scripts/deploy-vps.sh; then exit 1; fi
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 echo 'Relay deployment script checks passed.'

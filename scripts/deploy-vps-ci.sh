@@ -51,8 +51,8 @@ base="$HOME/weft"
 live="$base/src"
 bun="$HOME/.bun/bin/bun"
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-[[ -x "$bun" && -d "$live" && -d "$base/releases" && -r "$base/env" ]] ||
-    fail "Expected Bun, existing Weft source/releases, and the private runtime env."
+[[ -x "$bun" && -d "$live" && -r "$base/env" ]] ||
+    fail "Expected Bun, existing Weft source, and the private runtime env."
 # Serialize inspection, publication, and rollback with the manual deployment.
 exec 9>"$base/.relay-deploy.lock"
 flock -n 9 || fail "Another relay deployment holds the host lock."
@@ -75,8 +75,6 @@ pid=$("${service[@]}" show --property=MainPID --value weft-cloud)
 db=
 backups=
 static=
-tablet_aarch64=
-tablet_armv7=
 got_env=0
 while IFS= read -r -d '' entry; do
     got_env=1
@@ -84,8 +82,6 @@ while IFS= read -r -d '' entry; do
         CLOUD_DB=*) db=${entry#CLOUD_DB=} ;;
         WEFT_BACKUP_DIR=*) backups=${entry#WEFT_BACKUP_DIR=} ;;
         CLOUD_STATIC_DIR=*) static=${entry#CLOUD_STATIC_DIR=} ;;
-        WEFT_DAEMON_RELEASE=*) tablet_aarch64=${entry#WEFT_DAEMON_RELEASE=} ;;
-        WEFT_DAEMON_RELEASE_ARMV7=*) tablet_armv7=${entry#WEFT_DAEMON_RELEASE_ARMV7=} ;;
     esac
 done < <(cat "/proc/$pid/environ")
 (( got_env )) || fail "Cannot read the active Weft relay environment."
@@ -131,11 +127,8 @@ check_data_path "$db-wal" "the SQLite WAL"
 check_data_path "$db-shm" "the SQLite shared-memory file"
 if [[ -n "$backups" ]]; then check_data_path "$backups" WEFT_BACKUP_DIR; fi
 if [[ -n "$static" ]]; then check_data_path "$static" CLOUD_STATIC_DIR; fi
-if [[ -n "$tablet_aarch64" ]]; then check_data_path "$tablet_aarch64" WEFT_DAEMON_RELEASE; fi
-if [[ -n "$tablet_armv7" ]]; then check_data_path "$tablet_armv7" WEFT_DAEMON_RELEASE_ARMV7; fi
 
-# Stage beside src so the swap stays on the same filesystem, not under the
-# tablet release directory (which may be a separate mount).
+# Stage beside src so the swap stays on the same filesystem.
 work=$(mktemp -d "$base/.relay-$sha.XXXXXX")
 prior="$work/prior"
 stage="$work/stage"

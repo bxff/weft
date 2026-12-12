@@ -418,7 +418,10 @@
             {#if !saved}
                 <p>Save your recovery key first. You’ll need it to reopen this library. Weft can’t replace a lost key.</p>
             {:else if profile}
-                <p class="mb-4 text-gray-7">Keep the profile private. It contains your key and a tablet access token.</p>
+                <p class="mb-4 text-gray-7">
+                    Keep <code>tablet.json</code> private. It contains your key and a tablet access token.
+                    <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile" target="_blank" rel="noopener">Install over USB</a>
+                </p>
             {/if}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
             {#if library}

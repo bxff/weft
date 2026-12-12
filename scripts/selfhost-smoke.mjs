@@ -1,7 +1,7 @@
 // Tests the production static build and the deployed relay, not a Vite dev server.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { expect } from '@playwright/test'
@@ -133,21 +133,18 @@ try {
     await expect(page.locator('.tl-canvas')).toBeVisible({ timeout: 15_000 })
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
 
-    const release = await page.request.get(origin + '/api/daemon/release?arch=aarch64', { headers })
-    const expected = await readFile(process.env.WEFT_AARCH64_RELEASE)
-    assert.equal(release.status(), 200)
-    assert.deepEqual(await release.body(), expected)
-    const etag = `"${createHash('sha256').update(expected).digest('hex')}"`
-    assert.equal(release.headers().etag, etag)
-    const missingArch = await page.request.get(origin + '/api/daemon/release?arch=armv7', { headers })
-    assert.equal(missingArch.status(), 404)
-    assert.equal((await missingArch.json()).error, 'no release configured')
+    const checkNoUpdater = async () => {
+        const res = await page.request.get(origin + '/api/daemon/release?arch=aarch64', { headers })
+        assert.equal(res.status(), 404)
+    }
+    await checkNoUpdater()
     if (process.env.WEFT_UPGRADE_CHECKOUT) {
         assert.ok(session, 'the logged-in browser must have an authorization header')
         await checkUpgrade({ context, page, session, headers, doc, sheet, name })
+        await checkNoUpdater()
     }
     assert.deepEqual([...new Set(blocked)], [], 'self-host browser made an unexpected external request')
-    console.log('Self-host smoke passed: local login, font, tablet pairing, notebook editor, and release bytes.')
+    console.log('Self-host smoke passed: local login, font, tablet pairing and notebook editor.')
 } finally {
     await browser.close()
 }

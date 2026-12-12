@@ -14,8 +14,6 @@ mod server;
 #[cfg(target_os = "linux")]
 mod stock_worker;
 mod store;
-#[cfg(any(test, feature = "legacy-relay-updates"))]
-mod update;
 mod watch;
 
 use futures_util::TryStreamExt;
@@ -509,8 +507,6 @@ async fn main() {
             None
         }
         SyncMode::Ordinary(config) => {
-            #[cfg(feature = "legacy-relay-updates")]
-            update::spawn(config.clone());
             cloud::spawn(state.clone(), config, state_path);
             None
         }

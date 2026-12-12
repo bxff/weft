@@ -19,7 +19,6 @@ scratch=$(mktemp -d "$root/.weft-selfhost-upgrade.XXXXXX")
 export WEFT_UPGRADE_CHECKOUT="$scratch/deployment"
 export COMPOSE_PROJECT_NAME="weft-selfhost-upgrade-$$"
 export WEFT_COMPOSE_OVERRIDES="$scratch/compose.yml"
-export WEFT_AARCH64_RELEASE="$scratch/tablet-release"
 export CLERK_SECRET_KEY= WEFT_PASSWORD=ci-only-shared-password
 export PUBLIC_CLOUD_URL= PUBLIC_CLERK_PUBLISHABLE_KEY= PUBLIC_DOCS_URL= PUBLIC_TLDRAW_LICENSE_KEY=
 
@@ -45,19 +44,11 @@ cat > "$WEFT_COMPOSE_OVERRIDES" <<'COMPOSE'
 services:
   cloud:
     ports: !override ["127.0.0.1:${WEFT_CI_UPGRADE_PORT:?}:8080"]
-    environment:
-      WEFT_DAEMON_RELEASE: /weft-release/rmsyncd
     extra_hosts:
       weft.page: "127.0.0.1"
       api.weft.page: "127.0.0.1"
-    volumes:
-      - type: bind
-        source: ${WEFT_AARCH64_RELEASE:?}
-        target: /weft-release/rmsyncd
-        read_only: true
 COMPOSE
 export WEFT_CI_UPGRADE_PORT="$port"
-printf '%s\n' 'disposable Weft tablet release fixture' > "$WEFT_AARCH64_RELEASE"
 
 git clone --shared --no-checkout "$root" "$WEFT_UPGRADE_CHECKOUT"
 cd "$WEFT_UPGRADE_CHECKOUT"

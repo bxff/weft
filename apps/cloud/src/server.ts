@@ -45,7 +45,7 @@ import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, v
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
 import { RmDocument } from "@weft/rm-format";
-import { createReadStream, openSync, readFileSync } from "node:fs";
+import { createReadStream, openSync } from "node:fs";
 import { Readable } from "node:stream";
 import { createBrotliCompress, createGzip, constants as zlib } from "node:zlib";
 import Negotiator from "negotiator";
@@ -1842,43 +1842,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (path === "/api/changes" && req.method === "GET") {
         const since = Number(url.searchParams.get("since") ?? 0);
         return json({ changes: store.changesSince(user, since) });
-      }
-
-      // Daemon auto-update (#82). Ops opt in by pointing WEFT_DAEMON_RELEASE
-      // at the release binary; the daemon polls with If-None-Match set to the
-      // sha256 of its OWN running binary. 304 = already current (header-only,
-      // the steady state); 200 = the new binary, ETag = its sha256 so the
-      // daemon can verify the download before swapping itself.
-      if (path === "/api/daemon/release" && req.method === "GET") {
-        // Per-arch releases: ?arch=armv7 (rM1/rM2) vs default aarch64 (Paper
-        // Pro; also what pre-arch daemons request). Serving the wrong ELF
-        // would crash-loop a tablet, so an arch with no configured release is
-        // a 404, never a fallback to the other file.
-        const arch = url.searchParams.get("arch") ?? "aarch64";
-        const releasePath =
-          arch === "armv7"
-            ? process.env.WEFT_DAEMON_RELEASE_ARMV7
-            : process.env.WEFT_DAEMON_RELEASE;
-        if (!releasePath) return json({ error: "no release configured" }, 404);
-        let bytes: Uint8Array;
-        try {
-          bytes = new Uint8Array(readFileSync(releasePath));
-        } catch {
-          return json({ error: "release unreadable" }, 404);
-        }
-        const hasher = new Bun.CryptoHasher("sha256");
-        hasher.update(bytes);
-        const etag = `"${hasher.digest("hex")}"`;
-        if (req.headers.get("if-none-match") === etag) {
-          return new Response(null, { status: 304, headers: { etag, ...CORS } });
-        }
-        return new Response(bytes as unknown as BodyInit, {
-          headers: {
-            "content-type": "application/octet-stream",
-            etag,
-            ...CORS,
-          },
-        });
       }
 
       // Every page's current device-facing revision in one call — the

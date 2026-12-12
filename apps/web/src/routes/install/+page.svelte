@@ -81,7 +81,7 @@
     }
 
     const command = $derived(
-        ('bunx @bxff/weft setup' + (legacyTablet ? ' --experimental-rm2' : '')) +
+        ('bun apps/cli/src/cli.ts setup' + (legacyTablet ? ' --experimental-rm2' : '')) +
             ` --host root@${usbHost} --cloud ${server || '<your-server>'}` +
             ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
@@ -127,17 +127,14 @@
         <h2 id="prepare" class="setup-step">1. Get ready on your computer.</h2>
         <p class="mt-2 mb-4">
             Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
-            and make sure OpenSSH is available. Sign in and generate your setup command.
+            and make sure OpenSSH is available. <a href="/docs/self-hosting#build-the-tablet-companion" class="wf-link">Build the tablet companion</a>
+            before you generate the setup command.
         </p>
 
         <p class="my-2 text-[13px]" style="color: var(--gray-7)">
             Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
             Self-hosting? Point at your own server in
             <a href="/settings" class="wf-link">Settings → Server</a>.
-            {#if !hostedPairing}
-                See the <a href="/docs/self-hosting#pair-a-tablet" class="wf-link">self-hosted tablet instructions</a>
-                if your relay does not serve a tablet binary.
-            {/if}
         </p>
 
         {#if hostedPairing}
@@ -290,12 +287,11 @@
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         {#if legacyTablet}
             <p class="mt-2 mb-4">
-                This command uses the published Weft CLI and opts in to the experimental reMarkable 1/2 build.
-                If you self-host, your relay needs to serve the 32-bit ARM tablet binary.
+                For reMarkable 1 or 2, build the companion for <code>armv7-unknown-linux-musleabihf</code>.
             </p>
         {/if}
         <p class="mt-2 mb-4">
-            Run this command in Terminal. Enter the tablet’s SSH password when asked.
+            Run this command from the Weft repository. Enter the tablet’s SSH password when asked.
             Don’t share the command: it contains your tablet’s sync token.
         </p>
 

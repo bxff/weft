@@ -38,7 +38,7 @@ Back up the tablet first. Use a library you can replace. With [Developer Mode an
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
-(cd device && cargo zigbuild --locked --no-default-features --release --target aarch64-unknown-linux-musl)
+(cd device && cargo zigbuild --locked --release --target aarch64-unknown-linux-musl)
 bun apps/cli/src/cli.ts setup --profile /path/to/tablet.json --no-auto-reinstall
 ```
 

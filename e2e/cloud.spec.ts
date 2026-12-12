@@ -326,7 +326,7 @@ test('pairing generates a working device token + link command', async ({ page })
         timeout: 10_000,
     })
     const command = await page.locator('.installer-cmd').textContent()
-    expect(command).toContain('bunx @bxff/weft setup')
+    expect(command).toContain('bun apps/cli/src/cli.ts setup')
     expect(command).toContain(`--cloud ${relay.origin}`)
 
     const token = /--token (chd_[a-f0-9]+)/.exec(command!)![1]!
