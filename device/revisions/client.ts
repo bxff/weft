@@ -21,6 +21,8 @@ export type RevisionInfo = {
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
 
+type Rotation = [...Upload, tips: string[]]
+const rotate = Symbol()
 type Token = () => Promise<string>
 const INLINE_LIMIT = 4096
 
@@ -81,9 +83,15 @@ function firstPage(document: string, name: string, parent: string, page: string)
     return { changes, metadata: JSON.stringify(metadata) }
 }
 
+function base64(bytes: Uint8Array) {
+    let raw = ''
+    for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192))
+    return btoa(raw)
+}
+
 function upload(scope: string, branch: string, parent: string, id: string, bytes: Uint8Array): Upload {
     if (bytes.length > INLINE_LIMIT) throw Error('Save exceeds the group limit')
-    return [scope, branch, parent, id, btoa(String.fromCharCode(...bytes))]
+    return [scope, branch, parent, id, base64(bytes)]
 }
 
 function vaultFor({ library, key }: NotebookKey) {
@@ -158,6 +166,12 @@ function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array,
 
 type Folder = { document: string; metadata: string }
 type Entry = Folder & { indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+function directory(entries: Entry[], library: string) {
+    entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
+    const bytes = encode(entries)
+    return { bytes, entries: decode(read_directory(bytes, library)) as Entry[] }
+}
+
 type Access = 'online' | 'local'
 
 // One encrypted directory points to independent notebook histories. Its
@@ -167,7 +181,24 @@ type OpenLibrary = {
     tip: string; bytes: Uint8Array; entries: Entry[]
 }
 
+// A tab saving a draft and another activating a new key cannot both
+// assume the draft was included. Share the lock for ordinary writes.
+const changing = new WeakSet<KeyValueStorage>()
+async function keyLock<T>(store: KeyValueStorage, exclusive: boolean, work: () => Promise<T>) {
+    if (store instanceof IdbStorage && globalThis.navigator?.locks)
+        return navigator.locks.request('weft-key-change', { mode: exclusive ? 'exclusive' : 'shared', ifAvailable: true }, lock => {
+            if (!lock) throw Error('A key change or a save is already in progress')
+            return work()
+        })
+    if (exclusive && store instanceof IdbStorage) throw Error('Changing keys requires Web Locks')
+    if (changing.has(store)) throw Error('Change already in progress')
+    if (!exclusive) return work()
+    changing.add(store)
+    try { return await work() } finally { changing.delete(store) }
+}
+
 export class Library {
+    #children = new AbortController()
     #session: OpenLibrary | undefined
 
     private constructor(session: OpenLibrary) { this.#session = session }
@@ -302,9 +333,10 @@ export class Library {
         if (!entry?.book) throw Error('Unknown notebook')
         const { key, library, revision } = entry.book
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
-        const child = await Notebook.recover(file, relay, token, store, signal, mode)
+        const local = this.#children.signal
+        const child = await Notebook.recover(file, relay, token, store, signal ? AbortSignal.any([signal, local]) : local, mode)
         const current = this.#session?.entries.find(item => item.document === document)
-        if (signal?.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
+        if (local.aborted || signal?.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
             current.book.revision !== revision || !child.book.covers(revision, current.indexed ?? revision)) {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
@@ -344,15 +376,105 @@ export class Library {
         const { root, key: { library }, bytes } = this.#current
         if (this.#current.tip !== tip || root.directoryHead(tip) !== tip)
             throw Object.assign(Error('Library changed'), { status: 409 })
-        entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
-        const after = encode(entries)
-        const ordered = decode(read_directory(after, library))
-        const id = await root.commitDirectory(tip, bytes, after, initial)
+        const listing = directory(entries, library)
+        const id = await keyLock(this.#current.store, false, () => {
+            this.#children.signal.throwIfAborted()
+            return root.commitDirectory(tip, bytes, listing.bytes, initial)
+        })
         if (root.directoryHead(id) !== id || this.#current.tip !== tip) {
             await this.refresh()
             return
         }
-        Object.assign(this.#current, { tip: id, bytes: after, entries: ordered })
+        Object.assign(this.#current, { tip: id, ...listing })
+    }
+
+    // Save the replacement file before the first write. The relay accepts
+    // the directory and all its books together or leaves the old keys in use.
+    async prepareRotation() {
+        await this.refresh()
+        const { root, tip, key, token, store, signal, entries, bytes } = this.#current
+        const next: Entry[] = []
+        const markers: Rotation[] = []
+        const documents: string[] = []
+        let size = 1
+        const add = (row: Rotation) => {
+            size += JSON.stringify(row).length + 1
+            if (size > 32 * 1024 * 1024) throw Error('Library too large to change keys')
+            markers.push(row)
+        }
+        for (const entry of entries) {
+            if (!entry.book) { next.push(entry); continue }
+            if (markers.length >= 4095) throw Error('Library too large to change keys')
+            const { book } = await this.open(entry.document)
+            try {
+                const marker = await book[rotate](entry.book.key)
+                add(marker.row)
+                documents.push(entry.document)
+                next.push({ ...entry, book: { ...entry.book, key: marker.key } })
+            } finally { book.close() }
+        }
+        const check = () => {
+            if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
+        }
+        check()
+        const marker = await root[rotate](key.key, markers.length
+            ? { before: bytes, after: directory(next, key.library).bytes } : undefined)
+        check()
+        add(marker.row)
+        const keyFile = JSON.stringify({ version: 2, ...key, key: marker.key, revision: marker.row[3] })
+        readKey(keyFile, key.relay)
+        let sent = false
+        const activate = async (saved: string) => keyLock(store, true, async () => {
+            if (saved !== keyFile) throw Error('Choose the new recovery key')
+            if (!sent && this.#children.signal.aborted) throw Error('Change already in progress')
+            check()
+            let updated: Library | undefined
+            try {
+                // If the last attempt never reached the relay, an old
+                // writer could have saved locally in the meantime.
+                for (const [scope, , , id, , tips] of markers) {
+                    const prefix = key.relay + '/api/encrypted/' + scope + '/'
+                    const installed = sent && await store.get(prefix + id)
+                    if (installed && Vault.id(installed) === id) continue
+                    if ((await store.keys(prefix + 'pending/')).length) throw Error('Publish staged changes first')
+                    for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
+                        const value = await store.get(name)
+                        if (value && !tips.includes(decode(value))) throw Object.assign(Error('Draft changed'), { status: 409 })
+                    }
+                }
+                check()
+                const retry = sent
+                sent = true
+                try { await marker.commit(markers) } catch (error) {
+                    const status = (error as { status?: number })?.status
+                    if (status && (status < 500 || status === 507)) {
+                        sent = retry
+                        throw error
+                    }
+                }
+                // A connection can drop after the commit. Check the actual
+                // encrypted markers even when the server supplied receipts.
+                this.#current
+                updated = await Library.recover(saved, key.relay, token, store, signal)
+                for (const [i, document] of documents.entries()) {
+                    this.#current
+                    const { book } = await updated.open(document)
+                    try {
+                        const id = markers[i]![3]
+                        if (!book.covers(id, id)) throw Error('Missing key change')
+                    } finally { book.close() }
+                }
+                this.#current
+                this.close()
+                return updated
+            } catch (error) {
+                updated?.close()
+                throw error
+            } finally {
+                if (sent) this.#children.abort()
+            }
+        })
+        return { keyFile, activate, toJSON: () => undefined }
     }
 
     close() {
@@ -520,7 +642,7 @@ export class Notebook {
         const token = await credential(this.token, signal)
         if (!token || this.closed) throw Error('Notebook is locked')
         if (/^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
-        const url = path === 'commit' ? new URL('/api/encrypted/commit', this.url) : this.url + path
+        const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
         const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
@@ -678,14 +800,7 @@ export class Notebook {
         const id = Vault.id(sealed)
         const tip = this.tips.get(writer)
         const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
-        if (!this.cursor) throw Error('Missing draft base')
-        const outcome = await this.store.commitSave?.({
-            expected: [tip ? encode(tip) : null, this.cursor],
-            checkpoint: [[this.prefix + pointer, encode(id)], [this.prefix + 'cursor', this.cursor]],
-            queue: { key: this.prefix + id, bytes: sealed },
-            mayWrite: () => !this.closed && !this.signal?.aborted,
-        })
-        if (outcome !== 'committed') throw Error('Cannot advance draft')
+        await this.persist(pointer, tip ? encode(tip) : null, encode(id), { key: this.prefix + id, bytes: sealed })
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
         this.tips.set(writer, id)
@@ -693,8 +808,33 @@ export class Notebook {
         return id
     }
 
-    private async commit(rows: Upload[], signal?: AbortSignal) {
-        const response = await this.request('commit', signal, { body: encode(rows) })
+    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, queue?: { key: string; bytes: Uint8Array }) {
+        const cursor = this.cursor
+        if (!cursor) throw Error('Missing draft base')
+        return keyLock(this.store, false, async () => {
+            const outcome = await this.store.commitSave?.({
+                expected: [previous, cursor],
+                checkpoint: [[this.prefix + pointer, value], [this.prefix + 'cursor', cursor]],
+                ...(queue ? { queue } : { strict: true }),
+                mayWrite: () => !this.closed && !this.signal?.aborted && !changing.has(this.store),
+            })
+            if (outcome !== 'committed') throw Error('Cannot advance draft')
+        })
+    }
+
+    async [rotate](previous: string, directory?: { before: Uint8Array; after: Uint8Array }) {
+        if ((await this.pending()).length) throw Error('Sync this device before changing keys')
+        const key = this.index.next_key(previous)
+        const changes = new Changes()
+        if (directory) changes.put('directory', directory.before, directory.after)
+        const sealed = this.index.prepare_rotation(key, changes)
+        const row: Rotation = [this.library, this.library, this.head(this.library)!, Vault.id(sealed),
+            base64(sealed), this.index.frontier()]
+        return { key, row, commit: (rows: Rotation[]) => this.commit(rows, undefined, 'rotate') }
+    }
+
+    private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit') {
+        const response = await this.request(path, signal, { body: encode(rows) })
         const ids = await response.json()
         if (!Array.isArray(ids) || ids.length !== rows.length || rows.some((row, i) => row[3] !== ids[i]))
             throw Error('Wrong revision receipts')
@@ -758,10 +898,13 @@ export class Notebook {
             throw Error('Reopen this draft')
         }
         if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
-        if (!this.store.setStrict) throw Error('Durable saves unavailable')
         const sealed = this.index.prepare(branch, parent, action, source, changes)
         const id = Vault.id(sealed)
-        await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
+        if (this.cursor) await this.persist('pending/' + id, null, sealed)
+        else {
+            if (!this.store.setStrict) throw Error('Durable saves unavailable')
+            await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
+        }
         return id
     }
 

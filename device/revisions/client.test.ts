@@ -1507,3 +1507,62 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         relay.stop()
     }
 })
+
+test('a saved replacement key opens the same history after a lost reply', async () => {
+    process.env.WEFT_PASSWORD = 'change-keys'
+    const root = mkdtempSync(join(tmpdir(), 'weft-owner-'))
+    const server = startCloud({ port: 0, db: join(root, 'db'), encryptedSync: 'only' })
+    const origin = 'http://127.0.0.1:' + server.port
+    let writes = 0
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        const { pathname, search } = new URL(request.url)
+        request.headers.delete('host')
+        request.headers.set('origin', origin)
+        const reply = await fetch(origin + pathname + search, request)
+        if (pathname !== '/api/encrypted/rotate') return reply
+        ++writes
+        return reply.ok ? new Response(null, { status: 502 }) : reply
+    } })
+    try {
+        const relay = 'http://127.0.0.1:' + proxy.port
+        const login = await fetch(origin + '/api/login', { method: 'POST', body: '{"password":"change-keys"}' })
+        const { token } = await login.json()
+        const auth = async () => token
+        const disk = new MemoryStorage()
+        const library = await Library.create(relay, auth, disk)
+        const doc = await library.createItem('notebook', 'Practice')
+        const old = library.keyFile
+        const stale = await library.prepareRotation()
+        const { book, tip } = await library.open(doc)
+        const draftTip = await book.saveDraft(draft, tip, edit('', 'private'))
+        await expect(library.prepareRotation()).rejects.toThrow('Sync this device')
+        await expect(stale.activate(stale.keyFile)).rejects.toMatchObject({ status: 409 })
+        await book.flushDraft(draft)
+        const change = await library.prepareRotation()
+        await expect(change.activate(old)).rejects.toThrow('Choose the new')
+        expect(writes).toBe(0)
+        const current = await change.activate(change.keyFile)
+        expect(writes).toBe(1)
+        expect(current.keyFile).toBe(change.keyFile)
+        const { book: writer } = await current.open(doc)
+        const next = await writer.saveDraft(draft, draftTip, edit('private', 'revised'))
+        await writer.flushDraft(draft)
+        writer.close()
+        await expect(book.pull()).rejects.toBeDefined()
+        book.close()
+        current.close()
+        const reopen = (file: string) => Library.recover(file, relay, auth, new MemoryStorage())
+        await expect(reopen(old)).rejects.toBeDefined()
+        const fresh = await reopen(change.keyFile)
+        const { book: reader } = await fresh.open(doc)
+        expect(await reader.read(draftTip, 'page/text')).toEqual(encode('private'))
+        expect(await reader.read(next, 'page/text')).toEqual(encode('revised'))
+        reader.close()
+        fresh.close()
+    } finally {
+        delete process.env.WEFT_PASSWORD
+        proxy.stop(true)
+        server.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+})

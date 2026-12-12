@@ -7,6 +7,7 @@ export type StorageEntry = readonly [key: string, value: Uint8Array]
 export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 
 type SaveCommit = {
+    strict?: boolean
     expected: StoragePair
     checkpoint: readonly [StorageEntry, StorageEntry]
     queue?: { key: string; bytes: Uint8Array | null }
@@ -229,7 +230,7 @@ export class IdbStorage implements KeyValueStorage {
                 } catch (error) { abortWith(error) }
             }
             return () => result
-        })
+        }, commit.strict)
     }
     async discardReplica(pagePrefix: string, mayDiscard: (pair: StoragePair) => boolean): Promise<boolean> {
         return this.transaction('readwrite', (store, abortWith) => {
