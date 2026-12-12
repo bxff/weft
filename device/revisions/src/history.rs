@@ -326,6 +326,8 @@ pub enum Action {
     Replica,
     // Internal storage for a large edit. Only its closing Edit is a revision.
     Part,
+    // Advances the live key after checking all old branch tips.
+    Rotate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -375,6 +377,7 @@ struct Branch {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct History {
     vault: Vault,
+    rotations: Vec<usize>,
     entries: IndexMap<String, Entry>,
     heads: BTreeMap<String, Branch>,
     parts: BTreeMap<String, String>,
@@ -389,10 +392,46 @@ impl History {
     }
 
     fn encode(&self, packet: Packet) -> Result<(Vec<u8>, Header, Files), &'static str> {
+        if !self.current_key() || packet.header.action == Action::Rotate {
+            return Err(STALE);
+        }
+        self.encode_with(&self.vault, packet)
+    }
+
+    fn current_key(&self) -> bool {
+        self.rotations.len() + 1 == self.vault.keys.len()
+    }
+
+    // A tip commits to the complete parent chain of its writer. Sort IDs
+    // so independent writers can arrive in either order.
+    fn frontier_digest(&self) -> [u8; 32] {
+        let mut tips: Vec<_> = self.heads.values().map(|b| &b.tip).collect();
+        tips.sort_unstable();
+        let mut hash = Sha256::new()
+            .chain_update(b"weft/frontier/1")
+            .chain_update(self.vault.scope);
+        for id in tips {
+            hash.update(id.as_bytes());
+        }
+        hash.finalize().into()
+    }
+
+    fn can_rotate(&self) -> bool {
+        self.current_key()
+            && self.fully_confirmed()
+            && self.parts.is_empty()
+            && self.live == hex::encode(self.vault.scope)
+    }
+
+    fn encode_with(
+        &self,
+        vault: &Vault,
+        packet: Packet,
+    ) -> Result<(Vec<u8>, Header, Files), &'static str> {
         let files = self.validate(&packet, true)?;
         let mut plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
         drop(packet.changes);
-        if plain.len() > MAX_PLAIN {
+        if plain.len() + vault.overhead() > LIMIT {
             return Err("Revision too large");
         }
         // Postcard starts with the nonempty branch length. Reserve zero
@@ -406,11 +445,7 @@ impl History {
                 plain.extend(packed);
             }
         }
-        Ok((
-            self.vault.seal(Kind::Revision, &plain)?,
-            packet.header,
-            files,
-        ))
+        Ok((vault.seal(Kind::Revision, &plain)?, packet.header, files))
     }
 
     fn incoming(
@@ -430,11 +465,21 @@ impl History {
         if self.contains(id) {
             return Ok(None);
         }
+        let generation = self.vault.generation(sealed)?;
+        if packet.header.action == Action::Rotate {
+            if generation != self.rotations.len() + 1
+                || !self.parts.is_empty()
+                || self.vault.keys[generation].cut != self.frontier_digest()
+            {
+                return Err(STALE);
+            }
+        } else if generation != self.rotations.len() {
+            return Err(STALE);
+        }
         let files = self.validate(&packet, false)?;
         Ok(Some((packet.header, files)))
     }
 
-    #[cfg(all(unix, feature = "relay"))]
     pub(crate) fn fully_confirmed(&self) -> bool {
         self.parts
             .values()
@@ -443,7 +488,19 @@ impl History {
     }
 
     fn check_receipt(&self, id: &str, header: &Header) -> Result<(), &'static str> {
-        if self.is_confirmed(id)
+        // A reopened journal may have all the bytes and no cached receipts.
+        // Confirm the complete older generation before the key change, then
+        // confirm the key change before any branch can move past it.
+        let slot = self.entries.get_index_of(id).unwrap_or(self.entries.len());
+        if self
+            .rotations
+            .iter()
+            .rev()
+            .find(|&&i| i < slot)
+            .is_some_and(|&i| !self.is_confirmed(self.entries.get_index(i).unwrap().0))
+            || header.action == Action::Rotate
+                && !self.entries.keys().take(slot).all(|k| self.is_confirmed(k))
+            || self.is_confirmed(id)
             || (header.parent != ROOT && !self.is_confirmed(&header.parent))
             || (!header.source.is_empty() && !self.is_confirmed(&header.source))
         {
@@ -458,6 +515,9 @@ impl History {
     }
 
     fn install(&mut self, id: &str, header: Header, files: Files) {
+        if header.action == Action::Rotate {
+            self.rotations.push(self.entries.len());
+        }
         if self.entries.is_empty() {
             self.live.clone_from(&header.branch);
         }
@@ -532,7 +592,7 @@ impl History {
     /// A private fork can have the expected name if the first packet
     /// was on another branch. Never open that fork as the published copy.
     pub fn live_head(&self, branch: &str) -> Option<String> {
-        self.tip(branch).filter(|_| self.live == branch).cloned()
+        self.head(branch).filter(|_| self.live == branch)
     }
 
     fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
@@ -808,7 +868,7 @@ impl History {
         }
         // A writer's unrelated files may predate the live state. Only
         // expose a page the writer actually saved as a restore point.
-        self.live_contains(&self.live, parent)
+        self.on_branch(&self.live, parent)
             && self.revision(source).is_some_and(|entry| {
                 entry.header.action != Action::Adopt
                     && pages.iter().all(|&group| {
@@ -891,6 +951,15 @@ impl History {
                     && !self.heads.contains_key(&h.branch)
                     && self.on_branch(&self.live, &h.parent)
             }
+            Action::Rotate => {
+                live && follows
+                    && h.source.is_empty()
+                    && (changes.is_empty()
+                        || changes.0.len() == 1
+                            && changes.0[0].0 == "directory"
+                            && changes.0[0].1.before.is_some()
+                            && changes.0[0].1.after.is_some())
+            }
             Action::Merge => live && follows,
             Action::Adopt => {
                 !live && follows && changes.is_empty() && self.on_branch(&self.live, &h.source)
@@ -965,6 +1034,7 @@ impl History {
     pub fn new(vault: Vault) -> Self {
         Self {
             vault,
+            rotations: vec![],
             entries: IndexMap::new(),
             heads: BTreeMap::new(),
             parts: BTreeMap::new(),
@@ -983,10 +1053,11 @@ impl History {
         (self.is_confirmed(&head)
             && self.on_branch(&self.live, pin)
             && self.entries.values().all(|e| {
-                e.header.action == Action::Edit
-                    && e.header.branch == self.live
-                    && e.files.len() == 1
-                    && e.files.get("directory").is_some_and(|f| f.value.is_some())
+                e.header.branch == self.live
+                    && (e.header.action == Action::Rotate && e.files.is_empty()
+                        || matches!(e.header.action, Action::Edit | Action::Rotate)
+                            && e.files.len() == 1
+                            && e.files.get("directory").is_some_and(|f| f.value.is_some()))
             }))
         .then_some(head)
     }
@@ -994,7 +1065,7 @@ impl History {
     // Every branch advances linearly, so all of its accepted revisions are
     // ancestors of the current tip. A draft receipt cannot pin a live page.
     pub fn live_contains(&self, branch: &str, id: &str) -> bool {
-        branch == self.live && self.on_branch(branch, id)
+        self.current_key() && branch == self.live && self.on_branch(branch, id)
     }
 
     /// Live saves form one chain. Insertion order is valid only within it.
@@ -1009,7 +1080,7 @@ impl History {
     }
 
     pub fn head(&self, branch: &str) -> Option<String> {
-        self.tip(branch).cloned()
+        self.tip(branch).filter(|_| self.current_key()).cloned()
     }
 
     // Merging and adopting are both durable, even after a live restore.
@@ -1138,6 +1209,41 @@ impl History {
         self.integrate(parent, source, &mut Files::new(), true)
     }
 
+    /// Save this key privately before committing the change on the relay.
+    pub fn next_key(&self, previous: &str) -> Result<String, &'static str> {
+        let vault = Vault::from_hex(&self.live, previous)?;
+        if !self.can_rotate()
+            || vault.keys.len() > MAX_ROTATIONS
+            || vault.keys.last().unwrap().id != self.vault.keys.last().unwrap().id
+        {
+            return Err(STALE);
+        }
+        Ok(format!(
+            "{previous}.{}{}",
+            hex::encode(self.frontier_digest()),
+            hex::encode(random::<32>()?)
+        ))
+    }
+
+    pub fn prepare_rotation(&self, key: &str, changes: Changes) -> Result<Vec<u8>, &'static str> {
+        let vault = Vault::from_hex(&self.live, key)?;
+        if !self.can_rotate()
+            || vault.keys.len() != self.rotations.len() + 2
+            || vault.keys[self.rotations.len()].id != self.vault.keys[self.rotations.len()].id
+            || vault.keys[self.rotations.len() + 1].cut != self.frontier_digest()
+        {
+            return Err(STALE);
+        }
+        let header = Header {
+            branch: self.live.clone(),
+            parent: self.head(&self.live).ok_or(STALE)?,
+            action: Action::Rotate,
+            source: String::new(),
+        };
+        self.encode_with(&vault, Packet { header, changes })
+            .map(|p| p.0)
+    }
+
     pub fn prepare(
         &self,
         branch: String,
@@ -1176,6 +1282,12 @@ impl History {
     ) -> Result<Vec<String>, &'static str> {
         let packet = decode(&self.vault, id, sealed)?;
         if proposal {
+            if !self.current_key()
+                || packet.header.action == Action::Rotate
+                || self.vault.generation(sealed)? != self.rotations.len()
+            {
+                return Err(STALE);
+            }
             // Indexed drafts have already advanced their branch past the parent.
             if self.contains(id) && packet.header.action != Action::Merge {
                 packet.changes.check_ink()?;
@@ -1199,6 +1311,9 @@ impl History {
         sealed: &[u8],
     ) -> Result<(), &'static str> {
         if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)), false)? {
+            if header.action == Action::Rotate {
+                return Err(STALE);
+            }
             self.install(id, header, files);
         }
         Ok(())
@@ -1382,7 +1497,7 @@ impl History {
     }
 
     pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {
-        if self.revision(id).is_none() {
+        if !self.current_key() || self.revision(id).is_none() {
             return Err(STALE);
         }
         let mut path = Vec::new();
@@ -1436,7 +1551,7 @@ impl History {
     }
 
     pub fn resume(&self, id: &str, key: &str, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if sealed.len() > LIMIT + 1 + NONCE + TAG {
+        if sealed.len() > LIMIT + self.vault.overhead() {
             return Err(INVALID);
         }
         let bytes = self
@@ -1452,7 +1567,7 @@ impl History {
             .get(id)
             .and_then(|e| e.files.get(key))
             .and_then(|file| file.value);
-        if bytes.len() > LIMIT || saved != hash(Some(bytes)) {
+        if !self.current_key() || bytes.len() > LIMIT || saved != hash(Some(bytes)) {
             return Err(INVALID);
         }
         Ok(())
@@ -1465,7 +1580,7 @@ impl History {
         key: &str,
         before: Option<Vec<u8>>,
     ) -> Result<Option<Vec<u8>>, &'static str> {
-        if !self.entries.contains_key(id) {
+        if !self.current_key() || !self.entries.contains_key(id) {
             return Err(STALE);
         }
         let changes = decode(&self.vault, id, sealed)?.changes;
@@ -1522,7 +1637,7 @@ impl Reader {
             if let Some(value) = self
                 .value
                 .as_ref()
-                .filter(|v| v.len() + 5 + NONCE + TAG <= LIMIT)
+                .filter(|v| v.len() + 4 + history.vault.overhead() <= LIMIT)
             {
                 if let Ok(mut bytes) = history.checkpoint(id, &self.key, value) {
                     bytes.splice(..0, (self.offset as u32).to_le_bytes());

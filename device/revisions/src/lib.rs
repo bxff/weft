@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-const VERSION: u8 = 1;
 const NONCE: usize = 24;
 const TAG: usize = 16;
 const INVALID: &str = "Invalid encrypted object";
@@ -21,10 +20,37 @@ pub enum Kind {
     Data = 2,
 }
 
+// A recovery key is the original 32-byte key followed by one
+// ".<frontier digest><fresh key>" per rotation. Only the owner receives
+// this string. Notebook keys travel inside the encrypted directory.
+const MAX_ROTATIONS: usize = 24;
+const KEY_ID: usize = 16;
+
+struct Key {
+    id: [u8; KEY_ID],
+    cut: [u8; 32],
+    cipher: XChaCha20Poly1305,
+}
+
+impl Key {
+    fn new(scope: &[u8], prefix: &str, cut: [u8; 32], raw: &[u8]) -> Result<Self, &'static str> {
+        let hash = Sha256::new()
+            .chain_update(b"weft/key/2")
+            .chain_update(scope)
+            .chain_update(prefix)
+            .finalize();
+        Ok(Self {
+            id: hash[..KEY_ID].try_into().unwrap(),
+            cut,
+            cipher: XChaCha20Poly1305::new_from_slice(raw).map_err(|_| "Invalid content key")?,
+        })
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Vault {
     scope: [u8; 16],
-    cipher: XChaCha20Poly1305,
+    keys: Vec<Key>,
 }
 
 fn random<const N: usize>() -> Result<[u8; N], &'static str> {
@@ -37,18 +63,48 @@ fn random<const N: usize>() -> Result<[u8; N], &'static str> {
 impl Vault {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new(scope: &[u8], key: &[u8]) -> Result<Vault, &'static str> {
+        if key.len() != 32 {
+            return Err("Invalid content key");
+        }
         Ok(Self {
             scope: scope.try_into().map_err(|_| "Invalid library ID")?,
-            cipher: XChaCha20Poly1305::new_from_slice(key).map_err(|_| "Invalid content key")?,
+            keys: vec![Key::new(scope, &hex::encode(key), [0; 32], key)?],
         })
     }
 
     pub fn from_hex(library: &str, key: &str) -> Result<Vault, &'static str> {
-        if !identifier(library, 32) || !identifier(key, 64) {
+        if !identifier(library, 32) || key.len() > 64 + MAX_ROTATIONS * 129 {
             return Err(INVALID);
         }
-        let decode = |s| hex::decode(s).map_err(|_| INVALID);
-        Self::new(&decode(library)?, &decode(key)?)
+        let mut chunks = key.split('.');
+        let first = chunks.next().unwrap();
+        if !identifier(first, 64) {
+            return Err(INVALID);
+        }
+        let mut vault = Self::new(&hex::decode(library).unwrap(), &hex::decode(first).unwrap())?;
+        let mut used = vec![first];
+        for chunk in chunks {
+            if !identifier(chunk, 128) {
+                return Err(INVALID);
+            }
+            let (cut, raw) = chunk.split_at(64);
+            if used.contains(&raw) {
+                return Err(INVALID);
+            }
+            let end = 64 + 129 * used.len();
+            let next = Key::new(
+                &vault.scope,
+                &key[..end],
+                hex::decode(cut).unwrap().try_into().unwrap(),
+                &hex::decode(raw).unwrap(),
+            )?;
+            if vault.keys.iter().any(|k| k.id == next.id) {
+                return Err(INVALID);
+            }
+            vault.keys.push(next);
+            used.push(raw);
+        }
+        Ok(vault)
     }
 
     pub fn generate_key() -> Result<Vec<u8>, &'static str> {
@@ -59,8 +115,6 @@ impl Vault {
         hex::encode(Sha256::digest(object))
     }
 
-    // Wire format: version || nonce || ciphertext || tag. Bind the library
-    // and purpose without revealing the object type in its header.
     pub fn seal(&self, kind: Kind, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
         self.encrypt(kind, bytes, "")
     }
@@ -74,44 +128,73 @@ impl Vault {
 }
 
 impl Vault {
+    fn generation(&self, object: &[u8]) -> Result<usize, &'static str> {
+        match object.first() {
+            Some(1) => Ok(0),
+            Some(2) => {
+                let tag = object.get(1..1 + KEY_ID).ok_or(INVALID)?;
+                self.keys
+                    .iter()
+                    .position(|k| k.id == tag)
+                    .filter(|&i| i != 0)
+                    .ok_or(INVALID)
+            }
+            _ => Err(INVALID),
+        }
+    }
+
+    fn overhead(&self) -> usize {
+        1 + NONCE + TAG + if self.keys.len() > 1 { KEY_ID } else { 0 }
+    }
+
+    // v1: version || nonce || ciphertext || tag. v2 inserts the opaque key
+    // ID before the nonce. Authenticate it with the scope and purpose.
     fn encrypt(&self, kind: Kind, bytes: &[u8], binding: &str) -> Result<Vec<u8>, &'static str> {
         let nonce = random::<NONCE>()?;
-        let mut object = Vec::with_capacity(1 + NONCE + bytes.len() + TAG);
-        object.push(VERSION);
+        let key = self.keys.last().unwrap();
+        let mut object = Vec::with_capacity(self.overhead() + bytes.len());
+        if self.keys.len() == 1 {
+            object.push(1);
+        } else {
+            object.push(2);
+            object.extend_from_slice(&key.id);
+        }
+        let context = self.context(kind, binding, &object);
         object.extend_from_slice(&nonce);
+        let start = object.len();
         object.extend_from_slice(bytes);
-        let tag = self
+        let tag = key
             .cipher
-            .encrypt_in_place_detached(
-                (&nonce).into(),
-                &self.context(kind, binding),
-                &mut object[1 + NONCE..],
-            )
+            .encrypt_in_place_detached((&nonce).into(), &context, &mut object[start..])
             .map_err(|_| "Encryption failed")?;
         object.extend_from_slice(&tag);
         Ok(object)
     }
 
     fn decrypt(&self, kind: Kind, object: &[u8], binding: &str) -> Result<Vec<u8>, &'static str> {
-        if object.len() < 1 + NONCE + TAG || object[0] != VERSION {
+        let index = self.generation(object)?;
+        let header = if index == 0 { 1 } else { 1 + KEY_ID };
+        if object.len() < header + NONCE + TAG {
             return Err(INVALID);
         }
-        let (nonce, msg) = object[1..].split_at(NONCE);
-        self.cipher
+        let (nonce, msg) = object[header..].split_at(NONCE);
+        self.keys[index]
+            .cipher
             .decrypt(
                 nonce.into(),
                 Payload {
                     msg,
-                    aad: &self.context(kind, binding),
+                    aad: &self.context(kind, binding, &object[..header]),
                 },
             )
             .map_err(|_| INVALID)
     }
 
-    fn context(&self, kind: Kind, binding: &str) -> Vec<u8> {
+    fn context(&self, kind: Kind, binding: &str, header: &[u8]) -> Vec<u8> {
         [
             b"weft".as_slice(),
-            &[VERSION, kind as u8],
+            header,
+            &[kind as u8],
             &self.scope,
             binding.as_bytes(),
         ]
@@ -161,8 +244,7 @@ pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'sta
     };
     if !valid
         || relay.strip_suffix('/').unwrap_or(relay) != key.relay
-        || !identifier(&key.library, 32)
-        || !identifier(&key.key, 64)
+        || Vault::from_hex(&key.library, &key.key).is_err()
         || pin.is_some_and(|id| !identifier(id, 64))
     {
         return Err(INVALID);

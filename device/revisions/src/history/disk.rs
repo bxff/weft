@@ -468,6 +468,9 @@ impl Journal {
                     sealed,
                 }));
             }
+            if h.vault.generation(&sealed) != Ok(h.rotations.len()) {
+                return Err(io::Error::other(STALE));
+            }
             let files = h.validate(&packet, false).map_err(io::Error::other)?;
             (packet.header.source, sealed, files)
         } else {
@@ -570,6 +573,7 @@ impl Journal {
             return Err(io::Error::other(INVALID));
         }
         let h = &mut self.history;
+        let generation = h.rotations.len();
         let mut prior = BTreeMap::new();
         let valid = rows.into_iter().all(|(branch, parent, id, bytes)| {
             prior.entry(branch).or_insert_with(|| {
@@ -589,6 +593,7 @@ impl Journal {
         if !valid || result.is_err() {
             let h = &mut self.history;
             h.entries.truncate(start);
+            h.rotations.truncate(generation);
             if start == 0 {
                 h.live.clear();
             }
@@ -694,6 +699,9 @@ impl Journal {
         };
         let slot = self.ids().len();
         if write {
+            if route.is_none() && header.action == Action::Rotate {
+                return Err(io::Error::other(STALE));
+            }
             self.persist(&self.path(slot, id), sealed)?;
         }
         self.history.install(id, header, files);
@@ -945,4 +953,66 @@ fn old_merge_receipts_remain_readable_but_cannot_be_submitted_as_new_edits() {
     log.append(&id, &bytes).unwrap();
     assert_eq!(log.read(&id, "p/ink").unwrap(), Some(vec![3]));
     assert!(log.submission(&id, &bytes).is_ok());
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn rotation_freezes_every_branch_and_keeps_history_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, old) = ("01".repeat(16), "02".repeat(32));
+    let open = |key| Journal::open(dir.path(), Vault::from_hex(&live, key).unwrap());
+    let mut log = open(&old).unwrap();
+    let root = save(&mut log, &live, ROOT, Action::Edit, ("ink", b"x"));
+    let fork = save(
+        &mut log,
+        &"03".repeat(16),
+        &root,
+        Action::Fork,
+        ("ink", b"y"),
+    );
+    log.received_locally(&root).unwrap();
+    assert!(log.history.next_key(&old).is_err());
+    log.received_locally(&fork).unwrap();
+    let key = log.history.next_key(&old).unwrap();
+    let marker = log.history.prepare_rotation(&key, Changes::new()).unwrap();
+    let id = Vault::id(&marker);
+    assert!(log.receive(&id, &marker, &live, &root).is_err());
+    let mut changes = Changes::new();
+    changes
+        .put("ink".into(), Some(vec![b'x']), Some(vec![b'z']))
+        .unwrap();
+    let late = log
+        .history
+        .prepare(
+            "04".repeat(16),
+            root.clone(),
+            Action::Fork,
+            String::new(),
+            changes,
+        )
+        .unwrap();
+    let stale = Vault::id(&late);
+    drop(log);
+
+    let mut log = open(&key).unwrap();
+    log.received_locally(&root).unwrap();
+    assert!(log.read(&root, "ink").is_err());
+    assert!(log.receive(&id, &marker, &live, &root).is_err());
+    log.received_locally(&fork).unwrap();
+    assert!(log.append(&id, &marker).is_err());
+    log.receive(&id, &marker, &live, &root).unwrap();
+    assert!(log.submission(&stale, &late).is_err());
+    assert!(log.append(&stale, &late).is_err());
+    let tip = save(&mut log, &live, &id, Action::Edit, ("ink", b"xx"));
+    drop(log);
+
+    assert!(open(&old).is_err());
+    let mut log = open(&key).unwrap();
+    log.received_locally(&root).unwrap();
+    assert!(log.received_locally(&id).is_err());
+    for save in [&fork, &id, &tip] {
+        log.received_locally(save).unwrap();
+    }
+    assert_eq!(log.read(&root, "ink").unwrap().unwrap(), b"x");
+    assert_eq!(log.read(&tip, "ink").unwrap().unwrap(), b"xx");
 }

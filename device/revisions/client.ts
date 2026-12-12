@@ -16,7 +16,7 @@ export { init, Action, Changes, IdbStorage, MemoryStorage }
 export type NotebookKey = { relay: string; library: string; key: string }
 export type RevisionInfo = {
     revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
-    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part'
+    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate'
 }
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]

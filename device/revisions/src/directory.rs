@@ -58,8 +58,7 @@ pub fn decode(bytes: &[u8], root: &str) -> Result<Vec<Entry>, &'static str> {
             Some(book) => {
                 meta["type"] == "DocumentType"
                     && matches!(book.kind.as_str(), "notebook" | "pdf" | "epub")
-                    && identifier(&book.library, 32)
-                    && identifier(&book.key, 64)
+                    && crate::Vault::from_hex(&book.library, &book.key).is_ok()
                     && identifier(&book.revision, 64)
                     && entry.indexed.as_ref().is_none_or(|id| identifier(id, 64))
                     && scopes.insert(book.library.clone())
