@@ -29,14 +29,7 @@ async function typeKeys(page: Page, value: string) {
 }
 
 async function openLabel(page: Page, point: { x: number; y: number }) {
-    await page.mouse.move(point.x, point.y)
-    await page.mouse.down()
-    await page.waitForTimeout(25)
-    await page.mouse.up()
-    await page.waitForTimeout(55)
-    await page.mouse.down({ clickCount: 2 })
-    await page.waitForTimeout(25)
-    await page.mouse.up({ clickCount: 2 })
+    await page.mouse.dblclick(point.x, point.y, { delay: 25 })
 }
 
 for (const kind of ['text', 'geo', 'note'] as const) {
