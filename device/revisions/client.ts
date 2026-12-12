@@ -7,7 +7,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, notebook_pages } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, notebook_pages, reorder_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -577,6 +577,16 @@ export class Notebook {
         const changes = new Changes()
         changes.put(key, before, after)
         if (next) changes.put(shapes, prior, next)
+        return this.saveEdit(parent, changes)
+    }
+
+    async saveOrder(parent: string, pages: string[]) {
+        const before = await this.read(parent, 'content')
+        if (!before || parent !== this.editorTip()) throw Error('Reopen the notebook before moving pages')
+        const after = reorder_pages(before, pages, bytesToUuidLE(bytes(this.editorId)))
+        if (sameBytes(before, after)) return parent
+        const changes = new Changes()
+        changes.put('content', before, after)
         return this.saveEdit(parent, changes)
     }
 

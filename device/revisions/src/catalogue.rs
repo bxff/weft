@@ -1,6 +1,6 @@
 //! The tablet and browser must agree which pages a v2 notebook contains.
-use serde_json::Value;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_PAGES: usize = 4096;
 
@@ -58,6 +58,255 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
         .ok()
         .and_then(|value| live_order(&value))
         .ok_or("Unsupported notebook catalogue")
+}
+
+fn authors(registry: &[Value]) -> Option<(HashMap<String, u64>, HashSet<u64>)> {
+    let mut authors = HashMap::new();
+    let mut slots = HashSet::new();
+    for entry in registry {
+        let id = entry["first"].as_str().filter(|id| uuid(id))?;
+        let slot = entry["second"]
+            .as_u64()
+            .filter(|slot| (1..=u16::MAX.into()).contains(slot))?;
+        if !slots.insert(slot) || authors.insert(id.to_owned(), slot).is_some() {
+            return None;
+        }
+    }
+    Some((authors, slots))
+}
+
+fn next_position(position: &str) -> Option<String> {
+    let mut bytes = position.as_bytes().to_vec();
+    if let Some(index) = bytes.iter().rposition(|byte| *byte != b'z') {
+        bytes[index] += 1;
+        bytes[index + 1..].fill(b'a');
+    } else if bytes.len() < 64 {
+        bytes.push(b'm');
+    } else {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn revision(register: &Value) -> Option<(u64, u64)> {
+    let (author, counter) = register["timestamp"].as_str()?.split_once(':')?;
+    Some((author.parse().ok()?, counter.parse().ok()?))
+}
+
+fn clock(pages: &[Value], slots: &HashSet<u64>, strict: bool) -> Option<u64> {
+    let mut counter = 0;
+    for page in pages {
+        if strict
+            && (page.get("idx").is_some() && position(page).is_none()
+                || page
+                    .get("template")
+                    .is_some_and(|t| !t["value"].is_string()))
+        {
+            return None;
+        }
+        for field in ["idx", "deleted", "template"] {
+            if let Some(stamp) = page.get(field) {
+                let (owner, version) = revision(stamp)?;
+                if (owner != 0 && !slots.contains(&owner))
+                    || (strict && stamp["timestamp"] != format!("{owner}:{version}"))
+                {
+                    return None;
+                }
+                counter = counter.max(version);
+            }
+        }
+    }
+    (!strict || counter < 1 << 48).then_some(counter)
+}
+
+/// Build a native catalogue, preserving existing pages and their clocks.
+/// Only explicitly retired pages can disappear from the live order.
+pub fn revise(
+    mut content: Value,
+    before: &[String],
+    retired: &[String],
+    pages: &[(&str, Option<&str>)],
+    actor: &str,
+) -> Option<Value> {
+    if live_order(&content)? != before
+        || pages.is_empty()
+        || pages.len() > MAX_PAGES
+        || !uuid(actor)
+    {
+        return None;
+    }
+    let order: HashSet<_> = pages.iter().map(|page| page.0).collect();
+    if order.len() != pages.len()
+        || order.iter().any(|id| !uuid(id))
+        || before
+            .iter()
+            .any(|id| !order.contains(id.as_str()) && !retired.contains(id))
+    {
+        return None;
+    }
+    let cover = content["coverPageNumber"]
+        .as_u64()
+        .and_then(|index| before.get(index as usize))
+        .and_then(|id| pages.iter().position(|page| page.0 == id));
+
+    let cp = content.get_mut("cPages")?;
+    let registry = cp.get_mut("uuids")?.as_array_mut()?;
+    let (authors, slots) = authors(registry)?;
+    let slot = if let Some(slot) = authors.get(actor) {
+        *slot
+    } else {
+        let slot = slots.iter().copied().max().unwrap_or(0) + 1;
+        if slot > u16::MAX.into() {
+            return None;
+        }
+        registry.push(json!({ "first": actor, "second": slot }));
+        slot
+    };
+    let original = std::mem::take(cp.get_mut("pages")?);
+    let mut tombstones = Vec::new();
+    let mut existing = BTreeMap::new();
+    let mut keys = Vec::new();
+    let mut counter = clock(original.as_array()?, &slots, false)?;
+    for page in original.as_array()? {
+        let id = page["id"].as_str()?.to_owned();
+        if deleted(page)? {
+            if order.contains(id.as_str()) {
+                return None;
+            }
+            tombstones.push(page.clone());
+        } else {
+            keys.push(position(page)?.to_owned());
+            existing.insert(id, page.clone());
+        }
+    }
+    keys.sort_unstable();
+    while keys.len() < pages.len() {
+        keys.push(next_position(keys.last()?)?);
+    }
+    let mut tick = || {
+        counter = counter.checked_add(1)?;
+        (counter < 1 << 48).then(|| format!("{slot}:{counter}"))
+    };
+    let mut next = Vec::new();
+    for (page, key) in pages.iter().zip(keys) {
+        let mut entry = match existing.remove(page.0) {
+            Some(entry) => entry,
+            None => {
+                json!({ "id": page.0, "template": { "value": page.1.unwrap_or("Blank"), "timestamp": tick()? } })
+            }
+        };
+        if position(&entry) != Some(&key) {
+            entry["idx"]["value"] = key.into();
+            entry["idx"]["timestamp"] = tick()?.into();
+        }
+        next.push(entry);
+    }
+    for mut entry in existing.into_values() {
+        entry["deleted"]["value"] = 1.into();
+        entry["deleted"]["timestamp"] = tick()?.into();
+        tombstones.push(entry);
+    }
+    next.extend(tombstones);
+    cp["pages"] = next.into();
+    content["pageCount"] = pages.len().into();
+    content["coverPageNumber"] = cover.unwrap_or(0).into();
+    Some(content)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn reorder_pages(
+    content: &[u8],
+    order: Vec<String>,
+    actor: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let invalid = "Invalid page order";
+    let mut old: Value = serde_json::from_slice(content).map_err(|_| invalid)?;
+    let before = live_order(&old).ok_or(invalid)?;
+    if before.len() != order.len() {
+        return Err(invalid);
+    }
+    if before == order {
+        return Ok(content.to_vec());
+    }
+    if old.get("coverPageNumber").is_none() {
+        old["coverPageNumber"] = 0.into();
+    }
+    let pages: Vec<_> = order.iter().map(|id| (id.as_str(), None)).collect();
+    let next = revise(old, &before, &[], &pages, actor).ok_or(invalid)?;
+    let bytes = serde_json::to_vec(&next).map_err(|_| invalid)?;
+    check_reorder(content, &bytes).ok_or(invalid)?;
+    Ok(bytes)
+}
+
+// Several offline moves may have accumulated. Compare by stable ID and
+// allow only newer position registers, newly registered authors and the
+// cover index required to keep the same cover page.
+pub fn check_reorder(prior: &[u8], next: &[u8]) -> Option<()> {
+    let mut old: Value = serde_json::from_slice(prior).ok()?;
+    let mut new: Value = serde_json::from_slice(next).ok()?;
+    let cover = |v: &Value| {
+        let ids = live_order(v)?;
+        if v.get("pageCount")
+            .is_some_and(|n| n.as_u64() != Some(ids.len() as u64))
+        {
+            return None;
+        }
+        let index = v.get("coverPageNumber").map_or(Some(0), Value::as_u64)?;
+        ids.get(usize::try_from(index).ok()?).cloned()
+    };
+    if cover(&old)? != cover(&new)? {
+        return None;
+    }
+    let (_, prior_slots) = authors(old["cPages"]["uuids"].as_array()?)?;
+    let counter = clock(old["cPages"]["pages"].as_array()?, &prior_slots, true)?;
+    let registry = new["cPages"]["uuids"].as_array()?;
+    let (_, slots) = authors(registry)?;
+    let added = registry.strip_prefix(old["cPages"]["uuids"].as_array()?.as_slice())?;
+    let max = prior_slots.into_iter().max().unwrap_or(0);
+    for (author, slot) in added.iter().zip(max + 1..) {
+        if author.as_object()?.len() != 2 || author["second"] != slot {
+            return None;
+        }
+    }
+    for field in ["coverPageNumber", "pageCount"] {
+        if let Some(v) = new.get(field) {
+            old[field] = v.clone();
+        }
+    }
+    old["cPages"]["uuids"] = new["cPages"]["uuids"].clone();
+    let sorted = |v: &mut Value| {
+        let Value::Array(mut pages) = v["cPages"]["pages"].take() else {
+            return None;
+        };
+        pages.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        Some(pages)
+    };
+    let before = sorted(&mut old)?;
+    let after = sorted(&mut new)?;
+    if old != new || before.len() != after.len() {
+        return None;
+    }
+    let mut clocks = HashSet::new();
+    for (mut prior, page) in before.into_iter().zip(after) {
+        if prior.get("idx") != page.get("idx") {
+            let (owner, version) = revision(&page["idx"])?;
+            if deleted(&prior)?
+                || page["idx"]["timestamp"] != format!("{owner}:{version}")
+                || !slots.contains(&owner)
+                || version >= 1 << 48
+                || version <= counter
+                || !clocks.insert((owner, version))
+            {
+                return None;
+            }
+            prior["idx"]["timestamp"] = page["idx"]["timestamp"].clone();
+            prior["idx"]["value"] = page["idx"]["value"].clone();
+        }
+        if prior != page {
+            return None;
+        }
+    }
+    (!clocks.is_empty()).then_some(())
 }
 
 pub fn document_parent(value: &Value) -> Option<&str> {
@@ -171,4 +420,58 @@ fn renaming_and_moving_commute() {
         merge_metadata(&base, &moved, &metadata("B", "", u64::MAX - 1)),
         None
     );
+}
+
+#[test]
+fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
+    let [a, b, c, actor] = [1, 2, 3, 4].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
+    let initial = json!({"fileType":"notebook","formatVersion":2,
+    "cPages":{"uuids":[], "pages":[
+        {"id":a,"idx":{"value":"aa","timestamp":"0:1"}},
+        {"id":b,"idx":{"value":"bb","timestamp":"0:2"}},
+        {"id":c,"deleted":{"value":1,"timestamp":"0:9"}}
+    ]}});
+    let original = initial.to_string().into_bytes();
+    for invalid in [
+        vec![a.clone()],
+        vec![a.clone(), a.clone()],
+        vec![c, b.clone()],
+    ] {
+        assert!(reorder_pages(&original, invalid, &actor).is_err());
+    }
+    let mut bad = initial.clone();
+    bad["cPages"]["pages"][0]["template"] = json!({"timestamp":"0:3"});
+    assert!(reorder_pages(
+        bad.to_string().as_bytes(),
+        vec![b.clone(), a.clone()],
+        &actor
+    )
+    .is_err());
+    let swapped = reorder_pages(&original, vec![b.clone(), a.clone()], &actor).unwrap();
+    let back = reorder_pages(&swapped, vec![a, b], &actor).unwrap();
+    assert!(check_reorder(&original, &back).is_some());
+    let next: Value = serde_json::from_slice(&swapped).unwrap();
+    assert_eq!(next["coverPageNumber"], 1);
+    assert_eq!(next["cPages"]["pages"][2], initial["cPages"]["pages"][2]);
+    let mut extra = next.clone();
+    extra["cPages"]["uuids"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"first":initial["cPages"]["pages"][0]["id"],"second":65535}));
+    assert!(check_reorder(&original, extra.to_string().as_bytes()).is_none());
+    for (path, value) in [
+        ("/coverPageNumber", json!(0)),
+        ("/cPages/uuids/0/second", json!(2)),
+        ("/cPages/pages/0/idx/timestamp", json!("1:9")),
+        ("/cPages/pages/0/idx/timestamp", json!("+1:10")),
+        ("/cPages/pages/1/idx/timestamp", json!("1:10")),
+        ("/cPages/pages/2/deleted/timestamp", json!("0:10")),
+    ] {
+        let mut changed = next.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(
+            check_reorder(&original, changed.to_string().as_bytes()).is_none(),
+            "{path}"
+        );
+    }
 }

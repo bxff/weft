@@ -102,4 +102,6 @@ try {
 }
 ```
 
+To move pages, pass all live page IDs in the new order to `await book.saveOrder(tip, ids)`, then call `await book.syncEditor()`. The cover follows its page. Moving a page leaves its handwriting and images in place.
+
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.

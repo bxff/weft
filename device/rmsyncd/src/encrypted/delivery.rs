@@ -4,7 +4,7 @@ use crate::{
     server::AppState,
     store::{atomic_write_checked, sha256_hex, Store},
 };
-use weft_revisions::catalogue::metadata_parent;
+use weft_revisions::catalogue::{check_reorder, metadata_parent};
 use weft_revisions::Delivery;
 
 fn framed(page: &[u8]) -> bool {
@@ -41,6 +41,7 @@ pub(super) enum Target<'a> {
     Asset(&'a str, &'a str),
     Ink(&'a str),
     Metadata(String),
+    Catalogue,
 }
 
 pub(super) fn native_file<'a>(
@@ -75,7 +76,7 @@ impl Change<'_> {
     fn page(&self) -> Option<&str> {
         match self.target_file {
             Target::Ink(page) | Target::Asset(page, _) => Some(page),
-            Target::Metadata(_) => None,
+            Target::Metadata(_) | Target::Catalogue => None,
         }
     }
 
@@ -234,8 +235,10 @@ impl Notebook {
                     .map_err(|_| invalid())?,
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
                 // A prior rename may have succeeded just before a crash.
-                Target::Metadata(_) if resume => sync_directory(&store.xochitl_dir)?,
-                Target::Metadata(_) => (),
+                Target::Metadata(_) | Target::Catalogue if resume => {
+                    sync_directory(&store.xochitl_dir)?
+                }
+                Target::Metadata(_) | Target::Catalogue => (),
             }
             paths.push(
                 c.path
@@ -283,11 +286,18 @@ impl Notebook {
         )? {
             let mut previous = log.read(&delivery.parent, key)?;
             let prior = previous.as_deref().map(sha256_hex);
-            if key != "metadata" {
+            if !matches!(key, "metadata" | "content") {
                 previous = None;
             }
             let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
-            let (target_file, path) = if key == "metadata" {
+            let (target_file, path) = if key == "content" {
+                check_reorder(previous.as_deref().ok_or_else(invalid)?, &bytes)
+                    .ok_or_else(invalid)?;
+                (
+                    Target::Catalogue,
+                    store.xochitl_dir.join(format!("{}.content", self.document)),
+                )
+            } else if key == "metadata" {
                 let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)
                     .ok_or_else(invalid)?;
                 (
@@ -314,6 +324,8 @@ impl Notebook {
             Target::Asset(..) => 0,
             Target::Ink(_) => 1,
             Target::Metadata(_) => 2,
+            // Updating the catalogue invalidates the guard on all other files.
+            Target::Catalogue => 3,
         });
         Ok(changes)
     }

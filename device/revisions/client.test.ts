@@ -243,9 +243,10 @@ test('the companion captures offline undo and image replacements, then reconcile
         writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
         writeFileSync(join(live, document + '.content'), JSON.stringify({
             fileType: 'notebook', formatVersion: 2,
-            cPages: { pages: [
-                { id: second, idx: { value: 'bb' } }, { id: crypto.randomUUID(), deleted: { value: 1 } },
-                { id: page, idx: { value: 'aa' } },
+            cPages: { uuids: [], pages: [
+                { id: second, idx: { value: 'bb', timestamp: '0:2' } },
+                { id: crypto.randomUUID(), deleted: { value: 1, timestamp: '0:3' } },
+                { id: page, idx: { value: 'aa', timestamp: '0:1' } },
             ] },
         }))
         writeFileSync(received, blank)
@@ -554,6 +555,21 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.read(web.head(library)!, 'metadata')).toEqual(merged)
             expect(await web.read(web.head(library)!, second + '/ink')).toEqual(blank)
             expect(puts.length).toBe(24)
+            child.kill()
+            await child.exited
+            const before = web.editorTip()
+            const reordered = await web.saveOrder(before, [second, page])
+            expect(await web.saveOrder(reordered, [second, page])).toBe(reordered)
+            expect(await web.syncEditor()).toEqual([])
+            writeFileSync(join(folder, second + '.rm'), drawn)
+            child = start(retry)
+            await wait(() => puts.length >= 27)
+            await web.pull()
+            const current = web.head(library)!
+            expect(await web.pages(before)).toEqual([page, second])
+            expect(await web.pages(current)).toEqual([second, page])
+            expect(await web.read(current, second + '/ink')).toEqual(drawn)
+            expect(await Bun.file(join(retry, document + '.content')).bytes()).toEqual(await web.read(reordered, 'content'))
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
