@@ -22,6 +22,7 @@ struct Patch {
     after: Option<Fingerprint>,
     prefix: u32,
     suffix: u32,
+    #[serde(with = "serde_bytes")]
     insert: Vec<u8>,
 }
 
@@ -30,6 +31,17 @@ fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
         digest: Sha256::digest(b).into(),
         len: b.len() as u32,
     })
+}
+
+fn retained(a: &[u8], b: &[u8]) -> (usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix, suffix)
 }
 
 impl Patch {
@@ -123,7 +135,7 @@ impl Changes {
         live: Vec<u8>,
         merged: Vec<u8>,
     ) -> Result<(), &'static str> {
-        self.patch(key, Some(live), Some(merged), true)
+        self.patch(key, Some(&live), Some(&merged), true)
     }
 
     pub fn resolve_metadata(
@@ -143,7 +155,7 @@ impl Changes {
         before: Option<Vec<u8>>,
         after: Option<Vec<u8>>,
     ) -> Result<(), &'static str> {
-        self.patch(key, before, after, false)
+        self.patch(key, before.as_deref(), after.as_deref(), false)
     }
 }
 
@@ -151,8 +163,8 @@ impl Changes {
     fn patch(
         &mut self,
         key: String,
-        before: Option<Vec<u8>>,
-        after: Option<Vec<u8>>,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
         resolution: bool,
     ) -> Result<(), &'static str> {
         let index = self.index(&key).err().ok_or(INVALID)?;
@@ -162,18 +174,12 @@ impl Changes {
         if !resolution && before == after {
             return Ok(());
         }
-        let a = before.as_deref().unwrap_or_default();
-        let b = after.as_deref().unwrap_or_default();
+        let a = before.unwrap_or_default();
+        let b = after.unwrap_or_default();
         if a.len().max(b.len()) > LIMIT {
             return Err("File too large");
         }
-        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-        let suffix = a[prefix..]
-            .iter()
-            .rev()
-            .zip(b[prefix..].iter().rev())
-            .take_while(|(x, y)| x == y)
-            .count();
+        let (prefix, suffix) = retained(a, b);
         let added = b.len() - prefix - suffix;
         if self
             .0
@@ -190,8 +196,8 @@ impl Changes {
             (
                 key,
                 Patch {
-                    before: hash(before.as_deref()),
-                    after: hash(after.as_deref()),
+                    before: hash(before),
+                    after: hash(after),
                     prefix: prefix as u32,
                     suffix: suffix as u32,
                     insert: b[prefix..b.len() - suffix].to_vec(),
@@ -213,6 +219,8 @@ pub enum Action {
     // A device writer opts in to automatic integration. Ordinary forks
     // remain independent until their owner explicitly merges them.
     Replica,
+    // Internal storage for a large edit. Only its closing Edit is a revision.
+    Part,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -262,14 +270,19 @@ pub struct History {
     vault: Vault,
     entries: IndexMap<String, Entry>,
     heads: BTreeMap<String, Branch>,
+    parts: BTreeMap<String, String>,
     live: String,
 }
 
 impl History {
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
-        self.validate(&packet, true)?;
+        self.encode(packet).map(|(sealed, _, _)| sealed)
+    }
+
+    fn encode(&self, packet: Packet) -> Result<(Vec<u8>, Header, Files), &'static str> {
+        let files = self.validate(&packet, true)?;
         let mut plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
-        drop(packet);
+        drop(packet.changes);
         if plain.len() > MAX_PLAIN {
             return Err("Revision too large");
         }
@@ -284,7 +297,11 @@ impl History {
                 plain.extend(packed);
             }
         }
-        self.vault.seal(Kind::Revision, &plain)
+        Ok((
+            self.vault.seal(Kind::Revision, &plain)?,
+            packet.header,
+            files,
+        ))
     }
 
     fn incoming(
@@ -308,16 +325,25 @@ impl History {
         if self.entries.is_empty() {
             self.live.clone_from(&header.branch);
         }
-        self.heads
-            .entry(header.branch.clone())
-            .and_modify(|b| id.clone_into(&mut b.tip))
-            .or_insert_with(|| Branch {
-                kind: header.action,
-                tip: id.into(),
-            });
-        // Slots never move. The parent comes from the verified header,
-        // even when this device received other branches in a different order.
-        let parent = self.entries.get_index_of(&header.parent);
+        // Keep the physical parent for HTTP retries. The visible revision
+        // skips its storage parts and links back to the previous edit.
+        let mut parent = self.entries.get_index_of(&header.parent);
+        if header.action == Action::Part {
+            self.parts.insert(header.branch.clone(), id.into());
+        } else {
+            if self.parts.remove(&header.branch).is_some() {
+                parent = self
+                    .tip(&header.branch)
+                    .and_then(|id| self.entries.get_index_of(id));
+            }
+            self.heads
+                .entry(header.branch.clone())
+                .and_modify(|b| id.clone_into(&mut b.tip))
+                .or_insert_with(|| Branch {
+                    kind: header.action,
+                    tip: id.into(),
+                });
+        }
         let entry = Entry {
             parent,
             header,
@@ -346,6 +372,12 @@ impl History {
         files
     }
 
+    fn revision(&self, id: &str) -> Option<&Entry> {
+        self.entries
+            .get(id)
+            .filter(|e| e.header.action != Action::Part)
+    }
+
     fn tip(&self, branch: &str) -> Option<&String> {
         self.heads.get(branch).map(|b| &b.tip)
     }
@@ -357,7 +389,7 @@ impl History {
     }
 
     fn base_at(&self, source: &str, head: &str) -> Result<String, &'static str> {
-        let draft = &self.entries.get(source).ok_or(STALE)?.header.branch;
+        let draft = &self.revision(source).ok_or(STALE)?.header.branch;
         if draft == &self.live {
             return Err(STALE);
         }
@@ -620,9 +652,29 @@ impl History {
             return Err(INVALID);
         }
         let live = h.branch == self.live;
-        let follows = self.tip(&h.branch) == Some(&h.parent);
+        let pending = self.parts.get(&h.branch);
+        let follows = pending.or_else(|| self.tip(&h.branch)) == Some(&h.parent);
+        if pending.is_some() && h.action != Action::Part {
+            if !follows || h.action != Action::Edit || h.source != h.parent || !changes.is_empty() {
+                return Err(STALE);
+            }
+            let base = self.tip(&h.branch).map_or(ROOT, String::as_str);
+            return Ok(self
+                .latest_since(&h.parent, base)
+                .into_iter()
+                .map(|(key, file)| {
+                    (
+                        key.to_owned(),
+                        File {
+                            value: file.value,
+                            from_source: true,
+                        },
+                    )
+                })
+                .collect());
+        }
         let valid = match h.action {
-            Action::Edit => {
+            Action::Edit | Action::Part => {
                 h.source.is_empty()
                     && !changes.0.is_empty()
                     && (follows || (self.entries.is_empty() && h.parent == ROOT))
@@ -630,20 +682,11 @@ impl History {
             Action::Fork | Action::Replica => {
                 h.source.is_empty()
                     && !self.heads.contains_key(&h.branch)
-                    && self
-                        .entries
-                        .get(&h.parent)
-                        .is_some_and(|p| p.header.branch == self.live)
+                    && self.on_branch(&self.live, &h.parent)
             }
             Action::Merge => live && follows,
             Action::Adopt => {
-                !live
-                    && follows
-                    && changes.is_empty()
-                    && self
-                        .entries
-                        .get(&h.source)
-                        .is_some_and(|e| e.header.branch == self.live)
+                !live && follows && changes.is_empty() && self.on_branch(&self.live, &h.source)
             }
             Action::Restore => {
                 follows
@@ -720,6 +763,7 @@ impl History {
             vault,
             entries: IndexMap::new(),
             heads: BTreeMap::new(),
+            parts: BTreeMap::new(),
             live: String::new(),
         }
     }
@@ -735,9 +779,7 @@ impl History {
     }
 
     pub fn on_branch(&self, branch: &str, id: &str) -> bool {
-        self.entries
-            .get(id)
-            .is_some_and(|e| e.header.branch == branch)
+        self.revision(id).is_some_and(|e| e.header.branch == branch)
     }
 
     pub fn head(&self, branch: &str) -> Option<String> {
@@ -863,7 +905,9 @@ impl History {
     ) -> Result<Vec<u8>, &'static str> {
         // A fork already frozen on a peer may arrive after the live branch advanced.
         let live = self.tip(&self.live);
-        if matches!(action, Action::Fork | Action::Replica) && live != Some(&parent)
+        if action == Action::Part
+            || action == Action::Edit && !source.is_empty()
+            || matches!(action, Action::Fork | Action::Replica) && live != Some(&parent)
             || action == Action::Adopt && live != Some(&source)
         {
             return Err(STALE);
@@ -923,7 +967,7 @@ impl History {
         tip: &str,
         cursor: Option<String>,
     ) -> Result<Vec<String>, &'static str> {
-        if !self.contains(tip) {
+        if self.revision(tip).is_none() {
             return Err(STALE);
         }
         let mut revisions = Vec::new();
@@ -943,8 +987,7 @@ impl History {
 
     pub fn changed_keys(&self, revision: &str) -> Result<Vec<String>, &'static str> {
         Ok(self
-            .entries
-            .get(revision)
+            .revision(revision)
             .ok_or(STALE)?
             .files
             .keys()
@@ -953,7 +996,7 @@ impl History {
     }
 
     pub fn page_versions(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {
-        if !self.contains(tip) || group.is_empty() || group.contains('/') {
+        if self.revision(tip).is_none() || group.is_empty() || group.contains('/') {
             return Err(INVALID);
         }
         Ok(self
@@ -969,7 +1012,10 @@ impl History {
         source: &str,
         group: &str,
     ) -> Result<Changes, &'static str> {
-        if group.is_empty() || group.contains('/') || !self.path(parent).any(|(id, _)| id == source)
+        if self.revision(parent).is_none()
+            || group.is_empty()
+            || group.contains('/')
+            || !self.path(parent).any(|(id, _)| id == source)
         {
             return Err(STALE);
         }
@@ -986,7 +1032,7 @@ impl History {
     }
 
     pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {
-        if !self.entries.contains_key(id) {
+        if self.revision(id).is_none() {
             return Err(STALE);
         }
         let mut path = Vec::new();

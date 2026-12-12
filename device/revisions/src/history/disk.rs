@@ -1,6 +1,7 @@
 //! The order here is capture order on this device. The relay cursor may lag
 //! behind it. Only the authenticated parents determine revision ancestry.
 use super::*;
+mod capture;
 use std::collections::HashMap;
 use std::{
     fs::{self, File},
@@ -33,6 +34,7 @@ pub struct Journal {
     lock: File,
     history: History,
     packs: HashMap<usize, PathBuf>,
+    batches: HashMap<usize, PathBuf>,
     uncertain: bool,
 }
 
@@ -49,6 +51,7 @@ impl Journal {
             lock,
             history: History::new(vault),
             packs: HashMap::new(),
+            batches: HashMap::new(),
             uncertain: false,
         };
         let mut paths = fs::read_dir(&log.root)?
@@ -62,13 +65,21 @@ impl Journal {
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| io::Error::other(INVALID))?;
             if name.starts_with(".pending-") {
+                if name.starts_with(".pending-capture-") && path.symlink_metadata()?.is_dir() {
+                    fs::remove_dir_all(path)?;
+                }
                 continue;
             }
             let (_, id) = name
                 .split_once('.')
                 .ok_or_else(|| io::Error::other(INVALID))?;
             let slot = log.ids().len();
-            if let Some(hash) = id.strip_prefix('+') {
+            if let Some(last) = id.strip_prefix('@') {
+                if path != log.path(slot, id) {
+                    return Err(io::Error::other(INVALID));
+                }
+                log.load_capture(&path, last)?;
+            } else if let Some(hash) = id.strip_prefix('+') {
                 // '+' sorts before the loose files it replaces.
                 let bytes = read_pack(&path)?;
                 if !slot.is_multiple_of(GROUP)
@@ -146,7 +157,8 @@ impl Journal {
         }
         let parent = pin
             .map(str::to_owned)
-            .unwrap_or_else(|| self.history.head(&self.history.live).unwrap());
+            .or_else(|| self.history.head(&self.history.live))
+            .ok_or_else(|| io::Error::other(STALE))?;
         let header = Header {
             branch: writer.into(),
             parent,
@@ -166,6 +178,9 @@ impl Journal {
     /// Compare the entire inventory at enrollment, including files absent
     /// from this tablet. Later captures intentionally ignore missing paths.
     pub fn keys<'a>(&'a self, tip: &'a str) -> BTreeSet<&'a str> {
+        if self.history.revision(tip).is_none() {
+            return BTreeSet::new();
+        }
         self.history
             .latest_since(tip, ROOT)
             .into_iter()
@@ -192,6 +207,9 @@ impl Journal {
             let start = group * GROUP;
             let mut packets = [const { Vec::new() }; GROUP];
             for (i, packet) in packets.iter_mut().enumerate() {
+                if self.batches.contains_key(&(start + i)) {
+                    continue 'groups;
+                }
                 let id = &self.ids()[start + i];
                 let path = self.path(start + i, id);
                 if path.symlink_metadata()?.len() > SMALL as u64 {
@@ -230,7 +248,9 @@ impl Journal {
             .entries
             .get_index_of(id)
             .ok_or_else(|| io::Error::other(STALE))?;
-        let bytes = if let Some(path) = self.packs.get(&(slot / GROUP)) {
+        let bytes = if let Some(path) = self.batches.get(&slot) {
+            read_packet(path)?
+        } else if let Some(path) = self.packs.get(&(slot / GROUP)) {
             unpack(&read_pack(path)?)?[slot % GROUP].to_vec()
         } else {
             read_packet(&self.path(slot, id))?

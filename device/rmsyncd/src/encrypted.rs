@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use weft_revisions::{Action, Changes, Journal, Vault};
+use weft_revisions::{Journal, Vault};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,7 +142,7 @@ impl Enrollment {
             if journal.read(&tip, "document")?.as_deref() != Some(document.as_bytes()) {
                 return Err(invalid());
             }
-        } else if journal.ids().len() != 0 {
+        } else if joining.is_none() && journal.ids().len() != 0 {
             return Err(invalid());
         }
         let routes = || journal.ids().filter_map(|id| journal.route(id));
@@ -290,12 +290,28 @@ impl Notebook {
         if files == self.stamps {
             return Ok(false);
         }
-        let mut changes = Changes::new();
         let mut journal = self.journal.lock().unwrap();
-        let branch = writer
-            .filter(|w| journal.history().head(w).is_some())
-            .unwrap_or(&self.library);
-        let parent = if let Some(pin) = join {
+        let verify = || {
+            if inventory(root, &self.document)? != files {
+                return Err(io::Error::other("Notebook changed during capture"));
+            }
+            Ok(())
+        };
+        let inputs = files
+            .iter()
+            .filter(|(key, (_, stamp))| self.stamps.get(*key).is_none_or(|(_, old)| old != stamp))
+            .map(|(key, (path, stamp))| {
+                let bytes = read_stamped(path, stamp)?;
+                if bytes.is_empty() && key != "pagedata"
+                    || matches!(key.as_str(), "metadata" | "content")
+                        && !serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .is_ok_and(|v| v.is_object())
+                {
+                    return Err(invalid());
+                }
+                Ok((key.clone(), bytes))
+            });
+        if let Some(pin) = join {
             if !journal.history().live_contains(&self.library, pin)
                 || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
                 || native_keys(&journal, pin, journal.keys(pin))?
@@ -307,57 +323,25 @@ impl Notebook {
             {
                 return Err(invalid());
             }
-            pin.to_owned()
+            for item in inputs {
+                let (key, bytes) = item?;
+                if journal.read(pin, &key)?.as_ref() != Some(&bytes) {
+                    return Err(io::Error::other(
+                        "Tablet differs from the recovery revision",
+                    ));
+                }
+            }
+            verify()?;
         } else {
-            journal
+            let branch = writer
+                .filter(|w| journal.history().head(w).is_some())
+                .unwrap_or(&self.library);
+            let first = journal
                 .history()
                 .head(branch)
-                .unwrap_or_else(|| "new".into())
-        };
-        if parent == "new" {
-            changes
-                .put(
-                    "document".into(),
-                    None,
-                    Some(self.document.as_bytes().to_vec()),
-                )
-                .map_err(io::Error::other)?;
-        }
-        for (key, (path, stamp)) in &files {
-            if self.stamps.get(key).is_some_and(|(_, old)| old == stamp) {
-                continue;
-            }
-            let bytes = read_stamped(path, stamp)?;
-            if bytes.is_empty() && key != "pagedata" {
-                return Err(invalid());
-            }
-            if matches!(key.as_str(), "metadata" | "content")
-                && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
-            {
-                return Err(invalid());
-            }
-            journal.add_change(&mut changes, &parent, key.clone(), Some(bytes))?;
-        }
-        if inventory(root, &self.document)? != files {
-            return Err(io::Error::other("Notebook changed during capture"));
-        }
-        if !changes.is_empty() {
-            if join.is_some() {
-                return Err(io::Error::other(
-                    "Tablet differs from the recovery revision",
-                ));
-            }
-            let sealed = journal
-                .history()
-                .prepare(
-                    branch.to_owned(),
-                    parent,
-                    Action::Edit,
-                    String::new(),
-                    changes,
-                )
-                .map_err(io::Error::other)?;
-            journal.append(&Vault::id(&sealed), &sealed)?;
+                .is_none()
+                .then(|| Ok(("document".into(), self.document.as_bytes().to_vec())));
+            journal.capture(branch, first.into_iter().chain(inputs), verify)?;
         }
         if let Some(writer) = writer {
             journal.fork_writer(writer, join)?;

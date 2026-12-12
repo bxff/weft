@@ -2,7 +2,7 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
-Update the companion, browser client and any scripts together. Earlier preview builds can’t read compressed revisions or some combined moves and page reorders. The current clients still read earlier revisions.
+Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision or a combined move and reorder. The current clients still read earlier revisions.
 
 ## Try it locally
 
@@ -32,7 +32,9 @@ Use a new database for `--db`. The relay remembers to accept only encrypted revi
 
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
 
-For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space. The 32 MiB limit still applies before compression.
+A tablet save can span several uploads. Each file can be up to 32 MiB. The companion splits large changes into parts of about 16 MiB and encrypts each part. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.
+
+For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space.
 
 When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
 
@@ -78,7 +80,7 @@ cargo add weft-revisions --git https://github.com/bxff/weft --branch codex/encry
 
 `book.read(&revision, &file)?` returns the bytes at that revision or `None` for a removed file. A page’s native file is named `<page UUID>/ink`. Use `book.pages(&revision)?` for page order.
 
-To write a page from an async function, use the revision you read as the parent. Here `book` is mutable and `bytes` holds a complete native page.
+To write a page from an async function, use the revision you read as the parent. A single call to `prepare` must fit in 32 MiB including the header and encryption overhead. Here `book` is mutable and `bytes` holds a complete native page.
 
 ```rust
 use weft_revisions::{Action, Changes};

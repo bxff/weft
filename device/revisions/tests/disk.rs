@@ -117,6 +117,9 @@ fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances(
     let target = save(&live, &root, Edit, Some(2));
     let delivery = log.delivery(&writer, false).unwrap().unwrap();
     log.stage_delivery(&delivery).unwrap();
+    assert!(log
+        .capture(&writer, [Ok(("p/ink".into(), vec![9]))], || Ok(()))
+        .is_err());
     let mut changes = Changes::new();
     log.add_change(&mut changes, &target, "p/ink".into(), Some(vec![3]))
         .unwrap();
