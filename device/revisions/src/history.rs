@@ -529,6 +529,12 @@ impl History {
         self.heads.get(branch).map(|b| &b.tip)
     }
 
+    /// A private fork can have the expected name if the first packet
+    /// was on another branch. Never open that fork as the published copy.
+    pub fn live_head(&self, branch: &str) -> Option<String> {
+        self.tip(branch).filter(|_| self.live == branch).cloned()
+    }
+
     fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
         self.path(id)
             .find_map(|(_, e)| e.files.get(key))
@@ -973,9 +979,9 @@ impl History {
 
     // A notebook key and a directory key can never open the same journal.
     pub fn directory_head(&self, pin: &str) -> Option<String> {
-        let head = self.head(&self.live)?;
+        let head = self.live_head(&hex::encode(self.vault.scope))?;
         (self.is_confirmed(&head)
-            && self.live_contains(&hex::encode(self.vault.scope), pin)
+            && self.on_branch(&self.live, pin)
             && self.entries.values().all(|e| {
                 e.header.action == Action::Edit
                     && e.header.branch == self.live

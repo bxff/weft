@@ -11,6 +11,7 @@ import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { catalogue } from '../../tools/migrate/catalogue'
 import { encodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
+import { streamNotebookExport } from '../../apps/cloud/src/account-export'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
 
@@ -973,7 +974,8 @@ async function withBridge(origin: string, script: string, keyFile: string, test:
 }
 
 test('one library key follows new books and their independent saves', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))
+    const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), encryptedSync: true })
     const source = newNotebookKey('http://127.0.0.1:' + relay.port)
     const foreign = newNotebookKey(source.relay)
     let rootScope = ''
@@ -1046,8 +1048,11 @@ test('one library key follows new books and their independent saves', async () =
         const mixed = await Notebook.open(foreign, token, new MemoryStorage())
         const directory = new Changes()
         directory.put('directory', undefined, encode('[]'))
+        directory.put('document', undefined, encode(document))
         const wrong = await mixed.stage(draft, 'new', directory)
         await mixed.publish(wrong)
+        const privateTip = await mixed.stage(foreign.library, wrong, new Changes(), Action.Fork)
+        await mixed.publish(privateTip)
         mixed.close()
         await expect(recover(JSON.stringify({ ...foreign, version: 2, revision: wrong }))).rejects.toThrow('Incomplete library')
         await expect(recover(file)).rejects.toThrow('Expected a library key')
@@ -1065,7 +1070,6 @@ test('one library key follows new books and their independent saves', async () =
         expect(() => library.tabletProfile(key)).toThrow('Invalid tablet token')
         const profile = stale.tabletProfile(device)
         expect(JSON.stringify(profile)).not.toContain(document)
-        const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))
         const live = join(root, 'native'), config = join(root, 'profile')
         mkdirSync(live)
         writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
@@ -1118,7 +1122,6 @@ test('one library key follows new books and their independent saves', async () =
         } finally {
             child.kill()
             await child.exited
-            rmSync(root, { recursive: true, force: true })
         }
         const childId = crypto.randomUUID()
         const nested = await library.createItem('folder', 'Plans', folder)
@@ -1136,12 +1139,30 @@ test('one library key follows new books and their independent saves', async () =
             expect([...book.trace()]).toHaveLength(1)
             book.close()
         } finally { fresh.close() }
+
+        const tar = join(root, 'export.tar')
+        const bytes = new Uint8Array(await new Response(streamNotebookExport(relay.store, 'u', () => {})).arrayBuffer())
+        writeFileSync(tar, bytes)
+        const unpinned = JSON.stringify({ ...foreign, version: 1, document, revision: null })
+        await withBridge(url, key, unpinned, async bridge => {
+            await expect(bridge()).rejects.toThrow()
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+        })
+        await withBridge(url, '', backup, async bridge => {
+            const restored = await bridge('--recover-export', tar)
+            expect(await Bun.file(join(restored, 'files', document, page + '.rm')).bytes()).toEqual(drawn)
+            expect((await Bun.file(join(restored, 'files', document + '.metadata')).json()).visibleName).toBe('Notebook moved')
+            expect(readdirSync(join(restored, 'history'))).toHaveLength(4)
+            writeFileSync(tar, bytes.subarray(0, -2048))
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+        })
     } finally {
         stale.close()
         original.close()
         library.close()
         drop.stop(true)
         relay.stop()
+        rmSync(root, { recursive: true, force: true })
     }
 }, 15_000)
 

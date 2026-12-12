@@ -65,6 +65,21 @@ Private branches stay separate. If an edit predates a page restore or can’t be
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 
+## Open an account export offline
+
+On an encrypted-only relay, download the archive in **Settings**. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
+
+```sh
+export WEFT_RELAY=https://your-relay.example
+export WEFT_KEY_FILE=/path/to/library-key.json
+export WEFT_CACHE="$(mktemp -d)"
+cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --recover-export /path/to/weft.tar
+```
+
+The bridge uses no API token or connection to Weft. It prints the path to a new private folder. `files` contains readable notebooks, images and sources. If a page has browser data, look in `extra`. Its `keys.json` lists the name of each numbered file. `history` keeps the encrypted revisions for this key. Keep the original archive and key.
+
+You get the last complete save on each live branch at export time. The key can verify the revisions in the archive. It can’t tell you whether a newer save exists elsewhere.
+
 ## Connect another app
 
 In **Settings → Access**, choose **Encrypted notebooks** and create an API key. Copy it now. The key lets the app read and write encrypted revisions across your account. It also needs a local recovery key for the library or an individual notebook.

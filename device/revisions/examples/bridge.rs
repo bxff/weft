@@ -1,6 +1,9 @@
 //! Export changes, inspect the journal or import an offline notebook.
 
 #[cfg(unix)]
+#[path = "bridge/export.rs"]
+mod export;
+#[cfg(unix)]
 #[path = "bridge/prepare.rs"]
 mod prepare;
 
@@ -11,7 +14,11 @@ fn main() -> Result<(), &'static str> {
 
 #[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use std::{env, fs, path::Path};
+    use std::{
+        env, fs,
+        io::{BufRead, Read},
+        path::Path,
+    };
     use weft_revisions::relay::{Library, Notebook};
 
     let relay = env::var("WEFT_RELAY")?;
@@ -27,18 +34,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Unexpected arguments".into());
     }
     let preparing = args.peek().is_some_and(|s| s == "--prepare-initial");
-    let file = if preparing && key_file == "-" {
+    let mut file = Vec::new();
+    if preparing && key_file == "-" {
         // An offline converter can pass a per-book key over the input pipe.
-        use std::io::{BufRead, Read};
-        let mut key = Vec::new();
         std::io::stdin()
             .lock()
             .take(4097)
-            .read_until(b'\n', &mut key)?;
-        key
+            .read_until(b'\n', &mut file)?;
     } else {
-        fs::read(key_file)?
-    };
+        fs::File::open(key_file)?
+            .take(4097)
+            .read_to_end(&mut file)?;
+    }
+    if args.peek().is_some_and(|arg| arg == "--recover-export") {
+        let path = args
+            .nth(1)
+            .filter(|_| args.len() == 0)
+            .ok_or("Expected one export path")?;
+        println!(
+            "{}",
+            export::recover(&relay, &file, cache, &path)?.display()
+        );
+        return Ok(());
+    }
     if preparing {
         println!("{}", prepare::journal(&relay, &file, cache)?);
         return Ok(());

@@ -37,3 +37,6 @@ tokio = { version = "1", optional = true, features = ["rt-multi-thread"] }
 [[example]]
 name = "bridge"
 required-features = ["relay"]
+
+[dev-dependencies]
+tar = { version = "0.4", default-features = false }

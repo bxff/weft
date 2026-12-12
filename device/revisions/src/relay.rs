@@ -899,7 +899,7 @@ impl Notebook {
 
     pub fn head(&self) -> String {
         self.history()
-            .head(self.library())
+            .live_head(self.library())
             .expect("verified live history")
     }
 
@@ -915,7 +915,7 @@ impl Notebook {
     /// Pull all published branches. A truncated feed cannot replace local history.
     pub async fn sync(&mut self) -> io::Result<()> {
         self.feed.pull(Storage::Local(&mut self.log), None).await?;
-        if !self.history().fully_confirmed() || self.history().head(self.library()).is_none() {
+        if !self.history().fully_confirmed() || self.history().live_head(self.library()).is_none() {
             return Err(invalid());
         }
         Ok(())
