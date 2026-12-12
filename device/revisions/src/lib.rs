@@ -137,3 +137,6 @@ mod tests {
         }
     }
 }
+
+mod history;
+pub use history::{Action, Changes, History};

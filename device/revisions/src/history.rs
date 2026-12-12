@@ -1,0 +1,400 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const ROOT: &str = "new";
+const STALE: &str = "Revision does not follow this history";
+const LIMIT: usize = 32 * 1024 * 1024;
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+struct Fingerprint {
+    digest: [u8; 32],
+    len: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Patch {
+    before: Option<Fingerprint>,
+    after: Option<Fingerprint>,
+    prefix: u32,
+    suffix: u32,
+    insert: Vec<u8>,
+}
+
+fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
+    bytes.map(|b| Fingerprint {
+        digest: Sha256::digest(b).into(),
+        len: b.len() as u32,
+    })
+}
+
+impl Patch {
+    // The output of a replacement is checked again on materialization.
+    fn valid(&self) -> bool {
+        let retained = u64::from(self.prefix) + u64::from(self.suffix);
+        let size = retained + self.insert.len() as u64;
+        self.before != self.after
+            && retained <= self.before.map_or(0, |f| u64::from(f.len))
+            && size <= LIMIT as u64
+            && size == self.after.map_or(0, |f| u64::from(f.len))
+            && (retained > 0 || self.after.is_none() || self.after == hash(Some(&self.insert)))
+    }
+
+    fn apply(&self, prior: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, &'static str> {
+        if hash(prior.as_deref()) != self.before {
+            return Err(STALE);
+        }
+        if self.after.is_none() {
+            return Ok(None);
+        }
+        let mut data = prior.unwrap_or_default();
+        let start = self.prefix as usize;
+        let end = data
+            .len()
+            .checked_sub(self.suffix as usize)
+            .ok_or(INVALID)?;
+        if start > end || start + self.suffix as usize + self.insert.len() > LIMIT {
+            return Err(INVALID);
+        }
+        data.splice(start..end, self.insert.iter().copied());
+        if hash(Some(&data)) != self.after {
+            return Err(INVALID);
+        }
+        Ok(Some(data))
+    }
+}
+
+// One change set covers all files in a save, including images and page order.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Default, Serialize, Deserialize)]
+pub struct Changes(Vec<(String, Patch)>);
+
+impl Changes {
+    fn index(&self, key: &str) -> Result<usize, usize> {
+        self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl Changes {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn put(
+        &mut self,
+        key: String,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        let index = self.index(&key).err().ok_or(INVALID)?;
+        if key.is_empty() {
+            return Err(INVALID);
+        }
+        if before == after {
+            return Ok(());
+        }
+        let a = before.as_deref().unwrap_or_default();
+        let b = after.as_deref().unwrap_or_default();
+        if a.len().max(b.len()) > LIMIT {
+            return Err("File too large");
+        }
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        let suffix = a[prefix..]
+            .iter()
+            .rev()
+            .zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        self.0.insert(
+            index,
+            (
+                key,
+                Patch {
+                    before: hash(before.as_deref()),
+                    after: hash(after.as_deref()),
+                    prefix: prefix as u32,
+                    suffix: suffix as u32,
+                    insert: b[prefix..b.len() - suffix].to_vec(),
+                },
+            ),
+        );
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Edit,
+    Fork,
+    Merge,
+    Restore,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+    branch: String,
+    parent: String,
+    action: Action,
+    source: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    header: Header,
+    changes: Changes,
+}
+
+struct Entry {
+    header: Header,
+    files: BTreeMap<String, Option<Fingerprint>>,
+}
+
+// Keep only the index in memory. Hosts persist the sealed packets by ID.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct History {
+    vault: Vault,
+    entries: HashMap<String, Entry>,
+    heads: HashMap<String, String>,
+    live: String,
+}
+
+impl History {
+    fn path<'a>(&'a self, mut id: &'a str) -> impl Iterator<Item = (&'a str, &'a Entry)> {
+        std::iter::from_fn(move || {
+            let entry = self.entries.get(id)?;
+            let current = id;
+            id = &entry.header.parent;
+            Some((current, entry))
+        })
+    }
+
+    fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
+        self.path(id)
+            .find_map(|(_, e)| e.files.get(key))
+            .copied()
+            .flatten()
+    }
+
+    fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<(), &'static str> {
+        if h.branch.len() != 32
+            || !h
+                .branch
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(INVALID);
+        }
+        let live = h.branch == self.live;
+        let follows = self.heads.get(&h.branch) == Some(&h.parent);
+        let valid = match h.action {
+            Action::Edit => {
+                h.source.is_empty()
+                    && !changes.0.is_empty()
+                    && (follows || (self.entries.is_empty() && h.parent == ROOT))
+            }
+            Action::Fork => {
+                h.source.is_empty()
+                    && !self.heads.contains_key(&h.branch)
+                    && self
+                        .entries
+                        .get(&h.parent)
+                        .is_some_and(|p| p.header.branch == self.live)
+            }
+            Action::Merge => live && follows && self.merge_base(&h.source)? != h.source,
+            Action::Restore => {
+                follows
+                    && !changes.0.is_empty()
+                    && self.path(&h.parent).any(|(id, _)| id == h.source)
+            }
+        };
+        if !valid {
+            return Err(STALE);
+        }
+        if !changes.0.is_sorted_by(|a, b| a.0 < b.0) {
+            return Err(INVALID);
+        }
+        if h.action == Action::Restore {
+            // The first path component identifies a page. Its images and overlay
+            // must travel with it, while unrelated pages keep their latest edits.
+            fn page(key: &str) -> &str {
+                key.split_once('/').map_or("", |(id, _)| id)
+            }
+            let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
+            let touched: BTreeSet<_> = self
+                .path(&h.parent)
+                .take_while(|(id, _)| *id != h.source)
+                .flat_map(|(_, r)| r.files.keys())
+                .filter(|k| pages.contains(page(k)))
+                .collect();
+            if touched.into_iter().any(|k| {
+                changes.index(k).is_err()
+                    && self.version(&h.parent, k) != self.version(&h.source, k)
+            }) {
+                return Err(STALE);
+            }
+        }
+        for (key, patch) in &changes.0 {
+            if key.is_empty()
+                || !patch.valid()
+                || self.version(&h.parent, key) != patch.before
+                || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
+            {
+                return Err(STALE);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl History {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new(vault: Vault) -> Self {
+        Self {
+            vault,
+            entries: HashMap::new(),
+            heads: HashMap::new(),
+            live: String::new(),
+        }
+    }
+
+    pub fn head(&self, branch: &str) -> Option<String> {
+        self.heads.get(branch).cloned()
+    }
+
+    // Drafts only flow into the live branch. An earlier merge remains part
+    // of its ancestry after restore, even if all of its visible ink is gone.
+    pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
+        let draft = &self.entries.get(source).ok_or(STALE)?.header.branch;
+        if draft == &self.live {
+            return Err(STALE);
+        }
+        let head = self.heads.get(&self.live).ok_or(STALE)?;
+        let merged = self
+            .path(head)
+            .map(|(_, e)| &e.header)
+            .find(|h| h.action == Action::Merge && &self.entries[&h.source].header.branch == draft);
+        if let Some(h) = merged {
+            // This draft has a single linear history. An older tip was already included.
+            return Ok(if self.path(source).any(|(id, _)| id == h.source) {
+                h.source.clone()
+            } else {
+                source.into()
+            });
+        }
+        self.path(source)
+            .find(|(_, e)| e.header.branch == self.live)
+            .map(|(id, _)| id.into())
+            .ok_or(STALE)
+    }
+
+    pub fn prepare(
+        &self,
+        branch: String,
+        parent: String,
+        action: Action,
+        source: String,
+        changes: Changes,
+    ) -> Result<Vec<u8>, &'static str> {
+        // A fork already frozen on a peer may arrive after the live branch advanced.
+        if action == Action::Fork && self.heads.get(&self.live) != Some(&parent) {
+            return Err(STALE);
+        }
+        let packet = Packet {
+            header: Header {
+                branch,
+                parent,
+                action,
+                source,
+            },
+            changes,
+        };
+        self.validate(&packet)?;
+        let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
+        if plain.len() > LIMIT - 1 - NONCE - TAG {
+            return Err("Revision too large");
+        }
+        self.vault.seal(Kind::Revision, &plain)
+    }
+
+    pub fn ingest(
+        &mut self,
+        branch: &str,
+        parent: &str,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
+        let packet = decode(&self.vault, id, sealed)?;
+        if packet.header.branch != branch || packet.header.parent != parent {
+            return Err(INVALID);
+        }
+        if self.entries.contains_key(id) {
+            return Ok(());
+        }
+        self.validate(&packet)?;
+        if self.entries.is_empty() {
+            self.live = branch.into();
+        }
+        let files = packet
+            .changes
+            .0
+            .into_iter()
+            .map(|(k, p)| (k, p.after))
+            .collect();
+        self.entries.insert(
+            id.into(),
+            Entry {
+                header: packet.header,
+                files,
+            },
+        );
+        self.heads.insert(branch.into(), id.into());
+        Ok(())
+    }
+
+    pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {
+        if !self.entries.contains_key(id) {
+            return Err(STALE);
+        }
+        let mut path = Vec::new();
+        for (id, entry) in self.path(id) {
+            if let Some(value) = entry.files.get(key) {
+                if value.is_none() {
+                    break;
+                }
+                path.push(id.to_owned());
+            }
+        }
+        path.reverse();
+        Ok(path)
+    }
+
+    pub fn apply(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        key: &str,
+        before: Option<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.entries.contains_key(id) {
+            return Err(STALE);
+        }
+        let changes = decode(&self.vault, id, sealed)?.changes;
+        let i = changes.index(key).map_err(|_| INVALID)?;
+        changes.0[i].1.apply(before)
+    }
+}
+
+fn decode(vault: &Vault, id: &str, sealed: &[u8]) -> Result<Packet, &'static str> {
+    if sealed.len() > LIMIT {
+        return Err(INVALID);
+    }
+    let plain = vault.open(Kind::Revision, id, sealed)?;
+    let (packet, rest) = postcard::take_from_bytes(&plain).map_err(|_| INVALID)?;
+    if !rest.is_empty() {
+        return Err(INVALID);
+    }
+    Ok(packet)
+}

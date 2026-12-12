@@ -1,0 +1,168 @@
+use weft_revisions::{Action::*, Changes, History, Vault};
+
+fn history() -> History {
+    History::new(Vault::new(&[1; 16], &[2; 32]).unwrap())
+}
+
+fn page(from: Option<&[u8]>, to: Option<&[u8]>) -> Changes {
+    let mut files = Changes::new();
+    files
+        .put("ink".into(), from.map(Vec::from), to.map(Vec::from))
+        .unwrap();
+    files
+}
+
+#[test]
+fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
+    let mut log = history();
+    let live = "01".repeat(16);
+    let draft = "02".repeat(16);
+    let mut disk = Vec::new();
+    let mut save = |log: &mut History, branch: &str, parent: &str, action, source: &str, files| {
+        let bytes = log
+            .prepare(branch.into(), parent.into(), action, source.into(), files)
+            .unwrap();
+        let id = Vault::id(&bytes);
+        log.ingest(branch, parent, &id, &bytes).unwrap();
+        disk.push((branch.to_owned(), parent.to_owned(), id.clone(), bytes));
+        id
+    };
+    let mut initial = page(None, Some(b"x"));
+    initial.put("photo".into(), None, Some(vec![1])).unwrap();
+    let root = save(&mut log, &live, "new", Edit, "", initial);
+    let a = save(
+        &mut log,
+        &draft,
+        &root,
+        Fork,
+        "",
+        page(Some(b"x"), Some(b"xy")),
+    );
+    let mut changed = Changes::new();
+    changed
+        .put("photo".into(), Some(vec![1]), Some(vec![2]))
+        .unwrap();
+    let b = save(&mut log, &live, &root, Edit, "", changed);
+    assert_eq!(log.merge_base(&a).unwrap(), root);
+    let merged = save(
+        &mut log,
+        &live,
+        &b,
+        Merge,
+        &a,
+        page(Some(b"x"), Some(b"xy")),
+    );
+    assert!(log
+        .prepare(
+            "03".repeat(16),
+            root.clone(),
+            Fork,
+            String::new(),
+            Changes::new()
+        )
+        .is_err());
+    assert!(log
+        .prepare(
+            live.clone(),
+            merged.clone(),
+            Restore,
+            root.clone(),
+            page(Some(b"xy"), Some(b"x"))
+        )
+        .is_err());
+    let mut restore = page(Some(b"xy"), Some(b"x"));
+    restore
+        .put("photo".into(), Some(vec![2]), Some(vec![1]))
+        .unwrap();
+    let restored = save(&mut log, &live, &merged, Restore, &root, restore);
+    let next = save(
+        &mut log,
+        &draft,
+        &a,
+        Edit,
+        "",
+        page(Some(b"xy"), Some(b"xyz")),
+    );
+    let mut restarted = history();
+    disk.swap(1, 2); // a previously frozen fork arrived after the live edit
+    for (branch, parent, id, bytes) in &disk {
+        restarted.ingest(branch, parent, id, bytes).unwrap();
+    }
+    let read = |tip: &str, key: &str| {
+        restarted
+            .replay(tip, key)
+            .unwrap()
+            .into_iter()
+            .fold(None, |before, id| {
+                let bytes = &disk.iter().find(|row| row.2 == id).unwrap().3;
+                restarted.apply(&id, bytes, key, before).unwrap()
+            })
+    };
+    assert_eq!(read(&merged, "photo"), Some(vec![2]));
+    assert_eq!(read(&restored, "photo"), Some(vec![1]));
+    assert_eq!(read(&restored, "ink").unwrap(), b"x");
+    assert_eq!(restarted.merge_base(&next).unwrap(), a);
+    assert!(restarted
+        .prepare(live.clone(), restored, Merge, a, Changes::new())
+        .is_err());
+    assert!(restarted
+        .prepare(live, merged, Restore, root, page(Some(b"xy"), Some(b"x")))
+        .is_err());
+}
+
+#[test]
+fn a_small_edit_is_a_delta_bound_to_its_actual_input() {
+    let live = "01".repeat(16);
+    let mut log = history();
+    let ink = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+    let first = log
+        .prepare(
+            live.clone(),
+            "new".into(),
+            Edit,
+            String::new(),
+            page(None, Some(ink)),
+        )
+        .unwrap();
+    let root = Vault::id(&first);
+    let mut changed = ink.to_vec();
+    changed[500] ^= 1;
+    assert!(log.ingest(&"02".repeat(16), "new", &root, &first).is_err());
+    log.ingest(&live, "new", &root, &first).unwrap();
+    let second = log
+        .prepare(
+            live.clone(),
+            root.clone(),
+            Edit,
+            String::new(),
+            page(Some(ink), Some(&changed)),
+        )
+        .unwrap();
+    assert!(second.len() < 512);
+    let id = Vault::id(&second);
+    assert!(history().ingest(&live, &root, &id, &second).is_err());
+    assert!(log.ingest(&live, "new", &id, &second).is_err());
+    log.ingest(&live, &root, &id, &second).unwrap();
+    assert!(log
+        .apply(&id, &second, "ink", Some(changed.clone()))
+        .is_err());
+    assert_eq!(
+        log.apply(&id, &second, "ink", Some(ink.to_vec())).unwrap(),
+        Some(changed.clone())
+    );
+    let erase = log
+        .prepare(
+            live.clone(),
+            id.clone(),
+            Edit,
+            String::new(),
+            page(Some(&changed), None),
+        )
+        .unwrap();
+    let deleted = Vault::id(&erase);
+    log.ingest(&live, &id, &deleted, &erase).unwrap();
+    log.ingest(&live, &root, &id, &second).unwrap();
+    assert_eq!(log.head(&live), Some(deleted.clone()));
+    assert!(log.replay(&deleted, "ink").unwrap().is_empty());
+    assert_eq!(log.replay(&id, "ink").unwrap(), [root, id]);
+}
