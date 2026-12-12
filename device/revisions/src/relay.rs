@@ -266,10 +266,8 @@ impl Relay {
         self.pull(disk).await?;
         let (end, source) = {
             let log = disk.lock().unwrap();
-            (
-                log.ids().len(),
-                log.history().head(&self.writer).ok_or_else(invalid)?,
-            )
+            let end = log.ids().len();
+            (end, log.history().head(&self.writer).ok_or_else(invalid)?)
         };
         while self.sent < end {
             let pending = Storage::Tablet(disk).with(|log| {

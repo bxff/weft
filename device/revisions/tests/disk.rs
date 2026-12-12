@@ -34,7 +34,7 @@ fn offline_undo_follows_the_tablet_save_even_after_a_peer_edits() {
     let fresh = tempfile::tempdir().unwrap();
     let mut other = Journal::open(fresh.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
     assert!(other.append(&second, &packet).is_err());
-    assert!(other.ids().is_empty());
+    assert_eq!(other.ids().len(), 0);
     drop(log);
     fs::write(dir.path().join(".pending-crash"), b"partial").unwrap();
     assert!(open(3).is_err());
@@ -212,7 +212,7 @@ fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
     for id in &ids {
         assert_eq!(Vault::id(&log.packet(id).unwrap()), *id);
     }
-    assert_eq!(log.ids(), ids);
+    assert!(log.ids().eq(&ids));
     drop(log);
     let pack = fs::read_dir(dir.path())
         .unwrap()

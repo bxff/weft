@@ -1,6 +1,7 @@
 //! The order here is capture order on this device. The relay cursor may lag
 //! behind it. Only the authenticated parents determine revision ancestry.
 use super::*;
+use std::collections::HashMap;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -31,8 +32,6 @@ pub struct Journal {
     root: PathBuf,
     lock: File,
     history: History,
-    order: Vec<String>,
-    slots: HashMap<String, usize>,
     packs: HashMap<usize, PathBuf>,
     uncertain: bool,
 }
@@ -49,8 +48,6 @@ impl Journal {
             root,
             lock,
             history: History::new(vault),
-            order: Vec::new(),
-            slots: HashMap::new(),
             packs: HashMap::new(),
             uncertain: false,
         };
@@ -70,7 +67,7 @@ impl Journal {
             let (_, id) = name
                 .split_once('.')
                 .ok_or_else(|| io::Error::other(INVALID))?;
-            let slot = log.order.len();
+            let slot = log.ids().len();
             if let Some(hash) = id.strip_prefix('+') {
                 // '+' sorts before the loose files it replaces.
                 let bytes = read_pack(&path)?;
@@ -88,7 +85,7 @@ impl Journal {
                     log.accept(&key, sealed, false, None)?;
                 }
                 log.packs.insert(slot / GROUP, path);
-            } else if let Some(&old) = log.slots.get(id) {
+            } else if let Some(old) = log.history.entries.get_index_of(id) {
                 // A crash may have left some loose originals beside the pack.
                 if path != log.path(old, id)
                     || !log.packs.contains_key(&(old / GROUP))
@@ -130,8 +127,10 @@ impl Journal {
     pub fn history(&self) -> &History {
         &self.history
     }
-    pub fn ids(&self) -> &[String] {
-        &self.order
+    pub fn ids(
+        &self,
+    ) -> impl ExactSizeIterator<Item = &String> + std::ops::Index<usize, Output = String> {
+        self.history.entries.keys()
     }
 
     pub fn route(&self, id: &str) -> Option<(&str, &str)> {
@@ -142,7 +141,7 @@ impl Journal {
     // Enrollment may pin an older live revision whose exact files were
     // verified on disk. Like an offline fork it can arrive after a newer edit.
     pub fn fork_writer(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
-        if self.history.head(writer).is_some() || self.order.is_empty() {
+        if self.history.head(writer).is_some() || self.history.entries.is_empty() {
             return Ok(());
         }
         let parent = pin
@@ -180,7 +179,7 @@ impl Journal {
     }
 
     fn remove_original(&self, slot: usize) -> io::Result<()> {
-        let id = &self.order[slot];
+        let id = &self.ids()[slot];
         let path = self.path(slot, id);
         if Vault::id(&read_bounded(&path, SMALL)?) != *id {
             return Err(io::Error::other(INVALID));
@@ -191,14 +190,14 @@ impl Journal {
 
     /// Pack complete groups without changing a single encrypted receipt.
     pub fn compact(&mut self) -> io::Result<()> {
-        'groups: for group in 0..self.order.len() / GROUP {
+        'groups: for group in 0..self.history.entries.len() / GROUP {
             if self.packs.contains_key(&group) {
                 continue;
             }
             let start = group * GROUP;
             let mut packets = [const { Vec::new() }; GROUP];
             for (i, packet) in packets.iter_mut().enumerate() {
-                let id = &self.order[start + i];
+                let id = &self.ids()[start + i];
                 let path = self.path(start + i, id);
                 if path.symlink_metadata()?.len() > SMALL as u64 {
                     continue 'groups;
@@ -231,7 +230,11 @@ impl Journal {
     }
 
     pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
-        let slot = *self.slots.get(id).ok_or_else(|| io::Error::other(STALE))?;
+        let slot = self
+            .history
+            .entries
+            .get_index_of(id)
+            .ok_or_else(|| io::Error::other(STALE))?;
         let bytes = if let Some(path) = self.packs.get(&(slot / GROUP)) {
             unpack(&read_pack(path)?)?[slot % GROUP].to_vec()
         } else {
@@ -451,13 +454,11 @@ impl Journal {
             self.packet(id)?;
             return Ok(());
         };
-        let slot = self.order.len();
+        let slot = self.ids().len();
         if write {
             self.persist(&self.path(slot, id), sealed)?;
         }
         self.history.install(id, header, files);
-        self.slots.insert(id.into(), slot);
-        self.order.push(id.into());
         Ok(())
     }
 }

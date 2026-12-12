@@ -1,8 +1,9 @@
 use super::*;
 #[cfg(unix)]
 pub(crate) mod disk;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 const ROOT: &str = "new";
 const STALE: &str = "Revision does not follow this history";
@@ -233,6 +234,7 @@ struct File {
 type Files = BTreeMap<String, File>;
 
 struct Entry {
+    parent: Option<usize>,
     header: Header,
     files: Files,
 }
@@ -256,7 +258,7 @@ struct Branch {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct History {
     vault: Vault,
-    entries: HashMap<String, Entry>,
+    entries: IndexMap<String, Entry>,
     heads: BTreeMap<String, Branch>,
     live: String,
 }
@@ -299,15 +301,23 @@ impl History {
                 kind: header.action,
                 tip: id.into(),
             });
-        self.entries.insert(id.into(), Entry { header, files });
+        // Slots never move. The parent comes from the verified header,
+        // even when this device received other branches in a different order.
+        let parent = self.entries.get_index_of(&header.parent);
+        let entry = Entry {
+            parent,
+            header,
+            files,
+        };
+        self.entries.insert(id.into(), entry);
     }
 
-    fn path<'a>(&'a self, mut id: &'a str) -> impl Iterator<Item = (&'a str, &'a Entry)> {
+    fn path(&self, id: &str) -> impl Iterator<Item = (&str, &Entry)> {
+        let mut slot = self.entries.get_index_of(id);
         std::iter::from_fn(move || {
-            let entry = self.entries.get(id)?;
-            let current = id;
-            id = &entry.header.parent;
-            Some((current, entry))
+            let (id, entry) = self.entries.get_index(slot?)?;
+            slot = entry.parent;
+            Some((id.as_str(), entry))
         })
     }
 
@@ -670,7 +680,7 @@ impl History {
     pub fn new(vault: Vault) -> Self {
         Self {
             vault,
-            entries: HashMap::new(),
+            entries: IndexMap::new(),
             heads: BTreeMap::new(),
             live: String::new(),
         }
@@ -949,19 +959,18 @@ impl History {
             return Err(STALE);
         }
         let mut path = Vec::new();
-        let mut cursor = id;
-        while let Some(entry) = self.entries.get(cursor) {
+        let mut ancestors = self.path(id);
+        while let Some((cursor, entry)) = ancestors.next() {
             if let Some(file) = entry.files.get(key) {
                 if file.value.is_none() {
                     break;
                 }
                 if file.from_source {
-                    cursor = &entry.header.source;
+                    ancestors = self.path(&entry.header.source);
                     continue;
                 }
                 path.push(cursor.to_owned());
             }
-            cursor = &entry.header.parent;
         }
         path.reverse();
         Ok(path)

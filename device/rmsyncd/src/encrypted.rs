@@ -142,12 +142,12 @@ impl Enrollment {
             if journal.read(&tip, "document")?.as_deref() != Some(document.as_bytes()) {
                 return Err(invalid());
             }
-        } else if !journal.ids().is_empty() {
+        } else if journal.ids().len() != 0 {
             return Err(invalid());
         }
-        let mut routes = journal.ids().iter().filter_map(|id| journal.route(id));
+        let routes = || journal.ids().filter_map(|id| journal.route(id));
         if let Some(r) = joining {
-            if let Some((_, pin)) = routes.find(|(b, _)| *b == r.writer) {
+            if let Some((_, pin)) = routes().find(|(b, _)| *b == r.writer) {
                 if Some(pin) != r.from.as_deref() || !journal.history().live_contains(&library, pin)
                 {
                     return Err(invalid());
@@ -155,7 +155,7 @@ impl Enrollment {
             }
         } else {
             // The originating tablet forked before importing any other writers.
-            if let Some((branch, _)) = routes.find(|(b, _)| *b != library) {
+            if let Some((branch, _)) = routes().find(|(b, _)| *b != library) {
                 if relay.as_ref().map(|r| r.writer.as_str()) != Some(branch) {
                     return Err(invalid());
                 }
