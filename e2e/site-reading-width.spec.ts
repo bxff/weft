@@ -100,7 +100,7 @@ test('the self-hosting guide links to published upgrade, backup and tablet instr
         ['manual upgrade', '/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation', 'Upgrade a same-origin Compose installation'],
         ['opt-in automatic updates', '/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates', 'Opt in to compatible self-host updates'],
         ['backups and restore', '/docs/self-hosting-operations#back-up-and-restore-the-relay', 'Back up and restore the relay'],
-        ['Tablet build and install instructions', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
+        ['Build the tablet companion', '/docs/self-hosting#build-the-tablet-companion', 'Build the tablet companion'],
     ] as const
     for (const [label, url, heading] of destinations) {
         await guide.getByRole('link', { name: label, exact: true }).click()
