@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey } from './client'
@@ -806,7 +807,17 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const draft = await a.stage('ab'.repeat(16), root, rename, Action.Fork)
         await a.publish(draft)
         await expect(a.stage(live, root, override, Action.Merge, draft)).rejects.toBe('A merge cannot replace the catalogue')
-        const x = await a.saveText(root, page, before + 'α')
+        const textSession = OfflineSession.fromJournal('test', page, await a.editorPage(page), {
+            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
+        })
+        const typedFirst = textSession.applyStableLocalBatch(stage => stage({
+            type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α' }],
+        }))
+        const next = textSession.apply([], () => expect(textSession.document.rootTextBlock).toBeTruthy())
+        await Promise.all([typedFirst, next, textSession.disposeAndDrainLocalWrites()])
+        const x = textSession.localRevision!
+        expect(a.editorTip()).toBe(x)
+        await expect(textSession.applyStableLocalBatch(() => {})).rejects.toThrow('Page closed')
         const y = await b.saveText(root, page, before + 'β')
         await expect(b.saveText(root, page, 'stale')).rejects.toBeTruthy()
         await a.syncEditor(live)
@@ -832,10 +843,32 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         await expect(a.saveOps(a.editorTip(), page, [{ ...label, shape: { ...shape, props: undefined } }])).rejects.toThrow('Invalid page overlay')
         const otherLabel = { ...label, shape: { ...shape, shapeId: 'shape:other', version: { ts: 1, actor: 'b' } } }
         const second = await b.saveOps(b.editorTip(), page, [otherLabel])
-        const drawn = await a.saveOps(a.editorTip(), page, [label])
+        const journal = await a.editorPage(page)
+        const commit = journal.commit
+        journal.commit = async () => { throw Error('Storage full') }
+        const options = {
+            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
+            imagePublicationScope: () => { throw Error('Unexpected plaintext storage') },
+        }
+        const session = OfflineSession.fromJournal('test', page, journal, options)
+        expect(session.imagePlacementAuthority).toBeNull()
+        const withExtra = { ...label, shape: { ...shape, props: { text: 'I', unused: undefined } } }
+        await expect(session.apply([withExtra])).rejects.toThrow('Storage full')
+        expect(a.editorTip()).toBe(journal.revision)
+        expect(session.pendingCount).toBe(1)
+        journal.commit = commit
+        await session.savePending()
+        await session.reconcile()
+        expect(session.pendingCount).toBe(0)
+        const drawn = a.editorTip()
+        expect(session.document.serialize()).toEqual(await a.read(drawn, page + '/ink'))
+        expect(session.currentOverlay).toStrictEqual((await a.page(drawn, page)).overlay)
         expect(await a.saveOps(drawn, page, [label])).toBe(drawn)
         await expect(a.saveOps(tip, page, [label])).rejects.toThrow()
         const typed = await a.saveText(drawn, page, before + 'γ')
+        await expect(session.apply([label])).rejects.toThrow('Page changed')
+        expect(a.editorTip()).toBe(typed)
+        await session.disposeAndDrainLocalWrites()
         expect(await a.read(typed, page + '/overlay')).toEqual(await a.read(drawn, page + '/overlay'))
         // A second projection of the same shape would leave unowned native ink.
         const collision = new Changes()

@@ -2,7 +2,8 @@
 // owns the credential and supplies authorization separately for each request.
 import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { applyOps, type LocalOp } from '../../packages/sync-engine/src/apply-ops'
+import { applyOps, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
+import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
@@ -540,11 +541,22 @@ export class Notebook {
 
     async saveText(parent: string, page: string, draft: string) {
         checkText(draft)
-        return this.savePage(parent, page, draft)
+        return (await this.savePage(parent, page, draft)).revision
     }
 
     async saveOps(parent: string, page: string, ops: LocalOp[]) {
-        return this.savePage(parent, page, ops)
+        return (await this.savePage(parent, page, ops)).revision
+    }
+
+    async editorPage(page: string): Promise<PageJournal> {
+        const revision = this.editorTip()
+        return {
+            revision, ...await this.page(revision, page), authorUuid: bytesToUuidLE(bytes(this.editorId)),
+            commit: async (parent, ops) => {
+                const view = await this.savePage(parent, page, ops)
+                return { ...view, overlay: view.overlay! }
+            },
+        }
     }
 
     private async savePage(parent: string, page: string, edit: string | LocalOp[]) {
@@ -556,9 +568,10 @@ export class Notebook {
         if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
         const authorUuid = bytesToUuidLE(bytes(this.editorId))
-        let next
+        let next, overlay: OverlayDocument | undefined
+        let imageMoves: ApplyResult['imageMoves']
         if (typeof edit === 'string') {
-            if (!editPageText(doc, doc, edit, authorUuid)) return parent
+            editPageText(doc, doc, edit, authorUuid)
         } else {
             for (const op of edit) {
                 if (op.type === 'insert-image') throw Error('Image placement requires an asset')
@@ -566,24 +579,25 @@ export class Notebook {
                     if (run.text !== undefined) checkText(run.text)
                 }
             }
-            const overlay = parseOverlay(prior)
+            overlay = parseOverlay(prior)
             const original = encode(overlay)
-            applyOps(doc, overlay, edit, { authorUuid })
+            imageMoves = applyOps(doc, overlay, edit, { authorUuid }).imageMoves
             const updated = encode(overlay)
-            if (!sameBytes(original, updated)) {
-                parseOverlay(updated)
-                next = updated
-            }
+            if (!sameBytes(original, updated)) next = updated
+            overlay = parseOverlay(next ?? prior)
         }
         const after = doc.serialize()
         const saved = parseTextPage(after)
         if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
         if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
-        if (!next && sameBytes(before, after)) return parent
-        const changes = new Changes()
-        changes.put(key, before, after)
-        if (next) changes.put(shapes, prior, next)
-        return this.saveEdit(parent, changes)
+        let revision = parent
+        if (next || !sameBytes(before, after)) {
+            const changes = new Changes()
+            changes.put(key, before, after)
+            if (next) changes.put(shapes, prior, next)
+            revision = await this.saveEdit(parent, changes)
+        }
+        return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }
 
     async saveOrder(parent: string, pages: string[]) {
