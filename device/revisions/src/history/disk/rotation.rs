@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::PermissionsExt;
 
 impl Journal {
     pub fn awaiting_key(&self) -> bool {
@@ -19,6 +20,7 @@ impl Journal {
         }
         let dir = tempfile::Builder::new()
             .prefix(".pending-key-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(self.root.parent().ok_or_else(stale)?)?;
         let mut next = Self::open(dir.path(), h.vault.clone())?;
         for (id, entry) in &h.entries {
@@ -120,6 +122,7 @@ fn change_key_during_delivery_or_a_later_offline_capture() -> io::Result<()> {
         let prior = open(folder.path(), &key)?;
         assert!(prior.awaiting_key());
         let (dir, mut next) = prior.stage_key(&live)?.unwrap();
+        assert_eq!(dir.path().metadata()?.mode() & 0o777, 0o700);
         next.receive(&Vault::id(&marker), &marker, &live, &incoming)?;
         next.resume_writer(&prior, &writer)?;
         drop(next);

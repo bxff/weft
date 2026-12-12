@@ -304,7 +304,7 @@ fn check_directory_identity(pinned: &File, named: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
     check_directory_identity(dir, &directory(path)?)
 }
 

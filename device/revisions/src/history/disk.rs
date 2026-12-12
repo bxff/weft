@@ -127,7 +127,7 @@ impl Journal {
         Ok(log)
     }
 
-    fn check_root(&self) -> io::Result<()> {
+    pub fn check_root(&self) -> io::Result<()> {
         let pinned = self.lock.metadata()?;
         let named = self.root.symlink_metadata()?;
         if pinned.dev() != named.dev() || pinned.ino() != named.ino() {

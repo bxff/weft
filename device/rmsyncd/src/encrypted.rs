@@ -141,7 +141,7 @@ pub fn read_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
 }
 
 // Validate a staged profile before stopping either sync service. Upgrades
-// may replace a revoked device token, never the writer or its history.
+// may replace a revoked token or extend the same library’s key history.
 fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
     let (file, bytes) = read_config(Path::new(path))?;
     require_private(&file, "Private notebook configuration required")?;
@@ -174,15 +174,33 @@ fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
     Ok(data)
 }
 
+fn extends_key(new: &str, old: &str) -> bool {
+    new.strip_prefix(old)
+        .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
 pub fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
     match args {
         [flag, staged] if flag == "--check-encrypted-profile" => {
             identity(staged)?;
         }
         [flag, staged, config, previous]
-            if flag == "--check-encrypted-profile"
-                && config == "--cloud-config"
-                && identity(staged)? == identity(previous)? => {}
+            if flag == "--check-encrypted-profile" && config == "--cloud-config" =>
+        {
+            let next = identity(staged)?;
+            let mut prior = identity(previous)?;
+            if let (Some(a), Some(b)) = (
+                next["directory"]["key"].as_str(),
+                prior["directory"]["key"].as_str(),
+            ) {
+                if extends_key(a, b) {
+                    prior["directory"]["key"] = a.into();
+                }
+            }
+            if prior != next {
+                return Err(invalid());
+            }
+        }
         _ => return Err(invalid()),
     }
     Ok(())
@@ -270,13 +288,21 @@ impl Enrollment {
         sync: Option<&relay::Connection>,
         kind: Option<String>,
     ) -> io::Result<Notebook> {
+        let (journal, relay) = self.journal(root, home, sync)?;
+        self.finish(journal, relay, kind)
+    }
+
+    fn journal(
+        &self,
+        root: &Path,
+        home: Home<'_>,
+        sync: Option<&relay::Connection>,
+    ) -> io::Result<(Journal, Option<relay::Relay>)> {
         let (vault, mut relay) = self.connect(sync)?;
-        let Self {
-            document, library, ..
-        } = self;
+        let library = &self.library;
         let nested = matches!(home, Home::Library(_));
         if let Some(r) = relay.as_mut().filter(|_| nested) {
-            r.writer = book_writer(&r.writer, &library);
+            r.writer = book_writer(&r.writer, library);
         }
         let joining = relay.as_mut().filter(|r| r.from.is_some());
         let dir = root.join(match &joining {
@@ -285,7 +311,20 @@ impl Enrollment {
             None => format!("history-{library}"),
         });
         home.prepare(&dir)?;
-        let mut journal = Journal::open(&dir, vault)?;
+        Ok((Journal::open(&dir, vault)?, relay))
+    }
+
+    fn finish(
+        self,
+        mut journal: Journal,
+        mut relay: Option<relay::Relay>,
+        kind: Option<String>,
+    ) -> io::Result<Notebook> {
+        let Self {
+            document, library, ..
+        } = self;
+        let nested = kind.is_some();
+        let joining = relay.as_mut().filter(|r| r.from.is_some());
         if let Some(tip) = journal.history().head(&library) {
             // A partially fetched prefix may predate the registered catalogue.
             // A new writer checks it after bootstrap, before installing files.

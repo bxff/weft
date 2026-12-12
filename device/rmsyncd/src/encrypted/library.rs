@@ -1,6 +1,7 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
 mod discover;
+mod rotation;
 use super::*;
 use crate::server::AppState;
 use weft_revisions::directory::{decode, Book, Entry};
@@ -108,6 +109,7 @@ pub(super) struct Directory {
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
     pending: BTreeMap<String, discover::Pending>,
+    renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
 }
 
@@ -145,6 +147,7 @@ impl Key {
             dirty: false,
             relay,
             opened: BTreeMap::new(),
+            renewing: BTreeMap::new(),
         })
     }
 }
@@ -166,7 +169,7 @@ impl Directory {
             // Resume local writers before the first relay check. A book can
             // keep recording edits even while its first upload is pending.
             let mut poll = true;
-            let mut pull = false;
+            let mut pull = self.journal.lock().unwrap().awaiting_key();
             let mut last_write = std::time::Instant::now();
             loop {
                 if pull {
@@ -199,7 +202,11 @@ impl Directory {
                     tokio::spawn(relay::poll(sync.clone(), registry.clone()));
                     poll = false;
                 }
-                let delay = if pull || self.enrolling() == 0 { 5 } else { 1 };
+                let delay = if pull || self.enrolling() == 0 && self.renewing.is_empty() {
+                    5
+                } else {
+                    1
+                };
                 tokio::select! {
                     _ = signal.wake.notified() => pull = true,
                     _ = signal.received.notified(), if !pull => {},
@@ -272,12 +279,14 @@ impl Directory {
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut books = vec![];
+        let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
         for entry in entries {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
             if meta["deleted"] == true || !visible.contains(parent) {
                 continue;
             }
+            unseen.remove(&entry.document);
             // A local folder move or a failed editor reload must not prevent
             // existing writers from restarting offline. New restores check
             // their actual parent in the native store before publishing.
@@ -305,6 +314,7 @@ impl Directory {
                         }
                         self.opened.insert(entry.document.clone(), open);
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                     Err(e) => eprintln!("Encrypted library pending: {e}"),
                 }
             }
@@ -313,6 +323,11 @@ impl Directory {
             }
             if update && entry.book.is_some() {
                 books.push(entry);
+            }
+        }
+        for doc in unseen {
+            if let Some(job) = self.renewing.remove(&doc) {
+                job.abort();
             }
         }
         tokio::task::block_in_place(|| {
@@ -337,6 +352,14 @@ impl Directory {
         registry: &Registry,
     ) -> io::Result<Option<OpenBook>> {
         let doc = &entry.document;
+        if self.renewing.get(doc).is_some_and(|job| !job.is_finished()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if let Some(job) = self.renewing.remove(doc) {
+            if let Some(change) = job.await?? {
+                tokio::task::block_in_place(|| self.install_key(entry, change))?;
+            }
+        }
         let mut transfer = false;
         if let Some((id, local)) = self.pending.iter_mut().find(|(id, pending)| {
             id.eq_ignore_ascii_case(doc)
@@ -361,14 +384,26 @@ impl Directory {
                     local.target = Some(book.clone());
                     self.dirty = true;
                 }
-                if local.target.as_ref() != Some(book) {
+                let target = local.target.as_mut().ok_or_else(invalid)?;
+                if target.library == book.library
+                    && target.kind == book.kind
+                    && target.revision == book.revision
+                    && extends_key(&book.key, &target.key)
+                {
+                    target.key.clone_from(&book.key);
+                    self.dirty = true;
+                }
+                if target != book {
                     return Err(invalid());
                 }
                 if self.dirty {
                     self.persist_enrollment()?;
                 }
             } else {
-                if local.key != book.key || local.target.is_some() {
+                if local.key != book.key
+                    && (!extends_key(&book.key, &local.key) || local.log.is_some())
+                    || local.target.is_some()
+                {
                     return Err(invalid());
                 }
                 if let Some(log) = &local.log {
@@ -383,13 +418,21 @@ impl Directory {
                 key: book.key.clone(),
                 from: Some(book.revision.clone()),
             };
+            let (journal, relay) = tokio::task::block_in_place(|| {
+                enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
+            })?;
+            if journal.awaiting_key() && journal.history().on_branch(&book.library, &book.revision)
+            {
+                self.renew_key(doc, book.clone(), journal, relay.ok_or_else(invalid)?);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             let mut child = tokio::task::block_in_place(|| {
-                enrollment.open(
-                    &self.path,
-                    Home::Library(&self.home),
-                    Some(sync),
-                    Some(book.kind.clone()),
-                )
+                // A process can stop just after exchanging journals. Make
+                // the name durable before admitting the next offline save.
+                if book.key.contains('.') {
+                    self.home.sync_all()?;
+                }
+                enrollment.finish(journal, relay, Some(book.kind.clone()))
             })?;
             if transfer {
                 let pending = self.pending.get_mut(doc).ok_or_else(invalid)?;
@@ -402,7 +445,7 @@ impl Directory {
                         entry.indexed.as_deref(),
                     )
                     .await?;
-                if fresh {
+                if fresh || pending.prior_join.take().is_some() {
                     // A failed sync can follow a successful rename. Keep both
                     // writers stopped until the same decision is durable.
                     self.dirty = true;

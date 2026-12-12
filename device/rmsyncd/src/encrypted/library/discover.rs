@@ -17,6 +17,9 @@ pub(super) struct Pending {
     pub target: Option<Book>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub joined: Option<String>,
+    // The old journal can still be active after an interrupted exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_join: Option<String>,
     #[serde(skip)]
     pub download: Option<tokio::task::JoinHandle<()>>,
 }
@@ -52,6 +55,7 @@ impl Pending {
             task: None,
             target: None,
             joined: None,
+            prior_join: None,
             download: None,
         })
     }
@@ -262,7 +266,18 @@ impl Directory {
             self.persist_enrollment()?;
         }
         for (doc, pending) in &mut self.pending {
-            if pending.joined.is_some() {
+            // A registered book may still be changing keys. Never start
+            // a second writer with the credentials from its first upload.
+            if pending.joined.is_some()
+                || entries.iter().any(|e| {
+                    e.document == *doc
+                        && e.book.as_ref().is_some_and(|b| {
+                            b.library == pending.library
+                                && b.kind == pending.kind
+                                && (b.key == pending.key || extends_key(&b.key, &pending.key))
+                        })
+                })
+            {
                 continue;
             }
             if pending.log.is_none() {
