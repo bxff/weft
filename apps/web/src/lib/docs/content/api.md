@@ -5,9 +5,9 @@ description: Create notebooks, edit page text, and read native pages over HTTP.
 
 ## Connect
 
-Create a key in [Access](/settings/keys) and copy it before you leave the page.
-Save it as `WEFT_API_KEY` on your machine or server. A key can read and edit your notebooks.
-If you lose it, revoke it in Access and create another.
+Open [Access](/settings/keys). If you see a choice, select **Unencrypted notebooks** for this API.
+Create a key and save it as `WEFT_API_KEY` before you leave the page.
+Anyone with the key can read and edit your notebooks. Revoke it in Access if you lose it.
 
 List your notebooks (use your relay’s URL if you self-host).
 

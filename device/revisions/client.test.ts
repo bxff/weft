@@ -28,7 +28,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const endpoint = 'http://127.0.0.1:' + relay.port
     const credential = newNotebookKey(endpoint)
-    const { key } = relay.store.mintApiKey('user', 'script')
+    const { key } = relay.store.mintApiKey('user', 'script', true)
     const token = async () => key
     const disk = new MemoryStorage()
     const open = () => Notebook.open(credential, token, disk)
@@ -314,7 +314,7 @@ test('the companion captures offline undo and image replacements, then reconcile
         const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
         const endpoint = 'http://127.0.0.1:' + cloud.port
         const token = cloud.store.mintDeviceToken('user', 'tablet', true)
-        const { id, key: script } = cloud.store.mintApiKey('user', 'script')
+        const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
         const puts: string[] = []
         let dropped = false, unexpected = false, withheld = ''
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
@@ -656,17 +656,17 @@ test('the companion captures offline undo and image replacements, then reconcile
             const archive = crypto.randomUUID().replaceAll('-', '')
             const originals = [blank, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
             const snapshots = originals.map(bytes => cloud.store.putSnapshot('user', document, second, bytes))
-            let changeSource = false
-            const importer = await Notebook.open({ key, library, relay: endpoint }, async () => {
+            const old = cloud.store.mintApiKey('user', 'import')
+            const importer = await Notebook.open({ key, library, relay: endpoint }, async () => script, new MemoryStorage())
+            await importer.pull()
+            let changeSource = true
+            const copyHistory = () => importer.stageLegacyHistory(archive, document, second, async () => {
                 if (changeSource && importer.head(archive)) {
                     changeSource = false
                     cloud.store.revertToSnapshot('user', document, second, snapshots[0]!)
                 }
-                return script
-            }, new MemoryStorage())
-            await importer.pull()
-            changeSource = true
-            const copyHistory = () => importer.stageLegacyHistory(archive, document, second)
+                return old.key
+            })
             await expect(copyHistory()).rejects.toThrow('Page history changed during import')
             const partial = importer.head(archive)
             await copyHistory()
@@ -708,7 +708,7 @@ const draw = (doc: RmDocument, x: number) => doc.appendLine({
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
-    const { key } = cloud.store.mintApiKey('user', 'script')
+    const { key } = cloud.store.mintApiKey('user', 'script', true)
     const book = await Notebook.open(credential, async () => key, new MemoryStorage())
     const file = 'page/ink'
     const save = async (branch: string, parent: string, doc: RmDocument, action = Action.Edit, source = '') => {
@@ -806,7 +806,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
     const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
     const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test', true))
     const { key, library, document } = profile.encrypted[0]!
-    const { key: script } = relay.store.mintApiKey('u', 'editor')
+    const { key: script } = relay.store.mintApiKey('u', 'editor', true)
     const token = async () => script
     const tablet = await Notebook.open({ key, library, relay: origin }, token, new MemoryStorage())
     const stop = new AbortController()
@@ -872,7 +872,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
 test('offline text writers keep distinct authors and preserve the native ink', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
-    const { key } = relay.store.mintApiKey('u', 'text')
+    const { key } = relay.store.mintApiKey('u', 'text', true)
     const open = () => Notebook.open(credential, async () => key, new MemoryStorage())
     const a = await open(), b = await open()
     try {

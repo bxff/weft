@@ -233,6 +233,10 @@ function parseTextLineage(encoded: string | null | undefined): RootTextLineage |
   }
 }
 
+function encryptedToken(prefix: "che_" | "chs_") {
+  return prefix + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+}
+
 // Keep the short preview shown in Settings. A downgraded relay compares
 // raw credentials and cannot recognize this pairing as a plaintext client.
 function encryptedVerifier(token: string) {
@@ -7111,7 +7115,7 @@ export class CloudStore {
   }
 
   mintDeviceToken(userId: string, label: string, encrypted = false): string {
-    const token = encrypted ? "che_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex")
+    const token = encrypted ? encryptedToken("che_")
       : "chd_" + crypto.randomUUID().replaceAll("-", "");
     this.db.run(
       "INSERT INTO device_tokens (token, id, user_id, label, created_at) VALUES (?,?,?,?,?)",
@@ -7211,18 +7215,19 @@ export class CloudStore {
 
   // --- API keys: third-party clients acting on a user's notes ---
 
-  mintApiKey(userId: string, label: string): { id: string; key: string } {
+  mintApiKey(userId: string, label: string, encrypted = false): { id: string; key: string } {
     const id = crypto.randomUUID();
-    const key = `chk_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
+    const key = encrypted ? encryptedToken("chs_") : `chk_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
     this.db.run(
       "INSERT INTO api_keys (id, key, user_id, label, created_at) VALUES (?,?,?,?,?)",
-      [id, key, userId, label, Date.now()],
+      [id, encrypted ? encryptedVerifier(key) : key, userId, label, Date.now()],
     );
     return { id, key };
   }
 
-  userForApiKey(key: string): string | null {
-    if (!key.startsWith("chk_")) return null;
+  userForApiKey(key: string, encrypted = false): string | null {
+    if (!key.startsWith(encrypted ? "chs_" : "chk_")) return null;
+    if (encrypted) key = encryptedVerifier(key);
     const row = this.db
       .query("SELECT user_id FROM api_keys WHERE key=?")
       .get(key) as { user_id: string } | null;
@@ -7240,9 +7245,7 @@ export class CloudStore {
     return this.accessList(user, "api_keys");
   }
 
-  /** Revoke an API key by id. Returns the deleted RAW key (so the caller can
-   *  close any live WebSocket still authenticated with it, #65), or null if no
-   *  such key belonged to this user. */
+  /** Only ordinary keys can own sockets. */
   revokeApiKey(userId: string, id: string): string | null {
     const row = this.db
       .query("SELECT key FROM api_keys WHERE id=? AND user_id=?")

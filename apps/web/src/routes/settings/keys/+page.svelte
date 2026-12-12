@@ -13,7 +13,8 @@
     let devices = $state<AccessEntry[]>([])
     let keys = $state<AccessEntry[]>([])
 
-    let encryptedSync = $state(false)
+    let encryptedSync = $state<boolean>()
+    let keyScope = $state('encrypted')
     let newLabel = $state('')
     let creating = $state(false)
     let fresh = $state<{ id: string; key: string } | null>(null)
@@ -32,7 +33,9 @@
             newLabel = ''
             devices = []
             keys = []
-            encryptedSync = creating = loading = false
+            encryptedSync = undefined
+            keyScope = 'encrypted'
+            creating = loading = false
             if (access) void refresh()
         }
         void getAuthToken().catch(() => null).then(() => {
@@ -50,7 +53,8 @@
             if (!session.current()) return
             devices = tablets.devices
             keys = response.keys
-            encryptedSync = response.encryptedSync === true
+            // A relay downgrade must never redirect a pending key request to the ordinary API.
+            encryptedSync ||= response.encryptedSync === true
             error = null
         } catch (e) {
             if (session.current()) error = String(e instanceof Error ? e.message : e)
@@ -59,10 +63,10 @@
 
     async function create() {
         const session = access
-        if (!session || !newLabel.trim()) return
+        if (!session || encryptedSync === undefined || !newLabel.trim()) return
         creating = true
         try {
-            const result = await session.create(newLabel.trim())
+            const result = await session.create(newLabel.trim(), encryptedSync && keyScope === 'encrypted')
             if (!session.current()) return
             fresh = result
             copiedId = null
@@ -118,7 +122,7 @@
         <div class="min-w-0">
             <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
             <div class="mt-0.5 text-[11.5px]" style="color: var(--gray-7)">
-                {kind === 'device' ? 'device' : 'api key'} · <code>{preview}</code> · {fmtUsed(used)}
+                {kind === 'device' ? 'device' : preview.startsWith('chs_') ? 'encrypted API key' : 'API key'} · <code>{preview}</code> · {fmtUsed(used)}
             </div>
         </div>
         <div class="flex shrink-0 items-center gap-4 text-[11px] uppercase tracking-wider">
@@ -154,7 +158,7 @@
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
-            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex gap-3">
+            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex flex-wrap items-center gap-3">
                 <input
                     bind:value={newLabel}
                     placeholder="New API key name (e.g. my-app)"
@@ -162,7 +166,13 @@
                     class="w-72 border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
                 />
-                <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={creating || !newLabel.trim()} data-testid="key-create">
+                {#if encryptedSync}
+                    <select aria-label="API key access" bind:value={keyScope} disabled={creating} class="text-sm text-gray-b">
+                        <option value="encrypted">Encrypted notebooks</option>
+                        <option value="ordinary">Unencrypted notebooks</option>
+                    </select>
+                {/if}
+                <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={encryptedSync === undefined || creating || !newLabel.trim()} data-testid="key-create">
                     {creating ? 'Creating…' : 'Create API key →'}
                 </button>
             </form>

@@ -25,6 +25,7 @@ import {
   type StoredFailureReport,
 } from "./store";
 import {
+  apiKeyOf,
   authenticate,
   isRecentClerkSession,
   selfHostEnabled,
@@ -430,16 +431,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     for (const source of sourceStreams.get(user) ?? []) source.destroy();
     syncHeartbeats.delete(user);
     for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
-  };
-
-  // The API key on a request, mirroring authenticate(): x-api-key header or a
-  // `Bearer chk_...`. Tags an api-key WS so revoke can find it.
-  const apiKeyOf = (req: Request): string | null => {
-    const headerKey = req.headers.get("x-api-key");
-    if (headerKey) return headerKey;
-    const authz = req.headers.get("authorization");
-    const bearer = authz?.startsWith("Bearer ") ? authz.slice(7) : null;
-    return bearer?.startsWith("chk_") ? bearer : null;
   };
 
   const json = (
@@ -1051,7 +1042,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (bytes.length < 41 || bytes[0] !== 1 || hash(bytes) !== id) {
           return json({ error: "Invalid encrypted revision" }, 400);
         }
-        if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
+        if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
             (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user)) {
           return json({ error: "unauthorized" }, 401);
         }
@@ -1323,7 +1314,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       // API keys: third-party clients act on THIS user's notes. Key
       // management requires a session/SSO login — an API key cannot
       // mint or list keys (containment).
-      if (path === "/api/keys") {
+      const encryptedKey = encrypted && path === "/api/keys/encrypted" && req.method === "POST";
+      if (path === "/api/keys" || encryptedKey) {
         if (auth.via === "apikey" || auth.via === "device") {
           return json({ error: "key management requires sign-in" }, 403);
         }
@@ -1334,7 +1326,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             label?: string;
           };
           if (witnessedAccountClosed(user)) return accountClosed();
-          const { id, key } = store.mintApiKey(user, body.label ?? "api key");
+          const { id, key } = store.mintApiKey(user, body.label ?? "api key", encryptedKey);
           // the secret is returned ONCE, on creation
           return json({ id, key }, 200, { "cache-control": "no-store" });
         }

@@ -30,6 +30,10 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     const pair = () => server.fetch(new Request("http://localhost/api/pair/encrypted", {
       method: "POST", headers: { authorization: "Bearer dev:owner" },
     }));
+    const issue = () => server.fetch(new Request("http://localhost/api/keys/encrypted", {
+      method: "POST", headers: { authorization: "Bearer dev:owner" },
+    }));
+    expect((await issue()).status).toBe(404);
     expect((await pair()).status).toBe(404);
     expect((await request()).status).toBe(404);
     server.stop();
@@ -40,6 +44,13 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
       headers: { "x-device-token": credential },
     }));
     const feed = "/api/encrypted/" + library;
+    const script = await (await issue()).json() as { id: string; key: string };
+    const api = (path: string, credential = script.key) => server.fetch(new Request("http://localhost" + path, {
+      headers: { "x-api-key": credential },
+    }));
+    expect((await api(feed, key)).status).toBe(401);
+    expect((await api("/api/documents")).status).toBe(401);
+    expect((await api("/ws")).status).toBe(401);
     for (const path of ["/api/documents", "/api/keys", "/ws"]) expect((await tablet(path)).status).toBe(401);
     expect((await tablet(feed)).status).toBe(200);
     expect(server.store.tabletSetupState("owner")).toBe("not-started");
@@ -75,6 +86,9 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     server.stop();
     server = startCloud({ port: 0, db, encryptedSync: true });
     expect((await tablet(feed)).status).toBe(200);
+    expect((await api(feed)).status).toBe(200);
+    expect(server.store.revokeApiKey("owner", script.id)).not.toBe(script.key);
+    expect((await api(feed)).status).toBe(401);
     const device = server.store.listDeviceTokens("owner").find(d => d.preview.startsWith("che_"))!;
     expect(device.preview).toBe(token.slice(0, 12) + "…" + token.slice(-4));
     const revoked = await server.fetch(new Request("http://localhost/api/devices/" + device.id, {

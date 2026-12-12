@@ -108,7 +108,11 @@ For a continuously available development session, use the tablet's Auto sleep se
 
 ## Notebook fixtures and PDF comparison
 
-The separate `weft-notebook` command uses the Weft v6 codec and HTTP API. It uses `https://api.weft.page` by default. Set `WEFT_URL` to your relay's origin if you self-host. Create an API key under Weft's Settings → Devices & API keys and pass it as `WEFT_API_KEY` for listing, creating, reading, and editing notebooks. `import-rm` uses Weft's sign-in session token (`WEFT_SESSION_TOKEN`) for its existing atomic import endpoint. A stable request ID lets the same import be retried without a second notebook. `make-rm` runs offline. Use credentials for the Weft account your tablet already syncs with. The tablet control commands use SSH keys independently of these account credentials.
+Use `weft-notebook` to create and edit test notebooks over HTTP. It connects to `https://api.weft.page` unless you set `WEFT_URL` to your own relay.
+
+On the account paired with your tablet, open **Settings → Access**. If asked, select **Unencrypted notebooks**. Create an API key and save it as `WEFT_API_KEY`. Tablet controls use SSH separately.
+
+`make-rm` runs offline. For `import-rm`, set `WEFT_SESSION_TOKEN` to your Weft session token. Reuse the same request ID on retry to avoid creating a second notebook.
 
 ```sh
 bun build --compile notebook.ts --outfile dist/weft-notebook

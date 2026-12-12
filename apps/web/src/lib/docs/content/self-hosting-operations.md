@@ -147,7 +147,7 @@ The tablet’s Duplicate action creates a new notebook ID. Use **Recover shapes*
 
 Both notebooks must have 1–32 blank-template pages with unique byte-for-byte matches and complete source checkpoints. The limit is 16 MiB per notebook. This procedure excludes pages with images or assets and destinations that already have browser state. For restoring an original into an empty account, use `weft restore-notebook` with its original notebook ID.
 
-For the CLI, set `WEFT_RESTORE_API_KEY` to an account API key and preview the mapping by ID.
+For the CLI, set `WEFT_RESTORE_API_KEY` to a key for the [HTTP API](/docs/api#connect) and preview the mapping by ID.
 
 ```sh
 weft restore-duplicate --cloud "$CLOUD" --source "$SOURCE_UUID" --target "$DUPLICATE_UUID" --dry-run
