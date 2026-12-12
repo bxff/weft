@@ -80,7 +80,7 @@ impl Notebook {
             let stage = tempfile::Builder::new()
                 .prefix(".weft-enroll-")
                 .tempdir_in(root)?;
-            install_new_file(&stage.path().join(&marker), pin.as_bytes(), || Ok(()))?;
+            install_new_file(&stage.path().join(&marker), pin.as_bytes(), 0o666, || Ok(()))?;
             rename_new(
                 &File::open(root)?,
                 stage.path().file_name().unwrap(),
@@ -100,7 +100,7 @@ impl Notebook {
                 return Err(invalid());
             }
             if absent(path)? {
-                install_new_file(path, &read(key)?, || {
+                install_new_file(path, &read(key)?, 0o666, || {
                     if !absent(&meta)? {
                         return Err(invalid());
                     }
@@ -115,7 +115,7 @@ impl Notebook {
         sync_directory(root)?;
         // Xochitl discovers a new document through its metadata. Publish it
         // last, after checking the entire tree, including a resumed install.
-        store.publish_document_metadata(doc, parent, &metadata, || {
+        store.publish_document_metadata(doc, parent, &metadata, 0o666, || {
             owned(&folder, &marker, pin)?;
             let files = backing_files(root, doc)?;
             if files.len() != targets.len() {

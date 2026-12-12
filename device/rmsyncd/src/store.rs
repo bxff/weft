@@ -801,7 +801,7 @@ impl Store {
         if atomic_write(&content_path, content.to_string().as_bytes()).is_err() {
             return false;
         }
-        self.publish_document_metadata(doc, parent, metadata.to_string().as_bytes(), || Ok(())).is_ok()
+        self.publish_document_metadata(doc, parent, metadata.to_string().as_bytes(), 0o666, || Ok(())).is_ok()
     }
 
     /// Make one complete native catalogue. Page position keys are shared by PDF
@@ -963,7 +963,7 @@ impl Store {
             return false;
         };
         self.record_document_reload(doc, false).is_ok()
-            && self.publish_document_metadata(doc, parent, meta_json.as_bytes(), || {
+            && self.publish_document_metadata(doc, parent, meta_json.as_bytes(), 0o666, || {
                 for path in [
                     self.xochitl_dir.join(doc),
                     self.xochitl_dir.join(format!("{doc}.content")),
@@ -988,13 +988,14 @@ impl Store {
         doc: &str,
         parent: &str,
         bytes: &[u8],
+        mode: u32,
         check: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if !safe_id(doc) {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe document ID"));
         }
         let path = self.xochitl_dir.join(format!("{doc}.metadata"));
-        install_new_file(&path, bytes, || {
+        install_new_file(&path, bytes, mode, || {
             check()?;
             if !self.can_apply_parent(doc, parent) {
                 return Err(std::io::Error::new(
@@ -1750,10 +1751,10 @@ pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result
     atomic_write_checked(path, bytes, true, |_| Ok(()))
 }
 
-pub(crate) fn install_new_file(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn install_new_file(path: &Path, bytes: &[u8], mode: u32, check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     let directory = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
     let mut staged = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o666))
+        .permissions(std::fs::Permissions::from_mode(mode))
         .tempfile_in(directory)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
@@ -2107,14 +2108,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
 
         let store = Store::new(directory.path().into());
-        let error = store.publish_document_metadata("document", "", b"new", || Ok(()))
+        let error = store.publish_document_metadata("document", "", b"new", 0o666, || Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "newer native write");
 
         assert!(store.create_folder("folder", "Folder", ""));
         let folder = directory.path().join("folder.metadata");
-        let error = store.publish_document_metadata("child", "folder", b"new", || {
+        let error = store.publish_document_metadata("child", "folder", b"new", 0o666, || {
             std::fs::remove_file(&folder)
         }).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);

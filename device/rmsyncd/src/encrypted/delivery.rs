@@ -289,7 +289,7 @@ impl Notebook {
                     .read(&delivery.source, c.key)?
                     .ok_or_else(invalid)?;
                 if matches!(c.target_file, Target::Ink(_)) && c.prior.is_none() {
-                    install_new_file(&c.path, &bytes, verify)?;
+                    install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
                     store.write_asset_if(doc, page, file, &bytes, true, || verify().is_ok())?;
                 } else {

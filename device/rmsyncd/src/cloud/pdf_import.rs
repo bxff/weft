@@ -2,7 +2,7 @@
 //! The ordinary page sync owns the native ink under the document directory.
 use super::{CloudConfig, MAX_SOURCE_BYTES};
 use crate::recovery::is_digest;
-use crate::store::{sync_directory, Orientation, PageEntry, PdfCatalogue, Store, ZoomInfo};
+use crate::store::{install_new_file, sync_directory, Orientation, PageEntry, PdfCatalogue, Store, ZoomInfo};
 use crate::watch::is_uuid;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -140,8 +140,7 @@ pub(super) async fn materialize(
         return Ok(false);
     }
     if !owned {
-        install_new(&directory, &provenance, pdf.imported_pdf_sha256.as_bytes(), || Ok(()))?;
-        sync_directory(&directory)?;
+        install_new_file(&provenance, pdf.imported_pdf_sha256.as_bytes(), 0o600, || Ok(()))?;
         sync_directory(root)?;
     }
     content["sizeInBytes"] = size.to_string().into();
@@ -152,20 +151,10 @@ pub(super) async fn materialize(
         // the current reviewed catalogue rather than stranding a partial PDF.
         crate::store::atomic_write_durable(&content_path, &catalogue)?;
     } else {
-        install_new(root, &content_path, &catalogue, || Ok(()))?;
+        install_new_file(&content_path, &catalogue, 0o600, || Ok(()))?;
     }
-    // Persist both backing files and the page directory before exposing the
-    // metadata filename watched by xochitl. A retry either verifies or creates.
-    sync_directory(root)?;
     store.record_document_reload(id, false)?;
-    install_new(root, &metadata_path, &serde_json::to_vec(&metadata)?, || {
-        if store.can_apply_parent(id, &pdf.parent) {
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::WouldBlock, "native PDF destination is unavailable"))
-        }
-    })?;
-    sync_directory(root)?;
+    store.publish_document_metadata(id, &pdf.parent, &serde_json::to_vec(&metadata)?, 0o600, || Ok(()))?;
     Ok(true)
 }
 
@@ -187,20 +176,6 @@ fn open_regular(path: &Path) -> io::Result<File> {
         return Err(io::Error::other("expected a regular file"));
     }
     Ok(file)
-}
-
-fn install_new(
-    directory: &Path,
-    path: &Path,
-    bytes: &[u8],
-    check: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    check()?;
-    staged.persist_noclobber(path).map_err(|e| e.error)?;
-    Ok(())
 }
 
 async fn download(
@@ -326,6 +301,10 @@ mod tests {
         assert!(materialize(&store, &client, &config, &doc, 17)
             .await
             .unwrap());
+        use std::os::unix::fs::PermissionsExt;
+        for file in [&content, &meta, &dir.path().join(DOC).join(".weft-imported-pdf")] {
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(fs::read(source).unwrap(), SOURCE);
         assert_eq!(
             fs::read(store.page_path(DOC, PAGE)).unwrap(),
