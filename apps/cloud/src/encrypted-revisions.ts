@@ -65,6 +65,47 @@ export class EncryptedRevisions {
     if (only) throw new Error("Missing encrypted revisions");
   }
 
+  // A valid SQLite file can still have a damaged packet or a missing branch.
+  // Keep one tip per writer while checking a snapshot. Only a client with
+  // the notebook key can check the encrypted contents and merge inputs.
+  static backupDigest(db: Database) {
+    const log = EncryptedRevisions.open(db, false, true);
+    if (!log) return;
+    const digest = new Bun.CryptoHasher("sha256");
+    const tips = new Map<string, string>();
+    const key = (value: Identifier) => log.binary ? value instanceof Uint8Array : typeof value === "string";
+    let owner: string | undefined, scope: string | undefined, last = 0;
+    for (const row of db.query<Stored<Identifier> & { user_id: string; seq: number }, []>(
+      "SELECT * FROM encrypted_revisions ORDER BY user_id, library, seq",
+    ).iterate()) {
+      const { user_id: user, seq } = row;
+      // SQLite compares TEXT and BLOB differently even for equivalent IDs.
+      if (typeof user !== "string" || !key(row.library) || !key(row.branch) || !key(row.id) ||
+          (row.parent !== "new" && !key(row.parent)) || !(row.bytes instanceof Uint8Array)) {
+        throw new Error("Invalid encrypted revision storage");
+      }
+      const { library, branch, parent, id, bytes } = unpack(row);
+      if (user !== owner || library !== scope) {
+        owner = user;
+        scope = library;
+        last = 0;
+        tips.clear();
+      }
+      const head = tips.get(branch);
+      const follows = head ? parent === head : seq === 1 ? parent === "new" :
+        (log.position(user, row.library, parent)?.seq ?? Infinity) < seq;
+      if (!follows || seq !== last + 1 || !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
+          (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent)) ||
+          bytes.length < 41 || bytes.length > 32 * 1024 * 1024 || bytes[0] !== 1) {
+        throw new Error("Invalid encrypted revision history");
+      }
+      last = seq;
+      tips.set(branch, id);
+      digest.update(JSON.stringify([user, library, seq, branch, parent, id]));
+    }
+    return { checksum: digest.digest("hex"), required: log.binary };
+  }
+
   private position(user: string, library: Identifier, id: string) {
     return this.db.query<{ seq: number; branch: Identifier }, Identifier[]>(
       "SELECT seq, branch FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",

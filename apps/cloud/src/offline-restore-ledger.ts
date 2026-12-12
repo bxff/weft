@@ -1,7 +1,8 @@
 /** External intent mirror and offline replay for hosted account deletion. */
 import { Database } from "bun:sqlite";
-import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { EncryptedRevisions } from "./encrypted-revisions";
 import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
 import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 import { RETENTION_CAPSULE_STORAGE_KEY } from "./retention-capsule";
@@ -256,6 +257,13 @@ export function restoreWithLedger(options: {
       if ((archiveDeployment !== deployment && !(adoption && archiveDeployment === undefined)) ||
           (archiveWitness !== options.witness?.binding && !adoption)) {
         throw new Error("Wrong archive identity or deletion witness");
+      }
+      // Earlier previews lack the summary. Check each packet in either case.
+      const digest = EncryptedRevisions.backupDigest(db);
+      const summary = join(archive, "encrypted.sha256");
+      const stat = lstatSync(summary, { throwIfNoEntry: false });
+      if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest?.checksum : digest?.required) {
+        throw new Error("Encrypted history differs from the backup");
       }
       const intents = options.witness
         ? reconcileWitness(ledgerPath, deployment, minimumGeneration, options.witness)

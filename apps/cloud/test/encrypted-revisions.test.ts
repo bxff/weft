@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { EncryptedRevisions } from "../src/encrypted-revisions";
+import { CloudStore } from "../src/store";
+import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,8 +27,52 @@ test("a preview relay can continue a branch written with text IDs", () => {
     expect(log.append("u", next, () => null)).toEqual({ id: next.id, head: next.id });
     expect(log.since("u", library, [id])).toEqual([{ id: next.id, branch: main, parent: id }]);
     expect([...log.export("u")].map(row => row.id)).toEqual([id, next.id]);
+    expect(EncryptedRevisions.backupDigest(db)?.required).toBe(false);
+    db.run("UPDATE encrypted_revisions SET library=?", [Buffer.from(library, "hex")]);
+    expect(() => EncryptedRevisions.backupDigest(db)).toThrow("Invalid encrypted revision storage");
   } finally {
     db.close();
+  }
+});
+
+test("compacted backups preserve forks, check the last packet and replay deletions", () => {
+  const dir = mkdtempSync(join(tmpdir(), "weft-history-"));
+  const store = new CloudStore(join(dir, "live.db"), { encrypted: "only" });
+  try {
+    const ledger = join(dir, "ledger"), deployment = crypto.randomUUID();
+    provisionLedger(ledger, deployment);
+    store["db"].run("INSERT INTO config VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
+    const log = store.encrypted!;
+    const a = digest(packet(1)), b = digest(packet(2)), c = digest(packet(3));
+    for (const user of ["owner", "retired"]) {
+      for (const [n, parent, branch] of [[1, "new", main], [2, a, main], [3, a, draft]] as const) {
+        const bytes = packet(n), id = digest(bytes);
+        expect(log.append(user, { library, branch, parent, id, bytes }, () => null)).toEqual({ id, head: id });
+      }
+    }
+    const archive = store.backup(join(dir, "backups"));
+    const finalDir = join(dir, "restored"), minimumGeneration = recordDeletion(ledger, deployment, "retired");
+    const restore = () => restoreWithLedger({ archive, finalDir, ledger, deployment, minimumGeneration });
+    const db = new Database(join(archive, "weft.db"));
+    try {
+      db.run("UPDATE encrypted_revisions SET bytes=? WHERE seq=3", [packet(4)]);
+      expect(restore).toThrow("integrity check");
+      db.run("UPDATE encrypted_revisions SET bytes=?,parent='new' WHERE seq=3", [packet(3)]);
+      expect(restore).toThrow("Invalid encrypted revision history");
+      db.run("DELETE FROM encrypted_revisions WHERE seq=3");
+      expect(restore).toThrow("differs from the backup");
+    } finally { db.close(); }
+    rmSync(join(archive, "encrypted.sha256"));
+    expect(restore).toThrow("differs from the backup");
+    const good = store.backup(join(dir, "backups"));
+    const restored = new CloudStore(restoreWithLedger({ archive: good, finalDir, ledger, deployment, minimumGeneration }));
+    try {
+      expect([...restored.encrypted!.export("owner")].map(row => row.id)).toEqual([a, b, c]);
+      expect([...restored.encrypted!.export("retired")]).toEqual([]);
+    } finally { restored.close(); }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

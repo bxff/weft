@@ -14,8 +14,10 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { EncryptedRevisions } from "./encrypted-revisions";
 import { requireStorageHeadroom } from "./storage-headroom";
 
 function syncPath(path: string): void {
@@ -102,6 +104,12 @@ export function publishBackup(db: Database, filesDir: string, destDir: string, c
     const snapshots = join(files, "snapshots");
     const capsules = join(files, "capsules");
     try {
+      const digest = EncryptedRevisions.backupDigest(capture);
+      if (digest) {
+        const path = join(staging, "encrypted.sha256");
+        writeFileSync(path, digest.checksum, { flag: "wx", mode: 0o600 });
+        syncPath(path);
+      }
       mkdirSync(snapshots, { recursive: true });
       // A captured deletion queue can still name a capsule whose key was
       // removed. Replay needs the empty directory to confirm its absence.
