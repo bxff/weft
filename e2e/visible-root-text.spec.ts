@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
 import type { StudioController } from '../apps/web/src/lib/tldraw/controller'
 import type { DeviceTextShape } from '../apps/web/src/lib/tldraw/DeviceTextShapeUtil'
-import { useCloudMode } from './cloud-mode'
+import { pauseEditorClock, useCloudMode } from './cloud-mode'
 import { devicePut, deviceToken } from './device-blob'
 
 useCloudMode()
@@ -31,8 +31,7 @@ test('fast toolbar typing edits the displayed native text record at the caret', 
     await expect(page.getByTestId('sync-status')).toHaveText('synced')
     const column = page.locator('.tl-shape[data-shape-type="device-text"]')
     await expect(column.locator('svg')).toContainText('Visible')
-    await page.clock.install()
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 100)))
+    await pauseEditorClock(page)
     await page.getByTestId('tools.device-text').evaluate((button) => (button as HTMLElement).click())
     const input = column.locator('.ProseMirror')
     await expect(input).toBeFocused()
@@ -91,8 +90,7 @@ test('native text entry respects the SDK caret and select-all hints', async ({ p
     await page.keyboard.press('Escape')
     await expect(column.locator('svg')).toContainText('Visible')
 
-    await page.clock.install()
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 100)))
+    await pauseEditorClock(page)
     for (const hint of ['place-caret', 'select-all-text'] as const) {
         await page.evaluate(({ hint, point }) => {
             const editor = (window as Window & { __weftEditor: Editor }).__weftEditor

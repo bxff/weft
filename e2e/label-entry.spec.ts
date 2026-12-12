@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Editor, TLShapeId } from 'tldraw'
-import { useCloudMode } from './cloud-mode'
+import { pauseEditorClock, useCloudMode } from './cloud-mode'
 
 useCloudMode()
 
@@ -134,8 +134,7 @@ test('single-click caret placement and double-click word selection work inside a
 test('the deferred editor autofocus does not move a caret after the first key', async ({ page }) => {
     await openPage(page)
     const canvas = (await page.locator('.tl-canvas').boundingBox())!
-    await page.clock.install()
-    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 100)))
+    await pauseEditorClock(page)
     await page.keyboard.press('t')
     await page.mouse.click(canvas.x + canvas.width / 2, canvas.y + 240)
     await page.keyboard.type('a')

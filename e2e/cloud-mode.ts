@@ -5,10 +5,17 @@
  * from scripts/e2e-serve.ts (the Playwright webServer); the bearer is scoped
  * per-spec (test.use) so cloud.spec / clerk.spec are untouched.
  */
-import { test } from '@playwright/test'
+import { test, type Page } from '@playwright/test'
 
 export const E2E_USER = 'e2e'
 export const CLOUD_ORIGIN = 'http://localhost:9100'
+
+// Give the browser a minute of clock time to process the pause on a busy runner.
+export async function pauseEditorClock(page: Page) {
+    const now = Date.now()
+    await page.clock.install({ time: now - 60_000 })
+    await page.clock.pauseAt(now)
+}
 
 /**
  * Flip the SPA into cloud mode signed in as the dev user. Op-mode (the
