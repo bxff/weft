@@ -5,6 +5,16 @@ import { withFullDurability } from "./sqlite-durability";
 // room for every reader to submit a complete set of tips in one request.
 export const FRONTIER_BYTES = 1024 * 1024;
 const MAX_BRANCHES = Math.floor((FRONTIER_BYTES - 1) / 67);
+export const validTips = (tips: unknown): tips is string[] => Array.isArray(tips) &&
+  tips.length <= MAX_BRANCHES && tips.every(tip => typeof tip === "string" && /^[a-f0-9]{64}$/.test(tip));
+
+export function validEnvelope(bytes: Uint8Array) {
+  return bytes[0] === 1 ? bytes.length >= 41 : bytes[0] === 2 && bytes.length >= 57;
+}
+
+// v1 has no key ID. Each v2 packet authenticates the same 16-byte ID
+// until the next rotation. The relay only compares the headers.
+const generation = (bytes: Uint8Array) => bytes[0] === 1 ? "01" : hex(bytes.subarray(0, 17));
 
 type Admission = (growth: number) => Response | null;
 type Identifier = string | Uint8Array;
@@ -25,7 +35,7 @@ export class EncryptedRevisions {
     return this.binary && id !== "new" ? Buffer.from(id, "hex") : id;
   }
 
-  static open(db: Database, mode: boolean | "only", allowOnly: boolean) {
+  static open(db: Database, mode: boolean | "only", allowOnly: boolean, readOnly = false) {
     // Encrypted devices never publish a plaintext inventory. Its revision is
     // immutable. Older relays cannot migrate this generated column to a writable one.
     const only = !!db.query("SELECT 1 FROM pragma_table_xinfo('device_tokens') WHERE name='inventory_revision' AND hidden=2").get();
@@ -33,8 +43,8 @@ export class EncryptedRevisions {
     if (mode === "only" && !db.query("SELECT 1 FROM pragma_database_list WHERE name='main' AND file<>''").get()) {
       throw new Error("Encrypted-only sync requires a persistent database");
     }
-    if (mode && !only) withFullDurability(db, () => db.transaction(() => {
-      if (mode === "only") {
+    if (!readOnly && (mode || only)) withFullDurability(db, () => db.transaction(() => {
+      if (mode === "only" && !only) {
         if (db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get()) throw new Error("Encrypted-only sync requires a new database");
         db.exec(`CREATE TABLE device_tokens (
           token TEXT PRIMARY KEY CHECK(token GLOB 'che_*'), id TEXT NOT NULL UNIQUE,
@@ -44,7 +54,7 @@ export class EncryptedRevisions {
       }
       // Keep the packet in a table leaf. A WITHOUT ROWID index spills even
       // small pen edits to individual overflow pages on a 4 KiB database.
-      db.exec(`
+      if (!only) db.exec(`
         CREATE TABLE IF NOT EXISTS encrypted_revisions (
           user_id TEXT NOT NULL, library BLOB NOT NULL CHECK(typeof(library)='blob' AND length(library)=16),
           seq INTEGER NOT NULL,
@@ -54,6 +64,22 @@ export class EncryptedRevisions {
           PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id)
         );
         CREATE INDEX IF NOT EXISTS encrypted_heads ON encrypted_revisions(user_id, library, branch, seq);
+      `);
+      // Only a key change needs an index entry. Reading even the prefix of
+      // the previous packet can load a whole PDF chunk on a cold cache.
+      if (!db.query("SELECT 1 FROM pragma_table_info('encrypted_revisions') WHERE name='rotation'").get()) {
+        if (only && !db.query("SELECT 1 FROM sqlite_master WHERE name='encrypted_revisions'").get()) {
+          throw new Error("Missing encrypted revisions");
+        }
+        db.exec("ALTER TABLE encrypted_revisions ADD COLUMN rotation BLOB");
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS encrypted_rotations ON encrypted_revisions(user_id,library,seq DESC,rotation)
+          WHERE rotation IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS encrypted_key_floor BEFORE INSERT ON encrypted_revisions
+          WHEN substr(NEW.bytes,1,1)=x'01' AND EXISTS(SELECT 1 FROM encrypted_revisions
+            WHERE user_id=NEW.user_id AND library=NEW.library AND rotation IS NOT NULL)
+          BEGIN SELECT RAISE(ABORT, 'Update the encrypted relay'); END;
       `);
     }).immediate());
     const column = db.query<{ type: string }, []>(
@@ -70,13 +96,15 @@ export class EncryptedRevisions {
   // Keep one tip per writer while checking a snapshot. Only a client with
   // the notebook key can check the encrypted contents and merge inputs.
   static backupDigest(db: Database) {
-    const log = EncryptedRevisions.open(db, false, true);
+    const log = EncryptedRevisions.open(db, false, true, true);
     if (!log) return;
     const digest = new Bun.CryptoHasher("sha256");
     const tips = new Map<string, string>();
+    let active = "01";
+    const generations = new Set<string>();
     const key = (value: Identifier) => log.binary ? value instanceof Uint8Array : typeof value === "string";
     let owner: string | undefined, scope: string | undefined, last = 0;
-    for (const row of db.query<Stored<Identifier> & { user_id: string; seq: number }, []>(
+    for (const row of db.query<Stored<Identifier> & { user_id: string; seq: number; rotation?: Uint8Array | null }, []>(
       "SELECT * FROM encrypted_revisions ORDER BY user_id, library, seq",
     ).iterate()) {
       const { user_id: user, seq } = row;
@@ -91,13 +119,24 @@ export class EncryptedRevisions {
         scope = library;
         last = 0;
         tips.clear();
+        active = "01";
+        generations.clear();
+      }
+      const stamp = generation(bytes);
+      if (stamp !== active || row.rotation != null) {
+        if (!tips.has(library) || branch !== library || stamp === "01" || generations.has(stamp) ||
+            !(row.rotation instanceof Uint8Array) || hex(row.rotation) !== stamp) {
+          throw new Error("Invalid encrypted key change");
+        }
+        generations.add(stamp);
+        active = stamp;
       }
       const head = tips.get(branch);
       const follows = head ? parent === head : seq === 1 ? parent === "new" :
         (log.position(user, row.library, parent)?.seq ?? Infinity) < seq;
       if (!follows || seq !== last + 1 || !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent)) ||
-          bytes.length < 41 || bytes.length > 32 * 1024 * 1024 || bytes[0] !== 1) {
+          !validEnvelope(bytes) || bytes.length > 32 * 1024 * 1024) {
         throw new Error("Invalid encrypted revision history");
       }
       last = seq;
@@ -115,14 +154,14 @@ export class EncryptedRevisions {
 
   // Seek once per branch, including branches this reader has never seen.
   // Sequence numbers only order this batch. They never leave the relay.
-  since(user: string, library: string, have: string[], inline = 0, mode?: "probe" | "batch") {
+  since(user: string, library: string, have: string[], inline = 0, mode?: "probe" | "batch", before = Number.MAX_SAFE_INTEGER) {
     const scope = this.key(library);
     const probe = mode === "probe";
     return this.db.transaction(() => {
       const known = new Map<string, number>();
       for (const id of have) {
         const tip = this.position(user, scope, id);
-        if (!tip) return null;
+        if (!tip || tip.seq >= before) return null;
         const branch = hex(tip.branch);
         if (known.has(branch)) return null;
         known.set(branch, tip.seq);
@@ -137,7 +176,7 @@ export class EncryptedRevisions {
       `);
       const batch: number[] = [];
       for (let row = next.get(user, scope, ""); row; row = next.get(user, scope, row.branch)) {
-        const missing = changes.all(user, scope, row.branch, known.get(hex(row.branch)) ?? 0, batch[127] ?? Number.MAX_SAFE_INTEGER, probe ? 1 : 128);
+        const missing = changes.all(user, scope, row.branch, known.get(hex(row.branch)) ?? 0, batch[127] ?? before, probe ? 1 : 128);
         if (!missing.length) continue;
         // A batch probe only distinguishes current from needs a pull.
         if (probe) return null;
@@ -176,28 +215,52 @@ export class EncryptedRevisions {
     }
   }
 
-  commit(user: string, input: unknown, admit: Admission) {
+  commit(user: string, input: unknown, admit: Admission, rotate = false) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
-    if (!Array.isArray(input) || !input.length || input.length > 128) return invalid();
+    if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
     const records: Stored[] = [];
+    const frontiers = new Map<string, string[]>();
     for (const row of input) {
-      if (!Array.isArray(row) || row.length !== 5 || !row.every(v => typeof v === "string")) return invalid();
-      const [library, branch, parent, id, packet] = row;
+      if (!Array.isArray(row) || row.length !== (rotate ? 6 : 5) || !row.slice(0, 5).every(v => typeof v === "string")) return invalid();
+      const [library, branch, parent, id, packet, tips] = row;
       if (!library || !branch || !parent || !id || !packet ||
           !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
       const bytes = Buffer.from(packet, "base64");
-      if (bytes.length < 41 || bytes.length > 4096 || bytes[0] !== 1 || bytes.toString("base64") !== packet ||
+      if (!validEnvelope(bytes) || bytes.length > (rotate ? 32 * 1024 * 1024 : 4096) || bytes.toString("base64") !== packet ||
           new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) return invalid();
+      if (rotate) {
+        if (branch !== library || bytes[0] !== 2 || frontiers.has(library) ||
+            !validTips(tips) || !tips.includes(parent)) return invalid();
+        frontiers.set(library, tips);
+      }
       records.push({ library, branch, parent, id, bytes });
     }
-    return withFullDurability(this.db, () => this.db.transaction(() => records.map(record => {
-      const saved = this.insert(user, record, admit);
-      // Roll back the entire group, including any usage charges.
-      if (!saved) throw Response.json({ error: "Branch changed" }, { status: 409 });
-      if (saved instanceof Response) throw saved;
-      return saved.id;
-    })).immediate(), "at-least-FULL");
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      const conflict = () => Response.json({ error: "Branch changed" }, { status: 409 });
+      if (rotate) {
+        let known = 0;
+        for (const { library, id, bytes } of records) {
+          const scope = this.key(library);
+          const receipt = this.position(user, scope, id);
+          if (receipt) known++;
+          // Check the tips immediately before this change, also on a retry.
+          // A later ordinary edit cannot stand in for a key change.
+          const before = receipt?.seq ?? Number.MAX_SAFE_INTEGER;
+          if (this.since(user, library, frontiers.get(library)!, 0, "probe", before) === null ||
+              this.db.query(`SELECT 1 FROM encrypted_revisions WHERE user_id=? AND library=?
+                AND seq<? AND rotation=? LIMIT 1`).get(user, scope, before, bytes.subarray(0, 17))) throw conflict();
+        }
+        if (known && known !== records.length) throw conflict();
+      }
+      return records.map(record => {
+        const saved = this.insert(user, record, admit, rotate);
+        // Roll back the entire group, including any usage charges.
+        if (!saved) throw conflict();
+        if (saved instanceof Response) throw saved;
+        return saved.id;
+      });
+    }).immediate(), "at-least-FULL");
   }
 
   append(user: string, record: Stored, admit: Admission) {
@@ -205,7 +268,7 @@ export class EncryptedRevisions {
       this.db.transaction(() => this.insert(user, record, admit)).immediate(), "at-least-FULL");
   }
 
-  private insert(user: string, record: Stored, admit: Admission) {
+  private insert(user: string, record: Stored, admit: Admission, rotate = false) {
     const { library, branch, parent, id, bytes } = record;
     const scope = this.key(library), writer = this.key(branch);
     const last = this.db.query<{ id: Identifier }, Identifier[]>(`
@@ -218,6 +281,14 @@ export class EncryptedRevisions {
     const seq = this.db.query<{ next: number }, Identifier[]>(`
       SELECT coalesce(max(seq),0)+1 AS next FROM encrypted_revisions WHERE user_id=? AND library=?
     `).get(user, scope)!.next;
+    const active = this.db.query<{ rotation: Uint8Array }, Identifier[]>(`
+      SELECT rotation FROM encrypted_revisions WHERE user_id=? AND library=? AND rotation IS NOT NULL ORDER BY seq DESC LIMIT 1
+    `).get(user, scope);
+    if (rotate) {
+      if (!head) return null;
+    } else if (generation(bytes) !== (active ? hex(active.rotation) : "01")) {
+      return Response.json({ error: "Notebook key changed" }, { status: seq > 1 ? 409 : 400 });
+    }
     // A draft starts at an existing revision. Only the first branch creates a root.
     if (head || seq === 1) {
       if (parent !== (head ?? "new")) return null;
@@ -232,8 +303,9 @@ export class EncryptedRevisions {
 
     const refusal = admit(bytes.length + REVISION_OVERHEAD);
     if (refusal) return refusal;
-    this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)`, [user, scope, seq, writer, this.key(parent), this.key(id), bytes]);
+    this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes, rotation)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user, scope, seq, writer, this.key(parent), this.key(id), bytes, rotate ? bytes.subarray(0, 17) : null]);
     return { id, head: id };
   }
 }

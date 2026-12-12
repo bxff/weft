@@ -247,3 +247,41 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a key change includes dormant branches and switches every notebook together", () => {
+  const db = new Database(":memory:");
+  try {
+    const log = EncryptedRevisions.open(db, true, false)!;
+    const accept = () => null;
+    const row = (scope: string, branch: string, parent: string, bytes: Buffer) =>
+      [scope, branch, parent, digest(bytes), bytes.toString("base64")];
+    const root = digest(packet(1)), fork = digest(packet(2));
+    const initial = [library, main].map(s => row(s, s, "new", packet(1)));
+    const late = row(main, draft, root, packet(2));
+    log.commit("u", [...initial, late], accept);
+    const marker = Buffer.alloc(64, 2);
+    const update = [library, main].map(s => [...row(s, s, root, marker), [root]]);
+    const rotate = () => log.commit("u", update, accept, true);
+    expect(rotate).toThrow();
+    expect(log.since("u", library, [root])).toEqual([]);
+    update[1]![5] = [root, fork];
+    expect(rotate()).toEqual([digest(marker), digest(marker)]);
+    expect(rotate()).toEqual([digest(marker), digest(marker)]);
+    expect(log.commit("u", [late], accept)).toEqual([fork]);
+    for (const branch of [draft, library]) {
+      expect(() => log.commit("u", [row(main, branch, branch === draft ? fork : root, packet(3))], accept)).toThrow();
+    }
+    const edit = Buffer.from(marker);
+    edit[50] = 7;
+    expect(log.commit("u", [row(main, draft, fork, edit)], accept)).toEqual([digest(edit)]);
+    const later = row(library, library, digest(marker), edit);
+    log.commit("u", [later], accept);
+    expect(rotate()).toEqual([digest(marker), digest(marker)]);
+    expect(() => log.commit("u", [[...later, [digest(marker)]]], accept, true)).toThrow();
+    update[1]![5] = [root];
+    expect(rotate).toThrow();
+    expect(EncryptedRevisions.backupDigest(db)?.required).toBe(true);
+  } finally {
+    db.close();
+  }
+});

@@ -31,7 +31,7 @@ import {
   signSelfHostToken,
 } from "./auth";
 import { MAX_TEXT_UNITS, PageTextError, decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
-import { FRONTIER_BYTES } from "./encrypted-revisions";
+import { FRONTIER_BYTES, validEnvelope, validTips } from "./encrypted-revisions";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { SourceProofBusy } from "./source-pressure";
 import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
@@ -1039,39 +1039,49 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
         const probe = path === "/api/encrypted/changes" && req.method === "POST";
         const commit = path === "/api/encrypted/commit" && req.method === "POST";
-        if (!encrypted || !revisions || (!match && !probe && !commit)) return json({ error: "not found" }, 404);
+        const rotate = path === "/api/encrypted/rotate" && req.method === "POST";
+        if (!encrypted || !revisions || (!match && !probe && !commit && !rotate)) return json({ error: "not found" }, 404);
+        if (rotate) {
+          const origin = req.headers.get("origin");
+          const owner = auth.via === "selfhost"
+            ? accountOrigin ? origin === accountOrigin : origin === url.origin || origin === `https://${url.host}`
+            : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
+              origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
+          if (!owner) return json({ error: "Sign in to change keys" }, 403);
+        }
         const library = match?.[1]!, id = match?.[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
         const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
           (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user);
         if (!id && (req.method === "GET" || req.method === "POST")) {
           if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
-          const body = req.method === "POST" ? await readJson(req, FRONTIER_BYTES) : { text: "[]" };
+          const body = req.method === "POST" ? await readJson(req, rotate ? MAX_RM : FRONTIER_BYTES) : { text: "[]" };
           if ("error" in body) return body.error;
           if (store.isAccountFenced(user)) return accountClosed();
           if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
           const have = JSON.parse(body.text);
-          if (commit) {
+          if (commit || rotate) {
+            if (rotate && (await authenticate(req, store, opts.testClerkJwtKey))?.userId !== user)
+              return json({ error: "unauthorized" }, 401);
+            if (store.isAccountFenced(user)) return accountClosed();
             // SQLite usage triggers see each insert. Free disk space may
             // still include all pages buffered by this transaction.
             let pending = 0;
             const result = respondToAdmission(() => revisions.commit(user, have,
-              n => storageGuard(user, n, undefined, "created", pending += n)));
+              n => storageGuard(user, n, undefined, "created", pending += n), rotate));
             return result instanceof Response ? result : json(result, 200, headers);
           }
-          const valid = (tips: unknown): tips is string[] => Array.isArray(tips) &&
-            tips.every(tip => typeof tip === "string" && /^[a-f0-9]{64}$/.test(tip));
           if (probe) {
             if (!Array.isArray(have) || !have.length || have.length > 512 ||
                 have.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
-                  !/^[a-f0-9]{32}$/.test(row[0]) || !valid(row[1])) ||
+                  !/^[a-f0-9]{32}$/.test(row[0]) || !validTips(row[1])) ||
                 new Set(have.map(row => row[0])).size !== have.length) {
               return json({ error: "Invalid notebook list" }, 400, headers);
             }
             return json(have.filter(([scope, tips]) => revisions.since(user, scope, tips, 0, "probe") === null)
               .map(([scope]) => scope), 200, headers);
           }
-          if (!valid(have)) {
+          if (!validTips(have)) {
             return json({ error: "Invalid revision list" }, 400, headers);
           }
           const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
@@ -1094,7 +1104,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if ("error" in body) return body.error;
         if (store.isAccountFenced(user)) return accountClosed();
         const { bytes } = body;
-        if (bytes.length < 41 || bytes[0] !== 1 || hash(bytes) !== id) {
+        if (!validEnvelope(bytes) || hash(bytes) !== id) {
           return json({ error: "Invalid encrypted revision" }, 400);
         }
         if (expired()) {

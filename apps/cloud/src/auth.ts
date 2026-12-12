@@ -12,6 +12,7 @@ export interface AuthContext {
     userId: string
     clerkIssuer?: string
     clerkAuthorizedParty?: string
+    clerkOwner?: boolean
     clerkSession?: { issued: number; expires: number; firstFactorAgeMinutes: number }
     // 'ticket' = browser WS authed by a single-use /api/ws-ticket nonce (resolved
     // in server.ts), keeping the session JWT out of the WS URL.
@@ -148,14 +149,16 @@ export async function authenticate(
         const payload = await verifyToken(token, { secretKey, jwtKey: testClerkJwtKey })
         if (!payload.sub) return null
         const firstFactor = Array.isArray(payload.fva) ? payload.fva[0] : undefined
-        // A delegated (Clerk actor) session cannot authorize self-deletion.
-        const clerkSession = payload.act === undefined && typeof payload.sid === 'string' && payload.sid.length > 0 &&
+        const clerkOwner = payload.act === undefined && typeof payload.sid === 'string' && payload.sid.length > 0
+        // Self-deletion additionally needs evidence of a recent sign-in.
+        const clerkSession = clerkOwner &&
             Number.isSafeInteger(payload.iat) && Number.isSafeInteger(payload.exp) &&
             typeof firstFactor === 'number' && Number.isSafeInteger(firstFactor) && firstFactor >= 0
             ? { issued: payload.iat, expires: payload.exp, firstFactorAgeMinutes: firstFactor } : undefined
         return {
             userId: payload.sub,
             via: 'clerk',
+            clerkOwner,
             ...(typeof payload.iss === 'string' && { clerkIssuer: payload.iss }),
             ...(typeof payload.azp === 'string' && { clerkAuthorizedParty: payload.azp }),
             ...(clerkSession && { clerkSession }),

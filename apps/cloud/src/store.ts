@@ -532,7 +532,7 @@ export class CloudStore {
     this.dbPath = path;
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
     try {
-      this.encrypted = EncryptedRevisions.open(this.db, !readOnly && encrypted, allowEncryptedOnly);
+      this.encrypted = EncryptedRevisions.open(this.db, encrypted, allowEncryptedOnly, readOnly);
     } catch (error) {
       this.db.close();
       throw error;
