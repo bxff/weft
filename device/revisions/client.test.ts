@@ -120,7 +120,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     }
 })
 
-test('the companion captures offline undo and image replacements without a relay', async () => {
+test('the companion captures offline undo and image replacements, then reconciles after a lost reply', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-offline-'))
     const live = join(root, 'tablet'), document = crypto.randomUUID(), page = crypto.randomUUID()
     const images = join(live, document, page), ink = images + '.rm'
@@ -179,6 +179,72 @@ test('the companion captures offline undo and image replacements without a relay
         expect(read(2, 'photo.png')).toEqual(encode('before'))
         expect(read(3, 'photo.png')).toEqual(encode('after'))
         log.free()
+        child.kill()
+        await child.exited
+
+        const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+        const endpoint = 'http://127.0.0.1:' + cloud.port
+        const token = cloud.store.mintDeviceToken('user', 'tablet')
+        const script = cloud.store.mintApiKey('user', 'script').key
+        const puts: string[] = []
+        let dropped = false, unexpected = false
+        const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+            const url = new URL(req.url)
+            if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
+                unexpected = true
+            const res = await fetch(endpoint + url.pathname + url.search, req)
+            if (req.method === 'PUT' && res.ok) {
+                puts.push(url.pathname)
+                if (puts.length > 5 && url.searchParams.get('branch') === library && !dropped) {
+                    dropped = true
+                    return new Response(null, { status: 502 })
+                }
+            }
+            return res
+        } })
+        const web = await Notebook.open({ key, library, relay: endpoint }, async () => script, new MemoryStorage())
+        const wait = async (ready: () => boolean) => {
+            for (let i = 0; i < 160; i++) {
+                if (ready()) return
+                if (child?.exitCode != null) throw Error(await new Response(child.stderr).text())
+                await Bun.sleep(50)
+            }
+            throw Error('Missing encrypted sync')
+        }
+        try {
+            const sync = { relay: 'http://127.0.0.1:' + proxy.port, token, replica: draft }
+            writeFileSync(config, JSON.stringify({ encrypted, sync }))
+            child = start()
+            await wait(() => puts.length === 5)
+            child.kill()
+            await child.exited
+            await web.pull()
+            expect(await web.read([...packets.keys()][1]!, page + '/ink')).toEqual(drawn)
+            const peer = await web.stage(library, web.head(library)!, edit('', 'browser'))
+            await web.publish(peer)
+            writeFileSync(photo, 'offline')
+            child = start()
+            await wait(() => dropped)
+            child.kill()
+            await child.exited
+            // A capture error must not strand a previously committed packet.
+            rmSync(join(live, document + '.metadata'))
+            child = start()
+            await saved(8)
+            await web.pull()
+            const combined = web.head(library)!
+            expect(files().at(-1)).toEndWith(combined)
+            expect(web.mergeBase(web.head(draft)!)).toBe(web.head(draft)!)
+            expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
+            expect(await web.read(combined, 'page/text')).toEqual(encode('browser'))
+            expect(await web.read(peer, page + '/photo.png')).toEqual(encode('after'))
+            expect(puts).toHaveLength(7)
+            expect(unexpected).toBe(false)
+        } finally {
+            web.close()
+            proxy.stop(true)
+            cloud.stop()
+        }
     } finally {
         child?.kill()
         await child?.exited

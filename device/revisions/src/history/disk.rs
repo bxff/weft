@@ -51,7 +51,7 @@ impl Journal {
             if path != log.path(log.order.len(), id) || log.history.contains(id) {
                 return Err(io::Error::other("Incomplete local journal"));
             }
-            log.accept(id, &read_packet(&path)?, false)?;
+            log.accept(id, &read_packet(&path)?, false, None)?;
         }
         // A prior process may have exited between rename and directory sync.
         log.lock.sync_all()?;
@@ -77,6 +77,11 @@ impl Journal {
     }
     pub fn ids(&self) -> &[String] {
         &self.order
+    }
+
+    pub fn route(&self, id: &str) -> Option<(&str, &str)> {
+        let h = &self.history.entries.get(id)?.header;
+        Some((&h.branch, &h.parent))
     }
 
     pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
@@ -121,14 +126,33 @@ impl Journal {
     }
 
     pub fn append(&mut self, id: &str, sealed: &[u8]) -> io::Result<()> {
-        self.accept(id, sealed, true)
+        self.accept(id, sealed, true, None)
     }
 
-    fn accept(&mut self, id: &str, sealed: &[u8], write: bool) -> io::Result<()> {
+    pub fn receive(
+        &mut self,
+        id: &str,
+        sealed: &[u8],
+        branch: &str,
+        parent: &str,
+    ) -> io::Result<()> {
+        self.accept(id, sealed, true, Some((branch, parent)))
+    }
+
+    fn accept(
+        &mut self,
+        id: &str,
+        sealed: &[u8],
+        write: bool,
+        route: Option<(&str, &str)>,
+    ) -> io::Result<()> {
         if self.uncertain {
             return Err(io::Error::other("Reopen the local journal"));
         }
         let packet = decode(&self.history.vault, id, sealed).map_err(io::Error::other)?;
+        if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
+            return Err(io::Error::other(INVALID));
+        }
         if self.history.contains(id) {
             self.packet(id)?;
             return Ok(());

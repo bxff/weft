@@ -1,5 +1,6 @@
 //! A notebook's native files are local inputs. Only the sealed journal may
 //! cross the relay boundary, including while a tablet is catching up.
+mod relay;
 use crate::native_capture::{
     open_separate_capture_directory, regular_file, require_private, uuid, MAX_PAGE_BYTES,
 };
@@ -11,6 +12,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use weft_revisions::{Action, Changes, Journal, Vault};
@@ -19,6 +21,7 @@ use weft_revisions::{Action, Changes, Journal, Vault};
 #[serde(deny_unknown_fields)]
 struct Profile {
     encrypted: Vec<Enrollment>,
+    sync: Option<relay::Connection>,
 }
 
 #[derive(Deserialize)]
@@ -32,7 +35,8 @@ struct Enrollment {
 pub struct Notebook {
     document: String,
     library: String,
-    journal: Journal,
+    journal: Arc<Mutex<Journal>>,
+    relay: Option<relay::Relay>,
     stamps: Files,
 }
 
@@ -70,12 +74,17 @@ pub fn load(path: &Path, live: &Path) -> io::Result<Vec<Notebook>> {
     profile
         .encrypted
         .into_iter()
-        .map(|book| book.open(parent, &live))
+        .map(|book| book.open(parent, &live, profile.sync.as_ref()))
         .collect()
 }
 
 impl Enrollment {
-    fn open(self, root: &Path, live: &Path) -> io::Result<Notebook> {
+    fn open(
+        self,
+        root: &Path,
+        live: &Path,
+        sync: Option<&relay::Connection>,
+    ) -> io::Result<Notebook> {
         let Self {
             document,
             library,
@@ -94,7 +103,7 @@ impl Enrollment {
         }
         let opened = open_separate_capture_directory(&dir, live)?;
         require_private(&opened, "Private history directory required")?;
-        let journal = Journal::open(&dir, vault)?;
+        let mut journal = Journal::open(&dir, vault)?;
         if let Some(tip) = journal.history().head(&library) {
             if journal.read(&tip, "document")?.as_deref() != Some(document.as_bytes()) {
                 return Err(invalid());
@@ -102,10 +111,28 @@ impl Enrollment {
         } else if !journal.ids().is_empty() {
             return Err(invalid());
         }
+        let relay = sync.map(|c| c.connect(&library)).transpose()?;
+        // The first fork was made here before importing any remote changes.
+        // A different writer must never treat these tablet files as its own.
+        if let Some(branch) = journal
+            .ids()
+            .iter()
+            .filter_map(|id| journal.route(id))
+            .map(|(branch, _)| branch)
+            .find(|b| *b != library)
+        {
+            if relay.as_ref().map(|r| r.writer.as_str()) != Some(branch) {
+                return Err(invalid());
+            }
+        }
+        if let Some(r) = &relay {
+            fork_writer(&mut journal, &library, &r.writer)?;
+        }
         Ok(Notebook {
             document,
             library,
-            journal,
+            journal: Arc::new(Mutex::new(journal)),
+            relay,
             stamps: Files::new(),
         })
     }
@@ -156,17 +183,39 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
     Ok(files)
 }
 
+fn fork_writer(journal: &mut Journal, live: &str, writer: &str) -> io::Result<()> {
+    if let Some(tip) = journal.history().head(live) {
+        if journal.history().head(writer).is_none() {
+            let fork = journal
+                .history()
+                .prepare(
+                    writer.into(),
+                    tip,
+                    Action::Fork,
+                    String::new(),
+                    Changes::new(),
+                )
+                .map_err(io::Error::other)?;
+            journal.append(&Vault::id(&fork), &fork)?;
+        }
+    }
+    Ok(())
+}
+
 impl Notebook {
-    fn capture(&mut self, root: &Path) -> io::Result<()> {
+    fn capture(&mut self, root: &Path, writer: Option<&str>) -> io::Result<bool> {
         let files = inventory(root, &self.document)?;
         if files == self.stamps {
-            return Ok(());
+            return Ok(false);
         }
         let mut changes = Changes::new();
-        let parent = self
-            .journal
+        let mut journal = self.journal.lock().unwrap();
+        let branch = writer
+            .filter(|w| journal.history().head(w).is_some())
+            .unwrap_or(&self.library);
+        let parent = journal
             .history()
-            .head(&self.library)
+            .head(branch)
             .unwrap_or_else(|| "new".into());
         if parent == "new" {
             changes
@@ -196,44 +245,50 @@ impl Notebook {
             {
                 return Err(invalid());
             }
-            self.journal
-                .add_change(&mut changes, &parent, key.clone(), Some(bytes))?;
+            journal.add_change(&mut changes, &parent, key.clone(), Some(bytes))?;
         }
         if inventory(root, &self.document)? != files {
             return Err(io::Error::other("Notebook changed during capture"));
         }
         if !changes.is_empty() {
-            let sealed = self
-                .journal
+            let sealed = journal
                 .history()
                 .prepare(
-                    self.library.clone(),
+                    branch.to_owned(),
                     parent,
                     Action::Edit,
                     String::new(),
                     changes,
                 )
                 .map_err(io::Error::other)?;
-            self.journal.append(&Vault::id(&sealed), &sealed)?;
+            journal.append(&Vault::id(&sealed), &sealed)?;
+        }
+        if let Some(writer) = writer {
+            fork_writer(&mut journal, &self.library, writer)?;
         }
         self.stamps = files;
-        Ok(())
+        Ok(true)
     }
 }
 
-pub fn spawn(mut notebooks: Vec<Notebook>, state: &crate::server::AppState) {
-    let mut events = state.events.subscribe();
-    let root = state.store.xochitl_dir.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::task::block_in_place(|| {
-                for book in &mut notebooks {
-                    if let Err(e) = book.capture(&root) {
-                        eprintln!("Encrypted capture pending: {e}");
-                    }
+pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
+    for mut book in notebooks {
+        let mut events = state.events.subscribe();
+        let root = state.store.xochitl_dir.clone();
+        let writer = book.relay.as_ref().map(|r| r.writer.clone());
+        tokio::spawn(async move {
+            let wake = Arc::new(tokio::sync::Notify::new());
+            if let Some(relay) = book.relay.take() {
+                tokio::spawn(relay.run(book.journal.clone(), wake.clone()));
+            }
+            loop {
+                match tokio::task::block_in_place(|| book.capture(&root, writer.as_deref())) {
+                    Ok(true) => wake.notify_one(),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("Encrypted capture pending: {e}"),
                 }
-            });
-            let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
-        }
-    });
+                let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+            }
+        });
+    }
 }
