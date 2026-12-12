@@ -88,7 +88,14 @@ pub fn load(path: &Path, live: &Path) -> io::Result<Vec<Notebook>> {
     let profile: Profile = serde_json::from_value(value).map_err(|_| invalid())?;
     let meta = path.symlink_metadata()?;
     require_private(&file, "Private notebook configuration required")?;
-    if !meta.is_file() || profile.encrypted.is_empty() {
+    let mut documents = BTreeSet::new();
+    if !meta.is_file()
+        || profile.encrypted.is_empty()
+        || profile
+            .encrypted
+            .iter()
+            .any(|b| !documents.insert(b.document.to_ascii_lowercase()))
+    {
         return Err(invalid());
     }
     let root = path.canonicalize()?;
@@ -367,8 +374,11 @@ impl Notebook {
 }
 
 pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
+    let mut events = state.events.subscribe();
+    let mut signals = BTreeMap::new();
     for mut book in notebooks {
-        let mut events = state.events.subscribe();
+        let received = Arc::new(tokio::sync::Notify::new());
+        signals.insert(book.document.clone(), received.clone());
         let state = state.clone();
         #[cfg(target_os = "linux")]
         let state = crate::server::AppState {
@@ -378,7 +388,6 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
         let writer = book.relay.as_ref().map(|r| r.writer.clone());
         tokio::spawn(async move {
             let wake = Arc::new(tokio::sync::Notify::new());
-            let received = Arc::new(tokio::sync::Notify::new());
             if let Some(mut relay) = book.relay.take() {
                 while let Err(e) = book.join(&mut relay, &state).await {
                     eprintln!("Encrypted enrollment pending: {e}");
@@ -395,12 +404,26 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
                 if let Err(e) = book.update(&state, writer.as_deref(), &wake).await {
                     eprintln!("Encrypted notebook pending: {e}");
                 }
-                tokio::select! {
-                    _ = events.recv() => (),
-                    _ = received.notified() => (),
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => (),
-                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), received.notified()).await;
             }
         });
     }
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match events.recv().await {
+                Ok((doc, _)) => {
+                    if let Some(signal) = signals.get(&doc) {
+                        signal.notify_one();
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    for signal in signals.values() {
+                        signal.notify_one();
+                    }
+                }
+                Err(RecvError::Closed) => return,
+            }
+        }
+    });
 }

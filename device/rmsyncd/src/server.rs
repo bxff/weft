@@ -11,8 +11,8 @@ use crate::store::{Store};
 pub struct AppState {
     pub store: Store,
     pub dbus: Option<crate::dbus::Bus>,
-    /// Page-change events from the watcher; consumed by the cloud sync loop.
-    pub events: broadcast::Sender<String>,
+    /// Local notebook ID and, for a native page save, its page ID.
+    pub events: broadcast::Sender<(String, Option<String>)>,
     pub firmware: String,
     pub model: String,
     pub templates_dir: std::path::PathBuf,

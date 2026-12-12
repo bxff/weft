@@ -800,11 +800,7 @@ fn spawn_replica(
         loop {
             tokio::select! {
                 event = events.recv() => {
-                    let Ok(raw) = event else { continue };
-                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-                    if value.get("type").and_then(|t| t.as_str()) == Some("page.changed") {
-                        let doc = value.get("doc").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let page = value.get("page").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    if let Ok((doc, Some(page))) = event {
                         // Skip a directly-excluded doc's edits: the server would
                         // 403 them anyway. Folder-excluded docs still fall through
                         // to the server's 403 backstop.

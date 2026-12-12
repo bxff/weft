@@ -264,9 +264,14 @@ test('the companion captures offline undo and image replacements, then reconcile
         const photo = join(images, 'photo.png')
         writeFileSync(photo, 'before')
         const encrypted = [{ key, library, document }]
-        writeFileSync(config, JSON.stringify({ encrypted, token: 'ignored', url: 'http://127.0.0.1' }), { mode: 0o600 })
-        child = start()
-        expect(await child.exited).toBe(78)
+        for (const invalid of [
+            { encrypted, token: 'ignored', url: 'http://127.0.0.1' },
+            { encrypted: [...encrypted, { key, library: draft, document }] },
+        ]) {
+            writeFileSync(config, JSON.stringify(invalid), { mode: 0o600 })
+            child = start()
+            expect(await child.exited).toBe(78)
+        }
         writeFileSync(config, JSON.stringify({ encrypted }))
         child = start()
         await saved(1)
