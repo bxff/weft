@@ -41,8 +41,22 @@ try {
     assert.equal((await health.json()).authMode, 'password')
     assert.equal((await page.request.get(origin + '/api/documents')).status(), 401)
 
-    await page.goto(origin + '/login')
-    await page.getByTestId('selfhost-password').fill(password)
+    const login = await page.goto(origin + '/login')
+    assert.equal(login?.status(), 200, 'Self-host login page')
+    assert.match(login.headers()['content-type'] ?? '', /^text\/html\b/)
+    try {
+        await page.getByTestId('selfhost-password').fill(password)
+    } catch (error) {
+        console.error('Login form unavailable at', new URL(page.url()).pathname, 'JS errors', (await page.pageErrors()).length)
+        for (const request of await page.requests()) {
+            if (!['document', 'script'].includes(request.resourceType())) continue
+            const response = request.existingResponse()
+            if (!response?.ok() || request.failure()) {
+                console.error(new URL(request.url()).pathname, response?.status() ?? '-', request.failure()?.errorText ?? '')
+            }
+        }
+        throw error
+    }
     // A full-page navigation can still be loading the library bundle after
     // click() returns. Check the authenticated read before timing UI rendering.
     const expectBrowserResponse = async (method, path) => {
