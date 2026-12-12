@@ -109,6 +109,13 @@ export class Notebook {
         return id
     }
 
+    // Integrate this exact draft tip. The caller can retry after a lost reply
+    // without replaying the draft on top of a newer edit or restore.
+    async stageMerge(live: string, parent: string, source: string) {
+        if (this.mergeBase(source) === source) return
+        return this.stage(live, parent, new Changes(), Action.Merge, source)
+    }
+
     async pending() {
         const path = this.prefix + 'pending/'
         return (await this.store.keys(path)).map(key => key.slice(path.length))

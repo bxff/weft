@@ -185,3 +185,81 @@ fn a_small_edit_is_a_delta_bound_to_its_actual_input() {
     assert!(log.replay(&deleted, "ink").unwrap().is_empty());
     assert_eq!(log.replay(&id, "ink").unwrap(), [root, id]);
 }
+
+#[test]
+fn integrating_a_draft_reuses_its_original_files_and_respects_later_restores() {
+    let mut log = history();
+    let live = "01".repeat(16);
+    let draft = "02".repeat(16);
+    let save = |log: &mut History, branch: &str, parent: &str, action, source: &str, changes| {
+        let sealed = log.prepare(branch.into(), parent.into(), action, source.into(), changes)?;
+        if action == Merge {
+            assert!(sealed.len() < 512);
+        }
+        let id = Vault::id(&sealed);
+        log.ingest(branch, parent, &id, &sealed)?;
+        Ok::<_, &'static str>(id)
+    };
+    let mut root = Changes::new();
+    root.put("p/ink".into(), None, Some(vec![1])).unwrap();
+    root.put("p/photo".into(), None, Some(vec![2])).unwrap();
+    let first = save(&mut log, &live, "new", Edit, "", root).unwrap();
+    let mut change = Changes::new();
+    change.put("p/ink".into(), Some(vec![1]), None).unwrap();
+    change
+        .put("p/photo".into(), Some(vec![2]), Some(vec![3; 8192]))
+        .unwrap();
+    let a = save(&mut log, &draft, &first, Fork, "", change).unwrap();
+    let b = save(
+        &mut log,
+        &live,
+        &first,
+        Edit,
+        "",
+        page(None, Some(b"other")),
+    )
+    .unwrap();
+    let both = save(&mut log, &live, &b, Merge, &a, Changes::new()).unwrap();
+    assert!(log.replay(&both, "p/ink").unwrap().is_empty());
+    assert_eq!(
+        log.replay(&both, "p/photo").unwrap(),
+        [first.as_str(), a.as_str()]
+    );
+    assert_eq!(log.replay(&both, "ink").unwrap(), [b]);
+    let mut restore = Changes::new();
+    restore.put("p/ink".into(), None, Some(vec![1])).unwrap();
+    restore
+        .put("p/photo".into(), Some(vec![3; 8192]), Some(vec![2]))
+        .unwrap();
+    let back = save(&mut log, &live, &both, Restore, &first, restore).unwrap();
+    let mut late = Changes::new();
+    late.put("p/overlay".into(), None, Some(vec![9])).unwrap();
+    let late = save(&mut log, &draft, &a, Edit, "", late).unwrap();
+    assert_eq!(
+        save(&mut log, &live, &back, Merge, &late, Changes::new()).unwrap_err(),
+        "Draft predates a page restore"
+    );
+    assert_eq!(log.head(&live).as_ref(), Some(&back));
+    assert_eq!(log.head(&draft).as_ref(), Some(&late));
+    let mut explicit = Changes::new();
+    explicit
+        .put("p/overlay".into(), None, Some(vec![10]))
+        .unwrap();
+    let next = save(&mut log, &live, &back, Merge, &late, explicit).unwrap();
+    assert_eq!(log.replay(&next, "p/overlay").unwrap(), [next.as_str()]);
+    let branch = "03".repeat(16);
+    let mut edit = Changes::new();
+    edit.put("p/ink".into(), Some(vec![1]), Some(vec![5]))
+        .unwrap();
+    let same = save(&mut log, &branch, &next, Fork, "", edit).unwrap();
+    let mut edit = Changes::new();
+    edit.put("p/ink".into(), Some(vec![1]), Some(vec![5]))
+        .unwrap();
+    edit.put("p/photo".into(), Some(vec![2]), Some(vec![6]))
+        .unwrap();
+    let other = save(&mut log, &live, &next, Edit, "", edit).unwrap();
+    assert_eq!(
+        save(&mut log, &live, &other, Merge, &same, Changes::new()).unwrap_err(),
+        "Overlapping edits"
+    );
+}

@@ -146,9 +146,21 @@ struct Packet {
     changes: Changes,
 }
 
+struct File {
+    value: Option<Fingerprint>,
+    from_source: bool,
+}
+type Files = BTreeMap<String, File>;
+
 struct Entry {
     header: Header,
-    files: BTreeMap<String, Option<Fingerprint>>,
+    files: Files,
+}
+
+// The first component groups a page with its images and overlay.
+// Top-level files belong to the notebook catalogue.
+fn page(key: &str) -> &str {
+    key.split_once('/').map_or("", |(id, _)| id)
 }
 
 // Keep only the index in memory. Hosts persist the sealed packets by ID.
@@ -173,11 +185,82 @@ impl History {
     fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
         self.path(id)
             .find_map(|(_, e)| e.files.get(key))
-            .copied()
-            .flatten()
+            .and_then(|file| file.value)
     }
 
-    fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<(), &'static str> {
+    // A merge refers to the frozen draft. Peers derive the same file links
+    // from its ancestry, so an unchanged photo never needs a second upload.
+    fn integrate(&self, h: &Header, files: &mut Files) -> Result<(), &'static str> {
+        let base = self.merge_base(&h.source)?;
+        if base == h.source {
+            return Err(STALE);
+        }
+        let fork = self
+            .path(&h.source)
+            .find(|(_, r)| r.header.branch == self.live)
+            .ok_or(STALE)?
+            .0;
+        let mut groups = BTreeMap::new();
+        for (_, entry) in self.path(&h.source).take_while(|(id, _)| *id != base) {
+            for key in entry.files.keys() {
+                groups.entry(page(key)).or_insert_with(BTreeSet::new);
+            }
+        }
+        if files.keys().any(|k| !groups.contains_key(page(k))) {
+            return Err(INVALID);
+        }
+        let mut restored = BTreeSet::new();
+        for tip in [&h.source, &h.parent] {
+            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != fork) {
+                for key in entry.files.keys() {
+                    let Some(keys) = groups.get_mut(page(key)) else {
+                        continue;
+                    };
+                    keys.insert(key);
+                    if entry.header.action == Action::Restore && entry.header.branch == self.live {
+                        restored.insert(page(key));
+                    }
+                }
+            }
+        }
+        for (group, keys) in groups {
+            let resolved = files.keys().any(|k| page(k) == group);
+            let (mut edited, mut drafted, mut different) = (false, false, false);
+            for key in keys {
+                let prior = self.version(&base, key);
+                let local = self.version(&h.parent, key);
+                let incoming = self.version(&h.source, key);
+                edited |= prior != local;
+                drafted |= prior != incoming;
+                different |= local != incoming;
+                if prior == incoming || incoming == local || files.contains_key(key) {
+                    continue;
+                }
+                if restored.contains(group) {
+                    return Err("Draft predates a page restore");
+                }
+                if prior != local {
+                    return Err("Overlapping edits");
+                }
+                files.insert(
+                    key.clone(),
+                    File {
+                        value: incoming,
+                        from_source: true,
+                    },
+                );
+            }
+            if resolved && !drafted {
+                return Err(INVALID);
+            }
+            if drafted && different && !resolved && (edited || restored.contains(group)) {
+                return Err("Overlapping edits");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<Files, &'static str> {
         if h.branch.len() != 32
             || !h
                 .branch
@@ -202,7 +285,7 @@ impl History {
                         .get(&h.parent)
                         .is_some_and(|p| p.header.branch == self.live)
             }
-            Action::Merge => live && follows && self.merge_base(&h.source)? != h.source,
+            Action::Merge => live && follows,
             Action::Restore => {
                 follows
                     && !changes.0.is_empty()
@@ -216,11 +299,6 @@ impl History {
             return Err(INVALID);
         }
         if h.action == Action::Restore {
-            // The first path component identifies a page. Its images and overlay
-            // must travel with it, while unrelated pages keep their latest edits.
-            fn page(key: &str) -> &str {
-                key.split_once('/').map_or("", |(id, _)| id)
-            }
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
             let touched: BTreeSet<_> = self
                 .path(&h.parent)
@@ -235,6 +313,7 @@ impl History {
                 return Err(STALE);
             }
         }
+        let mut files = Files::new();
         for (key, patch) in &changes.0 {
             if key.is_empty()
                 || !patch.valid()
@@ -243,8 +322,18 @@ impl History {
             {
                 return Err(STALE);
             }
+            files.insert(
+                key.clone(),
+                File {
+                    value: patch.after,
+                    from_source: false,
+                },
+            );
         }
-        Ok(())
+        if h.action == Action::Merge {
+            self.integrate(h, &mut files)?;
+        }
+        Ok(files)
     }
 }
 
@@ -343,16 +432,10 @@ impl History {
         if self.entries.contains_key(id) {
             return Ok(());
         }
-        self.validate(&packet)?;
+        let files = self.validate(&packet)?;
         if self.entries.is_empty() {
             self.live = branch.into();
         }
-        let files = packet
-            .changes
-            .0
-            .into_iter()
-            .map(|(k, p)| (k, p.after))
-            .collect();
         self.entries.insert(
             id.into(),
             Entry {
@@ -369,13 +452,19 @@ impl History {
             return Err(STALE);
         }
         let mut path = Vec::new();
-        for (id, entry) in self.path(id) {
-            if let Some(value) = entry.files.get(key) {
-                if value.is_none() {
+        let mut cursor = id;
+        while let Some(entry) = self.entries.get(cursor) {
+            if let Some(file) = entry.files.get(key) {
+                if file.value.is_none() {
                     break;
                 }
-                path.push(id.to_owned());
+                if file.from_source {
+                    cursor = &entry.header.source;
+                    continue;
+                }
+                path.push(cursor.to_owned());
             }
+            cursor = &entry.header.parent;
         }
         path.reverse();
         Ok(path)
@@ -411,8 +500,7 @@ impl History {
             .entries
             .get(id)
             .and_then(|e| e.files.get(key))
-            .copied()
-            .flatten();
+            .and_then(|file| file.value);
         if bytes.len() > LIMIT || saved != hash(Some(bytes)) {
             return Err(INVALID);
         }
