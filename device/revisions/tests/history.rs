@@ -135,6 +135,8 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
     assert_eq!(read(&restored, "photo"), Some(vec![1]));
     assert_eq!(read(&restored, "ink").unwrap(), b"x");
     assert_eq!(restarted.merge_base(&next).unwrap(), a);
+    assert!(restarted.shared_page(&a, "ink"));
+    assert!(!restarted.shared_page(&a, "photo"));
     assert!(restarted
         .prepare(live.clone(), restored, Merge, a, Changes::new())
         .is_err());
@@ -338,6 +340,7 @@ fn a_writer_can_only_adopt_after_its_edits_reach_the_live_version() {
     let latest = save(&live, &merged, Merge, &next, Changes::new()).unwrap();
     assert_eq!(log.merge_base(&installed).unwrap(), installed);
     assert_eq!(log.merge_base(&installed2).unwrap(), installed2);
+    assert!(log.shared_page(&installed2, "ink"));
     assert_eq!(log.replay(&pen, "p/photo").unwrap(), [photo]);
     assert!(log.replay(&installed2, "p/photo").unwrap().is_empty());
     assert_eq!(log.replay(&latest, "p/photo").unwrap(), [next]);

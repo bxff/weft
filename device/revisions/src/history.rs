@@ -1010,6 +1010,23 @@ impl History {
         self.base_at(source, self.tip(&self.live).ok_or(STALE)?)
     }
 
+    // A prior merge can include edits the writer has never seen. Only
+    // infer an Undo on the live side if it actually had the writer's page.
+    pub fn shared_page(&self, base: &str, key: &str) -> bool {
+        let Some(entry) = self.revision(base) else {
+            return false;
+        };
+        if entry.header.branch == self.live || entry.header.action == Action::Adopt {
+            return true;
+        }
+        let Some(tip) = self.tip(&self.live) else {
+            return false;
+        };
+        self.path(tip)
+            .find(|(_, e)| e.header.action == Action::Merge && e.header.source == base)
+            .is_some_and(|(id, _)| self.version(id, key) == self.version(base, key))
+    }
+
     pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
         let tip = self.entries.get(source).ok_or(STALE)?;
         Ok(

@@ -667,12 +667,12 @@ test('the companion captures offline undo and image replacements, then reconcile
             const draftInk = browserPage.serialize(), localInk = tablet.serialize()
             const mergedInk = mergeNativeEdits(drawn, draftInk, localInk)
             if (!mergedInk.ok) throw Error(mergedInk.reason)
-            expect(merge_ink(drawn, draftInk, localInk)).toEqual(mergedInk.bytes)
+            expect(merge_ink(drawn, draftInk, localInk, false)).toEqual(mergedInk.bytes)
             expect(RmDocument.parse(mergedInk.bytes).findLineItem(previous.itemId)?.deletedLength).toBe(1)
-            expect(merge_ink(drawn, draftInk, draftInk)).toBeUndefined()
+            expect(merge_ink(drawn, draftInk, draftInk, false)).toBeUndefined()
             const invalid = draftInk.slice()
             new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
-            expect(merge_ink(drawn, invalid, localInk)).toBeUndefined()
+            expect(merge_ink(drawn, invalid, localInk, false)).toBeUndefined()
             const change = new Changes()
             change.put(page + '/ink', drawn, draftInk)
             const pending = await web.saveEdit(web.editorTip(), change)
@@ -834,14 +834,23 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
     link.nodeId = null
     draw(original, 20)
     const ink = original.serialize(), erase = deleted.serialize()
+    const undo = RmDocument.parse(base)
+    undo.blocks.pop()
+    const shorter = undo.serialize()
+    expect(merge_ink(base, ink, shorter, false)).toBeUndefined()
+    for (const [a, b] of [[ink, shorter], [shorter, ink]] as const) {
+        const merged = RmDocument.parse(merge_ink(base, a, b, true)!)
+        expect(merged.findLineItem(first.itemId)?.deletedLength).toBe(1)
+        expect(merged.blocks.filter(b => b.type === 'sceneLineItem' && b.line)).toHaveLength(1)
+    }
     for (const [draft, head] of [[ink, erase], [erase, ink]] as const) {
-        const merged = merge_ink(base, draft, head)!
+        const merged = merge_ink(base, draft, head, false)!
         expect(mergeNativeEdits(base, draft, head)).toEqual({ ok: true, bytes: merged })
         const doc = RmDocument.parse(merged)
         expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
     }
     deleted.findLineItem(first.itemId)!.deletedLength = 2
-    expect(merge_ink(base, deleted.serialize(), ink)).toBeUndefined()
+    expect(merge_ink(base, deleted.serialize(), ink, false)).toBeUndefined()
 })
 
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {

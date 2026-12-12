@@ -629,8 +629,13 @@ impl Relay {
                         return Err(conflict());
                     }
                 }
-                let ink = crate::ink::merge_ink(&read(&base)?, &read(&source)?, &live)
-                    .ok_or_else(conflict)?;
+                let ink = crate::ink::merge_ink(
+                    &read(&base)?,
+                    &read(&source)?,
+                    &live,
+                    h.shared_page(&base, &key),
+                )
+                .ok_or_else(conflict)?;
                 changes.resolve(key, live, ink)
             }
             .map_err(io::Error::other)?;

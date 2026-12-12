@@ -792,7 +792,8 @@ export class Notebook {
                 }
                 const overlay = key.replace(/\/ink$/, '/overlay')
                 const versions = await triple(overlay)
-                const ink = versions.some(Boolean) ? undefined : merge_ink(prior, incoming, current)
+                const ink = versions.some(Boolean) ? undefined
+                    : merge_ink(prior, incoming, current, this.index.shared_page(base, key))
                 if (ink) {
                     changes.resolve(key, current, ink)
                     continue

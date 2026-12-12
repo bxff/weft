@@ -1,4 +1,4 @@
-//! Merge independent strokes and explicit erases on the default v6 layer.
+//! Merge independent strokes, erases and native Undo on the default v6 layer.
 //! Preserve record identities, including erased origins of subsequent strokes.
 const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 type Id = (u8, u32);
@@ -259,7 +259,7 @@ fn retained<'a>(side: &mut &'a [u8], original: &'a [u8], mark: usize) -> Option<
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
+pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option<Vec<u8>> {
     let (old, scene_bytes) = scene(base)?;
     let (prefix, group) = layer(scene_bytes, &old)?;
     let mut data = &scene_bytes[prefix.len() + group.len()..];
@@ -297,6 +297,21 @@ pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
         clocks[slot as usize] = end.left.1;
         seen.insert(end.left);
         let record = &start[..start.len() - data.len()];
+        // Native Undo may drop the last line blocks altogether. Preserve
+        // each ID as an erase so the other writer can still append after it.
+        if shared && shown && kept && incoming.is_empty() != current.is_empty() {
+            let other = if incoming.is_empty() {
+                &mut current
+            } else {
+                &mut incoming
+            };
+            retained(other, record, mark)?;
+            require(record[mark..].starts_with(&[0x54, 0, 0, 0, 0]))?;
+            result.extend_from_slice(&((mark + 5 - 8) as u32).to_le_bytes());
+            result.extend_from_slice(&record[4..mark]);
+            result.extend_from_slice(&[0x54, 1, 0, 0, 0]);
+            continue;
+        }
         let a = retained(&mut incoming, record, mark)?;
         let b = retained(&mut current, record, mark)?;
         result.extend_from_slice(if a != record { a } else { b });
