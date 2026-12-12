@@ -114,7 +114,6 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Build and test the encrypted notebook client
         run: |
-          cargo install wasm-bindgen-cli --version 0.2.123 --locked
           sh device/revisions/build.sh
           bunx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes device/revisions/client.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge

@@ -7,7 +7,7 @@ Docker Compose runs the editor and sync relay at one address. With a shared pass
 
 ## Start the server
 
-You’ll need Git, Bun, Node.js 22 LTS, and Docker with Compose.
+Install Git, Bun, Node.js 22 LTS, [Rust](https://rustup.rs/) and Docker with Compose. The first build sets up the WebAssembly tools.
 
 ```sh
 git clone https://github.com/bxff/weft.git

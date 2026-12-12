@@ -7,6 +7,8 @@ import { defineConfig } from 'vite'
 // not an API server, so there is nothing to proxy to.
 export default defineConfig({
     envPrefix: ['VITE_', 'PUBLIC_'],
+    // wasm-bindgen loads this asset relative to its generated module.
+    server: { fs: { allow: ['../../device/target/revisions/weft_revisions_bg.wasm'] } },
     plugins: [tailwindcss(), sveltekit(), {
         name: 'weft-relative-dynamic-preloads',
         apply: 'build',

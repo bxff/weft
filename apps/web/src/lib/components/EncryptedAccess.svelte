@@ -5,35 +5,11 @@
     import { onDestroy } from 'svelte'
 
     type Files = { keyFile: string; profile?: string }
-    type PageHistory = { parent: string; versions: string[]; sources: (string | undefined)[]; matchesCurrent(id: string): boolean }
-    type Session = {
-        document: string
-        keyFile: string
-        tabletProfile(token: string): unknown
-        book: {
-            pull(): Promise<void>
-            pending(): Promise<string[]>
-            editorTip(): string
-            saveOrder(parent: string, pages: string[], change: { add: string } | { retire: string }): Promise<string>
-            pages(tip: string): Promise<string[]>
-            editorHistory(page: string): Promise<PageHistory>
-            restorePage(page: string, parent: string, source: string): Promise<string>
-            editorPage(page: string, preview?: string): Promise<NotebookPage['journal']>
-            read(tip: string, key: string): Promise<Uint8Array | undefined>
-            readonly editorAuthor: string
-            exchangeEditor(live?: string, signal?: AbortSignal): Promise<string[]>
-            editorUpdate(): string | undefined
-            adoptEditor(parent: string, target: string): Promise<string>
-            page(tip: string, page: string): Promise<Pick<NotebookPage['journal'], 'doc' | 'overlay'>>
-            syncEditor(): Promise<string[]>
-            close(): void
-        }
-    }
-    type Client = {
-        enroll(relay: string, document: string, pair: () => Promise<string>): Promise<Files>
-        openBrowser(file: string, relay: string, token: () => Promise<string>, signal: AbortSignal, account: string): Promise<Session>
-    }
-    const load = Object.values(import.meta.glob<Client>('../../../../../device/target/revisions/client.mjs')).at(0)
+    const load = () => import('../../../../../device/revisions/client')
+    type Client = Awaited<ReturnType<typeof load>>
+    type Session = Awaited<ReturnType<Client['openBrowser']>>
+    type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
+
     let { access, refresh }: { access: ReturnType<typeof accessFor>; refresh: () => Promise<void> } = $props()
     let notebook = $state('')
     let picker = $state<HTMLInputElement>()
@@ -170,7 +146,7 @@
 
     type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | number
     async function run(action: Action) {
-        if (!load || !access.current() || busy) return
+        if (!access.current() || busy) return
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
@@ -257,96 +233,94 @@
 <svelte:window ononline={() => schedule(0)} />
 <svelte:document onvisibilitychange={() => { if (!document.hidden) schedule(0) }} />
 
-{#if load}
-    {#if canvas && session}
-        <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
-            <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
-                {#if preview}
-                    <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
-                    <select class="bg-transparent" aria-label="Page version" disabled={busy} value={displayed}
-                        onchange={event => {
-                            const next = event.currentTarget.selectedIndex
-                            event.currentTarget.value = displayed
-                            void run(next)
-                        }}>
-                        {#each preview.versions as id, i}
-                            {@const source = preview.sources[i]}
-                            {@const from = source ? preview.versions.indexOf(source) : -1}
-                            <option value={id}>
-                                {i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}{source ? ' · Restored' : ''}{from < 0 ? '' : ' from version ' + (preview.versions.length - from)}
-                            </option>
-                        {/each}
-                    </select>
-                    {#if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
-                        {#if navigator.locks}
-                            <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
-                        {:else}
-                            <span class="text-xs">This browser can only preview versions.</span>
-                        {/if}
+{#if canvas && session}
+    <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
+        <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
+            {#if preview}
+                <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
+                <select class="bg-transparent" aria-label="Page version" disabled={busy} value={displayed}
+                    onchange={event => {
+                        const next = event.currentTarget.selectedIndex
+                        event.currentTarget.value = displayed
+                        void run(next)
+                    }}>
+                    {#each preview.versions as id, i}
+                        {@const source = preview.sources[i]}
+                        {@const from = source ? preview.versions.indexOf(source) : -1}
+                        <option value={id}>
+                            {i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}{source ? ' · Restored' : ''}{from < 0 ? '' : ' from version ' + (preview.versions.length - from)}
+                        </option>
+                    {/each}
+                </select>
+                {#if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
+                    {#if navigator.locks}
+                        <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
+                    {:else}
+                        <span class="text-xs">This browser can only preview versions.</span>
                     {/if}
-                {:else}
-                    <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
-                    <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
-                        onchange={event => {
-                            const next = event.currentTarget.selectedIndex
-                            event.currentTarget.selectedIndex = index
-                            void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
-                        }}>
-                        {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
-                        <option value="add">Add page</option>
-                        <option value="remove" disabled={pages.length === 1}>Remove page…</option>
-                    </select>
-                    <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
-                    <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
-                    <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
                 {/if}
-            </header>
-            <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
-                {#key canvas}
-                    <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} />
-                {/key}
-            </div>
-            {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
-        </div>
-    {/if}
-    <details hidden={!!canvas} class="mt-6 max-w-xl text-sm text-gray-b">
-        <summary class="cursor-pointer">Encrypted notebooks · Preview</summary>
-        {#if files}
-            <p class="mt-3 text-gray-7" aria-live="polite">
-                {#if files.profile}
-                    Keep the recovery key somewhere safe. The profile holds the same key and a tablet access token. Set its permissions to 0600 on the tablet.
-                {:else}
-                    {status || 'Key verified.'}
-                {/if}
-            </p>
-            <div class="mt-3 flex flex-wrap gap-4">
-                {#if !files.profile}
-                    <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
-                    <button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
-                {/if}
-                <button class="wf-link" disabled={busy} onclick={() => download('notebook.weft-key', files!.keyFile)}>Save recovery key</button>
-                {#if files.profile}
-                    <button class="wf-link" onclick={() => download('tablet.json', files!.profile!)}>Save tablet profile</button>
-                {/if}
-                <button disabled={busy} onclick={done}>Done</button>
-            </div>
-            {#if !files.profile}
-                <p class="mt-3 text-gray-7">A new tablet can download this notebook. If it already has a copy, the two must match.</p>
-                <button class="wf-link mt-2" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
+            {:else}
+                <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
+                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
+                    onchange={event => {
+                        const next = event.currentTarget.selectedIndex
+                        event.currentTarget.selectedIndex = index
+                        void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
+                    }}>
+                    {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
+                    <option value="add">Add page</option>
+                    <option value="remove" disabled={pages.length === 1}>Remove page…</option>
+                </select>
+                <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
+                <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
+                <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
             {/if}
-        {:else}
-            <p class="mt-3 text-gray-7">Use a separate test library. This profile syncs one notebook and leaves existing Weft copies unchanged.</p>
-            <form class="mt-3 flex flex-wrap items-center gap-3" onsubmit={e => { e.preventDefault(); void run('create') }}>
-                <input aria-label="Notebook ID" placeholder="Notebook ID" title="Enter a notebook UUID" pattern={'[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'} class="w-72 rounded border border-gray-3 bg-gray-0 px-3 py-2" bind:value={notebook} disabled={busy} />
-                <button class="wf-link" disabled={busy || !notebook.trim()}>Create profile</button>
-            </form>
-            <input hidden type="file" accept=".weft-key" bind:this={picker} onchange={e => {
-                const file = e.currentTarget.files?.[0]
-                e.currentTarget.value = ''
-                if (file) void run(file)
-            }} />
-            <button class="wf-link mt-3" disabled={busy} onclick={() => picker?.click()}>Check a recovery key</button>
-        {/if}
-        {#if error && !canvas}<p role="alert" class="mt-2 text-red">{error}</p>{/if}
-    </details>
+        </header>
+        <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
+            {#key canvas}
+                <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} />
+            {/key}
+        </div>
+        {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
+    </div>
 {/if}
+<details hidden={!!canvas} class="mt-6 max-w-xl text-sm text-gray-b">
+    <summary class="cursor-pointer">Encrypted notebooks · Preview</summary>
+    {#if files}
+        <p class="mt-3 text-gray-7" aria-live="polite">
+            {#if files.profile}
+                Keep the recovery key somewhere safe. The profile holds the same key and a tablet access token. Set its permissions to 0600 on the tablet.
+            {:else}
+                {status || 'Key verified.'}
+            {/if}
+        </p>
+        <div class="mt-3 flex flex-wrap gap-4">
+            {#if !files.profile}
+                <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
+                <button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
+            {/if}
+            <button class="wf-link" disabled={busy} onclick={() => download('notebook.weft-key', files!.keyFile)}>Save recovery key</button>
+            {#if files.profile}
+                <button class="wf-link" onclick={() => download('tablet.json', files!.profile!)}>Save tablet profile</button>
+            {/if}
+            <button disabled={busy} onclick={done}>Done</button>
+        </div>
+        {#if !files.profile}
+            <p class="mt-3 text-gray-7">A new tablet can download this notebook. If it already has a copy, the two must match.</p>
+            <button class="wf-link mt-2" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
+        {/if}
+    {:else}
+        <p class="mt-3 text-gray-7">Use a separate test library. This profile syncs one notebook and leaves existing Weft copies unchanged.</p>
+        <form class="mt-3 flex flex-wrap items-center gap-3" onsubmit={e => { e.preventDefault(); void run('create') }}>
+            <input aria-label="Notebook ID" placeholder="Notebook ID" title="Enter a notebook UUID" pattern={'[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'} class="w-72 rounded border border-gray-3 bg-gray-0 px-3 py-2" bind:value={notebook} disabled={busy} />
+            <button class="wf-link" disabled={busy || !notebook.trim()}>Create profile</button>
+        </form>
+        <input hidden type="file" accept=".weft-key" bind:this={picker} onchange={e => {
+            const file = e.currentTarget.files?.[0]
+            e.currentTarget.value = ''
+            if (file) void run(file)
+        }} />
+        <button class="wf-link mt-3" disabled={busy} onclick={() => picker?.click()}>Check a recovery key</button>
+    {/if}
+    {#if error && !canvas}<p role="alert" class="mt-2 text-red">{error}</p>{/if}
+</details>

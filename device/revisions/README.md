@@ -6,19 +6,17 @@ Update the companion, browser client and any scripts together. Older clients can
 
 ## Try it locally
 
-From the repository root, with Bun and Rust installed, run the integration test. It starts a local relay and two companion profiles, edits a copy of a notebook and checks the files after a restart. No tablet is required.
+Install Bun and [Rust](https://rustup.rs/), then run the integration test from the repository root. It starts a local relay and two companion profiles, edits a copy of a notebook and checks the files after a restart. No tablet is required.
 
 ```sh
 bun install --frozen-lockfile
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.123 --locked
 sh device/revisions/build.sh
 (cd device && cargo build --release --locked -p rmsyncd)
 cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
 HOST=127.0.0.1 bun test device/revisions/client.test.ts
 ```
 
-Build the site after the WebAssembly client. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
+The site builds the WebAssembly client automatically. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
 
 ```sh
 bun run --cwd apps/web build

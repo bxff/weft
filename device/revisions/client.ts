@@ -946,7 +946,6 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
-// Keep the web settings page independent of the generated WASM bindings.
 export async function enroll(relay: string, document: string, pair: () => Promise<string>) {
     await init()
     const credential = newNotebookKey(relay)

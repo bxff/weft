@@ -7,6 +7,8 @@ using the tablet’s [native `.rm` format](https://weft.page/docs/tools#npm-pack
 
 On a Paper Pro, turning on Developer Mode erases the tablet. [Back up your notebooks over USB](./apps/cli/BACKUP.md) first.
 
+To run Weft locally, install [Bun](https://bun.sh) and [Rust](https://rustup.rs/).
+
 ```sh
 bun install
 bash scripts/setup-pdf-parser.sh  # PDF import and tests require Python 3.10+ with venv

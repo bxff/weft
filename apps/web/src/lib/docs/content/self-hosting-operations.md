@@ -13,7 +13,7 @@ Choose a stable `selfhost-vMAJOR.MINOR.PATCH` tag and its full commit SHA from t
 bash scripts/selfhost-upgrade.sh selfhost-vMAJOR.MINOR.PATCH FULL_COMMIT_SHA
 ```
 
-The helper needs a full Git clone, Bash, Bun, Docker Compose v2, and `jq`. If your checkout predates it, get the script from the exact target release and run `bash /path/to/selfhost-upgrade.sh …` from the existing deployment checkout.
+The helper needs a full Git clone, Bash, Bun, [Rust](https://rustup.rs/), Docker Compose v2 and `jq`. If your checkout predates it, get the script from the exact target release and run `bash /path/to/selfhost-upgrade.sh …` from the existing deployment checkout.
 
 - **Compose.** Reuse your `COMPOSE_PROJECT_NAME` and build environment. Set `WEFT_COMPOSE_OVERRIDES` to the same extra Compose files for `cloud`, using absolute paths separated by colons in the original order. Set `WEFT_HEALTH_URL` if you want a health check through your proxy.
 - **Before restarting.** Let browser tabs finish syncing when the release notes require it. Leave enough disk space for a build and a copy of `/data`. The helper preserves your environment files. Keep the public URL and login mode the same.
@@ -36,7 +36,7 @@ If there’s a match, the checker prints the next tag and full SHA. Use `--apply
 To run updates during a maintenance window, add a timer to the Compose operator’s account. Adjust the paths and time for your server.
 
 ```cron
-17 3 * * * cd /srv/weft && /usr/local/bin/bun scripts/selfhost-update-channel.mjs --apply
+17 3 * * * cd /srv/weft && PATH="$HOME/.cargo/bin:/usr/local/bin:$PATH" bun scripts/selfhost-update-channel.mjs --apply
 ```
 
 Expect a brief interruption during an update. Remove the timer to opt out. If staging, backup, or readiness fails, check the output and preserve the database before retrying. Use a manual upgrade for custom deployments or changes that need review.
@@ -106,8 +106,7 @@ Set these variables in `apps/web/.env` or in the frontend build environment. Do 
 - `PUBLIC_CLERK_PUBLISHABLE_KEY`: the publishable key if you use Clerk.
 - `PUBLIC_TLDRAW_LICENSE_KEY`: a valid SDK key for the editor domain.
 
-From the repo root, run `bun run --cwd apps/web build` and publish
-`apps/web/build` on a static host. Configure the host to serve the SPA
+With Bun and Rust installed, run `bun run --cwd apps/web build` from the repository root. Publish `apps/web/build` on a static host. Configure the host to serve the SPA
 shell for client routes such as `/app/…`. See the [Vercel configuration](https://github.com/bxff/weft/blob/main/vercel.json) for an example. Changes to the public web settings require a new deployment.
 
 For Cloudflare Pages, configure your own project and domain. Set
