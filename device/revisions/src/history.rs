@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+pub(crate) mod disk;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -173,6 +175,14 @@ pub struct History {
 }
 
 impl History {
+    fn install(&mut self, id: &str, header: Header, files: Files) {
+        if self.entries.is_empty() {
+            self.live.clone_from(&header.branch);
+        }
+        self.heads.insert(header.branch.clone(), id.into());
+        self.entries.insert(id.into(), Entry { header, files });
+    }
+
     fn path<'a>(&'a self, mut id: &'a str) -> impl Iterator<Item = (&'a str, &'a Entry)> {
         std::iter::from_fn(move || {
             let entry = self.entries.get(id)?;
@@ -433,17 +443,7 @@ impl History {
             return Ok(());
         }
         let files = self.validate(&packet)?;
-        if self.entries.is_empty() {
-            self.live = branch.into();
-        }
-        self.entries.insert(
-            id.into(),
-            Entry {
-                header: packet.header,
-                files,
-            },
-        );
-        self.heads.insert(branch.into(), id.into());
+        self.install(id, packet.header, files);
         Ok(())
     }
 
