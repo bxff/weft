@@ -1073,8 +1073,18 @@ test('one library key follows new books and their independent saves', async () =
         const live = join(root, 'native'), config = join(root, 'profile')
         mkdirSync(live)
         writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
-        const start = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
-            '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+        const daemon = process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd'
+        const check = (candidate: typeof profile) => {
+            const next = join(root, 'profile.new')
+            writeFileSync(next, JSON.stringify(candidate), { mode: 0o600 })
+            return Bun.spawnSync([daemon, '--check-encrypted-profile', next, '--cloud-config', config])
+        }
+        const replacement = relay.store.mintDeviceToken('u', 'new token', true)
+        expect(check({ ...profile, sync: { ...profile.sync, token: replacement } }).stdout.toString().trim())
+            .toBe('weft-encrypted-profile=v1')
+        expect(check(stale.tabletProfile(replacement)).exitCode).toBe(78)
+        expect(readdirSync(root).some(name => name.startsWith('history-'))).toBe(false)
+        const start = () => Bun.spawn([daemon, '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
         let child = start()
         try {
             const published = join(live, document + '.metadata')

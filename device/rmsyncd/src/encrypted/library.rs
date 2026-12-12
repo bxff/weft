@@ -112,17 +112,21 @@ pub(super) struct Directory {
 }
 
 impl Key {
+    pub(super) fn connect(&self, sync: &relay::Connection) -> io::Result<(Vault, relay::Relay)> {
+        if sync.from.is_some() {
+            return Err(invalid());
+        }
+        let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
+        Ok((vault, sync.connect(&self.library, Some(self.from.clone()))?))
+    }
+
     pub(super) fn open(
         self,
         sync: &relay::Connection,
         parent: &Path,
         live: &Path,
     ) -> io::Result<Directory> {
-        if sync.from.is_some() {
-            return Err(invalid());
-        }
-        let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
-        let relay = sync.connect(&self.library, Some(self.from))?;
+        let (vault, relay) = self.connect(sync)?;
         let path = parent.join(format!("history-{}-{}", self.library, relay.writer));
         let home = Home::Standalone(live).prepare(&path)?;
         let dir = path.join("directory");

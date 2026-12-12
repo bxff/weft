@@ -166,6 +166,17 @@ async fn main() {
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
+    if std::env::args_os().any(|arg| {
+        let flag = arg.as_encoded_bytes();
+        flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")
+    }) {
+        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).is_err() {
+            eprintln!("Invalid encrypted profile or a different tablet pairing");
+            std::process::exit(78);
+        }
+        println!("weft-encrypted-profile=v1");
+        return;
+    }
     if std::env::args().any(|arg| arg.split('=').next() == Some("--publish-native-branch")) {
         eprintln!("Staged page uploads have been retired. Keep both local files.");
         std::process::exit(2);
@@ -369,13 +380,10 @@ async fn main() {
             let peer = paired::Peer::open(&profile, live_root)?;
             return Ok(SyncMode::Paired(Box::new(profile), std::sync::Arc::new(peer), config));
         }
-        use std::io::Read;
-        let mut file = match std::fs::File::open(&cloud_config_path) {
+        let (file, bytes) = match encrypted::read_config(&cloud_config_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMode::Offline),
             other => other?,
         };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
         if let Ok(profile) = cloud::config_object(&bytes) {
             return Ok(SyncMode::Encrypted(encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?));
         }

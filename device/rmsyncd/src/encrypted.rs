@@ -113,6 +113,81 @@ pub fn require_legacy(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn check_books(encrypted: &[Enrollment], sync: Option<&relay::Connection>) -> io::Result<()> {
+    let mut documents = BTreeSet::new();
+    let mut libraries = BTreeSet::new();
+    let pinned = encrypted.iter().filter(|b| b.from.is_some()).count();
+    let single = sync.is_some_and(|s| s.from.is_some());
+    if encrypted.is_empty()
+        || (single && encrypted.len() != 1)
+        || (pinned > 0 && (single || sync.is_none() || pinned != encrypted.len()))
+        || encrypted.iter().any(|b| {
+            !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn read_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
+    const MAX: u64 = 1 << 20;
+    let path = std::path::absolute(path)?;
+    let parent =
+        crate::native_capture::directory(&path.parent().ok_or_else(invalid)?.canonicalize()?)?;
+    let file = regular_file(&parent, path.file_name().ok_or_else(invalid)?, MAX)?;
+    let bytes = crate::store::read_stable(&file, MAX, None)?;
+    Ok((file, bytes))
+}
+
+// Validate a staged profile before stopping either sync service. Upgrades
+// may replace a revoked device token, never the writer or its history.
+fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
+    let (file, bytes) = read_config(Path::new(path))?;
+    require_private(&file, "Private notebook configuration required")?;
+    match crate::cloud::config_object(&bytes)? {
+        Profile::Directory { directory, sync } => {
+            directory.connect(&sync)?;
+        }
+        Profile::Books {
+            encrypted,
+            sync: Some(sync),
+        } => {
+            check_books(&encrypted, Some(&sync))?;
+            for book in encrypted {
+                book.connect(Some(&sync))?;
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if data["encrypted"]
+        .as_array()
+        .is_some_and(|books| books.iter().any(|b| !b.is_object()))
+    {
+        return Err(invalid());
+    }
+    data["sync"]
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("token");
+    Ok(data)
+}
+
+pub fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
+    match args {
+        [flag, staged] if flag == "--check-encrypted-profile" => {
+            identity(staged)?;
+        }
+        [flag, staged, config, previous]
+            if flag == "--check-encrypted-profile"
+                && config == "--cloud-config"
+                && identity(staged)? == identity(previous)? => {}
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
 pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<EnrollmentSet> {
     let meta = path.symlink_metadata()?;
     require_private(file, "Private notebook configuration required")?;
@@ -132,19 +207,7 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
         }
         Profile::Books { encrypted, sync } => (encrypted, sync),
     };
-    let mut documents = BTreeSet::new();
-    let mut libraries = BTreeSet::new();
-    let pinned = encrypted.iter().filter(|b| b.from.is_some()).count();
-    let single = sync.as_ref().is_some_and(|s| s.from.is_some());
-    if encrypted.is_empty()
-        || (single && encrypted.len() != 1)
-        || (pinned > 0 && (single || sync.is_none() || pinned != encrypted.len()))
-        || encrypted.iter().any(|b| {
-            !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
-        })
-    {
-        return Err(invalid());
-    }
+    check_books(&encrypted, sync.as_ref())?;
     let books = encrypted
         .into_iter()
         .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None))
@@ -186,6 +249,20 @@ fn book_writer(replica: &str, library: &str) -> String {
 }
 
 impl Enrollment {
+    fn connect(
+        &self,
+        sync: Option<&relay::Connection>,
+    ) -> io::Result<(Vault, Option<relay::Relay>)> {
+        if !uuid(&self.document) {
+            return Err(invalid());
+        }
+        let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
+        let relay = sync
+            .map(|c| c.connect(&self.library, self.from.clone()))
+            .transpose()?;
+        Ok((vault, relay))
+    }
+
     fn open(
         self,
         root: &Path,
@@ -193,17 +270,10 @@ impl Enrollment {
         sync: Option<&relay::Connection>,
         kind: Option<String>,
     ) -> io::Result<Notebook> {
+        let (vault, mut relay) = self.connect(sync)?;
         let Self {
-            document,
-            library,
-            key,
-            from,
+            document, library, ..
         } = self;
-        let vault = Vault::from_hex(&library, &key).map_err(io::Error::other)?;
-        if !uuid(&document) {
-            return Err(invalid());
-        }
-        let mut relay = sync.map(|c| c.connect(&library, from)).transpose()?;
         let nested = matches!(home, Home::Library(_));
         if let Some(r) = relay.as_mut().filter(|_| nested) {
             r.writer = book_writer(&r.writer, &library);
