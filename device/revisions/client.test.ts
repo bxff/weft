@@ -38,7 +38,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         const url = new URL(request.url)
         if (damaged && request.method === 'GET' && url.pathname.endsWith(damaged)) return new Response('bad data')
         const response = await fetch(endpoint + url.pathname + url.search, request)
-        if (request.method === 'PUT' && response.ok && drop) {
+        if ((request.method === 'PUT' || url.pathname === '/api/encrypted/commit') && response.ok && drop) {
             drop = false
             return new Response(null, { status: 502 })
         }
@@ -186,6 +186,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         retry.close()
         const resumed = await open()
         await resumed.pull()
+        expect(await resumed.pending()).toEqual([])
         await resumed.flushDraft(local)
         expect(await resumed.pending()).toEqual([])
         const final = (await resumed.stageMerge(main, resumed.head(main)!, two))!

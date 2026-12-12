@@ -134,6 +134,32 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
       expect((await request("/" + digest(invalid) + "?branch=" + main, "owner", invalid, "new")).status).toBe(400);
     }
     expect((await request("/" + b + "?branch=" + main, "owner", packet(1), "new")).status).toBe(400);
+    const commit = (rows: unknown[]) => server.fetch(new Request("http://localhost/api/encrypted/commit", {
+      method: "POST", headers: { authorization: "Bearer dev:group" }, body: JSON.stringify(rows),
+    }));
+    const row = (scope: string, n: number, parent: string) =>
+      [scope, main, parent, digest(packet(n)), packet(n).toString("base64")];
+    const group = [row(library, 1, "new"), row(draft, 2, "new"), row(library, 3, a)];
+    const usage = () => server.store.usageBytes("group", "created");
+    expect((await commit([...group, row(library, 4, a)])).status).toBe(409);
+    expect((await commit([...group, [draft, main, b, d, packet(1).toString("base64")]])).status).toBe(400);
+    expect(usage()).toBe(0);
+    const headroom = server.store.hasDatabaseHeadroom;
+    server.store.hasDatabaseHeadroom = (bytes = 0) => bytes < 1000;
+    try {
+      expect((await commit(group)).status).toBe(507);
+      expect(usage()).toBe(0);
+    } finally { server.store.hasDatabaseHeadroom = headroom; }
+    server.store.setUserQuota("group", "created", 1000);
+    expect((await commit(group)).status).toBe(507);
+    expect(usage()).toBe(0);
+    expect([...server.store.encrypted!.export("group")]).toEqual([]);
+    server.store.setUserQuota("group", "created", null);
+    expect(await (await commit(group)).json()).toEqual([a, b, c]);
+    const charged = usage();
+    server.store.setUserQuota("group", "created", charged);
+    expect(await (await commit(group)).json()).toEqual([a, b, c]);
+    expect(usage()).toBe(charged);
     expect((await put(1, "new")).status).toBe(200);
     expect((await put(2, a)).status).toBe(200);
     expect((await put(3, a)).status).toBe(409);

@@ -667,8 +667,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     incoming: number,
     doc?: string,
     cls: StorageClass = "created",
+    pending = incoming,
   ): Response | null =>
-    uploadGuard(uid, doc, incoming) ??
+    uploadGuard(uid, doc, pending) ??
     (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }
@@ -1040,7 +1041,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const revisions = store.encrypted;
         const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
         const probe = path === "/api/encrypted/changes" && req.method === "POST";
-        if (!encrypted || !revisions || (!match && !probe)) return json({ error: "not found" }, 404);
+        const commit = path === "/api/encrypted/commit" && req.method === "POST";
+        if (!encrypted || !revisions || (!match && !probe && !commit)) return json({ error: "not found" }, 404);
         const library = match?.[1]!, id = match?.[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
         const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
@@ -1052,6 +1054,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (store.isAccountFenced(user)) return accountClosed();
           if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
           const have = JSON.parse(body.text);
+          if (commit) {
+            // SQLite usage triggers see each insert. Free disk space may
+            // still include all pages buffered by this transaction.
+            let pending = 0;
+            const result = respondToAdmission(() => revisions.commit(user, have,
+              n => storageGuard(user, n, undefined, "created", pending += n)));
+            return result instanceof Response ? result : json(result, 200, headers);
+          }
           const valid = (tips: unknown): tips is string[] => Array.isArray(tips) &&
             tips.every(tip => typeof tip === "string" && /^[a-f0-9]{64}$/.test(tip));
           if (probe) {

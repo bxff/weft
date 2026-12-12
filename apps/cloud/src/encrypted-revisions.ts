@@ -6,6 +6,7 @@ import { withFullDurability } from "./sqlite-durability";
 export const FRONTIER_BYTES = 1024 * 1024;
 const MAX_BRANCHES = Math.floor((FRONTIER_BYTES - 1) / 67);
 
+type Admission = (growth: number) => Response | null;
 type Identifier = string | Uint8Array;
 type Revision<T> = { id: T; branch: T; parent: T };
 type Stored<T = string> = Revision<T> & { bytes: Uint8Array; library: T };
@@ -175,38 +176,65 @@ export class EncryptedRevisions {
     }
   }
 
-  append(user: string, record: Stored, admit: (growth: number) => Response | null) {
+  commit(user: string, input: unknown, admit: Admission) {
+    const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
+    if (!Array.isArray(input) || !input.length || input.length > 128) return invalid();
+    const records: Stored[] = [];
+    for (const row of input) {
+      if (!Array.isArray(row) || row.length !== 5 || !row.every(v => typeof v === "string")) return invalid();
+      const [library, branch, parent, id, packet] = row;
+      if (!library || !branch || !parent || !id || !packet ||
+          !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
+          parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
+      const bytes = Buffer.from(packet, "base64");
+      if (bytes.length < 41 || bytes.length > 4096 || bytes[0] !== 1 || bytes.toString("base64") !== packet ||
+          new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) return invalid();
+      records.push({ library, branch, parent, id, bytes });
+    }
+    return withFullDurability(this.db, () => this.db.transaction(() => records.map(record => {
+      const saved = this.insert(user, record, admit);
+      // Roll back the entire group, including any usage charges.
+      if (!saved) throw Response.json({ error: "Branch changed" }, { status: 409 });
+      if (saved instanceof Response) throw saved;
+      return saved.id;
+    })).immediate(), "at-least-FULL");
+  }
+
+  append(user: string, record: Stored, admit: Admission) {
+    return withFullDurability(this.db, () =>
+      this.db.transaction(() => this.insert(user, record, admit)).immediate(), "at-least-FULL");
+  }
+
+  private insert(user: string, record: Stored, admit: Admission) {
     const { library, branch, parent, id, bytes } = record;
     const scope = this.key(library), writer = this.key(branch);
-    return withFullDurability(this.db, () => this.db.transaction(() => {
-      const last = this.db.query<{ id: Identifier }, Identifier[]>(`
-        SELECT id FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? ORDER BY seq DESC LIMIT 1
-      `).get(user, scope, writer);
-      const head = last ? hex(last.id) : undefined;
-      const prior = this.read(user, library, id);
-      if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
+    const last = this.db.query<{ id: Identifier }, Identifier[]>(`
+      SELECT id FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? ORDER BY seq DESC LIMIT 1
+    `).get(user, scope, writer);
+    const head = last ? hex(last.id) : undefined;
+    const prior = this.read(user, library, id);
+    if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
 
-      const seq = this.db.query<{ next: number }, Identifier[]>(`
-        SELECT coalesce(max(seq),0)+1 AS next FROM encrypted_revisions WHERE user_id=? AND library=?
-      `).get(user, scope)!.next;
-      // A draft starts at an existing revision. Only the first branch creates a root.
-      if (head || seq === 1) {
-        if (parent !== (head ?? "new")) return null;
-      } else {
-        if (!this.position(user, scope, parent)) return null;
-        if (seq > MAX_BRANCHES && this.db.query(`
-          SELECT DISTINCT branch FROM encrypted_revisions WHERE user_id=? AND library=? LIMIT 1 OFFSET ?
-        `).get(user, scope, MAX_BRANCHES - 1)) {
-          return Response.json({ error: "Too many notebook branches" }, { status: 422 });
-        }
+    const seq = this.db.query<{ next: number }, Identifier[]>(`
+      SELECT coalesce(max(seq),0)+1 AS next FROM encrypted_revisions WHERE user_id=? AND library=?
+    `).get(user, scope)!.next;
+    // A draft starts at an existing revision. Only the first branch creates a root.
+    if (head || seq === 1) {
+      if (parent !== (head ?? "new")) return null;
+    } else {
+      if (!this.position(user, scope, parent)) return null;
+      if (seq > MAX_BRANCHES && this.db.query(`
+        SELECT DISTINCT branch FROM encrypted_revisions WHERE user_id=? AND library=? LIMIT 1 OFFSET ?
+      `).get(user, scope, MAX_BRANCHES - 1)) {
+        return Response.json({ error: "Too many notebook branches" }, { status: 422 });
       }
+    }
 
-      const refusal = admit(bytes.length + REVISION_OVERHEAD);
-      if (refusal) return refusal;
-      this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)`, [user, scope, seq, writer, this.key(parent), this.key(id), bytes]);
-      return { id, head: id };
-    }).immediate(), "at-least-FULL");
+    const refusal = admit(bytes.length + REVISION_OVERHEAD);
+    if (refusal) return refusal;
+    this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)`, [user, scope, seq, writer, this.key(parent), this.key(id), bytes]);
+    return { id, head: id };
   }
 }
 

@@ -20,6 +20,8 @@ export type RevisionInfo = {
     action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part'
 }
 type Header = { id: string; parent: string; branch: string }
+type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
+
 type Token = () => Promise<string>
 const INLINE_LIMIT = 4096
 
@@ -438,7 +440,8 @@ export class Notebook {
         if (!token || this.closed) throw Error('Notebook is locked')
         if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
         if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
-        const send = () => fetch((legacy?.base ?? this.url) + path, {
+        const url = path === 'commit' ? new URL('/api/encrypted/commit', this.url) : (legacy?.base ?? this.url) + path
+        const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
@@ -610,10 +613,44 @@ export class Notebook {
         return id
     }
 
+    private async commit(rows: Upload[], signal?: AbortSignal) {
+        const response = await this.request('commit', signal, { body: encode(rows) })
+        const ids = await response.json()
+        if (!Array.isArray(ids) || ids.length !== rows.length || rows.some((row, i) => row[3] !== ids[i]))
+            throw Error('Wrong revision receipts')
+    }
+
     async flushDraft(writer: string, signal?: AbortSignal) {
-        for (const [id, branch] of [...this.unsent]) {
-            if (branch === writer && this.unsent.has(id)) await this.publish(id, signal)
+        const rows: Upload[] = []
+        let batch = true
+        const flush = async () => {
+            if (rows.length > 1) {
+                try {
+                    await this.commit(rows, signal)
+                } catch (error) {
+                    if ((error as { status?: number }).status !== 404) throw error
+                    batch = false
+                }
+                // One verified pull covers this whole chain of parents.
+                if (batch) await this.confirm(rows.at(-1)![3], signal, true)
+            }
+            for (const [, , , id] of rows.splice(0)) if (this.unsent.has(id)) await this.publish(id, signal)
         }
+        for (const id of [...this.unsent.keys()]) {
+            if (this.unsent.get(id) !== writer) continue
+            const sealed = batch ? await this.required(id) : undefined
+            if (!sealed || sealed.length > INLINE_LIMIT) {
+                await flush()
+                if (this.unsent.has(id)) await this.publish(id, signal)
+                continue
+            }
+            const [branch, parent, source] = this.index.routing(id, sealed, true)
+            if (branch !== writer || !parent || source || this.unsent.has(parent) && rows.at(-1)?.[3] !== parent)
+                throw Error('Invalid draft chain')
+            rows.push([this.library, branch, parent, id, btoa(String.fromCharCode(...sealed))])
+            if (rows.length === 128) await flush()
+        }
+        await flush()
     }
 
     private async checkPages(parent: string, source: string) {
@@ -859,8 +896,8 @@ export class Notebook {
         await this.confirm(id, signal)
     }
 
-    private async confirm(id: string, signal?: AbortSignal) {
-        await this.pull(false, signal)
+    private async confirm(id: string, signal?: AbortSignal, inline = false) {
+        await this.pull(inline, signal)
         if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
     }
 

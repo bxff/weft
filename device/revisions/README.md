@@ -146,7 +146,7 @@ To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its 
 
 To set up a new tablet with several notebooks, call `Notebook.recover` for each one on the same relay. Pass the open sessions to `restoreTablet(deviceToken, sessions)` and save the returned profile on the new tablet. Use a fresh encrypted tablet token. Each notebook starts at its own verified revision.
 
-When catching up, clients request up to 128 revisions at a time. The relay includes encrypted packets up to 4 KiB in the same response. Older clients and relays use a 1 KiB limit. The client fetches larger packets separately and verifies each revision before advancing.
+When reconnecting, the browser sends up to 128 small saves in one request. The relay accepts the group together. Each save keeps its own revision ID. Readers request up to 128 revisions at a time. The relay includes encrypted packets up to 4 KiB in the same response. Older clients and relays use a 1 KiB limit. The client fetches larger packets separately and verifies each revision before advancing.
 
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
 
