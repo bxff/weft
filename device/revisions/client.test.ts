@@ -383,6 +383,22 @@ test('the companion captures offline undo and image replacements, then reconcile
         try {
             const relay = 'http://127.0.0.1:' + proxy.port
             const { profile, keyFile } = createTabletEnrollment(relay, document, token, { relay, key, library })
+            const revision = [...packets.keys()].at(-1)
+            const importFile = (revision: string | undefined) => JSON.stringify({ ...JSON.parse(keyFile), revision })
+            const imported = importFile(revision)
+            const api = cloud.store.mintApiKey('import', 'offline', true).key
+            await withBridge(relay, api, importFile([...packets.keys()][0]), async bridge => {
+                await expect(bridge('--publish-initial')).rejects.toThrow()
+            }, dir)
+            await withBridge(relay, api, imported, async bridge => {
+                loseRestore = true
+                await expect(bridge('--publish-initial')).rejects.toThrow()
+                expect(loseRestore).toBe(false)
+                for (let i = 0; i < 2; i++) expect(await bridge('--publish-initial')).toBe(revision)
+            }, dir)
+            await withBridge(relay, api, imported, async bridge => {
+                expect((await bridge('--trace')).split('\n').map(row => JSON.parse(row).revision)).toEqual([...packets.keys()])
+            })
             const draft = profile.sync.replica
             expect(createTabletEnrollment(relay, document, token).profile.sync.replica).not.toBe(draft)
             expect(keyFile).not.toContain(token)
@@ -906,7 +922,7 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
     }
 })
 
-async function withBridge(origin: string, script: string, keyFile: string, test: (bridge: (...args: string[]) => Promise<string>) => Promise<void>) {
+async function withBridge(origin: string, script: string, keyFile: string, test: (bridge: (...args: string[]) => Promise<string>) => Promise<void>, journal?: string) {
     const cache = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
     try {
         const file = join(cache, 'key')
@@ -916,7 +932,7 @@ async function withBridge(origin: string, script: string, keyFile: string, test:
         const bridge = async (...args: string[]) => {
             const bin = fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url))
             const child = Bun.spawn([bin, ...args], { env: {
-                WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: dir,
+                WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: journal ?? dir,
             } })
             const output = await new Response(child.stdout).text()
             if (await child.exited) throw Error('Bridge failed')

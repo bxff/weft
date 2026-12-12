@@ -82,6 +82,8 @@ With a library key, pass `-- --library` after `bridge` to list notebook and fold
 
 Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
 
+For a one-time import, use `Journal::capture` to write each save to a new local notebook. Keep the original journal and put its final revision ID in the notebook key file. Set `WEFT_CACHE` to the journal directory and run the bridge with `--publish-initial`. It checks the uploaded history against a fresh download. After an interruption, rerun it with the same directory and key. Only add the notebook to your library after the command prints the expected revision.
+
 To follow a save across devices, pass `--trace` instead of a cursor. With a library key, use `-- --library "$DOCUMENT_ID" --trace`. The bridge syncs first, so it shows confirmed saves. To see edits waiting to upload, iterate over `book.trace()` in the local JavaScript session or call `journal.history().trace(index)` in Rust, starting at zero. The output leaves out filenames and page contents.
 
 Match packets by ID across devices. The ID is the SHA-256 hash of the encrypted bytes. Rows can arrive in a different order. A large save spans several packets. Its closing `Edit` points to the last `Part` as its parent.

@@ -180,6 +180,47 @@ fn inline(body: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Feed {
+    fn api(relay: &str, library: &str, api: &str) -> io::Result<Self> {
+        if !api.strip_prefix("chs_").is_some_and(|v| identifier(v, 64)) {
+            return Err(invalid());
+        }
+        Self::new(relay, library, Auth::Api(api.into()), http_client()?)
+    }
+
+    async fn push(
+        &self,
+        mut disk: Storage<'_>,
+        range: std::ops::Range<usize>,
+        writer: &str,
+        mut initial: bool,
+    ) -> io::Result<bool> {
+        for slot in range {
+            let pending = disk.with(|log| {
+                let id = &log.ids()[slot];
+                let (branch, parent) = log.route(id).ok_or_else(invalid)?;
+                // Only the originating tablet can have unsent live revisions
+                // before its first fork. Never republish a missing peer entry.
+                initial &= branch == self.live;
+                if log.history().is_confirmed(id) {
+                    return Ok(None);
+                }
+                if branch != writer && !initial {
+                    return Err(invalid());
+                }
+                Ok(Some((
+                    id.clone(),
+                    branch.to_owned(),
+                    parent.to_owned(),
+                    log.packet(id)?,
+                )))
+            })?;
+            if let Some((id, branch, parent, bytes)) = pending {
+                self.put(&id, &branch, &parent, bytes).await?;
+            }
+        }
+        Ok(initial)
+    }
+
     fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
         let url = Url::parse(relay).map_err(|_| invalid())?;
         let origin = url.origin().ascii_serialization();
@@ -423,31 +464,15 @@ impl Relay {
             let end = log.ids().len();
             (end, log.history().head(&self.writer).ok_or_else(invalid)?)
         };
-        let mut initial = self.initial;
-        for slot in self.sent..end {
-            let pending = Storage::Tablet(disk).with(|log| {
-                let id = &log.ids()[slot];
-                let (branch, parent) = log.route(id).ok_or_else(invalid)?;
-                // Only the originating tablet can have unsent live revisions
-                // before its first fork. Never republish a missing peer entry.
-                initial &= branch == self.feed.live;
-                if log.history().is_confirmed(id) {
-                    return Ok(None);
-                }
-                if branch != self.writer && !initial {
-                    return Err(invalid());
-                }
-                Ok(Some((
-                    id.clone(),
-                    branch.to_owned(),
-                    parent.to_owned(),
-                    log.packet(id)?,
-                )))
-            })?;
-            if let Some((id, branch, parent, bytes)) = pending {
-                self.feed.put(&id, &branch, &parent, bytes).await?;
-            }
-        }
+        let initial = self
+            .feed
+            .push(
+                Storage::Tablet(disk),
+                self.sent..end,
+                &self.writer,
+                self.initial,
+            )
+            .await?;
         if !disk.lock().unwrap().history().is_confirmed(&source) {
             self.pull(disk).await?;
             if !disk.lock().unwrap().history().is_confirmed(&source) {
@@ -630,6 +655,52 @@ fn journal_dir(cache: &std::path::Path, scope: &str) -> io::Result<std::path::Pa
 }
 
 impl Notebook {
+    /// Upload an unpublished journal from an offline import. Only a byte-for-byte
+    /// prefix can be resumed. Read back every packet before listing the notebook.
+    pub async fn publish_initial(
+        relay: &str,
+        key_file: &[u8],
+        api_key: &str,
+        directory: &std::path::Path,
+    ) -> io::Result<String> {
+        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
+        if key.version != 1 {
+            return Err(invalid());
+        }
+        let pin = key.revision.ok_or_else(invalid)?;
+        let scope = &key.library;
+        let feed = Feed::api(relay, scope, api_key)?;
+        let vault = || Vault::from_hex(scope, &key.key).map_err(io::Error::other);
+        let mut log = Journal::open(directory, vault()?)?;
+        let end = log.ids().len();
+        if end == 0
+            || log.history().head(scope).as_ref() != Some(&pin)
+            || log.ids()[end - 1] != pin
+            || log.ids().any(|id| {
+                log.route(id).is_none_or(|(b, _)| b != scope) || log.history().is_confirmed(id)
+            })
+            || log.read(&pin, "document")?.as_deref() != Some(key.document.as_bytes())
+        {
+            return Err(invalid());
+        }
+        let dir = tempfile::tempdir()?;
+        let mut copy = Journal::open(dir.path(), vault()?)?;
+        feed.pull(Storage::Local(&mut copy), None).await?;
+        let start = copy.ids().len();
+        if !copy.ids().eq(log.ids().take(start)) {
+            return Err(invalid());
+        }
+        if start < end {
+            feed.push(Storage::Local(&mut log), start..end, scope, false)
+                .await?;
+            feed.pull(Storage::Local(&mut copy), None).await?;
+            if !copy.ids().eq(log.ids()) {
+                return Err(invalid());
+            }
+        }
+        Ok(pin)
+    }
+
     /// The caller chooses the trusted origin independently of the key file.
     /// The API key authorizes HTTP requests. Only the recovery key opens the log.
     pub async fn recover(
@@ -651,14 +722,7 @@ impl Notebook {
         directory: &std::path::Path,
         key: &crate::RecoveryKey,
     ) -> io::Result<Self> {
-        if !api_key
-            .strip_prefix("chs_")
-            .is_some_and(|v| identifier(v, 64))
-        {
-            return Err(invalid());
-        }
-        let auth = Auth::Api(api_key.into());
-        let feed = Feed::new(relay, &key.library, auth, http_client()?)?;
+        let feed = Feed::api(relay, &key.library, api_key)?;
         let vault = Vault::from_hex(&key.library, &key.key).map_err(io::Error::other)?;
         let mut book = Self {
             log: Journal::open(directory, vault)?,

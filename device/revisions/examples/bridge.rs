@@ -18,6 +18,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = fs::read(env::var("WEFT_KEY_FILE")?)?;
     let cache = env::var("WEFT_CACHE")?;
     let mut args = env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--publish-initial") {
+        if args.len() != 1 {
+            return Err("Unexpected arguments".into());
+        }
+        println!(
+            "{}",
+            runtime.block_on(Notebook::publish_initial(
+                &relay,
+                &file,
+                &api,
+                Path::new(&cache)
+            ))?
+        );
+        return Ok(());
+    }
     let book = if args.peek().is_some_and(|arg| arg == "--library") {
         args.next();
         let library = runtime.block_on(Library::recover(&relay, &file, &api, Path::new(&cache)))?;
