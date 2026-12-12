@@ -10,7 +10,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, document_pages, notebook_pages, revise_pages, independent_move, valid_image, valid_asset_filename, merge_appends } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, document_pages, notebook_pages, revise_pages, independent_move, valid_image, valid_asset_filename, merge_appends } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -121,6 +121,132 @@ function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array,
     return result
 }
 
+type Folder = { document: string; metadata: string }
+type Entry = Folder & { book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+type Access = 'online' | 'local'
+
+// One encrypted directory points to independent notebook histories. Its
+// revision changes when the library changes, regardless of how often we draw.
+type OpenLibrary = {
+    root: Notebook; key: NotebookKey; token: Token; store: KeyValueStorage; signal: AbortSignal | undefined
+    tip: string; bytes: Uint8Array; entries: Entry[]
+}
+
+export class Library {
+    #session: OpenLibrary | undefined
+
+    private constructor(session: OpenLibrary) { this.#session = session }
+
+    get #current() {
+        if (!this.#session) throw Error('Library closed')
+        this.#session.signal?.throwIfAborted()
+        return this.#session
+    }
+
+    static async create(relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
+        const key = newNotebookKey(relay)
+        const root = await Notebook.open(key, token, store, signal)
+        try {
+            const empty = encode([])
+            const tip = await root.commitDirectory('new', undefined, empty)
+            return new Library({ root, key, token, store, signal, tip, bytes: empty, entries: [] })
+        } catch (error) {
+            root.close()
+            throw error
+        }
+    }
+
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
+        const { document, revision, ...key } = readKey(file, relay)
+        if (document || !revision) throw Error('Expected a library key')
+        const root = await Notebook.open(key, token, store, signal)
+        try {
+            if (mode === 'online') await root.pull()
+            const tip = root.directoryHead(revision)
+            if (!tip) throw Error('Incomplete library history')
+            const bytes = await root.read(tip, 'directory')
+            if (!bytes) throw Error('Missing directory')
+            const entries = decode(read_directory(bytes, key.library))
+            return new Library({ root, key, token, store, signal, tip, bytes, entries })
+        } catch (error) {
+            root.close()
+            throw error
+        }
+    }
+
+    get keyFile() {
+        const { key, tip } = this.#current
+        return JSON.stringify({ version: 2, ...key, revision: tip })
+    }
+
+    list() {
+        return this.#current.entries.map(({ document, metadata, book }) =>
+            ({ document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder' }))
+    }
+
+    async open(document: string, mode: Access = 'online') {
+        const { key: { relay }, entries, token, store, signal } = this.#current
+        const book = entries.find(item => item.document === document)?.book
+        if (!book) throw Error('Unknown notebook')
+        const { key, library, revision } = book
+        const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
+        const child = await Notebook.recover(file, relay, token, store, signal, mode)
+        if (!this.#session || signal?.aborted) {
+            child.book.close()
+            throw Error('Library closed')
+        }
+        return child
+    }
+
+    async add(files: (string | Folder)[]) {
+        if (!files.length) throw Error('Expected at least one library entry')
+        const { key: { relay, library }, root, tip, bytes, entries: saved } = this.#current
+        const entries = saved.slice()
+        for (const file of files) {
+            if (typeof file !== 'string') {
+                entries.push({ document: file.document, metadata: file.metadata })
+                continue
+            }
+            const { token, store, signal } = this.#current
+            const item = await Notebook.recover(file, relay, token, store, signal)
+            try {
+                const meta = await item.book.read(item.tip, 'metadata')
+                const content = await item.book.read(item.tip, 'content')
+                if (!meta || !content) throw Error('Incomplete notebook')
+                document_pages(content)
+                const metadata = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(meta)
+                const { key } = readKey(file, relay)
+                entries.push({ document: item.document, metadata, book: {
+                    library: item.library, key, revision: item.tip, kind: decode(content).fileType,
+                } })
+            } finally {
+                item.book.close()
+            }
+        }
+        entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
+        const after = encode(entries)
+        const ordered = decode(read_directory(after, library))
+        const id = await root.commitDirectory(tip, bytes, after)
+        Object.assign(this.#current, { tip: id, bytes: after, entries: ordered })
+    }
+
+    close() {
+        this.#session?.root.close()
+        this.#session = undefined
+    }
+}
+
+function readKey(file: string, relay: string) {
+    const invalid = Error('Invalid notebook key file')
+    if (file.length > 4096) throw invalid
+    relay = origin(relay)
+    let data
+    try { data = parse_recovery_key(new TextEncoder().encode(file), relay) } catch { throw invalid }
+    const { library, key, document, revision } = data
+    data.free()
+    return { relay, library, key, document, revision }
+}
+
 const busyEditors = new WeakSet<KeyValueStorage>()
 
 export class Notebook {
@@ -148,8 +274,9 @@ export class Notebook {
         this.history = new History(vaultFor(credential))
     }
 
-    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage) {
+    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
         const book = new Notebook(credential, token, store)
+        if (signal) book.signal = signal
         try {
             book.cursor = await store.get(book.prefix + 'cursor')
             if (book.cursor) {
@@ -186,16 +313,12 @@ export class Notebook {
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: 'online' | 'local' = 'online') {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
         const invalid = Error('Invalid notebook key file')
-        if (file.length > 4096) throw invalid
-        let data
-        try { data = parse_recovery_key(new TextEncoder().encode(file), origin(relay)) } catch { throw invalid }
-        const { library, key, document, revision } = data
-        data.free()
-        const book = await Notebook.open({ relay, library, key }, token, store)
+        const { library, key, document, revision } = readKey(file, relay)
+        if (!document) throw invalid
+        const book = await Notebook.open({ relay, library, key }, token, store, signal)
         try {
-            if (signal) book.signal = signal
             if (mode === 'online') await book.pull()
             const tip = book.head(library)
             if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
@@ -233,6 +356,17 @@ export class Notebook {
         if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
     }
 
+    directoryHead(pin: string) { return this.index.directory_head(pin) }
+
+    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array) {
+        const changes = new Changes()
+        changes.put('directory', before, after)
+        const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
+        const id = Vault.id(sealed)
+        await this.send(id, sealed, [this.library, parent], undefined, true)
+        return id
+    }
+
     forks() { return this.index.forks() }
     head(branch: string) { return this.index.head(branch) }
     versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
@@ -252,11 +386,20 @@ export class Notebook {
         if (!token || this.closed) throw Error('Notebook is locked')
         if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
         if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
-        const response = await fetch((legacy?.base ?? this.url) + path, {
+        const send = () => fetch((legacy?.base ?? this.url) + path, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
         })
+        let response = await send()
+        const seconds = Number(response.headers.get('retry-after'))
+        if (response.status === 429 && seconds >= 1 && seconds <= 3) {
+            await response.body?.cancel()
+            await new Promise(resolve => setTimeout(resolve, seconds * 1000))
+            this.checkOpen()
+            signal?.throwIfAborted()
+            response = await send()
+        }
         if (!response.ok) throw Object.assign(Error('Notebook sync failed'), { status: response.status })
         return response
     }
@@ -657,8 +800,9 @@ export class Notebook {
             const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
             if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
         } catch (error) {
-            // Never replay a restore on a newer head after a lost reply.
-            if (!verifyLostReply) throw error
+            // Resolve a lost reply by checking the exact save on the next pull.
+            const status = (error as { status?: number })?.status
+            if (!verifyLostReply || status && status < 500) throw error
         }
         await this.confirm(id, signal)
     }

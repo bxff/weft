@@ -135,13 +135,27 @@ impl Feed {
     }
 
     async fn request(&self, request: RequestBuilder, limit: usize) -> io::Result<Vec<u8>> {
-        let mut response = match &self.auth {
+        let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
             Auth::Api(key) => request.bearer_auth(key),
+        };
+        let mut response = request
+            .try_clone()
+            .ok_or_else(invalid)?
+            .send()
+            .await
+            .map_err(io::Error::other)?;
+        if response.status() == 429 {
+            let delay = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            if let Some(seconds @ 1..=3) = delay {
+                drop(response);
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                response = request.send().await.map_err(io::Error::other)?;
+            }
         }
-        .send()
-        .await
-        .map_err(io::Error::other)?;
         if !response.status().is_success() {
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
@@ -387,6 +401,77 @@ pub struct Notebook {
     document: String,
 }
 
+/// A verified directory snapshot. Each book opens its own journal lazily.
+pub struct Library {
+    entries: Vec<crate::directory::Entry>,
+    cache: std::path::PathBuf,
+    relay: String,
+    api: String,
+}
+
+impl Library {
+    pub async fn recover(
+        relay: &str,
+        key_file: &[u8],
+        api: &str,
+        cache: &std::path::Path,
+    ) -> io::Result<Self> {
+        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
+        if key.version != 2 {
+            return Err(invalid());
+        }
+        let root = Notebook::load(relay, api, &journal_dir(cache, &key.library)?, &key).await?;
+        let head = root
+            .history()
+            .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        let bytes = root.read(&head, "directory")?.ok_or_else(invalid)?;
+        Ok(Self {
+            entries: crate::directory::decode(&bytes, &key.library).map_err(io::Error::other)?,
+            cache: cache.into(),
+            relay: key.relay,
+            api: api.into(),
+        })
+    }
+
+    /// Native document IDs and metadata, including folders.
+    pub fn list(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .map(|e| (e.document.as_str(), e.metadata.as_str()))
+    }
+
+    pub async fn open(&self, document: &str) -> io::Result<Notebook> {
+        let book = self
+            .entries
+            .iter()
+            .find(|e| e.document == document)
+            .and_then(|e| e.book.as_ref())
+            .ok_or_else(invalid)?;
+        let key = crate::RecoveryKey {
+            version: 1,
+            document: document.into(),
+            relay: self.relay.clone(),
+            library: book.library.clone(),
+            key: book.key.clone(),
+            revision: Some(book.revision.clone()),
+        };
+        Notebook::load(
+            &self.relay,
+            &self.api,
+            &journal_dir(&self.cache, &book.library)?,
+            &key,
+        )
+        .await
+    }
+}
+
+fn journal_dir(cache: &std::path::Path, scope: &str) -> io::Result<std::path::PathBuf> {
+    let dir = cache.join(scope);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
 impl Notebook {
     /// The caller chooses the trusted origin independently of the key file.
     /// The API key authorizes HTTP requests. Only the recovery key opens the log.
@@ -396,26 +481,40 @@ impl Notebook {
         api_key: &str,
         directory: &std::path::Path,
     ) -> io::Result<Self> {
+        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
+        if key.version != 1 {
+            return Err(invalid());
+        }
+        Self::load(relay, api_key, directory, &key).await
+    }
+
+    async fn load(
+        relay: &str,
+        api_key: &str,
+        directory: &std::path::Path,
+        key: &crate::RecoveryKey,
+    ) -> io::Result<Self> {
         if !api_key
             .strip_prefix("chs_")
             .is_some_and(|v| identifier(v, 64))
         {
             return Err(invalid());
         }
-        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
         let auth = Auth::Api(api_key.into());
         let feed = Feed::new(relay, &key.library, auth, http_client()?)?;
         let vault = Vault::from_hex(&key.library, &key.key).map_err(io::Error::other)?;
         let mut book = Self {
             log: Journal::open(directory, vault)?,
             feed,
-            document: key.document,
+            document: key.document.clone(),
         };
         book.sync().await?;
         if key
             .revision
-            .is_some_and(|id| !book.history().live_contains(book.library(), &id))
-            || book.read(&book.head(), "document")?.as_deref() != Some(book.document.as_bytes())
+            .as_deref()
+            .is_some_and(|id| !book.history().live_contains(book.library(), id))
+            || key.version == 1
+                && book.read(&book.head(), "document")?.as_deref() != Some(book.document.as_bytes())
         {
             return Err(invalid());
         }

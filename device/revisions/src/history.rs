@@ -958,6 +958,20 @@ impl History {
         self.entries.contains_key(id)
     }
 
+    // A notebook key and a directory key can never open the same journal.
+    pub fn directory_head(&self, pin: &str) -> Option<String> {
+        let head = self.head(&self.live)?;
+        (self.is_confirmed(&head)
+            && self.live_contains(&hex::encode(self.vault.scope), pin)
+            && self.entries.values().all(|e| {
+                e.header.action == Action::Edit
+                    && e.header.branch == self.live
+                    && e.files.len() == 1
+                    && e.files.get("directory").is_some_and(|f| f.value.is_some())
+            }))
+        .then_some(head)
+    }
+
     // Every branch advances linearly, so all of its accepted revisions are
     // ancestors of the current tip. A draft receipt cannot pin a live page.
     pub fn live_contains(&self, branch: &str, id: &str) -> bool {

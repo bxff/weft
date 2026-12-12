@@ -11,7 +11,7 @@ import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
+import { Action, Changes, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -901,6 +901,116 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
     }
 })
 
+async function withBridge(origin: string, script: string, keyFile: string, test: (bridge: (...args: string[]) => Promise<string>) => Promise<void>) {
+    const cache = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
+    try {
+        const file = join(cache, 'key')
+        writeFileSync(file, keyFile, { mode: 0o600 })
+        const dir = join(cache, 'journal')
+        mkdirSync(dir)
+        const bridge = async (...args: string[]) => {
+            const bin = fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url))
+            const child = Bun.spawn([bin, ...args], { env: {
+                WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: dir,
+            } })
+            const output = await new Response(child.stdout).text()
+            if (await child.exited) throw Error('Bridge failed')
+            return output.trim()
+        }
+        await test(bridge)
+    } finally {
+        rmSync(cache, { recursive: true, force: true })
+    }
+}
+
+test('one library key follows new books and their independent saves', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const source = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const foreign = newNotebookKey(source.relay)
+    const drop = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+        const url = new URL(req.url)
+        const reply = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
+        // Lose the receipt for every accepted directory write.
+        return req.method === 'PUT' && reply.ok && ![source, foreign].some(k => url.pathname.includes(k.library))
+            ? new Response(null, { status: 502 }) : reply
+    } })
+    const url = 'http://127.0.0.1:' + drop.port
+    const { key } = relay.store.mintApiKey('u', 'sdk', true)
+    const token = async () => key
+    const folder = crypto.randomUUID(), document = crypto.randomUUID()
+    const item = (document: string, parent = '') => ({ document, metadata: JSON.stringify({
+        type: 'CollectionType', parent, visibleName: 'Design',
+    }) })
+    source.relay = foreign.relay = url
+    const original = await Notebook.open(source, token, new MemoryStorage())
+    const file = JSON.stringify({ ...source, version: 1, document, revision: null })
+    const disk = new MemoryStorage()
+    const library = await Library.create(url, token, disk)
+    const backup = library.keyFile
+    const recover = (file: string, relay = url) => Library.recover(file, relay, token, new MemoryStorage())
+    const stale = await recover(backup)
+    try {
+        const seed = edit('', 'start')
+        seed.put('document', undefined, encode(document))
+        seed.put('metadata', undefined, encode(JSON.stringify({
+            type: 'DocumentType', parent: folder, visibleName: 'Sketchbook',
+        })))
+        seed.put('content', undefined, encode(JSON.stringify({
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: crypto.randomUUID(), idx: { value: 'aa' } }] },
+        })))
+        const first = await original.stage(source.library, 'new', seed)
+        await original.publish(first)
+        await expect(library.add([file])).rejects.toBe('Missing folder or folder cycle')
+        await expect(library.add([item(folder, document), item(document, folder)])).rejects.toBe('Missing folder or folder cycle')
+        await library.add([file, item(folder)])
+        await expect(library.add([item(folder.toUpperCase())])).rejects.toBe('Invalid encrypted object')
+        await expect(stale.add([item(crypto.randomUUID())])).rejects.toMatchObject({ status: 409 })
+        expect(JSON.stringify(library)).toBe('{}')
+        const next = await original.stage(source.library, first, edit('start', 'latest'))
+        await original.publish(next)
+        const reader = await recover(backup)
+        expect(reader.keyFile).toBe(library.keyFile)
+        expect(reader.list().map(e => e.kind).sort()).toEqual(['folder', 'notebook'])
+        const { book, tip } = await reader.open(document)
+        expect(tip).toBe(next)
+        expect(await book.read(tip, 'page/text')).toEqual(encode('latest'))
+        book.close()
+        reader.close()
+        for (const name of await disk.keys('')) {
+            const value = new TextDecoder().decode((await disk.get(name))!)
+            for (const secret of [document, source.key, 'Sketchbook']) expect(name + value).not.toContain(secret)
+        }
+        const offline = await Library.recover(backup, url, async () => { throw Error('offline') }, disk, undefined, 'local')
+        const cached = await offline.open(document, 'local')
+        expect(cached.tip).toBe(first)
+        cached.book.close()
+        offline.close()
+        expect(() => reader.list()).toThrow('closed')
+        const mixed = await Notebook.open(foreign, token, new MemoryStorage())
+        const directory = new Changes()
+        directory.put('directory', undefined, encode('[]'))
+        const wrong = await mixed.stage(draft, 'new', directory)
+        await mixed.publish(wrong)
+        mixed.close()
+        await expect(recover(JSON.stringify({ ...foreign, version: 2, revision: wrong }))).rejects.toThrow('Incomplete library')
+        await expect(recover(file)).rejects.toThrow('Expected a library key')
+        await expect(recover(JSON.stringify({ ...JSON.parse(backup), document: '' }))).rejects.toThrow('Invalid notebook key')
+        await expect(recover(JSON.stringify({ ...source, version: 2, revision: first }))).rejects.toThrow('Incomplete library')
+        await expect(recover(backup, 'https://wrong.invalid')).rejects.toThrow('Invalid notebook key')
+        await expect(recover(JSON.stringify({ ...JSON.parse(backup), revision: first }))).rejects.toThrow('Incomplete library')
+        await withBridge(url, key, backup, async bridge => {
+            expect(await bridge('--library')).toContain('Sketchbook')
+            expect(JSON.parse(await bridge('--library', document, first)).revision).toBe(next)
+        })
+    } finally {
+        stale.close()
+        original.close()
+        library.close()
+        drop.stop(true)
+        relay.stop()
+    }
+})
+
 test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
@@ -916,27 +1026,11 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         seed.put('document', undefined, encode(document))
         const root = await tablet.stage(library, 'new', seed)
         await tablet.publish(root)
-        const cache = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
-        try {
-            const file = join(cache, 'key')
-            writeFileSync(file, keyFile, { mode: 0o600 })
-            const dir = join(cache, 'journal')
-            mkdirSync(dir)
-            const bridge = async (...args: string[]) => {
-                const bin = fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url))
-                const child = Bun.spawn([bin, ...args], { env: {
-                    WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: dir,
-                } })
-                const output = await new Response(child.stdout).text()
-                if (await child.exited) throw Error('Bridge failed')
-                return output.trim()
-            }
+        await withBridge(origin, script, keyFile, async bridge => {
             expect(JSON.parse(await bridge())).toEqual({ revision: root, files: ['document', 'page/text'] })
             expect(await bridge(root)).toBe('')
             await expect(bridge('ff'.repeat(32))).rejects.toThrow('Bridge failed')
-        } finally {
-            rmSync(cache, { recursive: true, force: true })
-        }
+        })
         const { book: first } = await open(), { book: second } = await open(true)
         const saved = await first.saveEdit(root, edit('before', 'local'))
         await expect(second.saveEdit(root, edit('before', 'other tab'))).rejects.toThrow('Cannot advance')

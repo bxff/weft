@@ -132,10 +132,19 @@ pub struct RecoveryKey {
     relay: String,
     pub library: String,
     pub key: String,
+    #[serde(default, deserialize_with = "present_document")]
     pub document: String,
     // Require the field even when the first tablet has yet to sync.
     #[serde(deserialize_with = "Option::deserialize")]
     pub revision: Option<String>,
+}
+
+fn present_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let id = String::deserialize(d)?;
+    if !catalogue::uuid(&id) {
+        return Err(serde::de::Error::custom(INVALID));
+    }
+    Ok(id)
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -145,9 +154,13 @@ pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'sta
     }
     let key: RecoveryKey = serde_json::from_slice(file).map_err(|_| INVALID)?;
     let pin = key.revision.as_deref();
-    if key.version != 1
+    let valid = match key.version {
+        1 => !key.document.is_empty(),
+        2 => key.document.is_empty() && pin.is_some(),
+        _ => false,
+    };
+    if !valid
         || relay.strip_suffix('/').unwrap_or(relay) != key.relay
-        || !catalogue::uuid(&key.document)
         || !identifier(&key.library, 32)
         || !identifier(&key.key, 64)
         || pin.is_some_and(|id| !identifier(id, 64))
@@ -203,6 +216,7 @@ mod tests {
 }
 
 pub mod catalogue;
+pub mod directory;
 mod history;
 pub mod ink;
 #[cfg(all(unix, feature = "relay"))]

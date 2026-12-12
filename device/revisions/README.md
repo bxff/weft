@@ -63,7 +63,7 @@ If sync stalls, check the companion’s terminal. `Encrypted enrollment pending`
 
 ## Connect another app
 
-In **Settings → Access**, choose **Encrypted notebooks** and create an API key. Copy it now. The key lets the app read and write encrypted revisions across your account. It needs a local recovery file for each notebook it opens.
+In **Settings → Access**, choose **Encrypted notebooks** and create an API key. Copy it now. The key lets the app read and write encrypted revisions across your account. It also needs a local recovery key for the library or an individual notebook.
 
 Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to the new key and `WEFT_KEY_FILE` to the recovery file path. Only the API key goes to the relay.
 
@@ -75,6 +75,8 @@ On macOS or Linux, run the bridge from a checkout. It prints one JSON line per r
 export WEFT_CACHE="$(mktemp -d)"
 cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge
 ```
+
+With a library key, pass `-- --library` after `bridge` to list notebook and folder names. Pass `-- --library "$DOCUMENT_ID"` to read a notebook’s revisions.
 
 Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
 
@@ -100,6 +102,8 @@ let saved = book.publish(&packet).await?;
 Keep the encrypted packet until you have the receipt. If the reply goes missing, retry the same packet. If another writer got there first, call `book.sync().await?` and read the new revision before editing again.
 
 ### Bun
+
+For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
 Save this script in the repository root and set `PAGE_ID` to a page UUID.
 
