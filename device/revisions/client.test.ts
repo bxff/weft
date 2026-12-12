@@ -113,6 +113,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         images.put('second/photo', undefined, new Uint8Array(8192).fill(7))
         const photo = await reloaded.stage('03'.repeat(16), tip, images, Action.Replica)
         await reloaded.publish(photo)
+        expect(reloaded.forks()).toEqual([draft])
         const ink = await reloaded.stage(main, tip, edit(text, 'peer'))
         await reloaded.publish(ink)
         drop = true
@@ -663,12 +664,14 @@ test('the companion captures offline undo and image replacements, then reconcile
             const copyHistory = () => importer.stageLegacyHistory(archive, document, second)
             await expect(copyHistory()).rejects.toThrow('Page history changed during import')
             const partial = importer.head(archive)
-            const copied = await copyHistory()
+            await copyHistory()
             await importer.flushDraft(archive)
             importer.close()
             const restored = await recover(keyFile)
             try {
                 expect(restored.tip).toBe(liveTip)
+                expect(restored.book.forks()).toEqual([archive])
+                const copied = restored.book.head(restored.book.forks()[0]!)!
                 const history = restored.book.versions(copied, 'archive').reverse()
                 expect(history).toHaveLength(4)
                 expect(history[1]).toBe(partial)

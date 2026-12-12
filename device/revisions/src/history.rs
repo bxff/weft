@@ -247,12 +247,17 @@ fn native_ink(key: &str) -> bool {
     key.strip_suffix("/ink").is_some_and(crate::catalogue::uuid)
 }
 
+struct Branch {
+    kind: Action,
+    tip: String,
+}
+
 // Keep only the index in memory. Hosts persist the sealed packets by ID.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct History {
     vault: Vault,
     entries: HashMap<String, Entry>,
-    heads: HashMap<String, String>,
+    heads: BTreeMap<String, Branch>,
     live: String,
 }
 
@@ -287,7 +292,13 @@ impl History {
         if self.entries.is_empty() {
             self.live.clone_from(&header.branch);
         }
-        self.heads.insert(header.branch.clone(), id.into());
+        self.heads
+            .entry(header.branch.clone())
+            .and_modify(|b| id.clone_into(&mut b.tip))
+            .or_insert_with(|| Branch {
+                kind: header.action,
+                tip: id.into(),
+            });
         self.entries.insert(id.into(), Entry { header, files });
     }
 
@@ -298,6 +309,10 @@ impl History {
             id = &entry.header.parent;
             Some((current, entry))
         })
+    }
+
+    fn tip(&self, branch: &str) -> Option<&String> {
+        self.heads.get(branch).map(|b| &b.tip)
     }
 
     fn version(&self, id: &str, key: &str) -> Option<Fingerprint> {
@@ -558,7 +573,7 @@ impl History {
             return Err(INVALID);
         }
         let live = h.branch == self.live;
-        let follows = self.heads.get(&h.branch) == Some(&h.parent);
+        let follows = self.tip(&h.branch) == Some(&h.parent);
         let valid = match h.action {
             Action::Edit => {
                 h.source.is_empty()
@@ -656,7 +671,7 @@ impl History {
         Self {
             vault,
             entries: HashMap::new(),
-            heads: HashMap::new(),
+            heads: BTreeMap::new(),
             live: String::new(),
         }
     }
@@ -678,12 +693,12 @@ impl History {
     }
 
     pub fn head(&self, branch: &str) -> Option<String> {
-        self.heads.get(branch).cloned()
+        self.tip(branch).cloned()
     }
 
     // Merging and adopting are both durable, even after a live restore.
     pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
-        self.base_at(source, self.heads.get(&self.live).ok_or(STALE)?)
+        self.base_at(source, self.tip(&self.live).ok_or(STALE)?)
     }
 
     pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
@@ -698,22 +713,25 @@ impl History {
         self.adoption(writer).map(|(h, _)| h.source)
     }
 
+    pub fn forks(&self) -> Vec<String> {
+        self.heads
+            .iter()
+            .filter(|(_, b)| b.kind == Action::Fork)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub fn is_replica(&self, branch: &str) -> bool {
         self.heads
             .get(branch)
-            .and_then(|tip| {
-                self.path(tip)
-                    .take_while(|(_, e)| e.header.branch == branch)
-                    .last()
-            })
-            .is_some_and(|(_, e)| e.header.action == Action::Replica)
+            .is_some_and(|b| b.kind == Action::Replica)
     }
 
     pub fn replica_tips(&self) -> Result<Vec<String>, &'static str> {
         let mut tips = Vec::new();
-        for (branch, tip) in &self.heads {
-            if branch != &self.live && self.needs_merge(tip)? && self.is_replica(branch) {
-                tips.push(tip.clone());
+        for b in self.heads.values() {
+            if b.kind == Action::Replica && self.needs_merge(&b.tip)? {
+                tips.push(b.tip.clone());
             }
         }
         tips.sort_unstable();
@@ -788,7 +806,7 @@ impl History {
 
     /// Files that need three-way reconciliation on the client.
     pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
-        if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
+        if self.tip(&self.live).map(String::as_str) != Some(parent) {
             return Err(STALE);
         }
         self.integrate(parent, source, &mut Files::new(), true)
@@ -803,7 +821,7 @@ impl History {
         changes: Changes,
     ) -> Result<Vec<u8>, &'static str> {
         // A fork already frozen on a peer may arrive after the live branch advanced.
-        let live = self.heads.get(&self.live);
+        let live = self.tip(&self.live);
         if matches!(action, Action::Fork | Action::Replica) && live != Some(&parent)
             || action == Action::Adopt && live != Some(&source)
         {

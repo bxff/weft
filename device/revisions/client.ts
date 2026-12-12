@@ -210,6 +210,7 @@ export class Notebook {
         if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
     }
 
+    forks() { return this.index.forks() }
     head(branch: string) { return this.index.head(branch) }
     versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
     mergeBase(source: string) { return this.index.merge_base(source) }

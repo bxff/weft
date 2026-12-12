@@ -126,6 +126,8 @@ const tip = await book.stageLegacyHistory(writer, documentId, pageId)
 await book.flushDraft(writer)
 ```
 
-Keep the writer ID and use the same local store to retry. Read `book.versions(tip, 'archive')` for the revision IDs. At each revision, `archive/point` holds the original history entry as JSON and `archive/page` holds the binary snapshot with its ink and overlay.
+Keep the writer ID and use the same local store to retry. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
+
+Read `book.versions(tip, 'archive')` for the revision IDs. At each revision, `archive/point` holds the original history entry as JSON and `archive/page` holds the binary snapshot with its ink and overlay.
 
 This copies page versions only. Image files and unsent edits need a separate transfer. The importer stops if the timeline changes, has been truncated or has at least 5,000 operations. Each change, including its history entry and encryption overhead, must fit in 32 MiB.
