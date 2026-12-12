@@ -45,7 +45,7 @@ After the first upload, **Check a recovery key** verifies the notebook without w
 
 Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. You can view existing images. Adding images and opening PDFs aren’t supported yet.
 
-**Sync changes** uploads saved edits and merges tablet changes in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. The companion alone can combine edits to different pages.
+**Sync changes** uploads saved edits and merges tablet changes in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If a browser closes after uploading, a tablet can finish merging edits to different pages. Combining two edits to the same page still needs the browser.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 

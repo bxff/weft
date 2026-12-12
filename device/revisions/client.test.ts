@@ -591,15 +591,18 @@ test('the companion captures offline undo and image replacements, then reconcile
             const before = web.editorTip()
             const reordered = await web.saveOrder(before, [second, page])
             expect(await web.saveOrder(reordered, [second, page])).toBe(reordered)
-            expect(await web.syncEditor()).toEqual([])
+            // The browser disconnects between publishing and merging its edit.
+            await web.publish(reordered)
+            expect(web.head(library)).toBe(before)
             writeFileSync(join(folder, second + '.rm'), drawn)
             const title = encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(merged)),
                 visibleName: 'Notes from the field', version: 4, lastModified: '6' }))
             writeFileSync(meta, title)
             child = start(retry)
-            await wait(() => puts.length >= 27)
+            await wait(() => puts.length >= 28)
             await web.pull()
             const current = web.head(library)!
+            expect(web.mergeBase(reordered)).toBe(reordered)
             expect(await web.pages(before)).toEqual([page, second])
             expect(await web.pages(current)).toEqual([second, page])
             expect(await web.read(current, 'metadata')).toEqual(title)
@@ -619,7 +622,7 @@ test('the companion captures offline undo and image replacements, then reconcile
                 .rejects.toBe('Invalid page order')
             expect(await web.syncEditor()).toEqual([])
             child = start(retry)
-            await wait(() => puts.length >= 28)
+            await wait(() => puts.length >= 29)
             const content = await Bun.file(join(retry, document + '.content')).bytes()
             expect(content).toEqual(await web.read(movedCover, 'content'))
             expect(await web.pages(reduced)).toEqual([second, added])
@@ -635,7 +638,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.publish(without)
             const asset = join(folder, second, 'photo.png')
             child = start(retry)
-            await wait(() => puts.length >= 29)
+            await wait(() => puts.length >= 30)
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
             expect(await Bun.file(asset).exists()).toBe(false)
             expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
@@ -643,7 +646,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await child.exited
             await web.publish(await web.stageRestore(library, without, withPhoto, second))
             child = start(retry)
-            await wait(() => puts.length >= 30)
+            await wait(() => puts.length >= 31)
             expect(await Bun.file(asset).bytes()).toEqual(image)
             child.kill()
             await child.exited

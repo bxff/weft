@@ -26,11 +26,11 @@ pub(super) async fn run(
             let _slot = TRANSFERS.acquire().await.unwrap();
             relay.exchange(&journal).await
         };
+        // One writer may be held while another reached the live journal.
+        received.notify_one();
         if let Err(e) = result {
             eprintln!("Encrypted sync pending: {e}");
             tokio::time::sleep(Duration::from_secs(5)).await;
-        } else {
-            received.notify_one();
         }
         let _ = tokio::time::timeout(Duration::from_secs(30), wake.notified()).await;
     }

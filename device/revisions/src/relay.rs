@@ -292,45 +292,68 @@ impl Relay {
         if !self.feed.seen.contains(&source) {
             self.pull(disk).await?;
         }
-        if !self.feed.seen.contains(&source) {
-            return Err(invalid());
-        }
-        let (parent, bytes) = {
-            let log = disk.lock().unwrap();
+        // Use the local tip frozen before upload, including on tablets
+        // enrolled before Replica. A peer can disconnect after publishing.
+        let peers = Storage::Tablet(disk).with(|log| {
             let h = log.history();
-            let parent = h.head(&self.feed.live).ok_or_else(invalid)?;
-            if !h.needs_merge(&source).map_err(io::Error::other)? {
-                return Ok(());
+            let mut tips = h.replica_tips().map_err(io::Error::other)?;
+            tips.retain(|tip| !h.on_branch(&self.writer, tip));
+            Ok(tips)
+        })?;
+        let mut held = Ok(());
+        for tip in std::iter::once(source).chain(peers) {
+            if !self.feed.seen.contains(&tip) {
+                return Err(invalid());
             }
-            log.check_pages(&parent, &source)?;
-            let mut changes = Changes::new();
-            for key in h.merge_inputs(&parent, &source).map_err(io::Error::other)? {
-                if key != "metadata" {
-                    return Err(io::Error::other("Overlapping edits"));
+            let proposal = Storage::Tablet(disk).with(|log| self.propose(log, tip));
+            let (parent, bytes) = match proposal {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(e) if e.kind() != io::ErrorKind::Other => return Err(e),
+                Err(e) => {
+                    held = held.and(Err(e));
+                    continue;
                 }
-                let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
-                let base = h.merge_base(&source).map_err(io::Error::other)?;
-                changes
-                    .resolve_metadata(&read(&base)?, &read(&source)?, read(&parent)?)
-                    .map_err(io::Error::other)?;
+            };
+            // Only the ordered feed can confirm a proposal won the live head.
+            let id = Vault::id(&bytes);
+            self.feed.put(&id, &self.feed.live, &parent, bytes).await?;
+            self.pull(disk).await?;
+            if !self.feed.seen.contains(&id) {
+                return Err(invalid());
             }
-            let bytes = h
-                .prepare(
-                    self.feed.live.clone(),
-                    parent.clone(),
-                    Action::Merge,
-                    source,
-                    changes,
-                )
+        }
+        held
+    }
+
+    fn propose(&self, log: &Journal, source: String) -> io::Result<Option<(String, Vec<u8>)>> {
+        let h = log.history();
+        if !h.needs_merge(&source).map_err(io::Error::other)? {
+            return Ok(None);
+        }
+        let parent = h.head(&self.feed.live).ok_or_else(invalid)?;
+        log.check_pages(&parent, &source)?;
+        let mut changes = Changes::new();
+        for key in h.merge_inputs(&parent, &source).map_err(io::Error::other)? {
+            if key != "metadata" {
+                return Err(io::Error::other("Overlapping edits"));
+            }
+            let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
+            let base = h.merge_base(&source).map_err(io::Error::other)?;
+            changes
+                .resolve_metadata(&read(&base)?, &read(&source)?, read(&parent)?)
                 .map_err(io::Error::other)?;
-            (parent, bytes)
-        };
-        // A racing peer can win the live head. Never install this proposal
-        // until its exact position has been confirmed by the ordered feed.
-        self.feed
-            .put(&Vault::id(&bytes), &self.feed.live, &parent, bytes)
-            .await?;
-        self.pull(disk).await
+        }
+        let bytes = h
+            .prepare(
+                self.feed.live.clone(),
+                parent.clone(),
+                Action::Merge,
+                source,
+                changes,
+            )
+            .map_err(io::Error::other)?;
+        Ok(Some((parent, bytes)))
     }
 }
 
