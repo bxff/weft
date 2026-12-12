@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { mergeNativeEdits } from '../src/native-page-merge'
 import {
-    createRootText, crdtId, deleteText, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument,
+    createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
 } from '../src/index'
 
@@ -118,6 +118,37 @@ test('concurrent root text additions retain the original clocks and implicit cha
     expect(text).toContain('tablet')
     expect(text).toContain('relay')
     expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
+})
+
+test('editing one of two concurrent text runs keeps the other in place after reopening', () => {
+    const doc = RmDocument.empty(owner)
+    createRootText(doc)
+    const anchor = insertText(doc, null, 'B', { authorUuid: owner })
+    const base = doc.serialize()
+    const x = RmDocument.parse(base)
+    const a = RmDocument.parse(base)
+    insertText(x, anchor, 'XY', { authorUuid: relay })
+    insertText(a, anchor, 'ab', { authorUuid: tablet })
+    const merged = merge(base, x, a)
+    const text = (page: RmDocument) => linearizeRootText(page.rootTextBlock!.text)[0]!.spans.map(span => span.text).join('')
+    expect(text(merged)).toBe('BXYab')
+    const ids = rootTextCharPositions(merged.rootTextBlock!.text).map(c => c.id)
+    const bold = RmDocument.parse(merged.serialize())
+    insertFormatCode(bold, null, 1, { authorUuid: relay })
+    insertFormatCode(bold, ids[4]!, 2, { authorUuid: relay })
+    expect(linearizeRootText(RmDocument.parse(bold.serialize()).rootTextBlock!.text)[0]!.spans)
+        .toEqual([{ text: 'BXYab', bold: true, italic: false }])
+
+    const front = RmDocument.parse(merged.serialize())
+    const trimmed = RmDocument.parse(merged.serialize())
+    deleteText(trimmed, [ids[4]!])
+    expect(text(RmDocument.parse(trimmed.serialize()))).toBe('BXYa')
+    insertText(merged, ids[1]!, '+', { authorUuid: tablet })
+    expect(text(merged)).toBe('BX+Yab')
+    expect(text(RmDocument.parse(merged.serialize()))).toBe('BX+Yab')
+    const prefix = insertText(front, null, 'QR', { authorUuid: tablet })
+    deleteText(front, [crdtId(prefix.part1, prefix.part2 + 1)])
+    expect(text(RmDocument.parse(front.serialize()))).toBe('QBXYab')
 })
 
 test('a real tablet page retains opaque metadata and old tombstone ranges under concurrent adds', () => {

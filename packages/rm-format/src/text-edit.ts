@@ -6,9 +6,9 @@
  * merges these like any other author's edits.
  */
 
-import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id.js'
+import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, lww } from './crdt-id.js'
 import { DataStream } from './bytes.js'
-import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
+import { CrdtSequence, precedesInSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
 import type { RmDocument } from './document.js'
@@ -69,9 +69,9 @@ export function createRootText(
 }
 
 /** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock): CrdtId[] {
+function expandedIds(block: RootTextBlock, precedes = precedesInSequence): CrdtId[] {
     if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
-    return expandRootTextSequence(block.textItems, charsIn).orderedIds()
+    return toposortItems(expandRootTextSequence(block.textItems, charsIn).allItems(), precedes)
 }
 
 /**
@@ -115,21 +115,25 @@ function insertTextItem(
     if (!block) throw new Error('no root text (createRootText first)')
     const author = doc.resolveAuthor(authorUuid)
     const itemId = crdtId(author, doc.maxClock(author) + 1)
-    let leftId = ZERO
-    let rightId = ZERO
-    const ids = expandedIds(block)
-    if (afterId) {
-        const i = ids.findIndex((id) => crdtIdEquals(id, afterId))
-        if (i < 0) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
-        leftId = ids[i]!
-        rightId = i + 1 < ids.length ? ids[i + 1]! : ZERO
-    } else {
-        rightId = ids[0] ?? ZERO
-    }
+    // Only a tie in the existing graph can let a sibling run jump
+    // ahead when a different author inserts into the middle of a word.
+    let tied = false
+    const ids = expandedIds(block, (a, b) => {
+        tied = true
+        return precedesInSequence(a, b)
+    })
+    const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
+    if (afterId && !at) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
+    const leftId = ids[at - 1] ?? ZERO
+    const rightId = ids[at] ?? ZERO
     const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
     if (block.storedTextOrder) insertInStoredText(block.textItems, afterId, inserted)
     else block.textItems.push(inserted)
     reindex(block)
+    // A trailing format code can also attach to the last physical run.
+    if (!block.storedTextOrder && (at < ids.length ? tied : typeof value === 'number')) {
+        preserveOrder(doc, block, ids.slice(0, at).concat(charsIn(inserted).map(c => c.itemId), ids.slice(at)))
+    }
     return itemId
 }
 
@@ -188,7 +192,28 @@ function sliceStoredText(item: TextItem, chars: TextCharacter[], lo: number, hi:
 export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
+    if (!ids.length) return
+    const before = block.textItems
     deleteTextFromBlock(block, ids)
+    if (block.storedTextOrder || before.length < 2) return
+    // A split can create a standalone prefix, move a format boundary or
+    // invert the clocks so a fresh reader uses the physical row order.
+    const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
+    const prefix = before.length < block.textItems.length && roots(before) < roots(block.textItems)
+    const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
+    if (snapshot || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
+        preserveOrder(doc, block, expandRootTextSequence(before, charsIn).orderedIds(), snapshot)
+    }
+}
+
+function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false) {
+    if (!snapshot) {
+        const actual = block.text.items.orderedIds()
+        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return
+    }
+    saveTextInDisplayOrder(block, order)
+    if (usesStoredTextOrder(block.textItems, doc.authorTable())) block.storedTextOrder = true
+    reindex(block)
 }
 
 function deleteTextFromBlock(
