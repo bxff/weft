@@ -544,6 +544,16 @@ pub(crate) fn open_separate_capture_directory(path: &Path, native_root: &Path) -
     Ok(directory.file)
 }
 
+/// A child of a private journal root inherits its separation from the
+/// tablet store only if it is a real directory on the same mount.
+pub(crate) fn private_child(root: &File, path: &Path) -> io::Result<File> {
+    let error = || invalid("missing journal directory");
+    let child = optional_directory(root, path.file_name().ok_or_else(error)?)?.ok_or_else(error)?;
+    check_directory_path(&child, path)?;
+    require_private(&child, "Private journal directory required")?;
+    Ok(child)
+}
+
 fn require_stock_working_path(path: &Path) -> io::Result<()> {
     for dir in path.ancestors() {
         for name in ["migration.json", "reconciliation.json"] {

@@ -1,6 +1,7 @@
 //! A notebook's native files are local inputs. Only the sealed journal may
 //! cross the relay boundary, including while a tablet is catching up.
 mod delivery;
+mod library;
 mod relay;
 mod restore;
 use crate::native_capture::{
@@ -20,15 +21,40 @@ use std::{
 use weft_revisions::{source_files, Journal, Vault, MAX_SOURCE_BYTES};
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Profile {
-    encrypted: Vec<Enrollment>,
-    sync: Option<relay::Connection>,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Profile {
+    Books {
+        encrypted: Vec<Enrollment>,
+        sync: Option<relay::Connection>,
+    },
+    Directory {
+        #[serde(deserialize_with = "named")]
+        directory: library::Key,
+        #[serde(deserialize_with = "named")]
+        sync: relay::Connection,
+    },
+}
+
+// Serde also accepts structs as positional arrays.
+fn named<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<T, D::Error> {
+    struct Named<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named configuration")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Named(std::marker::PhantomData))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Enrollment {
+pub(crate) struct Enrollment {
     document: String,
     library: String,
     key: String,
@@ -37,6 +63,7 @@ struct Enrollment {
 }
 
 pub struct EnrollmentSet {
+    directory: Option<Box<library::Directory>>,
     books: Vec<Notebook>,
     sync: Option<relay::Connection>,
 }
@@ -44,6 +71,7 @@ pub struct EnrollmentSet {
 struct Notebook {
     document: String,
     library: String,
+    kind: Option<String>,
     journal: Arc<Mutex<Journal>>,
     relay: Option<relay::Relay>,
     stamps: Files,
@@ -82,47 +110,78 @@ pub fn require_legacy(path: &Path) -> io::Result<()> {
 pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<EnrollmentSet> {
     let meta = path.symlink_metadata()?;
     require_private(file, "Private notebook configuration required")?;
+    let root = path.canonicalize()?;
+    let parent = root.parent().ok_or_else(invalid)?;
+    let live = live.canonicalize()?;
+    if !meta.is_file() || parent.starts_with(&live) {
+        return Err(invalid());
+    }
+    let (encrypted, sync) = match profile {
+        Profile::Directory { directory, sync } => {
+            return Ok(EnrollmentSet {
+                directory: Some(Box::new(directory.open(&sync, parent, &live)?)),
+                books: vec![],
+                sync: Some(sync),
+            })
+        }
+        Profile::Books { encrypted, sync } => (encrypted, sync),
+    };
     let mut documents = BTreeSet::new();
     let mut libraries = BTreeSet::new();
-    let pinned = profile
-        .encrypted
-        .iter()
-        .filter(|b| b.from.is_some())
-        .count();
-    let single = profile.sync.as_ref().is_some_and(|s| s.from.is_some());
-    if !meta.is_file()
-        || profile.encrypted.is_empty()
-        || (single && profile.encrypted.len() != 1)
-        || (pinned > 0 && (single || profile.sync.is_none() || pinned != profile.encrypted.len()))
-        || profile.encrypted.iter().any(|b| {
+    let pinned = encrypted.iter().filter(|b| b.from.is_some()).count();
+    let single = sync.as_ref().is_some_and(|s| s.from.is_some());
+    if encrypted.is_empty()
+        || (single && encrypted.len() != 1)
+        || (pinned > 0 && (single || sync.is_none() || pinned != encrypted.len()))
+        || encrypted.iter().any(|b| {
             !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
         })
     {
         return Err(invalid());
     }
-    let root = path.canonicalize()?;
-    let parent = root.parent().ok_or_else(invalid)?;
-    let live = live.canonicalize()?;
-    if parent.starts_with(&live) {
-        return Err(invalid());
-    }
-    let books = profile
-        .encrypted
+    let books = encrypted
         .into_iter()
-        .map(|book| book.open(parent, &live, profile.sync.as_ref()))
+        .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None))
         .collect::<io::Result<_>>()?;
     Ok(EnrollmentSet {
+        directory: None,
         books,
-        sync: profile.sync,
+        sync,
     })
+}
+
+enum Home<'a> {
+    Standalone(&'a Path),
+    Library(&'a File),
+}
+
+impl Home<'_> {
+    fn prepare(&self, dir: &Path) -> io::Result<File> {
+        if restore::absent(dir)? {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            sync_directory(dir.parent().ok_or_else(invalid)?)?;
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(invalid());
+        }
+        match self {
+            Self::Standalone(live) => {
+                let opened = open_separate_capture_directory(dir, live)?;
+                require_private(&opened, "Private history directory required")?;
+                Ok(opened)
+            }
+            Self::Library(parent) => crate::native_capture::private_child(parent, dir),
+        }
+    }
 }
 
 impl Enrollment {
     fn open(
         self,
         root: &Path,
-        live: &Path,
+        home: Home<'_>,
         sync: Option<&relay::Connection>,
+        kind: Option<String>,
     ) -> io::Result<Notebook> {
         let Self {
             document,
@@ -134,22 +193,28 @@ impl Enrollment {
         if !uuid(&document) {
             return Err(invalid());
         }
-        let relay = sync.map(|c| c.connect(&library, from)).transpose()?;
-        let joining = relay.as_ref().filter(|r| r.from.is_some());
-        let dir = root.join(match joining {
+        let mut relay = sync.map(|c| c.connect(&library, from)).transpose()?;
+        let nested = matches!(home, Home::Library(_));
+        if let Some(r) = relay.as_mut().filter(|_| nested) {
+            r.writer =
+                Vault::id(format!("writer/1/{}/{}", r.writer, library).as_bytes())[..32].into();
+        }
+        let joining = relay.as_mut().filter(|r| r.from.is_some());
+        let dir = root.join(match &joining {
+            _ if nested => library.clone(),
             Some(r) => format!("history-{library}-{}", r.writer),
             None => format!("history-{library}"),
         });
-        if !dir.try_exists()? {
-            fs::DirBuilder::new().mode(0o700).create(&dir)?;
-            sync_directory(root)?;
-        }
-        let opened = open_separate_capture_directory(&dir, live)?;
-        require_private(&opened, "Private history directory required")?;
+        home.prepare(&dir)?;
         let mut journal = Journal::open(&dir, vault)?;
         if let Some(tip) = journal.history().head(&library) {
-            if journal.read(&tip, "document")?.as_deref() != Some(document.as_bytes()) {
-                return Err(invalid());
+            // A partially fetched prefix may predate the registered catalogue.
+            // A new writer checks it after bootstrap, before installing files.
+            let ready = joining
+                .as_ref()
+                .is_none_or(|r| journal.history().head(&r.writer).is_some());
+            if ready || !nested {
+                verify_member(&journal, &tip, &document, kind.as_deref())?;
             }
         } else if joining.is_none() && journal.ids().len() != 0 {
             return Err(invalid());
@@ -157,10 +222,24 @@ impl Enrollment {
         let routes = || journal.ids().filter_map(|id| journal.route(id));
         if let Some(r) = joining {
             if let Some((_, pin)) = routes().find(|(b, _)| *b == r.writer) {
-                if Some(pin) != r.from.as_deref() || !journal.history().live_contains(&library, pin)
+                if !journal.history().live_contains(&library, pin)
+                    || journal
+                        .history()
+                        .revisions_since(pin, r.from.clone())
+                        .is_err()
+                    || (!nested && Some(pin) != r.from.as_deref())
                 {
                     return Err(invalid());
                 }
+                if nested {
+                    verify_member(
+                        &journal,
+                        r.from.as_deref().unwrap(),
+                        &document,
+                        kind.as_deref(),
+                    )?;
+                }
+                r.from = Some(pin.to_owned());
             }
         } else {
             // The originating tablet forked before importing any other writers.
@@ -176,11 +255,28 @@ impl Enrollment {
         Ok(Notebook {
             document,
             library,
+            kind,
             journal: Arc::new(Mutex::new(journal)),
             relay,
             stamps: Files::new(),
         })
     }
+}
+
+fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::Result<()> {
+    if log.read(id, "document")?.as_deref() != Some(doc.as_bytes()) {
+        return Err(invalid());
+    }
+    if let Some(kind) = kind {
+        let bytes = log.read(id, "content")?.ok_or_else(invalid)?;
+        let content: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if content["fileType"] != kind
+            || weft_revisions::catalogue::document_order(&content).is_none()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
 }
 
 fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
@@ -321,19 +417,22 @@ impl Notebook {
         state: &crate::server::AppState,
     ) -> io::Result<()> {
         let root = &state.store.xochitl_dir;
-        let Some(pin) = relay.from.clone() else {
+        let Some(mut pin) = relay.from.clone() else {
             return Ok(());
         };
         let joined = self.journal.lock().unwrap().history().head(&relay.writer);
         if joined.is_none() {
-            {
-                let _slot = relay::TRANSFERS.acquire().await.unwrap();
-                relay.bootstrap(&self.journal, &pin).await?;
-            }
+            let _slot = relay::TRANSFERS.acquire().await.unwrap();
+            relay.bootstrap(&self.journal, &pin).await?;
             tokio::task::block_in_place(|| {
+                if self.kind.is_some() {
+                    pin = self.restore_pin(root, &pin, &relay.writer)?;
+                }
                 self.restore_missing(&state.store, &pin, &relay.writer)?;
                 self.capture(root, Some(&relay.writer), Some(&pin))
             })?;
+            // Reload may need to retry after we have already forked.
+            relay.from = Some(pin.clone());
         }
         self.finish_restore(state, &relay.writer, &pin).await
     }
@@ -396,58 +495,67 @@ impl Notebook {
     }
 }
 
+// Document UUID -> opaque scope and the two local wakeups. The root
+// directory has no document UUID. Only scopes and tips leave the tablet.
+type Registry = Arc<Mutex<BTreeMap<String, (String, Arc<relay::Signal>)>>>;
+
+fn start(mut book: Notebook, state: &crate::server::AppState, registry: &Registry) {
+    let signal = relay::Signal::new(&book.journal.lock().unwrap());
+    registry.lock().unwrap().insert(
+        book.document.clone(),
+        (book.library.clone(), signal.clone()),
+    );
+    let state = state.clone();
+    let writer = book.relay.as_ref().map(|r| r.writer.clone());
+    tokio::spawn(async move {
+        if let Some(mut relay) = book.relay.take() {
+            while let Err(e) = book.join(&mut relay, &state).await {
+                eprintln!("Encrypted enrollment pending: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            tokio::spawn(relay::run(relay, book.journal.clone(), signal.clone()));
+        }
+        loop {
+            if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
+                eprintln!("Encrypted notebook pending: {e}");
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
+        }
+    });
+}
+
 pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
     let mut events = state.events.subscribe();
-    let mut signals = BTreeMap::new();
-    let mut polling = BTreeMap::new();
-    for mut book in enrolled.books {
-        let signal = relay::Signal::new(&book.journal.lock().unwrap());
-        polling.insert(book.library.clone(), signal.clone());
-        let received = Arc::new(tokio::sync::Notify::new());
-        signals.insert(book.document.clone(), received.clone());
-        let state = state.clone();
-        #[cfg(target_os = "linux")]
-        let state = crate::server::AppState {
-            store: state.store.with_editor_page_locks(),
-            ..state
-        };
-        let writer = book.relay.as_ref().map(|r| r.writer.clone());
-        tokio::spawn(async move {
-            if let Some(mut relay) = book.relay.take() {
-                while let Err(e) = book.join(&mut relay, &state).await {
-                    eprintln!("Encrypted enrollment pending: {e}");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-                tokio::spawn(relay::run(
-                    relay,
-                    book.journal.clone(),
-                    signal.clone(),
-                    received.clone(),
-                ));
-            }
-            loop {
-                if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
-                    eprintln!("Encrypted notebook pending: {e}");
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(5), received.notified()).await;
-            }
-        });
+    let registry = Registry::default();
+    let state = state.clone();
+    #[cfg(target_os = "linux")]
+    let state = crate::server::AppState {
+        store: state.store.with_editor_page_locks(),
+        ..state
+    };
+    for book in enrolled.books {
+        start(book, &state, &registry);
     }
     if let Some(connection) = enrolled.sync {
-        tokio::spawn(relay::poll(connection, polling));
+        let connection = Arc::new(connection);
+        if let Some(directory) = enrolled.directory {
+            directory.spawn(connection, state, registry.clone());
+        } else {
+            tokio::spawn(relay::poll(connection, registry.clone()));
+        }
     }
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         loop {
             match events.recv().await {
                 Ok((doc, _)) => {
-                    if let Some(signal) = signals.get(&doc) {
-                        signal.notify_one();
+                    if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
+                        signal.received.notify_one();
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
-                    for signal in signals.values() {
-                        signal.notify_one();
+                    for (_, signal) in registry.lock().unwrap().values() {
+                        signal.received.notify_one();
                     }
                 }
                 Err(RecvError::Closed) => return,

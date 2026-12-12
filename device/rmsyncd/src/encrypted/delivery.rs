@@ -221,9 +221,14 @@ impl Notebook {
                 wake.notify_one();
             }
         }
+        // Hundreds of cold writers may need to hash large PDFs on restart.
+        // Network backoff never consumes one of these slots.
+        static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let slot = SCANS.acquire().await.unwrap();
         if tokio::task::block_in_place(|| self.capture(root, writer, None))? {
             wake.notify_one();
         }
+        drop(slot);
         if let Some(branch) = writer {
             let next = self.journal.lock().unwrap().delivery(branch, false)?;
             if let Some(delivery) = next {

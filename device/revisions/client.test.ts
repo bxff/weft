@@ -937,7 +937,10 @@ test('one library key follows new books and their independent saves', async () =
     const url = 'http://127.0.0.1:' + drop.port
     const { key } = relay.store.mintApiKey('u', 'sdk', true)
     const token = async () => key
-    const folder = crypto.randomUUID(), document = crypto.randomUUID()
+    const folder = crypto.randomUUID(), document = crypto.randomUUID(), page = crypto.randomUUID()
+    const ink = page + '/ink'
+    const blank = RmDocument.empty(crypto.randomUUID()).serialize()
+    const drawn = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
     const item = (document: string, parent = '') => ({ document, metadata: JSON.stringify({
         type: 'CollectionType', parent, visibleName: 'Design',
     }) })
@@ -950,13 +953,14 @@ test('one library key follows new books and their independent saves', async () =
     const recover = (file: string, relay = url) => Library.recover(file, relay, token, new MemoryStorage())
     const stale = await recover(backup)
     try {
-        const seed = edit('', 'start')
+        const seed = new Changes()
+        seed.put(ink, undefined, blank)
         seed.put('document', undefined, encode(document))
         seed.put('metadata', undefined, encode(JSON.stringify({
             type: 'DocumentType', parent: folder, visibleName: 'Sketchbook',
         })))
         seed.put('content', undefined, encode(JSON.stringify({
-            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: crypto.randomUUID(), idx: { value: 'aa' } }] },
+            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'aa' } }] },
         })))
         const first = await original.stage(source.library, 'new', seed)
         await original.publish(first)
@@ -966,14 +970,16 @@ test('one library key follows new books and their independent saves', async () =
         await expect(library.add([item(folder.toUpperCase())])).rejects.toBe('Invalid encrypted object')
         await expect(stale.add([item(crypto.randomUUID())])).rejects.toMatchObject({ status: 409 })
         expect(JSON.stringify(library)).toBe('{}')
-        const next = await original.stage(source.library, first, edit('start', 'latest'))
+        const changes = new Changes()
+        changes.put(ink, blank, drawn)
+        const next = await original.stage(source.library, first, changes)
         await original.publish(next)
         const reader = await recover(backup)
         expect(reader.keyFile).toBe(library.keyFile)
         expect(reader.list().map(e => e.kind).sort()).toEqual(['folder', 'notebook'])
         const { book, tip } = await reader.open(document)
         expect(tip).toBe(next)
-        expect(await book.read(tip, 'page/text')).toEqual(encode('latest'))
+        expect(await book.read(tip, ink)).toEqual(drawn)
         book.close()
         reader.close()
         for (const name of await disk.keys('')) {
@@ -1004,6 +1010,27 @@ test('one library key follows new books and their independent saves', async () =
             const trace = await bridge('--library', document, '--trace')
             expect(trace.split('\n').map(row => JSON.parse(row))).toEqual([...original.trace()])
         })
+        const device = relay.store.mintDeviceToken('u', 'tablet', true)
+        expect(() => library.tabletProfile(key)).toThrow('Invalid tablet token')
+        const profile = stale.tabletProfile(device)
+        expect(JSON.stringify(profile)).not.toContain(document)
+        const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))
+        const live = join(root, 'native'), config = join(root, 'profile')
+        mkdirSync(live)
+        writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
+        const child = Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+            '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+        try {
+            const published = join(live, document + '.metadata')
+            for (let i = 0; i < 120 && !await Bun.file(published).exists(); i++) await Bun.sleep(40)
+            expect((await Bun.file(published).json()).parent).toBe(folder)
+            expect(await Bun.file(join(live, folder + '.metadata')).json()).toMatchObject({ visibleName: 'Design' })
+            expect(await Bun.file(join(live, document, page + '.rm')).bytes()).toEqual(drawn)
+        } finally {
+            child.kill()
+            await child.exited
+            rmSync(root, { recursive: true, force: true })
+        }
     } finally {
         stale.close()
         original.close()
@@ -1011,7 +1038,7 @@ test('one library key follows new books and their independent saves', async () =
         drop.stop(true)
         relay.stop()
     }
-})
+}, 15_000)
 
 test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })

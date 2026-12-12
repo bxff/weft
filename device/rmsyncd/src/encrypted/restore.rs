@@ -43,18 +43,48 @@ pub(super) fn stage(
     Ok(staged)
 }
 
-fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
+fn marker_pin(folder: &Path, marker: &str) -> io::Result<String> {
     if !folder.symlink_metadata()?.is_dir() {
         return Err(invalid());
     }
     let file = regular_file(&File::open(folder)?, marker.as_ref(), 64)?;
-    if crate::store::read_stable(&file, 64, None)? != pin.as_bytes() {
+    String::from_utf8(crate::store::read_stable(&file, 64, None)?).map_err(|_| invalid())
+}
+
+fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
+    if marker_pin(folder, marker)? != pin {
         return Err(invalid());
     }
     Ok(())
 }
 
 impl Notebook {
+    // Directory keys pin membership. A fresh install starts at the latest
+    // confirmed save. An interrupted install must finish that exact version.
+    pub(super) fn restore_pin(
+        &self,
+        root: &Path,
+        registered: &str,
+        writer: &str,
+    ) -> io::Result<String> {
+        let log = self.journal.lock().unwrap();
+        let h = log.history();
+        let folder = root.join(&self.document);
+        let marker = format!(".weft-enroll-{writer}");
+        let tip = if absent(&folder.join(&marker))? {
+            h.head(&self.library).ok_or_else(invalid)?
+        } else {
+            marker_pin(&folder, &marker)?
+        };
+        if !h.live_contains(&self.library, &tip)
+            || h.revisions_since(&tip, Some(registered.into())).is_err()
+        {
+            return Err(invalid());
+        }
+        verify_member(&log, registered, &self.document, self.kind.as_deref())?;
+        Ok(tip)
+    }
+
     pub(super) fn restore_missing(&self, store: &Store, pin: &str, writer: &str) -> io::Result<()> {
         let root = &store.xochitl_dir;
         let doc = &self.document;
@@ -91,7 +121,12 @@ impl Notebook {
             Some("epub") => epub,
             _ => false,
         };
-        if !complete {
+        if !complete
+            || self
+                .kind
+                .as_ref()
+                .is_some_and(|kind| content["fileType"] != *kind)
+        {
             return Err(invalid());
         }
         if !absent(&meta)? {

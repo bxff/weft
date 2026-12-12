@@ -64,17 +64,21 @@ function vaultFor({ library, key }: NotebookKey) {
     return Vault.from_hex(library, key)
 }
 
+function tabletConnection(relay: string, token: string) {
+    if (typeof token !== 'string' || !/^che_[0-9a-f]{64}$/.test(token)) throw Error('Invalid tablet token')
+    return { relay, token, replica: crypto.randomUUID().replaceAll('-', '') }
+}
+
 // Save the tablet profile and separate recovery file with mode 0600.
 // An existing credential can enable sync on a previously offline notebook.
 export function createTabletEnrollment(trustedRelay: string, document: string, token: string, credential = newNotebookKey(trustedRelay)) {
     vaultFor(credential).free()
-    if (typeof document !== 'string' || !uuid.test(document) || typeof token !== 'string' || !/^che_[0-9a-f]{64}$/.test(token)) throw Error('Invalid tablet enrollment')
+    if (typeof document !== 'string' || !uuid.test(document)) throw Error('Invalid tablet enrollment')
     const { library, key } = credential
     const relay = origin(trustedRelay)
     if (relay !== origin(credential.relay)) throw Error('Unexpected relay')
-    const replica = crypto.randomUUID().replaceAll('-', '')
     return {
-        profile: { encrypted: [{ document, library, key }], sync: { relay, token, replica } },
+        profile: { encrypted: [{ document, library, key }], sync: tabletConnection(relay, token) },
         keyFile: JSON.stringify({ version: 1, relay, library, key, document, revision: null }),
     }
 }
@@ -181,6 +185,11 @@ export class Library {
     get keyFile() {
         const { key, tip } = this.#current
         return JSON.stringify({ version: 2, ...key, revision: tip })
+    }
+
+    tabletProfile(token: string) {
+        const { key: { library, key, relay }, tip } = this.#current
+        return { directory: { library, key, from: tip }, sync: tabletConnection(relay, token) }
     }
 
     list() {
