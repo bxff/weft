@@ -81,7 +81,7 @@ async fn ws_wake_loop(
             Ok(Ok((stream, _))) => {
                 backoff = 1;
                 online_since.store(sync_window::now_ms().unwrap_or(0), std::sync::atomic::Ordering::Release);
-                eprintln!("cloud: ws connected -> {ws_url}");
+                eprintln!("cloud: ws connected");
                 // A reconnect may mean the server restarted with new push logic.
                 // Bust the doc-list digest so the next tick re-pushes once
                 // (idempotent), otherwise a server-side fix waits for the tablet
@@ -422,14 +422,23 @@ fn mtime_value_ms(value: std::time::SystemTime) -> Option<u64> {
     value.duration_since(std::time::UNIX_EPOCH).ok().map(|elapsed| elapsed.as_millis() as u64)
 }
 
-pub fn load_config(path: &Path) -> std::io::Result<Option<CloudConfig>> {
-    let Ok(bytes) = std::fs::read(path) else { return Ok(None) };
-    let Ok(config) = serde_json::from_slice::<CloudConfig>(&bytes) else { return Ok(None) };
-    if config.token.trim_start().starts_with("che_") {
-        return Err(std::io::Error::other("Use the encrypted tablet profile"));
+pub fn config_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> std::io::Result<T> {
+    // Serde also accepts positional arrays for structs. A profile must name its fields.
+    bytes.trim_ascii_start().starts_with(b"{").then(|| serde_json::from_slice(bytes).ok())
+        .flatten().ok_or_else(|| std::io::Error::other("invalid relay configuration"))
+}
+
+pub fn ordinary_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()) && !token.starts_with("che_")
+}
+
+pub fn parse_config(path: &Path, bytes: &[u8]) -> std::io::Result<CloudConfig> {
+    let config: CloudConfig = config_object(bytes)?;
+    if !ordinary_token(&config.token) || relay_url(&config.url).is_err() {
+        return Err(std::io::Error::other("invalid ordinary relay configuration"));
     }
     crate::encrypted::require_legacy(path)?;
-    Ok(Some(config))
+    Ok(config)
 }
 
 /// Identity of the cloud a state file was built against: hash(url|token).
@@ -758,7 +767,7 @@ fn spawn_replica(
             .and_then(|v| v.parse().ok())
             .unwrap_or(15);
         let mut tick = tokio::time::interval(Duration::from_secs(pull_secs));
-        eprintln!("cloud: sync loop active -> {}", config.url);
+        eprintln!("cloud: sync loop active");
 
         // Initial full sync: push the doc list, then every page/thumbnail the
         // cloud is missing. Existing notebooks emit no change event, so without
@@ -1258,7 +1267,7 @@ struct NativeBranchAck {
     authority: Option<String>,
 }
 
-fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> {
+fn relay_url(url: &str) -> Result<String, Box<dyn std::error::Error>> {
     let url = reqwest::Url::parse(url)?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -1266,7 +1275,7 @@ fn native_branch_relay(url: &str) -> Result<String, Box<dyn std::error::Error>> 
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("invalid native branch relay URL".into());
+        return Err("invalid relay URL".into());
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -1306,15 +1315,14 @@ pub async fn publish_native_branch(
     let scoped = ["version", "destination", "capture"]
         .iter()
         .any(|field| fields.contains_key(*field));
-    let config = load_config(config_path)?.ok_or("invalid relay configuration")?;
+    let config = parse_config(config_path, &std::fs::read(config_path)?)?;
     let (manifest, relay, route, authority) = if scoped {
         let scoped: ScopedNativeBranchManifest = serde_json::from_slice(&manifest_bytes)?;
         if scoped.version != 2 {
             return Err("unsupported native branch manifest version".into());
         }
-        let relay = native_branch_relay(&config.url)?;
-        if relay != native_branch_relay(&scoped.destination.url)?
-            || config.token.is_empty()
+        let relay = relay_url(&config.url)?;
+        if relay != relay_url(&scoped.destination.url)?
             || crate::store::sha256_hex(config.token.as_bytes()) != scoped.destination.device_sha256
         {
             return Err("staged native branch relay link changed".into());

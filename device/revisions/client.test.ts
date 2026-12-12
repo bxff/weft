@@ -267,13 +267,18 @@ test('the companion captures offline undo and image replacements, then reconcile
         const encrypted = [{ key, library, document }]
         for (const invalid of [
             { url: 'http://127.0.0.1', token: 'che_' + '01'.repeat(32) },
+            ['http://127.0.0.1', 'token'],
+            { url: 'http://127.0.0.1', token: ' ' },
+            { url: 'http://127.0.0.1/?private', token: 'test' },
             { encrypted, token: 'ignored', url: 'http://127.0.0.1' },
             { encrypted: [...encrypted, { key, library: draft, document }] },
+            { encrypted: [...encrypted, { key, library, document: crypto.randomUUID() }] },
         ]) {
             writeFileSync(config, JSON.stringify(invalid), { mode: 0o600 })
             child = start()
             expect(await child.exited).toBe(78)
         }
+        expect(readdirSync(root)).not.toContain('history-' + library)
         writeFileSync(config, JSON.stringify({ encrypted }))
         child = start()
         await saved(1)

@@ -21,6 +21,7 @@ pub struct Connection {
 impl Connection {
     pub fn connect(&self, library: &str) -> io::Result<Relay> {
         if self.token.is_empty()
+            || !self.token.bytes().all(|b| b.is_ascii_graphic())
             || self.replica == library
             || !identifier(&self.replica, 32)
             || self.from.as_ref().is_some_and(|pin| !identifier(pin, 64))

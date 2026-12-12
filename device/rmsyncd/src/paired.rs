@@ -68,9 +68,9 @@ pub(crate) struct Profile {
 
 impl Profile {
     pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        let profile: Self = serde_json::from_slice(&read_private_config(path)?)
+        let profile: Self = crate::cloud::config_object(&read_private_config(path)?)
             .map_err(|_| io::Error::other("invalid paired profile"))?;
-        if profile.replica_token.is_empty() || profile.replica_token.trim_start().starts_with("che_")
+        if !crate::cloud::ordinary_token(&profile.replica_token)
             || !crate::recovery::is_digest(&profile.account_sha256)
             || !crate::recovery::is_digest(&profile.stock_binary_sha256)
             || profile
@@ -87,7 +87,6 @@ impl Profile {
     }
 
     pub(crate) fn editor_config(&self, path: &Path) -> io::Result<crate::cloud::CloudConfig> {
-        crate::encrypted::require_legacy(path)?;
         let bytes = read_private_config(path)?;
         if self
             .editor_config_sha256
@@ -96,9 +95,7 @@ impl Profile {
         {
             return Err(io::Error::other("editor pairing does not match the paired profile"));
         }
-        serde_json::from_slice::<crate::cloud::CloudConfig>(&bytes).ok()
-            .filter(|config| !config.token.trim_start().starts_with("che_"))
-            .ok_or_else(|| io::Error::other("invalid paired editor configuration"))
+        crate::cloud::parse_config(path, &bytes)
     }
 
     fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {

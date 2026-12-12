@@ -21,7 +21,7 @@ use weft_revisions::{Action, Changes, Journal, Vault};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     encrypted: Vec<Enrollment>,
     sync: Option<relay::Connection>,
 }
@@ -72,29 +72,16 @@ pub fn require_legacy(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load(path: &Path, live: &Path) -> io::Result<Vec<Notebook>> {
-    let mut file = match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        other => other?,
-    };
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return Ok(Vec::new());
-    };
-    if value.get("encrypted").is_none() {
-        return Ok(Vec::new());
-    }
-    let profile: Profile = serde_json::from_value(value).map_err(|_| invalid())?;
+pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<Vec<Notebook>> {
     let meta = path.symlink_metadata()?;
-    require_private(&file, "Private notebook configuration required")?;
+    require_private(file, "Private notebook configuration required")?;
     let mut documents = BTreeSet::new();
+    let mut libraries = BTreeSet::new();
     if !meta.is_file()
         || profile.encrypted.is_empty()
-        || profile
-            .encrypted
-            .iter()
-            .any(|b| !documents.insert(b.document.to_ascii_lowercase()))
+        || profile.encrypted.iter().any(|b| {
+            !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
+        })
     {
         return Err(invalid());
     }
