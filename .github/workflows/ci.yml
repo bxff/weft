@@ -200,7 +200,15 @@ jobs:
       - run: bash scripts/setup-pdf-parser.sh
         if: matrix.suite != 'self-host'
       - run: bun install --frozen-lockfile
-      - run: node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
+      - name: Install Chromium
+        run: |
+          # Playwright only needs Ubuntu packages. A failed Microsoft feed can block apt update.
+          for feed in /etc/apt/sources.list.d/*.{list,sources}; do
+            if grep -qsF 'packages.microsoft.com/ubuntu/' "$feed"; then
+              sudo mv "$feed" "$feed.disabled"
+            fi
+          done
+          node node_modules/@playwright/test/cli.js install --with-deps --no-shell chromium
       - name: Smoke test password-based self-hosting without Weft’s hosted servers
         if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost.sh
