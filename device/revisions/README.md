@@ -2,7 +2,7 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
-Update the companion, browser client and any scripts together. Earlier preview builds can stop reading history after a rename or move syncs alongside a change to the page list.
+Update the companion, browser client and any scripts together. Earlier preview builds can’t read compressed revisions or some combined moves and page reorders. The current clients still read earlier revisions.
 
 ## Try it locally
 
@@ -31,6 +31,8 @@ Use a new database for `--db`. The relay remembers to accept only encrypted revi
 [Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
 
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
+
+For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space. The 32 MiB limit still applies before compression.
 
 When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
 

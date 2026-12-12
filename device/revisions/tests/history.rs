@@ -148,11 +148,26 @@ fn a_small_edit_is_a_delta_bound_to_its_actual_input() {
             page(None, Some(ink)),
         )
         .unwrap();
+    assert!(first.len() < ink.len() / 2);
+    let vault = Vault::new(&[1; 16], &[2; 32]).unwrap();
     let root = Vault::id(&first);
+    let kind = weft_revisions::Kind::Revision;
+    let mut packed = vault.open(kind, &root, &first).unwrap();
+    for size in [8192u32, u32::MAX] {
+        packed[1..5].copy_from_slice(&size.to_le_bytes());
+        let invalid = vault.seal(kind, &packed).unwrap();
+        assert!(log
+            .ingest(&live, "new", &Vault::id(&invalid), &invalid)
+            .is_err());
+    }
     let mut changed = ink.to_vec();
     changed[500] ^= 1;
     assert!(log.ingest(&"02".repeat(16), "new", &root, &first).is_err());
     log.ingest(&live, "new", &root, &first).unwrap();
+    assert_eq!(
+        log.apply(&root, &first, "ink", None).unwrap().as_deref(),
+        Some(ink.as_slice())
+    );
     let second = log
         .prepare(
             live.clone(),

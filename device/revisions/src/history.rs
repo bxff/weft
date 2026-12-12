@@ -2,12 +2,14 @@ use super::*;
 #[cfg(unix)]
 pub(crate) mod disk;
 use indexmap::IndexMap;
+use lz4_flex::block;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const ROOT: &str = "new";
 const STALE: &str = "Revision does not follow this history";
 const LIMIT: usize = 32 * 1024 * 1024;
+const MAX_PLAIN: usize = LIMIT - 1 - NONCE - TAG;
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 struct Fingerprint {
     digest: [u8; 32],
@@ -266,9 +268,21 @@ pub struct History {
 impl History {
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
         self.validate(&packet, true)?;
-        let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
-        if plain.len() > LIMIT - 1 - NONCE - TAG {
+        let mut plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
+        drop(packet);
+        if plain.len() > MAX_PLAIN {
             return Err("Revision too large");
+        }
+        // Postcard starts with the nonempty branch length. Reserve zero
+        // for an LZ4 block. Keep small edits and already compressed files raw.
+        // Bound the extra scratch allocation on the tablet.
+        if (4096..=4 * 1024 * 1024).contains(&plain.len()) {
+            let packed = block::compress_prepend_size(&plain);
+            if packed.len() < plain.len() - plain.len() / 8 {
+                plain.clear();
+                plain.push(0);
+                plain.extend(packed);
+            }
         }
         self.vault.seal(Kind::Revision, &plain)
     }
@@ -1135,7 +1149,17 @@ fn decode(vault: &Vault, id: &str, sealed: &[u8]) -> Result<Packet, &'static str
     if sealed.len() > LIMIT {
         return Err(INVALID);
     }
-    let plain = vault.open(Kind::Revision, id, sealed)?;
+    let mut plain = vault.open(Kind::Revision, id, sealed)?;
+    if let Some(packed) = plain.strip_prefix(&[0]) {
+        let (size, data) = block::uncompressed_size(packed).map_err(|_| INVALID)?;
+        if size > MAX_PLAIN {
+            return Err(INVALID);
+        }
+        plain = block::decompress(data, size).map_err(|_| INVALID)?;
+        if plain.len() != size {
+            return Err(INVALID);
+        }
+    }
     let (packet, rest) = postcard::take_from_bytes(&plain).map_err(|_| INVALID)?;
     if !rest.is_empty() {
         return Err(INVALID);
