@@ -818,8 +818,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       if (only) {
-        if (path === "/" || /^\/(?:library|install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
-          return new Response(null, { status: 302, headers: { location: "/settings/keys" } });
+        if (path === "/" || /^\/(?:install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
+          return new Response(null, { status: 302, headers: { location: "/library" } });
         }
         if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
             !(req.method === "POST" && (path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&

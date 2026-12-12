@@ -1,14 +1,14 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { signOut, getAuthToken, guardedPageScope, watchGuardedPageScope } from '$lib/auth'
-    import { accessFor, type AccessEntry } from '$lib/keys'
+    import { signOut } from '$lib/auth'
+    import { watchAccess, type Access, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
 
     let loading = $state(true)
     let error = $state<string | null>(null)
-    let access = $state.raw<ReturnType<typeof accessFor>>()
+    let access = $state.raw<Access>()
 
     let devices = $state<AccessEntry[]>([])
     let keys = $state<AccessEntry[]>([])
@@ -22,30 +22,18 @@
     let confirming = $state<string | null>(null)
     let copiedId = $state<string | null>(null)
 
-    onMount(() => {
-        const lifetime = new AbortController()
-        function select() {
-            if (lifetime.signal.aborted) return
-            const scope = guardedPageScope()
-            if (!loading && scope?.key === access?.scope.key) return
-            access?.close()
-            access = scope ? accessFor(scope) : undefined
-            fresh = confirming = copiedId = error = null
-            newLabel = ''
-            devices = []
-            keys = []
-            encryptedSync = undefined
-            encryptedOnly = document.body.hasAttribute('data-encrypted-only')
-            keyScope = 'encrypted'
-            creating = loading = false
-            if (access) void refresh()
-        }
-        void getAuthToken().catch(() => null).then(() => {
-            select()
-            watchGuardedPageScope(select, lifetime.signal)
-        })
-        return () => { lifetime.abort(); access?.close() }
-    })
+    onMount(() => watchAccess(next => {
+        access = next
+        fresh = confirming = copiedId = error = null
+        newLabel = ''
+        devices = []
+        keys = []
+        encryptedSync = undefined
+        encryptedOnly = document.body.hasAttribute('data-encrypted-only')
+        keyScope = 'encrypted'
+        creating = loading = false
+        if (access) void refresh()
+    }))
 
     async function refresh() {
         const session = access
@@ -156,6 +144,7 @@
         {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
 
         {#if encryptedOnly}
+            <a class="wf-link mr-4" href="/library">Open library</a>
             <button class="wf-link mb-4" onclick={() => void signOut()}>Sign out</button>
         {/if}
         <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
@@ -203,8 +192,11 @@
             </div>
         {/if}
 
-        {#if encryptedSync}
-            {#key access}<EncryptedAccess {access} {refresh} />{/key}
+        {#if encryptedSync && !encryptedOnly}
+            <details class="mt-6">
+                <summary class="cursor-pointer text-sm">Encrypted notebooks · Preview</summary>
+                {#key access}<EncryptedAccess {access} {refresh} />{/key}
+            </details>
         {/if}
 
         {#if all.length}

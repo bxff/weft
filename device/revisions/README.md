@@ -26,7 +26,9 @@ HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=only bun apps/cloud/src/server.ts \
 
 Use a new database for `--db`. The relay remembers to accept only encrypted revisions after a restart or backup restore. Older builds can’t open this database.
 
-[Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
+[Sign in](http://127.0.0.1:8080/login) with that password. Choose **Create library** and save your recovery key. You’ll need it to open your notes again.
+
+Choose **Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery key and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.
 
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
 
@@ -45,9 +47,9 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. The companion can restore notebooks, PDFs and EPUBs in My files or an existing folder. If a copy already exists, the files must match exactly.
+Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. If the tablet already has a copy of a notebook, the files must match exactly.
 
-Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
+Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
 
 **Undo** and **Redo** follow your edits on the open page. **History** shows saved versions, including the ones you made offline. A single save can contain several strokes. **Restore** brings back the selected page and its photos. Later edits stay in history.
 
@@ -109,7 +111,7 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 ### Bun
 
-For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
+For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
 

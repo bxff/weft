@@ -1,20 +1,46 @@
 <script lang="ts">
-    import type { accessFor } from '$lib/keys'
+    import type { Access } from '$lib/keys'
+    import { ChevronRight, FileText, FolderClosed, Notebook } from '@lucide/svelte'
     import Editor from '../Editor.svelte'
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy } from 'svelte'
 
-    type Files = { keyFile: string; profile?: string }
     const load = () => import('../../../../../device/revisions/client')
     type Client = Awaited<ReturnType<typeof load>>
-    type Session = Awaited<ReturnType<Client['openBrowser']>>
+    type Library = Awaited<ReturnType<Client['Library']['recover']>>
+    type Session = Awaited<ReturnType<Client['Notebook']['recover']>>
     type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
+    type Item = ReturnType<Library['list']>[number]
 
-    let { access, refresh }: { access: ReturnType<typeof accessFor>; refresh: () => Promise<void> } = $props()
-    let notebook = $state('')
+    let { access, refresh }: { access: Access; refresh?: () => Promise<void> } = $props()
     let picker = $state<HTMLInputElement>()
-    let files = $state.raw<Files>()
+    let library = $state.raw<Library>()
+    let saved = $state(false)
+    let profile = $state('')
+    let folder = $state('')
+    let entries = $state.raw<Map<string, Item>>(new Map())
+    let paused = $state(false)
+    const path = $derived.by(() => {
+        const result = []
+        for (let item = entries.get(folder); item; item = entries.get(item.metadata.parent)) result.push(item)
+        return result.reverse()
+    })
+    const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder)
+        .sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') ||
+            a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
+
+    function list() {
+        // The verified directory lists parents first. Skip the entire subtree of a trashed folder.
+        const items = new Map<string, Item>()
+        for (const item of library!.list()) {
+            const { deleted, parent } = item.metadata
+            if (!deleted && (!parent || items.has(parent))) items.set(item.document, item)
+        }
+        entries = items
+        if (!items.has(folder)) folder = ''
+    }
     let busy = $state(false)
+    let saving = $state(false)
     let error = $state('')
 
     let session = $state.raw<Session>()
@@ -32,24 +58,37 @@
     onDestroy(() => {
         clearTimeout(timer)
         background?.stop.abort()
-        canvas = undefined
         session?.book.close()
+        library?.close()
     })
+
+    async function poll(open: Library, signal: AbortSignal) {
+        try {
+            const changed = await open.refresh(signal)
+            if (signal.aborted || !access.current() || open !== library) return
+            if (changed) list()
+            paused = false
+        } catch {
+            if (!signal.aborted && access.current() && open === library) paused = true
+        }
+    }
 
     function schedule(delay = 5000) {
         clearTimeout(timer)
-        if (!canvas || preview || !access.current()) return
+        if ((!canvas && !library) || preview || !access.current()) return
         timer = setTimeout(() => {
             timer = undefined
-            if (!background && !busy && canvas && session && !preview && access.current() && !document.hidden && navigator.onLine) {
-                const stop = new AbortController()
-                const task = exchange(session, canvas, displayed, stop.signal).finally(() => {
-                    if (background?.stop !== stop) return
-                    background = undefined
-                    if (!timer) schedule()
-                })
-                background = { stop, task }
-            } else schedule()
+            if (background || busy || !access.current() || document.hidden || !navigator.onLine) return schedule()
+            const stop = new AbortController()
+            const work = canvas && session ? exchange(session, canvas, displayed, stop.signal)
+                : library ? poll(library, stop.signal) : undefined
+            if (!work) return
+            const task = work.finally(() => {
+                if (background?.stop !== stop) return
+                background = undefined
+                if (!timer) schedule()
+            })
+            background = { stop, task }
         }, delay)
     }
 
@@ -95,19 +134,18 @@
                     busy = false
                 }
             }
-            files = { keyFile: opened.keyFile }
             status = syncStatus(held)
         } catch {
             if (current() && editor?.idleNotebook()) status = 'Sync paused. Weft will retry.'
         }
     }
 
-    function done() {
+    function closeBook() {
         session?.book.close()
-        session = files = undefined
+        session = canvas = preview = undefined
+        displayed = ''
         pages = []
         index = 0
-        notebook = error = status = ''
     }
 
     async function readPage(requested?: number, history?: PageHistory, version?: string) {
@@ -144,33 +182,47 @@
         schedule(650)
     }
 
-    type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | number
+    type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
     async function run(action: Action) {
         if (!access.current() || busy) return
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
         const { scope, token, pair, current, signal } = access
-        let saving = !!canvas && !preview
+        saving = !!canvas && !preview
         try {
             background?.stop.abort()
             if (editor && saving) await editor.save()
             saving = false
             await background?.task
             if (!current()) return
-            if (action instanceof File) {
-                if (action.size > 4096) throw Error()
-                const opened = await (await load()).openBrowser(await action.text(), scope.relay, token, signal, scope.key)
+            if (action instanceof File || action === 'create') {
+                if (action instanceof File && action.size > 4096) throw Error()
+                const file = action instanceof File ? await action.text() : undefined
+                const opened = await (await load()).openBrowser(file, scope.relay, token, signal, scope.key)
+                if ('book' in opened) {
+                    if (!current()) return opened.book.close()
+                    session = opened
+                    if ((await opened.book.pending()).length) status = 'Saved in this browser.'
+                } else {
+                    if (!current()) return opened.close()
+                    library = opened
+                    list()
+                }
+                saved = file !== undefined
+            } else if (action === 'pair') {
+                if (library) {
+                    if (await library.refresh()) list()
+                } else await session!.book.pull()
+                const device = await pair()
+                if (!current()) return
+                profile = JSON.stringify((library ?? session!).tabletProfile(device))
+                await refresh?.()
+            } else if (typeof action === 'object') {
+                const opened = await library!.open(action.document)
                 if (!current()) return opened.book.close()
                 session = opened
-                files = { keyFile: opened.keyFile }
-                if ((await opened.book.pending()).length) status = 'Saved in this browser.'
-            } else if (action === 'create') {
-                files = await (await load()).enroll(scope.relay, notebook.trim(), pair)
-            } else if (action === 'pair') {
-                await session!.book.pull()
-                const profile = session!.tabletProfile(await pair())
-                files = { keyFile: session!.keyFile, profile: JSON.stringify(profile) }
+                await readPage()
             } else if (action === 'add' || action === 'remove') {
                 const order = pages.slice()
                 const adding = action === 'add'
@@ -185,7 +237,19 @@
             } else if (action === 'close') {
                 canvas = undefined
                 clearTimeout(timer)
-                files = { keyFile: session!.keyFile }
+                if (library) {
+                    status = ''
+                    const { book } = session!
+                    try {
+                        if ((await book.pending()).length) {
+                            const held = await book.exchangeEditor(undefined, AbortSignal.timeout(4000))
+                            if (held.length) status = syncStatus(held)
+                        }
+                    } catch {
+                        status = 'Saved in this browser. Open the notebook again to sync.'
+                    }
+                    closeBook()
+                }
             } else if (action === 'back') {
                 await readPage()
             } else if (preview && typeof action === 'number') {
@@ -196,7 +260,6 @@
                 if (action === 'restore') await book.restorePage(page, preview!.parent, displayed)
                 const held = await book.syncEditor()
                 if (!current()) return
-                files = { keyFile: session!.keyFile }
                 if (action === 'history') {
                     const history = await book.editorHistory(page)
                     await readPage(undefined, history)
@@ -205,18 +268,23 @@
             } else {
                 await readPage(action === 'open' ? undefined : action)
             }
-            if (files?.profile && current()) await refresh()
-        } catch {
+        } catch (cause) {
+            if (library && !canvas) closeBook()
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
+                : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
                 : action instanceof File ? 'Couldn’t verify this key with the current account.'
                 : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
                 : action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
                 : action === 'back' ? 'Couldn’t reopen this page.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
-                : action === 'open' || typeof action === 'number' ? 'Couldn’t open this page.' : 'Couldn’t create the tablet profile.'
+                : action === 'create' ? 'Couldn’t create a library.'
+                : action === 'pair' ? 'Couldn’t create the tablet profile.'
+                : typeof action === 'object' ? 'Couldn’t open this notebook. Check your connection and the notebook format.'
+                : 'Couldn’t open this page.'
         } finally {
-            busy = false
+            busy = saving = false
+            if (library && !canvas) schedule()
         }
     }
 
@@ -236,7 +304,10 @@
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
         <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
-            {#if preview}
+            {#if busy && !saving}
+                <button class="wf-path-button" onclick={() => access.lock()}>Lock</button>
+                <span class="text-xs text-gray-7" role="status">Working…</span>
+            {:else if preview}
                 <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
                 <select class="bg-transparent" aria-label="Page version" disabled={busy} value={displayed}
                     onchange={event => {
@@ -284,43 +355,89 @@
         {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
     </div>
 {/if}
-<details hidden={!!canvas} class="mt-6 max-w-xl text-sm text-gray-b">
-    <summary class="cursor-pointer">Encrypted notebooks · Preview</summary>
-    {#if files}
-        <p class="mt-3 text-gray-7" aria-live="polite">
-            {#if files.profile}
-                Keep the recovery key somewhere safe. The profile holds the same key and a tablet access token. Set its permissions to 0600 on the tablet.
-            {:else}
-                {status || 'Key verified.'}
+{#if !canvas}
+    <section class="wf-library text-sm">
+        <div class="wf-library-toolbar">
+            <nav class="wf-library-heading" aria-label="Folder path">
+                {#if path.length}
+                    <button class="wf-library-ancestor" onclick={() => folder = ''}>My files</button>
+                    {#each path as part, i}
+                        <ChevronRight size={16} aria-hidden="true" />
+                        {#if i < path.length - 1}
+                            <button class="wf-library-ancestor" onclick={() => folder = part.document}>{part.metadata.visibleName}</button>
+                        {:else}
+                            <h1 class="wf-library-title">{part.metadata.visibleName}</h1>
+                        {/if}
+                    {/each}
+                {:else}
+                    <h1>{library ? 'My files' : session ? 'Notebook' : 'Encrypted library'}</h1>
+                {/if}
+            </nav>
+            {#if library || session}
+                <div class="flex flex-wrap items-center gap-4">
+                    <button class="wf-link" disabled={busy} onclick={() => {
+                        download(library ? 'library.weft-key' : 'notebook.weft-key', (library ?? session!).keyFile)
+                        saved = true
+                    }}>Save recovery key</button>
+                    {#if profile}
+                        <button class="wf-link" onclick={() => download('tablet.json', profile)}>Save tablet profile</button>
+                        <button class="wf-nav" onclick={() => profile = ''}>Done</button>
+                    {:else if saved}
+                        <button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
+                    {/if}
+                    <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
+                </div>
             {/if}
-        </p>
-        <div class="mt-3 flex flex-wrap gap-4">
-            {#if !files.profile}
-                <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
-                <button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
-            {/if}
-            <button class="wf-link" disabled={busy} onclick={() => download('notebook.weft-key', files!.keyFile)}>Save recovery key</button>
-            {#if files.profile}
-                <button class="wf-link" onclick={() => download('tablet.json', files!.profile!)}>Save tablet profile</button>
-            {/if}
-            <button disabled={busy} onclick={done}>Done</button>
         </div>
-        {#if !files.profile}
-            <p class="mt-3 text-gray-7">A new tablet can download this notebook. If it already has a copy, the two must match.</p>
-            <button class="wf-link mt-2" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
+        {#if !library && !session}
+            <input hidden type="file" accept=".weft-key" bind:this={picker} onchange={e => {
+                const file = e.currentTarget.files?.[0]
+                e.currentTarget.value = ''
+                if (file) void run(file)
+            }} />
+            <p class="max-w-md text-gray-7">Choose a recovery key file to open your notes. Weft reads the key on this device.</p>
+            <div class="mt-5 flex flex-wrap items-center gap-5">
+                <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={busy} onclick={() => picker?.click()}>Open with key</button>
+                <button class="wf-link" disabled={busy} onclick={() => run('create')}>Create library</button>
+            </div>
+        {:else}
+            {#if !saved}
+                <p>Save your recovery key first. You’ll need it to reopen this library. Weft can’t replace a lost key.</p>
+            {:else if profile}
+                <p class="mb-4 text-gray-7">Keep the profile private. It contains your key and a tablet access token.</p>
+            {/if}
+            {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
+            {#if library}
+                {#if paused}<p class="mb-3 text-gray-7" role="status">Can’t refresh the library. Retrying…</p>{/if}
+                {#if visible.length}
+                    <div class="wf-library-grid wf-library-folders">
+                        {#each visible as item (item.document)}
+                            {@const folderItem = item.kind === 'folder'}
+                            {@const supported = folderItem || item.kind === 'notebook'}
+                            <button class="wf-library-folder" title={item.metadata.visibleName} disabled={busy || !supported}
+                                onclick={() => { if (folderItem) folder = item.document; else void run(item) }}>
+                                {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
+                                {:else if supported}<Notebook size={18} class="shrink-0" aria-hidden="true" />
+                                {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
+                                <span>
+                                    <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
+                                    {#if !supported}<span class="text-xs font-normal text-gray-7">{item.kind.toUpperCase()} · Open on tablet</span>{/if}
+                                </span>
+                            </button>
+                        {/each}
+                    </div>
+                {:else if saved}
+                    <p class="text-gray-7">{folder ? 'This folder is empty.' : profile
+                        ? 'Use this profile with the Weft companion. Your notebooks will appear here as they sync.'
+                        : 'Add a tablet to sync its folders and notebooks here.'}</p>
+                {/if}
+            {:else}
+                <div class="flex flex-wrap gap-4">
+                    <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
+                    <button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
+                </div>
+            {/if}
         {/if}
-    {:else}
-        <p class="mt-3 text-gray-7">Use a separate test library. This profile syncs one notebook and leaves existing Weft copies unchanged.</p>
-        <form class="mt-3 flex flex-wrap items-center gap-3" onsubmit={e => { e.preventDefault(); void run('create') }}>
-            <input aria-label="Notebook ID" placeholder="Notebook ID" title="Enter a notebook UUID" pattern={'[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}'} class="w-72 rounded border border-gray-3 bg-gray-0 px-3 py-2" bind:value={notebook} disabled={busy} />
-            <button class="wf-link" disabled={busy || !notebook.trim()}>Create profile</button>
-        </form>
-        <input hidden type="file" accept=".weft-key" bind:this={picker} onchange={e => {
-            const file = e.currentTarget.files?.[0]
-            e.currentTarget.value = ''
-            if (file) void run(file)
-        }} />
-        <button class="wf-link mt-3" disabled={busy} onclick={() => picker?.click()}>Check a recovery key</button>
-    {/if}
-    {#if error && !canvas}<p role="alert" class="mt-2 text-red">{error}</p>{/if}
-</details>
+        {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
+    </section>
+{/if}

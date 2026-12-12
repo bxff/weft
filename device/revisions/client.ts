@@ -170,16 +170,32 @@ export class Library {
         const root = await Notebook.open(key, token, store, signal)
         try {
             if (mode === 'online') await root.pull()
-            const tip = root.directoryHead(revision)
-            if (!tip) throw Error('Incomplete library history')
-            const bytes = await root.read(tip, 'directory')
-            if (!bytes) throw Error('Missing directory')
-            const entries = decode(read_directory(bytes, key.library))
-            return new Library({ root, key, token, store, signal, tip, bytes, entries })
+            const snapshot = await Library.#read(root, key.library, revision)
+            return new Library({ root, key, token, store, signal, ...snapshot })
         } catch (error) {
             root.close()
             throw error
         }
+    }
+
+    static async #read(root: Notebook, library: string, pin: string) {
+        const tip = root.directoryHead(pin)
+        if (!tip) throw Error('Incomplete library history')
+        const bytes = await root.read(tip, 'directory')
+        if (!bytes) throw Error('Missing directory')
+        const entries: Entry[] = decode(read_directory(bytes, library))
+        return { tip, bytes, entries }
+    }
+
+    async refresh(signal?: AbortSignal) {
+        const { root, tip, key } = this.#current
+        await root.pull(true, signal)
+        if (root.directoryHead(tip) === tip) return false
+        const snapshot = await Library.#read(root, key.library, tip)
+        signal?.throwIfAborted()
+        if (this.#current.tip !== tip) throw Error('Library changed')
+        Object.assign(this.#current, snapshot)
+        return true
     }
 
     get keyFile() {
@@ -1111,16 +1127,12 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
-export async function enroll(relay: string, document: string, pair: () => Promise<string>) {
-    await init()
-    const credential = newNotebookKey(relay)
-    if (!uuid.test(document)) throw Error('Invalid notebook ID')
-    const { profile, keyFile } = createTabletEnrollment(relay, document, await pair(), credential)
-    return { profile: JSON.stringify(profile), keyFile }
-}
-
-export async function openBrowser(file: string, relay: string, token: Token, signal: AbortSignal, account: string) {
+export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string) {
     await init()
     signal.throwIfAborted()
-    return Notebook.recover(file, relay, token, new IdbStorage('weft-encrypted/' + account), signal)
+    const store = new IdbStorage('weft-encrypted/' + account)
+    if (file === undefined) return Library.create(relay, token, store, signal)
+    return readKey(file, relay).document
+        ? Notebook.recover(file, relay, token, store, signal)
+        : Library.recover(file, relay, token, store, signal)
 }

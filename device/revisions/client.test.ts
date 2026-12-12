@@ -346,6 +346,10 @@ test('the companion captures offline undo and image replacements, then reconcile
         process.env.WEFT_PASSWORD = crypto.randomUUID()
         const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), encryptedSync: 'only' })
         const endpoint = 'http://127.0.0.1:' + cloud.port
+        for (const path of ['/', '/settings', '/app/test/page']) {
+            const landing = await fetch(endpoint + path, { redirect: 'manual' })
+            expect(landing.headers.get('location')).toBe('/library')
+        }
         const token = cloud.store.mintDeviceToken('user', 'tablet', true)
         const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
         let dropped = false, loseRestore = false, unexpected = false, withheld = ''
@@ -971,6 +975,9 @@ test('one library key follows new books and their independent saves', async () =
         await library.add([file, item(folder)])
         await expect(library.add([item(folder.toUpperCase())])).rejects.toBe('Invalid encrypted object')
         await expect(stale.add([item(crypto.randomUUID())])).rejects.toMatchObject({ status: 409 })
+        expect(await stale.refresh()).toBe(true)
+        expect(stale.list()).toEqual(library.list())
+        expect(await stale.refresh()).toBe(false)
         expect(JSON.stringify(library)).toBe('{}')
         const changes = new Changes()
         changes.put(ink, blank, drawn)

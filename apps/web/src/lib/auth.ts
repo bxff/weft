@@ -340,6 +340,11 @@ export type GuardedPageScope = {
     readonly key: string
 }
 
+export function selfHostExpiry() {
+    const exp = tokenClaims(selfHostJwt() ?? '')?.exp
+    return typeof exp === 'number' ? exp * 1000 : 0
+}
+
 /** No legacy or unattributed offline data is read into a guarded session. */
 export function guardedPageScope(): GuardedPageScope | null {
     const owner = localPreferenceOwner()
