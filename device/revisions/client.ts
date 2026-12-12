@@ -5,12 +5,11 @@ import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../pac
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
-import { decodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
 import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, new_notebook, document_pages, notebook_pages, revise_pages, independent_move, valid_image, valid_asset_filename, merge_appends } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, new_notebook, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_appends } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -512,15 +511,14 @@ export class Notebook {
         return value
     }
 
-    private async request(path: string, signal?: AbortSignal, { body, parent, legacy }: {
-        body?: Uint8Array; parent?: string | undefined; legacy?: { base: string; token: Token }
+    private async request(path: string, signal?: AbortSignal, { body, parent }: {
+        body?: Uint8Array; parent?: string | undefined
     } = {}) {
         signal = signal && this.signal ? AbortSignal.any([signal, this.signal]) : signal ?? this.signal
-        const token = await credential(legacy?.token ?? this.token, signal)
+        const token = await credential(this.token, signal)
         if (!token || this.closed) throw Error('Notebook is locked')
-        if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
-        if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
-        const url = path === 'commit' ? new URL('/api/encrypted/commit', this.url) : (legacy?.base ?? this.url) + path
+        if (/^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
+        const url = path === 'commit' ? new URL('/api/encrypted/commit', this.url) : this.url + path
         const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
@@ -763,81 +761,6 @@ export class Notebook {
         const id = Vault.id(sealed)
         await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
         return id
-    }
-
-    // Copy old page containers onto a private fork. A retry verifies the
-    // saved prefix before extending it. Only flushDraft contacts the new feed.
-    async stageLegacyHistory(writer: string, document: string, page: string, source: { relay: string; token: Token }) {
-        const relay = origin(source.relay)
-        if (relay === new URL(this.url).origin) throw Error('Use a separate source relay')
-        const live = this.head(this.library)
-        if (!live || !uuid.test(document) || !uuid.test(page) ||
-            !sameBytes(await this.read(live, 'document') ?? null, new TextEncoder().encode(document)) ||
-            !(await this.pages(live)).includes(page)) throw Error('Wrong notebook or page')
-        const base = relay + '/api/documents/' + document + '/pages/' + page
-        const get = (path: string) => this.request(path, undefined, { legacy: { base, token: source.token } })
-        type Point = { kind: 'snapshot' | 'op' | 'revert'; seq: number; snapSeq?: number }
-        const inventory = async () => ({
-            history: await (await get('/history?limit=5000')).json(),
-            assets: await (await get('/assets')).json() as { files: string[]; digests: Record<string, string> },
-        })
-        const before = await inventory()
-        const { history, assets: { files, digests } } = before
-        const points: Point[] = history.points
-        if (!history.restoreToken || history.floor !== 0 || !Array.isArray(points) || !points.length ||
-            points.filter(p => p.kind !== 'snapshot').length >= 5000) throw Error('Incomplete page history')
-        if (!Array.isArray(files) || files.some(name => typeof name !== 'string' ||
-            !valid_asset_filename(name) || !/^[a-f0-9]{64}$/.test(digests?.[name] ?? ''))) throw Error('Invalid image catalogue')
-        const available = new Set(files)
-        if (available.size !== files.length) throw Error('Duplicate image name')
-        const tip = this.head(writer)
-        const saved = tip ? this.versions(tip, 'archive').reverse() : []
-        if (tip && (saved.at(-1) !== tip || saved.length > points.length + files.length)) throw Error('Wrong archive branch')
-        let parent = live, cursor = 0
-        let previousPoint: Uint8Array | undefined
-        const copy = async (point: Point | { kind: 'asset'; name: string; sha256: string }, key: string,
-            data: Uint8Array, prior?: Uint8Array) => {
-            const address = encode({ document, page, point })
-            const id = saved[cursor++]
-            if (id) {
-                if (!sameBytes(await this.read(id, 'archive/point') ?? null, address) ||
-                    !sameBytes(await this.read(id, key) ?? null, data)) throw Error('History point changed')
-                parent = id
-            } else {
-                const changes = new Changes()
-                changes.put('archive/point', previousPoint, address)
-                changes.put(key, prior, data)
-                parent = await this.saveDraft(writer, parent, changes)
-            }
-            previousPoint = address
-        }
-        // Legacy files can be replaced under the same name. Record the
-        // observed bytes once, separately from the historical snapshots.
-        for (const name of files) {
-            const data = await (await get('/assets/' + name)).bytes()
-            const sha256 = Vault.id(data)
-            if (sha256 !== digests[name] || !valid_image(name, data)) throw Error('Invalid or changed image')
-            await copy({ kind: 'asset', name, sha256 }, 'archive/assets/' + name, data)
-        }
-        let previous: Uint8Array | undefined
-        for (const point of points) {
-            const snapshot = point.kind === 'snapshot'
-            const seq = snapshot ? point.snapSeq : point.seq
-            if (seq === undefined || !Number.isSafeInteger(seq) || seq < 0 ||
-                !['snapshot', 'op', 'revert'].includes(point.kind)) throw Error('Invalid history point')
-            const response = await get('/at?' + (snapshot ? 'snapshot=' : 'seq=') + seq)
-            if (response.headers.get(snapshot ? 'x-snapshot-seq' : 'x-snapshot-op-seq') !== String(seq))
-                throw Error('History point changed')
-            const data = await response.bytes()
-            const { rm, overlay } = decodeSnapshot(data)
-            if (recoveryImageReferences(rm, true).some(name => !name || !available.has(name)))
-                throw Error('Missing image in page history')
-            if (!Array.isArray(overlay?.shapes)) throw Error('Invalid archived overlay')
-            await copy(point, 'archive/page', data, previous)
-            previous = data
-        }
-        if (!sameBytes(encode(before), encode(await inventory()))) throw Error('Page history changed during import')
-        return parent
     }
 
     async stageRestore(branch: string, parent: string, source: string, page: string) {

@@ -152,25 +152,8 @@ When reconnecting, the browser sends up to 128 small saves in one request. The r
 
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
 
-### Copy earlier page versions
+### Earlier page versions
 
-Run a copy of your old database on a separate relay using this checkout. Leave `WEFT_ENCRYPTED_SYNC` unset there. Create an API key on that relay and set `WEFT_IMPORT_URL` and `WEFT_IMPORT_KEY` locally.
+The offline importer reads a copy of the old database and its files. Each retained save gets an encrypted revision. **History** shows a new version when the page changes. Two checkpoints with identical content share a row. To see both IDs, use `book.versions(tip, 'origin')` and read `origin/point` at each revision. That record keeps the old operation number and checkpoint ID.
 
-Choose a page that already exists in both notebooks. The SDK reads its history from the old relay and encrypts each version on your machine. The new relay receives a separate branch. Neither live page changes.
-
-```ts
-const writer = crypto.randomUUID().replaceAll('-', '')
-const tip = await book.stageLegacyHistory(writer, documentId, pageId, {
-    relay: process.env.WEFT_IMPORT_URL!,
-    token: async () => process.env.WEFT_IMPORT_KEY!,
-})
-await book.flushDraft(writer)
-```
-
-Keep the writer ID and use the same local store to retry. Revoke the old key after the import. After recovery, `book.forks()` lists private branch IDs, including imported timelines. In Rust use `book.history().forks()`. Pass an ID to `book.head(writer)` in JavaScript to find its latest revision.
-
-Use `book.versions(tip, 'archive')` to list the revisions. Read `archive/point` at each revision for the original address. Page entries have an `archive/page` snapshot with ink and overlay. An `asset` entry records the filename and SHA-256 digest. Read the bytes at `archive/assets/<filename>` on the branch tip.
-
-The old relay keeps one file per name. An image replaced under the same name may look different from the one you saw in an earlier version. The archive preserves the file available at import. Unsent edits stay on their original device.
-
-The importer stops if a linked image is missing, the source changes or the timeline was truncated or has at least 5,000 operations. If a file already copied has changed, start a new branch. Each revision must fit in 32 MiB including encryption overhead.
+If an image was replaced under the same filename, the old relay only kept the latest file. Earlier versions of the page will show that image.

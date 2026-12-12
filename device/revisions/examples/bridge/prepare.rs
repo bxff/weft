@@ -45,7 +45,7 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
                 .map_err(|_| "Invalid file encoding")?;
             let valid = match name.as_str() {
                 "content" | "metadata" => first,
-                "pagedata" => true,
+                "pagedata" | "origin/point" => true,
                 _ => name.split_once('/').is_some_and(|(page, item)| {
                     catalogue::uuid(page)
                         && match item {

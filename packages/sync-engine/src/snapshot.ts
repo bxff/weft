@@ -11,13 +11,14 @@
 import { BlockType, buildTree, readBlocks } from '@weft/rm-format'
 import type { OverlayDocument } from './types'
 
-// An unreadable group can hide an image. Require a complete list for
-// migration and the tablet's first install.
+const knownBlocks = new Set<number>(Object.values(BlockType))
+
+// Keep unknown blocks verbatim. A known block that failed to parse can
+// hide ink or an image from the migration reader.
 export function recoveryImageReferences(bytes: Uint8Array, strict = false) {
     const blocks = [...readBlocks(bytes, { strictFraming: strict })]
-    if (strict && blocks.some(b => b.type === 'raw' &&
-        (b.blockType === BlockType.SceneImageItem || b.blockType === BlockType.SceneImageInfo ||
-            b.blockType === BlockType.SceneGroupItem))) throw Error('Unsupported page images')
+    if (strict && blocks.some(b => b.type === 'raw' && knownBlocks.has(b.blockType)))
+        throw Error('Unreadable native block')
     const names = []
     for (const [, item] of buildTree(blocks).walk()) if (item.kind === 'image') names.push(item.filename)
     return names

@@ -8,7 +8,8 @@ import { History, Vault, merge_appends } from '../target/revisions/weft_revision
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
-import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
+import { history as legacyHistory } from '../../tools/migrate/history'
+import { encodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
@@ -749,7 +750,8 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.publish(await web.stage(library, base, await pen(base, 20)))
             expect(await web.syncEditor()).toEqual([])
             const liveTip = web.head(library)!
-            const archive = crypto.randomUUID().replaceAll('-', '')
+            const malformed = Uint8Array.from([...blank.slice(0, 43), 0, 0, 0, 0, 0, 1, 2, 5])
+            expect(() => recoveryImageReferences(malformed, true)).toThrow('Unreadable native block')
             const originals = [(await web.read(written, added + '/ink'))!, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
             const snapshots = originals.map(bytes => legacy.store.putSnapshot('user', document, second, bytes))
             const old = legacy.store.mintApiKey('user', 'import')
@@ -757,32 +759,16 @@ test('the companion captures offline undo and image replacements, then reconcile
             const wrong = await open(old.key)
             await expect(wrong.pull()).rejects.toThrow('encrypted API key')
             wrong.close()
-            const importer = await open(script)
-            await importer.pull()
-            let changeSource = true
-            const tokenForImport = async () => {
-                if (changeSource && importer.head(archive)) {
-                    changeSource = false
-                    legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
-                }
-                return old.key
-            }
-            const copyHistory = (relay = 'http://127.0.0.1:' + legacy.port) =>
-                importer.stageLegacyHistory(archive, document, second, { relay, token: tokenForImport })
-            await expect(copyHistory(endpoint + '/')).rejects.toThrow('separate source')
-            await expect(copyHistory()).rejects.toThrow('Missing image')
-            expect(importer.head(archive)).toBeUndefined()
+            const readHistory = () => [...legacyHistory(legacy.store, ['user', document, second])]
+            expect(readHistory).toThrow('Missing image')
             legacy.store.putAsset('user', document, second, placement.filename, image)
-            await expect(copyHistory()).rejects.toThrow('Page history changed during import')
-            const partial = importer.head(archive)
-            const replaced = image.slice()
-            replaced[32] = replaced[32]! ^ 1
-            legacy.store.putAsset('user', document, second, placement.filename, replaced)
-            await expect(copyHistory()).rejects.toThrow('History point changed')
-            legacy.store.putAsset('user', document, second, placement.filename, image)
-            await copyHistory()
-            await importer.flushDraft(archive)
-            importer.close()
+            legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
+            const rows = readHistory().map(row => Object.fromEntries(JSON.parse(row).map(
+                ([name, data]: string[]) => [name, Buffer.from(data!, 'base64')])))
+            expect(rows.slice(0, 2).map(r => JSON.parse(r['origin/point']).point.snapSeq)).toEqual(snapshots)
+            expect(rows[0][second + '/' + placement.filename]).toEqual(Buffer.from(image))
+            expect(rows[0][second + '/ink']).toEqual(rows.at(-1)[second + '/ink'])
+            expect(rows[1][second + '/ink']).toEqual(Buffer.from(drawn))
             const restored = await recover(keyFile)
             try {
                 expect(restored.tip).toBe(liveTip)
@@ -790,15 +776,6 @@ test('the companion captures offline undo and image replacements, then reconcile
                 expect(merged.doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : []).sort())
                     .toEqual([10, 20])
                 expect(await restored.book.read(liveTip, added + '/' + placement.filename)).toEqual(image)
-                expect(restored.book.forks()).toEqual([archive])
-                const copied = restored.book.head(restored.book.forks()[0]!)!
-                const history = restored.book.versions(copied, 'archive').reverse()
-                expect(history).toHaveLength(5)
-                expect(history[2]).toBe(partial)
-                expect(await restored.book.read(copied, 'archive/assets/' + placement.filename)).toEqual(image)
-                expect(await Promise.all(history.slice(1, 3).map(id => restored.book.read(id, 'archive/page')))).toEqual(originals)
-                await expect(restored.book.stageMerge(library, liveTip, copied))
-                    .rejects.toBe('Archived history cannot replace a live page')
             } finally { restored.book.close() }
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)

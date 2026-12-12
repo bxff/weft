@@ -349,7 +349,7 @@ fn native_keys<'a>(
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
     for key in keys {
-        if key.strip_suffix("/overlay").is_some_and(uuid) {
+        if key == "origin/point" || key.strip_suffix("/overlay").is_some_and(uuid) {
             log.read(tip, key)?;
         } else {
             native.insert(key);
