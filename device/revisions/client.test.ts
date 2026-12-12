@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
@@ -558,6 +559,27 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         seed.put('document', undefined, encode(document))
         const root = await tablet.stage(library, 'new', seed)
         await tablet.publish(root)
+        const cache = mkdtempSync(join(tmpdir(), 'weft-bridge-'))
+        try {
+            const file = join(cache, 'key')
+            writeFileSync(file, keyFile, { mode: 0o600 })
+            const dir = join(cache, 'journal')
+            mkdirSync(dir)
+            const bridge = async (...args: string[]) => {
+                const bin = fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url))
+                const child = Bun.spawn([bin, ...args], { env: {
+                    WEFT_RELAY: origin, WEFT_KEY_FILE: file, WEFT_API_KEY: script, WEFT_CACHE: dir,
+                } })
+                const output = await new Response(child.stdout).text()
+                if (await child.exited) throw Error('Bridge failed')
+                return output.trim()
+            }
+            expect(JSON.parse(await bridge())).toEqual({ revision: root, files: ['document', 'page/text'] })
+            expect(await bridge(root)).toBe('')
+            await expect(bridge('ff'.repeat(32))).rejects.toThrow('Bridge failed')
+        } finally {
+            rmSync(cache, { recursive: true, force: true })
+        }
         const { book: first } = await open(), { book: second } = await open(true)
         const saved = await first.saveEdit(root, edit('before', 'local'))
         await expect(second.saveEdit(root, edit('before', 'other tab'))).rejects.toThrow('Cannot advance')

@@ -12,6 +12,7 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.123 --locked
 sh device/revisions/build.sh
 (cd device && cargo build --release --locked -p rmsyncd)
+cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
 HOST=127.0.0.1 bun test device/revisions/client.test.ts
 ```
 
@@ -38,9 +39,45 @@ After the first upload, **Check a recovery key** verifies the notebook without w
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 
-## Read a page with Bun
+## Connect another app
 
-Save this script in the repository root. Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to an API key from Access and `PAGE_ID` to a page UUID. Set `WEFT_KEY_FILE` to the recovery file path. The API key authorizes requests. The recovery key decrypts the response.
+Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to an API key from Access and `WEFT_KEY_FILE` to the recovery file path. The API key authorizes requests. The recovery key stays on your machine.
+
+### Rust
+
+On macOS or Linux, run the bridge from a checkout. It prints one JSON line per revision on the live branch. Each line lists the files that changed, including removals.
+
+```sh
+export WEFT_CACHE="$(mktemp -d)"
+cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge
+```
+
+Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
+
+To build your own integration, [start with the bridge](https://github.com/bxff/weft/blob/codex/encrypted-history/device/revisions/examples/bridge.rs). Add the SDK to your project with Cargo.
+
+```sh
+cargo add weft-revisions --git https://github.com/bxff/weft --branch codex/encrypted-history
+```
+
+`book.read(&revision, &file)?` returns the bytes at that revision or `None` for a removed file. A page’s native file is named `<page UUID>/ink`. Use `book.pages(&revision)?` for page order.
+
+To write a page from an async function, use the revision you read as the parent. Here `book` is mutable and `bytes` holds a complete native page.
+
+```rust
+use weft_revisions::{Action, Changes};
+
+let mut changes = Changes::new();
+changes.put(file.clone(), book.read(&revision, &file)?, Some(bytes))?;
+let packet = book.history().prepare(book.library().into(), revision, Action::Edit, String::new(), changes)?;
+let saved = book.publish(&packet).await?;
+```
+
+Keep the encrypted packet until you have the receipt. If the reply goes missing, retry the same packet. If another writer got there first, call `book.sync().await?` and read the new revision before editing again.
+
+### Bun
+
+Save this script in the repository root and set `PAGE_ID` to a page UUID.
 
 ```ts
 import { init, MemoryStorage, Notebook } from './device/revisions/client'
