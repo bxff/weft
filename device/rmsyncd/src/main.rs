@@ -5,6 +5,7 @@
 mod ab_survival;
 mod cloud;
 mod dbus;
+mod encrypted;
 mod native_capture;
 #[cfg(target_os = "linux")]
 mod paired;
@@ -387,6 +388,13 @@ async fn main() {
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
+    let books = match encrypted::load(&cloud_config_path, &xochitl_dir) {
+        Ok(books) if books.is_empty() || !flag("--paired-profile") => books,
+        _ => {
+            eprintln!("rmsyncd: cannot open encrypted notebook storage");
+            std::process::exit(78);
+        }
+    };
     #[cfg(target_os = "linux")]
     let config = if let Some((profile, _)) = &paired {
         match profile.editor_config(&cloud_config_path) {
@@ -497,7 +505,9 @@ async fn main() {
     };
     #[cfg(not(target_os = "linux"))]
     let stock_watcher = None::<notify::RecommendedWatcher>;
-    if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
+    if !books.is_empty() {
+        encrypted::spawn(books, &state);
+    } else if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
         // Keep the legacy relay updater for source/relay builds only.
         #[cfg(feature = "legacy-relay-updates")]
         update::spawn(config.clone());

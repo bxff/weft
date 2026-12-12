@@ -1451,6 +1451,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "weft-revisions",
  "zbus",
 ]
 

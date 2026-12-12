@@ -1,6 +1,6 @@
 #![cfg(unix)]
-use std::{collections::BTreeMap, fs};
-use weft_revisions::{Action::*, Journal, Vault};
+use std::fs;
+use weft_revisions::{Action::*, Changes, Journal, Vault};
 
 #[test]
 fn offline_undo_follows_the_tablet_save_even_after_a_peer_edits() {
@@ -11,8 +11,9 @@ fn offline_undo_follows_the_tablet_save_even_after_a_peer_edits() {
     let live = "01".repeat(16);
     let tablet = "02".repeat(16);
     let save = |log: &mut Journal, branch: &str, parent: &str, action, key: &str, value: &[u8]| {
-        let files = BTreeMap::from([(key.into(), Some(value.to_vec()))]);
-        let changes = log.changes(parent, files).unwrap();
+        let mut changes = Changes::new();
+        log.add_change(&mut changes, parent, key.into(), Some(value.to_vec()))
+            .unwrap();
         let sealed = log
             .history()
             .prepare(branch.into(), parent.into(), action, String::new(), changes)
@@ -70,8 +71,8 @@ fn an_uncertain_install_never_replaces_a_packet_or_advances_the_head() {
     let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
     let mut log = open();
     let branch = "12".repeat(16);
-    let changes = log
-        .changes("new", BTreeMap::from([("a".into(), Some(vec![1]))]))
+    let mut changes = Changes::new();
+    log.add_change(&mut changes, "new", "a".into(), Some(vec![1]))
         .unwrap();
     let bytes = log
         .history()

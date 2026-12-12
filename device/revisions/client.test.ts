@@ -1,4 +1,9 @@
-import { expect, test } from 'bun:test'
+import { beforeAll, expect, test } from 'bun:test'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { History, Vault } from '../target/revisions/weft_revisions.js'
+import { RmDocument } from '../../packages/rm-format/src/index'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, MemoryStorage, Notebook, init, newNotebookKey } from './client'
 
@@ -10,8 +15,11 @@ function edit(before: string, after: string) {
     return changes
 }
 
-test('two encrypted clients can retry, fork and read history offline', async () => {
+beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
+
+test('two encrypted clients can retry, fork and read history offline', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const endpoint = 'http://127.0.0.1:' + relay.port
     const credential = newNotebookKey(endpoint)
@@ -111,3 +119,69 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         relay.stop()
     }
 })
+
+test('the companion captures offline undo and image replacements without a relay', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-offline-'))
+    const live = join(root, 'tablet'), document = crypto.randomUUID(), page = crypto.randomUUID()
+    const images = join(live, document, page), ink = images + '.rm'
+    const config = join(root, 'cloud.json')
+    const { key, library } = newNotebookKey('https://example.org')
+    const dir = join(root, 'history-' + library)
+    const files = () => readdirSync(dir).filter(f => !f.startsWith('.')).sort()
+    const blank = RmDocument.empty(crypto.randomUUID()).serialize()
+    const drawn = new Uint8Array(await Bun.file('fixtures/ferrari-bridge-real-page.rm').arrayBuffer())
+    const start = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config], { stderr: 'pipe' })
+    let child: ReturnType<typeof start> | undefined
+    const saved = async (count: number) => {
+        for (let i = 0; i < 160; i++) {
+            if (child?.exitCode != null) throw Error(await new Response(child.stderr).text())
+            if (await Bun.file(dir).stat().catch(() => null) && files().length >= count) return
+            await Bun.sleep(50)
+        }
+        throw Error('Missing offline save')
+    }
+    try {
+        mkdirSync(images, { recursive: true })
+        writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
+        writeFileSync(join(live, document + '.content'), JSON.stringify({ pages: [page] }))
+        writeFileSync(ink, blank)
+        const photo = join(images, 'photo.png')
+        writeFileSync(photo, 'before')
+        const encrypted = [{ key, library, document }]
+        writeFileSync(config, JSON.stringify({ encrypted, token: 'ignored', url: 'http://127.0.0.1' }), { mode: 0o600 })
+        child = start()
+        expect(await child.exited).toBe(78)
+        writeFileSync(config, JSON.stringify({ encrypted }))
+        child = start()
+        await saved(1)
+        writeFileSync(ink, drawn)
+        await saved(2)
+        writeFileSync(ink, blank)
+        await saved(3)
+        child.kill()
+        await child.exited
+        writeFileSync(photo, 'after')
+        child = start()
+        await saved(4)
+        const log = new History(new Vault(Buffer.from(library, 'hex'), Buffer.from(key, 'hex')))
+        const packets = new Map<string, Uint8Array>()
+        for (const name of files()) {
+            const id = name.split('.')[1]!
+            const bytes = await Bun.file(join(dir, name)).bytes()
+            log.ingest(library, log.head(library) ?? 'new', id, bytes)
+            packets.set(id, bytes)
+        }
+        const read = (seq: number, name: string) => log.replay([...packets.keys()][seq]!, page + '/' + name)
+            .reduce<Uint8Array | undefined>((prior, id) => log.apply(id, packets.get(id)!, page + '/' + name, prior), undefined)
+        expect(read(1, 'ink')).toEqual(drawn)
+        expect(read(2, 'ink')).toEqual(blank)
+        expect(read(2, 'photo.png')).toEqual(encode('before'))
+        expect(read(3, 'photo.png')).toEqual(encode('after'))
+        log.free()
+    } finally {
+        child?.kill()
+        await child?.exited
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 30_000)

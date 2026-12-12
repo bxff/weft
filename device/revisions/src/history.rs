@@ -83,6 +83,10 @@ impl Changes {
         Self::default()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn put(
         &mut self,
         key: String,
@@ -108,6 +112,17 @@ impl Changes {
             .zip(b[prefix..].iter().rev())
             .take_while(|(x, y)| x == y)
             .count();
+        let added = b.len() - prefix - suffix;
+        if self
+            .0
+            .iter()
+            .map(|(_, patch)| patch.insert.len())
+            .sum::<usize>()
+            + added
+            > LIMIT
+        {
+            return Err("Revision too large");
+        }
         self.0.insert(
             index,
             (

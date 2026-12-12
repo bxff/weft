@@ -98,20 +98,18 @@ impl Journal {
     }
 
     /// A missing file is an edit only when explicitly supplied as None.
-    pub fn changes(
+    pub fn add_change(
         &self,
+        changes: &mut Changes,
         parent: &str,
-        values: BTreeMap<String, Option<Vec<u8>>>,
-    ) -> io::Result<Changes> {
+        key: String,
+        after: Option<Vec<u8>>,
+    ) -> io::Result<()> {
         if parent != ROOT && !self.history.contains(parent) {
             return Err(io::Error::other(STALE));
         }
-        let mut changes = Changes::new();
-        for (key, after) in values {
-            let prior = self.history.version(parent, &key);
-            if hash(after.as_deref()) == prior {
-                continue;
-            }
+        let prior = self.history.version(parent, &key);
+        if hash(after.as_deref()) != prior {
             let before = if prior.is_some() {
                 self.read(parent, &key)?
             } else {
@@ -119,7 +117,7 @@ impl Journal {
             };
             changes.put(key, before, after).map_err(io::Error::other)?;
         }
-        Ok(changes)
+        Ok(())
     }
 
     pub fn append(&mut self, id: &str, sealed: &[u8]) -> io::Result<()> {

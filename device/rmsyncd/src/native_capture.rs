@@ -462,7 +462,7 @@ struct CaptureRoots {
     spool_parent: File,
 }
 
-fn require_private(dir: &File, error: &'static str) -> io::Result<()> {
+pub(crate) fn require_private(dir: &File, error: &'static str) -> io::Result<()> {
     let info = dir.metadata()?;
     // SAFETY: geteuid has no arguments and cannot fail.
     if info.mode() & 0o077 != 0 || info.uid() != unsafe { libc::geteuid() } {
