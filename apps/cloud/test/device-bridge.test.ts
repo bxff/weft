@@ -9,7 +9,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startCloud } from '../src/server'
-import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP } from '../src/store'
+import { CloudStore, OPS_PAGE_LIMIT, COMPACT_EVERY_N_OPS, SNAPSHOT_KEEP, SharedTabletBaseUnavailable } from '../src/store'
 import { BlockType, RmDocument, Pen, PenColor, TaggedBlockReader, TaggedBlockWriter, crdtId, createRootText, insertText, linearizeRootText, lww, uuidToBytesLE, writeBlocks } from '@weft/rm-format'
 import { polylineToPoints, type Xy } from '@weft/rm-ink/pure'
 import { applyOps, decodeSnapshot, encodeOp, encodeSnapshot, HttpTransport, SceneEraseAuthorConflict, type Op, type OverlayDocument } from '@weft/sync-engine'
@@ -1717,6 +1717,40 @@ test('stale browser snapshots cannot restore duplicate wire copies of undone ink
     expect(liveLineStarts(s.reconstructDevicePage(U, D, P).bytes)).toEqual([30])
 })
 
+test('retrying tablet ink and undo after a restore respects the restored page across restart', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-native-retry-'))
+    const path = join(dir, 'relay.db')
+    let store = new CloudStore(path)
+    try {
+        const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
+        const drawn = tabletDraw(blank, [{ x: 10, y: 10 }, { x: 12, y: 90 }])
+        const read = () => store.reconstructDevicePage(U, D, P)
+        for (const [start, change] of [[blank, drawn], [drawn, blank]] as const) {
+            const target = store.putSnapshot(U, D, P, encodeSnapshotFixture(start))
+            const put = (base: string, who = 'tablet') => store.applyDevicePut(U, D, P, change, base, who)
+            const base = read().revision
+            expect(put(base).changed).toBe(true)
+            expect(put(base, 'second').changed).toBe(false)
+            expect(store.revertToSnapshot(U, D, P, target)).not.toBeNull()
+            const restored = read()
+            expect(liveLineStarts(restored.bytes)).toEqual(liveLineStarts(start))
+            store.db.close()
+            store = new CloudStore(path)
+            expect(put(base)).toMatchObject({ revision: restored.revision, changed: false, merged: true })
+            expect(put(base, 'second').changed).toBe(false)
+            expect(() => store.applyDevicePut(U, D, P, change, base, 'tablet', undefined, true, {
+                baseSha256: null,
+            })).toThrow(SharedTabletBaseUnavailable)
+            expect(read()).toEqual(restored)
+            expect(put(restored.revision).changed).toBe(true)
+            expect(liveLineStarts(read().bytes)).toEqual(liveLineStarts(change))
+        }
+    } finally {
+        store.db.close()
+        rmSync(dir, { recursive: true, force: true })
+    }
+})
+
 test.each(['unchanged', 'new ink', 'new text'])('stale tablet save respects web revert (%s)', edit => {
     const s = freshStore()
     const blank = RmDocument.empty(TABLET_AUTHOR).serialize()
@@ -2270,6 +2304,11 @@ test('CLONE COLLISION: same author uuid + same clock, different strokes - both s
 
     // web + A's stroke + B's re-keyed stroke: nothing lost
     expect(liveLines(s.reconstructDevicePage(U, D, P).bytes)).toBe(3)
+
+    // The first reply can be lost before B ever sees the re-keyed stroke.
+    expect(s.applyDevicePut(U, D, P, fileB, pullB.revision, 'rmsyncd-B')).toMatchObject({
+        changed: false, merged: true, revision: rb.revision,
+    })
 
     // idempotence after B pulls the union: pushing it back is a no-op
     const merged = s.reconstructDevicePage(U, D, P)

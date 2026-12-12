@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createRootText, insertText, RmDocument } from '@weft/rm-format'
 import { applyOps, encodeOp, encodeSnapshot } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { CloudStore, COMPACT_EVERY_N_OPS } from '../src/store'
+import { CloudStore, COMPACT_EVERY_N_OPS, saveReceiptBytes } from '../src/store'
 import { ensureUsageTriggers } from '../src/usage-triggers'
 
 const user = 'text-lineage-quota'
@@ -45,17 +45,18 @@ test('startup replaces old size-only triggers and charges UTF-8 lineage through 
             'SELECT seq, size, text_lineage FROM page_snapshots ORDER BY seq',
         ).all()
         const wire = rows().reduce((sum, row) => sum + row.size, 0)
+        const receipt = saveReceiptBytes(user, doc, page)
         const lineage = rows().reduce((sum, row) => sum + Buffer.byteLength(row.text_lineage ?? ''), 0)
         expect(lineage).toBeGreaterThan(0)
-        expect(old.usageBytes(user, 'created')).toBe(wire)
+        expect(old.usageBytes(user, 'created')).toBe(wire + receipt)
         const source = new Uint8Array([1, 2, 3])
         old.putFile(user, doc, source, 'application/pdf')
 
         const repaired = new CloudStore(path, { nativeTextConvergence: true })
         const expectUsage = (bytes: number) => {
-            expect(repaired.usageBytes(user, 'created')).toBe(bytes)
+            expect(repaired.usageBytes(user, 'created')).toBe(bytes + receipt)
             expect(repaired.usageBytes(user, 'sources')).toBe(source.length)
-            expect(repaired.totalUsageBytes()).toBe(bytes + source.length)
+            expect(repaired.totalUsageBytes()).toBe(bytes + receipt + source.length)
             expect(repaired.usageByDoc(user)[0]?.snapshotBytes).toBe(bytes)
         }
         expectUsage(wire + lineage)
@@ -102,7 +103,8 @@ for (const publisher of ['browser', 'tablet'] as const) {
             const { base, second } = textFork(store)
             const body = publisher === 'tablet' ? second.serialize() : snapshot(second)
             const before = store.usageBytes(user, 'created')
-            const limit = before + Math.max(wire, body.length)
+            const receipt = publisher === 'tablet' ? saveReceiptBytes(user, doc, page) : 0
+            const limit = before + Math.max(wire, body.length) + receipt
             expect(preview.usageBytes(user, 'created')).toBeGreaterThan(limit)
             store.setUserQuota(user, 'created', limit)
             const oldPage = store.reconstructDevicePage(user, doc, page)

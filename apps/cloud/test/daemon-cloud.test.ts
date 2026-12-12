@@ -1425,7 +1425,8 @@ itDaemon('the real staged native command recovers a lost receipt after restart a
             corrupted[corrupted.length - 1] ^= 1
             const receipts = () => inspection.query('SELECT * FROM page_native_branch_receipts').all()
             const stored = receipts()
-            expect(stored).toHaveLength(2)
+            expect(stored).toHaveLength(3) // staged capture, legacy capture and ordinary tablet Undo
+            expect(stored).toContainEqual(expect.objectContaining({ request_hash: hash(current.serialize()) }))
             for (const damage of [null, corrupted]) {
                 try {
                     if (damage) writeFileSync(file, damage)

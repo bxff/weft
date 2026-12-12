@@ -3049,7 +3049,7 @@ export class CloudStore {
       }
       const result = nativeProof?.stockMerge === "scene" && historyDevice
         ? this.mergeStockScene(user, doc, page, bytes, baseRevision, originClient, historyDevice, nativeProof)
-        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof);
+        : this.mergeDevicePage(user, doc, page, bytes, baseRevision, originClient, sharedTablet, nativeProof, historyDevice ?? originClient);
       if (historyDevice && result.nativeSha256 && !nativeProof?.captureId) {
         const baseSha256 = nativeProof?.baseSha256;
         const basis = baseSha256 && parseOpMarker(baseRevision) ? { revision: baseRevision, sha256: baseSha256 } : undefined;
@@ -3083,6 +3083,24 @@ export class CloudStore {
     return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
   }
 
+  private nativeReceipt(user: string, doc: string, page: string, key: string, requestHash: string) {
+    const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
+      "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
+    ).get(user, doc, page, key);
+    if (receipt && receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
+    return Boolean(receipt);
+  }
+
+  private recordNativeReceipt(
+    user: string, doc: string, page: string, key: string, requestHash: string, merged: boolean,
+  ) {
+    this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
+    this.db.run(`INSERT INTO page_native_branch_receipts
+      (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
+      [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
+        merged ? 1 : 0]);
+  }
+
   /** A stock checkpoint identifies what was installed, not what the remote author saw. */
   private mergeStockScene(user: string, doc: string, page: string, bytes: Uint8Array, basis: string,
     client: string, device: string, proof: NativePageProof) {
@@ -3095,11 +3113,7 @@ export class CloudStore {
     const request = [basis, baseSha, digest, ...(assets?.length ? [assets] : [])];
     const requestHash = sha256hex(Buffer.from(JSON.stringify(request)));
     const key = sha256hex(Buffer.from(JSON.stringify(["stock-scene-v1", device, capture ?? requestHash])));
-    const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
-      "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
-    ).get(user, doc, page, key);
-    if (receipt) {
-      if (receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
+    if (this.nativeReceipt(user, doc, page, key, requestHash)) {
       return { revision: current.revision, nativeSha256: headSha, merged: headSha !== digest, changed: false };
     }
     const reference = this.nativeCausalBase(user, doc, page, current, basis, true);
@@ -3141,11 +3155,7 @@ export class CloudStore {
     // connected editors observe erases, overlays and native text through the same log.
     const result = this.mergeDevicePage(user, doc, page, merged.bytes, current.revision, client, true, { baseSha256: headSha });
     if (result.nativeSha256 !== sha256hex(merged.bytes)) throw new SharedTabletInkConflict();
-    this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
-    this.db.run(`INSERT INTO page_native_branch_receipts
-      (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
-      [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
-        result.nativeSha256 !== digest ? 1 : 0]);
+    this.recordNativeReceipt(user, doc, page, key, requestHash, result.nativeSha256 !== digest);
     const invalidatedThumbnail = newNames.size > 0 && this.db.run(
       "DELETE FROM thumbnails WHERE user_id=? AND doc=? AND page=?", [user, doc, page],
     ).changes > 0;
@@ -3178,7 +3188,7 @@ export class CloudStore {
   private mergeDevicePage(
     user: string, doc: string, page: string, bytes: Uint8Array,
     baseRevision: string, originClient: string, requireExactBase: boolean,
-    nativeProof?: NativePageProof,
+    nativeProof?: NativePageProof, writer?: string,
   ): { revision: string; changed: boolean; merged: boolean; nativeSha256?: string } {
     const before = this.reconstructDevicePage(user, doc, page, true);
     const { bytes: prev, revision, unmatchedErases } = before;
@@ -3191,7 +3201,18 @@ export class CloudStore {
       throw new SharedTabletBaseUnavailable();
     }
     const unchanged = Buffer.compare(prev, bytes) === 0;
-    if (unchanged && !nativeProof) return { revision, changed: false, merged: false };
+    if (unchanged && !nativeProof && baseRevision === revision) return { revision, changed: false, merged: false };
+    // A lost reply may be retried after a restore or before the tablet adopts
+    // its re-keyed ink. Only a complete basis distinguishes a retry from redo.
+    const identified = writer !== undefined && !nativeProof?.stockMerge &&
+      (parseOpMarker(baseRevision)?.snapSeq !== undefined || /^[0-9a-f]{64}$/.test(baseRevision));
+    const digest = identified ? sha256hex(bytes) : "";
+    const capture = identified ? sha256hex(Buffer.from(JSON.stringify([
+      "tablet-v1", writer, baseRevision, nativeProof ? nativeProof.baseSha256 : false, digest,
+    ]))) : null;
+    if (capture && this.nativeReceipt(user, doc, page, capture, digest)) {
+      return { revision, changed: false, merged: !unchanged, ...(nativeProof && { nativeSha256: sha256hex(prev) }) };
+    }
     const causalBase = this.nativeCausalBase(user, doc, page, before, baseRevision, nativeProof !== undefined);
     // A restored relay can reuse both counters for different bytes. Bind the
     // claimed base before using it to infer removals or acknowledging a retry.
@@ -3199,7 +3220,14 @@ export class CloudStore {
     if (nativeProof && baseRevision && (!causalBase || sha256hex(causalBase) !== baseSha)) {
       throw new SharedTabletBaseUnavailable();
     }
-    if (unchanged) return { revision, changed: false, merged: false, nativeSha256: sha256hex(prev) };
+    if (unchanged) {
+      // A second writer may have submitted the same change. Without its
+      // receipt a late retry could reinstate the change after a restore.
+      if (capture && baseRevision !== revision && (!causalBase || Buffer.compare(bytes, causalBase) !== 0)) {
+        this.recordNativeReceipt(user, doc, page, capture, digest, false);
+      }
+      return { revision, changed: false, merged: false, ...(nativeProof && { nativeSha256: sha256hex(prev) }) };
+    }
     if (requireExactBase && !causalBase) throw new SharedTabletBaseUnavailable();
     const currentNativeBase = causalBase !== null && Buffer.compare(prev, causalBase) === 0;
     const headDoc = RmDocument.parse(prev);
@@ -3383,10 +3411,12 @@ export class CloudStore {
     // byte equality — the merge re-serializes, so bytes always differ and a
     // byte compare would make every push trigger a spurious pull + tablet
     // file rewrite + reload.
+    const merged = erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after);
+    if (capture) this.recordNativeReceipt(user, doc, page, capture, digest, merged);
     return {
       revision: this.deviceRevision(user, doc, page),
       changed,
-      merged: erasedMove || repairedStaleInk || rekey.rekeyed > 0 || rejectedAdd || contentBeyond(bytes, after),
+      merged,
       ...(nativeProof && { nativeSha256: sha256hex(checkpointChanged ? after : replay) }),
     };
   }
