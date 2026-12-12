@@ -138,6 +138,8 @@ try {
 }
 ```
 
+For a new notebook, open a fresh key with `Notebook.open`. Call `book.stage(key.library, 'new', blankNotebook(documentId, name, folderId))` and publish the returned ID with `await book.publish(id)`. Use a new UUID for the notebook and an empty folder ID for **My files**.
+
 To reorder pages, pass every live page ID to `await book.saveOrder(tip, ids)`. To insert a blank page, include a fresh UUID in the list and pass `{ add: uuid }` as the third argument. The returned revision is ready to edit offline.
 
 To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its ink and images stay in history. The notebook must keep at least one page. Call `await book.syncEditor()` to send your changes.

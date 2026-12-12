@@ -11,7 +11,7 @@ import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
+import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -944,7 +944,6 @@ test('one library key follows new books and their independent saves', async () =
     const token = async () => key
     const folder = crypto.randomUUID(), document = crypto.randomUUID(), page = crypto.randomUUID()
     const ink = page + '/ink'
-    const blank = RmDocument.empty(crypto.randomUUID()).serialize()
     const drawn = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
     const item = (document: string, parent = '') => ({ document, metadata: JSON.stringify({
         type: 'CollectionType', parent, visibleName: 'Design',
@@ -959,17 +958,15 @@ test('one library key follows new books and their independent saves', async () =
     const recover = (file: string, relay = url) => Library.recover(file, relay, token, new MemoryStorage())
     const stale = await recover(backup)
     try {
-        const seed = new Changes()
-        seed.put(ink, undefined, blank)
-        seed.put('document', undefined, encode(document))
-        seed.put('metadata', undefined, encode(JSON.stringify({
-            type: 'DocumentType', parent: folder, visibleName: 'Sketchbook',
-        })))
-        seed.put('content', undefined, encode(JSON.stringify({
-            fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'aa' } }] },
-        })))
+        expect(() => blankNotebook(document, 123 as unknown as string, folder, page)).toThrow('Invalid notebook')
+        expect(() => blankNotebook(document, ' ', folder, page)).toThrow()
+        expect(() => blankNotebook(document, 'Notes', '../bad', page)).toThrow()
+        const seed = blankNotebook(document, ' Sketchbook ', folder, page)
         const first = await original.stage(source.library, 'new', seed)
         await original.publish(first)
+        const blank = await original.read(first, ink)
+        expect(await original.pages(first)).toEqual([page])
+        expect(await original.text(first, page)).toBe('')
         await expect(library.add([file])).rejects.toBe('Missing folder or folder cycle')
         await expect(library.add([item(folder, document), item(document, folder)])).rejects.toBe('Missing folder or folder cycle')
         await library.add([file, item(folder)])

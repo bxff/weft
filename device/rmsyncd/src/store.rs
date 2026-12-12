@@ -34,23 +34,6 @@ pub struct Store {
     document_reloads: Option<document_reload::Queue>,
 }
 
-#[derive(Deserialize, Serialize, Clone)]
-pub struct PageEntry {
-    pub id: String,
-    #[serde(rename = "lastModified", skip_serializing_if = "Option::is_none")]
-    pub last_modified: Option<u64>,
-    /// reMarkable template name (e.g. "P Lines small"), if any.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub template: Option<String>,
-    /// For pdf/epub docs: index into the underlying file's pages.
-    #[serde(rename = "fileIndex", skip_serializing_if = "Option::is_none")]
-    pub file_index: Option<u64>,
-    /// Native cPages position key, forwarded so replicas do not need to
-    /// generate indices for notebooks created by a modern tablet.
-    #[serde(rename = "nativeIndex", skip_serializing_if = "Option::is_none")]
-    pub native_index: Option<String>,
-}
-
 #[derive(Serialize, Clone)]
 pub struct DocEntry {
     pub id: String,
@@ -90,30 +73,6 @@ pub struct DocEntry {
     /// bestFit mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<ZoomInfo>,
-}
-
-#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Orientation {
-    #[default]
-    Portrait,
-    Landscape,
-}
-
-#[derive(Deserialize, Serialize, Clone)]
-pub struct ZoomInfo {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub orientation: Option<Orientation>,
-    pub mode: String,
-    pub scale: f64,
-    #[serde(rename = "centerX")]
-    pub center_x: f64,
-    #[serde(rename = "centerY")]
-    pub center_y: f64,
-    #[serde(rename = "pageWidth")]
-    pub page_width: f64,
-    #[serde(rename = "pageHeight")]
-    pub page_height: f64,
 }
 
 #[derive(Debug)]
@@ -179,12 +138,15 @@ impl FileStamp {
     }
 }
 
-pub use weft_revisions::catalogue::valid_asset_filename;
+pub use weft_revisions::catalogue::{
+    safe_id, valid_asset_filename, Orientation, PageEntry, PdfCatalogue, ZoomInfo,
+};
 
-/// A doc/page id that cannot escape its store directory (defense-in-depth
-/// behind the route guards: never let a traversable segment reach the fs).
-pub fn safe_id(s: &str) -> bool {
-    !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Store {
@@ -813,124 +775,7 @@ impl Store {
         pages: &[PageEntry],
         pdf: Option<PdfCatalogue<'_>>,
     ) -> Option<(serde_json::Value, serde_json::Value)> {
-        if pages.is_empty() {
-            return None;
-        }
-        let mut seen = HashSet::new();
-        if pages
-            .iter()
-            .any(|page| !safe_id(&page.id) || !seen.insert(&page.id))
-        {
-            return None;
-        }
-
-        let positions: Option<Vec<_>> = pages
-            .iter()
-            .map(|page| {
-                page.native_index.as_deref().filter(|key| {
-                    !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
-            })
-            .collect();
-        let positions = positions.filter(|keys| keys.windows(2).all(|pair| pair[0] < pair[1]));
-        if positions.is_none() && pages.len() > 25 * 26 {
-            // Old relay catalogues carry page order but no native positions.
-            // Only use the known two-letter key range ba–zz. Do not invent a
-            // native encoding or silently drop the remaining pages.
-            return None;
-        }
-        let entries: Vec<_> = pages
-            .iter()
-            .enumerate()
-            .map(|(i, page)| {
-                let position = match &positions {
-                    Some(keys) => keys[i].to_owned(),
-                    None => String::from_utf8(vec![b'b' + (i / 26) as u8, b'a' + (i % 26) as u8])
-                        .expect("lowercase ASCII position key"),
-                };
-                let template = page
-                    .template
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("Blank");
-                let mut entry = serde_json::json!({
-                    "id": page.id,
-                    "idx": { "timestamp": "1:2", "value": position },
-                });
-                if let Some(source_index) = pdf.as_ref().and(page.file_index) {
-                    entry["redir"] = serde_json::json!({ "timestamp": "1:1", "value": source_index });
-                } else {
-                    entry["template"] = serde_json::json!({ "timestamp": "1:1", "value": template });
-                }
-                entry
-            })
-            .collect();
-        let first = &pages[0].id;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-            .to_string();
-        // Pairing another device does not edit the notebook. Keep the relay
-        // revision instead of making a newly materialized catalogue win LWW
-        // simply because this tablet fetched it later.
-        let metadata = serde_json::json!({
-            "createdTime": now,
-            "lastModified": last_modified.to_string(),
-            "lastOpened": now,
-            "lastOpenedPage": 0,
-            "new": false,
-            "parent": parent,
-            "pinned": false,
-            "source": "",
-            "type": "DocumentType",
-            "visibleName": name,
-        });
-        let mut content = serde_json::json!({
-            "fileType": "notebook",
-            "formatVersion": 2,
-            "coverPageNumber": 0,
-            "pageCount": pages.len(),
-            "orientation": "portrait",
-            "textAlignment": "justify",
-            "textScale": 1,
-            "lineHeight": -1,
-            "margins": 125,
-            "sizeInBytes": "0",
-            "tags": [],
-            "extraMetadata": {},
-            "cPages": {
-                "lastOpened": { "timestamp": "1:1", "value": first },
-                "original": { "timestamp": "0:0", "value": -1 },
-                "pages": entries,
-                "uuids": [ { "first": first, "second": 1 } ]
-            }
-        });
-
-        if let Some(PdfCatalogue {
-            page_count,
-            orientation,
-            zoom,
-        }) = pdf
-        {
-            content["fileType"] = "pdf".into();
-            content["orientation"] = serde_json::json!(orientation);
-            content["originalPageCount"] = page_count.into();
-            content["cPages"]["original"] =
-                serde_json::json!({ "timestamp": "1:1", "value": page_count });
-            if let Some(zoom) = zoom {
-                if let Some(orientation) = zoom.orientation {
-                    content["customZoomOrientation"] = serde_json::json!(orientation);
-                }
-                content["zoomMode"] = zoom.mode.clone().into();
-                content["customZoomCenterX"] = zoom.center_x.into();
-                content["customZoomCenterY"] = zoom.center_y.into();
-                content["customZoomPageWidth"] = zoom.page_width.into();
-                content["customZoomPageHeight"] = zoom.page_height.into();
-                content["customZoomScale"] = zoom.scale.into();
-            }
-        }
-        Some((metadata, content))
+        weft_revisions::catalogue::create(name, parent, now_ms(), last_modified, pages, pdf)
     }
 
     /// Materialize a new folder: a `CollectionType` `.metadata`, no `.content`,
@@ -943,11 +788,7 @@ impl Store {
         if meta_path.exists() {
             return false;
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-            .to_string();
+        let now = now_ms().to_string();
         // Exact field set of a real on-device folder (same rule as create_notebook).
         let metadata = serde_json::json!({
             "createdTime": now,
@@ -1412,11 +1253,7 @@ impl Store {
     }
 
     fn touch_metadata(&self, doc: &str) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        self.touch_metadata_at(doc, now_ms);
+        self.touch_metadata_at(doc, now_ms());
     }
 
     fn touch_metadata_at(&self, doc: &str, now_ms: u64) {
@@ -1567,12 +1404,6 @@ fn deleted_notebook_pages(content: &serde_json::Value) -> Vec<String> {
         }
     }
     deleted
-}
-
-pub(crate) struct PdfCatalogue<'a> {
-    pub page_count: u64,
-    pub orientation: Orientation,
-    pub zoom: Option<&'a ZoomInfo>,
 }
 
 fn live_pages(content: &serde_json::Value) -> Option<(Vec<&serde_json::Value>, bool)> {

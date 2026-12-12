@@ -1,4 +1,7 @@
 //! The tablet and browser must agree which pages a v2 notebook contains.
+mod create;
+pub use create::*;
+
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
