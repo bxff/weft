@@ -432,6 +432,20 @@ impl History {
             }
         }
         let mut overlaps = Vec::new();
+        // The writer may have added a photo before its last successful merge.
+        // It no longer conflicts if all three versions reference the same bytes.
+        let shared_photo = |key: &str| {
+            let Some((id, file)) = key.split_once('/') else {
+                return false;
+            };
+            if !crate::catalogue::uuid(id) || !crate::catalogue::valid_asset_filename(file) {
+                return false;
+            }
+            let prior = self.version(&base, key);
+            prior.is_some()
+                && prior == self.version(parent, key)
+                && prior == self.version(source, key)
+        };
         let mut excluded = BTreeSet::new();
         let mut restored = BTreeSet::new();
         for (tip, stop) in [(source, start), (parent, fork)] {
@@ -440,10 +454,12 @@ impl History {
                     let Some(keys) = groups.get_mut(page(key)) else {
                         continue;
                     };
-                    keys.insert(key);
+                    let first = keys.insert(key);
                     if file.value.is_none()
-                        || (key != "metadata"
-                            && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay")))
+                        || (first
+                            && key != "metadata"
+                            && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
+                            && !shared_photo(key))
                         || entry.header.action == Action::Restore
                     {
                         excluded.insert(page(key));

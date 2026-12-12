@@ -672,6 +672,20 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(asset).bytes()).toEqual(image)
             child.kill()
             await child.exited
+            // A photo already shared by both editors must not block later ink.
+            const pen = async (parent: string, x: number) => {
+                const ink = added + '/ink'
+                const bytes = (await web.read(parent, ink))!
+                const doc = RmDocument.parse(bytes)
+                draw(doc, x)
+                const changes = new Changes()
+                changes.put(ink, bytes, doc.serialize())
+                return changes
+            }
+            const base = web.head(library)!
+            await web.saveEdit(web.editorTip(), await pen(web.editorTip(), 10))
+            await web.publish(await web.stage(library, base, await pen(base, 20)))
+            expect(await web.syncEditor()).toEqual([])
             const liveTip = web.head(library)!
             const archive = crypto.randomUUID().replaceAll('-', '')
             const originals = [blank, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
@@ -702,6 +716,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             const restored = await recover(keyFile)
             try {
                 expect(restored.tip).toBe(liveTip)
+                const merged = await restored.book.page(liveTip, added)
+                expect(merged.doc.blocks.flatMap(b => b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : []).sort())
+                    .toEqual([10, 20])
+                expect(await restored.book.read(liveTip, added + '/' + placement.filename)).toEqual(image)
                 expect(restored.book.forks()).toEqual([archive])
                 const copied = restored.book.head(restored.book.forks()[0]!)!
                 const history = restored.book.versions(copied, 'archive').reverse()
