@@ -1574,6 +1574,25 @@ pub(crate) struct PdfCatalogue<'a> {
     pub zoom: Option<&'a ZoomInfo>,
 }
 
+fn live_pages(content: &serde_json::Value) -> Option<(Vec<&serde_json::Value>, bool)> {
+    use weft_revisions::catalogue::{deleted, ordered_pages};
+    if let Some(pages) = ordered_pages(content) {
+        return Some((pages.map(|(_, page)| page).collect(), true));
+    }
+    // PDFs and older catalogues retain their stored order.
+    let pages = content.pointer("/cPages/pages")?.as_array()?;
+    let mut live = Vec::new();
+    let mut valid = true;
+    for page in pages {
+        match deleted(page) {
+            Some(false) => live.push(page),
+            Some(true) => {}
+            None => valid = false,
+        }
+    }
+    Some((live, valid))
+}
+
 fn list_pages(
     content: &serde_json::Value,
     dir: &Path,
@@ -1585,18 +1604,9 @@ fn list_pages(
     let mut pages = Vec::new();
     let is_notebook = content.get("fileType").and_then(|v| v.as_str()) == Some("notebook");
     // Format v2: cPages.pages = [{id, template: {value}, redir: {value}, deleted?}]
-    if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
+    if let Some((arr, valid)) = live_pages(content) {
+        verified &= valid;
         for p in arr {
-            if let Some(deleted) = p.get("deleted") {
-                match deleted["value"].as_i64() {
-                    Some(1) => continue,
-                    Some(0) => {}
-                    _ => {
-                        verified = false;
-                        continue;
-                    }
-                }
-            }
             if let Some(id) = p.get("id").and_then(|v| v.as_str()) {
                 let template = p
                     .pointer("/template/value")
@@ -1683,26 +1693,10 @@ fn list_pages(
 /// counting only non-deleted pages — the value xochitl stores in metadata
 /// lastOpenedPage. None when the page is absent or deleted.
 fn page_index(content: &serde_json::Value, page: &str) -> Option<u64> {
-    if let Some(arr) = content.pointer("/cPages/pages").and_then(|v| v.as_array()) {
-        let mut idx: u64 = 0;
-        for p in arr {
-            if p.get("deleted").is_some_and(|reg| reg["value"].as_i64() != Some(0)) {
-                continue;
-            }
-            if p.get("id").and_then(|v| v.as_str()) == Some(page) {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-        return None;
+    if let Some((pages, _)) = live_pages(content) {
+        return pages.iter().position(|p| p["id"] == page).map(|i| i as u64);
     }
-    if let Some(arr) = content.get("pages").and_then(|v| v.as_array()) {
-        return arr
-            .iter()
-            .position(|p| p.as_str() == Some(page))
-            .map(|i| i as u64);
-    }
-    None
+    content.get("pages")?.as_array()?.iter().position(|p| p == page).map(|i| i as u64)
 }
 
 pub(crate) fn modified_since_epoch(path: &Path) -> Option<std::time::Duration> {
@@ -1902,8 +1896,13 @@ mod tests {
         std::fs::write(
             &content,
             serde_json::json!({
+                "fileType": "notebook", "formatVersion": 2,
                 "cPages": {
-                    "pages": [{"id": previous}, {"id": PAGE}],
+                    "pages": [
+                        {"id": PAGE, "idx": {"value": "bc"}},
+                        {"id": DOC, "idx": {"value": "ba"}, "deleted": {"value": 1}},
+                        {"id": previous, "idx": {"value": "bb"}}
+                    ],
                     "lastOpened": {"timestamp": "1:1", "value": previous}
                 },
             })
@@ -1915,6 +1914,8 @@ mod tests {
         assert!(store.apply_last_opened(DOC, PAGE, 2000));
         let native: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&content).unwrap()).unwrap();
+        let (pages, _) = list_pages(&native, root.path(), DOC);
+        assert_eq!(pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [previous, PAGE]);
         assert_eq!(native["cPages"]["lastOpened"]["value"], PAGE);
         let native_meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();

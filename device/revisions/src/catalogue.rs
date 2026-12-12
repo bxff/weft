@@ -57,7 +57,8 @@ pub fn deleted(page: &Value) -> Option<bool> {
     }
 }
 
-pub fn live_order(content: &Value) -> Option<Vec<String>> {
+/// Native position registers determine notebook order.
+pub fn ordered_pages(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
     if content["fileType"] != "notebook" || content["formatVersion"].as_u64() != Some(2) {
         return None;
     }
@@ -72,14 +73,22 @@ pub fn live_order(content: &Value) -> Option<Vec<String>> {
             .as_str()
             .filter(|id| uuid(id) && seen.insert(id.to_ascii_lowercase()))?;
         if !deleted(page)? {
-            order.push((position(page)?, id));
+            order.push((position(page)?, id, page));
         }
     }
-    order.sort_unstable();
+    order.sort_unstable_by_key(|entry| entry.0);
     if order.is_empty() || order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return None;
     }
-    Some(order.into_iter().map(|(_, id)| id.to_owned()).collect())
+    Some(order.into_iter().map(|(_, id, page)| (id, page)))
+}
+
+pub fn live_order(content: &Value) -> Option<Vec<String>> {
+    Some(
+        ordered_pages(content)?
+            .map(|(id, _)| id.to_owned())
+            .collect(),
+    )
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
