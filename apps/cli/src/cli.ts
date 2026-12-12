@@ -5,7 +5,7 @@
  *   weft backup --output NEW_FOLDER | --dry-run
  *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
  *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
- *   weft setup     --host root@10.11.99.1 [--cloud URL --token chd_...] [--password X] [--dry-run]
+ *   weft setup     --host root@10.11.99.1 [--profile tablet.json] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
  *   weft restore-notebook --cloud URL --notebook UUID --recovery-dir DIR --native-dir DIR
@@ -18,8 +18,8 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
@@ -141,6 +141,7 @@ const flags = (() => {
                 password: { type: 'string' },
                 cloud: { type: 'string' },
                 token: { type: 'string' },
+                profile: { type: 'string' },
                 release: { type: 'string' },
                 notebook: { type: 'string' },
                 source: { type: 'string' },
@@ -172,60 +173,47 @@ const DRY = flags['dry-run']
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..')
 const DAEMON_BIN = join(REPO_ROOT, 'device/target/aarch64-unknown-linux-musl/release/rmsyncd')
 
-/** Daemon binary for `arch`: a local source-tree build if present, otherwise
- *  downloaded from the cloud's release endpoint (the file tablets self-update
- *  from). */
-async function daemonBinary(arch: 'aarch64' | 'armv7'): Promise<string> {
+function daemonBinary(arch: 'aarch64' | 'armv7'): string {
     const target = arch === 'armv7' ? 'armv7-unknown-linux-musleabihf' : 'aarch64-unknown-linux-musl'
     const local = join(REPO_ROOT, `device/target/${target}/release/rmsyncd`)
-    if (existsSync(local)) return local
-    if (!CLOUD || !TOKEN) {
-        console.error(
-            'no daemon binary: not in a source tree and no --cloud/--token to download from.\n' +
-                'Use the setup page (it fills both in), or build from source:\n' +
-                `  cd device && cargo zigbuild --release --target ${target}`,
-        )
-        process.exit(1)
+    if (DRY || existsSync(local)) return local
+    throw Error('Use --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall or build the tablet companion from source.')
+}
+
+function tabletProfile(path: string): string {
+    try {
+        const stat = lstatSync(path)
+        if (!stat.isFile() || stat.size > 1 << 20) throw Error()
+        const data = readFileSync(path, 'utf8')
+        const value = JSON.parse(data)
+        const record = (item: unknown) => !!item && typeof item === 'object' && !Array.isArray(item)
+        const library = record(value.directory) && value.encrypted === undefined
+        const books = value.directory === undefined && Array.isArray(value.encrypted) &&
+            value.encrypted.length && value.encrypted.every(record)
+        if (!(library || books) || typeof value.sync.token !== 'string' || !/^che_[0-9a-f]{64}$/.test(value.sync.token)) throw Error()
+        return data
+    } catch {
+        throw Error('Use the tablet profile from Add tablet. Keep your recovery key separate.')
     }
-    process.stdout.write(`  downloading daemon (${arch}) from ${CLOUD} ... `)
-    const r = await fetch(`${CLOUD}/api/daemon/release?arch=${arch}`, {
-        headers: { 'x-device-token': TOKEN },
-    }).catch((e: unknown) => {
-        console.error(`\ncouldn't reach ${CLOUD}: ${e instanceof Error ? e.message : e}`)
-        return process.exit(1)
-    })
-    if (!r.ok) {
-        console.error(
-            `\ndaemon download failed (${r.status})${r.status === 401 ? ' — bad or expired token' : ''}` +
-                `${r.status === 404 ? ` — the relay has no readable ${arch} release; configure one or run the installer from a source checkout with a local build` : ''}`,
-        )
-        process.exit(1)
-    }
-    const bytes = new Uint8Array(await r.arrayBuffer())
-    if (bytes.length < 1024 * 1024 || bytes[0] !== 0x7f || bytes[1] !== 0x45) {
-        console.error('\ndownloaded file does not look like the daemon binary')
-        process.exit(1)
-    }
-    const path = join(tmpdir(), `weft-rmsyncd-${process.pid}`)
-    writeFileSync(path, bytes)
-    console.log(`ok (${(bytes.length / 1024 / 1024).toFixed(1)} MB)`)
-    return path
 }
 
 const INSTALL_DIR = '/home/root/weft'
 const PAIRED_GENERATOR = '/usr/local/lib/systemd/system-generators/weft-paired'
-const requireLegacy = `refuse_plaintext() {
-    echo 'This installation uses encrypted notebooks. Keep the encrypted profile and history together.' >&2
-    exit 1
-}
-for journal in ${INSTALL_DIR}/history-${'?'.repeat(32)} ${INSTALL_DIR}/history-${'?'.repeat(32)}-${'?'.repeat(32)}; do
-    if [ -e "$journal" ] || [ -L "$journal" ]; then refuse_plaintext; fi
+const histories = `${INSTALL_DIR}/history-${'?'.repeat(32)} ${INSTALL_DIR}/history-${'?'.repeat(32)}-${'?'.repeat(32)}`
+const encryptedState = `encrypted=0
+for journal in ${histories}; do
+    if [ -e "$journal" ] || [ -L "$journal" ]; then encrypted=1; fi
 done
 if [ -f ${INSTALL_DIR}/cloud.json ]; then
-    if grep -qF '"encrypted"' ${INSTALL_DIR}/cloud.json; then refuse_plaintext; else [ "$?" = 1 ] || exit 1; fi
+    # Old profiles have literal fields. Treat escaped JSON keys as private too.
+    if grep -qE '"(directory|encrypted)"|\\\\u' ${INSTALL_DIR}/cloud.json; then encrypted=1; else [ "$?" = 1 ] || exit 1; fi
 fi`
-const requireWeftOnly = `${requireLegacy}
-if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
+const requireLegacy = `${encryptedState}
+if [ "$encrypted" = 1 ]; then
+    echo 'This installation uses encrypted notebooks. Keep the encrypted profile and history together.' >&2
+    exit 1
+fi`
+const requireWeftOnly = `if grep -qxF '# weft-sync-mode=paired' ${PAIRED_GENERATOR} 2>/dev/null; then
     echo 'Use weft setup --weft-only before changing the Weft-only installation.' >&2
     exit 1
 fi`
@@ -342,6 +330,12 @@ ${firmwarePreflight(`${INSTALL_DIR}/rmsyncd`)}
 if [ "${'$'}{1:-}" != --repair ]; then
   if ! result=$(check_sync_profile 2>&1); then
     log "$result"
+    ${encryptedState}
+    if [ "$encrypted" = 1 ]; then
+        log "encrypted sync paused"
+        printf '%s\\n' "$result" > ${INSTALL_DIR}/firmware-mismatch
+        exit 1
+    fi
     log "refusing to take over sync; restoring stock"
     systemctl unmask rm-sync.service || true
     systemctl unmask --runtime rm-sync.service || true
@@ -427,13 +421,18 @@ trap unlock_setup 0`
 
 /** Activate either setup mode in one remote operation; a failure restores the old install. */
 function activateSetup(
-    configured: boolean, autoReinstall: boolean, stageDir: string,
+    config: string | undefined, autoReinstall: boolean, stageDir: string,
     release?: { tag: string; commit: string; sha256: string },
 ): void {
     const receipt = `${INSTALL_DIR}/verified-release`
+    const incoming = `${stageDir}/cloud.json.new`
+    const installed = `${INSTALL_DIR}/cloud.json`
+    const binary = `${stageDir}/rmsyncd.new`
+    const digest = config && createHash('sha256').update(config).digest('hex')
     const activate = `set -e
 ${setupActivationLock}
 ${requireWeftOnly}
+${config && !flags.profile ? requireLegacy : encryptedState}
 ${autoReinstall ? `if [ -e ${PAIRED_GENERATOR} ]; then
     echo 'Run setup with --no-auto-reinstall. The tablet already has a firmware guard.' >&2
     exit 1
@@ -462,6 +461,22 @@ fi` : ''}
 chmod +x ${stageDir}/rmsyncd.new
 ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
+${digest ? `printf '%s  %s\\n' '${digest}' '${incoming}' | sha256sum -c - >/dev/null` : ''}
+if [ "$encrypted" = 1 ] || [ "${flags.profile ? 1 : 0}" = 1 ]; then
+    if ! LC_ALL=C grep -qF -- '--check-encrypted-profile' ${binary}; then
+        echo 'This build cannot install an encrypted tablet profile.' >&2
+        exit 1
+    fi
+    set -- ${flags.profile ? incoming : installed}
+    if [ -e ${installed} ] || [ -L ${installed} ]; then
+        set -- "$@" --cloud-config ${installed}
+    elif [ "$encrypted" = 1 ]; then
+        echo 'Restore the original profile for this tablet history.' >&2
+        exit 1
+    fi
+    result=$(${binary} --check-encrypted-profile "$@")
+    test "$result" = weft-encrypted-profile=v1
+fi
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
 stock_active=$(systemctl is-active rm-sync.service 2>/dev/null) || :
 weft_active=$(systemctl is-active weft.service 2>/dev/null) || :
@@ -489,7 +504,7 @@ ${receipt}` : ''}
 ${INSTALL_DIR}/boot-guard.sh
 ${INSTALL_DIR}/firmware-mismatch${autoReinstall ? `
 ${INSTALL_DIR}/install-service.sh
-/usr/bin/rm-sync.original` : ''}${configured ? `
+/usr/bin/rm-sync.original` : ''}${config ? `
 ${INSTALL_DIR}/cloud.json` : ''}
 /usr/lib/systemd/system/weft.service
 /usr/lib/systemd/system/multi-user.target.wants/weft.service
@@ -514,7 +529,17 @@ rollback() {
     set +e
     failed=0
     if [ "$weft_attempted" -eq 1 ]; then systemctl stop weft.service || failed=1; fi
-    if [ "$files_changed" -eq 1 ]; then
+${flags.profile ? `    # A first launch opens empty journals while setup still holds the lock.
+    # Never remove an existing history, a symlink or a file.
+    if [ "$encrypted:$weft_attempted:$failed" = 0:1:0 ]; then
+        for journal in ${histories}; do
+            if [ -d "$journal" ] && [ ! -L "$journal" ]; then
+                rmdir "$journal/directory" 2>/dev/null || :
+                rmdir "$journal" || failed=1
+            fi
+        done
+    fi
+` : ''}    if [ "$files_changed" -eq 1 ]; then
         index=0
         for file in $paths; do
             index=$((index + 1))
@@ -572,7 +597,7 @@ chmod +x ${INSTALL_DIR}/rmsyncd
 rm -f ${INSTALL_DIR}/boot-guard.sh
 mv ${stageDir}/boot-guard.sh.new ${INSTALL_DIR}/boot-guard.sh
 chmod +x ${INSTALL_DIR}/boot-guard.sh
-${configured ? `rm -f ${INSTALL_DIR}/cloud.json
+${config ? `rm -f ${INSTALL_DIR}/cloud.json
 mv ${stageDir}/cloud.json.new ${INSTALL_DIR}/cloud.json
 ` : ''}mkdir -p /usr/lib/systemd/system/multi-user.target.wants /usr/lib/systemd/system/xochitl.service.d
 rm -f /usr/lib/systemd/system/weft.service /usr/lib/systemd/system/xochitl.service.d/weft.conf
@@ -620,6 +645,10 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 
 async function setup(): Promise<void> {
     const profile = flags['paired-profile']
+    if (flags.profile !== undefined && (flags.cloud !== undefined || flags.token !== undefined ||
+        profile !== undefined || flags['paired-config'] !== undefined || flags['weft-only'])) {
+        throw Error('Use --profile on its own to set up an encrypted tablet.')
+    }
     if (profile !== undefined || flags['weft-only'] || flags['paired-config'] !== undefined) {
         if (flags.cloud !== undefined || flags.token !== undefined || flags['experimental-rm2']
             || (flags['weft-only'] && (profile !== undefined || flags['paired-config'] !== undefined || flags.release !== undefined))
@@ -636,6 +665,8 @@ async function setup(): Promise<void> {
     if ((flags.cloud !== undefined || flags.token !== undefined) && (!CLOUD?.trim() || !TOKEN?.trim())) {
         throw Error('Use --cloud URL and --token TOKEN together, or omit both to keep the existing configuration.')
     }
+    const config = flags.profile !== undefined ? tabletProfile(flags.profile)
+        : CLOUD && TOKEN ? JSON.stringify({ url: CLOUD, token: TOKEN }) : undefined
     console.log(`Installing weft on ${HOST}${DRY ? ' (dry run)' : ''}\n`)
 
     // Probe BEFORE fetching a binary or touching the device: the arch decides
@@ -667,7 +698,7 @@ async function setup(): Promise<void> {
     const release = !DRY && flags.release !== undefined
         ? (await import('./tablet-release')).stageTabletDaemon(targetArch, flags.release)
         : undefined
-    const daemonBin = release?.path ?? (DRY ? DAEMON_BIN : await daemonBinary(targetArch))
+    const daemonBin = release?.path ?? daemonBinary(targetArch)
     if (release) console.log(`  verified GitHub release ${release.tag}`)
     const stageDir = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
     try {
@@ -675,41 +706,24 @@ async function setup(): Promise<void> {
         setupStep('deploy daemon', scp(daemonBin, `${stageDir}/rmsyncd.new`))
         console.log(
             `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${AUTO_REINSTALL ? 'on' : 'off'}, ` +
-                `cloud=${CLOUD ? CLOUD : 'unchanged (keeping existing config if present)'}`,
+                `cloud=${flags.profile ? 'encrypted' : CLOUD || 'unchanged'}`,
         )
         setupStep('stage boot guard', run(
             [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
         ))
-        if (CLOUD && TOKEN) {
-            setupStep('stage cloud config', run(
-                [...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], JSON.stringify({ url: CLOUD, token: TOKEN }),
-            ))
+        if (config) {
+            const staged = run([...sshBase(), `umask 077; cat > ${stageDir}/cloud.json.new`], config)
+            setupStep('stage cloud config', { ok: staged.ok, out: 'Could not transfer the tablet configuration.' })
         }
-        activateSetup(Boolean(CLOUD && TOKEN), AUTO_REINSTALL, stageDir, release)
+        activateSetup(config, AUTO_REINSTALL, stageDir, release)
     } finally {
         release?.remove()
         const cleanup = ssh(`rm -rf ${stageDir}`)
         if (!cleanup.ok) console.error(`Could not clean up temporary setup files at ${stageDir}.`)
     }
     step('unit parses cleanly', ssh('journalctl -u weft --no-pager | grep -c "Missing" | grep -q "^0$" || systemd-analyze verify /usr/lib/systemd/system/weft.service 2>&1 | head -n 2; echo ok'))
-    // no --cloud: keep the existing cloud.json, so re-running setup is a safe redeploy
-    const keptUrl = CLOUD
-        ? null
-        : (() => {
-              const raw = ssh(`cat ${INSTALL_DIR}/cloud.json 2>/dev/null`).out.trim()
-              try {
-                  return raw.startsWith('{') ? ((JSON.parse(raw) as { url?: string }).url ?? null) : null
-              } catch {
-                  return null
-              }
-          })()
-    console.log(
-        CLOUD
-            ? `\nWeft installed and started. The tablet will try to sync to ${CLOUD}.\nKeep it awake and connected to Wi-Fi, and open Library in the web app to check.\nNotebook names can appear before their pages and files finish uploading.`
-            : keptUrl
-              ? `\nDone. Redeployed and kept your existing settings (configured to sync to ${keptUrl}).\nRe-running 'weft setup' any time is safe, it remembers your account and config.`
-              : `\nDone, but no cloud is configured yet: the tablet won't sync anywhere.\nRun 'weft setup --cloud <url> --token <chd_...>' (or use the web setup page).`,
-    )
+    if (DRY) return
+    console.log(config ? 'Weft is installed. Open My files to check sync.' : 'Weft is installed. Existing settings were kept.')
 }
 
 async function setupPaired(profile: string): Promise<void> {
@@ -948,6 +962,7 @@ function link(): void {
     const activate = `set -e
 ${setupActivationLock}
 ${requireWeftOnly}
+${requireLegacy}
 config=${INSTALL_DIR}/cloud.json
 if [ ! -d ${INSTALL_DIR} ]; then
     echo 'Weft is not installed. Run weft setup first.' >&2
@@ -1069,6 +1084,11 @@ async function restoreDuplicate(): Promise<void> {
     console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
 }
 
+if (flags.profile !== undefined && command !== 'setup') {
+    console.error('Use weft setup --profile tablet.json.')
+    process.exit(1)
+}
+
 if (TOKEN?.trim().startsWith('che_')) {
     console.error('Use the encrypted tablet profile for this pairing.')
     process.exit(1)
@@ -1098,7 +1118,7 @@ switch (command) {
         catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
         break
     default:
-        console.log('usage: weft <setup [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--profile tablet.json] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE [--paired-config TABLET_PATH] | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)

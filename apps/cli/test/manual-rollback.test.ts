@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -18,7 +18,21 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health'
         copyFileSync(join(import.meta.dir, '../src/tablet-release.ts'), path('apps/cli/src/tablet-release.ts'))
         writeFileSync(path('device/target/aarch64-unknown-linux-musl/release/rmsyncd'), '')
         writeFileSync(path('usr/bin/rm-sync'), 'stock binary fixture')
-        writeFileSync(path('home/root/weft/cloud.json'), 'original config')
+        const encrypted = failure.includes('profile')
+        const config = JSON.stringify({
+            directory: { library: '1'.repeat(32), key: '2'.repeat(64), from: '3'.repeat(64) },
+            sync: { relay: 'https://relay.example', token: 'che_' + '4'.repeat(64), replica: '5'.repeat(32) },
+        })
+        const old = encrypted ? config : 'original config'
+        const journal = path('home/root/weft/history-' + '1'.repeat(32) + '-' + '5'.repeat(32))
+        if (failure !== 'profile') writeFileSync(path('home/root/weft/cloud.json'), old, { mode: 0o600 })
+        if (encrypted) {
+            writeFileSync(path('tablet.json'), failure === 'profile-refused' ? config.replace('5'.repeat(32), '6'.repeat(32)) : config)
+            if (failure !== 'profile') {
+                mkdirSync(journal)
+                writeFileSync(join(journal, 'entry'), 'offline')
+            }
+        }
         writeFileSync(path('home/root/weft/rmsyncd'), 'original daemon')
         writeFileSync(path('usr/lib/systemd/system/weft.service'), 'original unit')
         writeFileSync(path('usr/lib/systemd/system/xochitl.service.d/weft.conf'), 'original drop-in')
@@ -30,7 +44,7 @@ test.each(['success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health'
         binary[4] = failure === 'release-wrong-arch' ? 1 : 2
         binary[5] = binary[6] = 1
         binary.writeUInt16LE(183, 18)
-        binary.write(' --check-dbus-profile ', 64)
+        binary.write(' --check-dbus-profile --check-encrypted-profile ', 64)
         const sha256 = createHash('sha256').update(binary).digest('hex')
         const installedReceipt = failure === 'release-downgrade' ? `tablet-v3.0.0 ${commit} ${sha256}\n`
             : failure === 'release-retag' ? `tablet-v2.10.0 ${'b'.repeat(40)} ${sha256}\n`
@@ -117,6 +131,12 @@ esac
 echo '  uint32 111'
 `)
         mock('weft-test-profile', `
+if [ "$1" = --check-encrypted-profile ]; then
+    if [ -n "$WEFT_RMSYNCD" ]; then exec "$WEFT_RMSYNCD" "$@"; fi
+    if [ "$#" = 4 ]; then cmp "$2" "$4" >/dev/null || exit 78; fi
+    echo weft-encrypted-profile=v1
+    exit 0
+fi
 test "$1" = --check-dbus-profile || exit 2
 printf "%s\\n" "$*" >> "$TABLET/probe.log"
 if [ -e "$TABLET/incompatible" ]; then
@@ -139,7 +159,7 @@ esac
 case "$1" in -fNM|-O) exit 0 ;; esac
 for arg do remote=$arg; done
 rewrite() {
-    sed -e 's|profile=$(.* --check-dbus-profile)|profile=$(weft-test-profile --check-dbus-profile)|' -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
+    sed -e 's|result=$(.* --check-encrypted-profile|result=$(weft-test-profile --check-encrypted-profile|' -e 's|profile=$(.* --check-dbus-profile)|profile=$(weft-test-profile --check-dbus-profile)|' -e "s|/usr/|$TABLET/usr/|g" -e "s|/etc/|$TABLET/etc/|g" -e "s|/home/root/|$TABLET/home/root/|g" -e "s|/run/weft-setup-activation|$TABLET/run/weft-setup-activation|g"
 }
 case "$remote" in
     "uname -m"*) echo aarch64; exit 0 ;;
@@ -180,6 +200,8 @@ case "$*" in
         if [ ! -e "$TABLET/incompatible" ]; then
             if [ "$FAILURE" != auto-stale-activation ]; then test -d "$TABLET/run/weft-setup-activation.busy" || exit 1; fi
             case "$FAILURE" in
+              profile|profile-first-health)
+                mkdir -p "$TABLET/home/root/weft/history-${'1'.repeat(32)}-${'5'.repeat(32)}/directory" ;;
               auto-vs-release)
                 if FAILURE=contest-release "$CLI_BUN" "$CLI_ENTRY" setup --no-auto-reinstall --release tablet-v2.10.0 --cloud https://relay.example --token competing > "$TABLET/contender.log" 2>&1; then exit 1; fi
                 grep -q 'Could not lock setup activation' "$TABLET/contender.log" || exit 1 ;;
@@ -204,16 +226,29 @@ esac
         // The verified path can run from the packed npm entry. Legacy setup
         // uses the local daemon fixture laid out relative to the source entry.
         const packedCli = process.env.PACKED_CLI ?? cli
-        const run = Bun.spawnSync([
+        const install = (scenario: string) => Bun.spawnSync([
             process.execPath, verified ? packedCli : cli, 'setup',
             ...(auto ? [] : ['--no-auto-reinstall']),
             ...(verified ? ['--release', 'tablet-v2.10.0'] : []),
-            ...(failure === 'auto-no-config-health' ? [] : ['--cloud', 'https://relay.example', '--token', 'sample']),
+            ...(failure === 'auto-no-config-health' || failure === 'profile-update' ? []
+                : encrypted ? ['--profile', path('tablet.json')] : ['--cloud', 'https://relay.example', '--token', 'sample']),
         ], {
-            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
+            env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: scenario, RM_SSH_PASS: '', CLI_BUN: process.execPath, CLI_ENTRY: failure === 'auto-vs-release' ? packedCli : cli },
         })
+        if (failure === 'profile') {
+            expect(install('profile-first-health').exitCode).toBe(1)
+            expect(existsSync(path('home/root/weft/cloud.json'))).toBe(false)
+            expect(existsSync(journal)).toBe(false)
+        }
+        const run = install(failure)
         const calls = existsSync(path('systemctl.log')) ? readFileSync(path('systemctl.log'), 'utf8') : ''
-        if (failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
+        if (encrypted) {
+            expect(run.stdout.toString() + run.stderr.toString()).not.toMatch(/che_|22222222/)
+            if (failure === 'profile') expect(existsSync(join(journal, 'directory'))).toBe(true)
+            else expect(readFileSync(join(journal, 'entry'), 'utf8')).toBe('offline')
+            if (failure === 'profile-refused') expect(calls).toBe('')
+        }
+        if (['profile', 'profile-update', 'release-profile'].includes(failure) || failure === 'success' || failure === 'auto-success' || failure === 'delayed-owner' || failure === 'release' || failure === 'release-same' || failure.includes('-vs-') || staleActivation) {
             expect(run.exitCode, run.stderr.toString()).toBe(0)
             expect(existsSync(path('stock-mask'))).toBe(true)
             expect(existsSync(path('stock-active'))).toBe(false)
@@ -227,15 +262,17 @@ esac
                 expect(readFileSync(path('home/root/weft/rmsyncd'))).toEqual(readFileSync(path('signed-daemon')))
                 expect(readFileSync(path('home/root/weft/verified-release'), 'utf8')).toBe(`tablet-v2.10.0 ${commit} ${sha256}\n`)
             } else expect(readFileSync(path('home/root/weft/rmsyncd'), 'utf8')).toContain('weft-dbus-profile=current')
-            expect(JSON.parse(readFileSync(path('home/root/weft/cloud.json'), 'utf8')).token).toBe('sample')
+            const installed = readFileSync(path('home/root/weft/cloud.json'), 'utf8')
+            if (encrypted) expect(installed).toBe(config)
+            else expect(JSON.parse(installed).token).toBe('sample')
             const mountCalls = readFileSync(path('mount.log'), 'utf8')
             writeFileSync(path('incompatible'), '')
             const restart = Bun.spawnSync([path('systemctl'), 'restart', 'weft.service'], {
                 env: { ...process.env, PATH: dir, TABLET: dir, FAILURE: failure },
             })
             expect(restart.exitCode).toBe(1)
-            expect(existsSync(path('stock-mask'))).toBe(false)
-            expect(existsSync(path('stock-active'))).toBe(true)
+            expect(existsSync(path('stock-mask'))).toBe(encrypted)
+            expect(existsSync(path('stock-active'))).toBe(!encrypted)
             expect(readFileSync(path('mount.log'), 'utf8')).toBe(mountCalls)
             expect(readFileSync(path('home/root/weft/firmware-mismatch'), 'utf8')).toContain('unrecognized stock sync D-Bus interface')
         } else {
@@ -272,7 +309,7 @@ esac
                 if (upgrade) expect(readFileSync(path('usr/bin/rm-sync.original'), 'utf8')).toBe('older preserved stock copy')
                 else expect(existsSync(path('usr/bin/rm-sync.original'))).toBe(false)
             }
-            expect(readFileSync(path('home/root/weft/cloud.json'), 'utf8')).toBe('original config')
+            expect(readFileSync(path('home/root/weft/cloud.json'), 'utf8')).toBe(old)
             expect(readFileSync(path('home/root/weft/rmsyncd'), 'utf8')).toBe('original daemon')
             expect(readFileSync(path('usr/lib/systemd/system/weft.service'), 'utf8')).toBe('original unit')
             expect(readFileSync(path('usr/lib/systemd/system/xochitl.service.d/weft.conf'), 'utf8')).toBe('original drop-in')

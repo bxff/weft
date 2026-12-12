@@ -112,9 +112,35 @@ fn restore_stock_and_stop_weft(mut systemctl: impl FnMut(&[&str]) -> bool) {
     }
 }
 
+// Setup holds this lock until the service, bus owner and editor pass
+// their checks. A failed installation must not start exchanging notes.
+fn setup_pending(path: &Path) -> bool {
+    if path.with_extension("busy").try_exists().unwrap_or(true) {
+        return true;
+    }
+    match std::fs::File::open(path.with_extension("lock")) {
+        Ok(lock) => lock.try_lock_shared().is_err(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 #[cfg(test)]
 mod incompatible_unit_tests {
     use super::{restore_stock_and_stop_weft, stock_writer_excluded};
+
+    #[test]
+    fn encrypted_sync_waits_for_setup_to_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("setup");
+        assert!(!super::setup_pending(&path));
+        let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(super::setup_pending(&path));
+        drop(lock);
+        assert!(!super::setup_pending(&path));
+        std::fs::create_dir(path.with_extension("busy")).unwrap();
+        assert!(super::setup_pending(&path));
+    }
 
     #[test]
     fn stock_service_must_be_masked_and_idle() {
@@ -399,7 +425,7 @@ async fn main() {
             Ok(profile) => profile,
             Err(error) => {
                 eprintln!("FIRMWARE MISMATCH: {error}");
-                if stock_override.is_none() {
+                if stock_override.is_none() && !matches!(mode, SyncMode::Encrypted(_)) {
                     restore_stock_for_old_unit();
                 }
                 std::process::exit(78);
@@ -473,7 +499,13 @@ async fn main() {
     let _stock_watcher: Option<notify::RecommendedWatcher> = match mode {
         SyncMode::Offline => None,
         SyncMode::Encrypted(books) => {
-            encrypted::spawn(books, &state);
+            let tablet = state.clone();
+            tokio::spawn(async move {
+                while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                encrypted::spawn(books, &tablet);
+            });
             None
         }
         SyncMode::Ordinary(config) => {

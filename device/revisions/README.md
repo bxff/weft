@@ -32,6 +32,22 @@ If you serve the web app separately, build it with `PUBLIC_ENCRYPTED_SYNC=only` 
 
 Choose **Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery key and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.
 
+### Install on a test tablet
+
+Back up the tablet first. Use a library you can replace. With [Developer Mode and USB access](https://weft.page/install), build for the Paper Pro from this checkout. You’ll need Zig and cargo-zigbuild.
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+(cd device && cargo zigbuild --locked --no-default-features --release --target aarch64-unknown-linux-musl)
+bun apps/cli/src/cli.ts setup --profile /path/to/tablet.json --no-auto-reinstall
+```
+
+The profile stays on the tablet with its local history. To update the companion, rebuild and run the same command without `--profile`. A new download from **Add tablet** creates a different writer. Keep the original profile for this tablet.
+
+Use a fresh installation. Setup won’t replace a previous pairing. It checks the profile locally before stopping sync. If Weft detects incompatible firmware, encrypted sync pauses. A firmware update can still restore reMarkable’s own sync service. Check the tablet’s cloud settings after updating.
+
+### Run on a local copy
+
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
 
 A tablet save can span several uploads. A native page can be up to 32 MiB. The companion backs up PDFs and EPUBs up to 128 MiB, splitting large files into 16 MiB pieces before encryption. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.

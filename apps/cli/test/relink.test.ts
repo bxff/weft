@@ -10,7 +10,7 @@ const args = ['link', '--cloud', 'https://new.example///', '--token', token]
 
 test.each([
     'success', 'restart', 'health', 'unlinked-health', 'active-check',
-    'partial-upload', 'signal', 'lock-busy', 'replace-fails', 'restore-fails', 'no-service', 'dry-run', 'encrypted', 'history',
+    'partial-upload', 'signal', 'lock-busy', 'replace-fails', 'restore-fails', 'no-service', 'dry-run', 'encrypted', 'directory', 'history',
 ])('link changes the config only after a complete upload and rolls back failed activation (%s)', scenario => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-relink-'))
     const path = (name: string) => join(dir, name)
@@ -19,7 +19,8 @@ test.each([
         const previouslyLinked = scenario !== 'unlinked-health'
         mkdirSync(path('home/root/weft'), { recursive: true })
         mkdirSync(path('run'))
-        const old = scenario === 'encrypted' ? JSON.stringify({ encrypted: [{ key: 'private-test-key' }] }) : legacy
+        const old = scenario === 'encrypted' ? JSON.stringify({ encrypted: [{ key: 'private-test-key' }] })
+            : scenario === 'directory' ? '{"d\\u0069rectory":{"key":"private-test-key"}}' : legacy
         if (scenario === 'history') mkdirSync(path('home/root/weft/history-' + 'ab'.repeat(16)))
         if (previouslyLinked) writeFileSync(config, old, { mode: 0o600 })
         if (scenario === 'lock-busy') mkdirSync(path('run/weft-setup-activation.busy'))
@@ -107,7 +108,7 @@ case "$CASE" in *health) exit 1 ;; esac
             if (['restart', 'health', 'active-check', 'signal', 'restore-fails'].includes(scenario)) {
                 expect(service.match(/restart weft.service/g)).toHaveLength(2)
             }
-            if (scenario === 'encrypted' || scenario === 'history') {
+            if (['encrypted', 'directory', 'history'].includes(scenario)) {
                 expect(output).toContain('encrypted notebooks')
                 expect(output).not.toContain('private-test-key')
                 expect(service).toBe('')

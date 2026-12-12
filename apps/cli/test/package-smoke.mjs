@@ -37,6 +37,16 @@ try {
         'packed backup should load its implementation and ZIP dependency',
     )
     assert.match(run(bin, ['restore', '--help'], consumer), /weft restore --input BACKUP_FOLDER/)
+    const token = 'che_' + 'a'.repeat(64)
+    const secret = 'b'.repeat(64)
+    writeFileSync(join(consumer, 'tablet.json'), JSON.stringify({
+        directory: { library: 'c'.repeat(32), key: secret, from: 'd'.repeat(64) },
+        sync: { relay: 'https://relay.example', token, replica: 'e'.repeat(32) },
+    }))
+    const setup = run(bin, ['setup', '--profile', 'tablet.json', '--dry-run'], consumer)
+    assert.match(setup, /stage cloud config/)
+    assert.ok(!setup.includes(secret) && !setup.includes(token))
+
     const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
         'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
     ], consumer)
