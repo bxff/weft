@@ -1,5 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
+import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import init, { Action, Changes, History, Vault } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
@@ -112,8 +113,24 @@ export class Notebook {
     // Integrate this exact draft tip. The caller can retry after a lost reply
     // without replaying the draft on top of a newer edit or restore.
     async stageMerge(live: string, parent: string, source: string) {
-        if (this.mergeBase(source) === source) return
-        return this.stage(live, parent, new Changes(), Action.Merge, source)
+        const base = this.mergeBase(source)
+        if (base === source) return
+        const changes = new Changes()
+        try {
+            for (const key of this.index.merge_inputs(parent, source)) {
+                const [prior, incoming, current] = await Promise.all([
+                    this.read(base, key), this.read(source, key), this.read(parent, key),
+                ])
+                if (!prior || !incoming || !current) throw Error('Incomplete page')
+                const result = mergeNativeEdits(prior, incoming, current)
+                if (!result.ok) throw Error(result.reason)
+                changes.resolve(key, current, result.bytes)
+            }
+        } catch (error) {
+            changes.free()
+            throw error
+        }
+        return this.stage(live, parent, changes, Action.Merge, source)
     }
 
     async pending() {

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
-import { RmDocument } from '../../packages/rm-format/src/index'
+import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, MemoryStorage, Notebook, init, newNotebookKey } from './client'
 
@@ -251,3 +251,71 @@ test('the companion captures offline undo and image replacements, then reconcile
         rmSync(root, { recursive: true, force: true })
     }
 }, 30_000)
+
+test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
+    const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const book = await Notebook.open(credential, async () => key, new MemoryStorage())
+    const file = 'page/ink'
+    const save = async (branch: string, parent: string, doc: RmDocument, action = Action.Edit, source = '') => {
+        const change = new Changes()
+        change.put(file, parent === 'new' ? undefined : await book.read(parent, file), doc.serialize())
+        const id = await book.stage(branch, parent, change, action, source)
+        await book.publish(id)
+        return id
+    }
+    const read = async (id: string) => RmDocument.parse((await book.read(id, file))!)
+    const positions = (doc: RmDocument) => doc.blocks.flatMap(b =>
+        b.type === 'sceneLineItem' && b.line ? [b.line.points[0]!.x] : [])
+    const draw = (doc: RmDocument, x: number) => doc.appendLine({
+        kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+        moveId: null, thicknessScale: 2, startingLength: 0,
+        points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
+    }, { authorUuid: crypto.randomUUID() })
+    try {
+        const blank = RmDocument.empty(crypto.randomUUID())
+        const root = await save(main, 'new', blank)
+        const web = await read(root), tablet = await read(root)
+        expect(draw(web, 10).itemId).toEqual(draw(tablet, 20).itemId)
+        const first = await save(draft, root, tablet, Action.Fork)
+        const current = await save(main, root, web)
+        const both = (await book.stageMerge(main, current, first))!
+        await book.publish(both)
+        expect(positions(await read(both))).toEqual([10, 20])
+        const peerBranch = '03'.repeat(16)
+        const peerFork = await book.stage(peerBranch, both, new Changes(), Action.Fork)
+        await book.publish(peerFork)
+        // Native Undo can physically remove a block, without writing a tombstone.
+        const undo = await save(draft, first, blank)
+        const joined = (await book.stageMerge(main, both, undo))!
+        await book.publish(joined)
+        expect(positions(await read(joined))).toEqual([10])
+        expect(positions(await read(first))).toEqual([20])
+        expect(await book.stageMerge(main, joined, undo)).toBeUndefined()
+        // The same removal arrived explicitly from a third peer. The resulting
+        // file already matches, but the new branch still needs a merge receipt.
+        const peer = await read(both)
+        const ink = peer.blocks.find(b => b.type === 'sceneLineItem' && b.line?.points[0]?.x === 20)
+        if (ink?.type !== 'sceneLineItem') throw Error('Missing tablet line')
+        peer.tombstone(ink.itemId)
+        const peerTip = await save(peerBranch, peerFork, peer)
+        const other = await read(joined)
+        draw(other, 40)
+        const newer = await save(main, joined, other)
+        const duplicate = (await book.stageMerge(main, newer, peerTip))!
+        await book.publish(duplicate)
+        expect(await book.read(duplicate, file)).toEqual(await book.read(newer, file))
+        const detour = await save(draft, undo, web)
+        const back = await save(draft, detour, tablet, Action.Restore, first)
+        await expect(book.stageMerge(main, duplicate, back)).rejects.toBe('Overlapping edits')
+        const restored = await save(main, duplicate, blank, Action.Restore, root)
+        draw(tablet, 30)
+        const late = await save(draft, back, tablet)
+        await expect(book.stageMerge(main, restored, late)).rejects.toBe('Draft predates a page restore')
+        expect(await book.pending()).toEqual([])
+    } finally {
+        book.close()
+        cloud.stop()
+    }
+})

@@ -31,11 +31,16 @@ fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
 
 impl Patch {
     // The output of a replacement is checked again on materialization.
-    fn valid(&self) -> bool {
+    fn valid(&self, action: Action) -> bool {
+        if self.before == self.after {
+            return action == Action::Merge
+                && self.before.is_some_and(|v| v.len == self.prefix)
+                && self.insert.is_empty()
+                && self.suffix == 0;
+        }
         let retained = u64::from(self.prefix) + u64::from(self.suffix);
         let size = retained + self.insert.len() as u64;
-        self.before != self.after
-            && retained <= self.before.map_or(0, |f| u64::from(f.len))
+        retained <= self.before.map_or(0, |f| u64::from(f.len))
             && size <= LIMIT as u64
             && size == self.after.map_or(0, |f| u64::from(f.len))
             && (retained > 0 || self.after.is_none() || self.after == hash(Some(&self.insert)))
@@ -87,17 +92,40 @@ impl Changes {
         self.0.is_empty()
     }
 
+    // A verified merge can agree with the live file even when the two input
+    // files differ. Record that decision without replacing its bytes.
+    pub fn resolve(
+        &mut self,
+        key: String,
+        live: Vec<u8>,
+        merged: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        self.patch(key, Some(live), Some(merged), true)
+    }
+
     pub fn put(
         &mut self,
         key: String,
         before: Option<Vec<u8>>,
         after: Option<Vec<u8>>,
     ) -> Result<(), &'static str> {
+        self.patch(key, before, after, false)
+    }
+}
+
+impl Changes {
+    fn patch(
+        &mut self,
+        key: String,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+        resolution: bool,
+    ) -> Result<(), &'static str> {
         let index = self.index(&key).err().ok_or(INVALID)?;
         if key.is_empty() {
             return Err(INVALID);
         }
-        if before == after {
+        if !resolution && before == after {
             return Ok(());
         }
         let a = before.as_deref().unwrap_or_default();
@@ -215,18 +243,23 @@ impl History {
 
     // A merge refers to the frozen draft. Peers derive the same file links
     // from its ancestry, so an unchanged photo never needs a second upload.
-    fn integrate(&self, h: &Header, files: &mut Files) -> Result<(), &'static str> {
-        let base = self.merge_base(&h.source)?;
-        if base == h.source {
+    fn integrate(
+        &self,
+        parent: &str,
+        source: &str,
+        files: &mut Files,
+    ) -> Result<Vec<String>, &'static str> {
+        let base = self.merge_base(source)?;
+        if base == source {
             return Err(STALE);
         }
         let fork = self
-            .path(&h.source)
+            .path(source)
             .find(|(_, r)| r.header.branch == self.live)
             .ok_or(STALE)?
             .0;
         let mut groups = BTreeMap::new();
-        for (_, entry) in self.path(&h.source).take_while(|(id, _)| *id != base) {
+        for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
             for key in entry.files.keys() {
                 groups.entry(page(key)).or_insert_with(BTreeSet::new);
             }
@@ -234,14 +267,22 @@ impl History {
         if files.keys().any(|k| !groups.contains_key(page(k))) {
             return Err(INVALID);
         }
+        let mut overlaps = Vec::new();
+        let mut excluded = BTreeSet::new();
         let mut restored = BTreeSet::new();
-        for tip in [&h.source, &h.parent] {
+        for tip in [source, parent] {
             for (_, entry) in self.path(tip).take_while(|(id, _)| *id != fork) {
-                for key in entry.files.keys() {
+                for (key, file) in &entry.files {
                     let Some(keys) = groups.get_mut(page(key)) else {
                         continue;
                     };
                     keys.insert(key);
+                    if file.value.is_none()
+                        || key.strip_prefix(page(key)) != Some("/ink")
+                        || entry.header.action == Action::Restore
+                    {
+                        excluded.insert(page(key));
+                    }
                     if entry.header.action == Action::Restore && entry.header.branch == self.live {
                         restored.insert(page(key));
                     }
@@ -249,12 +290,13 @@ impl History {
             }
         }
         for (group, keys) in groups {
-            let resolved = files.keys().any(|k| page(k) == group);
+            let mut resolved = files.keys().any(|k| page(k) == group);
+            let ink_only = !group.is_empty() && !excluded.contains(group);
             let (mut edited, mut drafted, mut different) = (false, false, false);
             for key in keys {
                 let prior = self.version(&base, key);
-                let local = self.version(&h.parent, key);
-                let incoming = self.version(&h.source, key);
+                let local = self.version(parent, key);
+                let incoming = self.version(source, key);
                 edited |= prior != local;
                 drafted |= prior != incoming;
                 different |= local != incoming;
@@ -265,7 +307,12 @@ impl History {
                     return Err("Draft predates a page restore");
                 }
                 if prior != local {
-                    return Err("Overlapping edits");
+                    if !ink_only || prior.is_none() || incoming.is_none() || local.is_none() {
+                        return Err("Overlapping edits");
+                    }
+                    overlaps.push(key.clone());
+                    resolved = true;
+                    continue;
                 }
                 files.insert(
                     key.clone(),
@@ -282,7 +329,7 @@ impl History {
                 return Err("Overlapping edits");
             }
         }
-        Ok(())
+        Ok(overlaps)
     }
 
     fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<Files, &'static str> {
@@ -341,7 +388,7 @@ impl History {
         let mut files = Files::new();
         for (key, patch) in &changes.0 {
             if key.is_empty()
-                || !patch.valid()
+                || !patch.valid(h.action)
                 || self.version(&h.parent, key) != patch.before
                 || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
             {
@@ -355,8 +402,10 @@ impl History {
                 },
             );
         }
-        if h.action == Action::Merge {
-            self.integrate(h, &mut files)?;
+        if h.action == Action::Merge
+            && !self.integrate(&h.parent, &h.source, &mut files)?.is_empty()
+        {
+            return Err("Overlapping edits");
         }
         Ok(files)
     }
@@ -406,6 +455,14 @@ impl History {
             .find(|(_, e)| e.header.branch == self.live)
             .map(|(id, _)| id.into())
             .ok_or(STALE)
+    }
+
+    /// Exact native pages that need three-way reconciliation on the client.
+    pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
+        if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
+            return Err(STALE);
+        }
+        self.integrate(parent, source, &mut Files::new())
     }
 
     pub fn prepare(

@@ -252,13 +252,27 @@ function isErase(item: SceneItem): boolean {
 }
 
 function mergeSceneItems(
-    base: Map<string, SceneItem>, local: Map<string, SceneItem>, head: Map<string, SceneItem>,
+    base: Map<string, SceneItem>, local: Map<string, SceneItem>, head: Map<string, SceneItem>, draft?: RmBlock[],
 ): { items: Map<string, SceneItem>; additions: SceneItem[] } {
     const result = new Map(head)
     const additions: SceneItem[] = []
     const baseRanges = sceneRanges(base.values())
     const headRanges = sceneRanges(head.values())
-    sceneRanges(local.values())
+    const localRanges = sceneRanges(local.values())
+    if (draft) {
+        const parents: CrdtId[] = []
+        // A native undo can remove the line record entirely. Only the writer's
+        // own predecessor proves which of the missing lines it actually saw.
+        for (const [key, item] of base) {
+            if (item.deletedLength || coveringItem(localRanges, item.itemId)) continue
+            requireProof(item.type === 'sceneLineItem' && item.line, 'Missing native scene item')
+            if (head.has(key)) {
+                parents.push(item.parentId)
+                local.set(key, { ...item, deletedLength: 1, line: null })
+            }
+        }
+        verifyScene(draft, local, [], [], parents)
+    }
     for (const [key, incoming] of local) {
         const original = coveringItem(baseRanges, incoming.itemId)
         const current = coveringItem(headRanges, incoming.itemId)
@@ -770,7 +784,18 @@ function verifyScene(
  * record is never interpreted as an erase.
  */
 export function mergeNativePages(
-    base: Uint8Array, local: Uint8Array, remote: Uint8Array, { verifiedImageAssets }: NativePageMergeOptions = {},
+    base: Uint8Array, local: Uint8Array, remote: Uint8Array, options: NativePageMergeOptions = {},
+): NativePageMergeResult {
+    return mergeScenes(base, local, remote, options, false)
+}
+
+/** The draft is a complete save descended from this writer's exact previous file. */
+export function mergeNativeEdits(base: Uint8Array, draft: Uint8Array, live: Uint8Array) {
+    return mergeScenes(base, draft, live, {}, true)
+}
+
+function mergeScenes(
+    base: Uint8Array, local: Uint8Array, remote: Uint8Array, { verifiedImageAssets }: NativePageMergeOptions, exact: boolean,
 ): NativePageMergeResult {
     try {
         const rawBase = parsePage(base)
@@ -802,12 +827,14 @@ export function mergeNativePages(
 
         const oldText = singleton(previous, 'rootText')
         const headText = singleton(head, 'rootText')
-        const mergedText = mergeRootText(oldText, singleton(tablet, 'rootText'), headText, order)
+        const draftText = singleton(tablet, 'rootText')
+        if (exact && oldText) requireProof(draftText, 'Missing native root text')
+        const mergedText = mergeRootText(oldText, draftText, headText, order)
         const { replacements, additions: structure } = mergeStructure(previous, tablet, head, order)
         if (headText && mergedText) replacements.set(headText, mergedText)
         const previousItems = sceneItems(previous)
         const headItems = sceneItems(head)
-        const { items, additions } = mergeSceneItems(previousItems, sceneItems(tablet), headItems)
+        const { items, additions } = mergeSceneItems(previousItems, sceneItems(tablet), headItems, exact ? tablet : undefined)
         verifyErasedGroups(previousItems, headItems, items, previous, head)
         const imageRegistry = mergeImageRegistry(previous, tablet, head, additions, verifiedImageAssets)
         if (imageRegistry.replace && imageRegistry.with) replacements.set(imageRegistry.replace, imageRegistry.with)

@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { mergeNativeEdits } from '../src/native-page-merge'
 import {
     createRootText, crdtId, deleteText, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -52,6 +53,16 @@ test('a stale omission never erases relay ink and a stale copy cannot resurrect 
     const merged = merge(base, local, head)
     expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([11, 20, 30])
     expect(merged.findLineItem(erased.itemId)?.deletedLength).toBe(1)
+})
+
+test('a missing layer declaration cannot prove a physical undo', () => {
+    const draft = RmDocument.empty(owner)
+    const live = RmDocument.parse(draft.serialize())
+    live.appendLine(line(10), { authorUuid: owner })
+    const base = live.serialize()
+    live.appendLine(line(20), { authorUuid: relay })
+    draft.blocks.splice(draft.blocks.findIndex(b => b.type === 'sceneTree'), 1)
+    expect(mergeNativeEdits(base, draft.serialize(), live.serialize()).ok).toBe(false)
 })
 
 test('explicit scene erase preserves the original placement and a concurrent head addition', () => {
