@@ -344,6 +344,69 @@ struct Packet {
     changes: Changes,
 }
 
+/// Carry a single writer's unconfirmed suffix across a key change. Only
+/// consecutive saves can be relinked. Confirmed IDs are never replaced.
+#[derive(Default)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct DraftReplay {
+    last: Option<(String, String, usize)>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl DraftReplay {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reseal(
+        &mut self,
+        history: &History,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let generation = history.vault.generation(sealed)?;
+        if !history.current_key() || history.contains(id) {
+            return Err(STALE);
+        }
+        if generation == history.rotations.len() && self.last.is_none() {
+            return Ok(None);
+        }
+        let cut = *history.rotations.get(generation).ok_or(STALE)?;
+        let known = |id: &str| history.entries.get_index_of(id).is_some_and(|i| i < cut);
+        let mut packet = decode(&history.vault, id, sealed)?;
+        let h = &mut packet.header;
+        if h.branch == history.live
+            || matches!(h.action, Action::Restore | Action::Merge | Action::Rotate)
+        {
+            return Err(STALE);
+        }
+        if let Some((prior, replacement, epoch)) = &self.last {
+            if *prior != h.parent
+                || *epoch != generation
+                || !history
+                    .entries
+                    .get(replacement)
+                    .is_some_and(|e| e.header.branch == h.branch)
+            {
+                return Err(STALE);
+            }
+            // The last piece of a large file is also its publication source.
+            if h.action == Action::Edit && h.source == *prior {
+                h.source.clone_from(replacement);
+            } else if !h.source.is_empty() && !known(&h.source) {
+                return Err(STALE);
+            }
+            h.parent.clone_from(replacement);
+        } else if !known(&h.parent) || !h.source.is_empty() && !known(&h.source) {
+            return Err(STALE);
+        }
+        let next = history.seal(packet)?;
+        self.last = Some((id.to_owned(), Vault::id(&next), generation));
+        Ok(Some(next))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct File {
     value: Option<Fingerprint>,

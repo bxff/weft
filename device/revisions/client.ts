@@ -9,7 +9,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_ink } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_ink } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -423,39 +423,47 @@ export class Library {
         add(marker.row)
         const keyFile = JSON.stringify({ version: 2, ...key, key: marker.key, revision: marker.row[3] })
         readKey(keyFile, key.relay)
-        let sent = false
-        const activate = async (saved: string) => keyLock(store, true, async () => {
-            if (saved !== keyFile) throw Error('Choose the new recovery key')
-            if (!sent && this.#children.signal.aborted) throw Error('Change already in progress')
+        let sent = false, busy = false
+        const submit = async () => {
+            // If the last attempt never reached the relay, an old
+            // writer could have saved locally in the meantime.
+            for (const [scope, , , , , tips] of markers) {
+                const prefix = key.relay + '/api/encrypted/' + scope + '/'
+                if ((await store.keys(prefix + 'pending/')).length) throw Error('Publish staged changes first')
+                for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
+                    const value = await store.get(name)
+                    if (value && !tips.includes(decode(value))) throw Object.assign(Error('Draft changed'), { status: 409 })
+                }
+            }
             check()
+            const retry = sent
+            sent = true
+            try { await marker.commit(markers) } catch (error) {
+                const status = (error as { status?: number })?.status
+                if (status && (status < 500 || status === 507)) {
+                    sent = retry
+                    throw error
+                }
+            }
+        }
+        const activate = async (saved: string) => {
+            if (saved !== keyFile) throw Error('Choose the new recovery key')
+            if (busy || !sent && this.#children.signal.aborted) throw Error('Change already in progress')
+            check()
+            busy = true
             let updated: Library | undefined
             try {
-                // If the last attempt never reached the relay, an old
-                // writer could have saved locally in the meantime.
-                for (const [scope, , , id, , tips] of markers) {
-                    const prefix = key.relay + '/api/encrypted/' + scope + '/'
-                    const installed = sent && await store.get(prefix + id)
-                    if (installed && Vault.id(installed) === id) continue
-                    if ((await store.keys(prefix + 'pending/')).length) throw Error('Publish staged changes first')
-                    for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
-                        const value = await store.get(name)
-                        if (value && !tips.includes(decode(value))) throw Object.assign(Error('Draft changed'), { status: 409 })
-                    }
-                }
-                check()
-                const retry = sent
-                sent = true
-                try { await marker.commit(markers) } catch (error) {
-                    const status = (error as { status?: number })?.status
-                    if (status && (status < 500 || status === 507)) {
-                        sent = retry
-                        throw error
-                    }
-                }
+                const recover = () => Library.recover(saved, key.relay, token, store, signal)
+                // On retry, look for the new directory first. Another tab
+                // may have saved offline after the relay accepted our write.
+                if (sent) updated = await recover().catch(() => undefined)
+                if (!updated) await keyLock(store, true, async () => {
+                    try { await submit() } finally { if (sent) this.#children.abort() }
+                })
                 // A connection can drop after the commit. Check the actual
                 // encrypted markers even when the server supplied receipts.
                 this.#current
-                updated = await Library.recover(saved, key.relay, token, store, signal)
+                updated ??= await recover()
                 for (const [i, document] of documents.entries()) {
                     this.#current
                     const { book } = await updated.open(document)
@@ -470,10 +478,8 @@ export class Library {
             } catch (error) {
                 updated?.close()
                 throw error
-            } finally {
-                if (sent) this.#children.abort()
-            }
-        })
+            } finally { busy = false }
+        }
         return { keyFile, activate, toJSON: () => undefined }
     }
 
@@ -521,7 +527,7 @@ export class Notebook {
         this.history = new History(vaultFor(credential))
     }
 
-    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
+    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'local') {
         const book = new Notebook(credential, token, store)
         if (signal) book.signal = signal
         try {
@@ -538,6 +544,9 @@ export class Notebook {
                 }
                 if (last !== lastSeen) throw Error('Incomplete history')
             }
+            // A lost reply may have left an accepted prefix in the local
+            // queue. Receive those exact IDs and any key change first.
+            if (mode === 'online') await book.pull()
             const drafts = book.prefix + 'draft/'
             for (const name of await store.keys(drafts)) {
                 const tip = decode(await book.required(name.slice(book.prefix.length)))
@@ -547,9 +556,8 @@ export class Notebook {
             if (editor) {
                 const { writer, tip } = editor
                 if (book.tips.has(writer)) throw Error('Invalid editor writer')
-                await book.resumeDraft(writer, tip)
-                if (!book.history.is_replica(writer)) throw Error('Invalid editor branch')
                 book.editorId = writer
+                await book.resumeDraft(writer, tip)
             }
             return book
         } catch (error) {
@@ -564,9 +572,8 @@ export class Notebook {
         const invalid = Error('Invalid notebook key file')
         const { library, key, document, revision } = readKey(file, relay)
         if (!document) throw invalid
-        const book = await Notebook.open({ relay, library, key }, token, store, signal)
+        const book = await Notebook.open({ relay, library, key }, token, store, signal, mode)
         try {
-            if (mode === 'online') await book.pull()
             const tip = book.head(library)
             if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
             const identity = await book.read(tip, 'document')
@@ -673,12 +680,47 @@ export class Notebook {
             chain.push([id, parent])
             id = parent
         }
-        for (const [id, parent] of chain.reverse()) {
-            this.history.ingest(writer, parent, id, await this.required(id))
-            this.unsent.set(id, writer)
-        }
-        if (!this.history.on_branch(writer, tip) || this.history.live_contains(writer, tip)) throw Error('Invalid draft tip')
-        this.tips.set(writer, tip)
+        const editor = writer === this.editorId
+        const pointer = editor ? 'editor' : 'draft/' + writer
+        const replay = new DraftReplay()
+        const written: string[] = []
+        let next = tip
+        try {
+            for (const [id, parent] of chain.reverse()) {
+                const sealed = await this.required(id)
+                const replacement = replay.reseal(this.index, id, sealed)
+                if (!replacement) {
+                    this.history.ingest(writer, parent, id, sealed)
+                    this.unsent.set(id, writer)
+                    continue
+                }
+                if (!this.store.setStrict) throw Error('Durable saves unavailable')
+                const base = written.length ? next : parent
+                next = Vault.id(replacement)
+                this.history.ingest(writer, base, next, replacement)
+                written.push(this.prefix + next)
+                await this.store.setStrict(this.prefix + next, replacement)
+                this.unsent.set(next, writer)
+            }
+            if (!this.history.on_branch(writer, next) || this.history.live_contains(writer, next)) throw Error('Invalid draft tip')
+            if (editor) {
+                const head = this.head(writer)
+                if (!head || !this.history.is_replica(writer)) throw Error('Invalid editor branch')
+                // A second tab can have confirmed a later save on this writer.
+                if (!chain.length && this.history.is_confirmed(head)) next = head
+            }
+            // The old chain remains usable until every replacement is durable.
+            if (next !== tip) await this.persist(pointer, encode(tip), encode(next))
+            this.tips.set(writer, next)
+        } catch (error) {
+            // A failed transaction can have an ambiguous result. Only remove
+            // this attempt's new packets if the original pointer is intact.
+            if (written.length && sameBytes(await this.store.get(this.prefix + pointer).catch(() => null), encode(tip))) {
+                for (let i = 0; i < written.length; i += 256)
+                    await this.store.delete(written[i]!, ...written.slice(i + 1, i + 256)).catch(() => {})
+            }
+            throw error
+        } finally { replay.free() }
     }
 
     private async savedEditor() {
