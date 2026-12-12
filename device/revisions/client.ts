@@ -59,6 +59,7 @@ export class Notebook {
     private installing = false
     private closed = false
     private pulls = Promise.resolve()
+    private signal?: AbortSignal
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         const { relay, library, key } = credential
@@ -92,7 +93,7 @@ export class Notebook {
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage) {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
         const invalid = Error('Invalid notebook key file')
         let data
         try { data = JSON.parse(file) } catch { throw invalid }
@@ -102,6 +103,7 @@ export class Notebook {
         const { library, key, document, revision } = data as NotebookKey & { document: string; revision: string | null }
         const book = await Notebook.open({ relay, library, key }, token, store)
         try {
+            if (signal) book.signal = signal
             await book.pull()
             const tip = book.head(library)
             if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
@@ -143,7 +145,7 @@ export class Notebook {
         const token = await this.token()
         if (!token || this.closed) throw Error('Notebook is locked')
         const response = await fetch(this.url + path, {
-            method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
+            method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: this.signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
         })
@@ -274,5 +276,24 @@ export class Notebook {
             }
         }
         return value
+    }
+}
+
+// Keep the web settings page independent of the generated WASM bindings.
+export async function enroll(relay: string, document: string, pair: () => Promise<string>) {
+    await init()
+    const credential = newNotebookKey(relay)
+    if (!uuid.test(document)) throw Error('Invalid notebook ID')
+    const { profile, keyFile } = createTabletEnrollment(relay, document, await pair(), credential)
+    return { profile: JSON.stringify(profile), keyFile }
+}
+
+export async function verifyKey(file: string, relay: string, token: Token, signal?: AbortSignal) {
+    await init()
+    const recovered = await Notebook.recover(file, relay, token, new MemoryStorage(), signal)
+    try {
+        return { keyFile: recovered.keyFile }
+    } finally {
+        recovered.book.close()
     }
 }

@@ -1,24 +1,19 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { currentUserLabel } from '$lib/auth'
-    import {
-        listKeys,
-        createKey,
-        revokeKey,
-        listDevices,
-        revokeDevice,
-        type AccessEntry,
-    } from '$lib/keys'
+    import { getAuthToken, guardedPageScope, watchGuardedPageScope } from '$lib/auth'
+    import { accessFor, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
+    import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
 
     let loading = $state(true)
     let error = $state<string | null>(null)
-    let signedIn = $state(false)
+    let access = $state.raw<ReturnType<typeof accessFor>>()
 
     let devices = $state<AccessEntry[]>([])
     let keys = $state<AccessEntry[]>([])
 
+    let encryptedSync = $state(false)
     let newLabel = $state('')
     let creating = $state(false)
     let fresh = $state<{ id: string; key: string } | null>(null)
@@ -26,46 +21,71 @@
     let copiedId = $state<string | null>(null)
 
     onMount(() => {
-        void (async () => {
-            signedIn = (await currentUserLabel()) !== null
-            if (signedIn) await refresh()
-            loading = false
-        })()
+        const lifetime = new AbortController()
+        function select() {
+            if (lifetime.signal.aborted) return
+            const scope = guardedPageScope()
+            if (!loading && scope?.key === access?.scope.key) return
+            access?.close()
+            access = scope ? accessFor(scope) : undefined
+            fresh = confirming = copiedId = error = null
+            newLabel = ''
+            devices = []
+            keys = []
+            encryptedSync = creating = loading = false
+            if (access) void refresh()
+        }
+        void getAuthToken().catch(() => null).then(() => {
+            select()
+            watchGuardedPageScope(select, lifetime.signal)
+        })
+        return () => { lifetime.abort(); access?.close() }
     })
 
     async function refresh() {
+        const session = access
+        if (!session) return
         try {
-            ;[devices, keys] = await Promise.all([listDevices(), listKeys()])
+            const [tablets, response] = await Promise.all([session.devices(), session.keys()])
+            if (!session.current()) return
+            devices = tablets.devices
+            keys = response.keys
+            encryptedSync = response.encryptedSync === true
             error = null
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         }
     }
 
     async function create() {
-        if (!newLabel.trim()) return
+        const session = access
+        if (!session || !newLabel.trim()) return
         creating = true
         try {
-            fresh = await createKey(newLabel.trim())
+            const result = await session.create(newLabel.trim())
+            if (!session.current()) return
+            fresh = result
             copiedId = null
             newLabel = ''
             await refresh()
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         } finally {
-            creating = false
+            if (session.current()) creating = false
         }
     }
 
     async function doRevoke(kind: 'device' | 'key', id: string) {
+        const session = access
+        if (!session) return
         confirming = null
         try {
-            if (kind === 'device') await revokeDevice(id)
-            else await revokeKey(id)
+            await session.revoke(kind, id)
+            if (!session.current()) return
             if (fresh?.id === id) fresh = null
             await refresh()
         } catch (e) {
-            error = String(e instanceof Error ? e.message : e)
+            if (session.current()) error = String(e instanceof Error ? e.message : e)
         }
     }
 
@@ -122,7 +142,7 @@
 
     {#if loading}
         <p class="text-gray-7">Loading…</p>
-    {:else if !signedIn}
+    {:else if !access}
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Sign in to manage access</h2>
         <a href="/settings" class="wf-link mt-4 inline-block">Go to sign in →</a>
     {:else}
@@ -159,6 +179,10 @@
                     <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
                 </div>
             </div>
+        {/if}
+
+        {#if encryptedSync}
+            {#key access}<EncryptedAccess {access} {refresh} />{/key}
         {/if}
 
         {#if all.length}

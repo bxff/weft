@@ -3,8 +3,7 @@
  * notes via the same cloud API. Management calls require a session token: an
  * API key cannot mint/list/revoke keys.
  */
-import { apiBase } from './settings'
-import { getAuthToken } from './auth'
+import { guardedBearer, guardedPageScope, type GuardedPageScope } from './auth'
 
 export interface AccessEntry {
     id: string
@@ -14,48 +13,31 @@ export interface AccessEntry {
     lastUsedAt: number | null
 }
 
-async function authed(path: string, init: RequestInit = {}): Promise<Response> {
-    const token = await getAuthToken()
-    return fetch(`${apiBase()}${path}`, {
-        ...init,
-        headers: {
-            ...(init.headers as Record<string, string>),
-            ...(token ? { authorization: `Bearer ${token}` } : {}),
-        },
-    })
-}
+export function accessFor(scope: GuardedPageScope) {
+    const lifetime = new AbortController()
+    const current = () => !lifetime.signal.aborted && guardedPageScope()?.key === scope.key
+    async function token() {
+        const value = await guardedBearer(scope)
+        if (!value || !current()) throw Error('Sign in again to manage access.')
+        return value
+    }
 
-export async function listKeys(): Promise<AccessEntry[]> {
-    const r = await authed('/api/keys')
-    if (!r.ok) throw new Error(`list keys: ${r.status}`)
-    return ((await r.json()) as { keys: AccessEntry[] }).keys
-}
+    async function request<T>(path: string, method = 'GET', label?: string): Promise<T> {
+        const response = await fetch(scope.relay + '/api/' + path, {
+            method, signal: lifetime.signal, credentials: 'omit', redirect: 'error',
+            headers: { authorization: 'Bearer ' + await token(), 'content-type': 'application/json' },
+            ...(label !== undefined && { body: JSON.stringify({ label }) }),
+        })
+        if (!response.ok) throw Error(`Access request failed (${response.status})`)
+        return method === 'DELETE' ? undefined as T : response.json()
+    }
 
-/** Returns the full secret (shown to the user once). */
-export async function createKey(label: string): Promise<{ id: string; key: string }> {
-    const r = await authed('/api/keys', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ label }),
-    })
-    if (!r.ok) throw new Error(`create key: ${r.status}`)
-    return (await r.json()) as { id: string; key: string }
-}
-
-export async function revokeKey(id: string): Promise<void> {
-    const r = await authed(`/api/keys/${id}`, { method: 'DELETE' })
-    if (!r.ok) throw new Error(`revoke key: ${r.status}`)
-}
-
-// paired devices (tablet pairing tokens)
-
-export async function listDevices(): Promise<AccessEntry[]> {
-    const r = await authed('/api/devices')
-    if (!r.ok) throw new Error(`list devices: ${r.status}`)
-    return ((await r.json()) as { devices: AccessEntry[] }).devices
-}
-
-export async function revokeDevice(id: string): Promise<void> {
-    const r = await authed(`/api/devices/${id}`, { method: 'DELETE' })
-    if (!r.ok) throw new Error(`revoke device: ${r.status}`)
+    return {
+        scope, token, current, signal: lifetime.signal, close: () => lifetime.abort(),
+        devices: () => request<{ devices: AccessEntry[] }>('devices'),
+        keys: () => request<{ keys: AccessEntry[]; encryptedSync?: boolean }>('keys'),
+        create: (label: string) => request<{ id: string; key: string }>('keys', 'POST', label),
+        pair: async () => (await request<{ token: string }>('pair', 'POST', 'Encrypted notebook')).token,
+        revoke: (kind: 'device' | 'key', id: string) => request<void>(kind + 's/' + encodeURIComponent(id), 'DELETE'),
+    }
 }

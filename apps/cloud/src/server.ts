@@ -1331,7 +1331,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ error: "key management requires sign-in" }, 403);
         }
         if (req.method === "GET")
-          return json({ keys: store.listApiKeys(user) }, 200, { "cache-control": "no-store" });
+          return json({ keys: store.listApiKeys(user), ...(encrypted ? { encryptedSync: true } : {}) }, 200, { "cache-control": "no-store" });
         if (req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as {
             label?: string;
