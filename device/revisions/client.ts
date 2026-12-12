@@ -2,6 +2,8 @@
 // owns the credential and supplies authorization separately for each request.
 import { bytesToUuidLE } from '../../packages/rm-format/src/blocks'
 import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
+import { applyOps, type LocalOp } from '../../packages/sync-engine/src/apply-ops'
+import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import init, { Action, Changes, History, Vault, notebook_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
@@ -52,6 +54,18 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 }
 
 class NativeConflict extends Error {}
+
+function checkText(draft: string) {
+    if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
+        throw Error('Expected valid Unicode text up to 32,768 characters')
+}
+
+function parseOverlay(data?: Uint8Array): OverlayDocument {
+    if (!data) return { shapes: [] }
+    const overlay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data))
+    if (!isPageOverlay(overlay)) throw Error('Invalid page overlay')
+    return overlay
+}
 
 export class Notebook {
     private readonly history: History
@@ -469,20 +483,56 @@ export class Notebook {
         return pageText((await this.nativePage(tip, page)).doc)
     }
 
+    async page(tip: string, page: string) {
+        const { doc } = await this.nativePage(tip, page)
+        return { doc, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
+    }
+
     async saveText(parent: string, page: string, draft: string) {
-        if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
-            throw Error('Expected valid Unicode text up to 32,768 characters')
+        checkText(draft)
+        return this.savePage(parent, page, draft)
+    }
+
+    async saveOps(parent: string, page: string, ops: LocalOp[]) {
+        return this.savePage(parent, page, ops)
+    }
+
+    private async savePage(parent: string, page: string, edit: string | LocalOp[]) {
         const { key, before, doc } = await this.nativePage(parent, page)
+        const shapes = page + '/overlay'
+        const prior = typeof edit === 'string' ? undefined : await this.read(parent, shapes)
         const live = this.head(this.library)!
         if (parent !== live && !(await this.pages(live)).includes(page)) throw Error('Page was retired')
         if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
-        // Two offline editors must never allocate clocks as the same API actor.
-        if (!editPageText(doc, doc, draft, bytesToUuidLE(bytes(this.editorId)))) return parent
+        const authorUuid = bytesToUuidLE(bytes(this.editorId))
+        let next
+        if (typeof edit === 'string') {
+            if (!editPageText(doc, doc, edit, authorUuid)) return parent
+        } else {
+            for (const op of edit) {
+                if (op.type === 'insert-image') throw Error('Image placement requires an asset')
+                if (op.type === 'edit-root-text') for (const run of op.inserts ?? []) {
+                    if (run.text !== undefined) checkText(run.text)
+                }
+            }
+            const overlay = parseOverlay(prior)
+            const original = encode(overlay)
+            applyOps(doc, overlay, edit, { authorUuid })
+            const updated = encode(overlay)
+            if (!sameBytes(original, updated)) {
+                parseOverlay(updated)
+                next = updated
+            }
+        }
         const after = doc.serialize()
-        if (pageText(parseTextPage(after)) !== draft) throw Error('Native text did not round-trip')
+        const saved = parseTextPage(after)
+        if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
+        if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
+        if (!next && sameBytes(before, after)) return parent
         const changes = new Changes()
         changes.put(key, before, after)
+        if (next) changes.put(shapes, prior, next)
         return this.saveEdit(parent, changes)
     }
 

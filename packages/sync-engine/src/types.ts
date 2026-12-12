@@ -73,6 +73,24 @@ export interface OverlayDocument {
 
 export const EMPTY_OVERLAY: OverlayDocument = { shapes: [] }
 
+const record = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+const version = (value: unknown) => record(value) && Number.isFinite(value.ts) && typeof value.actor === 'string'
+const shapeKinds = new Set<unknown>(['text', 'geo', 'arrow', 'line', 'draw-native'])
+
+export function isPageOverlay(overlay: unknown): overlay is OverlayDocument {
+    if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false
+    if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
+    return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
+        (shape.opacityVersion === undefined || version(shape.opacityVersion)) &&
+        (shape.browserIndexVersion === undefined || version(shape.browserIndexVersion)) &&
+        'props' in shape && Number.isFinite(shape.x) && Number.isFinite(shape.y) && Number.isFinite(shape.rotation) &&
+        (shape.state === 'live' || shape.state === 'detached') && version(shape.version) && typeof shape.renderRevision === 'string' &&
+        Array.isArray(shape.rendered) && shape.rendered.every(part => record(part) && typeof part.partKey === 'string' &&
+            typeof part.contentHash === 'string' && Array.isArray(part.items) && part.items.every(item =>
+                record(item) && typeof item.authorUuid === 'string' && Number.isSafeInteger(item.clock))))
+}
+
 // --- change classification (differ output) ---
 
 export interface PageDiff {

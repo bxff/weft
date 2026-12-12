@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
+import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey } from './client'
 
@@ -724,6 +726,7 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         await b.pull()
         const before = await a.text(root, page)
         await expect(a.saveText(root, page, '\ud800')).rejects.toThrow()
+        await expect(a.saveOps(root, page, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: '\ud800' }] }])).rejects.toThrow()
         await expect(a.saveText(root, crypto.randomUUID(), 'gone')).rejects.toThrow()
         const override = new Changes()
         override.put('content', encode(JSON.stringify(content)), undefined)
@@ -744,10 +747,38 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const lines = (data: Uint8Array) => RmDocument.parse(data).blocks.filter(b => b.type === 'sceneLineItem')
         expect(lines(ink).length).toBeGreaterThan(0)
         expect(lines((await b.read(tip, page + '/ink'))!)).toEqual(lines(ink))
+        await a.syncEditor()
+        const shape = {
+            shapeId: 'shape:label', kind: 'text' as const, props: { text: 'I' }, x: 10, y: 20, rotation: 0,
+            renderRevision: 'I', version: { ts: 1, actor: 'a' },
+        }
+        const points = polylineToPoints([{ x: 10, y: 20 }, { x: 10, y: 40 }], { width: 40 })
+        const label = { type: 'upsert-shape' as const, shape, parts: [{ partKey: 'glyph:0', strokes: [{ points, color: 'black' }] }] }
+        const invalid = new Changes()
+        invalid.put(page + '/overlay', undefined, encode('{"shapes":[],"tombstones":[]}'))
+        const bad = await a.saveDraft(crypto.randomUUID().replaceAll('-', ''), tip, invalid)
+        await expect(a.page(bad, page)).rejects.toThrow('Invalid page overlay')
+        await expect(a.saveOps(a.editorTip(), page, [{ ...label, shape: { ...shape, props: undefined } }])).rejects.toThrow('Invalid page overlay')
+        const drawn = await a.saveOps(a.editorTip(), page, [label])
+        expect(await a.saveOps(drawn, page, [label])).toBe(drawn)
+        await expect(a.saveOps(tip, page, [label])).rejects.toThrow()
+        const typed = await a.saveText(drawn, page, before + 'γ')
+        expect(await a.read(typed, page + '/overlay')).toEqual(await a.read(drawn, page + '/overlay'))
+        expect(await a.syncEditor()).toEqual([])
+        await b.syncEditor()
+        const { doc, overlay } = await b.page(b.editorTip(), page)
+        expect(overlay.shapes[0]?.props).toEqual({ text: 'I' })
+        expect(auditOverlay(doc, overlay)).toEqual([])
+        expect(lines(doc.serialize())).toHaveLength(lines(ink).length + 1)
+        const cleared = await b.saveOps(b.editorTip(), page, [{ type: 'remove-shape', shapeId: shape.shapeId, version: { ts: 2, actor: 'b' } }])
+        expect((await b.page(cleared, page)).overlay.shapes).toEqual([])
+        expect((await b.page(drawn, page)).overlay).toEqual(overlay)
+        await b.syncEditor()
+        await a.syncEditor()
         const offline = await a.saveText(a.editorTip(), page, before + 'α offline')
         const removed = new Changes()
         removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))
-        const retired = await b.stage(live, tip, removed)
+        const retired = await b.stage(live, b.head(live)!, removed)
         await b.publish(retired)
         await expect(b.saveText(b.editorTip(), page, 'hidden')).rejects.toThrow('Page was retired')
         expect(await a.syncEditor()).toEqual([offline])
