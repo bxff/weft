@@ -1777,9 +1777,16 @@ itDaemon('Free window keeps 51-day tablet documents local and fetches their actu
         restartWithRestore([[background.id, 45]])
         relay.store.setUserQuota(free, 'sources', pdf.length)
         const { token: freeToken } = JSON.parse(readFileSync(join(root, free, 'cloud.json'), 'utf8')) as { token: string }
-        const paused = await fetch(`${url}/api/documents/${hot.id}/file`, {
+        const upload = () => fetch(`${url}/api/documents/${hot.id}/file`, {
             method: 'PUT', headers: { 'x-device-token': freeToken, 'content-type': 'application/pdf' }, body: pdf,
         })
+        // A reconnecting tablet can change the database during verification.
+        let paused = await upload()
+        if (paused.status === 503 && paused.headers.get('retry-after') === '1' &&
+            (await paused.json().catch(() => null) as { error?: string } | null)?.error === 'Source proof changed; retry the upload') {
+            await Bun.sleep(1000)
+            paused = await upload()
+        }
         expect(paused.status).toBe(507)
         expect(relay.store.getFileRef(free, background.id)).not.toBeNull()
         writeTabletCatalogue(freeTablet, hot, opened)
