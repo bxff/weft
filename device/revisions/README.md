@@ -36,7 +36,7 @@ A tablet save can span several uploads. A native page can be up to 32 MiB. The c
 
 Each save records the bytes that changed. For instance, adding your first stroke can change both the author list at the top of a file and the ink at the end. Weft can reuse the bytes in between. It compresses the change before encryption when that saves space.
 
-When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
+The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
 New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. Replace earlier script keys with an encrypted API key. Existing keys still work with the original HTTP API.
 

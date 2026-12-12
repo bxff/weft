@@ -364,6 +364,7 @@ fn native_ink(key: &str) -> bool {
     key.strip_suffix("/ink").is_some_and(crate::catalogue::uuid)
 }
 
+#[derive(Clone)]
 struct Branch {
     kind: Action,
     tip: String,

@@ -18,8 +18,8 @@ pub struct Delivery {
     sealed: Vec<u8>,
 }
 
-const GROUP: usize = 32;
-const SMALL: usize = 2048;
+pub(crate) const GROUP: usize = 32;
+pub(crate) const SMALL: usize = 4096;
 
 fn unpack(bytes: &[u8]) -> io::Result<[&[u8]; GROUP]> {
     let (packets, tail) = postcard::take_from_bytes::<[&[u8]; GROUP]>(bytes)
@@ -202,6 +202,21 @@ impl Journal {
         fs::remove_file(path)
     }
 
+    fn write_pack(&mut self, start: usize, packets: [&[u8]; GROUP]) -> io::Result<()> {
+        let bytes = postcard::to_allocvec(&packets).map_err(io::Error::other)?;
+        let pack = self.path(start, &format!("+{}", Vault::id(&bytes)));
+        self.persist(&pack, &bytes)?;
+        self.uncertain = true;
+        let written = read_pack(&pack)?;
+        if written != bytes || unpack(&written)? != packets {
+            return Err(io::Error::other(INVALID));
+        }
+        self.check_root()?;
+        self.packs.insert(start / GROUP, pack);
+        self.uncertain = false;
+        Ok(())
+    }
+
     /// Pack complete groups without changing a single encrypted receipt.
     pub fn compact(&mut self) -> io::Result<()> {
         'groups: for group in 0..self.history.entries.len() / GROUP {
@@ -221,9 +236,7 @@ impl Journal {
                 }
                 *packet = self.packet(id)?;
             }
-            let bytes = postcard::to_allocvec(&packets).map_err(|_| io::Error::other(INVALID))?;
-            let pack = self.path(start, &format!("+{}", Vault::id(&bytes)));
-            if let Err(e) = self.persist(&pack, &bytes) {
+            if let Err(e) = self.write_pack(start, packets.each_ref().map(Vec::as_slice)) {
                 if e.kind() == io::ErrorKind::StorageFull {
                     // Even if the rename succeeded, all originals are intact.
                     self.check_root()?;
@@ -232,12 +245,6 @@ impl Journal {
                 }
                 return Err(e);
             }
-            let written = read_pack(&pack)?;
-            if written != bytes || unpack(&written)? != packets {
-                return Err(io::Error::other(INVALID));
-            }
-            self.check_root()?;
-            self.packs.insert(group, pack);
             for slot in start..start + GROUP {
                 self.remove_original(slot)?;
             }
@@ -505,6 +512,56 @@ impl Journal {
         self.accept(id, sealed, true, None)
     }
 
+    // Only fresh rows can occupy a contiguous block. Validate them with
+    // the same index as a single receipt, while the journal is exclusive.
+    #[cfg(feature = "relay")]
+    pub(crate) fn receive_group(
+        &mut self,
+        rows: [(&str, &str, &str, &[u8]); GROUP],
+    ) -> io::Result<bool> {
+        let start = self.ids().len();
+        if !start.is_multiple_of(GROUP) || self.uncertain {
+            return Err(io::Error::other(INVALID));
+        }
+        let h = &mut self.history;
+        let mut prior = BTreeMap::new();
+        let valid = rows.into_iter().all(|(branch, parent, id, bytes)| {
+            prior.entry(branch).or_insert_with(|| {
+                (
+                    h.heads.get(branch).cloned(),
+                    h.parts.get(branch).cloned(),
+                    h.confirmed.get(branch).copied(),
+                )
+            });
+            bytes.len() <= SMALL && !h.contains(id) && h.receive(branch, parent, id, bytes).is_ok()
+        });
+        let result = if valid {
+            self.write_pack(start, rows.map(|r| r.3))
+        } else {
+            Ok(())
+        };
+        if !valid || result.is_err() {
+            let h = &mut self.history;
+            h.entries.truncate(start);
+            if start == 0 {
+                h.live.clear();
+            }
+            fn restore<T>(map: &mut BTreeMap<String, T>, key: &str, value: Option<T>) {
+                if let Some(value) = value {
+                    map.insert(key.into(), value);
+                } else {
+                    map.remove(key);
+                }
+            }
+            for (branch, (head, part, slot)) in prior {
+                restore(&mut h.heads, branch, head);
+                restore(&mut h.parts, branch, part);
+                restore(&mut h.confirmed, branch, slot);
+            }
+        }
+        result.map(|_| valid)
+    }
+
     pub fn receive(
         &mut self,
         id: &str,
@@ -642,6 +699,67 @@ fn save(
     let id = Vault::id(&packet);
     log.append(&id, &packet).unwrap();
     id
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_bad_last_row_or_interrupted_write_cannot_confirm_a_pack() {
+    let vault = || Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let mut source = History::new(vault());
+    let branch = "01".repeat(16);
+    let mut batch = || {
+        std::array::from_fn::<_, GROUP, _>(|i| {
+            let parent = source.head(&branch).unwrap_or_else(|| ROOT.into());
+            let mut edits = Changes::new();
+            edits
+                .put(source.entries.len().to_string(), None, Some(vec![i as u8]))
+                .unwrap();
+            let body = source
+                .prepare(
+                    branch.clone(),
+                    parent.clone(),
+                    Action::Edit,
+                    String::new(),
+                    edits,
+                )
+                .unwrap();
+            let id = Vault::id(&body);
+            source.receive(&branch, &parent, &id, &body).unwrap();
+            (parent, id, body)
+        })
+    };
+    let batches = [batch(), batch()];
+    let [good, next] = batches.each_ref().map(|rows| {
+        rows.each_ref()
+            .map(|(p, id, b)| (branch.as_str(), p.as_str(), id.as_str(), b.as_slice()))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Journal::open(dir.path(), vault()).unwrap();
+    let mut log = open();
+    let mut bad = good;
+    bad[GROUP - 1].1 = ROOT;
+    assert!(!log.receive_group(bad).unwrap());
+    assert!(log.ids().len() == 0 && log.history.frontier().is_empty());
+    let pack = postcard::to_allocvec(&good.map(|r| r.3)).unwrap();
+    let path = log.path(0, &format!("+{}", Vault::id(&pack)));
+    fs::write(&path, &pack).unwrap();
+    assert!(log.receive_group(good).is_err());
+    assert!(log.append(good[0].2, good[0].3).is_err());
+    assert!(log.ids().len() == 0 && log.history.frontier().is_empty());
+    drop(log);
+    let mut log = open();
+    assert!(log.history.frontier().is_empty());
+    for (_, _, id, body) in good {
+        assert_eq!(log.packet(id).unwrap(), body);
+        log.received_locally(id).unwrap();
+    }
+    let prior = log.history.frontier();
+    let mut bad = next;
+    bad[GROUP - 1].1 = ROOT;
+    assert!(!log.receive_group(bad).unwrap());
+    assert_eq!(log.history.frontier(), prior);
+    assert!(log.receive_group(next).unwrap());
+    assert_eq!(log.history.frontier(), source.frontier());
 }
 
 #[cfg(all(test, feature = "relay"))]

@@ -1,4 +1,5 @@
 //! The companion and Rust integrations follow the same encrypted feed.
+use crate::history::disk::{GROUP, SMALL};
 use crate::{identifier, Action, Changes, Journal, Vault};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, RequestBuilder, Url};
@@ -10,7 +11,6 @@ fn invalid() -> io::Error {
 }
 
 pub const MAX_TRANSFERS: usize = 4;
-const INLINE_LIMIT: usize = 4096;
 
 fn http_client() -> io::Result<Client> {
     Client::builder()
@@ -170,6 +170,15 @@ struct Row {
     packet: Option<String>,
 }
 
+fn inline(body: &str) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; SMALL];
+    let len = STANDARD
+        .decode_slice(body, &mut data)
+        .map_err(|_| invalid())?;
+    data.truncate(len);
+    Ok(data)
+}
+
 impl Feed {
     fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
         let url = Url::parse(relay).map_err(|_| invalid())?;
@@ -275,41 +284,68 @@ impl Feed {
         writer: Option<&str>,
         rows: Vec<Row>,
     ) -> io::Result<()> {
-        for Row {
-            id,
-            branch,
-            parent,
-            packet,
-        } in rows
-        {
-            if !identifier(&id, 64) || (parent == "new" && branch != self.live) {
+        let mut rows = rows.as_slice();
+        while let Some((row, rest)) = rows.split_first() {
+            if let Some(group) = rows.first_chunk::<GROUP>() {
+                if disk.with(|log| {
+                    if !log.ids().len().is_multiple_of(GROUP) {
+                        return Ok(false);
+                    }
+                    let mut data = [const { Vec::new() }; GROUP];
+                    for (row, bytes) in group.iter().zip(&mut data) {
+                        if log.history().contains(&row.id)
+                            || writer == Some(row.branch.as_str())
+                            || (row.parent == "new" && row.branch != self.live)
+                        {
+                            return Ok(false);
+                        }
+                        let Some(Ok(body)) = row.packet.as_deref().map(inline) else {
+                            return Ok(false);
+                        };
+                        *bytes = body;
+                    }
+                    log.receive_group(std::array::from_fn(|i| {
+                        let r = &group[i];
+                        (
+                            r.branch.as_str(),
+                            r.parent.as_str(),
+                            r.id.as_str(),
+                            data[i].as_slice(),
+                        )
+                    }))
+                })? {
+                    rows = &rows[GROUP..];
+                    continue;
+                }
+            }
+            let Row {
+                id,
+                branch,
+                parent,
+                packet,
+            } = row;
+            rows = rest;
+            if !identifier(id, 64) || (parent == "new" && branch != &self.live) {
                 return Err(invalid());
             }
-            let known = disk.with(|log| match log.route(&id) {
+            let known = disk.with(|log| match log.route(id) {
                 Some(pair) if pair != (branch.as_str(), parent.as_str()) => Err(invalid()),
                 entry => Ok(entry.is_some()),
             })?;
             if !known || packet.is_some() {
-                if !known && writer == Some(&branch) {
+                if !known && writer == Some(branch.as_str()) {
                     return Err(invalid());
                 }
                 let bytes = match packet {
-                    Some(body) => {
-                        let mut data = vec![0; INLINE_LIMIT];
-                        let len = STANDARD
-                            .decode_slice(body, &mut data)
-                            .map_err(|_| invalid())?;
-                        data.truncate(len);
-                        data
-                    }
+                    Some(body) => inline(body)?,
                     None => {
                         self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
                             .await?
                     }
                 };
-                disk.with(|log| log.receive(&id, &bytes, &branch, &parent))?;
+                disk.with(|log| log.receive(id, &bytes, branch, parent))?;
             } else {
-                disk.with(|log| log.received_locally(&id))?;
+                disk.with(|log| log.received_locally(id))?;
             }
         }
         Ok(())
