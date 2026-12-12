@@ -57,7 +57,24 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         const stale = await b.stage(main, root, edit('private notes', 'other edit'))
         const fork = await b.stage(draft, root, edit('private notes', 'draft'), Action.Fork)
         const current = await reloaded.stage(main, root, edit('private notes', 'current'))
+        // A page read pinned before the next commit still sees its original bytes.
+        const get = disk.get.bind(disk), commit = disk.commitSave.bind(disk)
+        let resume!: () => void
+        const paused = new Promise<void>(resolve => { resume = resolve })
+        disk.get = async key => {
+            if (key.endsWith(root)) await paused
+            return get(key)
+        }
+        const reading = reloaded.read(root, 'page/text')
+        disk.commitSave = async save => {
+            expect(() => reloaded.head(main)).toThrow()
+            resume()
+            expect(await reading).toEqual(encode('private notes'))
+            return commit(save)
+        }
         await reloaded.publish(current)
+        disk.get = get
+        disk.commitSave = commit
         await expect(b.publish(stale)).rejects.toMatchObject({ status: 409 })
         await b.publish(fork)
         expect(await b.pending()).toEqual([stale])
@@ -72,10 +89,11 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         secondTab.close()
         expect(await reloaded.read(fork, 'page/text')).toEqual(encode('draft'))
         let tip = current, text = 'current'
-        for (let i = 2; i < 16; i++) {
+        for (let i = 2; i < 32; i++) {
             tip = await reloaded.stage(main, tip, edit(text, String(i)))
             await reloaded.publish(tip)
             text = String(i)
+            if (i === 15 || i === 31) expect(await reloaded.read(tip, 'page/text')).toEqual(encode(text))
         }
         const images = new Changes()
         images.put('second/photo', undefined, new Uint8Array(8192).fill(7))

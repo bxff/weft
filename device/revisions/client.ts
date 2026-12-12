@@ -154,8 +154,13 @@ export class Notebook {
 
     // Expose a new head only after its local transaction completes.
     private get index() {
-        if (this.closed || this.installing || this.signal?.aborted) throw Error('Notebook is busy or closed')
+        this.checkOpen(this.installing)
         return this.history
+    }
+
+    // A reader already pinned to an immutable path can finish during a commit.
+    private checkOpen(busy = false) {
+        if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
     }
 
     head(branch: string) { return this.index.head(branch) }
@@ -488,29 +493,28 @@ export class Notebook {
     }
 
     async read(tip: string, key: string) {
-        const path = this.index.replay(tip, key)
-        let value: Uint8Array | undefined
-        const stride = 16
-        let offset = path.length - path.length % stride
-        const cacheKey = (id: string) => this.prefix + 'cache/' + this.history.cache_id(id, key)
-        for (; offset; offset -= stride) {
-            const id = path[offset - 1]!
-            const cached = await this.store.get(cacheKey(id))
-            if (!cached) continue
-            try {
-                value = this.history.resume(id, key, cached)
-                break
-            } catch { /* The original packet is still in the journal. */ }
-        }
-        for (let i = offset; i < path.length; i++) {
-            const id = path[i]!
-            value = this.history.apply(id, await this.required(id), key, value)
-            if (value && i + 1 === path.length - path.length % stride) {
-                const checkpoint = this.history.checkpoint(id, key, value)
-                await this.store.set(cacheKey(id), checkpoint).catch(() => {})
+        const reader = this.index.reader(tip, key)
+        let finished = false
+        try {
+            const slot = reader.cache_key()
+            const cache = slot && this.prefix + 'cache/' + slot
+            const prior = cache && await this.store.get(cache).catch(() => null)
+            if (prior) {
+                this.checkOpen()
+                reader.resume(this.history, prior)
             }
+            for (let id; (id = reader.next_id());) {
+                const packet = await this.required(id)
+                this.checkOpen()
+                const checkpoint = reader.step(this.history, packet)
+                if (cache && checkpoint) await this.store.set(cache, checkpoint).catch(() => {})
+            }
+            this.checkOpen()
+            finished = true
+            return reader.finish()
+        } finally {
+            if (!finished) reader.free()
         }
-        return value
     }
 }
 

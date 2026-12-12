@@ -161,4 +161,4 @@ mod history;
 pub mod relay;
 #[cfg(unix)]
 pub use history::disk::{Delivery, Journal};
-pub use history::{Action, Changes, History};
+pub use history::{Action, Changes, History, Reader};

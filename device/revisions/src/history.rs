@@ -841,6 +841,24 @@ impl History {
         Ok(path)
     }
 
+    pub fn reader(&self, tip: &str, key: &str) -> Result<Reader, &'static str> {
+        let path = self.replay(tip, key)?;
+        let boundary = path.len() / 16 * 16;
+        let cache = if boundary > 0 {
+            Some(self.cache_id(&path[0], key)?)
+        } else {
+            None
+        };
+        Ok(Reader {
+            path,
+            key: key.into(),
+            cache,
+            boundary,
+            offset: 0,
+            value: None,
+        })
+    }
+
     // A cache is disposable. Only an exact version on the replay path can
     // substitute for the original packets, which remain available for history.
     pub fn cache_id(&self, id: &str, key: &str) -> Result<String, &'static str> {
@@ -891,6 +909,73 @@ impl History {
         let changes = decode(&self.vault, id, sealed)?.changes;
         let i = changes.index(key).map_err(|_| INVALID)?;
         changes.0[i].1.apply(before)
+    }
+}
+
+/// A single replaceable checkpoint per file lineage. The offset is a hint.
+/// The exact revision on this path must authenticate the checkpoint.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct Reader {
+    path: Vec<String>,
+    key: String,
+    cache: Option<String>,
+    boundary: usize,
+    offset: usize,
+    value: Option<Vec<u8>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl Reader {
+    pub fn cache_key(&self) -> Option<String> {
+        self.cache.clone()
+    }
+
+    pub fn resume(&mut self, history: &History, cached: &[u8]) {
+        if self.offset != 0 || cached.len() < 5 {
+            return;
+        }
+        let offset = u32::from_le_bytes(cached[..4].try_into().unwrap()) as usize;
+        if offset == 0 || offset > self.boundary || !offset.is_multiple_of(16) {
+            return;
+        }
+        if let Ok(bytes) = history.resume(&self.path[offset - 1], &self.key, &cached[4..]) {
+            self.value = Some(bytes);
+            self.offset = offset;
+        }
+    }
+
+    pub fn next_id(&self) -> Option<String> {
+        self.path.get(self.offset).cloned()
+    }
+
+    pub fn step(
+        &mut self,
+        history: &History,
+        packet: &[u8],
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let id = self.path.get(self.offset).ok_or(STALE)?;
+        self.value = history.apply(id, packet, &self.key, self.value.take())?;
+        self.offset += 1;
+        if self.offset == self.boundary {
+            if let Some(value) = self
+                .value
+                .as_ref()
+                .filter(|v| v.len() + 5 + NONCE + TAG <= LIMIT)
+            {
+                if let Ok(mut bytes) = history.checkpoint(id, &self.key, value) {
+                    bytes.splice(..0, (self.offset as u32).to_le_bytes());
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn finish(self) -> Result<Option<Vec<u8>>, &'static str> {
+        if self.offset != self.path.len() {
+            return Err(STALE);
+        }
+        Ok(self.value)
     }
 }
 

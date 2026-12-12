@@ -142,3 +142,58 @@ fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances(
         Vault::id(&newer)
     );
 }
+
+#[test]
+fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let mut log = open();
+    let mut tip = "new".to_owned();
+    let mut ids = Vec::new();
+    for n in 1..=33u8 {
+        let (branch, action) = if n == 32 { ("02", Fork) } else { ("01", Edit) };
+        let mut changes = Changes::new();
+        log.add_change(&mut changes, &tip, "p/ink".into(), Some(vec![n; 512]))
+            .unwrap();
+        let packet = log
+            .history()
+            .prepare(
+                branch.repeat(16),
+                tip.clone(),
+                action,
+                String::new(),
+                changes,
+            )
+            .unwrap();
+        let id = Vault::id(&packet);
+        log.append(&id, &packet).unwrap();
+        if n != 32 {
+            tip = id.clone();
+        }
+        ids.push(id);
+    }
+    let read = |log: &Journal, n: usize| {
+        assert_eq!(
+            log.read(&ids[n - 1], "p/ink").unwrap().unwrap(),
+            [n as u8; 512]
+        )
+    };
+    read(&log, 32);
+    let cache = dir.path().join(format!(".pending-cache-{}-0", ids[0]));
+    let bytes = fs::read(&cache).unwrap();
+    assert!(!bytes.windows(16).any(|w| w == [32; 16]));
+    let mut reader = log.history().reader(&ids[31], "p/ink").unwrap();
+    reader.resume(log.history(), &bytes);
+    assert!(reader.next_id().is_none());
+    drop(log);
+    let log = open();
+    read(&log, 33);
+    read(&log, 32);
+    fs::write(&cache, &bytes[..12]).unwrap();
+    read(&log, 32);
+    fs::remove_file(&cache).unwrap();
+    fs::create_dir(&cache).unwrap();
+    read(&log, 16);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), ids.len() + 1);
+    assert_eq!(log.ids(), ids);
+}

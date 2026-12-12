@@ -141,12 +141,35 @@ impl Journal {
     }
 
     pub fn read(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
-        let path = self.history.replay(tip, key).map_err(io::Error::other)?;
-        path.iter().try_fold(None, |before, id| {
-            self.history
-                .apply(id, &self.packet(id)?, key, before)
-                .map_err(io::Error::other)
-        })
+        let mut reader = self.history.reader(tip, key).map_err(io::Error::other)?;
+        let cache = reader
+            .cache_key()
+            .map(|name| self.root.join(format!(".pending-cache-{name}")));
+        if let Some(bytes) = cache.as_ref().and_then(|path| read_packet(path).ok()) {
+            reader.resume(&self.history, &bytes);
+        }
+        while let Some(id) = reader.next_id() {
+            let packet = self.packet(&id)?;
+            if let Some(bytes) = reader
+                .step(&self.history, &packet)
+                .map_err(io::Error::other)?
+            {
+                if let Some(path) = &cache {
+                    let _ = self.cache(path, &bytes);
+                }
+            }
+        }
+        reader.finish().map_err(io::Error::other)
+    }
+
+    fn cache(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check_root()?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempfile_in(&self.root)?;
+        temp.write_all(bytes)?;
+        temp.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 
     #[cfg(feature = "relay")]
