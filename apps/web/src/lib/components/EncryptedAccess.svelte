@@ -156,7 +156,7 @@
                 <button disabled={busy} onclick={done}>Done</button>
             </div>
             {#if !files.profile && !pages.length}
-                <p class="mt-3 text-gray-7">Another tablet needs an exact copy of this version before it can sync.</p>
+                <p class="mt-3 text-gray-7">A new tablet can download this notebook. If it already has a copy, the two must match.</p>
                 <button class="wf-link mt-2" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
             {/if}
         {:else}

@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
@@ -200,6 +200,7 @@ test('the companion captures offline undo and image replacements, then reconcile
     const live = join(root, 'tablet'), document = crypto.randomUUID(), page = crypto.randomUUID()
     const images = join(live, document, page), ink = images + '.rm'
     const second = crypto.randomUUID(), received = join(live, document, second + '.rm')
+    const metadata = { type: 'DocumentType', parent: '', visibleName: 'Notes' }
     const config = join(root, 'cloud.json')
     const { key, library } = newNotebookKey('https://example.org')
     const dir = join(root, 'history-' + library)
@@ -219,7 +220,7 @@ test('the companion captures offline undo and image replacements, then reconcile
     }
     try {
         mkdirSync(images, { recursive: true })
-        writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
+        writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
         writeFileSync(join(live, document + '.content'), JSON.stringify({
             fileType: 'notebook', formatVersion: 2,
             cPages: { pages: [
@@ -334,7 +335,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             child.kill()
             await child.exited
             expect(await Bun.file(received).bytes()).toEqual(blank)
-            writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
+            writeFileSync(join(live, document + '.metadata'), JSON.stringify(metadata))
             child = start()
             await wait(() => puts.length >= 8)
             await web.pull()
@@ -343,7 +344,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(received).bytes()).toEqual(drawn)
             expect(await Bun.file(ink).bytes()).toEqual(blank)
             expect(await Bun.file(photo).text()).toBe('offline')
-            expect(await Bun.file(join(live, document + '.metadata')).json()).toEqual({ visibleName: 'Notes' })
+            expect(await Bun.file(join(live, document + '.metadata')).json()).toEqual(metadata)
             child.kill()
             await child.exited
             child = start()
@@ -395,9 +396,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             // A new writer may only fork from the version actually on disk.
             const peerImage = join(copy, document, page, 'photo.png')
             const peerPage = join(copy, document, page + '.rm')
-            const blocked = async (from: string) => {
-                writeFileSync(config, JSON.stringify({ ...peerProfile, sync: { ...peerProfile.sync, from } }))
-                child = start(copy)
+            const blocked = async (from: string, profile = peerProfile, folder = copy) => {
+                const count = puts.length
+                writeFileSync(config, JSON.stringify({ ...profile, sync: { ...profile.sync, from } }))
+                child = start(folder)
                 let log = ''
                 for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
                     log += chunk
@@ -406,7 +408,7 @@ test('the companion captures offline undo and image replacements, then reconcile
                 expect(log).toContain('Encrypted enrollment pending')
                 child.kill()
                 await child.exited
-                expect(puts).toHaveLength(9)
+                expect(puts).toHaveLength(count)
                 expect(await Bun.file(peerPage).bytes()).toEqual(blank)
             }
             withheld = combined
@@ -431,6 +433,51 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.read(web.head(library)!, page + '/ink')).toEqual(blank)
             expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
             expect(web.mergeBase(web.head(peerProfile.sync.replica)!)).toBe(web.head(peerProfile.sync.replica)!)
+            child.kill()
+            await child.exited
+
+            const fresh = join(root, 'fresh')
+            mkdirSync(fresh)
+            const latest = await recover(keyFile)
+            const freshProfile = latest.tabletProfile(token)
+            latest.book.close()
+            writeFileSync(config, JSON.stringify(freshProfile))
+            child = start(fresh)
+            await wait(() => puts.length >= 14)
+            child.kill()
+            await child.exited
+            expect(await Bun.file(join(fresh, document + '.metadata')).json()).toEqual(metadata)
+            expect(await Bun.file(join(fresh, document + '.content')).bytes()).toEqual(await Bun.file(join(copy, document + '.content')).bytes())
+            for (const id of [page, second]) {
+                expect(await Bun.file(join(fresh, document, id + '.rm')).bytes()).toEqual(blank)
+                expect(await Bun.file(join(fresh, document, id, 'photo.png')).bytes()).toEqual(image)
+            }
+            expect(readdirSync(join(fresh, document)).some(name => name.startsWith('.weft-'))).toBe(false)
+            writeFileSync(join(fresh, document, second + '.rm'), drawn)
+            child = start(fresh)
+            await wait(() => puts.length >= 16)
+            await web.pull()
+            expect(await web.read(web.head(library)!, second + '/ink')).toEqual(drawn)
+            child.kill()
+            await child.exited
+
+            // Resume an interrupted enrollment only from its own pinned files.
+            const retry = join(root, 'retry'), folder = join(retry, document)
+            mkdirSync(folder, { recursive: true })
+            freshProfile.sync.replica = crypto.randomUUID().replaceAll('-', '')
+            const marker = join(folder, '.weft-enroll-' + freshProfile.sync.replica)
+            const pin = freshProfile.sync.from
+            writeFileSync(marker, 'wrong')
+            await blocked(pin, freshProfile, retry)
+            expect(await Bun.file(marker).text()).toBe('wrong')
+            writeFileSync(marker, pin)
+            symlinkSync(join(root, 'absent'), join(folder, page))
+            await blocked(pin, freshProfile, retry)
+            expect(await Bun.file(join(retry, document + '.metadata')).exists()).toBe(false)
+            rmSync(join(folder, page))
+            child = start(retry)
+            await wait(() => puts.length >= 18)
+            expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(drawn)
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })

@@ -2,6 +2,7 @@
 //! cross the relay boundary, including while a tablet is catching up.
 mod delivery;
 mod relay;
+mod restore;
 use crate::native_capture::{
     open_separate_capture_directory, regular_file, require_private, uuid, MAX_PAGE_BYTES,
 };
@@ -158,16 +159,37 @@ fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
     Ok(())
 }
 
+fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
+    let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+    let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
+    if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
+    let mut files = backing_files(root, doc)?;
+    add(
+        &mut files,
+        "metadata".into(),
+        root.join(format!("{doc}.metadata")),
+    )?;
+    Ok(files)
+}
+
+fn backing_files(root: &Path, doc: &str) -> io::Result<Files> {
     let mut files = Files::new();
-    for ext in ["metadata", "content", "pagedata", "pdf", "epub"] {
+    for ext in ["content", "pagedata", "pdf", "epub"] {
         let path = root.join(format!("{doc}.{ext}"));
-        if matches!(ext, "metadata" | "content") || path.try_exists()? {
+        if ext == "content" || !restore::absent(&path)? {
             add(&mut files, ext.into(), path)?;
         }
     }
     let folder = root.join(doc);
-    if !folder.try_exists()? {
+    if restore::absent(&folder)? {
         return Ok(files);
     }
     if !folder.symlink_metadata()?.is_dir() {
@@ -178,7 +200,10 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
         if let Some(page) = name.strip_suffix(".rm").filter(|id| uuid(id)) {
             add(&mut files, format!("{page}/ink"), entry.path())?;
-        } else if uuid(&name) && entry.file_type()?.is_dir() {
+        } else if uuid(&name) {
+            if !entry.file_type()?.is_dir() {
+                return Err(invalid());
+            }
             for image in fs::read_dir(entry.path())? {
                 let image = image?;
                 let file = image.file_name().into_string().map_err(|_| invalid())?;
@@ -192,16 +217,24 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
 }
 
 impl Notebook {
-    async fn join(&mut self, relay: &mut relay::Relay, root: &Path) -> io::Result<()> {
+    async fn join(
+        &mut self,
+        relay: &mut relay::Relay,
+        state: &crate::server::AppState,
+    ) -> io::Result<()> {
+        let root = &state.store.xochitl_dir;
         let Some(pin) = relay.from.clone() else {
             return Ok(());
         };
         let joined = self.journal.lock().unwrap().history().head(&relay.writer);
         if joined.is_none() {
             relay.bootstrap(&self.journal, &pin).await?;
-            tokio::task::block_in_place(|| self.capture(root, Some(&relay.writer), Some(&pin)))?;
+            tokio::task::block_in_place(|| {
+                self.restore_missing(&state.store, &pin, &relay.writer)?;
+                self.capture(root, Some(&relay.writer), Some(&pin))
+            })?;
         }
-        Ok(())
+        self.finish_restore(state, &relay.writer, &pin).await
     }
 
     fn capture(
@@ -251,13 +284,7 @@ impl Notebook {
             if self.stamps.get(key).is_some_and(|(_, old)| old == stamp) {
                 continue;
             }
-            let dir = File::open(path.parent().ok_or_else(invalid)?)?;
-            let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
-            if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
-                return Err(invalid());
-            }
-            let mut bytes = Vec::new();
-            file.take(MAX_PAGE_BYTES + 1).read_to_end(&mut bytes)?;
+            let bytes = read_stamped(path, stamp)?;
             if bytes.is_empty() && key != "pagedata" {
                 return Err(invalid());
             }
@@ -310,8 +337,7 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
         tokio::spawn(async move {
             let wake = Arc::new(tokio::sync::Notify::new());
             if let Some(mut relay) = book.relay.take() {
-                let root = &state.store.xochitl_dir;
-                while let Err(e) = book.join(&mut relay, root).await {
+                while let Err(e) = book.join(&mut relay, &state).await {
                     eprintln!("Encrypted enrollment pending: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }

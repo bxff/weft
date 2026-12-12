@@ -1,0 +1,164 @@
+//! Install the pinned version before the new tablet starts its own branch.
+use super::*;
+use crate::{
+    native_capture::rename_new,
+    server::AppState,
+    store::{install_new_file, sha256_hex, Store},
+};
+use weft_revisions::catalogue::notebook_pages;
+
+pub(super) fn absent(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+        Ok(_) => Ok(false),
+    }
+}
+
+fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
+    if !folder.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let mut owner = String::new();
+    regular_file(&File::open(folder)?, marker.as_ref(), 64)?.read_to_string(&mut owner)?;
+    if owner != pin {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+impl Notebook {
+    pub(super) fn restore_missing(&self, store: &Store, pin: &str, writer: &str) -> io::Result<()> {
+        let root = &store.xochitl_dir;
+        let doc = &self.document;
+        let meta = root.join(format!("{doc}.metadata"));
+        let folder = root.join(doc);
+        let marker = format!(".weft-enroll-{writer}");
+        if !absent(&meta)? {
+            // Existing copies go through exact enrollment, never repair.
+            if !absent(&folder.join(&marker))? {
+                owned(&folder, &marker, pin)?;
+                sync_directory(root)?;
+            }
+            return Ok(());
+        }
+        let log = self.journal.lock().unwrap();
+        let read = |key| log.read(pin, key)?.ok_or_else(invalid);
+        if !log.history().live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
+            return Err(invalid());
+        }
+        let metadata = read("metadata")?;
+        let value: serde_json::Value = serde_json::from_slice(&metadata)?;
+        let parent = value["parent"].as_str().ok_or_else(invalid)?;
+        if value["type"] != "DocumentType"
+            || value.get("deleted").is_some_and(|v| v != false)
+            || !store.can_apply_parent(doc, parent)
+        {
+            return Err(invalid());
+        }
+        let pages = notebook_pages(&read("content")?).map_err(io::Error::other)?;
+        let mut keys = log.keys(pin);
+        keys.remove("document");
+        keys.remove("metadata");
+        if pages
+            .iter()
+            .any(|id| !keys.contains(format!("{id}/ink").as_str()))
+        {
+            return Err(invalid());
+        }
+        let mut targets = BTreeMap::new();
+        for key in keys {
+            let bytes = read(key)?;
+            let path = match key {
+                "content" | "pagedata" => root.join(format!("{doc}.{key}")),
+                _ => delivery::native_file(store, doc, key, &bytes)?.2,
+            };
+            targets.insert(key, (path, sha256_hex(&bytes)));
+        }
+        if absent(&folder)? {
+            for ext in ["content", "pagedata", "pdf", "epub"] {
+                if !absent(&root.join(format!("{doc}.{ext}")))? {
+                    return Err(invalid());
+                }
+            }
+            let stage = tempfile::Builder::new()
+                .prefix(".weft-enroll-")
+                .tempdir_in(root)?;
+            install_new_file(&stage.path().join(&marker), pin.as_bytes(), || Ok(()))?;
+            rename_new(
+                &File::open(root)?,
+                stage.path().file_name().unwrap(),
+                doc.as_ref(),
+            )?;
+        }
+        // Only the marker moves into place. Native files are created once,
+        // directly in this enrollment's folder, with metadata still absent.
+        owned(&folder, &marker, pin)?;
+        sync_directory(root)?;
+        for (&key, (path, _)) in &targets {
+            let dir = path.parent().ok_or_else(invalid)?;
+            if absent(dir)? {
+                fs::create_dir(dir)?;
+            }
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(invalid());
+            }
+            if absent(path)? {
+                install_new_file(path, &read(key)?, || {
+                    if !absent(&meta)? {
+                        return Err(invalid());
+                    }
+                    owned(&folder, &marker, pin)
+                })?;
+            } else {
+                // A crash may have interrupted the previous directory sync.
+                sync_directory(dir)?;
+            }
+        }
+        sync_directory(&folder)?;
+        sync_directory(root)?;
+        // Xochitl discovers a new document through its metadata. Publish it
+        // last, after checking the entire tree, including a resumed install.
+        store.publish_document_metadata(doc, parent, &metadata, || {
+            owned(&folder, &marker, pin)?;
+            let files = backing_files(root, doc)?;
+            if files.len() != targets.len() {
+                return Err(invalid());
+            }
+            for (key, (target, digest)) in targets {
+                let (path, stamp) = files.get(key).ok_or_else(invalid)?;
+                if path != &target || sha256_hex(&read_stamped(path, stamp)?) != digest {
+                    return Err(invalid());
+                }
+            }
+            if files != backing_files(root, doc)? {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) async fn finish_restore(
+        &self,
+        state: &AppState,
+        writer: &str,
+        pin: &str,
+    ) -> io::Result<()> {
+        let doc = &self.document;
+        let folder = state.store.xochitl_dir.join(doc);
+        let marker = format!(".weft-enroll-{writer}");
+        if absent(&folder.join(&marker))? {
+            return Ok(());
+        }
+        owned(&folder, &marker, pin)?;
+        if let Some(bus) = &state.dbus {
+            let paths = [format!("{doc}.metadata"), format!("{doc}.content")];
+            if !crate::dbus::trigger_reload(bus, doc, &paths).await {
+                return Err(io::Error::other("Editor reload pending"));
+            }
+        }
+        owned(&folder, &marker, pin)?;
+        fs::remove_file(folder.join(marker))?;
+        sync_directory(&folder)
+    }
+}

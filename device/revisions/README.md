@@ -33,7 +33,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a new writer for a second copy that matches that revision exactly.
+After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. This works for v2 notebooks in My files or an existing folder. If a copy already exists, the files must match exactly.
 
 Choose **Edit device text** and select a page. **Save locally** keeps an encrypted copy in this browser. You can keep writing offline. After a reload, reconnect and open the same key to resume.
 

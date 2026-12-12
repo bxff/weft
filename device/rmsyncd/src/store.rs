@@ -977,7 +977,7 @@ impl Store {
             }).is_ok()
     }
 
-    fn publish_document_metadata(
+    pub(crate) fn publish_document_metadata(
         &self,
         doc: &str,
         parent: &str,
@@ -1761,7 +1761,7 @@ pub(crate) fn atomic_write_durable(path: &Path, bytes: &[u8]) -> std::io::Result
     atomic_write_checked(path, bytes, true, |_| Ok(()))
 }
 
-fn install_new_file(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn install_new_file(path: &Path, bytes: &[u8], check: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     let directory = path.parent().ok_or_else(|| std::io::Error::other("missing parent"))?;
     let mut staged = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o666))

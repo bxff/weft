@@ -23,6 +23,37 @@ fn framed(page: &[u8]) -> bool {
     data.is_empty()
 }
 
+fn valid_image(file: &str, bytes: &[u8]) -> bool {
+    let image = if file.ends_with(".png") {
+        bytes.len() > 45
+            && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+            && bytes[16..20] != [0; 4]
+            && bytes[20..24] != [0; 4]
+            && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+    } else {
+        bytes.len() > 16 && bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9])
+    };
+    valid_asset_filename(file) && bytes.len() as u64 <= MAX_ASSET_BYTES && image
+}
+
+pub(super) fn native_file<'a>(
+    store: &Store,
+    doc: &str,
+    key: &'a str,
+    bytes: &[u8],
+) -> io::Result<(&'a str, &'a str, PathBuf)> {
+    let (page, file) = key
+        .split_once('/')
+        .filter(|(p, _)| uuid(p))
+        .ok_or_else(invalid)?;
+    let path = match file {
+        "ink" if framed(bytes) => store.page_path(doc, page),
+        _ if valid_image(file, bytes) => store.xochitl_dir.join(doc).join(key),
+        _ => return Err(invalid()),
+    };
+    Ok((page, file, path))
+}
+
 struct Change<'a> {
     key: &'a str,
     page: &'a str,
@@ -205,34 +236,12 @@ impl Notebook {
         let mut changes = Vec::new();
         let log = self.journal.lock().unwrap();
         for key in &delivery.keys {
-            let (page, file) = key
-                .split_once('/')
-                .filter(|(p, _)| uuid(p))
-                .ok_or_else(invalid)?;
             let prior = log.read(&delivery.parent, key)?.map(|b| sha256_hex(&b));
             let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
-            let path = if file == "ink" {
-                if prior.is_none() || !framed(&bytes) {
-                    return Err(invalid());
-                }
-                store.page_path(&self.document, page)
-            } else {
-                let image = if file.ends_with(".png") {
-                    bytes.len() > 45
-                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-                        && bytes[16..20] != [0; 4]
-                        && bytes[20..24] != [0; 4]
-                        && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
-                } else {
-                    bytes.len() > 16
-                        && bytes.starts_with(&[0xff, 0xd8, 0xff])
-                        && bytes.ends_with(&[0xff, 0xd9])
-                };
-                if !valid_asset_filename(file) || bytes.len() as u64 > MAX_ASSET_BYTES || !image {
-                    return Err(invalid());
-                }
-                store.xochitl_dir.join(&self.document).join(key)
-            };
+            let (page, file, path) = native_file(store, &self.document, key, &bytes)?;
+            if file == "ink" && prior.is_none() {
+                return Err(invalid());
+            }
             changes.push(Change {
                 key,
                 page,
