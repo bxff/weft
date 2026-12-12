@@ -6,7 +6,7 @@ import { ANCHOR_TEXT_END, crdtId, createRootText, END_MARKER, insertText, Pen, P
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { encodeOp, encodeSnapshot, idToOpRef } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { mergeNativeEdits } from '../../../packages/rm-format/src/native-page-merge'
+import { mergeNativeEdits, mergeNativePages } from '../../../packages/rm-format/src/native-page-merge'
 
 const tablet = '8b605240-a52d-4a72-bbd8-f6b5057e221c'
 const web = '908e2540-e957-43ac-8224-864268d80f0b'
@@ -84,19 +84,52 @@ test.each([false, true])('a browser edit keeps anchored tablet ink and text (fol
     const anchored = branchFrom(base, followUp)
     const browser = RmDocument.parse(base)
     draw(browser, 20, web)
-    const merged = mergeNativeEdits(base, browser.serialize(), anchored)
-    if (!merged.ok) throw Error(merged.reason)
-    const result = RmDocument.parse(merged.bytes)
-    const live = result.blocks.filter(b => b.type === 'sceneLineItem')
-    expect(live.map(block => block.line!.points[0]!.x).sort()).toEqual(followUp ? [10, 20, 30, 40] : [10, 20, 30])
-    const added = live.find(block => block.itemId.part2 === (followUp ? 111 : 108))!
-    expect(added.parentId).toEqual(nativeId(100))
-    expect(added.line!.timestamp).toEqual(lineTimestamp)
-    expect(result.blocks.find(block => block.type === 'treeNode' && block.anchorId)).toMatchObject({
-        anchorId: { timestamp: nativeId(followUp ? 109 : 106), value: ANCHOR_TEXT_END },
-        anchorOriginX: { timestamp: nativeId(followUp ? 110 : 107), value: -118.75 },
-    })
-    expect(writeBlocks([result.rootTextBlock!])).toEqual(writeBlocks([browser.rootTextBlock!]))
+    const ink = browser.serialize()
+    for (const [edit, head] of [[ink, anchored], [anchored, ink]] as const) {
+        const merged = mergeNativeEdits(base, edit, head)
+        if (!merged.ok) throw Error(merged.reason)
+        expect(mergeNativeEdits(base, edit, merged.bytes)).toEqual(merged)
+        const result = RmDocument.parse(merged.bytes)
+        const live = result.blocks.filter(b => b.type === 'sceneLineItem')
+        expect(live.map(block => block.line!.points[0]!.x).sort()).toEqual(followUp ? [10, 20, 30, 40] : [10, 20, 30])
+        const added = live.find(block => block.itemId.part2 === (followUp ? 111 : 108))!
+        expect(added.parentId).toEqual(nativeId(100))
+        expect(added.line!.timestamp).toEqual(lineTimestamp)
+        expect(result.blocks.find(block => block.type === 'treeNode' && block.anchorId)).toMatchObject({
+            anchorId: { timestamp: nativeId(followUp ? 109 : 106), value: ANCHOR_TEXT_END },
+            anchorOriginX: { timestamp: nativeId(followUp ? 110 : 107), value: -118.75 },
+        })
+        expect(writeBlocks([result.rootTextBlock!])).toEqual(writeBlocks([browser.rootTextBlock!]))
+    }
+})
+
+test('a new anchor must point into the text and belong to the stated layer', () => {
+    const base = seedNotebook().serialize()
+    const browser = RmDocument.parse(base)
+    draw(browser, 20, web)
+    const check = (native: RmDocument) => {
+        const bytes = native.serialize(), ink = browser.serialize()
+        expect(mergeNativeEdits(base, bytes, ink).ok).toBe(false)
+        expect(mergeNativeEdits(base, ink, bytes).ok).toBe(false)
+    }
+    const native = RmDocument.parse(branchFrom(base, false))
+    expect(mergeNativePages(base, native.serialize(), browser.serialize()).ok).toBe(false)
+    const anchor = native.blocks.find(b => b.type === 'treeNode' && b.anchorId)
+    const tree = native.blocks.find(b => b.type === 'sceneTree' && b.treeId.part2 === 100)
+    if (anchor?.type !== 'treeNode' || !anchor.anchorId || tree?.type !== 'sceneTree') throw Error('Missing anchor')
+    const valid = anchor.anchorId
+    anchor.anchorId = { ...valid, value: nativeId(555) }
+    check(native)
+    anchor.anchorId = valid
+    tree.parentId = sibling
+    check(native)
+    tree.parentId = layer
+    const link = native.blocks.find(b => b.type === 'sceneGroupItem' && b.itemId.part2 === 101)!
+    if (link.type !== 'sceneGroupItem') throw Error('Missing link')
+    link.leftId = nativeId(557)
+    check(native)
+    native.blocks.splice(native.blocks.indexOf(link), 1)
+    check(native)
 })
 
 test.each([false, true])('a stale browser erase follows verified native ink after anchoring (erase first: %s)', async (eraseFirst) => {

@@ -3,7 +3,10 @@ import {
     type ImageInfoEntry, type RmBlock, type RootTextBlock, type SceneImageInfoBlock,
     type SceneImageItemBlock, type SceneInfoBlock, type TextItem, type TreeNodeBlock,
 } from './blocks.js'
-import { type CrdtId, type LwwValue, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, RESERVED_CLOCK_FLOOR } from './crdt-id.js'
+import {
+    ANCHOR_TEXT_END, ANCHOR_TEXT_START, type CrdtId, type LwwValue, crdtId, crdtIdEquals,
+    crdtIdKey, isEndMarker, RESERVED_CLOCK_FLOOR,
+} from './crdt-id.js'
 import { toposortItems } from './crdt-sequence.js'
 import { ROOT_ID } from './scene-tree.js'
 import { expandItem } from './text-doc.js'
@@ -161,18 +164,27 @@ function mergeRegister<T extends LwwValue<unknown>>(
     return order(head.timestamp, local.timestamp) < 0 ? head : local
 }
 
+const anchorKeys = ['anchorId', 'anchorType', 'anchorOriginX', 'anchorThreshold'] as const
+const sameAnchor = (a: TreeNodeBlock, b: TreeNodeBlock) => anchorKeys.every(key => sameValue(a[key], b[key]))
+
 function mergeTreeNode(
     head: TreeNodeBlock, local: TreeNodeBlock, base: TreeNodeBlock | undefined, order: ReturnType<typeof clockOrder>,
+    exact: boolean,
 ): TreeNodeBlock {
     requireProof(sameValue(head.version, local.version) && sameValue(head.extraData, local.extraData),
         'Conflicting native layer record formats')
-    // Anchors are a compound coordinate system. Their fields must come from one branch.
-    const anchor = ({ anchorId, anchorType, anchorThreshold, anchorOriginX }: TreeNodeBlock) =>
-        ({ anchorId, anchorType, anchorThreshold, anchorOriginX })
-    requireProof(sameValue(anchor(head), anchor(local)) || (base && sameValue(anchor(base), anchor(local))),
-        'Native text anchor changed')
+    // The tablet can advance anchor clocks when adding ink without moving the group.
+    requireProof(sameAnchor(head, local) || (base && sameAnchor(base, local))
+        || (exact && anchorKeys.every(k => sameValue(head[k]?.value, local[k]?.value))), 'Native text anchor changed')
+    const anchor = <K extends typeof anchorKeys[number]>(key: K) => {
+        const a = head[key], b = local[key]
+        if (!exact || !a || !b) return a
+        return mergeRegister<NonNullable<TreeNodeBlock[K]>>(a, b, base?.[key] ?? null, order)
+    }
     return {
         ...head,
+        anchorId: anchor('anchorId'), anchorType: anchor('anchorType'),
+        anchorOriginX: anchor('anchorOriginX'), anchorThreshold: anchor('anchorThreshold'),
         label: mergeRegister(head.label, local.label, base?.label ?? null, order)!,
         visible: mergeRegister(head.visible, local.visible, base?.visible ?? null, order)!,
     }
@@ -434,7 +446,49 @@ function layerRecords(blocks: RmBlock[]) {
     return byNode(blocks.filter(block => block.type === 'treeNode'), block => block.nodeId)
 }
 
-function mergeStructure(base: RmBlock[], local: RmBlock[], head: RmBlock[], order: ReturnType<typeof clockOrder>) {
+// Validate both sides. Either writer can win the race to publish first.
+function verifyAnchors(
+    base: RmBlock[], previous: Map<string, SceneItem>, side: RmBlock[], items: Map<string, SceneItem>,
+    text: RootTextBlock | undefined,
+) {
+    const before = layerRecords(base)
+    const priorTrees = treeRecords(base)
+    const trees = treeRecords(side)
+    const links = byNode(side.filter(b => b.type === 'sceneGroupItem').filter(b => b.nodeId && !b.deletedLength),
+        b => b.nodeId!)
+    let chars: ReturnType<typeof textHistory> | undefined
+    const changed: TreeNodeBlock[] = []
+    for (const [key, nodes] of layerRecords(side)) {
+        const prior = before.get(key)?.[0]
+        const node = nodes[0]!
+        if (!prior?.anchorId && !nodes.some(n => n.anchorId)) continue
+        requireProof(nodes.length === 1 && (!prior || (before.get(key)?.length === 1
+            && equivalentBlocks(priorTrees.get(key) ?? [], trees.get(key) ?? []))), 'Ambiguous native text anchor')
+        const live = links.get(key)
+        const tree = trees.get(key)?.[0]
+        if (live) requireProof(tree && live.length === 1 && crdtIdEquals(live[0]!.parentId, tree.parentId),
+            'Native anchor parent changed')
+        if (prior && sameAnchor(prior, node)) continue
+        requireProof(text && trees.get(key)?.length === 1 && node.version.current === 2
+            && !node.extraData.length && node.anchorId && node.anchorType && node.anchorType.value <= 2
+            && node.anchorOriginX && Number.isFinite(node.anchorOriginX.value)
+            && node.anchorThreshold && Number.isFinite(node.anchorThreshold.value)
+            && anchorKeys.every(k => node[k]!.timestamp.part2 < RESERVED_CLOCK_FLOOR && (!prior
+                || (sameValue(node[k]!.value, prior[k]?.value) && node[k]!.timestamp.part2 >= prior[k]!.timestamp.part2))),
+            'Invalid native text anchor')
+        const target = node.anchorId.value
+        requireProof(crdtIdEquals(target, ANCHOR_TEXT_START) || crdtIdEquals(target, ANCHOR_TEXT_END)
+            || (chars ??= textHistory(text.textItems)).get(crdtIdKey(target))?.deleted === false,
+            'Missing native text anchor target')
+        changed.push(node)
+    }
+    const added = [...items.values()].filter(item => !previous.has(crdtIdKey(item.itemId)))
+    verifyScene(side, items, added, changed, [])
+}
+
+function mergeStructure(
+    base: RmBlock[], local: RmBlock[], head: RmBlock[], order: ReturnType<typeof clockOrder>, exact: boolean,
+) {
     const additions: RmBlock[] = []
     const replacements = new Map<RmBlock, RmBlock>()
     const baseTrees = treeRecords(base)
@@ -460,10 +514,11 @@ function mergeStructure(base: RmBlock[], local: RmBlock[], head: RmBlock[], orde
         const layer = incoming[0]!
         requireProof(layer.version.current <= 2 && layer.extraData.length === 0, 'Unsupported native layer update')
         if (!current[0]) {
-            requireProof(!before[0] && !layer.anchorId, 'Native layer has no provable ancestry')
+            requireProof(!before[0] && (!layer.anchorId || (exact && !headTrees.has(key) && !baseTrees.has(key))),
+                'Native layer has no provable ancestry')
             additions.push(layer)
         } else {
-            replacements.set(current[0], mergeTreeNode(current[0], layer, before[0], order))
+            replacements.set(current[0], mergeTreeNode(current[0], layer, before[0], order, exact))
         }
     }
 
@@ -880,11 +935,16 @@ function mergeScenes(
         const draftText = singleton(tablet, 'rootText')
         if (exact && oldText) requireProof(draftText, 'Missing native root text')
         const mergedText = mergeRootText(oldText, draftText, headText, order)
-        const { replacements, additions: structure } = mergeStructure(previous, tablet, head, order)
-        if (headText && mergedText) replacements.set(headText, mergedText)
         const previousItems = sceneItems(previous)
         const headItems = sceneItems(head)
         const draftItems = sceneItems(tablet)
+        if (exact && [previous, tablet, head].some(page => page.some(b => b.type === 'treeNode' && b.anchorId))) {
+            const text = equalBlock(oldText, draftText) && equalBlock(oldText, headText) ? oldText : undefined
+            verifyAnchors(previous, previousItems, tablet, draftItems, text)
+            verifyAnchors(previous, previousItems, head, headItems, text)
+        }
+        const { replacements, additions: structure } = mergeStructure(previous, tablet, head, order, exact)
+        if (headText && mergedText) replacements.set(headText, mergedText)
         const { items, additions } = mergeSceneItems(previousItems, draftItems, headItems, exact ? tablet : undefined)
         const touchedLayers = keepEditedLayers(previousItems, draftItems, headItems, items, previous, tablet, head)
         const imageRegistry = mergeImageRegistry(previous, tablet, head, additions, verifiedImageAssets)
