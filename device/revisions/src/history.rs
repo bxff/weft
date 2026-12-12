@@ -448,6 +448,8 @@ impl History {
             }
             let explicit = files.keys().any(|k| page(k) == group);
             let mut resolved = explicit;
+            // A validated rename or move is independent of the page list.
+            let mut catalogue_only = group.is_empty();
             // Keys sort ink before overlay. An overlay resolution is valid
             // only alongside a three-way merge of that same page's ink.
             let mut can_resolve = false;
@@ -456,6 +458,10 @@ impl History {
                 let prior = self.version(&base, key);
                 let local = self.version(parent, key);
                 let incoming = self.version(source, key);
+                if prior != local || prior != incoming {
+                    catalogue_only &= matches!(key.as_str(), "metadata" | "content")
+                        && (prior == local || prior == incoming);
+                }
                 edited |= prior != local;
                 drafted |= prior != incoming;
                 different |= local != incoming;
@@ -508,7 +514,11 @@ impl History {
             if resolved && !drafted || check && explicit && !edited && !restored.contains(group) {
                 return Err(INVALID);
             }
-            if drafted && different && !resolved && (edited || restored.contains(group)) {
+            if drafted
+                && different
+                && !resolved
+                && ((edited && !catalogue_only) || restored.contains(group))
+            {
                 return Err("Overlapping edits");
             }
         }
@@ -711,14 +721,14 @@ impl History {
     }
 
     /// A catalogue can retire a page without deleting its native file.
-    /// Return the revision to read when a merge needs its catalogue.
-    /// Unrelated edits need no file reads.
+    /// Request the catalogue and, for a concurrent move, the base and
+    /// metadata revision. Unrelated edits need no file reads.
     pub fn check_pages(
         &self,
         parent: &str,
         source: &str,
         content: Option<Vec<u8>>,
-    ) -> Result<Option<String>, &'static str> {
+    ) -> Result<Vec<String>, &'static str> {
         if !self.on_branch(&self.live, parent) {
             return Err(STALE);
         }
@@ -726,7 +736,7 @@ impl History {
         let local = self.version(parent, "content");
         let incoming = self.version(source, "content");
         if local == incoming {
-            return Ok(None);
+            return Ok(vec![]);
         }
         let prior = self.version(&base, "content");
         let (catalogue, edits) = if local == prior {
@@ -752,11 +762,17 @@ impl History {
                 required.insert(page(key).to_owned());
             }
         }
-        if required.is_empty() {
-            return Ok(None);
-        }
         let Some(bytes) = content else {
-            return Ok(Some(catalogue.to_owned()));
+            if self.version(edits, "metadata") != self.version(&base, "metadata")
+                && self.version(catalogue, "metadata") == self.version(&base, "metadata")
+            {
+                return Ok(vec![catalogue.to_owned(), base, edits.to_owned()]);
+            }
+            return Ok(if required.is_empty() {
+                vec![]
+            } else {
+                vec![catalogue.to_owned()]
+            });
         };
         if hash(Some(&bytes)) != self.version(catalogue, "content") {
             return Err(INVALID);
@@ -767,7 +783,7 @@ impl History {
         if !required.is_empty() {
             return Err("Concurrent page retirement");
         }
-        Ok(None)
+        Ok(vec![])
     }
 
     /// Files that need three-way reconciliation on the client.

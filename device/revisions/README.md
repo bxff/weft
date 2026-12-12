@@ -2,6 +2,8 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
+Update the companion, browser client and any scripts together. Earlier preview builds can stop reading history after a rename or move syncs alongside a change to the page list.
+
 ## Try it locally
 
 From the repository root, with Bun and Rust installed, run the integration test. It starts a local relay and two companion profiles, edits a copy of a notebook and checks the files after a restart. No tablet is required.

@@ -383,6 +383,19 @@ fn update(base: &Value, after: &Value) -> Option<(u64, u64)> {
     (value == *after).then_some((new, modified))
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn independent_move(
+    prior: &[u8],
+    next: &[u8],
+    old: &[u8],
+    pages: &[u8],
+) -> Result<(), &'static str> {
+    if metadata_parent(prior, next).is_none() || check_catalogue(old, pages).is_none() {
+        return Err("Overlapping edits");
+    }
+    Ok(())
+}
+
 pub fn metadata_parent(prior: &[u8], next: &[u8]) -> Option<String> {
     let after = serde_json::from_slice(next).ok()?;
     update(&serde_json::from_slice(prior).ok()?, &after)?;

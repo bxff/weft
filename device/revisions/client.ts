@@ -9,7 +9,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -322,10 +322,16 @@ export class Notebook {
     }
 
     private async checkPages(parent: string, source: string) {
-        const catalogue = this.index.check_pages(parent, source)
+        const [catalogue, base, after] = this.index.check_pages(parent, source)
         if (!catalogue) return
-        const bytes = await this.read(catalogue, 'content')
-        if (!bytes) throw Error('Missing notebook catalogue')
+        const read = async (id: string, key: string) => {
+            const bytes = await this.read(id, key)
+            if (!bytes) throw 'Overlapping edits'
+            return bytes
+        }
+        const bytes = await read(catalogue, 'content')
+        if (base && after) independent_move(await read(base, 'metadata'), await read(after, 'metadata'),
+            await read(base, 'content'), bytes)
         this.index.check_pages(parent, source, bytes)
     }
 
@@ -476,7 +482,7 @@ export class Notebook {
                     await this.send(Vault.id(sealed), sealed)
                     break
                 } catch (error) {
-                    if (error === 'Concurrent page retirement') {
+                    if (error === 'Concurrent page retirement' || error === 'Overlapping edits') {
                         held.push(source)
                         break
                     }

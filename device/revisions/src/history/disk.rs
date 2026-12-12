@@ -282,11 +282,23 @@ impl Journal {
                 .check_pages(parent, source, bytes)
                 .map_err(io::Error::other)
         };
-        if let Some(id) = check(None)? {
-            let bytes = self
-                .read(&id, "content")?
-                .ok_or_else(|| io::Error::other(INVALID))?;
-            check(Some(bytes))?;
+        let read = |id, key| {
+            self.read(id, key)?
+                .ok_or_else(|| io::Error::other("Overlapping edits"))
+        };
+        let inputs = check(None)?;
+        if let Some(id) = inputs.first() {
+            let pages = read(id, "content")?;
+            if let [_, base, after] = inputs.as_slice() {
+                crate::catalogue::independent_move(
+                    &read(base, "metadata")?,
+                    &read(after, "metadata")?,
+                    &read(base, "content")?,
+                    &pages,
+                )
+                .map_err(io::Error::other)?;
+            }
+            check(Some(pages))?;
         }
         Ok(())
     }

@@ -592,12 +592,16 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.saveOrder(reordered, [second, page])).toBe(reordered)
             expect(await web.syncEditor()).toEqual([])
             writeFileSync(join(folder, second + '.rm'), drawn)
+            const title = encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(merged)),
+                visibleName: 'Notes from the field', version: 4, lastModified: '6' }))
+            writeFileSync(meta, title)
             child = start(retry)
             await wait(() => puts.length >= 27)
             await web.pull()
             const current = web.head(library)!
             expect(await web.pages(before)).toEqual([page, second])
             expect(await web.pages(current)).toEqual([second, page])
+            expect(await web.read(current, 'metadata')).toEqual(title)
             expect(await web.read(current, second + '/ink')).toEqual(drawn)
             expect(await Bun.file(join(retry, document + '.content')).bytes()).toEqual(await web.read(reordered, 'content'))
             child.kill()
