@@ -2850,11 +2850,8 @@ export class CloudStore {
       if (!this.isOpModePage(user, doc, page)) {
         throw new NativeBranchConflict("native-base-unproven");
       }
-      const prior = this.db.query<
-        { op_seq: number; snapshot_seq: number; merged: number }, [string, string, string, string, string]
-      >(`SELECT op_seq, snapshot_seq, merged FROM page_native_branch_receipts
-          WHERE user_id=? AND doc=? AND page=? AND capture_id=? AND request_hash=?`)
-        .get(user, doc, page, captureId, branchSha256);
+      const prior = this.nativeReceipt(user, doc, page, captureId, branchSha256,
+        proof.authority ? "native-base-unproven" : "native-authority-required");
       if (!prior && !proof.authority) {
         throw new NativeBranchConflict("native-authority-required");
       }
@@ -2918,19 +2915,10 @@ export class CloudStore {
         }
       }
       if (changed) this.recordOpChange(user, doc, page, originClient);
-      const opSeq = this.latestOpSeq(user, doc, page);
-      const snapshotSeq = this.latestSnapshotSeq(user, doc, page);
       const merged = Buffer.compare(current.bytes, base) !== 0;
-      this.db.run(`
-        INSERT INTO page_native_branch_receipts
-         (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `, [user, doc, page, captureId, branchSha256, opSeq, snapshotSeq, merged ? 1 : 0]);
+      const revision = this.recordNativeReceipt(user, doc, page, captureId, branchSha256, merged);
       checkStorage(usage, this.usageBytes(user, "created"));
-      return {
-        kind: "accepted", revision: opMarker(opSeq, snapshotSeq),
-        changed, merged, branchSha256,
-      };
+      return { kind: "accepted", revision, changed, merged, branchSha256 };
     });
   }
 
@@ -3078,22 +3066,29 @@ export class CloudStore {
     return sharedTablet ? withFullDurability(this.db, publish, "at-least-FULL") : publish();
   }
 
-  private nativeReceipt(user: string, doc: string, page: string, key: string, requestHash: string) {
-    const receipt = this.db.query<{ request_hash: string }, [string, string, string, string]>(
-      "SELECT request_hash FROM page_native_branch_receipts WHERE user_id=? AND doc=? AND page=? AND capture_id=?",
-    ).get(user, doc, page, key);
-    if (receipt && receipt.request_hash !== requestHash) throw new SharedTabletInkConflict();
-    return Boolean(receipt);
+  private nativeReceipt(
+    user: string, doc: string, page: string, key: string, requestHash: string, mismatch?: NativeBranchConflict["reason"],
+  ) {
+    const receipt = this.db.query<
+      { request_hash: string; op_seq: number; snapshot_seq: number; merged: number }, string[]
+    >(`SELECT request_hash, op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+       WHERE user_id=? AND doc=? AND page=? AND capture_id=?`).get(user, doc, page, key);
+    if (receipt && receipt.request_hash !== requestHash) {
+      throw mismatch ? new NativeBranchConflict(mismatch) : new SharedTabletInkConflict();
+    }
+    return receipt;
   }
 
   private recordNativeReceipt(
     user: string, doc: string, page: string, key: string, requestHash: string, merged: boolean,
   ) {
     this.requireDatabaseHeadroom(key.length + requestHash.length + user.length + doc.length + page.length);
+    const op = this.latestOpSeq(user, doc, page);
+    const snapshot = this.latestSnapshotSeq(user, doc, page);
     this.db.run(`INSERT INTO page_native_branch_receipts
       (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
-      [user, doc, page, key, requestHash, this.latestOpSeq(user, doc, page), this.latestSnapshotSeq(user, doc, page),
-        merged ? 1 : 0]);
+      [user, doc, page, key, requestHash, op, snapshot, merged ? 1 : 0]);
+    return opMarker(op, snapshot);
   }
 
   /** A stock checkpoint identifies what was installed, not what the remote author saw. */
