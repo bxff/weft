@@ -2988,9 +2988,7 @@ export class CloudStore {
    * publish a full snapshot (rm + current overlay) so peers re-bootstrap rather
    * than silently lose it. Returns the new op-head revision marker.
    *
-   * `baseRevision` (the daemon's x-base-revision) scopes deletion detection
-   * to the causal base when it can be reconstructed — see reconstructAtMarker
-   * and deviceRemovedTombstones for the exact-vs-heuristic split.
+   * Reconstruct the tablet's starting revision before inferring an undo.
    * Shared devices must provide that exact base and, before the first
    * requested change to a legacy page, keep it as the common snapshot.
    */
@@ -3294,29 +3292,8 @@ export class CloudStore {
     if (unmatchedErases.length && hasLiveUnmatchedInk(nextDoc, unmatchedErases)) throw new SharedTabletInkConflict();
     const { ops: rawOps, complete } = diffDocuments(headDoc, nextDoc);
     const { ops, rejectedAdd } = gateTabletInkByBase(rawOps, causalBase);
-    // diffToOps can't represent a device UNDO (xochitl removes the block
-    // outright, not as a tombstone), so a stroke deleted on the tablet lived
-    // on in the cloud forever and the two NEVER converged (weft-cal23 ghost
-    // 4:529). Emit explicit tombstones for cloud-live strokes the tablet has
-    // seen-and-removed so the deletion propagates as a real op.
-    //
-    // An EMPTY baseRevision makes no causal claim at all (fresh pairing, a
-    // reset cloud-state.json, a re-pair): absence then means "never had it",
-    // never "deleted it" — running the vector heuristic here false-deleted
-    // web ink LIBRARY-WIDE after one state reset (attack panel H2). No base,
-    // no absence-deletions; explicit eraser tombstones still flow above.
-    //
-    // A present-but-UNRECONSTRUCTABLE base (its replay range truncated by
-    // retention) gets the same refusal, not the version-vector guess: the
-    // vector heuristic could tombstone a stroke a web revert restored or a
-    // late op re-introduced (attack panel H3/H4 — the last false-deletion
-    // window). Deletions must come from EXACT provenance or not at all;
-    // the cost is only that a beyond-retention device's absence-deletions
-    // don't auto-propagate (its explicit eraser tombstones still do).
-    // Moot today (RETENTION_KEEP_ALL); load-bearing the day truncation is
-    // enabled. If that day comes, add device-base PINNING (clamp the floor
-    // to the oldest base a live device token still holds) so real undo
-    // propagation survives.
+    // A fresh pairing or a pruned base leaves no proof of an undo.
+    // Explicit eraser operations still apply through the diff above.
     const removals = causalBase
       ? deviceRemovedTombstones(prev, bytes, causalBase)
       : [];
