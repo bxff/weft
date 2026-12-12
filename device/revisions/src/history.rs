@@ -342,6 +342,7 @@ struct Packet {
     changes: Changes,
 }
 
+#[derive(PartialEq, Eq)]
 struct File {
     value: Option<Fingerprint>,
     from_source: bool,

@@ -20,13 +20,7 @@ impl Journal {
         files: impl IntoIterator<Item = io::Result<(String, Vec<u8>)>>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        if self.uncertain
-            || self.history.parts.contains_key(branch)
-            || !identifier(branch, 32)
-            || !matches!(self.root.join(".pending-delivery").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-        {
-            return Err(io::Error::other(STALE));
-        }
+        self.ready(branch)?;
         let start = self.ids().len();
         let base = self.history.head(branch).unwrap_or_else(|| ROOT.into());
         let result = self.stage(branch, &base, files, verify);
@@ -40,6 +34,103 @@ impl Journal {
             }
         }
         result
+    }
+
+    fn ready(&self, branch: &str) -> io::Result<()> {
+        if self.uncertain
+            || self.history.parts.contains_key(branch)
+            || !identifier(branch, 32)
+            || !matches!(self.root.join(".pending-delivery").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(io::Error::other(STALE));
+        }
+        Ok(())
+    }
+
+    // A pending tablet writer starts with an empty replica fork. Before
+    // registration there are no other devices to deliver into this copy.
+    fn local_saves(&self, writer: &str, pin: &str) -> io::Result<Vec<(&str, &Files)>> {
+        let stale = || io::Error::other(STALE);
+        let tip = self.history.tip(writer).ok_or_else(stale)?;
+        let mut saves = Vec::new();
+        for (id, entry) in self.history.path(tip) {
+            let h = &entry.header;
+            if h.branch != writer {
+                return Err(stale());
+            }
+            match h.action {
+                Action::Replica if entry.files.is_empty() && h.parent == pin => {
+                    saves.reverse();
+                    return Ok(saves);
+                }
+                Action::Edit if entry.files.values().all(|f| f.value.is_some()) => {
+                    saves.push((id, &entry.files))
+                }
+                Action::Adopt if entry.files.is_empty() => (),
+                _ => return Err(stale()),
+            }
+        }
+        Err(stale())
+    }
+
+    /// Two offline tablets can register the same initial files under
+    /// different keys. Replay the losing writer at that exact snapshot.
+    /// Check an interrupted import save by save before resuming it.
+    pub fn enroll_from(
+        &mut self,
+        writer: &str,
+        pin: &str,
+        prior: &Self,
+        old: &str,
+    ) -> io::Result<()> {
+        self.ready(writer)?;
+        prior.ready(old)?;
+        let stale = || io::Error::other(STALE);
+        let h = &prior.history;
+        let (first, initial) = h
+            .path(h.tip(&h.live).ok_or_else(stale)?)
+            .find(|(_, e)| {
+                e.header.action != Action::Merge || e.files.values().any(|f| !f.from_source)
+            })
+            .ok_or_else(stale)?;
+        if h.heads.len() != 2
+            || !h.parts.is_empty()
+            || initial.parent.is_some()
+            || initial.header.action != Action::Edit
+            || !self.history.live_contains(&self.history.live, pin)
+        {
+            return Err(stale());
+        }
+        let source = prior.local_saves(old, first)?;
+        let read = |id, key: &str| prior.read_entry(id, key)?.ok_or_else(stale);
+        // Compare physical keys as well as logical names. A large PDF can
+        // begin with exactly the bytes of a smaller one.
+        let target = self.history.latest_since(pin, ROOT);
+        if initial.files.len() != target.len()
+            || !["document", "metadata", "content"]
+                .iter()
+                .all(|k| target.contains_key(k))
+        {
+            return Err(stale());
+        }
+        for (key, file) in &initial.files {
+            if file.value.is_none()
+                || target.get(key.as_str()).and_then(|f| f.value) != file.value
+                || !self.verify_entry(pin, key, &read(first, key)?)?
+            {
+                return Err(stale());
+            }
+        }
+        self.fork_writer(writer, Some(pin))?;
+        let saved = self.local_saves(writer, pin)?;
+        if saved.len() > source.len() || saved.iter().zip(&source).any(|(a, b)| a.1 != b.1) {
+            return Err(stale());
+        }
+        for (id, files) in source.into_iter().skip(saved.len()) {
+            let inputs = files.keys().map(|key| Ok((key.clone(), read(id, key)?)));
+            self.capture(writer, inputs, || Ok(()))?;
+        }
+        Ok(())
     }
 
     fn stage(
@@ -270,4 +361,62 @@ fn only_a_complete_capture_advances_the_notebook() {
     fs::remove_file(&log.batches[&0]).unwrap();
     drop(log);
     assert!(fresh(dir.path()).is_err());
+}
+
+#[test]
+fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
+    let home = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let live = "03".repeat(16);
+    let writer = "04".repeat(16);
+    let old = "05".repeat(16);
+    let seed = |folder: &Path, key| {
+        let mut log = Journal::open(folder, Vault::new(&[key; 16], &[key; 32]).unwrap()).unwrap();
+        log.capture(
+            &live,
+            ["document", "metadata", "content", "p/ink"].map(|k| Ok((k.into(), vec![1]))),
+            || Ok(()),
+        )
+        .unwrap();
+        log
+    };
+    let mut a = seed(home.path(), 1);
+    let mut b = seed(remote.path(), 2);
+    let first = b.history.head(&live).unwrap();
+    let draw = |log: &mut Journal, branch: &str, x| {
+        log.capture(
+            branch,
+            [Ok(("p/ink".into(), vec![x; BATCH * 2]))],
+            || Ok(()),
+        )
+        .unwrap()
+    };
+    draw(&mut b, &live, 8);
+    a.fork_writer(&old, None).unwrap();
+    draw(&mut a, &old, 5);
+    let newer = b.history.head(&live).unwrap();
+    assert!(b.enroll_from(&writer, &newer, &a, &old).is_err());
+    assert!(b.enroll_from(&writer, &first, &a, &writer).is_err());
+    assert!(b.history.head(&writer).is_none());
+    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    let imported = b.history.head(&writer).unwrap();
+    drop(b);
+    draw(&mut a, &old, 6);
+    let mut b = Journal::open(remote.path(), Vault::new(&[2; 16], &[2; 32]).unwrap()).unwrap();
+    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    let last = b.history.head(&writer).unwrap();
+    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    assert_eq!(
+        b.history
+            .revisions_since(&last, Some(imported.clone()))
+            .unwrap(),
+        std::slice::from_ref(&last)
+    );
+    assert_eq!(b.history.head(&writer).unwrap(), last);
+    for (id, x) in [(imported, 5), (last, 6), (newer, 8)] {
+        assert_eq!(b.read(&id, "p/ink").unwrap().unwrap(), vec![x; BATCH * 2]);
+    }
+    draw(&mut b, &writer, 7);
+    draw(&mut a, &old, 9);
+    assert!(b.enroll_from(&writer, &first, &a, &old).is_err());
 }
