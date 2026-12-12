@@ -297,10 +297,18 @@ test.describe('high-density notebook camera', () => {
         }, {z, held})
         await setView(2, false)
         const clip = { x:745, y:376, width:110, height:148 }
-        const atScale = (z: number) => expect.poll(() => page.evaluate(() => {
-            const current = document.querySelector<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]')
-            return current?.dataset.camera ? JSON.parse(current.dataset.camera).scale : NaN
-        })).toBeCloseTo(z * RM_SCALE * 3, 8)
+        const atScale = async (z: number) => {
+            const scale = z * RM_SCALE * 3
+            // Observe the published surface on each frame, including after context loss.
+            await page.waitForFunction(expected => {
+                const canvas = document.querySelector<HTMLCanvasElement>('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]')
+                return canvas?.checkVisibility({ visibilityProperty: true }) &&
+                    Math.abs(JSON.parse(canvas.dataset.camera!).scale - expected) < 5e-9
+            }, scale, { timeout: 5000 }).catch(async error => {
+                const camera = await detail.getAttribute('data-camera', { timeout: 1000 }).catch(() => null)
+                throw new Error(`Zoom ${z} expected scale ${scale}, last published camera ${camera}`, { cause: error })
+            })
+        }
         await atScale(2)
         // Start well below the target and reverse without lifting the fingers.
         // Each publication must contain the pixels generated for that camera.
