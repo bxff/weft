@@ -1069,14 +1069,25 @@ test('one library key follows new books and their independent saves', async () =
         const live = join(root, 'native'), config = join(root, 'profile')
         mkdirSync(live)
         writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
-        const child = Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        const start = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
             '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+        let child = start()
         try {
             const published = join(live, document + '.metadata')
             for (let i = 0; i < 120 && !await Bun.file(published).exists(); i++) await Bun.sleep(40)
             expect((await Bun.file(published).json()).parent).toBe(folder)
             expect(await Bun.file(join(live, folder + '.metadata')).json()).toMatchObject({ visibleName: 'Design' })
-            expect(await Bun.file(join(live, document, page + '.rm')).bytes()).toEqual(drawn)
+            const pageFile = join(live, document, page + '.rm')
+            expect(await Bun.file(pageFile).bytes()).toEqual(drawn)
+
+            // Another tablet already has the exact page from registration.
+            child.kill()
+            await child.exited
+            writeFileSync(pageFile, blank!)
+            writeFileSync(config, JSON.stringify(stale.tabletProfile(device)))
+            child = start()
+            for (let i = 0; i < 120 && Bun.deepEquals(await Bun.file(pageFile).bytes(), blank); i++) await Bun.sleep(40)
+            expect(await Bun.file(pageFile).bytes()).toEqual(drawn)
 
             const added = crypto.randomUUID()
             mkdirSync(join(live, added))

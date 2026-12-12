@@ -219,7 +219,6 @@ impl Notebook {
         writer: Option<&str>,
         wake: &tokio::sync::Notify,
     ) -> io::Result<()> {
-        let root = &state.store.xochitl_dir;
         if let Some(branch) = writer {
             let pending = self.journal.lock().unwrap().delivery(branch, true)?;
             if let Some(delivery) = pending {
@@ -231,7 +230,7 @@ impl Notebook {
         // Network backoff never consumes one of these slots.
         static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let slot = SCANS.acquire().await.unwrap();
-        if tokio::task::block_in_place(|| self.capture(root, writer, None))? {
+        if tokio::task::block_in_place(|| self.capture(&state.store, writer, None))? {
             wake.notify_one();
         }
         drop(slot);
@@ -475,7 +474,11 @@ impl Notebook {
                     return Err(invalid());
                 }
                 if let Some((path, stamp)) = current.filter(|_| current != self.stamps.get(key)) {
-                    verify_capture(&log, &delivery.parent, capture_file(key, path, stamp)?)?;
+                    verify_capture(
+                        &log,
+                        vec![&delivery.parent],
+                        capture_file(key, path, stamp)?,
+                    )?;
                 }
             }
         }

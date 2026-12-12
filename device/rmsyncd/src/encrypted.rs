@@ -68,6 +68,11 @@ pub struct EnrollmentSet {
     sync: Option<relay::Connection>,
 }
 
+struct Pins {
+    selected: String,
+    first: Option<String>,
+}
+
 struct Notebook {
     document: String,
     library: String,
@@ -318,20 +323,27 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
     Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
 }
 
-fn verify_capture(
+// Keep one set of candidates across the complete capture. A tablet with
+// yesterday's ink and today's metadata may match neither revision.
+fn verify_capture<'a>(
     log: &Journal,
-    pin: &str,
+    mut pins: Vec<&'a str>,
     inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
-) -> io::Result<()> {
+) -> io::Result<&'a str> {
     for item in inputs {
         let (key, bytes) = item?;
-        if !log.verify_entry(pin, &key, &bytes)? {
-            return Err(io::Error::other(
-                "Tablet differs from the recovery revision",
-            ));
+        for i in (0..pins.len()).rev() {
+            if !log.verify_entry(pins[i], &key, &bytes)? {
+                pins.remove(i);
+            }
+        }
+        if pins.is_empty() {
+            break;
         }
     }
-    Ok(())
+    pins.into_iter()
+        .next()
+        .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))
 }
 
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
@@ -429,12 +441,18 @@ impl Notebook {
                 relay.bootstrap(&self.journal, &pin).await?;
             }
             tokio::task::block_in_place(|| {
-                if self.kind.is_some() {
-                    pin = self.restore_pin(root, &pin, &relay.writer)?;
+                let mut pins = if self.kind.is_some() {
+                    self.restore_pins(root, &pin, &relay.writer)?
+                } else {
+                    Pins {
+                        selected: pin.clone(),
+                        first: None,
+                    }
+                };
+                if !self.restore_missing(&state.store, &pins.selected, &relay.writer)? {
+                    self.capture(&state.store, Some(&relay.writer), Some(&mut pins))?;
                 }
-                if !self.restore_missing(&state.store, &pin, &relay.writer)? {
-                    self.capture(root, Some(&relay.writer), Some(&pin))?;
-                }
+                pin = pins.selected;
                 Ok::<_, io::Error>(())
             })?;
             // Reload may need to retry after we have already forked.
@@ -445,10 +463,12 @@ impl Notebook {
 
     fn capture(
         &mut self,
-        root: &Path,
+        store: &crate::store::Store,
         writer: Option<&str>,
-        join: Option<&str>,
+        join: Option<&mut Pins>,
     ) -> io::Result<bool> {
+        let root = &store.xochitl_dir;
+        let enrolling = join.is_some();
         let files = inventory(root, &self.document)?;
         if files == self.stamps {
             return Ok(false);
@@ -482,25 +502,33 @@ impl Notebook {
                         delivery::checked_item(&key, &bytes)?;
                     } else if key == "metadata" {
                         let meta = serde_json::from_slice(&bytes)?;
-                        weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                        let parent = weft_revisions::catalogue::document_parent(&meta)
+                            .ok_or_else(invalid)?;
+                        if enrolling && !store.can_apply_parent(&self.document, parent) {
+                            return Err(invalid());
+                        }
                     }
                 }
                 Ok((key, bytes))
             });
-        if let Some(pin) = join {
-            if !journal.history().live_contains(&self.library, pin)
-                || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
-                || native_keys(&journal, pin, journal.keys(pin))?
-                    != files
-                        .keys()
-                        .map(String::as_str)
-                        .chain(["document"])
-                        .collect()
-            {
-                return Err(invalid());
+        let pin = if let Some(candidates) = join {
+            let keys = files
+                .keys()
+                .map(String::as_str)
+                .chain(["document"])
+                .collect();
+            let mut pins = Vec::new();
+            for pin in std::iter::once(&candidates.selected).chain(&candidates.first) {
+                if journal.history().live_contains(&self.library, pin)
+                    && journal.read(pin, "document")?.as_deref() == Some(self.document.as_bytes())
+                    && native_keys(&journal, pin, journal.keys(pin))? == keys
+                {
+                    pins.push(pin.as_str());
+                }
             }
-            verify_capture(&journal, pin, inputs)?;
+            candidates.selected = verify_capture(&journal, pins, inputs)?.to_owned();
             verify()?;
+            Some(candidates.selected.as_str())
         } else {
             let branch = writer
                 .filter(|w| journal.history().head(w).is_some())
@@ -511,9 +539,10 @@ impl Notebook {
                 .is_none()
                 .then(|| Ok(("document".into(), self.document.as_bytes().to_vec())));
             journal.capture(branch, first.into_iter().chain(inputs), verify)?;
-        }
+            None
+        };
         if let Some(writer) = writer {
-            journal.fork_writer(writer, join)?;
+            journal.fork_writer(writer, pin)?;
         }
         let captured = journal.ids().len() != start;
         self.stamps = files;

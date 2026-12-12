@@ -61,17 +61,18 @@ fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
 impl Notebook {
     // Directory keys pin membership. A fresh install starts at the latest
     // confirmed save. An interrupted install must finish that exact version.
-    pub(super) fn restore_pin(
+    pub(super) fn restore_pins(
         &self,
         root: &Path,
         registered: &str,
         writer: &str,
-    ) -> io::Result<String> {
+    ) -> io::Result<Pins> {
         let log = self.journal.lock().unwrap();
         let h = log.history();
         let folder = root.join(&self.document);
         let marker = format!(".weft-enroll-{writer}");
-        let tip = if absent(&folder.join(&marker))? {
+        let fresh = absent(&folder.join(&marker))?;
+        let tip = if fresh {
             if let Some(indexed) = &self.indexed {
                 if indexed
                     .lock()
@@ -92,7 +93,11 @@ impl Notebook {
             return Err(invalid());
         }
         verify_member(&log, registered, &self.document, self.kind.as_deref())?;
-        Ok(tip)
+        let first = (fresh && tip != registered).then(|| registered.to_owned());
+        Ok(Pins {
+            selected: tip,
+            first,
+        })
     }
 
     pub(super) fn staged_metadata(&self, writer: &str) -> String {
@@ -220,7 +225,7 @@ impl Notebook {
             if path != &target {
                 return Err(invalid());
             }
-            verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
+            verify_capture(&log, vec![pin], capture_file(key, path, stamp)?)?;
         }
         log.fork_writer(writer, Some(pin))?;
         owned(&folder, &marker, pin)?;
