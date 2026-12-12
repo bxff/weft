@@ -231,6 +231,20 @@ impl Relay {
             if !h.needs_merge(&source).map_err(io::Error::other)? {
                 return Ok(());
             }
+            let base = h.merge_base(&source).map_err(io::Error::other)?;
+            for (catalogue, edits) in [(&parent, &source), (&source, &parent)] {
+                let required = h
+                    .required_pages(&base, catalogue, edits)
+                    .map_err(io::Error::other)?;
+                if !required.is_empty() {
+                    let bytes = log.read(catalogue, "content")?.ok_or_else(invalid)?;
+                    let pages = weft_revisions::catalogue::notebook_pages(&bytes)
+                        .map_err(io::Error::other)?;
+                    if !required.iter().all(|page| pages.contains(page)) {
+                        return Err(io::Error::other("Concurrent page retirement"));
+                    }
+                }
+            }
             let bytes = h
                 .prepare(
                     self.live.clone(),

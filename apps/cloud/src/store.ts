@@ -5,7 +5,6 @@
 
 import { EncryptedRevisions, REVISION_OVERHEAD } from "./encrypted-revisions";
 import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
-import { editPageText, pageText, PageTextError, parseTextPage } from "./page-text";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { canRestorePdfPages, retentionCatalogue, retentionProof, RETENTION_WINDOW_MS, type RetentionDocument, type RetentionSyncProof } from "./retention-proof";
 import { SourceProofBusy, sourceStamp, sourceStampsMatch, verifySourcePressure,
@@ -47,6 +46,7 @@ import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTe
 import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
 import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
+  editPageText, pageText, PageTextError, parseTextPage,
   reconstructRm,
   reconstructInkState,
   isExplicitInkRef,
@@ -4142,7 +4142,9 @@ export class CloudStore {
       const base = this.nativeCausalBase(user, doc, page, { bytes: current.rm, revision: marker }, baseMarker, false);
       if (!base || sha256hex(base) !== digest) throw new PageTextError(409, "Base revision unavailable. Read the page again.");
       const next = parseTextPage(current.rm);
+      // HTTP writes allocate from the current page clock under the writer lock.
       const changed = editPageText(base === current.rm ? next : parseTextPage(base), next, draft,
+        "c10d0000-0000-4000-a000-000000000003",
         this.checkpointTextLineage(user, doc, page, baseMarker), current.metadata.textLineage);
       let seq = this.latestSnapshotSeq(user, doc, page);
       let rm = current.rm;

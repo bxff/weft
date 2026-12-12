@@ -1,5 +1,7 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
+import { bytesToUuidLE } from '../../packages/rm-format/src/blocks'
+import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import init, { Action, Changes, History, Vault, notebook_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
@@ -53,6 +55,7 @@ class NativeConflict extends Error {}
 
 export class Notebook {
     private readonly history: History
+    private readonly library: string
     private readonly url: string
     private readonly prefix: string
     private cursor: Uint8Array | null = null
@@ -69,6 +72,7 @@ export class Notebook {
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         const { relay, library, key } = credential
         validateKey(credential)
+        this.library = library
         this.url = origin(relay) + '/api/encrypted/' + library
         this.prefix = this.url + '/'
         this.history = new History(new Vault(bytes(library), bytes(key)))
@@ -209,7 +213,7 @@ export class Notebook {
 
     // All tabs compete for one durable editor pointer. The first successful
     // save chooses the writer ID, which is authenticated inside that packet.
-    editorTip(live: string) {
+    editorTip(live = this.library) {
         const head = this.head(live)
         if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
         return this.head(this.editorId) ?? head
@@ -220,7 +224,7 @@ export class Notebook {
         return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, '')
     }
 
-    async syncEditor(live: string) {
+    async syncEditor(live = this.library) {
         const writer = this.editorId
         await this.flushDraft(writer)
         const held = await this.sync(live)
@@ -292,9 +296,19 @@ export class Notebook {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
         const base = this.mergeBase(source)
         if (base === source) return
+        const inputs = this.index.merge_inputs(parent, source)
+        const catalogues = [
+            [parent, this.index.required_pages(base, parent, source)],
+            [source, this.index.required_pages(base, source, parent)],
+        ] as const
+        for (const [catalogue, required] of catalogues) {
+            if (!required.length) continue
+            const pages = await this.pages(catalogue)
+            if (!required.every(id => pages.includes(id))) throw new NativeConflict('Concurrent page retirement')
+        }
         const changes = new Changes()
         try {
-            for (const key of this.index.merge_inputs(parent, source)) {
+            for (const key of inputs) {
                 const [prior, incoming, current] = await Promise.all([
                     this.read(base, key), this.read(source, key), this.read(parent, key),
                 ])
@@ -433,6 +447,35 @@ export class Notebook {
             }
             if (rows.length < 128) return
         }
+    }
+
+    private async nativePage(tip: string, page: string) {
+        if (!(await this.pages(tip)).includes(page)) throw Error('Page is no longer in this notebook')
+        const key = page + '/ink'
+        const before = await this.read(tip, key)
+        if (!before) throw Error('Missing native page')
+        return { key, before, doc: parseTextPage(before) }
+    }
+
+    async text(tip: string, page: string) {
+        return pageText((await this.nativePage(tip, page)).doc)
+    }
+
+    async saveText(parent: string, page: string, draft: string) {
+        if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
+            throw Error('Expected valid Unicode text up to 32,768 characters')
+        const { key, before, doc } = await this.nativePage(parent, page)
+        const live = this.head(this.library)!
+        if (parent !== live && !(await this.pages(live)).includes(page)) throw Error('Page was retired')
+        if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
+        if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
+        // Two offline editors must never allocate clocks as the same API actor.
+        if (!editPageText(doc, doc, draft, bytesToUuidLE(bytes(this.editorId)))) return parent
+        const after = doc.serialize()
+        if (pageText(parseTextPage(after)) !== draft) throw Error('Native text did not round-trip')
+        const changes = new Changes()
+        changes.put(key, before, after)
+        return this.saveEdit(parent, changes)
     }
 
     async pages(tip: string) {

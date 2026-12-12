@@ -31,7 +31,7 @@ import {
   jwtSigningSecret,
   signSelfHostToken,
 } from "./auth";
-import { decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
+import { MAX_TEXT_UNITS, PageTextError, decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { SourceProofBusy } from "./source-pressure";
 import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
@@ -44,7 +44,6 @@ import { parseDuplicateRecovery, parseRecoveryImport, recoveryImageReferences, t
 import { hash, ImportError, inspectImportPdf, preparePdfRevision, revisionKey, validateImportParent, validateNative, type DocumentImport } from "./document-import";
 import { MAX_PDF_BYTES } from "./pdf-pages";
 import { builtinTemplate, builtinTemplateList } from "./builtin-templates";
-import { MAX_TEXT_UNITS, PageTextError } from "./page-text";
 import { RmDocument } from "@weft/rm-format";
 import { createReadStream, openSync, readFileSync } from "node:fs";
 import { Readable } from "node:stream";

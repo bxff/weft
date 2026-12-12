@@ -589,3 +589,51 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         relay.stop()
     }
 })
+
+test('offline text writers keep distinct authors and preserve the native ink', async () => {
+    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const { key } = relay.store.mintApiKey('u', 'text')
+    const open = () => Notebook.open(credential, async () => key, new MemoryStorage())
+    const a = await open(), b = await open()
+    try {
+        const page = crypto.randomUUID(), live = credential.library
+        const seed = new Changes()
+        const other = { id: crypto.randomUUID(), idx: { value: 'bb' } }
+        const content = { fileType: 'notebook', formatVersion: 2, cPages: { pages: [{ id: page, idx: { value: 'aa' } }, other] } }
+        seed.put('content', undefined, encode(JSON.stringify(content)))
+        const ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+        seed.put(page + '/ink', undefined, ink)
+        const root = await a.stage(live, 'new', seed)
+        await a.publish(root)
+        await b.pull()
+        const before = await a.text(root, page)
+        await expect(a.saveText(root, page, '\ud800')).rejects.toThrow()
+        await expect(a.saveText(root, crypto.randomUUID(), 'gone')).rejects.toThrow()
+        const x = await a.saveText(root, page, before + 'α')
+        const y = await b.saveText(root, page, before + 'β')
+        await expect(b.saveText(root, page, 'stale')).rejects.toBeTruthy()
+        await a.syncEditor(live)
+        expect(await b.syncEditor(live)).toEqual([])
+        const tip = b.head(live)!
+        expect([before + 'αβ', before + 'βα']).toContain(await b.text(tip, page))
+        expect(await a.text(x, page)).toBe(before + 'α')
+        expect(await b.text(y, page)).toBe(before + 'β')
+        const lines = (data: Uint8Array) => RmDocument.parse(data).blocks.filter(b => b.type === 'sceneLineItem')
+        expect(lines(ink).length).toBeGreaterThan(0)
+        expect(lines((await b.read(tip, page + '/ink'))!)).toEqual(lines(ink))
+        const offline = await a.saveText(a.editorTip(), page, before + 'α offline')
+        const removed = new Changes()
+        removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))
+        const retired = await b.stage(live, tip, removed)
+        await b.publish(retired)
+        await expect(b.saveText(b.editorTip(), page, 'hidden')).rejects.toThrow('Page was retired')
+        expect(await a.syncEditor()).toEqual([offline])
+        expect(a.head(live)).toBe(retired)
+        expect(await a.text(offline, page)).toBe(before + 'α offline')
+    } finally {
+        a.close()
+        b.close()
+        relay.stop()
+    }
+})

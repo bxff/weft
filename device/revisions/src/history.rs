@@ -613,6 +613,40 @@ impl History {
         Ok(tips)
     }
 
+    /// A catalogue can retire a page without deleting its native file.
+    /// Check these edits against the other writer's catalogue before merging.
+    pub fn required_pages(
+        &self,
+        base: &str,
+        catalogue: &str,
+        edits: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        if ![base, catalogue, edits].iter().all(|id| self.contains(id)) {
+            return Err(STALE);
+        }
+        let content = self.version(catalogue, "content");
+        if content == self.version(base, "content") || content == self.version(edits, "content") {
+            return Ok(vec![]);
+        }
+        let mut keys = BTreeSet::new();
+        for (_, entry) in self.path(edits).take_while(|(id, _)| *id != base) {
+            keys.extend(
+                entry
+                    .files
+                    .keys()
+                    .filter(|k| crate::catalogue::uuid(page(k))),
+            );
+        }
+        let mut required = BTreeSet::new();
+        for key in keys {
+            let value = self.version(edits, key);
+            if value != self.version(base, key) && value != self.version(catalogue, key) {
+                required.insert(page(key).to_owned());
+            }
+        }
+        Ok(required.into_iter().collect())
+    }
+
     /// Exact native pages that need three-way reconciliation on the client.
     pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
         if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
