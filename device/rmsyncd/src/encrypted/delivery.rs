@@ -179,6 +179,9 @@ impl Notebook {
         let (changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
         let check = || self.check(store, &changes, &delivery, &pages);
         if changes.is_empty() {
+            if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
+                return Err(io::Error::other("Notebook changed before acknowledgement"));
+            }
             let mut log = self.journal.lock().unwrap();
             if !resume {
                 log.stage_delivery(&delivery)?;

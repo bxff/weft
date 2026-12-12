@@ -438,11 +438,13 @@ impl History {
             source: self.head(&self.live)?,
             action: Action::Adopt,
         };
-        let files = self.adopt(&header).ok()?;
-        (!files.is_empty()).then_some((header, files))
+        let (files, restored) = self.adopt(&header).ok()?;
+        // A restore can return to the exact bytes already on this device.
+        // Acknowledge it once so the next edit starts after the restore.
+        (restored || !files.is_empty()).then_some((header, files))
     }
 
-    fn adopt(&self, h: &Header) -> Result<Files, &'static str> {
+    fn adopt(&self, h: &Header) -> Result<(Files, bool), &'static str> {
         let (start, live) = self.origin(&h.parent)?;
         let previous = &self.entries[&h.parent];
         if h.source == live
@@ -454,8 +456,11 @@ impl History {
             return Err(STALE);
         }
         let mut files = Files::new();
+        let mut restored = false;
         for (tip, stop) in [(&h.parent, start), (&h.source, live)] {
             for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                restored |=
+                    entry.header.action == Action::Restore && entry.header.branch == self.live;
                 for key in entry.files.keys() {
                     files.entry(key.clone()).or_insert_with(|| File {
                         value: self.version(&h.source, key),
@@ -465,7 +470,7 @@ impl History {
             }
         }
         files.retain(|key, file| file.value != self.version(&h.parent, key));
-        Ok(files)
+        Ok((files, restored))
     }
 
     // A merge refers to the frozen draft. Peers derive the same file links
@@ -698,7 +703,7 @@ impl History {
             return Err(STALE);
         }
         if h.action == Action::Adopt {
-            return self.adopt(h);
+            return Ok(self.adopt(h)?.0);
         }
         if !changes.0.is_sorted_by(|a, b| a.0 < b.0) {
             return Err(INVALID);
