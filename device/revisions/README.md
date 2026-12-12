@@ -28,6 +28,8 @@ HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=1 bun apps/cloud/src/server.ts \
 
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
 
+When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
+
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
 ```sh

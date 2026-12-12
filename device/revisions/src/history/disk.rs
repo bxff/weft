@@ -3,7 +3,7 @@
 use super::*;
 use std::{
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -15,12 +15,25 @@ pub struct Delivery {
     sealed: Vec<u8>,
 }
 
+const GROUP: usize = 32;
+const SMALL: usize = 2048;
+
+fn unpack(bytes: &[u8]) -> io::Result<[&[u8]; GROUP]> {
+    let (packets, tail) = postcard::take_from_bytes::<[&[u8]; GROUP]>(bytes)
+        .map_err(|_| io::Error::other(INVALID))?;
+    if !tail.is_empty() || packets.iter().any(|p| p.len() > SMALL) {
+        return Err(io::Error::other(INVALID));
+    }
+    Ok(packets)
+}
+
 pub struct Journal {
     root: PathBuf,
     lock: File,
     history: History,
     order: Vec<String>,
     slots: HashMap<String, usize>,
+    packs: HashMap<usize, PathBuf>,
     uncertain: bool,
 }
 
@@ -38,12 +51,14 @@ impl Journal {
             history: History::new(vault),
             order: Vec::new(),
             slots: HashMap::new(),
+            packs: HashMap::new(),
             uncertain: false,
         };
         let mut paths = fs::read_dir(&log.root)?
             .map(|e| e.map(|e| e.path()))
             .collect::<io::Result<Vec<_>>>()?;
         paths.sort_unstable();
+        let mut leftovers = Vec::new();
         for path in paths {
             let name = path
                 .file_name()
@@ -55,14 +70,47 @@ impl Journal {
             let (_, id) = name
                 .split_once('.')
                 .ok_or_else(|| io::Error::other(INVALID))?;
-            if path != log.path(log.order.len(), id) || log.history.contains(id) {
-                return Err(io::Error::other("Incomplete local journal"));
+            let slot = log.order.len();
+            if let Some(hash) = id.strip_prefix('+') {
+                // '+' sorts before the loose files it replaces.
+                let bytes = read_pack(&path)?;
+                if !slot.is_multiple_of(GROUP)
+                    || path != log.path(slot, id)
+                    || Vault::id(&bytes) != hash
+                {
+                    return Err(io::Error::other(INVALID));
+                }
+                for sealed in unpack(&bytes)? {
+                    let key = Vault::id(sealed);
+                    if log.history.contains(&key) {
+                        return Err(io::Error::other(INVALID));
+                    }
+                    log.accept(&key, sealed, false, None)?;
+                }
+                log.packs.insert(slot / GROUP, path);
+            } else if let Some(&old) = log.slots.get(id) {
+                // A crash may have left some loose originals beside the pack.
+                if path != log.path(old, id)
+                    || !log.packs.contains_key(&(old / GROUP))
+                    || Vault::id(&read_bounded(&path, SMALL)?) != id
+                {
+                    return Err(io::Error::other(INVALID));
+                }
+                leftovers.push(old);
+            } else {
+                if path != log.path(slot, id) {
+                    return Err(io::Error::other("Incomplete local journal"));
+                }
+                log.accept(id, &read_packet(&path)?, false, None)?;
             }
-            log.accept(id, &read_packet(&path)?, false, None)?;
         }
         // A prior process may have exited between rename and directory sync.
         log.lock.sync_all()?;
         log.check_root()?;
+        for slot in leftovers {
+            log.remove_original(slot)?;
+        }
+        log.compact()?;
         Ok(log)
     }
 
@@ -131,9 +179,64 @@ impl Journal {
             .collect()
     }
 
+    fn remove_original(&self, slot: usize) -> io::Result<()> {
+        let id = &self.order[slot];
+        let path = self.path(slot, id);
+        if Vault::id(&read_bounded(&path, SMALL)?) != *id {
+            return Err(io::Error::other(INVALID));
+        }
+        self.check_root()?;
+        fs::remove_file(path)
+    }
+
+    /// Pack complete groups without changing a single encrypted receipt.
+    pub fn compact(&mut self) -> io::Result<()> {
+        'groups: for group in 0..self.order.len() / GROUP {
+            if self.packs.contains_key(&group) {
+                continue;
+            }
+            let start = group * GROUP;
+            let mut packets = [const { Vec::new() }; GROUP];
+            for (i, packet) in packets.iter_mut().enumerate() {
+                let id = &self.order[start + i];
+                let path = self.path(start + i, id);
+                if path.symlink_metadata()?.len() > SMALL as u64 {
+                    continue 'groups;
+                }
+                *packet = self.packet(id)?;
+            }
+            let bytes = postcard::to_allocvec(&packets).map_err(|_| io::Error::other(INVALID))?;
+            let pack = self.path(start, &format!("+{}", Vault::id(&bytes)));
+            if let Err(e) = self.persist(&pack, &bytes) {
+                if e.kind() == io::ErrorKind::StorageFull {
+                    // Even if the rename succeeded, all originals are intact.
+                    self.check_root()?;
+                    self.uncertain = false;
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            let written = read_pack(&pack)?;
+            if written != bytes || unpack(&written)? != packets {
+                return Err(io::Error::other(INVALID));
+            }
+            self.check_root()?;
+            self.packs.insert(group, pack);
+            for slot in start..start + GROUP {
+                self.remove_original(slot)?;
+            }
+            self.lock.sync_all()?;
+        }
+        Ok(())
+    }
+
     pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
         let slot = *self.slots.get(id).ok_or_else(|| io::Error::other(STALE))?;
-        let bytes = read_packet(&self.path(slot, id))?;
+        let bytes = if let Some(path) = self.packs.get(&(slot / GROUP)) {
+            unpack(&read_pack(path)?)?[slot % GROUP].to_vec()
+        } else {
+            read_packet(&self.path(slot, id))?
+        };
         if Vault::id(&bytes) != id {
             return Err(io::Error::other(INVALID));
         }
@@ -352,11 +455,29 @@ impl Journal {
 }
 
 fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, LIMIT)
+}
+
+fn read_pack(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, GROUP * (SMALL + 2))
+}
+
+fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let stat = path.symlink_metadata()?;
-    if !stat.is_file() || stat.len() > LIMIT as u64 {
+    if !stat.is_file() || stat.len() > limit as u64 {
         return Err(io::Error::other(INVALID));
     }
-    fs::read(path)
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if opened.dev() != stat.dev() || opened.ino() != stat.ino() {
+        return Err(io::Error::other(INVALID));
+    }
+    let mut bytes = Vec::with_capacity(stat.len() as usize);
+    file.take(stat.len() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != stat.len() {
+        return Err(io::Error::other(INVALID));
+    }
+    Ok(bytes)
 }
 
 #[cfg(all(test, feature = "relay"))]

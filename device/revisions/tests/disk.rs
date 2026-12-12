@@ -185,6 +185,7 @@ fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
     let mut reader = log.history().reader(&ids[31], "p/ink").unwrap();
     reader.resume(log.history(), &bytes);
     assert!(reader.next_id().is_none());
+    let original = log.packet(&ids[31]).unwrap();
     drop(log);
     let log = open();
     read(&log, 33);
@@ -194,6 +195,30 @@ fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
     fs::remove_file(&cache).unwrap();
     fs::create_dir(&cache).unwrap();
     read(&log, 16);
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), ids.len() + 1);
+    // One pack, the loose tip and one checkpoint.
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+    drop(log);
+
+    // Recover a crash between pack installation and loose file cleanup.
+    let loose = dir.path().join(format!("{:016x}.{}", 31, ids[31]));
+    let reopen = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    fs::write(&loose, b"damaged").unwrap();
+    assert!(reopen().is_err());
+    assert!(loose.exists());
+    fs::write(&loose, &original).unwrap();
+    let mut log = open();
+    assert!(!loose.exists());
+    log.append(&ids[31], &original).unwrap();
+    for id in &ids {
+        assert_eq!(Vault::id(&log.packet(id).unwrap()), *id);
+    }
     assert_eq!(log.ids(), ids);
+    drop(log);
+    let pack = fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".+"))
+        .unwrap();
+    fs::write(pack.path(), b"truncated").unwrap();
+    assert!(reopen().is_err());
 }
