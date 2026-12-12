@@ -1039,8 +1039,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (path.startsWith("/api/encrypted/")) {
         const revisions = store.encrypted;
         const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
-        if (!encrypted || !revisions || !match) return json({ error: "not found" }, 404);
-        const library = match[1]!, id = match[2];
+        const probe = path === "/api/encrypted/changes" && req.method === "POST";
+        if (!encrypted || !revisions || (!match && !probe)) return json({ error: "not found" }, 404);
+        const library = match?.[1]!, id = match?.[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
         const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
           (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user);
@@ -1051,7 +1052,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (store.isAccountFenced(user)) return accountClosed();
           if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
           const have = JSON.parse(body.text);
-          if (!Array.isArray(have) || have.some(tip => typeof tip !== "string" || !/^[a-f0-9]{64}$/.test(tip))) {
+          const valid = (tips: unknown): tips is string[] => Array.isArray(tips) &&
+            tips.every(tip => typeof tip === "string" && /^[a-f0-9]{64}$/.test(tip));
+          if (probe) {
+            if (!Array.isArray(have) || !have.length || have.length > 512 ||
+                have.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
+                  !/^[a-f0-9]{32}$/.test(row[0]) || !valid(row[1])) ||
+                new Set(have.map(row => row[0])).size !== have.length) {
+              return json({ error: "Invalid notebook list" }, 400, headers);
+            }
+            return json(have.filter(([scope, tips]) => revisions.since(user, scope, tips, 0, true) === null)
+              .map(([scope]) => scope), 200, headers);
+          }
+          if (!valid(have)) {
             return json({ error: "Invalid revision list" }, 400, headers);
           }
           const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")));

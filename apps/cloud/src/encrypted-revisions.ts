@@ -56,7 +56,7 @@ export class EncryptedRevisions {
 
   // Seek once per branch, including branches this reader has never seen.
   // Sequence numbers only order this batch. They never leave the relay.
-  since(user: string, library: string, have: string[], inline = 0) {
+  since(user: string, library: string, have: string[], inline = 0, probe = false) {
     return this.db.transaction(() => {
       const known = new Map<string, number>();
       for (const id of have) {
@@ -68,14 +68,16 @@ export class EncryptedRevisions {
         SELECT branch FROM encrypted_revisions WHERE user_id=? AND library=? AND branch>?
         ORDER BY branch LIMIT 1
       `);
-      const changes = this.db.query<{ seq: number }, [string, string, string, number, number]>(`
+      const changes = this.db.query<{ seq: number }, [string, string, string, number, number, number]>(`
         SELECT seq FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? AND seq>? AND seq<?
-        ORDER BY seq LIMIT 128
+        ORDER BY seq LIMIT ?
       `);
       const batch: number[] = [];
       for (let row = next.get(user, library, ""); row; row = next.get(user, library, row.branch)) {
-        const missing = changes.all(user, library, row.branch, known.get(row.branch) ?? 0, batch[127] ?? Number.MAX_SAFE_INTEGER);
+        const missing = changes.all(user, library, row.branch, known.get(row.branch) ?? 0, batch[127] ?? Number.MAX_SAFE_INTEGER, probe ? 1 : 128);
         if (!missing.length) continue;
+        // A batch probe only distinguishes current from needs a pull.
+        if (probe) return null;
         for (const { seq } of missing) batch.push(seq);
         batch.sort((a, b) => a - b);
         if (batch.length > 128) batch.length = 128;

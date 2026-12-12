@@ -36,7 +36,12 @@ struct Enrollment {
     from: Option<String>,
 }
 
-pub struct Notebook {
+pub struct EnrollmentSet {
+    books: Vec<Notebook>,
+    sync: Option<relay::Connection>,
+}
+
+struct Notebook {
     document: String,
     library: String,
     journal: Arc<Mutex<Journal>>,
@@ -74,7 +79,7 @@ pub fn require_legacy(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<Vec<Notebook>> {
+pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<EnrollmentSet> {
     let meta = path.symlink_metadata()?;
     require_private(file, "Private notebook configuration required")?;
     let mut documents = BTreeSet::new();
@@ -101,11 +106,15 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
     if parent.starts_with(&live) {
         return Err(invalid());
     }
-    profile
+    let books = profile
         .encrypted
         .into_iter()
         .map(|book| book.open(parent, &live, profile.sync.as_ref()))
-        .collect()
+        .collect::<io::Result<_>>()?;
+    Ok(EnrollmentSet {
+        books,
+        sync: profile.sync,
+    })
 }
 
 impl Enrollment {
@@ -340,6 +349,7 @@ impl Notebook {
             return Ok(false);
         }
         let mut journal = self.journal.lock().unwrap();
+        let start = journal.ids().len();
         let verify = || {
             if inventory(root, &self.document)? != files {
                 return Err(io::Error::other("Notebook changed during capture"));
@@ -380,15 +390,19 @@ impl Notebook {
         if let Some(writer) = writer {
             journal.fork_writer(writer, join)?;
         }
+        let captured = journal.ids().len() != start;
         self.stamps = files;
-        Ok(true)
+        Ok(captured)
     }
 }
 
-pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
+pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
     let mut events = state.events.subscribe();
     let mut signals = BTreeMap::new();
-    for mut book in notebooks {
+    let mut polling = BTreeMap::new();
+    for mut book in enrolled.books {
+        let signal = relay::Signal::new(&book.journal.lock().unwrap());
+        polling.insert(book.library.clone(), signal.clone());
         let received = Arc::new(tokio::sync::Notify::new());
         signals.insert(book.document.clone(), received.clone());
         let state = state.clone();
@@ -399,7 +413,6 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
         };
         let writer = book.relay.as_ref().map(|r| r.writer.clone());
         tokio::spawn(async move {
-            let wake = Arc::new(tokio::sync::Notify::new());
             if let Some(mut relay) = book.relay.take() {
                 while let Err(e) = book.join(&mut relay, &state).await {
                     eprintln!("Encrypted enrollment pending: {e}");
@@ -408,17 +421,20 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
                 tokio::spawn(relay::run(
                     relay,
                     book.journal.clone(),
-                    wake.clone(),
+                    signal.clone(),
                     received.clone(),
                 ));
             }
             loop {
-                if let Err(e) = book.update(&state, writer.as_deref(), &wake).await {
+                if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
                     eprintln!("Encrypted notebook pending: {e}");
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(5), received.notified()).await;
             }
         });
+    }
+    if let Some(connection) = enrolled.sync {
+        tokio::spawn(relay::poll(connection, polling));
     }
     tokio::spawn(async move {
         use tokio::sync::broadcast::error::RecvError;

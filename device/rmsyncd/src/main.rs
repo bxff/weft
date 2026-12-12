@@ -25,7 +25,7 @@ use tokio::sync::broadcast;
 enum SyncMode {
     Offline,
     Ordinary(cloud::CloudConfig),
-    Encrypted(Vec<encrypted::Notebook>),
+    Encrypted(encrypted::EnrollmentSet),
     #[cfg(target_os = "linux")]
     Paired(Box<paired::Profile>, std::sync::Arc<paired::Peer>, cloud::CloudConfig),
 }

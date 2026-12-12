@@ -636,6 +636,29 @@ fn restart_keeps_confirmed_tips_separate_from_offline_edits() {
 
 #[cfg(all(test, feature = "relay"))]
 #[test]
+fn confirmed_edits_still_need_a_merge_after_the_receipt_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let (live, writer, peer) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let connection: crate::relay::Connection = serde_json::from_value(serde_json::json!({
+        "relay": "http://localhost", "replica": writer, "token": format!("che_{}", "ae".repeat(32)),
+    }))
+    .unwrap();
+    let relay = connection.connect(&live, None).unwrap();
+    let root = save(&mut log, &live, ROOT, Action::Edit, ("a", b"first"));
+    log.received_locally(&root).unwrap();
+    let old = save(&mut log, &writer, &root, Action::Fork, ("a", b"second"));
+    log.received_locally(&old).unwrap();
+    assert!(relay.pending(&log, &[]));
+    let held = [old];
+    assert!(!relay.pending(&log, &held));
+    let late = save(&mut log, &peer, &root, Action::Replica, ("b", b"new"));
+    log.received_locally(&late).unwrap();
+    assert!(relay.pending(&log, &held));
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
 fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
     let page = "01234567-89ab-cdef-0123-456789abcdef";
     let old = r#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[{"id":"01234567-89ab-cdef-0123-456789abcdef","idx":{"value":"aa"}}]}}"#;

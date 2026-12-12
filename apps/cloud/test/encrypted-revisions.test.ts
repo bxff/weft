@@ -75,6 +75,20 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect((await put(3, a, draft)).status).toBe(200);
     expect((await put(2, a, draft)).status).toBe(409);
     expect((await put(2, b)).status).toBe(409);
+    const probe = (have: unknown, credential = token) =>
+      server.fetch(new Request("http://localhost/api/encrypted/changes", {
+        method: "POST", headers: { "x-device-token": credential }, body: JSON.stringify(have),
+      }));
+    const current = [library, [c, b]];
+    expect(await (await probe([current, [draft, []]])).json()).toEqual([]);
+    for (const tips of [[b], [a, c], [b, c, d], [b, b]]) {
+      expect(await (await probe([[library, tips], [draft, []]])).json()).toEqual([library]);
+    }
+    expect(await (await probe([[library, []]], server.store.mintDeviceToken("other", "tablet", true))).json()).toEqual([]);
+    expect((await probe([current], legacy)).status).toBe(401);
+    for (const invalid of [[], [current, current], [[library, [123]]], [[library, {}]], Array(513).fill(current)]) {
+      expect((await probe(invalid)).status).toBe(400);
+    }
     expect(await (await pull([a])).json()).toEqual([
       { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft },
     ]);
@@ -105,6 +119,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
       method: "DELETE", headers: { authorization: "Bearer dev:owner" },
     }));
     expect(revoked.status).toBe(200);
+    expect((await probe([current])).status).toBe(401);
     expect((await tablet(feed)).status).toBe(401);
     expect((await put(4, b)).status).toBe(507);
     expect(await (await put(1, "new")).json()).toEqual({ id: a, head: b });

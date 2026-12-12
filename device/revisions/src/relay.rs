@@ -38,6 +38,60 @@ pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 }
 
 impl Connection {
+    /// An idle check never advances a journal. A reported difference still
+    /// goes through the normal authenticated pull, including after a restore.
+    pub async fn changed(&self, mut reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {
+        let Some((scope, _)) = reports.first() else {
+            return Ok(Vec::new());
+        };
+        let mut unique = std::collections::HashSet::new();
+        if reports.iter().any(|(id, tips)| {
+            !identifier(id, 32) || !unique.insert(id) || tips.iter().any(|tip| !identifier(tip, 64))
+        }) {
+            return Err(invalid());
+        }
+        let feed = self.connect(scope, None)?.feed;
+        let url = format!("{}/api/encrypted/changes", self.relay.trim_end_matches('/'));
+        let mut changed = Vec::new();
+        while !reports.is_empty() {
+            let mut size = 2;
+            let count = reports
+                .iter()
+                .take(512)
+                .take_while(|(_, tips)| {
+                    size += 41 + 67 * tips.len();
+                    size <= 1 << 20
+                })
+                .count();
+            // An unusually wide frontier may only fit in an individual pull.
+            if count == 0 {
+                changed.push(reports[0].0.clone());
+                reports = &reports[1..];
+                continue;
+            }
+            let (batch, tail) = reports.split_at(count);
+            let request = feed.client.post(&url).body(serde_json::to_vec(batch)?);
+            let rows: Vec<String> = match feed.request(request, 32 << 10).await {
+                Ok(body) => serde_json::from_slice(&body)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    changed.extend(reports.iter().map(|row| row.0.clone()));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            // The server returns a subsequence, never another library.
+            let mut sent = batch.iter();
+            for id in rows {
+                if !sent.any(|row| row.0 == id) {
+                    return Err(invalid());
+                }
+                changed.push(id);
+            }
+            reports = tail;
+        }
+        Ok(changed)
+    }
+
     pub fn connect(&self, library: &str, pin: Option<String>) -> io::Result<Relay> {
         let from = pin.or_else(|| self.from.clone());
         if !self
@@ -159,6 +213,7 @@ impl Feed {
         if !response.status().is_success() {
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
+                404 => io::ErrorKind::NotFound,
                 409 => io::ErrorKind::AlreadyExists,
                 _ => io::ErrorKind::Other,
             };
@@ -275,7 +330,23 @@ impl Relay {
         Ok(())
     }
 
-    pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
+    /// A peer can publish during our last merge. The receipt pull confirms
+    /// that tip even though it was absent from the earlier merge list.
+    pub fn pending(&self, log: &Journal, held: &[String]) -> bool {
+        let h = log.history();
+        let Some(own) = h.head(&self.writer) else {
+            return false;
+        };
+        !h.fully_confirmed()
+            || h.replica_tips()
+                .map_or(true, |tips| tips.iter().any(|tip| !held.contains(tip)))
+            || (!h.is_replica(&self.writer)
+                && !held.contains(&own)
+                && h.needs_merge(&own).unwrap_or(true))
+    }
+
+    /// Return edits that need another input before retrying the merge.
+    pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
         self.pull(disk).await?;
         let (end, source) = {
             let log = disk.lock().unwrap();
@@ -325,20 +396,27 @@ impl Relay {
             tips.retain(|tip| !h.on_branch(&self.writer, tip));
             Ok(tips)
         })?;
-        let mut held = Ok(());
+        let mut held = Vec::new();
         for tip in std::iter::once(source).chain(peers) {
             if !disk.lock().unwrap().history().is_confirmed(&tip) {
                 return Err(invalid());
             }
-            let proposal = Storage::Tablet(disk).with(|log| self.propose(log, tip));
+            let proposal = Storage::Tablet(disk).with(|log| self.propose(log, tip.clone()));
             let (parent, bytes) = match proposal {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
-                Err(e) if e.kind() != io::ErrorKind::Other => return Err(e),
-                Err(e) => {
-                    held = held.and(Err(e));
+                Err(e)
+                    if matches!(
+                        e.to_string().as_str(),
+                        "Overlapping edits"
+                            | "Concurrent page retirement"
+                            | "Draft predates a page restore"
+                    ) =>
+                {
+                    held.push(tip);
                     continue;
                 }
+                Err(e) => return Err(e),
             };
             // Accept the proposal only when it appears on the live branch.
             let id = Vault::id(&bytes);
@@ -347,8 +425,9 @@ impl Relay {
             if !disk.lock().unwrap().history().is_confirmed(&id) {
                 return Err(invalid());
             }
+            held.clear(); // Reconsider earlier edits against this new parent.
         }
-        held
+        Ok(held)
     }
 
     fn propose(&self, log: &Journal, source: String) -> io::Result<Option<(String, Vec<u8>)>> {
