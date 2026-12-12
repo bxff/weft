@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
+    native_capture::MAX_ASSET_BYTES,
     server::AppState,
-    store::{sha256_hex, WriteError},
+    store::{atomic_write_checked, sha256_hex, Store},
 };
 use weft_revisions::Delivery;
 
@@ -22,8 +23,50 @@ fn framed(page: &[u8]) -> bool {
     data.is_empty()
 }
 
-fn changed(_: WriteError) -> io::Error {
-    io::Error::other("Cannot certify the installed page")
+struct Change<'a> {
+    key: &'a str,
+    page: &'a str,
+    file: &'a str,
+    path: PathBuf,
+    prior: Option<String>,
+    target: String,
+}
+
+impl Change<'_> {
+    fn current(&self) -> io::Result<Option<String>> {
+        let parent = self.path.parent().ok_or_else(invalid)?;
+        match parent.symlink_metadata() {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if self.file != "ink" && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(invalid()),
+        }
+        let file = match regular_file(
+            &File::open(parent)?,
+            self.path.file_name().unwrap(),
+            MAX_PAGE_BYTES,
+        ) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        if io::copy(&mut file.take(MAX_PAGE_BYTES + 1), &mut hash)? > MAX_PAGE_BYTES {
+            return Err(invalid());
+        }
+        Ok(Some(hex::encode(hash.finalize())))
+    }
+
+    fn installed(&self) -> io::Result<bool> {
+        let value = self.current()?;
+        if value.as_ref() == Some(&self.target) {
+            Ok(true)
+        } else if value == self.prior {
+            Ok(false)
+        } else {
+            Err(invalid())
+        }
+    }
 }
 
 impl Notebook {
@@ -57,70 +100,149 @@ impl Notebook {
     }
 
     async fn install(&self, state: &AppState, delivery: Delivery, resume: bool) -> io::Result<()> {
-        // Only project a complete version. Never install the page half of
-        // a change that also needs a different catalogue or image.
-        let [key] = delivery.keys.as_slice() else {
-            return Err(invalid());
-        };
-        let page = key
-            .strip_suffix("/ink")
-            .filter(|p| uuid(p))
-            .ok_or_else(invalid)?;
-        let doc = &self.document;
         let store = &state.store;
-        let (prior, target) = tokio::task::block_in_place(|| -> io::Result<_> {
-            let log = self.journal.lock().unwrap();
-            let prior = log.read(&delivery.parent, key)?.ok_or_else(invalid)?;
-            let next = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
-            if !framed(&next) {
-                return Err(invalid());
-            }
-            Ok((sha256_hex(&prior), next))
-        })?;
-        let desired = sha256_hex(&target);
-        let check = || {
-            if !inventory(&store.xochitl_dir, doc)?.contains_key(key)
-                || !store
-                    .notebook_order(doc)
-                    .is_some_and(|order| order.iter().any(|p| p == page))
-            {
-                return Err(invalid());
-            }
-            Ok(())
-        };
-        check()?;
-        if !resume
-            || store
-                .read_page(doc, page)
-                .is_none_or(|(_, sha)| sha != desired)
+        let doc = &self.document;
+        let changes = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        let mut guards = Vec::new();
+        for page in changes
+            .iter()
+            .map(|c| c.page)
+            .collect::<std::collections::BTreeSet<_>>()
         {
-            store
-                .install_journal_page(doc, page, &prior, &target, || {
-                    check()?;
-                    if !resume {
-                        self.journal.lock().unwrap().stage_delivery(&delivery)?;
+            guards.push(store.page_lock(doc, page).await.lock_owned().await);
+        }
+        tokio::task::block_in_place(|| -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            let locks = store.lock_editor_page(doc)?;
+            let catalogue = self.check(store, &changes)?;
+            let content = store.xochitl_dir.join(format!("{doc}.content"));
+            for change in &changes {
+                if change.installed()? && !resume {
+                    return Err(invalid());
+                }
+            }
+            if !resume {
+                self.journal.lock().unwrap().stage_delivery(&delivery)?;
+            }
+            // Replay a partially installed group in dependency order.
+            for c in &changes {
+                if c.installed()? {
+                    continue;
+                }
+                let bytes = self
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .read(&delivery.source, c.key)?
+                    .ok_or_else(invalid)?;
+                let verify = || {
+                    #[cfg(target_os = "linux")]
+                    if let Some(lock) = &locks {
+                        lock.verify()?;
+                    }
+                    if FileStamp::from_metadata(&content.symlink_metadata()?).as_ref()
+                        != Some(&catalogue)
+                        || c.installed()?
+                    {
+                        return Err(invalid());
                     }
                     Ok(())
-                })
-                .await
-                .map_err(changed)?;
+                };
+                if c.file == "ink" {
+                    atomic_write_checked(&c.path, &bytes, true, |_| verify())?;
+                } else {
+                    store.write_asset_if(doc, c.page, c.file, &bytes, true, || verify().is_ok())?;
+                }
+            }
+            Ok(())
+        })?;
+        drop(guards);
+        let mut paths = Vec::new();
+        for c in &changes {
+            if c.file == "ink" {
+                store
+                    .certify_page_for_refresh(doc, c.page, c.prior.as_deref(), &c.target)
+                    .await
+                    .map_err(|_| invalid())?;
+            } else {
+                store.certify_initial_asset(doc, c.page, &c.path)?;
+            }
+            paths.push(
+                c.path
+                    .strip_prefix(&store.xochitl_dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
-        store
-            .certify_page_for_refresh(doc, page, Some(&prior), &desired)
-            .await
-            .map_err(changed)?;
         if let Some(bus) = &state.dbus {
-            if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}/{page}.rm")]).await {
+            if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::other("Editor reload pending"));
             }
         }
-        check()?;
-        if store
-            .read_page(doc, page)
-            .is_none_or(|(_, sha)| sha != desired)
-        {
-            return Err(invalid());
+        self.check(store, &changes)?;
+        for c in &changes {
+            if !c.installed()? {
+                return Err(invalid());
+            }
         }
         self.journal.lock().unwrap().finish_delivery(delivery)
+    }
+
+    fn check(&self, store: &Store, changes: &[Change]) -> io::Result<FileStamp> {
+        let mut files = inventory(&store.xochitl_dir, &self.document)?;
+        let order = store.notebook_order(&self.document).ok_or_else(invalid)?;
+        for c in changes {
+            if !order.iter().any(|p| p == c.page) || !files.contains_key(&format!("{}/ink", c.page))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(files.remove("content").ok_or_else(invalid)?.1)
+    }
+
+    fn prepare<'a>(&self, store: &Store, delivery: &'a Delivery) -> io::Result<Vec<Change<'a>>> {
+        let mut changes = Vec::new();
+        let log = self.journal.lock().unwrap();
+        for key in &delivery.keys {
+            let (page, file) = key
+                .split_once('/')
+                .filter(|(p, _)| uuid(p))
+                .ok_or_else(invalid)?;
+            let prior = log.read(&delivery.parent, key)?.map(|b| sha256_hex(&b));
+            let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
+            let path = if file == "ink" {
+                if prior.is_none() || !framed(&bytes) {
+                    return Err(invalid());
+                }
+                store.page_path(&self.document, page)
+            } else {
+                let image = if file.ends_with(".png") {
+                    bytes.len() > 45
+                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                        && bytes[16..20] != [0; 4]
+                        && bytes[20..24] != [0; 4]
+                        && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+                } else {
+                    bytes.len() > 16
+                        && bytes.starts_with(&[0xff, 0xd8, 0xff])
+                        && bytes.ends_with(&[0xff, 0xd9])
+                };
+                if !valid_asset_filename(file) || bytes.len() as u64 > MAX_ASSET_BYTES || !image {
+                    return Err(invalid());
+                }
+                store.xochitl_dir.join(&self.document).join(key)
+            };
+            changes.push(Change {
+                key,
+                page,
+                file,
+                path,
+                prior,
+                target: sha256_hex(&bytes),
+            });
+        }
+        changes.sort_by_key(|c| c.file == "ink");
+        Ok(changes)
     }
 }

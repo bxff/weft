@@ -355,6 +355,22 @@ test('the companion captures offline undo and image replacements, then reconcile
             await expect(recover(JSON.stringify({ ...JSON.parse(pinned), token }))).rejects.toThrow('Invalid notebook key file')
             await expect(Notebook.recover(keyFile, endpoint, async () => { throw Error('Unexpected token request') },
                 new MemoryStorage())).rejects.toThrow('Invalid notebook key file')
+            child.kill()
+            await child.exited
+            const image = await Bun.file('fixtures/test-photo.png').bytes()
+            const group = new Changes()
+            group.put(page + '/ink', blank, drawn)
+            group.put(second + '/ink', drawn, blank)
+            group.put(second + '/photo.png', undefined, image)
+            group.put(page + '/photo.png', encode('offline'), image)
+            await web.publish(await web.stage(library, combined, group))
+            child = start()
+            await wait(() => puts.length >= 9)
+            expect(await Bun.file(ink).bytes()).toEqual(drawn)
+            expect(await Bun.file(received).bytes()).toEqual(blank)
+            expect(await Bun.file(photo).bytes()).toEqual(image)
+            expect(await Bun.file(join(live, document, second, 'photo.png')).bytes()).toEqual(image)
+
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
         } finally {

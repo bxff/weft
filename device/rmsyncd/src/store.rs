@@ -207,7 +207,7 @@ impl Store {
     }
 
     #[cfg(target_os = "linux")]
-    fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
+    pub(crate) fn lock_editor_page(&self, doc: &str) -> io::Result<Option<qt_lock::NotebookLocks>> {
         self.editor_page_locks.then(|| qt_lock::NotebookLocks::acquire(doc)).transpose()
     }
 
@@ -259,7 +259,7 @@ impl Store {
         self.xochitl_dir.join(".tree")
     }
 
-    async fn page_lock(&self, doc: &str, page: &str) -> Arc<Mutex<()>> {
+    pub(crate) async fn page_lock(&self, doc: &str, page: &str) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks
             .entry(format!("{doc}/{page}"))
@@ -502,7 +502,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>, true).await
+        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
     }
 
     pub(crate) async fn write_pulled_page(
@@ -513,16 +513,7 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install), true).await
-    }
-
-    /// The encrypted writer certifies the page against its journal before
-    /// reloading it. Bumping metadata here would look like a new local edit.
-    pub(crate) async fn install_journal_page(
-        &self, doc: &str, page: &str, base_revision: &str, bytes: &[u8],
-        record_install: impl FnOnce() -> std::io::Result<()>,
-    ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install), false).await
+        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install)).await
     }
 
     async fn write_page_inner(
@@ -532,7 +523,6 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
         record_install: Option<impl FnOnce() -> std::io::Result<()>>,
-        refresh: bool,
     ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
@@ -588,9 +578,7 @@ impl Store {
         }
 
         let new_hash: [u8; 32] = Sha256::digest(bytes).into();
-        if refresh {
-            self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
-        }
+        self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
         Ok(hex::encode(new_hash))
     }
 
@@ -1808,7 +1796,7 @@ pub(crate) fn sync_directory(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-fn atomic_write_checked<T>(
+pub(crate) fn atomic_write_checked<T>(
     path: &Path,
     bytes: &[u8],
     durable_directory: bool,
