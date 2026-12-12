@@ -18,7 +18,7 @@
  */
 
 import {
-    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, isEndMarker, mergeLegacyRootTextInto, mergeRootTextInto,
+    BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, mergeNativePages, mergeLegacyRootTextInto, mergeRootTextInto,
     rootTextStateKey, rootTextUnresolvedMergeSlots, verifyOpaqueRootText, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
     type SceneImageInfoBlock, type SceneImageItemBlock, type SceneLineItemBlock,
     type SceneTombstoneItemBlock, type TreeNodeBlock, type RootTextMergeLineage,
@@ -1058,6 +1058,41 @@ function keepConcurrentImageAdditions(
     }
 }
 
+// A stroke replay alone cannot distinguish an erased layer from an absent
+// parent. Resolve the membership in the tablet's author slots before applying
+// the snapshot's independent ink, text and image policies.
+function keepEditedLayerLinks(
+    tablet: RmDocument, relay: RmDocument, ancestor: RmDocument,
+    base: Uint8Array, cloud: Uint8Array, incoming: Uint8Array,
+) {
+    const before = ancestor.authorTable()
+    const groups = new Set(ancestor.blocks.flatMap(b => b.type === 'sceneGroupItem' && b.nodeId && !b.deletedLength
+        ? [portableId(b.itemId, before)] : []))
+    const erased = new Set<string>()
+    for (const doc of [tablet, relay]) {
+        const authors = doc.authorTable()
+        for (const item of doc.blocks) {
+            if (item.type !== 'sceneGroupItem' || !item.deletedLength) continue
+            const key = portableId(item.itemId, authors)
+            if (key && groups.has(key)) erased.add(key)
+        }
+    }
+    if (!erased.size) return
+    const result = mergeNativePages(base, cloud, incoming)
+    if (!result.ok) throw new InkIdentityConflict(result.reason)
+    const links = new Map(RmDocument.parse(result.bytes).blocks.flatMap(b =>
+        b.type === 'sceneGroupItem' ? [[crdtIdKey(b.itemId), b] as const] : []))
+    const authors = tablet.authorTable()
+    for (const [index, item] of tablet.blocks.entries()) {
+        if (item.type !== 'sceneGroupItem' || !erased.has(portableId(item.itemId, authors) ?? '')) continue
+        const link = links.get(crdtIdKey(item.itemId))
+        if (!link || ![link.parentId, link.nodeId, link.leftId, link.rightId].every(ref => !ref || portableId(ref, authors))) {
+            throw new InkIdentityConflict('Unknown layer membership author')
+        }
+        tablet.blocks[index] = link
+    }
+}
+
 /**
  * CRDT-merge for snapshot publication: union `other` (the server's current
  * reconstruction — edits the publisher may not have seen) INTO `base` (the
@@ -1103,6 +1138,9 @@ export function mergeForSnapshot(
         if (tabletBase) keepRestoredInk(baseDoc, otherDoc, liveAtBase)
         keepPhysicalInkRemovals(baseDoc, otherDoc, liveAtBase)
     }
+    if (tabletBase && ancestorDoc && tabletBase !== otherRm) {
+        keepEditedLayerLinks(baseDoc, otherDoc, ancestorDoc, tabletBase, otherRm, baseRm)
+    }
     mergeSceneErasures(baseDoc, otherDoc)
     removeDuplicateLiveInk(baseDoc, otherDoc)
     const { ops } = diffDocuments(baseDoc, otherDoc)
@@ -1132,10 +1170,11 @@ export function mergeForSnapshot(
                 }
             }
         }
-        // reparent lines whose group does not exist here
+        // A detached layer still owns its old strokes. Moving them to the
+        // first visible layer would bring back deliberately hidden ink.
         const validParents = new Set<string>()
         for (const b of baseDoc.blocks) {
-            if (b.type === 'sceneGroupItem' && b.nodeId) {
+            if ((b.type === 'sceneGroupItem' || (tabletBase && b.type === 'treeNode')) && b.nodeId) {
                 validParents.add(`${b.nodeId.part1}:${b.nodeId.part2}`)
             }
         }

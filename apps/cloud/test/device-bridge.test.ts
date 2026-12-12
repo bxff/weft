@@ -71,7 +71,7 @@ function webStroke(doc: RmDocument, overlay: OverlayDocument, shapeId: string, l
     return deltas
 }
 
-function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Array {
+function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR, parentId?: ReturnType<typeof crdtId>): Uint8Array {
     const doc = RmDocument.parse(rm)
     doc.appendLine(
         {
@@ -84,7 +84,7 @@ function tabletDraw(rm: Uint8Array, line: Xy[], author = TABLET_AUTHOR): Uint8Ar
             moveId: null,
             points: polylineToPoints(line, { width: 8 }),
         },
-        { authorUuid: author },
+        parentId ? { authorUuid: author, parentId } : { authorUuid: author },
     )
     doc.normalizeLayout()
     return doc.serialize()
@@ -157,6 +157,45 @@ test('browser, tablet and stock strokes converge in every delivery order', () =>
         const starts = RmDocument.parse(bytes).blocks.flatMap(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength
             ? [b.line.points[0]!.x] : []).sort((a, b) => a - b)
         expect(starts).toEqual([10, 20, 30])
+    }
+})
+
+test('a concurrent tablet stroke stays in the deleted layer in either arrival order', () => {
+    const store = new CloudStore(':memory:')
+    try {
+        for (const order of ['ink-first', 'erase-first', 'unrelated', 'unrelated-first']) {
+            const initial = RmDocument.empty(TABLET_AUTHOR)
+            const layer = initial.defaultLayerId()!
+            const unrelated = order.startsWith('unrelated')
+            const target = unrelated ? initial.createLayer('Other', { authorUuid: TABLET_AUTHOR }) : layer
+            const bytes = unrelated ? tabletDraw(initial.serialize(), [{ x: 1, y: 1 }, { x: 2, y: 2 }]) : initial.serialize()
+            const ink = tabletDraw(bytes, [{ x: 20, y: 3 }, { x: 21, y: 6 }], WEB_AUTHOR, target)
+            const erase = (page: RmDocument) => {
+                const link = page.blocks.find(b => b.type === 'sceneGroupItem')!
+                link.nodeId = null
+                link.deletedLength = 1
+                return page.serialize()
+            }
+            const versions = [ink, erase(RmDocument.parse(bytes))]
+            store.putSnapshot(U, D, order, encodeSnapshotFixture(bytes))
+            const { revision } = store.reconstructDevicePage(U, D, order)
+            if (order === 'erase-first' || order === 'unrelated') versions.reverse()
+            for (const input of [...versions, ...versions]) {
+                store.applyDevicePut(U, D, order, input, revision)
+            }
+            const current = store.reconstructDevicePage(U, D, order)
+            const doc = RmDocument.parse(current.bytes)
+            expect(doc.layers().map(l => l.nodeId)).toEqual([target])
+            expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(1)
+            const parents = doc.blocks.flatMap(b => b.type === 'sceneLineItem' ? [b.parentId] : [])
+            expect(parents).toEqual(unrelated ? expect.arrayContaining([layer, target]) : [target])
+            if (unrelated) continue
+            store.applyDevicePut(U, D, order, erase(doc), current.revision)
+            const deleted = RmDocument.parse(store.reconstructDevicePage(U, D, order).bytes)
+            expect(deleted.layers().map(l => l.nodeId)).not.toContainEqual(layer)
+        }
+    } finally {
+        store.close()
     }
 })
 
