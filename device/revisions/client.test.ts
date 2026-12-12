@@ -622,6 +622,23 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.read(prior, page + '/ink')).toEqual(drawn)
             await expect(web.stageRestore(library, web.head(library)!, current, added))
                 .rejects.toBe('No saved page at this revision')
+            child.kill()
+            await child.exited
+            const withPhoto = web.head(library)!
+            const without = await web.stageRestore(library, withPhoto, [...packets.keys()][0]!, second)
+            await web.publish(without)
+            const asset = join(folder, second, 'photo.png')
+            child = start(retry)
+            await wait(() => puts.length >= 29)
+            expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(blank)
+            expect(await Bun.file(asset).exists()).toBe(false)
+            expect(await web.read(withPhoto, second + '/photo.png')).toEqual(image)
+            child.kill()
+            await child.exited
+            await web.publish(await web.stageRestore(library, without, withPhoto, second))
+            child = start(retry)
+            await wait(() => puts.length >= 30)
+            expect(await Bun.file(asset).bytes()).toEqual(image)
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })

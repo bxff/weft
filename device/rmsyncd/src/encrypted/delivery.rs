@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    native_capture::MAX_ASSET_BYTES,
+    native_capture::{directory, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES},
     server::AppState,
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
@@ -39,6 +39,7 @@ fn valid_image(file: &str, bytes: &[u8]) -> bool {
 
 pub(super) enum Target<'a> {
     Asset(&'a str, &'a str),
+    RetireAsset(&'a str, PathBuf),
     Ink(&'a str),
     Metadata(String),
     Catalogue,
@@ -75,7 +76,7 @@ struct Change<'a> {
 impl Change<'_> {
     fn page(&self) -> Option<&str> {
         match self.target_file {
-            Target::Ink(page) | Target::Asset(page, _) => Some(page),
+            Target::Ink(page) | Target::Asset(page, _) | Target::RetireAsset(page, _) => Some(page),
             Target::Metadata(_) | Target::Catalogue => None,
         }
     }
@@ -89,38 +90,80 @@ impl Change<'_> {
         Ok(())
     }
 
-    fn current(&self) -> io::Result<Option<String>> {
-        let parent = self.path.parent().ok_or_else(invalid)?;
+    fn current(path: &Path) -> io::Result<Option<String>> {
+        let parent = path.parent().ok_or_else(invalid)?;
         match parent.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
-            Err(e)
-                if matches!(self.target_file, Target::Asset(..))
-                    && e.kind() == io::ErrorKind::NotFound =>
-            {
-                return Ok(None)
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => return Err(invalid()),
         }
         let file = match regular_file(
             &File::open(parent)?,
-            self.path.file_name().unwrap(),
+            path.file_name().unwrap(),
             MAX_PAGE_BYTES,
         ) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        if io::copy(&mut file.take(MAX_PAGE_BYTES + 1), &mut hash)? > MAX_PAGE_BYTES {
+        hash_payload(&file, MAX_PAGE_BYTES, true, None).map(Some)
+    }
+
+    fn check_scene(&self, store: &Store, doc: &str) -> io::Result<()> {
+        if let Target::RetireAsset(page, _) = self.target_file {
+            if Self::current(&store.page_path(doc, page))?.as_ref() != Some(&self.target) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    // The old bytes remain in history. Stage the file beside its original
+    // name so a concurrent replacement cannot be unlinked by mistake.
+    fn retire(
+        &self,
+        store: &Store,
+        doc: &str,
+        page: &str,
+        staged: &Path,
+        resume: bool,
+    ) -> io::Result<()> {
+        let dir = directory(&store.xochitl_dir.canonicalize()?.join(doc).join(page))?;
+        let name = self.path.file_name().unwrap();
+        let temp = staged.file_name().unwrap();
+        let moved = !resume || restore::absent(staged)?;
+        if moved {
+            self.check_scene(store, doc)?;
+            rename_new(&dir, name, temp)?;
+        }
+        let hash = regular_file(&dir, temp, MAX_ASSET_BYTES)
+            .and_then(|f| hash_payload(&f, MAX_ASSET_BYTES, false, None));
+        let verified = hash.as_ref().ok() == self.prior.as_ref();
+        if !verified || self.check_scene(store, doc).is_err() {
+            if moved || verified {
+                let _ = rename_new(&dir, temp, name);
+            }
             return Err(invalid());
         }
-        Ok(Some(hex::encode(hash.finalize())))
+        remove_at(&dir, temp, 0)?;
+        dir.sync_all()
     }
 
     fn installed(&self) -> io::Result<bool> {
-        let value = self.current()?;
-        if value.as_ref() == Some(&self.target) {
+        let value = Self::current(&self.path)?;
+        let expected = if let Target::RetireAsset(_, staged) = &self.target_file {
+            if !restore::absent(staged)? {
+                return if value.is_none() {
+                    Ok(false)
+                } else {
+                    Err(invalid())
+                };
+            }
+            None
+        } else {
+            Some(&self.target)
+        };
+        if value.as_ref() == expected {
             Ok(true)
         } else if value == self.prior {
             Ok(false)
@@ -195,6 +238,16 @@ impl Notebook {
                 sync_directory(&store.xochitl_dir)?;
             }
             for change in &changes {
+                if let Target::RetireAsset(_, staged) = &change.target_file {
+                    // Once the image moved, the new scene was already on
+                    // disk. Even a return to the original bytes is a later edit.
+                    if resume && restore::absent(&change.path)? {
+                        change.check_scene(store, doc)?;
+                    }
+                    if !resume && !restore::absent(staged)? {
+                        return Err(invalid());
+                    }
+                }
                 if change.installed()? && !resume {
                     return Err(invalid());
                 }
@@ -210,18 +263,13 @@ impl Notebook {
                     }
                     continue;
                 }
-                let bytes = self
-                    .journal
-                    .lock()
-                    .unwrap()
-                    .read(&delivery.source, c.key)?
-                    .ok_or_else(invalid)?;
                 let verify = || {
                     if matches!(c.target_file, Target::Catalogue) {
                         if check()? != catalogue {
                             return Err(invalid());
                         }
                         for part in &changes {
+                            part.check_scene(store, doc)?;
                             if !matches!(part.target_file, Target::Catalogue)
                                 && !part.installed()?
                             {
@@ -242,6 +290,17 @@ impl Notebook {
                     }
                     Ok(())
                 };
+                if let Target::RetireAsset(page, staged) = &c.target_file {
+                    verify()?;
+                    c.retire(store, doc, page, staged, resume)?;
+                    continue;
+                }
+                let bytes = self
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .read(&delivery.source, c.key)?
+                    .ok_or_else(invalid)?;
                 if matches!(c.target_file, Target::Ink(_)) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
@@ -261,7 +320,7 @@ impl Notebook {
                     .await
                     .map_err(|_| invalid())?,
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
-                Target::Metadata(_) | Target::Catalogue => (),
+                Target::RetireAsset(..) | Target::Metadata(_) | Target::Catalogue => (),
             }
             paths.push(
                 c.path
@@ -278,6 +337,7 @@ impl Notebook {
         }
         check()?;
         for c in &changes {
+            c.check_scene(store, doc)?;
             if !c.installed()? {
                 return Err(invalid());
             }
@@ -355,7 +415,37 @@ impl Notebook {
             if !matches!(key, "metadata" | "content") {
                 previous = None;
             }
-            let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
+            let Some(bytes) = log.read(&delivery.source, key)? else {
+                let (Target::Asset(page, name), path) = native_file(
+                    store,
+                    &self.document,
+                    key,
+                    &log.read(&delivery.parent, key)?.ok_or_else(invalid)?,
+                )?
+                else {
+                    return Err(invalid());
+                };
+                let scene = log
+                    .read(&delivery.source, &format!("{page}/ink"))?
+                    .ok_or_else(invalid)?;
+                if !framed(&scene)
+                    || scene
+                        .windows(name.len())
+                        .any(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+                {
+                    return Err(invalid());
+                }
+                let staged =
+                    path.with_file_name(format!(".weft-retire-{}-{name}", delivery.source));
+                changes.push(Change {
+                    key,
+                    path,
+                    prior,
+                    target_file: Target::RetireAsset(page, staged),
+                    target: sha256_hex(&scene),
+                });
+                continue;
+            };
             let (target_file, path) = if key == "content" {
                 pages = check_catalogue(previous.as_deref().ok_or_else(invalid)?, &bytes)
                     .ok_or_else(invalid)?;
@@ -386,9 +476,10 @@ impl Notebook {
         changes.sort_by_key(|c| match c.target_file {
             Target::Asset(..) => 0,
             Target::Ink(_) => 1,
-            Target::Metadata(_) => 2,
+            Target::RetireAsset(..) => 2,
+            Target::Metadata(_) => 3,
             // Updating the catalogue invalidates the guard on all other files.
-            Target::Catalogue => 3,
+            Target::Catalogue => 4,
         });
         let added: std::collections::HashSet<_> = changes
             .iter()

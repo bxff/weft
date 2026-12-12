@@ -252,7 +252,7 @@ fn write_manifest(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
     dir.sync_all()
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(crate) fn directory(path: &Path) -> io::Result<File> {
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err(invalid("capture directory path is not absolute"));
@@ -358,11 +358,13 @@ fn verify_existing(
     Ok(true)
 }
 
-fn remove_at(dir: &File, name: &OsStr, flags: libc::c_int) {
-    if let Ok(name) = CString::new(name.as_bytes()) {
-        // SAFETY: the directory fd is live and the name is NUL-terminated.
-        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) };
+pub(crate) fn remove_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
+    let name = CString::new(name.as_bytes())?;
+    // SAFETY: the directory fd is live and the name is NUL-terminated.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn create_draft(spool: &File) -> io::Result<(String, File)> {
@@ -376,7 +378,7 @@ fn create_draft(spool: &File) -> io::Result<(String, File)> {
             return match open_at(spool, OsStr::new(&name), libc::O_RDONLY | libc::O_DIRECTORY) {
                 Ok(dir) => Ok((name, dir)),
                 Err(error) => {
-                    remove_at(spool, OsStr::new(&name), libc::AT_REMOVEDIR);
+                    let _ = remove_at(spool, OsStr::new(&name), libc::AT_REMOVEDIR);
                     Err(error)
                 }
             };
@@ -397,10 +399,10 @@ fn discard_draft<'a>(
     manifest_name: &str,
 ) {
     for file in files {
-        remove_at(draft, OsStr::new(file), 0);
+        let _ = remove_at(draft, OsStr::new(file), 0);
     }
-    remove_at(draft, OsStr::new(manifest_name), 0);
-    remove_at(parent, name, libc::AT_REMOVEDIR);
+    let _ = remove_at(draft, OsStr::new(manifest_name), 0);
+    let _ = remove_at(parent, name, libc::AT_REMOVEDIR);
 }
 
 pub(crate) fn rename_new(dir: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
