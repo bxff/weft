@@ -709,6 +709,18 @@ export class Notebook {
     }
 }
 
+// One new tablet, one writer. Every notebook starts from its own verified head.
+export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof Notebook.recover>>[]) {
+    const profiles = sessions.map(session => session.tabletProfile(token))
+    const first = profiles[0]
+    if (!first || profiles.some(p => p.sync.relay !== first.sync.relay)) throw Error('Expected notebooks on one relay')
+    const encrypted = profiles.map(p => ({ ...p.encrypted[0]!, from: p.sync.from }))
+    if (new Set(encrypted.map(b => b.library)).size !== encrypted.length ||
+        new Set(encrypted.map(b => b.document.toLowerCase())).size !== encrypted.length) throw Error('Duplicate notebook')
+    const { relay, replica } = first.sync
+    return { encrypted, sync: { relay, replica, token } }
+}
+
 // Keep the web settings page independent of the generated WASM bindings.
 export async function enroll(relay: string, document: string, pair: () => Promise<string>) {
     await init()

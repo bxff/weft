@@ -26,18 +26,25 @@ pub struct Connection {
     relay: String,
     token: String,
     replica: String,
-    from: Option<String>,
+    #[serde(default, deserialize_with = "pin")]
+    pub from: Option<String>,
     #[serde(skip, default = "http_client")]
     client: io::Result<Client>,
 }
 
+// An explicit null must not turn recovery into a first upload.
+pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 impl Connection {
-    pub fn connect(&self, library: &str) -> io::Result<Relay> {
+    pub fn connect(&self, library: &str, pin: Option<String>) -> io::Result<Relay> {
+        let from = pin.or_else(|| self.from.clone());
         if self.token.is_empty()
             || !self.token.bytes().all(|b| b.is_ascii_graphic())
             || self.replica == library
             || !identifier(&self.replica, 32)
-            || self.from.as_ref().is_some_and(|pin| !identifier(pin, 64))
+            || from.as_ref().is_some_and(|pin| !identifier(pin, 64))
         {
             return Err(invalid());
         }
@@ -46,9 +53,9 @@ impl Connection {
         Ok(Relay {
             feed: Feed::new(&self.relay, library, auth, client)?,
             writer: self.replica.clone(),
-            from: self.from.clone(),
+            initial: from.is_none(),
+            from,
             sent: 0,
-            initial: self.from.is_none(),
         })
     }
 }

@@ -10,7 +10,7 @@ import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey } from './client'
+import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -460,9 +460,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             // A new writer may only fork from the version actually on disk.
             const peerImage = join(copy, document, page, 'photo.png')
             const peerPage = join(copy, document, page + '.rm')
-            const blocked = async (from: string, profile = peerProfile, folder = copy, reason = 'Encrypted enrollment pending') => {
+            const blocked = async (from: string, profile: typeof peerProfile | ReturnType<typeof restoreTablet> = peerProfile,
+                folder = copy, reason = 'Encrypted enrollment pending') => {
                 const count = puts.length
-                writeFileSync(config, JSON.stringify({ ...profile, sync: { ...profile.sync, from } }))
+                writeFileSync(config, JSON.stringify('from' in profile.sync ? { ...profile, sync: { ...profile.sync, from } } : profile))
                 child = start(folder)
                 let log = ''
                 for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
@@ -503,7 +504,8 @@ test('the companion captures offline undo and image replacements, then reconcile
             const fresh = join(root, 'fresh')
             mkdirSync(fresh)
             const latest = await recover(keyFile)
-            const freshProfile = latest.tabletProfile(token)
+            const freshProfile = restoreTablet(token, [latest])
+            expect(() => restoreTablet(token, [latest, latest])).toThrow('Duplicate notebook')
             latest.book.close()
             writeFileSync(config, JSON.stringify(freshProfile))
             child = start(fresh)
@@ -528,7 +530,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.pull()
             expect(await web.read(web.head(writer)!, overlay)).toEqual(updated)
             expect(await web.read(web.head(writer)!, page + '/overlay')).toBeUndefined()
-            expect(await web.read(freshProfile.sync.from, overlay)).toEqual(shapes)
+            expect(await web.read(freshProfile.encrypted[0]!.from, overlay)).toEqual(shapes)
             expect(await Bun.file(join(fresh, document, overlay)).exists()).toBe(false)
             writeFileSync(join(fresh, document, second + '.rm'), drawn)
             await wait(() => puts.length >= 17)
@@ -543,7 +545,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             mkdirSync(folder, { recursive: true })
             freshProfile.sync.replica = crypto.randomUUID().replaceAll('-', '')
             const marker = join(folder, '.weft-enroll-' + freshProfile.sync.replica)
-            const pin = freshProfile.sync.from
+            const pin = freshProfile.encrypted[0]!.from
             writeFileSync(marker, 'wrong')
             await blocked(pin, freshProfile, retry)
             expect(await Bun.file(marker).text()).toBe('wrong')

@@ -32,6 +32,8 @@ struct Enrollment {
     document: String,
     library: String,
     key: String,
+    #[serde(default, deserialize_with = "weft_revisions::relay::pin")]
+    from: Option<String>,
 }
 
 pub struct Notebook {
@@ -77,8 +79,16 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
     require_private(file, "Private notebook configuration required")?;
     let mut documents = BTreeSet::new();
     let mut libraries = BTreeSet::new();
+    let pinned = profile
+        .encrypted
+        .iter()
+        .filter(|b| b.from.is_some())
+        .count();
+    let single = profile.sync.as_ref().is_some_and(|s| s.from.is_some());
     if !meta.is_file()
         || profile.encrypted.is_empty()
+        || (single && profile.encrypted.len() != 1)
+        || (pinned > 0 && (single || profile.sync.is_none() || pinned != profile.encrypted.len()))
         || profile.encrypted.iter().any(|b| {
             !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
         })
@@ -109,12 +119,13 @@ impl Enrollment {
             document,
             library,
             key,
+            from,
         } = self;
         let vault = Vault::from_hex(&library, &key).map_err(io::Error::other)?;
         if !uuid(&document) {
             return Err(invalid());
         }
-        let relay = sync.map(|c| c.connect(&library)).transpose()?;
+        let relay = sync.map(|c| c.connect(&library, from)).transpose()?;
         let joining = relay.as_ref().filter(|r| r.from.is_some());
         let dir = root.join(match joining {
             Some(r) => format!("history-{library}-{}", r.writer),
