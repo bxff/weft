@@ -83,11 +83,29 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
         "",
         page(Some(b"xy"), Some(b"xyz")),
     );
+    let cached = log.checkpoint(&merged, "ink", b"xy").unwrap();
+    assert!(log.checkpoint(&merged, "ink", b"wrong").is_err());
     let mut restarted = history();
     disk.swap(1, 2); // a previously frozen fork arrived after the live edit
     for (branch, parent, id, bytes) in &disk {
         restarted.ingest(branch, parent, id, bytes).unwrap();
     }
+    // The draft has identical ink but its cache belongs to another revision.
+    assert!(restarted.resume(&a, "ink", &cached).is_err());
+    let mut corrupt = cached.clone();
+    corrupt[1] ^= 1;
+    assert!(restarted.resume(&merged, "ink", &corrupt).is_err());
+    assert!(restarted.resume(&restored, "ink", &cached).is_err());
+    assert!(restarted.resume(&b, "photo", &cached).is_err());
+    let prior = restarted.resume(&merged, "ink", &cached).unwrap();
+    let restore_bytes = &disk.iter().find(|r| r.2 == restored).unwrap().3;
+    assert_eq!(
+        restarted
+            .apply(&restored, restore_bytes, "ink", Some(prior))
+            .unwrap()
+            .unwrap(),
+        b"x"
+    );
     let read = |tip: &str, key: &str| {
         restarted
             .replay(tip, key)
@@ -162,6 +180,7 @@ fn a_small_edit_is_a_delta_bound_to_its_actual_input() {
     let deleted = Vault::id(&erase);
     log.ingest(&live, &id, &deleted, &erase).unwrap();
     log.ingest(&live, &root, &id, &second).unwrap();
+    assert!(log.checkpoint(&deleted, "ink", &[]).is_err());
     assert_eq!(log.head(&live), Some(deleted.clone()));
     assert!(log.replay(&deleted, "ink").unwrap().is_empty());
     assert_eq!(log.replay(&id, "ink").unwrap(), [root, id]);

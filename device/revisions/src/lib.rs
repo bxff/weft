@@ -53,6 +53,19 @@ impl Vault {
     // Wire format: version || nonce || ciphertext || tag. Bind the library
     // and purpose without revealing the object type in its header.
     pub fn seal(&self, kind: Kind, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.encrypt(kind, bytes, "")
+    }
+
+    pub fn open(&self, kind: Kind, id: &str, object: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if Self::id(object) != id {
+            return Err(INVALID);
+        }
+        self.decrypt(kind, object, "")
+    }
+}
+
+impl Vault {
+    fn encrypt(&self, kind: Kind, bytes: &[u8], binding: &str) -> Result<Vec<u8>, &'static str> {
         let nonce = random::<NONCE>()?;
         let mut object = Vec::with_capacity(1 + NONCE + bytes.len() + TAG);
         object.push(VERSION);
@@ -62,7 +75,7 @@ impl Vault {
             .cipher
             .encrypt_in_place_detached(
                 (&nonce).into(),
-                &self.context(kind),
+                &self.context(kind, binding),
                 &mut object[1 + NONCE..],
             )
             .map_err(|_| "Encryption failed")?;
@@ -70,8 +83,8 @@ impl Vault {
         Ok(object)
     }
 
-    pub fn open(&self, kind: Kind, id: &str, object: &[u8]) -> Result<Vec<u8>, &'static str> {
-        if object.len() < 1 + NONCE + TAG || object[0] != VERSION || Self::id(object) != id {
+    fn decrypt(&self, kind: Kind, object: &[u8], binding: &str) -> Result<Vec<u8>, &'static str> {
+        if object.len() < 1 + NONCE + TAG || object[0] != VERSION {
             return Err(INVALID);
         }
         let (nonce, msg) = object[1..].split_at(NONCE);
@@ -80,16 +93,20 @@ impl Vault {
                 nonce.into(),
                 Payload {
                     msg,
-                    aad: &self.context(kind),
+                    aad: &self.context(kind, binding),
                 },
             )
             .map_err(|_| INVALID)
     }
-}
 
-impl Vault {
-    fn context(&self, kind: Kind) -> Vec<u8> {
-        [b"weft".as_slice(), &[VERSION, kind as u8], &self.scope].concat()
+    fn context(&self, kind: Kind, binding: &str) -> Vec<u8> {
+        [
+            b"weft".as_slice(),
+            &[VERSION, kind as u8],
+            &self.scope,
+            binding.as_bytes(),
+        ]
+        .concat()
     }
 }
 

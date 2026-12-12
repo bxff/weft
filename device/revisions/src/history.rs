@@ -371,6 +371,44 @@ impl History {
         Ok(path)
     }
 
+    // A cache is disposable. Only an exact version on the replay path can
+    // substitute for the original packets, which remain available for history.
+    pub fn cache_id(&self, id: &str, key: &str) -> Result<String, &'static str> {
+        let entry = self.entries.get(id).ok_or(STALE)?;
+        let slot = entry.files.keys().position(|k| k == key).ok_or(INVALID)?;
+        Ok(format!("{id}-{slot}"))
+    }
+
+    pub fn checkpoint(&self, id: &str, key: &str, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        self.verify_checkpoint(id, key, bytes)?;
+        self.vault
+            .encrypt(Kind::Data, bytes, &self.cache_id(id, key)?)
+    }
+
+    pub fn resume(&self, id: &str, key: &str, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if sealed.len() > LIMIT + 1 + NONCE + TAG {
+            return Err(INVALID);
+        }
+        let bytes = self
+            .vault
+            .decrypt(Kind::Data, sealed, &self.cache_id(id, key)?)?;
+        self.verify_checkpoint(id, key, &bytes)?;
+        Ok(bytes)
+    }
+
+    fn verify_checkpoint(&self, id: &str, key: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        let saved = self
+            .entries
+            .get(id)
+            .and_then(|e| e.files.get(key))
+            .copied()
+            .flatten();
+        if bytes.len() > LIMIT || saved != hash(Some(bytes)) {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
     pub fn apply(
         &self,
         id: &str,
