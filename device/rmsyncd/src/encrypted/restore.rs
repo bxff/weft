@@ -49,11 +49,8 @@ impl Notebook {
         }
         let metadata = read("metadata")?;
         let value: serde_json::Value = serde_json::from_slice(&metadata)?;
-        let parent = value["parent"].as_str().ok_or_else(invalid)?;
-        if value["type"] != "DocumentType"
-            || value.get("deleted").is_some_and(|v| v != false)
-            || !store.can_apply_parent(doc, parent)
-        {
+        let parent = delivery::document_parent(&value)?;
+        if !store.can_apply_parent(doc, parent) {
             return Err(invalid());
         }
         let pages = notebook_pages(&read("content")?).map_err(io::Error::other)?;
@@ -71,7 +68,7 @@ impl Notebook {
             let bytes = read(key)?;
             let path = match key {
                 "content" | "pagedata" => root.join(format!("{doc}.{key}")),
-                _ => delivery::native_file(store, doc, key, &bytes)?.2,
+                _ => delivery::native_file(store, doc, key, &bytes)?.1,
             };
             targets.insert(key, (path, sha256_hex(&bytes)));
         }

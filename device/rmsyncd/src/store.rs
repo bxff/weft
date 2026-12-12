@@ -1009,10 +1009,7 @@ impl Store {
                 return false;
             }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
-            let Ok(raw) = std::fs::read(path) else {
-                return false;
-            };
-            let Ok(metadata) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            let Ok(metadata) = read_inventory_metadata(&path) else {
                 return false;
             };
             if metadata["type"] != "CollectionType"

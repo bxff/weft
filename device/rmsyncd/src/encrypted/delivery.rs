@@ -4,6 +4,7 @@ use crate::{
     server::AppState,
     store::{atomic_write_checked, sha256_hex, Store},
 };
+use serde_json::Value;
 use weft_revisions::Delivery;
 
 fn framed(page: &[u8]) -> bool {
@@ -36,39 +37,117 @@ fn valid_image(file: &str, bytes: &[u8]) -> bool {
     valid_asset_filename(file) && bytes.len() as u64 <= MAX_ASSET_BYTES && image
 }
 
+pub(super) enum Target<'a> {
+    Asset(&'a str, &'a str),
+    Ink(&'a str),
+    Metadata(String),
+}
+
 pub(super) fn native_file<'a>(
     store: &Store,
     doc: &str,
     key: &'a str,
     bytes: &[u8],
-) -> io::Result<(&'a str, &'a str, PathBuf)> {
+) -> io::Result<(Target<'a>, PathBuf)> {
     let (page, file) = key
         .split_once('/')
         .filter(|(p, _)| uuid(p))
         .ok_or_else(invalid)?;
-    let path = match file {
-        "ink" if framed(bytes) => store.page_path(doc, page),
-        _ if valid_image(file, bytes) => store.xochitl_dir.join(doc).join(key),
-        _ => return Err(invalid()),
+    match file {
+        "ink" if framed(bytes) => Ok((Target::Ink(page), store.page_path(doc, page))),
+        _ if valid_image(file, bytes) => Ok((
+            Target::Asset(page, file),
+            store.xochitl_dir.join(doc).join(key),
+        )),
+        _ => Err(invalid()),
+    }
+}
+
+pub(super) fn document_parent(value: &Value) -> io::Result<&str> {
+    if value["type"] != "DocumentType" || value.get("deleted").is_some_and(|v| v != false) {
+        return Err(invalid());
+    }
+    value["parent"].as_str().ok_or_else(invalid)
+}
+
+// Install the exact revision. Bumping the version again here would turn
+// delivery into another local edit on the next scan.
+fn metadata_parent(prior: &[u8], next: &[u8]) -> io::Result<String> {
+    let mut before: Value = serde_json::from_slice(prior)?;
+    let after: Value = serde_json::from_slice(next)?;
+    let parent = document_parent(&after)?;
+    if document_parent(&before)? == "trash"
+        || after["visibleName"].as_str().is_none_or(str::is_empty)
+    {
+        return Err(invalid());
+    }
+    let version = |m: &Value| {
+        m.get("version")
+            .map_or(Ok(1), |v| v.as_u64().ok_or_else(invalid))
     };
-    Ok((page, file, path))
+    let modified = |m: &Value| {
+        m.get("lastModified").map_or(Ok(0), |v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(invalid)
+        })
+    };
+    let changed =
+        before["visibleName"] != after["visibleName"] || before["parent"] != after["parent"];
+    let (old, new) = (version(&before)?, version(&after)?);
+    if new < old
+        || (changed && new == old)
+        || new == u64::MAX
+        || modified(&after)? < modified(&before)?
+    {
+        return Err(invalid());
+    }
+    for key in ["parent", "visibleName", "version", "lastModified"] {
+        if let Some(v) = after.get(key) {
+            before[key] = v.clone();
+        }
+    }
+    if before != after {
+        return Err(invalid());
+    }
+    Ok(parent.into())
 }
 
 struct Change<'a> {
     key: &'a str,
-    page: &'a str,
-    file: &'a str,
+    target_file: Target<'a>,
     path: PathBuf,
     prior: Option<String>,
     target: String,
 }
 
 impl Change<'_> {
+    fn page(&self) -> Option<&str> {
+        match self.target_file {
+            Target::Ink(page) | Target::Asset(page, _) => Some(page),
+            Target::Metadata(_) => None,
+        }
+    }
+
+    fn check_destination(&self, store: &Store, doc: &str) -> io::Result<()> {
+        if let Target::Metadata(parent) = &self.target_file {
+            if !store.can_apply_parent(doc, parent) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     fn current(&self) -> io::Result<Option<String>> {
         let parent = self.path.parent().ok_or_else(invalid)?;
         match parent.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
-            Err(e) if self.file != "ink" && e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e)
+                if matches!(self.target_file, Target::Asset(..))
+                    && e.kind() == io::ErrorKind::NotFound =>
+            {
+                return Ok(None)
+            }
             _ => return Err(invalid()),
         }
         let file = match regular_file(
@@ -144,7 +223,7 @@ impl Notebook {
         let mut guards = Vec::new();
         for page in changes
             .iter()
-            .map(|c| c.page)
+            .filter_map(Change::page)
             .collect::<std::collections::BTreeSet<_>>()
         {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
@@ -178,6 +257,7 @@ impl Notebook {
                     if let Some(lock) = &locks {
                         lock.verify()?;
                     }
+                    c.check_destination(store, doc)?;
                     if FileStamp::from_metadata(&content.symlink_metadata()?).as_ref()
                         != Some(&catalogue)
                         || c.installed()?
@@ -186,10 +266,10 @@ impl Notebook {
                     }
                     Ok(())
                 };
-                if c.file == "ink" {
-                    atomic_write_checked(&c.path, &bytes, true, |_| verify())?;
+                if let Target::Asset(page, file) = c.target_file {
+                    store.write_asset_if(doc, page, file, &bytes, true, || verify().is_ok())?;
                 } else {
-                    store.write_asset_if(doc, c.page, c.file, &bytes, true, || verify().is_ok())?;
+                    atomic_write_checked(&c.path, &bytes, true, |_| verify())?;
                 }
             }
             Ok(())
@@ -197,13 +277,15 @@ impl Notebook {
         drop(guards);
         let mut paths = Vec::new();
         for c in &changes {
-            if c.file == "ink" {
-                store
-                    .certify_page_for_refresh(doc, c.page, c.prior.as_deref(), &c.target)
+            match c.target_file {
+                Target::Ink(page) => store
+                    .certify_page_for_refresh(doc, page, c.prior.as_deref(), &c.target)
                     .await
-                    .map_err(|_| invalid())?;
-            } else {
-                store.certify_initial_asset(doc, c.page, &c.path)?;
+                    .map_err(|_| invalid())?,
+                Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
+                // A prior rename may have succeeded just before a crash.
+                Target::Metadata(_) if resume => sync_directory(&store.xochitl_dir)?,
+                Target::Metadata(_) => (),
             }
             paths.push(
                 c.path
@@ -231,9 +313,11 @@ impl Notebook {
         let mut files = inventory(&store.xochitl_dir, &self.document)?;
         let order = store.notebook_order(&self.document).ok_or_else(invalid)?;
         for c in changes {
-            if !order.iter().any(|p| p == c.page) || !files.contains_key(&format!("{}/ink", c.page))
-            {
-                return Err(invalid());
+            c.check_destination(store, &self.document)?;
+            if let Some(page) = c.page() {
+                if !order.iter().any(|p| p == page) || !files.contains_key(&format!("{page}/ink")) {
+                    return Err(invalid());
+                }
             }
         }
         Ok(files.remove("content").ok_or_else(invalid)?.1)
@@ -247,22 +331,59 @@ impl Notebook {
             &delivery.source,
             delivery.keys.iter().map(String::as_str),
         )? {
-            let prior = log.read(&delivery.parent, key)?.map(|b| sha256_hex(&b));
+            let mut previous = log.read(&delivery.parent, key)?;
+            let prior = previous.as_deref().map(sha256_hex);
+            if key != "metadata" {
+                previous = None;
+            }
             let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
-            let (page, file, path) = native_file(store, &self.document, key, &bytes)?;
-            if file == "ink" && prior.is_none() {
+            let (target_file, path) = if key == "metadata" {
+                let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)?;
+                (
+                    Target::Metadata(parent),
+                    store
+                        .xochitl_dir
+                        .join(format!("{}.metadata", self.document)),
+                )
+            } else {
+                native_file(store, &self.document, key, &bytes)?
+            };
+            if matches!(target_file, Target::Ink(_)) && prior.is_none() {
                 return Err(invalid());
             }
             changes.push(Change {
                 key,
-                page,
-                file,
+                target_file,
                 path,
                 prior,
                 target: sha256_hex(&bytes),
             });
         }
-        changes.sort_by_key(|c| c.file == "ink");
+        changes.sort_by_key(|c| match c.target_file {
+            Target::Asset(..) => 0,
+            Target::Ink(_) => 1,
+            Target::Metadata(_) => 2,
+        });
         Ok(changes)
     }
+}
+
+#[test]
+fn metadata_stamps_cannot_hide_other_changes() {
+    use serde_json::json;
+    let start = json!({"type":"DocumentType","parent":"","visibleName":"Notes","lastModified":"4"});
+    let accepts = |changes: Value| {
+        let mut next = start.clone();
+        next.as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        metadata_parent(start.to_string().as_bytes(), next.to_string().as_bytes()).is_ok()
+    };
+    assert!(accepts(json!({"lastModified":"5"})));
+    assert!(accepts(json!({"version":2,"visibleName":"Renamed"})));
+    assert!(!accepts(json!({"version":1,"parent":"folder"})));
+    assert!(!accepts(json!({"version":2,"lastModified":"3"})));
+    assert!(!accepts(json!({"version":2,"deleted":true})));
+    assert!(!accepts(json!({"version":2,"other":true})));
+    assert!(!accepts(json!({"version":u64::MAX})));
 }

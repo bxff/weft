@@ -428,16 +428,16 @@ test('the companion captures offline undo and image replacements, then reconcile
             // A new writer may only fork from the version actually on disk.
             const peerImage = join(copy, document, page, 'photo.png')
             const peerPage = join(copy, document, page + '.rm')
-            const blocked = async (from: string, profile = peerProfile, folder = copy) => {
+            const blocked = async (from: string, profile = peerProfile, folder = copy, reason = 'Encrypted enrollment pending') => {
                 const count = puts.length
                 writeFileSync(config, JSON.stringify({ ...profile, sync: { ...profile.sync, from } }))
                 child = start(folder)
                 let log = ''
                 for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
                     log += chunk
-                    if (log.includes('Encrypted enrollment pending')) break
+                    if (log.includes(reason)) break
                 }
-                expect(log).toContain('Encrypted enrollment pending')
+                expect(log).toContain(reason)
                 child.kill()
                 await child.exited
                 expect(puts).toHaveLength(count)
@@ -523,6 +523,33 @@ test('the companion captures offline undo and image replacements, then reconcile
             child = start(retry)
             await wait(() => puts.length >= 19)
             expect(await Bun.file(join(folder, second + '.rm')).bytes()).toEqual(drawn)
+            child.kill()
+            await child.exited
+            // A folder on the receiving tablet can differ from the sender.
+            const parent = crypto.randomUUID()
+            const destination = join(retry, parent + '.metadata')
+            const meta = join(retry, document + '.metadata')
+            const moved = encode(JSON.stringify({ ...metadata, parent, visibleName: 'Field notes', version: 2 }))
+            const move = new Changes()
+            move.put('metadata', encode(JSON.stringify(metadata)), moved)
+            move.put(page + '/ink', blank, drawn)
+            writeFileSync(destination, JSON.stringify({ type: 'CollectionType', parent }))
+            await web.pull()
+            await web.publish(await web.stage(library, web.head(library)!, move))
+            await blocked(pin, freshProfile, retry, 'Encrypted notebook pending')
+            expect(await Bun.file(meta).json()).toEqual(metadata)
+            expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(blank)
+            writeFileSync(destination, JSON.stringify({ type: 'CollectionType', parent: '' }))
+            child = start(retry)
+            await wait(() => puts.length >= 20)
+            expect(await Bun.file(meta).bytes()).toEqual(moved)
+            expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(drawn)
+            writeFileSync(join(folder, second + '.rm'), blank)
+            await wait(() => puts.length >= 22)
+            await web.pull()
+            expect(await web.read(web.head(library)!, 'metadata')).toEqual(moved)
+            expect(await web.read(web.head(library)!, second + '/ink')).toEqual(blank)
+            expect(puts.length).toBe(22)
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
