@@ -2,7 +2,7 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
-Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision, a combined move and reorder or a restore from an offline save. They can also misread a large source file. The current clients still read earlier revisions.
+Update the companion, browser client and any scripts together. Older clients can miss saves on another branch or read only part of a large file. Current clients can read earlier revisions.
 
 ## Try it locally
 
@@ -34,7 +34,7 @@ To run the companion on a local copy, set `TEST_LIBRARY` to the directory contai
 
 A tablet save can span several uploads. A native page can be up to 32 MiB. The companion backs up PDFs and EPUBs up to 128 MiB, splitting large files into 16 MiB pieces before encryption. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.
 
-For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space.
+Each save records the bytes that changed. For instance, adding your first stroke can change both the author list at the top of a file and the ink at the end. Weft can reuse the bytes in between. It compresses the change before encryption when that saves space.
 
 When the companion or Rust SDK reopens the history, it checks each block of 32 revisions. If every revision in a block fits in 2 KiB, it stores the block in one file. Every revision stays readable. Earlier preview builds can’t open a packed history.
 
@@ -51,7 +51,7 @@ After the first upload, **Check a recovery key** verifies the notebook without w
 
 Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
 
-**History** includes the edits you saved offline, even when they synced together. **Restore** brings back that version of the page and its photos. Later edits stay in history.
+**Undo** and **Redo** follow your edits on the open page. **History** shows saved versions, including the ones you made offline. A single save can contain several strokes. **Restore** brings back the selected page and its photos. Later edits stay in history.
 
 While the notebook is open, Weft sends saved edits and checks for updates. A change from another device appears when you finish drawing or typing. Choose **Sync** to check immediately.
 

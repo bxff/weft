@@ -2272,6 +2272,7 @@ dependencies = [
  "hex",
  "indexmap",
  "lz4_flex",
+ "memchr",
  "postcard",
  "reqwest",
  "serde",

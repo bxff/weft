@@ -34,7 +34,7 @@ fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
     })
 }
 
-fn retained(a: &[u8], b: &[u8]) -> (usize, usize) {
+fn retained(a: &[u8], b: &[u8]) -> (usize, usize, Option<CopyRun>) {
     let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let suffix = a[prefix..]
         .iter()
@@ -42,13 +42,71 @@ fn retained(a: &[u8], b: &[u8]) -> (usize, usize) {
         .zip(b[prefix..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    (prefix, suffix)
+    let middle = unchanged_middle(&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    (prefix, suffix, middle)
+}
+
+// A new writer can change the author table and append a stroke at
+// opposite ends of a page. Keep the unchanged ink between the edits.
+// The high bit is invalid in a v1 suffix (files are at most 32 MiB).
+const MIDDLE: u32 = 1 << 31;
+
+#[derive(Default, Serialize, Deserialize)]
+struct CopyRun {
+    start: u32,
+    len: u32,
+    split: u32,
+}
+
+fn unchanged_middle(before: &[u8], insert: &[u8]) -> Option<CopyRun> {
+    const SEED: usize = 256;
+    if before.len().min(insert.len()) < 4096 {
+        return None;
+    }
+    let at = (insert.len() - SEED) / 2;
+    let found = memchr::memmem::find(before, &insert[at..at + SEED])?;
+    let left = before[..found]
+        .iter()
+        .rev()
+        .zip(insert[..at].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let right = before[found..]
+        .iter()
+        .zip(&insert[at..])
+        .take_while(|(x, y)| x == y)
+        .count();
+    (left + right >= 4096).then_some(CopyRun {
+        start: (found - left) as u32,
+        len: (left + right) as u32,
+        split: (at - left) as u32,
+    })
 }
 
 impl Patch {
     // A restore can point at a verified version without repeating its bytes.
     fn reference(&self, action: Action) -> bool {
         action == Action::Restore && self.prefix == 0 && self.suffix == 0 && self.insert.is_empty()
+    }
+
+    // The copy and both literals are relative to the trimmed region.
+    fn runs(&self) -> Option<(CopyRun, &[u8])> {
+        let (run, literals) = if self.suffix & MIDDLE != 0 {
+            let (run, data) = postcard::take_from_bytes::<CopyRun>(&self.insert).ok()?;
+            if run.len < 4096 || run.split as usize > data.len() {
+                return None;
+            }
+            (run, data)
+        } else {
+            (CopyRun::default(), self.insert.as_slice())
+        };
+        let outer = u64::from(self.prefix) + u64::from(self.suffix & !MIDDLE);
+        let retained = outer + u64::from(run.len);
+        let size = retained + literals.len() as u64;
+        (retained + u64::from(run.start) <= self.before.map_or(0, |f| u64::from(f.len))
+            && size <= LIMIT as u64
+            && size == self.after.map_or(0, |f| u64::from(f.len)))
+        .then_some((run, literals))
     }
 
     // The output of a replacement is checked again on materialization.
@@ -62,12 +120,11 @@ impl Patch {
         if self.reference(action) {
             return true;
         }
-        let retained = u64::from(self.prefix) + u64::from(self.suffix);
-        let size = retained + self.insert.len() as u64;
-        retained <= self.before.map_or(0, |f| u64::from(f.len))
-            && size <= LIMIT as u64
-            && size == self.after.map_or(0, |f| u64::from(f.len))
-            && (retained > 0 || self.after.is_none() || self.after == hash(Some(&self.insert)))
+        self.runs().is_some()
+            && (self.prefix != 0
+                || self.suffix != 0
+                || self.after.is_none()
+                || self.after == hash(Some(&self.insert)))
     }
 
     fn apply(&self, prior: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, &'static str> {
@@ -78,20 +135,59 @@ impl Patch {
             return Ok(None);
         }
         let mut data = prior.unwrap_or_default();
+        let (run, literals) = self.runs().ok_or(INVALID)?;
         let start = self.prefix as usize;
-        let end = data
-            .len()
-            .checked_sub(self.suffix as usize)
-            .ok_or(INVALID)?;
-        if start > end || start + self.suffix as usize + self.insert.len() > LIMIT {
-            return Err(INVALID);
+        let end = data.len() - (self.suffix & !MIDDLE) as usize;
+        let middle = start + run.start as usize;
+        let (left, right) = literals.split_at(run.split as usize);
+        if run.len == 0 {
+            data.splice(start..end, right.iter().copied());
+        } else {
+            // Build the result once. Applying two splices in place could
+            // grow the buffer past the file limit before the second splice.
+            data = [
+                &data[..start],
+                left,
+                &data[middle..middle + run.len as usize],
+                right,
+                &data[end..],
+            ]
+            .concat();
         }
-        data.splice(start..end, self.insert.iter().copied());
         if hash(Some(&data)) != self.after {
             return Err(INVALID);
         }
         Ok(Some(data))
     }
+}
+
+#[test]
+fn adding_an_author_and_a_stroke_reuses_the_ink_between_them() {
+    let first: Vec<_> = (0..2048u32).flat_map(u32::to_le_bytes).collect();
+    let mut second = first.clone();
+    second[7999] ^= 1;
+    second.splice(100..130, b"author".iter().copied());
+    let mut changes = Changes::new();
+    changes
+        .put("ink".into(), Some(first.clone()), Some(second.clone()))
+        .unwrap();
+    let patch = &mut changes.0[0].1;
+    assert!(patch.insert.len() < 32 && patch.suffix & MIDDLE != 0);
+    assert!(patch.apply(Some(second.clone())).is_err());
+    assert_eq!(patch.apply(Some(first.clone())).unwrap(), Some(second));
+    let size = patch.after.unwrap().len - patch.prefix - (patch.suffix & !MIDDLE);
+    for (start, split) in [(u32::MAX, 0), (0, u32::MAX)] {
+        let invalid = CopyRun {
+            start,
+            len: size,
+            split,
+        };
+        patch.insert = postcard::to_allocvec(&invalid).unwrap();
+        assert!(!patch.valid(Action::Edit));
+        assert!(patch.apply(Some(first.clone())).is_err());
+    }
+    patch.insert.clear();
+    assert!(!patch.valid(Action::Edit));
 }
 
 // One change set covers all files in a save, including images and page order.
@@ -180,14 +276,22 @@ impl Changes {
         if a.len().max(b.len()) > LIMIT {
             return Err("File too large");
         }
-        let (prefix, suffix) = retained(a, b);
-        let added = b.len() - prefix - suffix;
+        let (prefix, suffix, middle) = retained(a, b);
+        let literal = &b[prefix..b.len() - suffix];
+        let (suffix, insert) = if let Some(run) = middle {
+            let mut bytes = postcard::to_allocvec(&run).map_err(|_| INVALID)?;
+            bytes.extend_from_slice(&literal[..run.split as usize]);
+            bytes.extend_from_slice(&literal[run.split as usize + run.len as usize..]);
+            (suffix as u32 | MIDDLE, bytes)
+        } else {
+            (suffix as u32, literal.to_vec())
+        };
         if self
             .0
             .iter()
             .map(|(_, patch)| patch.insert.len())
             .sum::<usize>()
-            + added
+            + insert.len()
             > LIMIT
         {
             return Err("Revision too large");
@@ -200,8 +304,8 @@ impl Changes {
                     before: hash(before),
                     after: hash(after),
                     prefix: prefix as u32,
-                    suffix: suffix as u32,
-                    insert: b[prefix..b.len() - suffix].to_vec(),
+                    suffix,
+                    insert,
                 },
             ),
         );
@@ -292,7 +396,7 @@ impl History {
         // Postcard starts with the nonempty branch length. Reserve zero
         // for an LZ4 block. Keep small edits and already compressed files raw.
         // Bound the extra scratch allocation on the tablet.
-        if (4096..=4 * 1024 * 1024).contains(&plain.len()) {
+        if (512..=4 * 1024 * 1024).contains(&plain.len()) {
             let packed = block::compress_prepend_size(&plain);
             if packed.len() < plain.len() - plain.len() / 8 {
                 plain.clear();

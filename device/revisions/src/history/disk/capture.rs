@@ -72,10 +72,12 @@ impl Journal {
             // A maximum-size file still needs room for its encrypted header.
             // Split only a large replacement, never a small delta on a large file.
             let mut prior = before.as_deref();
-            let (prefix, suffix) = retained(prior.unwrap_or_default(), &bytes);
-            let inserted = bytes.len() - prefix - suffix;
-            let middle = (inserted > BATCH).then(|| &bytes[..BATCH]);
-            for after in middle.into_iter().chain([bytes.as_slice()]) {
+            let (prefix, suffix, middle) = retained(prior.unwrap_or_default(), &bytes);
+            // Three postcard u32 fields cost at most 15 bytes.
+            let reused = middle.map_or(0, |run| run.len as usize - 15);
+            let inserted = bytes.len() - prefix - suffix - reused;
+            let split = (inserted > BATCH).then(|| &bytes[..BATCH]);
+            for after in split.into_iter().chain([bytes.as_slice()]) {
                 let cost = key.len() + 128 + inserted.min(BATCH);
                 if size > 0 && size + cost > BATCH {
                     if directory.is_none() {
