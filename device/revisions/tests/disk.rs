@@ -117,6 +117,12 @@ fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances(
     let target = save(&live, &root, Edit, Some(2));
     let delivery = log.delivery(&writer, false).unwrap().unwrap();
     log.stage_delivery(&delivery).unwrap();
+    let competing = log.delivery(&writer, false).unwrap().unwrap();
+    assert!(log.cancel_delivery(&competing).is_err());
+    assert!(log.finish_delivery(&competing, || Ok(())).is_err());
+    log.cancel_delivery(&delivery).unwrap();
+    assert_eq!(log.history().head(&writer).unwrap(), fork);
+    log.stage_delivery(&delivery).unwrap();
     assert!(log
         .capture(&writer, [Ok(("p/ink".into(), vec![9]))], || Ok(()))
         .is_err());
@@ -143,6 +149,7 @@ fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances(
     let cleanup = log.delivery(&writer, true).unwrap().unwrap();
     assert!(cleanup.committed);
     assert_eq!(cleanup.source, target);
+    assert!(log.cancel_delivery(&cleanup).is_err());
     log.finish_delivery(&cleanup, || Ok(())).unwrap();
     drop(log);
     let log = open();

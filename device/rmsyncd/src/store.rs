@@ -568,6 +568,9 @@ impl Store {
         #[cfg(target_os = "linux")]
         let _native_locks = self.lock_editor_page(doc)?;
         let (hash, stamp) = self.sync_installed_page(doc, page, revision)?;
+        if self.stock_owns_index {
+            return Ok(());
+        }
         let _tree_guard = self.tree_lock.lock().await;
         let path = self.page_path(doc, page);
         let verify_page = || verify_installed_page_path(&path, &stamp);

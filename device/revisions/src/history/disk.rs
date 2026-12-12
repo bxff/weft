@@ -496,11 +496,57 @@ impl Journal {
         self.persist(&self.root.join(".pending-delivery"), &delivery.sealed)
     }
 
+    /// Only extend ink across the exact staged edit. A restore, an overlay
+    /// or a second changed file requires normal delivery of the whole group.
+    pub fn continued_ink(&self, d: &Delivery, after: &[u8]) -> io::Result<bool> {
+        let stale = || io::Error::other(STALE);
+        let [key] = d.keys.as_slice() else {
+            return Err(stale());
+        };
+        let page = key.strip_suffix("/ink").ok_or_else(stale)?;
+        let (_, origin) = self.history.origin(&d.parent).map_err(io::Error::other)?;
+        if d.committed
+            || self
+                .history
+                .path(&d.source)
+                .take_while(|(id, _)| *id != origin)
+                .any(|(_, e)| e.header.action == Action::Restore)
+        {
+            return Err(stale());
+        }
+        let read = |id: &str| {
+            if self.read(id, &format!("{page}/overlay"))?.is_some() {
+                return Err(stale());
+            }
+            self.read_entry(id, key)?.ok_or_else(stale)
+        };
+        crate::ink::continued(&read(&d.parent)?, &read(&d.source)?, after).ok_or_else(stale)
+    }
+
+    fn verify_delivery(&self, delivery: &Delivery) -> io::Result<()> {
+        self.check_root()?;
+        if self.uncertain || read_packet(&self.root.join(".pending-delivery"))? != delivery.sealed {
+            return Err(io::Error::other(STALE));
+        }
+        Ok(())
+    }
+
+    /// Withdraw only an uncommitted install. Both original revisions remain.
+    pub fn cancel_delivery(&mut self, delivery: &Delivery) -> io::Result<()> {
+        self.verify_delivery(delivery)?;
+        if self.history.contains(&Vault::id(&delivery.sealed)) {
+            return Err(io::Error::other(STALE));
+        }
+        fs::remove_file(self.root.join(".pending-delivery"))?;
+        self.lock.sync_all()
+    }
+
     pub fn finish_delivery(
         &mut self,
         delivery: &Delivery,
         cleanup: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        self.verify_delivery(delivery)?;
         self.append(&Vault::id(&delivery.sealed), &delivery.sealed)?;
         cleanup()?;
         self.check_root()?;

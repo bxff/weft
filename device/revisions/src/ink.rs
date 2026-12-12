@@ -258,6 +258,26 @@ fn retained<'a>(side: &mut &'a [u8], original: &'a [u8], mark: usize) -> Option<
     Some(erased)
 }
 
+#[cfg(unix)]
+/// Which file did the editor extend? The author table can grow at the
+/// front as well as the ink at the end. Check the incoming edit too.
+pub(crate) fn continued(parent: &[u8], target: &[u8], after: &[u8]) -> Option<bool> {
+    merge_ink(parent, parent, target, false)?;
+    let current = scene(after)?.1;
+    let length = |base: &[u8]| {
+        let prefix = scene(base)?.1;
+        require(!current.strip_prefix(prefix)?.is_empty())?;
+        merge_ink(base, base, after, false).map(|_| prefix.len())
+    };
+    let (old, new) = (length(parent), length(target));
+    if old > new {
+        // A stale editor can reuse the incoming author's clock. Only let
+        // the ordinary exchange take over when both strokes fit together.
+        merge_ink(parent, after, target, false)?;
+    }
+    (old != new).then_some(new > old)
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option<Vec<u8>> {
     let (old, scene_bytes) = scene(base)?;

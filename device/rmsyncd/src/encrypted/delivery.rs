@@ -252,6 +252,13 @@ impl Notebook {
             return self.finish(&delivery, &changes);
         }
         let check = || self.check(store, &changes, &delivery, &pages);
+        if resume && delivery.keys.len() == 1 {
+            if let [change] = changes.as_slice() {
+                if change.installed().is_err() {
+                    return self.resume_pen(store, change, &delivery, &pages).await;
+                }
+            }
+        }
         if changes.is_empty() {
             if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
@@ -416,6 +423,61 @@ impl Notebook {
             }
         }
         self.finish(&delivery, &changes)
+    }
+
+    // A pen save can land between installing a page and committing its
+    // receipt. Keep the newer file. Capture it against the version that
+    // contains the longest verified prefix of the new strokes.
+    async fn resume_pen(
+        &self,
+        store: &Store,
+        c: &Change<'_>,
+        delivery: &Delivery,
+        pages: &PageChanges,
+    ) -> io::Result<()> {
+        let (Target::Ink(page), Some(prior)) = (&c.target_file, c.prior.as_deref()) else {
+            return Err(invalid());
+        };
+        let doc = &self.document;
+        let check = || self.check(store, std::slice::from_ref(c), delivery, pages);
+        let catalogue = check()?;
+        let stamp = || FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid);
+        let before = stamp()?;
+        let bytes = read_stamped(&c.path, &before)?;
+        let hash = sha256_hex(&bytes);
+        if hash == prior || hash == c.target {
+            return Err(invalid());
+        }
+        let adopted = self
+            .journal
+            .lock()
+            .unwrap()
+            .continued_ink(delivery, &bytes)?;
+        drop(bytes);
+        // The tree update may already have run before the interruption.
+        let certify = |previous| store.certify_page_for_refresh(doc, page, Some(previous), &hash);
+        if certify(prior).await.is_err() {
+            certify(&c.target).await.map_err(|_| invalid())?;
+        }
+        let _guard = store.page_lock(doc, page).await.lock_owned().await;
+        #[cfg(target_os = "linux")]
+        let locks = store.lock_editor_page(doc)?;
+        if check()? != catalogue {
+            return Err(invalid());
+        }
+        let mut log = self.journal.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if let Some(lock) = &locks {
+            lock.verify()?;
+        }
+        if stamp()? != before {
+            return Err(invalid());
+        }
+        if adopted {
+            log.finish_delivery(delivery, || Ok(()))
+        } else {
+            log.cancel_delivery(delivery)
+        }
     }
 
     fn finish(&self, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
