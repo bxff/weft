@@ -138,7 +138,7 @@ try {
 }
 ```
 
-For a new notebook, open a fresh key with `Notebook.open`. Call `book.stage(key.library, 'new', blankNotebook(documentId, name, folderId))` and publish the returned ID with `await book.publish(id)`. Use a new UUID for the notebook and an empty folder ID for **My files**.
+To create a notebook in **My files**, call `await library.createItem('notebook', 'Field notes')`. Use `'folder'` to create a folder. The third argument is the parent folder ID. To retry after a lost reply, pass the same document UUID as the fourth argument on each attempt. The relay saves the blank page and library entry together.
 
 To reorder pages, pass every live page ID to `await book.saveOrder(tip, ids)`. To insert a blank page, include a fresh UUID in the list and pass `{ add: uuid }` as the third argument. The returned revision is ready to edit offline.
 

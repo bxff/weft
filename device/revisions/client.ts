@@ -64,6 +64,10 @@ const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 /** The first revision of a native one-page notebook. */
 export function blankNotebook(document: string, name: string, parent = '', page: string = crypto.randomUUID()) {
+    return firstPage(document, name, parent, page).changes
+}
+
+function firstPage(document: string, name: string, parent: string, page: string) {
     if (typeof document !== 'string' || !uuid.test(document) || typeof name !== 'string' ||
         typeof page !== 'string' || typeof parent !== 'string' || document.toLowerCase() === parent.toLowerCase())
         throw Error('Invalid notebook')
@@ -73,7 +77,12 @@ export function blankNotebook(document: string, name: string, parent = '', page:
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(content))
     changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
-    return changes
+    return { changes, metadata: JSON.stringify(metadata) }
+}
+
+function upload(scope: string, branch: string, parent: string, id: string, bytes: Uint8Array): Upload {
+    if (bytes.length > INLINE_LIMIT) throw Error('Save exceeds the group limit')
+    return [scope, branch, parent, id, btoa(String.fromCharCode(...bytes))]
 }
 
 function vaultFor({ library, key }: NotebookKey) {
@@ -210,8 +219,9 @@ export class Library {
         if (root.directoryHead(tip) === tip) return false
         const snapshot = await Library.#read(root, key.library, tip)
         signal?.throwIfAborted()
-        if (this.#current.tip !== tip) throw Error('Library changed')
-        Object.assign(this.#current, snapshot)
+        // A concurrent refresh may already have installed a newer snapshot.
+        if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip)
+            Object.assign(this.#current, snapshot)
         return true
     }
 
@@ -225,9 +235,64 @@ export class Library {
         return { directory: { library, key, from: tip }, sync: tabletConnection(relay, token) }
     }
 
-    list() {
-        return this.#current.entries.map(({ document, metadata, book }) =>
+    list(visibleOnly = false) {
+        const items = this.#current.entries.map(({ document, metadata, book }) =>
             ({ document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder' }))
+        if (!visibleOnly) return items
+        // Parents come first. Excluding a folder excludes its descendants.
+        const visible = new Set([''])
+        return items.filter(({ document, metadata }) => {
+            if (metadata.deleted || !visible.has(metadata.parent)) return false
+            visible.add(document)
+            return true
+        })
+    }
+
+    // Keep the document ID across retries. The first page and its key
+    // become reachable together, even when a reply is lost.
+    async createItem(kind: 'notebook' | 'folder', name: string, parent = '', document: string = crypto.randomUUID()) {
+        // Match both ECMAScript trim and Rust's Unicode whitespace rule.
+        name = name.replace(/^[\s\u0085]+|[\s\u0085]+$/gu, '')
+        if (!name || !['notebook', 'folder'].includes(kind) || typeof document !== 'string' || !uuid.test(document))
+            throw Error('Invalid library entry')
+        checkText(name)
+        for (let attempt = 0; ; attempt++) {
+            await this.refresh()
+            const visible = this.list(true)
+            if (parent && !visible.some(item => item.document === parent && item.kind === 'folder'))
+                throw Error('Missing folder')
+            const saved = visible.find(item => item.document === document)
+            if (saved) {
+                if (saved.metadata.visibleName !== name || saved.metadata.parent !== parent || saved.kind !== kind)
+                    throw Error('Document ID already in use')
+                break
+            }
+            const { tip, entries, key: { relay } } = this.#current
+            const now = String(Date.now())
+            let entry: Entry, initial: Upload | undefined
+            if (kind === 'folder') {
+                entry = { document, metadata: JSON.stringify({ type: 'CollectionType', visibleName: name, parent,
+                    createdTime: now, lastModified: now, new: false, pinned: false, source: '' }) }
+            } else {
+                const key = newNotebookKey(relay)
+                const { changes, metadata } = firstPage(document, name, parent, crypto.randomUUID())
+                const history = new History(vaultFor(key))
+                try {
+                    const packet = history.prepare(key.library, 'new', Action.Edit, '', changes)
+                    const revision = Vault.id(packet)
+                    entry = { document, metadata, book: { library: key.library, key: key.key, revision, kind } }
+                    initial = upload(key.library, key.library, 'new', revision, packet)
+                } finally { history.free() }
+            }
+            try {
+                await this.#save(tip, [...entries, entry], initial)
+                break
+            } catch (error) {
+                if (attempt || (error as { status?: number }).status !== 409) throw error
+            }
+        }
+        if (kind === 'notebook') (await this.open(document)).book.close()
+        return document
     }
 
     async open(document: string, mode: Access = 'online') {
@@ -246,7 +311,7 @@ export class Library {
 
     async add(files: (string | Folder)[]) {
         if (!files.length) throw Error('Expected at least one library entry')
-        const { key: { relay, library }, root, tip, bytes, entries: saved } = this.#current
+        const { key: { relay }, tip, entries: saved } = this.#current
         const entries = saved.slice()
         for (const file of files) {
             if (typeof file !== 'string') {
@@ -269,10 +334,21 @@ export class Library {
                 item.book.close()
             }
         }
+        await this.#save(tip, entries)
+    }
+
+    async #save(tip: string, entries: Entry[], initial?: Upload) {
+        const { root, key: { library }, bytes } = this.#current
+        if (this.#current.tip !== tip || root.directoryHead(tip) !== tip)
+            throw Object.assign(Error('Library changed'), { status: 409 })
         entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
         const after = encode(entries)
         const ordered = decode(read_directory(after, library))
-        const id = await root.commitDirectory(tip, bytes, after)
+        const id = await root.commitDirectory(tip, bytes, after, initial)
+        if (root.directoryHead(id) !== id || this.#current.tip !== tip) {
+            await this.refresh()
+            return
+        }
         Object.assign(this.#current, { tip: id, bytes: after, entries: ordered })
     }
 
@@ -404,12 +480,12 @@ export class Notebook {
 
     directoryHead(pin: string) { return this.index.directory_head(pin) }
 
-    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array) {
+    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload) {
         const changes = new Changes()
         changes.put('directory', before, after)
         const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
         const id = Vault.id(sealed)
-        await this.send(id, sealed, [this.library, parent], undefined, true)
+        await this.send(id, sealed, [this.library, parent], undefined, true, initial)
         return id
     }
 
@@ -647,7 +723,7 @@ export class Notebook {
             const [branch, parent, source] = this.index.routing(id, sealed, true)
             if (branch !== writer || !parent || source || this.unsent.has(parent) && rows.at(-1)?.[3] !== parent)
                 throw Error('Invalid draft chain')
-            rows.push([this.library, branch, parent, id, btoa(String.fromCharCode(...sealed))])
+            rows.push(upload(this.library, branch, parent, id, sealed))
             if (rows.length === 128) await flush()
         }
         await flush()
@@ -882,18 +958,21 @@ export class Notebook {
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false) {
+    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload) {
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         try {
-            const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
-            if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
+            if (initial) await this.commit([initial, upload(this.library, branch!, parent!, id, sealed)], signal)
+            else {
+                const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
+                if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
+            }
         } catch (error) {
             // Resolve a lost reply by checking the exact save on the next pull.
             const status = (error as { status?: number })?.status
-            if (!verifyLostReply || status && status < 500) throw error
+            if (!verifyLostReply || status && (status < 500 || status === 507)) throw error
         }
-        await this.confirm(id, signal)
+        await this.confirm(id, signal, !!initial)
     }
 
     private async confirm(id: string, signal?: AbortSignal, inline = false) {

@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
     import { ChevronRight, FileText, FolderClosed, Notebook } from '@lucide/svelte'
+    import LibraryCreate from './LibraryCreate.svelte'
     import Editor from '../Editor.svelte'
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy } from 'svelte'
@@ -30,14 +31,8 @@
             a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
 
     function list() {
-        // The verified directory lists parents first. Skip the entire subtree of a trashed folder.
-        const items = new Map<string, Item>()
-        for (const item of library!.list()) {
-            const { deleted, parent } = item.metadata
-            if (!deleted && (!parent || items.has(parent))) items.set(item.document, item)
-        }
-        entries = items
-        if (!items.has(folder)) folder = ''
+        entries = new Map(library!.list(true).map(item => [item.document, item]))
+        if (!entries.has(folder)) folder = ''
     }
     let busy = $state(false)
     let saving = $state(false)
@@ -183,6 +178,7 @@
     }
 
     type Action = 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
+        | { create: 'notebook' | 'folder'; name: string; document: string }
     async function run(action: Action) {
         if (!access.current() || busy) return
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
@@ -218,6 +214,16 @@
                 if (!current()) return
                 profile = JSON.stringify((library ?? session!).tabletProfile(device))
                 await refresh?.()
+            } else if (typeof action === 'object' && 'create' in action) {
+                try {
+                    await library!.createItem(action.create, action.name, folder, action.document)
+                } finally {
+                    // The directory may have advanced even if opening the page failed.
+                    if (current()) list()
+                }
+                if (!current()) return
+                status = ''
+                return true
             } else if (typeof action === 'object') {
                 const opened = await library!.open(action.document)
                 if (!current()) return opened.book.close()
@@ -280,6 +286,9 @@
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
                 : action === 'create' ? 'Couldn’t create a library.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
+                : typeof action === 'object' && 'create' in action ? (cause as { status?: number })?.status === 507
+                    ? 'There isn’t enough storage to create this ' + action.create + '.'
+                    : 'Couldn’t confirm the new ' + action.create + '. Try again.'
                 : typeof action === 'object' ? 'Couldn’t open this notebook. Check your connection and the notebook format.'
                 : 'Couldn’t open this page.'
         } finally {
@@ -360,11 +369,11 @@
         <div class="wf-library-toolbar">
             <nav class="wf-library-heading" aria-label="Folder path">
                 {#if path.length}
-                    <button class="wf-library-ancestor" onclick={() => folder = ''}>My files</button>
+                    <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = ''}>My files</button>
                     {#each path as part, i}
                         <ChevronRight size={16} aria-hidden="true" />
                         {#if i < path.length - 1}
-                            <button class="wf-library-ancestor" onclick={() => folder = part.document}>{part.metadata.visibleName}</button>
+                            <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = part.document}>{part.metadata.visibleName}</button>
                         {:else}
                             <h1 class="wf-library-title">{part.metadata.visibleName}</h1>
                         {/if}
@@ -375,6 +384,11 @@
             </nav>
             {#if library || session}
                 <div class="flex flex-wrap items-center gap-4">
+                    {#if library && saved && !profile}
+                        {#key folder}
+                            <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })} />
+                        {/key}
+                    {/if}
                     <button class="wf-link" disabled={busy} onclick={() => {
                         download(library ? 'library.weft-key' : 'notebook.weft-key', (library ?? session!).keyFile)
                         saved = true
@@ -429,7 +443,7 @@
                 {:else if saved}
                     <p class="text-gray-7">{folder ? 'This folder is empty.' : profile
                         ? 'Use this profile with the Weft companion. Your notebooks will appear here as they sync.'
-                        : 'Add a tablet to sync its folders and notebooks here.'}</p>
+                        : 'Create a notebook or add a tablet to sync your notes.'}</p>
                 {/if}
             {:else}
                 <div class="flex flex-wrap gap-4">

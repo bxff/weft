@@ -2,8 +2,9 @@
     import { onMount, tick } from 'svelte'
     import {
         ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
-        FolderClosed, FolderInput, FolderPlus, Notebook, Pencil, Shapes, SquareCheck, SquarePen, Upload,
+        FolderClosed, FolderInput, Notebook, Pencil, Shapes, SquareCheck, Upload,
     } from '@lucide/svelte'
+    import LibraryCreate from '$lib/components/LibraryCreate.svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
     import { replaceState } from '$app/navigation'
@@ -605,37 +606,17 @@
         }
     }
 
-    // New notebook / folder via an inline name field. The daemon materializes
-    // the xochitl files on the tablet; refetch so the new item shows at once.
-    let creating = $state<'notebook' | 'folder' | null>(null)
-    let newName = $state('')
-    let creatingBusy = $state(false)
-    function startCreate(kind: 'notebook' | 'folder') {
-        creating = kind
-        newName = ''
+    async function submitCreate(kind: 'notebook' | 'folder', name: string) {
+        const { authHeaders } = await import('$lib/authedAsset')
+        const response = await fetch(`${apiBase()}/api/documents/new`, {
+            method: 'POST',
+            headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+            body: JSON.stringify({ name, kind, parent: currentFolder }),
+        })
+        if (response.ok) docs = await cachedDocuments(transport(), true).catch(() => docs)
+        return response.ok
     }
-    async function submitCreate() {
-        if (!creating || creatingBusy) return
-        const kind = creating
-        const name = newName.trim()
-        creatingBusy = true
-        try {
-            const { apiBase } = await import('$lib/settings')
-            const { authHeaders } = await import('$lib/authedAsset')
-            const r = await fetch(`${apiBase()}/api/documents/new`, {
-                method: 'POST',
-                headers: { ...(await authHeaders()), 'content-type': 'application/json' },
-                body: JSON.stringify({ name, kind, parent: currentFolder }),
-            })
-            if (r.ok) {
-                creating = null
-                newName = ''
-                docs = await cachedDocuments(transport(), true).catch(() => docs)
-            }
-        } finally {
-            creatingBusy = false
-        }
-    }
+
     let fileDragDepth = $state(0)
     let fileTarget = $state<string | null>(null)
     let revision = $state<{ original: DocumentInfo; file: File } | null>(null)
@@ -841,37 +822,15 @@
     {#if viewScope}<StorageBanner />{/if}
 
     {#snippet creationControls()}
-        {#if creating}
-            <!-- svelte-ignore a11y_autofocus -->
-            <input
-                autofocus
-                bind:value={newName}
-                placeholder={creating === 'folder' ? 'Folder name' : 'Notebook name'}
-                disabled={creatingBusy}
-                onkeydown={(e) => {
-                    if (e.key === 'Enter') void submitCreate()
-                    else if (e.key === 'Escape') creating = null
-                }}
-                class="max-w-full border px-2.5 py-1.5 text-sm outline-none focus:border-[var(--blue)]"
-                style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-            />
-            <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={creatingBusy} onclick={() => void submitCreate()}>
-                Create
-            </button>
-            <button class="wf-library-action cursor-pointer" onclick={() => (creating = null)}>Cancel</button>
-        {:else}
-            <div class="wf-library-tools" role="group" aria-label="Library tools">
-                <button class="wf-library-tool" aria-label="New notebook" data-tooltip="New notebook" onclick={() => startCreate('notebook')}>
-                    <SquarePen size={16} aria-hidden="true" />
-                </button>
+        <LibraryCreate submit={submitCreate}>
+            {#snippet upload()}
                 <label class="wf-library-tool" data-tooltip="Import files">
                     <Upload size={16} aria-hidden="true" />
                     <input class="sr-only" type="file" accept=".rm,.pdf" multiple disabled={!!importBusy || !!revision} aria-label="Import files"
                         onchange={e => { const input = e.currentTarget; void importFiles(Array.from(input.files ?? [])); input.value = '' }} />
                 </label>
-                <button class="wf-library-tool" aria-label="New folder" data-tooltip="New folder" onclick={() => startCreate('folder')}>
-                    <FolderPlus size={16} aria-hidden="true" />
-                </button>
+            {/snippet}
+            {#snippet sort()}
                 <DropdownMenu.Root>
                     <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" id="library-sort-trigger" data-testid="library-sort"
                         aria-label="Sort documents" data-tooltip="Sort documents">
@@ -892,8 +851,8 @@
                         </DropdownMenu.Content>
                     </DropdownMenu.Portal>
                 </DropdownMenu.Root>
-            </div>
-        {/if}
+            {/snippet}
+        </LibraryCreate>
     {/snippet}
 
     {#if viewScope && (importBusy || importErrors.length)}

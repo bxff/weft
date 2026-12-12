@@ -937,7 +937,7 @@ test('one library key follows new books and their independent saves', async () =
         const url = new URL(req.url)
         const reply = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
         // Lose the receipt for every accepted directory write.
-        return req.method === 'PUT' && reply.ok && url.pathname.includes(rootScope)
+        return reply.ok && (req.method === 'PUT' && url.pathname.includes(rootScope) || url.pathname === '/api/encrypted/commit')
             ? new Response(null, { status: 502 }) : reply
     } })
     const url = 'http://127.0.0.1:' + drop.port
@@ -1060,6 +1060,22 @@ test('one library key follows new books and their independent saves', async () =
             await child.exited
             rmSync(root, { recursive: true, force: true })
         }
+        const childId = crypto.randomUUID()
+        const nested = await library.createItem('folder', 'Plans', folder)
+        const create = () => stale.createItem('notebook', '\u0085Draft ', nested, childId)
+        expect(await create()).toBe(childId)
+        expect(await create()).toBe(childId)
+        await expect(stale.createItem('folder', 'Draft', nested, childId)).rejects.toThrow('already in use')
+        await expect(stale.createItem('notebook', 'Draft', childId)).rejects.toThrow('Missing folder')
+        const fresh = await recover(backup)
+        try {
+            expect(fresh.list(true).filter(item => item.metadata.parent === nested)).toHaveLength(1)
+            const { book, tip } = await fresh.open(childId)
+            const first = (await book.pages(tip))[0]!
+            expect(await book.text(tip, first)).toBe('')
+            expect([...book.trace()]).toHaveLength(1)
+            book.close()
+        } finally { fresh.close() }
     } finally {
         stale.close()
         original.close()
