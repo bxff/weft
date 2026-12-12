@@ -7,20 +7,38 @@ type Stored = Revision & { bytes: Uint8Array; library: string };
 // One row is the publication, its retry receipt and its position in the feed.
 // Branch names, edit records and content dependencies stay inside the envelope.
 export class EncryptedRevisions {
-  constructor(private db: Database) {}
+  constructor(private db: Database, readonly only: boolean) {}
 
-  static open(db: Database, create: boolean) {
-    if (create) db.exec(`
-      CREATE TABLE IF NOT EXISTS encrypted_revisions (
-        user_id TEXT NOT NULL, library TEXT NOT NULL, seq INTEGER NOT NULL,
-        branch TEXT NOT NULL, parent TEXT NOT NULL, id TEXT NOT NULL, bytes BLOB NOT NULL,
-        PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id)
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS encrypted_heads ON encrypted_revisions(user_id, library, branch, seq);
-    `);
-    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='encrypted_revisions'").get()) {
-      return new EncryptedRevisions(db);
+  static open(db: Database, mode: boolean | "only", allowOnly: boolean) {
+    // Encrypted devices never publish a plaintext inventory. Its revision is
+    // immutable. Older relays cannot migrate this generated column to a writable one.
+    const only = !!db.query("SELECT 1 FROM pragma_table_xinfo('device_tokens') WHERE name='inventory_revision' AND hidden=2").get();
+    if ((only || mode === "only") && !allowOnly) throw new Error("Encrypted-only sync requires WEFT_PASSWORD");
+    if (mode === "only" && !db.query("SELECT 1 FROM pragma_database_list WHERE name='main' AND file<>''").get()) {
+      throw new Error("Encrypted-only sync requires a persistent database");
     }
+    if (mode && !only) withFullDurability(db, () => db.transaction(() => {
+      if (mode === "only") {
+        if (db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get()) throw new Error("Encrypted-only sync requires a new database");
+        db.exec(`CREATE TABLE device_tokens (
+          token TEXT PRIMARY KEY CHECK(token GLOB 'che_*'), id TEXT NOT NULL UNIQUE,
+          user_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL,
+          last_used_at INTEGER, inventory_revision TEXT AS ('0')
+        )`);
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS encrypted_revisions (
+          user_id TEXT NOT NULL, library TEXT NOT NULL, seq INTEGER NOT NULL,
+          branch TEXT NOT NULL, parent TEXT NOT NULL, id TEXT NOT NULL, bytes BLOB NOT NULL,
+          PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS encrypted_heads ON encrypted_revisions(user_id, library, branch, seq);
+      `);
+    }).immediate());
+    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='encrypted_revisions'").get()) {
+      return new EncryptedRevisions(db, only || mode === "only");
+    }
+    if (only) throw new Error("Missing encrypted revisions");
   }
 
   private position(user: string, library: string, id: string) {

@@ -22,9 +22,11 @@ Build the site after the WebAssembly client. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_C
 
 ```sh
 bun run --cwd apps/web build
-HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=1 bun apps/cloud/src/server.ts \
-  --static-dir apps/web/build --db "$(mktemp -d)/preview.db"
+HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=only bun apps/cloud/src/server.ts \
+  --static-dir apps/web/build --db "$(mktemp -d)/encrypted.db"
 ```
+
+Use a new database for `--db`. The relay remembers to accept only encrypted revisions after a restart or backup restore. Older builds can’t open this database.
 
 [Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
 
@@ -121,6 +123,8 @@ When catching up, clients request up to 128 revisions at a time. The relay inclu
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
 
 ### Copy earlier page versions
+
+This import needs a disposable copy of the old database running with `WEFT_ENCRYPTED_SYNC=1`. That setting keeps both APIs available. An encrypted-only relay refuses the old API.
 
 For a page that already exists in both libraries on the same relay, the JavaScript SDK can copy the old timeline into a separate encrypted branch. This sends the original notebook and page IDs to the legacy API. The live pages stay as they are. Create a second API key for **Unencrypted notebooks**, set `WEFT_IMPORT_KEY` and revoke it after the import.
 

@@ -210,7 +210,7 @@ const notebookPage = /^\/app\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/?$/;
 const prerenderedPage = /^\/(?:docs(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
 const acceptsHtml = /^(?:[^,]*,)*\s*text\/html\s*(?=[;,]|$)(?![^,]*;\s*q\s*=\s*0(?:\.0*)?\s*(?:[;,]|$))[^,]*(?:,.*)?$/i;
 
-async function serveStatic(dir: string, pathname: string, req: Request): Promise<Response> {
+async function serveStatic(dir: string, pathname: string, req: Request, encryptedOnly = false): Promise<Response> {
   const rel = pathname === "/" ? "/index.html" : pathname;
   if (rel.includes("..")) return new Response("bad path", { status: 400 });
   let path = dir + rel;
@@ -248,6 +248,11 @@ async function serveStatic(dir: string, pathname: string, req: Request): Promise
   const assetHeaders = rel.startsWith("/_app/immutable/")
     ? { ...headers, "cache-control": "public, max-age=31536000, immutable" }
     : headers;
+  // Route links through the relay too, including links in prerendered docs.
+  if (encryptedOnly && file.type.startsWith("text/html")) {
+    const html = (await file.text()).replace(/<body\b/, "<body data-encrypted-only data-sveltekit-reload");
+    return new Response(html, { headers: { ...headers, "cache-control": "no-store" } });
+  }
   const encodings = acceptedEncodings(req, ["br", "gzip", "identity"]);
   if (encodings[0] === "gzip" && encodings[1] === "br") {
     const offered = acceptedEncodings(req);
@@ -274,7 +279,7 @@ type CloudOptions = {
   testClerkJwtKey?: string;
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
-  encryptedSync?: boolean;
+  encryptedSync?: boolean | "only";
   experimentalNativeBranch?: boolean;
   nativeTextConvergence?: boolean;
 };
@@ -326,8 +331,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
   const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-  const encrypted = opts.encryptedSync ?? process.env.WEFT_ENCRYPTED_SYNC === "1";
-  const store = new CloudStore(dbPath, { nativeTextConvergence, encrypted });
+  const mode = opts.encryptedSync ?? process.env.WEFT_ENCRYPTED_SYNC;
+  const preview = mode === true || mode === "1";
+  const store = new CloudStore(dbPath, {
+    nativeTextConvergence, encrypted: mode === "only" ? "only" : preview, allowEncryptedOnly: selfHostEnabled(),
+  });
+  const only = store.encrypted?.only;
+  const encrypted = only || preview;
   store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
   if (process.env.CLERK_SECRET_KEY || CAPACITY_BYTES > 0 || process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.trim() ||
       process.env.WEFT_RETENTION_CAPSULE_DIR) {
@@ -806,6 +816,18 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }, 200, { "cache-control": "no-store" });
       }
 
+      if (only) {
+        if (path === "/" || /^\/(?:library|install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
+          return new Response(null, { status: 302, headers: { location: "/settings/keys" } });
+        }
+        if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
+            !(req.method === "POST" && (path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&
+            !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices")) &&
+            !(req.method === "DELETE" && /^\/api\/(keys|devices)\/[a-zA-Z0-9-]+$/.test(path))) {
+          return json({ error: "encrypted notebooks only" }, 404);
+        }
+      }
+
       // Optional legacy invite-link sign-up. The join page can POST
       // {code, email} from an existing link to have the relay mint a
       // single-use Clerk invitation (notify:false — the visitor is redirected
@@ -901,7 +923,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         !path.startsWith("/api/") &&
         path !== "/ws"
       ) {
-        return serveStatic(staticDir, path, req);
+        return serveStatic(staticDir, path, req, only);
       }
 
       const deleteAccount = path === "/api/account" && req.method === "DELETE";
@@ -1320,7 +1342,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ error: "key management requires sign-in" }, 403);
         }
         if (req.method === "GET")
-          return json({ keys: store.listApiKeys(user), ...(encrypted ? { encryptedSync: true } : {}) }, 200, { "cache-control": "no-store" });
+          return json({ keys: store.listApiKeys(user), ...(encrypted ? { encryptedSync: true, encryptedOnly: only || undefined } : {}) }, 200, { "cache-control": "no-store" });
         if (req.method === "POST") {
           const body = (await req.json().catch(() => ({}))) as {
             label?: string;

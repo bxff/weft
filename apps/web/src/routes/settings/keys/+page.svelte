@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { getAuthToken, guardedPageScope, watchGuardedPageScope } from '$lib/auth'
+    import { signOut, getAuthToken, guardedPageScope, watchGuardedPageScope } from '$lib/auth'
     import { accessFor, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
@@ -14,6 +14,7 @@
     let keys = $state<AccessEntry[]>([])
 
     let encryptedSync = $state<boolean>()
+    let encryptedOnly = $state(false)
     let keyScope = $state('encrypted')
     let newLabel = $state('')
     let creating = $state(false)
@@ -34,6 +35,7 @@
             devices = []
             keys = []
             encryptedSync = undefined
+            encryptedOnly = document.body.hasAttribute('data-encrypted-only')
             keyScope = 'encrypted'
             creating = loading = false
             if (access) void refresh()
@@ -55,6 +57,7 @@
             keys = response.keys
             // A relay downgrade must never redirect a pending key request to the ordinary API.
             encryptedSync ||= response.encryptedSync === true
+            encryptedOnly ||= response.encryptedOnly === true
             error = null
         } catch (e) {
             if (session.current()) error = String(e instanceof Error ? e.message : e)
@@ -66,7 +69,7 @@
         if (!session || encryptedSync === undefined || !newLabel.trim()) return
         creating = true
         try {
-            const result = await session.create(newLabel.trim(), encryptedSync && keyScope === 'encrypted')
+            const result = await session.create(newLabel.trim(), encryptedOnly || (encryptedSync && keyScope === 'encrypted'))
             if (!session.current()) return
             fresh = result
             copiedId = null
@@ -148,13 +151,20 @@
         <p class="text-gray-7">Loading…</p>
     {:else if !access}
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Sign in to manage access</h2>
-        <a href="/settings" class="wf-link mt-4 inline-block">Go to sign in →</a>
+        <a href={encryptedOnly ? "/login" : "/settings"} class="wf-link mt-4 inline-block">Go to sign in →</a>
     {:else}
         {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
 
+        {#if encryptedOnly}
+            <button class="wf-link mb-4" onclick={() => void signOut()}>Sign out</button>
+        {/if}
         <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
             Manage paired tablets and API keys. Revoke access if you lose a tablet or stop using an app.
-            See the <a href="/docs/api" class="wf-link">API reference</a>.
+            {#if encryptedOnly}
+                API keys can read and write encrypted revisions. Opening a notebook also takes its recovery key.
+            {:else}
+                See the <a href="/docs/api" class="wf-link">API reference</a>.
+            {/if}
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
@@ -166,7 +176,7 @@
                     class="w-72 border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
                 />
-                {#if encryptedSync}
+                {#if encryptedSync && !encryptedOnly}
                     <select aria-label="API key access" bind:value={keyScope} disabled={creating} class="text-sm text-gray-b">
                         <option value="encrypted">Encrypted notebooks</option>
                         <option value="ordinary">Unencrypted notebooks</option>
@@ -176,10 +186,12 @@
                     {creating ? 'Creating…' : 'Create API key →'}
                 </button>
             </form>
-            <span class="text-gray-6">or</span>
-            <a href="/install" class="wf-link cursor-pointer whitespace-nowrap" data-testid="pair-button">
-                Pair a device →
-            </a>
+            {#if encryptedSync !== undefined && !encryptedOnly}
+                <span class="text-gray-6">or</span>
+                <a href="/install" class="wf-link cursor-pointer whitespace-nowrap" data-testid="pair-button">
+                    Pair a device →
+                </a>
+            {/if}
         </div>
         {#if fresh}
             <div class="mt-4 border p-4" style="border-color: var(--blue); border-radius: var(--radius); background: var(--gray-0)">

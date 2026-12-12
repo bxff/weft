@@ -5,6 +5,8 @@
  */
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { startCloud, type CloudServer } from '../src/server'
 
 const PASSWORD = 'correct horse battery staple'
@@ -84,4 +86,35 @@ test('dev-token impersonation is refused when self-host auth is configured', asy
         headers: { authorization: 'Bearer dev:someone' },
     })
     expect(r.status).toBe(401)
+})
+
+test('an encrypted relay stays encrypted after a restart and restore', async () => {
+    const dir = mkdtempSync(tmpdir() + '/weft-')
+    const db = dir + '/encrypted'
+    const start = (db: string, encryptedSync = false) =>
+        startCloud({ port: 0, db, encryptedSync: encryptedSync ? 'only' : false })
+    const stop = (s: CloudServer) => { s.stop(); s.store.close() }
+    try {
+        expect(() => start(':memory:', true)).toThrow('persistent database')
+        stop(start(db, true))
+        const relay = start(db)
+        const backup = relay.store.backup(dir + '/backup')
+        stop(relay)
+        const restored = start(backup + '/weft.db')
+        const origin = `http://127.0.0.1:${restored.port}`
+        try {
+            const login = await fetch(origin + '/api/login', {
+                method: 'POST', body: JSON.stringify({ password: PASSWORD }),
+            })
+            const headers = { authorization: 'Bearer ' + (await login.json()).token }
+            for (const path of ['/api/keys', '/api/pair', '/api/documents', '/api/ws-ticket', '/ws']) {
+                const r = await fetch(origin + path, { method: 'POST', headers })
+                expect(r.status).toBe(404)
+            }
+            const pair = await fetch(origin + '/api/pair/encrypted', { method: 'POST', headers })
+            expect((await pair.json()).token).toStartWith('che_')
+        } finally { stop(restored) }
+        stop(start(dir + '/weft.db'))
+        expect(() => start(dir + '/weft.db', true)).toThrow('new database')
+    } finally { rmSync(dir, { recursive: true, force: true }) }
 })

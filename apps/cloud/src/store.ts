@@ -538,12 +538,17 @@ export class CloudStore {
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
   private readonly nativeTextConvergence: boolean;
-  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false, encrypted = false } = {}) {
+  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false, encrypted = false as boolean | "only", allowEncryptedOnly = true } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.readOnly = readOnly;
     this.dbPath = path;
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
-    this.encrypted = EncryptedRevisions.open(this.db, encrypted && !readOnly);
+    try {
+      this.encrypted = EncryptedRevisions.open(this.db, !readOnly && encrypted, allowEncryptedOnly);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     if (this.encrypted) this.usageTables.push(["encrypted_revisions", "bytes", "created"]);
     this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
@@ -893,7 +898,7 @@ export class CloudStore {
     }
     // Older pairings may never have made an observation that assigned an ID.
     this.db.run("UPDATE device_tokens SET id=lower(hex(randomblob(16))) WHERE id IS NULL");
-    if (!this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
+    if (!this.encrypted?.only && !this.db.query("SELECT 1 FROM pragma_table_info('device_tokens') WHERE name='inventory_revision'").get()) {
       this.db.run("ALTER TABLE device_tokens ADD COLUMN inventory_revision TEXT NOT NULL DEFAULT '0'");
     }
     if (!this.db.query("SELECT 1 FROM pragma_table_info('device_doc_manifests') WHERE name='page_catalogue'").get()) {

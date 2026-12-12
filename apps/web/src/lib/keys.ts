@@ -35,7 +35,7 @@ export function accessFor(scope: GuardedPageScope) {
     return {
         scope, token, current, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
-        keys: () => request<{ keys: AccessEntry[]; encryptedSync?: boolean }>('keys'),
+        keys: () => request<{ keys: AccessEntry[]; encryptedSync?: boolean; encryptedOnly?: boolean }>('keys'),
         create: (label: string, encrypted: boolean) => request<{ id: string; key: string }>(encrypted ? 'keys/encrypted' : 'keys', 'POST', label),
         pair: async () => (await request<{ token: string }>('pair/encrypted', 'POST', 'Encrypted notebook')).token,
         revoke: (kind: 'device' | 'key', id: string) => request<void>(kind + 's/' + encodeURIComponent(id), 'DELETE'),
