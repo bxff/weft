@@ -86,7 +86,7 @@ impl Notebook {
                 wake.notify_one();
             }
         }
-        if tokio::task::block_in_place(|| self.capture(root, writer))? {
+        if tokio::task::block_in_place(|| self.capture(root, writer, None))? {
             wake.notify_one();
         }
         if let Some(branch) = writer {

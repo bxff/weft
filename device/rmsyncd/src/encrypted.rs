@@ -97,7 +97,12 @@ impl Enrollment {
         if !uuid(&document) || hex::encode(scope) != library || hex::encode(bytes) != key {
             return Err(invalid());
         }
-        let dir = root.join(format!("history-{library}"));
+        let relay = sync.map(|c| c.connect(&library)).transpose()?;
+        let joining = relay.as_ref().filter(|r| r.from.is_some());
+        let dir = root.join(match joining {
+            Some(r) => format!("history-{library}-{}", r.writer),
+            None => format!("history-{library}"),
+        });
         if !dir.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&dir)?;
             sync_directory(root)?;
@@ -112,22 +117,24 @@ impl Enrollment {
         } else if !journal.ids().is_empty() {
             return Err(invalid());
         }
-        let relay = sync.map(|c| c.connect(&library)).transpose()?;
-        // The first fork was made here before importing any remote changes.
-        // A different writer must never treat these tablet files as its own.
-        if let Some(branch) = journal
-            .ids()
-            .iter()
-            .filter_map(|id| journal.route(id))
-            .map(|(branch, _)| branch)
-            .find(|b| *b != library)
-        {
-            if relay.as_ref().map(|r| r.writer.as_str()) != Some(branch) {
-                return Err(invalid());
+        let mut routes = journal.ids().iter().filter_map(|id| journal.route(id));
+        if let Some(r) = joining {
+            if let Some((_, pin)) = routes.find(|(b, _)| *b == r.writer) {
+                if Some(pin) != r.from.as_deref() || !journal.history().live_contains(&library, pin)
+                {
+                    return Err(invalid());
+                }
             }
-        }
-        if let Some(r) = &relay {
-            fork_writer(&mut journal, &library, &r.writer)?;
+        } else {
+            // The originating tablet forked before importing any other writers.
+            if let Some((branch, _)) = routes.find(|(b, _)| *b != library) {
+                if relay.as_ref().map(|r| r.writer.as_str()) != Some(branch) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(r) = &relay {
+                journal.fork_writer(&r.writer, None)?;
+            }
         }
         Ok(Notebook {
             document,
@@ -184,27 +191,25 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
     Ok(files)
 }
 
-fn fork_writer(journal: &mut Journal, live: &str, writer: &str) -> io::Result<()> {
-    if let Some(tip) = journal.history().head(live) {
-        if journal.history().head(writer).is_none() {
-            let fork = journal
-                .history()
-                .prepare(
-                    writer.into(),
-                    tip,
-                    Action::Fork,
-                    String::new(),
-                    Changes::new(),
-                )
-                .map_err(io::Error::other)?;
-            journal.append(&Vault::id(&fork), &fork)?;
-        }
-    }
-    Ok(())
-}
-
 impl Notebook {
-    fn capture(&mut self, root: &Path, writer: Option<&str>) -> io::Result<bool> {
+    async fn join(&mut self, relay: &mut relay::Relay, root: &Path) -> io::Result<()> {
+        let Some(pin) = relay.from.clone() else {
+            return Ok(());
+        };
+        let joined = self.journal.lock().unwrap().history().head(&relay.writer);
+        if joined.is_none() {
+            relay.bootstrap(&self.journal, &pin).await?;
+            tokio::task::block_in_place(|| self.capture(root, Some(&relay.writer), Some(&pin)))?;
+        }
+        Ok(())
+    }
+
+    fn capture(
+        &mut self,
+        root: &Path,
+        writer: Option<&str>,
+        join: Option<&str>,
+    ) -> io::Result<bool> {
         let files = inventory(root, &self.document)?;
         if files == self.stamps {
             return Ok(false);
@@ -214,10 +219,25 @@ impl Notebook {
         let branch = writer
             .filter(|w| journal.history().head(w).is_some())
             .unwrap_or(&self.library);
-        let parent = journal
-            .history()
-            .head(branch)
-            .unwrap_or_else(|| "new".into());
+        let parent = if let Some(pin) = join {
+            if !journal.history().live_contains(&self.library, pin)
+                || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
+                || journal.keys(pin)
+                    != files
+                        .keys()
+                        .map(String::as_str)
+                        .chain(["document"])
+                        .collect()
+            {
+                return Err(invalid());
+            }
+            pin.to_owned()
+        } else {
+            journal
+                .history()
+                .head(branch)
+                .unwrap_or_else(|| "new".into())
+        };
         if parent == "new" {
             changes
                 .put(
@@ -252,6 +272,11 @@ impl Notebook {
             return Err(io::Error::other("Notebook changed during capture"));
         }
         if !changes.is_empty() {
+            if join.is_some() {
+                return Err(io::Error::other(
+                    "Tablet differs from the recovery revision",
+                ));
+            }
             let sealed = journal
                 .history()
                 .prepare(
@@ -265,7 +290,7 @@ impl Notebook {
             journal.append(&Vault::id(&sealed), &sealed)?;
         }
         if let Some(writer) = writer {
-            fork_writer(&mut journal, &self.library, writer)?;
+            journal.fork_writer(writer, join)?;
         }
         self.stamps = files;
         Ok(true)
@@ -284,7 +309,12 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
         let writer = book.relay.as_ref().map(|r| r.writer.clone());
         tokio::spawn(async move {
             let wake = Arc::new(tokio::sync::Notify::new());
-            if let Some(relay) = book.relay.take() {
+            if let Some(mut relay) = book.relay.take() {
+                let root = &state.store.xochitl_dir;
+                while let Err(e) = book.join(&mut relay, root).await {
+                    eprintln!("Encrypted enrollment pending: {e}");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
                 tokio::spawn(relay.run(book.journal.clone(), wake.clone()));
             }
             loop {

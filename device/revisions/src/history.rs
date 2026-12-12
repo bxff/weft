@@ -227,6 +227,15 @@ pub struct History {
 }
 
 impl History {
+    fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
+        self.validate(&packet)?;
+        let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
+        if plain.len() > LIMIT - 1 - NONCE - TAG {
+            return Err("Revision too large");
+        }
+        self.vault.seal(Kind::Revision, &plain)
+    }
+
     fn install(&mut self, id: &str, header: Header, files: Files) {
         if self.entries.is_empty() {
             self.live.clone_from(&header.branch);
@@ -575,7 +584,7 @@ impl History {
         {
             return Err(STALE);
         }
-        let packet = Packet {
+        self.seal(Packet {
             header: Header {
                 branch,
                 parent,
@@ -583,13 +592,7 @@ impl History {
                 source,
             },
             changes,
-        };
-        self.validate(&packet)?;
-        let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
-        if plain.len() > LIMIT - 1 - NONCE - TAG {
-            return Err("Revision too large");
-        }
-        self.vault.seal(Kind::Revision, &plain)
+        })
     }
 
     /// Derive routing from the authenticated packet even for an offline retry.

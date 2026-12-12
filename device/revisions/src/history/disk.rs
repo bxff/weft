@@ -91,6 +91,46 @@ impl Journal {
         Some((&h.branch, &h.parent))
     }
 
+    // Enrollment may pin an older live revision whose exact files were
+    // verified on disk. Like an offline fork it can arrive after a newer edit.
+    pub fn fork_writer(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
+        if self.history.head(writer).is_some() || self.order.is_empty() {
+            return Ok(());
+        }
+        let parent = pin
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.history.head(&self.history.live).unwrap());
+        let header = Header {
+            branch: writer.into(),
+            parent,
+            action: Action::Fork,
+            source: String::new(),
+        };
+        let fork = self
+            .history
+            .seal(Packet {
+                header,
+                changes: Changes::new(),
+            })
+            .map_err(io::Error::other)?;
+        self.append(&Vault::id(&fork), &fork)
+    }
+
+    /// Compare the entire inventory at enrollment, including files absent
+    /// from this tablet. Later captures intentionally ignore missing paths.
+    pub fn keys<'a>(&'a self, tip: &'a str) -> BTreeSet<&'a str> {
+        let mut files = BTreeMap::new();
+        for (_, entry) in self.history.path(tip) {
+            for (key, file) in &entry.files {
+                files.entry(key.as_str()).or_insert(file.value.is_some());
+            }
+        }
+        files
+            .into_iter()
+            .filter_map(|(k, live)| live.then_some(k))
+            .collect()
+    }
+
     pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
         let slot = *self.slots.get(id).ok_or_else(|| io::Error::other(STALE))?;
         let bytes = read_packet(&self.path(slot, id))?;

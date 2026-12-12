@@ -9,6 +9,7 @@ pub(super) struct Connection {
     relay: String,
     token: String,
     replica: String,
+    from: Option<String>,
 }
 
 impl Connection {
@@ -21,6 +22,7 @@ impl Connection {
             || self.token.is_empty()
             || self.replica == library
             || !identifier(&self.replica, 32)
+            || self.from.as_ref().is_some_and(|pin| !identifier(pin, 64))
         {
             return Err(invalid());
         }
@@ -34,10 +36,12 @@ impl Connection {
             url: format!("{origin}/api/encrypted/{library}"),
             token: self.token.clone(),
             writer: self.replica.clone(),
+            from: self.from.clone(),
             live: library.into(),
             seen: HashSet::new(),
             after: String::new(),
             sent: 0,
+            initial: self.from.is_none(),
         })
     }
 }
@@ -54,10 +58,12 @@ pub(super) struct Relay {
     url: String,
     token: String,
     pub writer: String,
+    pub from: Option<String>,
     live: String,
     seen: HashSet<String>,
     after: String,
     sent: usize,
+    initial: bool,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +129,14 @@ impl Relay {
 
     // Rebuild the feed cursor from headers on restart. A lost acknowledgement
     // costs a header read, never a second revision or a second file upload.
+    pub(super) async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
+        self.pull(disk).await?;
+        if !self.seen.contains(pin) || self.seen.len() != disk.lock().unwrap().ids().len() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     async fn pull(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
         loop {
             let mut request = self.client.get(&self.url);
@@ -180,10 +194,16 @@ impl Relay {
             let pending = tokio::task::block_in_place(|| -> io::Result<_> {
                 let log = disk.lock().unwrap();
                 let id = &log.ids()[self.sent];
+                let (branch, parent) = log.route(id).ok_or_else(invalid)?;
+                // Only the originating tablet can have unsent live revisions
+                // before its first fork. Never republish a missing peer entry.
+                self.initial &= branch == self.live;
                 if self.seen.contains(id) {
                     return Ok(None);
                 }
-                let (branch, parent) = log.route(id).ok_or_else(invalid)?;
+                if branch != self.writer && !self.initial {
+                    return Err(invalid());
+                }
                 Ok(Some((
                     Row {
                         id: id.clone(),

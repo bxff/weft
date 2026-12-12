@@ -118,6 +118,10 @@ export class Notebook {
             if (!sameBytes(identity ?? null, new TextEncoder().encode(document))) throw invalid
             return {
                 book, library, document, tip,
+                tabletProfile(deviceToken: string) {
+                    const { profile } = createTabletEnrollment(relay, document, deviceToken, { relay, library, key })
+                    return { ...profile, sync: { ...profile.sync, from: tip } }
+                },
                 get keyFile() {
                     return JSON.stringify({ version: 1, relay: origin(relay), library, key, document, revision: book.head(library) })
                 },

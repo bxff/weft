@@ -1,5 +1,5 @@
 import { beforeAll, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
@@ -200,8 +200,8 @@ test('the companion captures offline undo and image replacements, then reconcile
     const files = () => readdirSync(dir).filter(f => !f.startsWith('.')).sort()
     const blank = RmDocument.empty(crypto.randomUUID()).serialize()
     const drawn = new Uint8Array(await Bun.file('fixtures/ferrari-bridge-real-page.rm').arrayBuffer())
-    const start = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
-        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config], { stderr: 'pipe' })
+    const start = (folder = live) => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', folder, '--cloud-config', config], { stderr: 'pipe' })
     let child: ReturnType<typeof start> | undefined
     const saved = async (count: number) => {
         for (let i = 0; i < 160; i++) {
@@ -261,10 +261,11 @@ test('the companion captures offline undo and image replacements, then reconcile
         const token = cloud.store.mintDeviceToken('user', 'tablet')
         const { id, key: script } = cloud.store.mintApiKey('user', 'script')
         const puts: string[] = []
-        let dropped = false, unexpected = false
+        let dropped = false, unexpected = false, withheld = ''
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
             const url = new URL(req.url)
             if (req.headers.get('authorization')) return fetch(endpoint + url.pathname + url.search, req)
+            if (withheld && url.pathname.endsWith('/' + withheld)) return new Response(null, { status: 503 })
             if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
                 unexpected = true
             const res = await fetch(endpoint + url.pathname + url.search, req)
@@ -346,6 +347,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             const recovered = await recover(keyFile)
             expect(recovered.tip).toBe(combined)
             expect(await recovered.book.read(combined, second + '/ink')).toEqual(drawn)
+            const copy = join(root, 'peer')
+            cpSync(live, copy, { recursive: true })
+            const peerProfile = recovered.tabletProfile(token)
             const pinned = recovered.keyFile
             expect(pinned).not.toContain(script)
             recovered.book.close()
@@ -371,6 +375,49 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(photo).bytes()).toEqual(image)
             expect(await Bun.file(join(live, document, second, 'photo.png')).bytes()).toEqual(image)
 
+            child.kill()
+            await child.exited
+
+            // A new writer may only fork from the version actually on disk.
+            const peerImage = join(copy, document, page, 'photo.png')
+            const peerPage = join(copy, document, page + '.rm')
+            const blocked = async (from: string) => {
+                writeFileSync(config, JSON.stringify({ ...peerProfile, sync: { ...peerProfile.sync, from } }))
+                child = start(copy)
+                let log = ''
+                for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) {
+                    log += chunk
+                    if (log.includes('Encrypted enrollment pending')) break
+                }
+                expect(log).toContain('Encrypted enrollment pending')
+                child.kill()
+                await child.exited
+                expect(puts).toHaveLength(9)
+                expect(await Bun.file(peerPage).bytes()).toEqual(blank)
+            }
+            withheld = combined
+            await blocked(combined)
+            withheld = ''
+            await blocked(installed) // another writer's draft
+            rmSync(peerImage)
+            await blocked(combined)
+            writeFileSync(peerImage, 'other')
+            await blocked(combined)
+            writeFileSync(peerImage, 'offline')
+            child = start(copy)
+            await wait(() => puts.length >= 11)
+            child.kill()
+            await child.exited
+            expect(await Bun.file(peerPage).bytes()).toEqual(drawn)
+            expect(await Bun.file(peerImage).bytes()).toEqual(image)
+            writeFileSync(peerPage, blank)
+            child = start(copy)
+            await wait(() => puts.length >= 13)
+            await web.pull()
+            expect(await web.read(web.head(library)!, page + '/ink')).toEqual(blank)
+            expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
+            expect(web.mergeBase(web.head(peerProfile.sync.replica)!)).toBe(web.head(peerProfile.sync.replica)!)
+            expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
         } finally {
