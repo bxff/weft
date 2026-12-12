@@ -9,7 +9,7 @@ include = ["src/**", "tests/**", "README.md", "Cargo.toml", "examples/**"]
 
 [features]
 default = ["relay"]
-relay = ["dep:reqwest", "dep:tokio"]
+relay = ["dep:reqwest", "dep:tokio", "dep:base64"]
 
 [dependencies]
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
@@ -25,6 +25,7 @@ getrandom = { version = "0.2", features = ["js"] }
 wasm-bindgen = "0.2.123"
 
 [target.'cfg(unix)'.dependencies]
+base64 = { version = "0.22", optional = true }
 tempfile = "3"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread"] }

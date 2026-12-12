@@ -1,5 +1,6 @@
 //! The companion and Rust integrations follow the same encrypted feed.
 use crate::{Action, Changes, Journal, Vault};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
 use std::{collections::HashSet, io, sync::Mutex, time::Duration};
@@ -169,12 +170,31 @@ impl Feed {
             if !self.after.is_empty() {
                 request = request.query(&[("after", &self.after)]);
             }
-            let rows: Vec<Row> = serde_json::from_slice(&self.request(request, 65536).await?)?;
+            // Local capture order can differ from feed order. This count only
+            // hints which bodies to include. Verify every row on restart.
+            let known = disk
+                .with(|log| Ok(log.ids().len()))?
+                .saturating_sub(self.seen.len());
+            if known < 128 {
+                request = request.query(&[("inline", known + 1)]);
+            }
+            #[derive(Deserialize)]
+            struct Entry {
+                #[serde(flatten)]
+                row: Row,
+                packet: Option<String>,
+            }
+            let rows: Vec<Entry> =
+                serde_json::from_slice(&self.request(request, 256 << 10).await?)?;
             let count = rows.len();
             if count > 128 {
                 return Err(invalid());
             }
-            for Row { id, branch, parent } in rows {
+            for Entry {
+                row: Row { id, branch, parent },
+                packet,
+            } in rows
+            {
                 if !identifier(&id, 64)
                     || self.seen.contains(&id)
                     || (parent == "new" && (!self.seen.is_empty() || branch != self.live))
@@ -186,13 +206,23 @@ impl Feed {
                     Some(pair) if pair != (branch.as_str(), parent.as_str()) => Err(invalid()),
                     entry => Ok(entry.is_some()),
                 })?;
-                if !known {
-                    if writer == Some(&branch) {
+                if !known || packet.is_some() {
+                    if !known && writer == Some(&branch) {
                         return Err(invalid());
                     }
-                    let bytes = self
-                        .request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
-                        .await?;
+                    let bytes = match packet {
+                        Some(body) => {
+                            let mut data = [0; 1024];
+                            let len = STANDARD
+                                .decode_slice(body, &mut data)
+                                .map_err(|_| invalid())?;
+                            data[..len].to_vec()
+                        }
+                        None => {
+                            self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
+                                .await?
+                        }
+                    };
                     disk.with(|log| log.receive(&id, &bytes, &branch, &parent))?;
                 }
                 self.after.clone_from(&id);

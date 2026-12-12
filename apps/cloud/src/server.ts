@@ -1032,7 +1032,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const library = match[1]!, id = match[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
         if (req.method === "GET" && !id) {
-          const rows = revisions.since(user, library, url.searchParams.get("after"));
+          const rows = revisions.since(user, library, url.searchParams.get("after"), Number(url.searchParams.get("inline")));
           return rows ? json(rows, 200, headers) : json({ error: "Unknown revision" }, 409, headers);
         }
         if (req.method === "GET" && id) {

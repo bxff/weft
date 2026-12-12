@@ -461,27 +461,36 @@ export class Notebook {
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
         if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
-        await this.pull()
+        await this.pull(false)
         if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
     }
 
-    pull() {
-        const sync = this.pulls.then(() => this.receive())
+    pull(inline = true) {
+        const sync = this.pulls.then(() => this.receive(inline))
         this.pulls = sync.catch(() => {})
         return sync
     }
 
-    private async receive() {
+    private async receive(inline: boolean) {
         while (true) {
-            const feed = await this.request(this.last ? '?after=' + this.last : '')
-            const rows: Header[] = await feed.json()
+            const query = new URLSearchParams()
+            if (this.last) query.set('after', this.last)
+            if (inline) query.set('inline', '1')
+            const feed = await this.request('?' + query)
+            const rows: (Header & { packet?: string })[] = await feed.json()
             if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
-            for (const { id, branch, parent } of rows) {
+            for (const { id, branch, parent, packet } of rows) {
                 if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
                     typeof parent !== 'string' || typeof branch !== 'string') throw Error('Invalid revision header')
                 const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
-                const sealed = local ?? staged ??
-                    new Uint8Array(await (await this.request('/' + id)).arrayBuffer())
+                let sealed = local ?? staged
+                if (packet !== undefined) {
+                    if (typeof packet !== 'string' || packet.length > 1368) throw Error('Invalid inline revision')
+                    const decoded = atob(packet)
+                    if (decoded.length > 1024 || btoa(decoded) !== packet) throw Error('Invalid inline revision')
+                    sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
+                }
+                sealed ??= new Uint8Array(await (await this.request('/' + id)).arrayBuffer())
                 if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
                 if (this.unsent.has(parent)) throw Error('Missing draft parent')
                 this.history.ingest(branch, parent, id, sealed)

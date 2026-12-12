@@ -29,14 +29,20 @@ export class EncryptedRevisions {
     ).get(user, library, id)?.seq;
   }
 
-  since(user: string, library: string, after: string | null) {
+  since(user: string, library: string, after: string | null, inline = 0) {
     return this.db.transaction(() => {
       const seq = after === null ? 0 : this.position(user, library, after);
       if (seq === undefined) return null;
-      return this.db.query<Revision, [string, string, number]>(`
-        SELECT id, branch, parent FROM encrypted_revisions
-        WHERE user_id=? AND library=? AND seq>? ORDER BY seq LIMIT 128
-      `).all(user, library, seq);
+      // Cap each batch at 128 KiB of ciphertext before base64 encoding.
+      const first = Number.isInteger(inline) && inline > 0 && inline <= 128 ? seq + inline : null;
+      return this.db.query<Revision & { bytes: Uint8Array | null }, [number | null, string, string, number]>(`
+        SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=1024 THEN bytes END AS bytes
+        FROM encrypted_revisions WHERE user_id=? AND library=? AND seq>? ORDER BY seq LIMIT 128
+      `).all(first, user, library, seq).map(({ bytes, ...row }) => {
+        if (!bytes) return row;
+        verify({ id: row.id, bytes });
+        return { ...row, packet: Buffer.from(bytes).toString("base64") };
+      });
     })();
   }
 
@@ -86,7 +92,7 @@ export class EncryptedRevisions {
 // Account for the fixed IDs, index entries and row overhead, including tiny edits.
 export const REVISION_OVERHEAD = 512;
 
-function verify({ id, bytes }: Stored) {
+function verify({ id, bytes }: Pick<Stored, "id" | "bytes">) {
   if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
     throw new Error("Encrypted revision failed its integrity check");
   }

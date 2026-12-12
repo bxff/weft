@@ -30,13 +30,20 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const token = async () => key
     const disk = new MemoryStorage()
     const open = () => Notebook.open(credential, token, disk)
-    let drop = true
+    let drop = true, corrupt = true
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
         const url = new URL(request.url)
         const response = await fetch(endpoint + url.pathname + url.search, request)
         if (request.method === 'PUT' && response.ok && drop) {
             drop = false
             return new Response(null, { status: 502 })
+        }
+        if (corrupt && url.searchParams.has('inline')) {
+            corrupt = false
+            const rows = await response.json()
+            expect(rows[0].packet).toBeString()
+            rows[0].packet = 'AA=='
+            return Response.json(rows)
         }
         return response
     } })
@@ -46,6 +53,9 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     try {
         const root = await a.stage(main, 'new', edit('', 'private notes'))
         await expect(a.publish(root)).rejects.toMatchObject({ status: 502 })
+        expect(a.head(main)).toBeUndefined()
+        // Even a locally staged packet must not mask a damaged receipt.
+        await expect(a.pull()).rejects.toBe('Invalid encrypted object')
         expect(a.head(main)).toBeUndefined()
         await b.pull()
         expect(b.head(main)).toBe(root)
@@ -296,6 +306,8 @@ test('the companion captures offline undo and image replacements, then reconcile
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
             const url = new URL(req.url)
             if (req.headers.get('authorization')) return fetch(endpoint + url.pathname + url.search, req)
+            // Simulate an older relay with a missing packet.
+            if (withheld) url.searchParams.delete('inline')
             if (withheld && url.pathname.endsWith('/' + withheld)) return new Response(null, { status: 503 })
             if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
                 unexpected = true

@@ -46,6 +46,9 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect(await (await request("?after=" + a)).json()).toEqual([
       { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft },
     ]);
+    expect(await (await request("?after=" + a + "&inline=2")).json()).toEqual([
+      { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft, packet: packet(3).toString("base64") },
+    ]);
     expect((await request("?after=" + d)).status).toBe(409);
     expect((await request("/" + a, "other")).status).toBe(404);
     expect(await (await request("", "other")).json()).toEqual([]);
