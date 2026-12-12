@@ -123,10 +123,8 @@ impl Enrollment {
             library,
             key,
         } = self;
-        let scope = hex::decode(&library).map_err(|_| invalid())?;
-        let bytes = hex::decode(&key).map_err(|_| invalid())?;
-        let vault = Vault::new(&scope, &bytes).map_err(io::Error::other)?;
-        if !uuid(&document) || hex::encode(scope) != library || hex::encode(bytes) != key {
+        let vault = Vault::from_hex(&library, &key).map_err(io::Error::other)?;
+        if !uuid(&document) {
             return Err(invalid());
         }
         let relay = sync.map(|c| c.connect(&library)).transpose()?;

@@ -431,23 +431,19 @@ impl Journal {
         if self.uncertain {
             return Err(io::Error::other("Reopen the local journal"));
         }
-        let packet = decode(&self.history.vault, id, sealed).map_err(io::Error::other)?;
-        if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
-            return Err(io::Error::other(INVALID));
-        }
-        if self.history.contains(id) {
+        let Some((header, files)) = self
+            .history
+            .incoming(id, sealed, route)
+            .map_err(io::Error::other)?
+        else {
             self.packet(id)?;
             return Ok(());
-        }
-        let files = self
-            .history
-            .validate(&packet, false)
-            .map_err(io::Error::other)?;
+        };
         let slot = self.order.len();
         if write {
             self.persist(&self.path(slot, id), sealed)?;
         }
-        self.history.install(id, packet.header, files);
+        self.history.install(id, header, files);
         self.slots.insert(id.into(), slot);
         self.order.push(id.into());
         Ok(())

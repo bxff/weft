@@ -4,6 +4,7 @@ use chacha20poly1305::{
     aead::{Aead, AeadInPlace, Payload},
     KeyInit, XChaCha20Poly1305,
 };
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -40,6 +41,14 @@ impl Vault {
             scope: scope.try_into().map_err(|_| "Invalid library ID")?,
             cipher: XChaCha20Poly1305::new_from_slice(key).map_err(|_| "Invalid content key")?,
         })
+    }
+
+    pub fn from_hex(library: &str, key: &str) -> Result<Vault, &'static str> {
+        if !identifier(library, 32) || !identifier(key, 64) {
+            return Err(INVALID);
+        }
+        let decode = |s| hex::decode(s).map_err(|_| INVALID);
+        Self::new(&decode(library)?, &decode(key)?)
     }
 
     pub fn generate_key() -> Result<Vec<u8>, &'static str> {
@@ -108,6 +117,44 @@ impl Vault {
         ]
         .concat()
     }
+}
+
+fn identifier(value: &str, length: usize) -> bool {
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    value.len() == length && value.bytes().all(hex)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(getter_with_clone))]
+pub struct RecoveryKey {
+    version: u8,
+    relay: String,
+    pub library: String,
+    pub key: String,
+    pub document: String,
+    // Require the field even when the first tablet has yet to sync.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub revision: Option<String>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'static str> {
+    if file.len() > 4096 || file.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(INVALID);
+    }
+    let key: RecoveryKey = serde_json::from_slice(file).map_err(|_| INVALID)?;
+    let pin = key.revision.as_deref();
+    if key.version != 1
+        || relay.strip_suffix('/').unwrap_or(relay) != key.relay
+        || !catalogue::uuid(&key.document)
+        || !identifier(&key.library, 32)
+        || !identifier(&key.key, 64)
+        || pin.is_some_and(|id| !identifier(id, 64))
+    {
+        return Err(INVALID);
+    }
+    Ok(key)
 }
 
 #[cfg(test)]

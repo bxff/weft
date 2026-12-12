@@ -7,7 +7,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, notebook_pages, reorder_pages } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, reorder_pages } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -35,15 +35,15 @@ export function newNotebookKey(relay: string): NotebookKey {
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-function validateKey({ library, key }: NotebookKey) {
-    if (typeof library !== 'string' || !/^[0-9a-f]{32}$/.test(library) ||
-        typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid notebook key')
+function vaultFor({ library, key }: NotebookKey) {
+    if (typeof library !== 'string' || typeof key !== 'string') throw Error('Invalid notebook key')
+    return Vault.from_hex(library, key)
 }
 
 // Save the tablet profile and separate recovery file with mode 0600.
 // An existing credential can enable sync on a previously offline notebook.
 export function createTabletEnrollment(trustedRelay: string, document: string, token: string, credential = newNotebookKey(trustedRelay)) {
-    validateKey(credential)
+    vaultFor(credential).free()
     if (typeof document !== 'string' || !uuid.test(document) || typeof token !== 'string' || !/^che_[0-9a-f]{64}$/.test(token)) throw Error('Invalid tablet enrollment')
     const { library, key } = credential
     const relay = origin(trustedRelay)
@@ -118,12 +118,10 @@ export class Notebook {
     private signal?: AbortSignal
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
-        const { relay, library, key } = credential
-        validateKey(credential)
-        this.library = library
-        this.url = origin(relay) + '/api/encrypted/' + library
+        this.library = credential.library
+        this.url = origin(credential.relay) + '/api/encrypted/' + this.library
         this.prefix = this.url + '/'
-        this.history = new History(new Vault(bytes(library), bytes(key)))
+        this.history = new History(vaultFor(credential))
     }
 
     static async open(credential: NotebookKey, token: Token, store: KeyValueStorage) {
@@ -165,12 +163,11 @@ export class Notebook {
     // choose the destination for the caller's access token.
     static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: 'online' | 'local' = 'online') {
         const invalid = Error('Invalid notebook key file')
+        if (file.length > 4096) throw invalid
         let data
-        try { data = JSON.parse(file) } catch { throw invalid }
-        if (data?.version !== 1 || Object.keys(data).length !== 6 || data.relay !== origin(relay) ||
-            typeof data.document !== 'string' || !uuid.test(data.document) ||
-            !(data.revision === null || typeof data.revision === 'string' && /^[0-9a-f]{64}$/.test(data.revision))) throw invalid
-        const { library, key, document, revision } = data as NotebookKey & { document: string; revision: string | null }
+        try { data = parse_recovery_key(new TextEncoder().encode(file), origin(relay)) } catch { throw invalid }
+        const { library, key, document, revision } = data
+        data.free()
         const book = await Notebook.open({ relay, library, key }, token, store)
         try {
             if (signal) book.signal = signal

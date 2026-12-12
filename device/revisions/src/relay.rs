@@ -1,5 +1,5 @@
 //! The companion and Rust integrations follow the same encrypted feed.
-use crate::{Action, Changes, Journal, Vault};
+use crate::{identifier, Action, Changes, Journal, Vault};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
@@ -35,13 +35,6 @@ impl Connection {
             initial: self.from.is_none(),
         })
     }
-}
-
-fn identifier(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub struct Relay {
@@ -150,15 +143,15 @@ impl Feed {
         Ok(bytes)
     }
 
-    async fn put(&self, row: &Row, bytes: Vec<u8>) -> io::Result<()> {
+    async fn put(&self, id: &str, branch: &str, parent: &str, bytes: Vec<u8>) -> io::Result<()> {
         let request = self
             .client
-            .put(format!("{}/{}?branch={}", self.url, row.id, row.branch))
-            .header("x-base-revision", &row.parent)
+            .put(format!("{}/{id}?branch={branch}", self.url))
+            .header("x-base-revision", parent)
             .body(bytes);
         let receipt: serde_json::Value =
             serde_json::from_slice(&self.request(request, 1024).await?)?;
-        if receipt["id"] != row.id {
+        if receipt["id"] != id {
             return Err(invalid());
         }
         Ok(())
@@ -236,10 +229,14 @@ impl Feed {
 }
 
 impl Relay {
-    pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
+    async fn pull(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
         self.feed
             .pull(Storage::Tablet(disk), Some(&self.writer))
-            .await?;
+            .await
+    }
+
+    pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
+        self.pull(disk).await?;
         if !self.feed.seen.contains(pin) || self.feed.seen.len() != disk.lock().unwrap().ids().len()
         {
             return Err(invalid());
@@ -248,9 +245,7 @@ impl Relay {
     }
 
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
-        self.feed
-            .pull(Storage::Tablet(disk), Some(&self.writer))
-            .await?;
+        self.pull(disk).await?;
         let (end, source) = {
             let log = disk.lock().unwrap();
             (
@@ -272,28 +267,24 @@ impl Relay {
                     return Err(invalid());
                 }
                 Ok(Some((
-                    Row {
-                        id: id.clone(),
-                        branch: branch.into(),
-                        parent: parent.into(),
-                    },
+                    id.clone(),
+                    branch.to_owned(),
+                    parent.to_owned(),
                     log.packet(id)?,
                 )))
             })?;
-            if let Some((row, bytes)) = pending {
-                self.feed.put(&row, bytes).await?;
+            if let Some((id, branch, parent, bytes)) = pending {
+                self.feed.put(&id, &branch, &parent, bytes).await?;
             }
             self.sent += 1;
         }
         if !self.feed.seen.contains(&source) {
-            self.feed
-                .pull(Storage::Tablet(disk), Some(&self.writer))
-                .await?;
+            self.pull(disk).await?;
         }
         if !self.feed.seen.contains(&source) {
             return Err(invalid());
         }
-        let (row, bytes) = {
+        let (parent, bytes) = {
             let log = disk.lock().unwrap();
             let h = log.history();
             let parent = h.head(&self.feed.live).ok_or_else(invalid)?;
@@ -321,33 +312,15 @@ impl Relay {
                     changes,
                 )
                 .map_err(io::Error::other)?;
-            (
-                Row {
-                    id: Vault::id(&bytes),
-                    branch: self.feed.live.clone(),
-                    parent,
-                },
-                bytes,
-            )
+            (parent, bytes)
         };
         // A racing peer can win the live head. Never install this proposal
         // until its exact position has been confirmed by the ordered feed.
-        self.feed.put(&row, bytes).await?;
         self.feed
-            .pull(Storage::Tablet(disk), Some(&self.writer))
-            .await
+            .put(&Vault::id(&bytes), &self.feed.live, &parent, bytes)
+            .await?;
+        self.pull(disk).await
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeyFile {
-    version: u8,
-    library: String,
-    key: String,
-    document: String,
-    relay: String,
-    revision: serde_json::Value,
 }
 
 /// A local encrypted journal backed by an authenticated relay. One directory
@@ -367,35 +340,21 @@ impl Notebook {
         api_key: &str,
         directory: &std::path::Path,
     ) -> io::Result<Self> {
-        if key_file.len() > 4096 || api_key.is_empty() {
+        if api_key.is_empty() {
             return Err(invalid());
         }
-        let key: KeyFile = serde_json::from_slice(key_file).map_err(|_| invalid())?;
-        if key.version != 1
-            || !crate::catalogue::uuid(&key.document)
-            || relay.strip_suffix('/').unwrap_or(relay) != key.relay
-            || !identifier(&key.key, 64)
-        {
-            return Err(invalid());
-        }
-        let pin = match key.revision {
-            serde_json::Value::Null => None,
-            serde_json::Value::String(id) if identifier(&id, 64) => Some(id),
-            _ => return Err(invalid()),
-        };
+        let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
         let feed = Feed::new(relay, &key.library, Auth::Api(api_key.into()))?;
-        let vault = Vault::new(
-            &hex::decode(&key.library).map_err(|_| invalid())?,
-            &hex::decode(key.key).map_err(|_| invalid())?,
-        )
-        .map_err(io::Error::other)?;
+        let vault = Vault::from_hex(&key.library, &key.key).map_err(io::Error::other)?;
         let mut book = Self {
             log: Journal::open(directory, vault)?,
             feed,
             document: key.document,
         };
         book.sync().await?;
-        if pin.is_some_and(|id| !book.history().live_contains(book.library(), &id))
+        if key
+            .revision
+            .is_some_and(|id| !book.history().live_contains(book.library(), &id))
             || book.read(&book.head(), "document")?.as_deref() != Some(book.document.as_bytes())
         {
             return Err(invalid());
@@ -446,12 +405,13 @@ impl Notebook {
     pub async fn publish(&mut self, sealed: &[u8]) -> io::Result<String> {
         let id = Vault::id(sealed);
         let (branch, parent) = self.log.submission(&id, sealed)?;
-        let row = Row { branch, parent, id };
-        self.feed.put(&row, sealed.to_vec()).await?;
+        self.feed
+            .put(&id, &branch, &parent, sealed.to_vec())
+            .await?;
         self.sync().await?;
-        if !self.feed.seen.contains(&row.id) {
+        if !self.feed.seen.contains(&id) {
             return Err(invalid());
         }
-        Ok(row.id)
+        Ok(id)
     }
 }

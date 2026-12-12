@@ -421,7 +421,12 @@ test('the companion captures offline undo and image replacements, then reconcile
             await expect(recover(keyFile.replace(key, 'ab'.repeat(32)))).rejects.toBeTruthy()
             await expect(recover(pinned.replace(combined, 'cd'.repeat(32)))).rejects.toThrow('Incomplete notebook history')
             await expect(recover(pinned.replace(combined, installed))).rejects.toThrow('Incomplete notebook history')
-            await expect(recover(JSON.stringify({ ...JSON.parse(pinned), token }))).rejects.toThrow('Invalid notebook key file')
+            for (const file of [
+                JSON.stringify({ ...JSON.parse(pinned), token }),
+                pinned.replace('{', '{"version":1,'),
+                keyFile.replace(',"revision":null', ''),
+                pinned.padEnd(4097),
+            ]) await expect(recover(file)).rejects.toThrow('Invalid notebook key file')
             await expect(Notebook.recover(keyFile, endpoint, async () => { throw Error('Unexpected token request') },
                 new MemoryStorage())).rejects.toThrow('Invalid notebook key file')
             child.kill()

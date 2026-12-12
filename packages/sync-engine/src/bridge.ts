@@ -17,6 +17,7 @@
  * NEW tablet items (and tombstones xochitl made).
  */
 
+import { sameBytes } from './storage.js'
 import {
     BlockType, RmDocument, bytesToUuidLE, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, mergeNativePages, mergeLegacyRootTextInto, mergeRootTextInto,
     rootTextStateKey, rootTextUnresolvedMergeSlots, verifyOpaqueRootText, writeBlocks, type CrdtId, type ImageInfoEntry, type RmBlock,
@@ -367,14 +368,10 @@ function lineValue(d: RmDocument, b: SceneLineItemBlock): string {
     })
 }
 
-function sameLineExtension(a: Uint8Array, b: Uint8Array): boolean {
-    return a.length === b.length && a.every((byte, index) => byte === b[index])
-}
-
 function sameInkLine(base: RmDocument, before: SceneLineItemBlock, branch: RmDocument, after: SceneLineItemBlock): boolean {
     return lineValue(base, before) === lineValue(branch, after)
-        && sameLineExtension(before.extraData, after.extraData)
-        && sameLineExtension(before.extraValueData, after.extraValueData)
+        && sameBytes(before.extraData, after.extraData)
+        && sameBytes(before.extraValueData, after.extraValueData)
 }
 
 export class InkIdentityConflict extends Error {}
@@ -739,10 +736,6 @@ function sameImageRef(a: CrdtId, aa: ReadonlyMap<number, string>, b: CrdtId, ba:
     return key !== undefined && key === portableId(b, ba)
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-    return a.length === b.length && a.every((byte, index) => byte === b[index])
-}
-
 function sameImagePlacement(
     a: SceneImageItemBlock, aa: ReadonlyMap<number, string>,
     b: SceneImageItemBlock, ba: ReadonlyMap<number, string>,
@@ -1045,7 +1038,7 @@ export function mergeForSnapshot(
     absence: AbsencePolicy = 'never',
     textLineage?: RootTextMergeLineage,
 ): Uint8Array {
-    if (!otherRm || (baseRm.length === otherRm.length && baseRm.every((byte, i) => byte === otherRm[i]))) {
+    if (!otherRm || sameBytes(baseRm, otherRm)) {
         if (textLineage) textLineage.result = textLineage.relay ?? textLineage.publisher
         return baseRm
     }

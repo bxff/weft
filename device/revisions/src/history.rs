@@ -250,6 +250,23 @@ impl History {
         self.vault.seal(Kind::Revision, &plain)
     }
 
+    fn incoming(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        route: Option<(&str, &str)>,
+    ) -> Result<Option<(Header, Files)>, &'static str> {
+        let packet = decode(&self.vault, id, sealed)?;
+        if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
+            return Err(INVALID);
+        }
+        if self.contains(id) {
+            return Ok(None);
+        }
+        let files = self.validate(&packet, false)?;
+        Ok(Some((packet.header, files)))
+    }
+
     fn install(&mut self, id: &str, header: Header, files: Files) {
         if self.entries.is_empty() {
             self.live.clone_from(&header.branch);
@@ -505,12 +522,7 @@ impl History {
         Packet { header: h, changes }: &Packet,
         proposal: bool,
     ) -> Result<Files, &'static str> {
-        if h.branch.len() != 32
-            || !h
-                .branch
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !identifier(&h.branch, 32) {
             return Err(INVALID);
         }
         let live = h.branch == self.live;
@@ -779,15 +791,9 @@ impl History {
         id: &str,
         sealed: &[u8],
     ) -> Result<(), &'static str> {
-        let packet = decode(&self.vault, id, sealed)?;
-        if packet.header.branch != branch || packet.header.parent != parent {
-            return Err(INVALID);
+        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)))? {
+            self.install(id, header, files);
         }
-        if self.entries.contains_key(id) {
-            return Ok(());
-        }
-        let files = self.validate(&packet, false)?;
-        self.install(id, packet.header, files);
         Ok(())
     }
 
