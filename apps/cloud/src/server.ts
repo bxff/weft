@@ -2825,11 +2825,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         // `floor` (#52): points below it are unreachable (their ops were
         // truncated by retention) — a UI can grey out / hide restore for
         // them. 0 (keep-all, the default) = every point is reachable.
-        return json({
-          points: store.historyPoints(user, doc, page, limit),
-          head: store.latestOpSeq(user, doc, page),
-          floor: store.truncationFloor(user, doc, page),
-        });
+        return json(store.pageHistory(user, doc, page, limit, snapshotAuthority));
       }
 
       // State at a past op seq: the reconstructed .rm (+ overlay) at `seq`.
@@ -2906,44 +2902,44 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/revert$/.exec(path);
       if (revertMatch && req.method === "POST") {
         const { doc, page } = pageParams(revertMatch);
-        const body = (await req.json().catch(() => ({}))) as {
-          toSeq?: unknown;
-          toSnapshot?: unknown;
-        };
+        const body = await req.json().catch(() => null);
         if (witnessedAccountClosed(user)) return accountClosed();
+        if (!body || (body.toSeq === undefined) === (body.toSnapshot === undefined)) {
+          return json({ error: "Choose one history point" }, 400);
+        }
+        const snapshot = body.toSnapshot !== undefined;
+        const target = snapshot ? body.toSnapshot : body.toSeq;
+        const token = body.restoreToken;
+        if (!Number.isSafeInteger(target) || target < 0 ||
+            (token !== undefined && (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)))) {
+          return json({ error: "Invalid history point or restore token" }, 400);
+        }
+        const id = token && `restore:${token}`;
+        const source = `${snapshot ? "snapshot" : "op"}:${target}`;
         const result = withCheckpointMetadataQuota(user, doc, page, () => {
-          store.seedSnapshotFromBlob(user, doc, page);
-          // Restore to a stored CHECKPOINT by its snapshot seq. Op seqs cannot
-          // address tablet-authored history (every daemon push folds a snapshot
-          // at the same op head, typically 0), so checkpoint rows restore via
-          // this branch; { toSeq } below stays for edit-run rows.
-          if (body.toSnapshot !== undefined) {
-            const snapSeq = Number(body.toSnapshot);
-            if (!Number.isInteger(snapSeq) || snapSeq < 0) {
-              return json(
-                { error: "toSnapshot must be a non-negative integer" },
-                400,
-              );
+          if (id) {
+            const receipt = store.snapshotReceipt(user, doc, page, id);
+            if (receipt?.request_hash === source) {
+              return json({ snapshotSeq: receipt.seq, opHead: receipt.base_seq });
             }
-            const bytes = store.getSnapshotBytes(user, doc, page, snapSeq, true);
-            if (!bytes) {
-              return json(
-                { error: "snapshot not found (it may have been pruned)" },
-                404,
-              );
+            if (receipt || token !== store.restoreToken(user, doc, page, snapshotAuthority)) {
+              return json({ error: "Page changed since history was opened" }, 409);
             }
-            {
-              const g = storageGuard(user, bytes.length);
-              if (g) return g;
-            }
-            const result = store.revertToSnapshot(user, doc, page, snapSeq);
-            if (!result) return json({ error: "snapshot not found" }, 404);
-            store.recordOpChange(user, doc, page, "web");
-            return result;
           }
-          const toSeq = Number(body.toSeq);
-          if (!Number.isInteger(toSeq) || toSeq < 0) {
-            return json({ error: "toSeq must be a non-negative integer" }, 400);
+          const admit = (bytes: number) => storageGuard(user, bytes + (id ? saveReceiptBytes(user, doc, page) : 0));
+          const publish = (saved: ReturnType<CloudStore["revertTo"]>) => {
+            if (id) store.recordSnapshotReceipt(user, doc, page, id, source, saved.opHead, saved.snapshotSeq, false);
+            store.recordOpChange(user, doc, page, "web");
+            return saved;
+          };
+          store.seedSnapshotFromBlob(user, doc, page);
+          if (snapshot) {
+            const bytes = store.getSnapshotBytes(user, doc, page, target, true);
+            if (!bytes) return json({ error: "snapshot not found (it may have been pruned)" }, 404);
+            const refused = admit(bytes.length);
+            if (refused) return refused;
+            const saved = store.revertToSnapshot(user, doc, page, target);
+            return saved ? publish(saved) : json({ error: "snapshot not found" }, 404);
           }
           // A revert republishes the past state as a snapshot (~1 page of
           // .rm + overlay); budget it against quota like other snapshot writes.
@@ -2951,7 +2947,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           // point is unreachable; reverting to it would restore wrong bytes).
           let past: ReturnType<typeof store.stateAt>;
           try {
-            past = store.stateAt(user, doc, page, toSeq);
+            past = store.stateAt(user, doc, page, target);
           } catch (e) {
             if (e instanceof BelowFloorError) {
               return json(
@@ -2965,16 +2961,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             throw e;
           }
-          {
-            const g = storageGuard(
-              user,
-              past.rm.length + JSON.stringify(past.overlay).length,
-            );
-            if (g) return g;
-          }
-          const result = store.revertTo(user, doc, page, toSeq);
-          store.recordOpChange(user, doc, page, "web");
-          return result;
+          return admit(past.rm.length + JSON.stringify(past.overlay).length) ??
+            publish(store.revertTo(user, doc, page, target));
         });
         if (result instanceof Response) return result;
         emit(user, {

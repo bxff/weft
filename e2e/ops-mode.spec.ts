@@ -552,6 +552,7 @@ test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-on
 
   // the checkpoint row must show with a restore button (whole row is the
   // control; checkpoints restore by snapshot seq)
+  const history = page.waitForResponse(`**/pages/${CKPT_PAGE}/history?*`);
   await page.getByTestId("history-toggle").click();
   await expect(page.getByTestId("history-panel")).toBeVisible();
   await expect(page.getByTestId("history-panel")).toContainText("checkpoint", {
@@ -567,7 +568,11 @@ test("HISTORY UI: CHECKPOINT rows are restorable (migrated page = checkpoints-on
     .last();
   await expect(checkpointRestore).toBeVisible({ timeout: 10_000 });
 
+  const { restoreToken } = await (await history).json();
+  expect(restoreToken).toBeTruthy();
+  const restore = page.waitForRequest(`**/pages/${CKPT_PAGE}/revert`);
   await checkpointRestore.click();
+  expect((await restore).postDataJSON().restoreToken).toBe(restoreToken);
   await expect
     .poll(async () => page.locator(".tl-shape").count(), { timeout: 30_000 })
     .toBe(shapesAtCheckpoint);

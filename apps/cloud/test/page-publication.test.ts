@@ -1227,3 +1227,45 @@ test.each(['checkpoint file', 'checkpoint directory'] as const)(
         }
     },
 )
+
+test.each(['operation', 'checkpoint'])('restore %s once, even after another save and a restart', async kind => {
+    const dir = mkdtempSync(join(tmpdir(), 'weft-restore-'))
+    const db = join(dir, 'relay.sqlite')
+    process.env.CLOUD_DEV_USER = '1'
+    let server = startCloud({ port: 0, db })
+    const call = (body?: object) => server.fetch(new Request(
+        `http://localhost/api/documents/${DOC}/pages/${PAGE}/${body ? 'revert' : 'history'}`, {
+            headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
+            method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+        }))
+    const token = async () => (await (await call()).json()).restoreToken
+    try {
+        const { store } = server
+        const toSnapshot = store.putSnapshot(...PAGE_KEY, encodeSnapshot(blank, overlay))
+        const first = await token()
+        const next = encodeSnapshot(tabletFile(), overlay)
+        store.putSnapshot(...PAGE_KEY, next)
+        expect((await call({ restoreToken: first, toSnapshot })).status).toBe(409)
+        const restoreToken = await token()
+        const target = kind === 'operation' ? { toSeq: 0 } : { toSnapshot }
+        const body = { restoreToken, ...target }
+        expect((await call({ ...body, toSeq: 0, toSnapshot })).status).toBe(400)
+        const original = await call(body)
+        expect(original.status).toBe(200)
+        const result = await original.json()
+        store.appendOps(...PAGE_KEY, [operation], 'browser')
+        const before = store.deviceRevision(...PAGE_KEY)
+        const changes = store.changesSince(USER, 0)
+        server.stop()
+        server = startCloud({ port: 0, db })
+        expect(await (await call(body)).json()).toEqual(result)
+        expect((await call({ restoreToken, toSeq: 1 })).status).toBe(409)
+        expect(server.store.deviceRevision(...PAGE_KEY)).toBe(before)
+        expect(server.store.changesSince(USER, 0)).toEqual(changes)
+        expect((await call({ ...target, restoreToken: await token() })).status).toBe(200)
+        expect(server.store.deviceRevision(...PAGE_KEY)).not.toBe(before)
+    } finally {
+        server.stop()
+        rmSync(dir, { recursive: true, force: true })
+    }
+})

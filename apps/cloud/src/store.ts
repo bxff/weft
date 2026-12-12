@@ -3709,6 +3709,24 @@ export class CloudStore {
     return this.db.run("DELETE FROM page_legacy_snapshot_recovery WHERE user_id=? AND id=?", [user, id]).changes > 0;
   }
 
+  snapshotReceipt(user: string, doc: string, page: string, id: string) {
+    return this.db.query<
+      { request_hash: string; base_seq: number; seq: number; merged: number },
+      [string, string, string, string]
+    >(`SELECT request_hash, base_seq, seq, merged FROM page_snapshot_receipts
+       WHERE user_id=? AND doc=? AND page=? AND publication_id=?`).get(user, doc, page, id);
+  }
+
+  recordSnapshotReceipt(user: string, doc: string, page: string, id: string,
+    digest: string, base: number, seq: number, merged: boolean) {
+    this.db.run(
+      `INSERT INTO page_snapshot_receipts
+         (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [user, doc, page, id, digest, base, seq, merged ? 1 : 0],
+    );
+  }
+
   /** Accept a client snapshot and its delivery marker in one publication.
    * Receipt matching precedes the base check: a retry of an accepted request
    * is an acknowledgement, even after another writer advanced the page. */
@@ -3732,12 +3750,7 @@ export class CloudStore {
       let guardedCheckpoint: ReturnType<CloudStore["latestSnapshotReference"]> = null;
       let staleText: StaleRootText | null = null;
       if (publication) {
-        const receipt = this.db.query<
-          { request_hash: string; base_seq: number; seq: number; merged: number },
-          [string, string, string, string]
-        >(`SELECT request_hash, base_seq, seq, merged FROM page_snapshot_receipts
-           WHERE user_id=? AND doc=? AND page=? AND publication_id=?`)
-          .get(user, doc, page, publication.id);
+        const receipt = this.snapshotReceipt(user, doc, page, publication.id);
         if (receipt) {
           if (receipt.request_hash !== requestHash || receipt.base_seq !== publication.baseSeq) {
             return { kind: "reused" };
@@ -3798,12 +3811,7 @@ export class CloudStore {
         if (!saved) return { kind: "stale", currentSeq: guardedCheckpoint?.seq ?? 0 };
         const { seq, merged } = saved;
         if (publication) {
-          this.db.run(
-            `INSERT INTO page_snapshot_receipts
-               (user_id, doc, page, publication_id, request_hash, base_seq, seq, merged)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-            [user, doc, page, publication.id, requestHash, publication.baseSeq, seq, merged ? 1 : 0],
-          );
+          this.recordSnapshotReceipt(user, doc, page, publication.id, requestHash!, publication.baseSeq, seq, merged);
         }
         this.recordOpChange(user, doc, page, "web");
         return { kind: "accepted", seq, merged, duplicate: false };
@@ -6459,6 +6467,25 @@ export class CloudStore {
          WHERE s.user_id=?1 AND s.doc=?2 AND s.page=?3 ORDER BY s.seq DESC LIMIT 1`,
       )
       .get(user, doc, page);
+  }
+
+  // A single reviewed page can be restored once. A new review after a
+  // successful restore has a different revision, even at the same target.
+  restoreToken(user: string, doc: string, page: string, authority: string) {
+    const head = this.latestOpSeq(user, doc, page);
+    const snapshot = this.latestSnapshotSeq(user, doc, page);
+    // A legacy blob may still be waiting for space to seed its first checkpoint.
+    if (!head && !snapshot) return undefined;
+    return sha256hex(Buffer.from(JSON.stringify([authority, user, doc, page, head, snapshot])));
+  }
+
+  pageHistory(user: string, doc: string, page: string, limit: number, authority: string) {
+    return this.db.transaction(() => ({
+      points: this.historyPoints(user, doc, page, limit),
+      head: this.latestOpSeq(user, doc, page),
+      floor: this.truncationFloor(user, doc, page),
+      restoreToken: this.restoreToken(user, doc, page, authority),
+    }))();
   }
 
   // ----- history + time-travel + revert (#51, D3: "snapshot + N diffs") -----
