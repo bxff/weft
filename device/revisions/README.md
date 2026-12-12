@@ -80,6 +80,12 @@ With a library key, pass `-- --library` after `bridge` to list notebook and fold
 
 Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
 
+To follow a save across devices, pass `--trace` instead of a cursor. With a library key, use `-- --library "$DOCUMENT_ID" --trace`. The bridge syncs first, so it shows confirmed saves. To see edits waiting to upload, iterate over `book.trace()` in the local JavaScript session or call `journal.history().trace(index)` in Rust, starting at zero. The output leaves out filenames and page contents.
+
+Match packets by ID across devices. The ID is the SHA-256 hash of the encrypted bytes. Rows can arrive in a different order. A large save spans several packets. Its closing `Edit` points to the last `Part` as its parent.
+
+For example, you draw a circle offline in save B while the tablet saves an underline in C. A `Merge` with parent C and source B keeps both. If you restore C, the new `Restore` points back to that merge as its parent and to C as its source. You can still reopen the page with both marks.
+
 To build your own integration, [start with the bridge](https://github.com/bxff/weft/blob/codex/encrypted-history/device/revisions/examples/bridge.rs). Add the SDK to your project with Cargo.
 
 ```sh

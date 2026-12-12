@@ -1171,6 +1171,22 @@ impl History {
         })
     }
 
+    /// One diagnostic row at a time. Only revision IDs are stable across clients.
+    pub fn trace(&self, slot: usize) -> Option<String> {
+        let (id, entry) = self.entries.get_index(slot)?;
+        let h = &entry.header;
+        let linked = matches!(h.action, Action::Merge | Action::Adopt | Action::Restore);
+        Some(
+            serde_json::json!({
+                "revision": id, "branch": h.branch, "action": h.action,
+                "parent": (h.parent != ROOT).then_some(&h.parent),
+                "source": linked.then_some(&h.source),
+                "confirmed": self.is_confirmed(id),
+            })
+            .to_string(),
+        )
+    }
+
     pub fn frontier(&self) -> Vec<String> {
         self.confirmed
             .values()

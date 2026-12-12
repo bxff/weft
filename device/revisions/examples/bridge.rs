@@ -1,4 +1,4 @@
-//! Print one JSON record per live revision after the optional cursor.
+//! Export live changes after a cursor, or inspect all branches with --trace.
 
 #[cfg(not(unix))]
 fn main() -> Result<(), &'static str> {
@@ -36,7 +36,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime.block_on(Notebook::recover(&relay, &file, &api, Path::new(&cache)))?
     };
     let log = book.history();
-    for revision in log.revisions_since(&book.head(), args.next())? {
+    let cursor = args.next();
+    if args.next().is_some() {
+        return Err("Choose a revision or --trace".into());
+    }
+    if cursor.as_deref() == Some("--trace") {
+        for row in (0..).map_while(|slot| log.trace(slot)) {
+            println!("{row}");
+        }
+        return Ok(());
+    }
+    for revision in log.revisions_since(&book.head(), cursor)? {
         let files = log.changed_keys(&revision)?;
         println!(
             "{}",

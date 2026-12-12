@@ -15,6 +15,10 @@ import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../.
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
 export type NotebookKey = { relay: string; library: string; key: string }
+export type RevisionInfo = {
+    revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
+    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part'
+}
 type Header = { id: string; parent: string; branch: string }
 type Token = () => Promise<string>
 
@@ -365,6 +369,14 @@ export class Notebook {
         const id = Vault.id(sealed)
         await this.send(id, sealed, [this.library, parent], undefined, true)
         return id
+    }
+
+    *trace(): Generator<RevisionInfo> {
+        for (let i = 0; ; i++) {
+            const row = this.index.trace(i)
+            if (!row) return
+            yield JSON.parse(row)
+        }
     }
 
     forks() { return this.index.forks() }

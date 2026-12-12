@@ -1001,6 +1001,8 @@ test('one library key follows new books and their independent saves', async () =
         await withBridge(url, key, backup, async bridge => {
             expect(await bridge('--library')).toContain('Sketchbook')
             expect(JSON.parse(await bridge('--library', document, first)).revision).toBe(next)
+            const trace = await bridge('--library', document, '--trace')
+            expect(trace.split('\n').map(row => JSON.parse(row))).toEqual([...original.trace()])
         })
     } finally {
         stale.close()
@@ -1040,6 +1042,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         await tablet.publish(await tablet.stage(library, root, changes))
         const { book } = await open(true)
         expect(book.editorTip(library)).toBe(saved)
+        expect([...book.trace()].at(-1)).toMatchObject({ revision: saved, action: 'Replica', confirmed: false })
         expect(book.head(library)).toBe(root)
         expect(await book.syncEditor(library)).toEqual([])
         const joined = book.editorTip(library)
@@ -1063,6 +1066,17 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         await again.syncEditor()
         const acknowledged = again.editorTip()
         expect(acknowledged).not.toBe(joined)
+        const rows = [...again.trace()]
+        expect(rows.find(r => r.revision === saved)?.confirmed).toBe(true)
+        expect(rows.find(r => r.revision === same)).toMatchObject({ action: 'Merge', source: saved })
+        expect(rows.find(r => r.action === 'Restore')).toMatchObject({ parent: changed, source: same })
+        expect(rows.at(-1)).toMatchObject({ action: 'Adopt', parent: joined, source: tablet.head(library)! })
+        await withBridge(origin, script, keyFile, async bridge => {
+            const trace = await bridge('--trace')
+            expect(trace).not.toContain('page/text')
+            expect(trace.split('\n').map(row => JSON.parse(row))).toEqual(expect.arrayContaining(rows))
+            await expect(bridge('--trace', same)).rejects.toThrow('Bridge failed')
+        })
         again.close()
         const { book: reopened } = await open()
         await reopened.syncEditor()
