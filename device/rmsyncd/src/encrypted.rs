@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use weft_revisions::{Journal, Vault};
+use weft_revisions::{source_files, Journal, Vault, MAX_SOURCE_BYTES};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -186,6 +186,31 @@ fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
     Ok(())
 }
 
+type Inputs = Box<dyn Iterator<Item = io::Result<(String, Vec<u8>)>>>;
+
+fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs> {
+    if matches!(key, "pdf" | "epub") {
+        let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+        let file = regular_file(
+            &dir,
+            path.file_name().ok_or_else(invalid)?,
+            MAX_SOURCE_BYTES,
+        )?;
+        if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
+            return Err(invalid());
+        }
+        return Ok(Box::new(source_files(key, file)?));
+    }
+    let bytes = read_stamped(path, stamp)?;
+    if bytes.is_empty() && key != "pagedata"
+        || matches!(key, "metadata" | "content")
+            && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
+    {
+        return Err(invalid());
+    }
+    Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
+}
+
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     let dir = File::open(path.parent().ok_or_else(invalid)?)?;
     let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
@@ -300,16 +325,8 @@ impl Notebook {
         let inputs = files
             .iter()
             .filter(|(key, (_, stamp))| self.stamps.get(*key).is_none_or(|(_, old)| old != stamp))
-            .map(|(key, (path, stamp))| {
-                let bytes = read_stamped(path, stamp)?;
-                if bytes.is_empty() && key != "pagedata"
-                    || matches!(key.as_str(), "metadata" | "content")
-                        && !serde_json::from_slice::<serde_json::Value>(&bytes)
-                            .is_ok_and(|v| v.is_object())
-                {
-                    return Err(invalid());
-                }
-                Ok((key.clone(), bytes))
+            .flat_map(|(key, (path, stamp))| {
+                capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
             });
         if let Some(pin) = join {
             if !journal.history().live_contains(&self.library, pin)
@@ -325,7 +342,7 @@ impl Notebook {
             }
             for item in inputs {
                 let (key, bytes) = item?;
-                if journal.read(pin, &key)?.as_ref() != Some(&bytes) {
+                if !journal.verify_entry(pin, &key, &bytes)? {
                     return Err(io::Error::other(
                         "Tablet differs from the recovery revision",
                     ));

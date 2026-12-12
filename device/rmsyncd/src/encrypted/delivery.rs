@@ -383,6 +383,9 @@ impl Notebook {
             &delivery.source,
             delivery.keys.iter().map(String::as_str),
         )? {
+            if matches!(key, "pdf" | "epub") {
+                return Err(invalid());
+            }
             let mut previous = log.read(&delivery.parent, key)?;
             let prior = previous.as_deref().map(sha256_hex);
             if !matches!(key, "metadata" | "content") {

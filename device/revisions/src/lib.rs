@@ -209,4 +209,7 @@ pub mod ink;
 pub mod relay;
 #[cfg(unix)]
 pub use history::disk::{Delivery, Journal};
+#[cfg(unix)]
+pub use history::source::source_files;
+pub use history::source::MAX_SOURCE_BYTES;
 pub use history::{Action, Changes, History, Reader};

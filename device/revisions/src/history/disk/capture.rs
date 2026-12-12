@@ -61,11 +61,11 @@ impl Journal {
                 return Err(invalid());
             }
             let old = self.history.version(base, &key);
-            if hash(Some(&bytes)) == old {
+            if old.is_none() && source::unused(&key, &bytes) || hash(Some(&bytes)) == old {
                 continue;
             }
             let before = if old.is_some() {
-                self.read(base, &key)?
+                self.read_entry(base, &key)?
             } else {
                 None
             };

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::Duration;
 use tokio::sync::Notify;
+use weft_revisions::MAX_SOURCE_BYTES;
 
 use crate::recovery::{self, AssetDigest, Checkpoint};
 use crate::server::AppState;
@@ -29,11 +30,6 @@ const NATIVE_SCENE_MERGE: &str = "x-weft-native-scene-merge";
 const NATIVE_SYNC_PROOF: &str = "x-weft-native-sync-proof";
 const NATIVE_HISTORY: &str = "x-weft-native-history";
 const NATIVE_BASE_VERIFIED: &str = "x-weft-native-base-verified";
-
-/// Largest source file (PDF) the daemon reads + uploads. Must match the server
-/// cap (PUT /api/documents/:doc/file, 128 MiB): a larger file is 413-rejected
-/// and can never sync, and reading it into RAM would OOM the 1-2 GB tablet.
-const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
 struct RelayWake {

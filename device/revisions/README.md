@@ -2,7 +2,7 @@
 
 Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
 
-Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision, a combined move and reorder or a restore from an offline save. The current clients still read earlier revisions.
+Update the companion, browser client and any scripts together. Earlier builds can stop at a split upload, a compressed revision, a combined move and reorder or a restore from an offline save. They can also misread a large source file. The current clients still read earlier revisions.
 
 ## Try it locally
 
@@ -32,7 +32,7 @@ Use a new database for `--db`. The relay remembers to accept only encrypted revi
 
 To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Save the profile in its own directory and set `PROFILE` to its path. The companion stores encrypted history beside it.
 
-A tablet save can span several uploads. Each file can be up to 32 MiB. The companion splits large changes into parts of about 16 MiB and encrypts each part. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.
+A tablet save can span several uploads. A native page can be up to 32 MiB. The companion backs up PDFs and EPUBs up to 128 MiB, splitting large files into 16 MiB pieces before encryption. Other devices keep showing the previous version until the last part arrives and the save is confirmed. A new notebook first appears after its whole first save arrives.
 
 For changes between 4 KiB and 4 MiB, the client uses LZ4 before encryption if it saves at least an eighth of the space.
 
@@ -49,7 +49,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
 
 After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. This works for v2 notebooks in My files or an existing folder. If a copy already exists, the files must match exactly.
 
-Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. PDFs aren’t supported yet.
+Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The SDK can read the original PDF or EPUB. The browser editor and tablet restore still require a notebook.
 
 **History** includes the edits you saved offline, even when they synced together. **Restore** brings back that version of the page and its photos. Later edits stay in history.
 

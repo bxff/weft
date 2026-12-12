@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(unix)]
 pub(crate) mod disk;
+pub(crate) mod source;
 use indexmap::IndexMap;
 use lz4_flex::block;
 use serde::{Deserialize, Serialize};
@@ -691,7 +692,13 @@ impl History {
         changes
     }
 
-    fn validate(
+    fn validate(&self, packet: &Packet, proposal: bool) -> Result<Files, &'static str> {
+        let files = self.project(packet, proposal)?;
+        self.check_sources(&packet.header, &files)?;
+        Ok(files)
+    }
+
+    fn project(
         &self,
         Packet { header: h, changes }: &Packet,
         proposal: bool,
@@ -1032,13 +1039,7 @@ impl History {
     }
 
     pub fn changed_keys(&self, revision: &str) -> Result<Vec<String>, &'static str> {
-        Ok(self
-            .revision(revision)
-            .ok_or(STALE)?
-            .files
-            .keys()
-            .cloned()
-            .collect())
+        Ok(source::keys(&self.revision(revision).ok_or(STALE)?.files))
     }
 
     pub fn page_versions(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {

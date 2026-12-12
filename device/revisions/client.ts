@@ -894,8 +894,28 @@ export class Notebook {
     }
 
     async read(tip: string, key: string) {
+        // Pin once. A commit that starts later cannot change this revision.
         if (this.installing) await this.writes
-        const reader = this.index.reader(tip, key)
+        const parts = this.index.source_parts(tip, key)
+        const bytes = await this.readEntry(tip, key)
+        if (!parts.length || !bytes) return bytes
+        const read = async (part: string) => {
+            const piece = await this.readEntry(tip, part)
+            if (!piece) throw Error('Incomplete source file')
+            return piece
+        }
+        const tail = await read(parts.pop()!)
+        const full = bytes.length * (parts.length + 1)
+        const result = new Uint8Array(full + tail.length)
+        result.set(bytes)
+        result.set(tail, full)
+        for (const [i, part] of parts.entries()) result.set(await read(part), bytes.length * (i + 1))
+        return result
+    }
+
+    private async readEntry(tip: string, key: string) {
+        this.checkOpen()
+        const reader = this.history.reader(tip, key)
         let finished = false
         try {
             const slot = reader.cache_key()

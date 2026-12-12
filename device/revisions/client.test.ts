@@ -55,7 +55,9 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const a = await open()
     const b = await Notebook.open(credential, token, new MemoryStorage())
     try {
-        const root = await a.stage(main, 'new', edit('', 'private notes'))
+        const seed = edit('', 'private notes')
+        seed.put('pdf', undefined, encode('opaque source'))
+        const root = await a.stage(main, 'new', seed)
         await expect(a.publish(root)).rejects.toMatchObject({ status: 502 })
         expect(a.head(main)).toBeUndefined()
         // Even a locally staged packet must not mask a damaged receipt.
@@ -81,11 +83,11 @@ test('two encrypted clients can retry, fork and read history offline', async () 
             if (key.endsWith(root)) await paused
             return get(key)
         }
-        const reading = reloaded.read(root, 'page/text')
+        const reading = Promise.all([reloaded.read(root, 'page/text'), reloaded.read(root, 'pdf')])
         disk.commitSave = async save => {
             expect(() => reloaded.head(main)).toThrow()
             resume()
-            expect(await reading).toEqual(encode('private notes'))
+            expect(await reading).toEqual([encode('private notes'), encode('opaque source')])
             return commit(save)
         }
         await reloaded.publish(current)

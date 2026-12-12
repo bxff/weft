@@ -64,6 +64,9 @@ impl Notebook {
         }
         let mut targets = BTreeMap::new();
         for key in keys {
+            if matches!(key, "pdf" | "epub") {
+                return Err(invalid());
+            }
             let bytes = read(key)?;
             let path = match key {
                 "content" | "pagedata" => root.join(format!("{doc}.{key}")),

@@ -184,6 +184,7 @@ impl Journal {
         self.history
             .latest_since(tip, ROOT)
             .into_iter()
+            .filter(|(key, _)| source::logical(key) == *key)
             .filter_map(|(key, file)| file.value.map(|_| key))
             .collect()
     }
@@ -262,6 +263,38 @@ impl Journal {
     }
 
     pub fn read(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
+        if !matches!(key, "pdf" | "epub") {
+            return self.read_entry(tip, key);
+        }
+        let mut bytes = Vec::new();
+        Ok(self.copy_source(tip, key, &mut bytes)?.then_some(bytes))
+    }
+
+    /// Stream a source to a temporary file. Publish it only after success.
+    pub fn copy_source(&self, tip: &str, key: &str, mut output: impl Write) -> io::Result<bool> {
+        let Some(bytes) = self.read_entry(tip, key)? else {
+            return Ok(false);
+        };
+        output.write_all(&bytes)?;
+        drop(bytes);
+        for part in self.history.source_parts(tip, key) {
+            output.write_all(
+                &self
+                    .read_entry(tip, &part)?
+                    .ok_or_else(|| io::Error::other(INVALID))?,
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub fn verify_entry(&self, tip: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        Ok(match self.read_entry(tip, key)? {
+            Some(existing) => existing == bytes,
+            None => source::unused(key, bytes),
+        })
+    }
+
+    fn read_entry(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
         let mut reader = self.history.reader(tip, key).map_err(io::Error::other)?;
         let cache = reader
             .cache_key()
@@ -347,7 +380,7 @@ impl Journal {
         let prior = self.history.version(parent, &key);
         if hash(after.as_deref()) != prior {
             let before = if prior.is_some() {
-                self.read(parent, &key)?
+                self.read_entry(parent, &key)?
             } else {
                 None
             };
@@ -396,7 +429,7 @@ impl Journal {
         Ok(Some(Delivery {
             parent,
             source,
-            keys: files.into_keys().collect(),
+            keys: source::keys(&files),
             sealed,
         }))
     }

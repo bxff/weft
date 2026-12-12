@@ -1,0 +1,178 @@
+use super::*;
+
+pub const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+const PIECES: usize = 8;
+const CHUNK: usize = if cfg!(test) {
+    4096
+} else {
+    MAX_SOURCE_BYTES as usize / PIECES
+};
+const RECORD: usize = 36;
+
+fn part(key: &str, i: usize) -> String {
+    if i == 0 {
+        key.into()
+    } else {
+        format!("{key}.{i}")
+    }
+}
+
+pub(super) fn logical(key: &str) -> &str {
+    match key.split_once('.') {
+        Some((name @ ("pdf" | "epub"), "parts" | "1" | "2" | "3" | "4" | "5" | "6" | "7")) => name,
+        _ => key,
+    }
+}
+
+pub(super) fn keys(files: &Files) -> Vec<String> {
+    files
+        .keys()
+        .map(|key| logical(key))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn unused(key: &str, bytes: &[u8]) -> bool {
+    bytes.is_empty() && logical(key) != key
+}
+
+fn record(list: &mut Vec<u8>, value: Fingerprint) {
+    list.extend(value.len.to_le_bytes());
+    list.extend(value.digest);
+}
+
+// A small source is still one opaque file. The extra entry on a split
+// source binds all of its pieces to the same save, including the first.
+#[cfg(unix)]
+pub fn source_files(
+    key: &str,
+    mut file: std::fs::File,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<(String, Vec<u8>)>>> {
+    use std::{
+        io::{self, Read},
+        os::unix::fs::MetadataExt,
+    };
+    let stamp = |m: std::fs::Metadata| (m.len(), m.ctime(), m.ctime_nsec());
+    let before = stamp(file.metadata()?);
+    if !matches!(key, "pdf" | "epub") || !(1..=MAX_SOURCE_BYTES).contains(&before.0) {
+        return Err(io::Error::other(INVALID));
+    }
+    let mut left = before.0 as usize;
+    let count = if left > CHUNK * 2 {
+        left.div_ceil(CHUNK)
+    } else {
+        1
+    };
+    let key = key.to_owned();
+    let mut list = Vec::new();
+    Ok((0..=PIECES).map(move |i| {
+        if i == PIECES {
+            if stamp(file.metadata()?) != before {
+                return Err(io::Error::other(STALE));
+            }
+            return Ok((format!("{key}.parts"), std::mem::take(&mut list)));
+        }
+        // Clear any trailing slots left by a longer version.
+        if i >= count {
+            return Ok((part(&key, i), Vec::new()));
+        }
+        let mut bytes = vec![0; if count == 1 { left } else { left.min(CHUNK) }];
+        file.read_exact(&mut bytes)?;
+        left -= bytes.len();
+        if count > 1 {
+            record(&mut list, hash(Some(&bytes)).unwrap());
+        }
+        Ok((part(&key, i), bytes))
+    }))
+}
+
+impl History {
+    // The index already authenticates every file's digest and length. Check
+    // the combined fingerprint before advancing a head, even during replay.
+    pub(super) fn check_sources(&self, h: &Header, files: &Files) -> Result<(), &'static str> {
+        if h.action == Action::Part {
+            return Ok(());
+        }
+        for key in ["pdf", "epub"] {
+            if !files.keys().any(|k| logical(k) == key) {
+                continue;
+            }
+            let value = |k: &str| {
+                files
+                    .get(k)
+                    .map_or_else(|| self.version(&h.parent, k), |f| f.value)
+            };
+            let name = format!("{key}.parts");
+            let marker = value(&name);
+            let count = marker.map_or(0, |v| v.len as usize).div_ceil(RECORD);
+            if (count.max(1)..PIECES).any(|i| value(&part(key, i)).is_some_and(|v| v.len > 0)) {
+                return Err(INVALID);
+            }
+            if count == 0 {
+                continue;
+            }
+            if !(3..=PIECES).contains(&count) {
+                return Err(INVALID);
+            }
+            let mut list = Vec::new();
+            for i in 0..count {
+                let f = value(&part(key, i)).ok_or(INVALID)?;
+                if !(1..=CHUNK).contains(&(f.len as usize))
+                    || i + 1 < count && f.len as usize != CHUNK
+                {
+                    return Err(INVALID);
+                }
+                record(&mut list, f);
+            }
+            if hash(Some(&list)) != marker {
+                return Err(INVALID);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl History {
+    pub fn source_parts(&self, tip: &str, key: &str) -> Vec<String> {
+        if !matches!(key, "pdf" | "epub") {
+            return Vec::new();
+        }
+        let n = self
+            .version(tip, &format!("{key}.parts"))
+            .map_or(0, |v| v.len as usize / RECORD);
+        (1..n.min(PIECES)).map(|i| part(key, i)).collect()
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn a_source_is_visible_only_as_a_complete_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let live = "01".repeat(16);
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let capture = |log: &mut Journal, bytes: &[u8]| {
+        std::fs::write(file.path(), bytes).unwrap();
+        let input = source_files("pdf", file.reopen().unwrap()).unwrap();
+        log.capture(&live, input, || Ok(())).unwrap();
+        log.history().head(&live).unwrap()
+    };
+    let mut log = open();
+    let bytes = vec![3; 3 * CHUNK + 7];
+    let big = capture(&mut log, &bytes);
+    let broken = [Ok(("pdf.1".into(), vec![4; CHUNK]))];
+    assert!(log.capture(&live, broken, || Ok(())).is_err());
+    assert_eq!(log.history().head(&live).as_ref(), Some(&big));
+    let short = capture(&mut log, &bytes[..CHUNK]);
+    assert_eq!(log.history().changed_keys(&short).unwrap(), ["pdf"]);
+    drop(log);
+    let log = open();
+    assert_eq!(log.keys(&short), BTreeSet::from(["pdf"]));
+    assert_eq!(log.read(&big, "pdf").unwrap().unwrap(), bytes);
+    assert_eq!(log.read(&short, "pdf").unwrap().unwrap(), bytes[..CHUNK]);
+    file.as_file().set_len(MAX_SOURCE_BYTES + 1).unwrap();
+    assert!(source_files("epub", file.reopen().unwrap()).is_err());
+}
