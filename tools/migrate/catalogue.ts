@@ -25,14 +25,14 @@ export interface Reader extends PageReader {
 const uuid = /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 // OS errors and malformed JSON can include tablet paths or notebook contents.
-class Invalid extends Error {}
-function directory(path: string) {
+export class Invalid extends Error {}
+export function directory(path: string) {
     path = resolve(path)
     if (!lstatSync(path).isDirectory()) throw new Invalid('Invalid backup directory')
     return realpathSync(path)
 }
 
-function file(root: string | undefined, name: string) {
+export function file(root: string | undefined, name: string) {
     if (!root) return
     const path = join(root, name)
     const stat = lstatSync(path, { throwIfNoEntry: false })
@@ -74,10 +74,14 @@ export async function* catalogue(db: Reader, user: string, snapshot: string, tab
     catch (e) { throw e instanceof Invalid ? e : new Invalid('Unreadable backup catalogue') }
 }
 
-async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
+export function checkAccount(db: Reader, user: string) {
     if (!user || db.isAccountFenced(user)) throw new Invalid('Account closed')
     if (db.getSyncExclusions(user).length) throw new Invalid('Resolve sync exclusions before switching libraries')
     if (Object.keys(db.retentionStates(user)).length) throw new Invalid('Restore offline notebooks before switching libraries')
+}
+
+async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
+    checkAccount(db, user)
     const root = tablet && directory(tablet)
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
     const resident = new Set(db.residentSources(user))

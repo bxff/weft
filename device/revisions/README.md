@@ -154,6 +154,6 @@ The relay sees account activity, packet sizes and revision links. The tablet kee
 
 ### Earlier page versions
 
-The offline importer reads a copy of the old database and its files. Each retained save gets an encrypted revision. **History** shows a new version when the page changes. Two checkpoints with identical content share a row. To see both IDs, use `book.versions(tip, 'origin')` and read `origin/point` at each revision. That record keeps the old operation number and checkpoint ID.
+The [offline importer](../../tools/migrate/README.md) reads a copy of the old database and its files. Each retained save gets an encrypted revision. **History** shows a new version when the page changes. Two checkpoints with identical content share a row. To see both IDs, use `book.versions(tip, 'origin')` and read `origin/point` at each revision. That record keeps the old operation number and checkpoint ID.
 
 If an image was replaced under the same filename, the old relay only kept the latest file. Earlier versions of the page will show that image.

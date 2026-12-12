@@ -50,7 +50,7 @@ function sync(dir: string) {
     try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
-function save(path: string, bytes: Uint8Array) {
+export function save(path: string, bytes: Uint8Array) {
     writeFileSync(path, bytes, { mode: 0o600, flag: 'wx', flush: true })
     sync(dirname(path))
 }

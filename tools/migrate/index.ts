@@ -1,0 +1,106 @@
+import { Database } from 'bun:sqlite'
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve, win32 } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { init } from '../../device/revisions/client'
+import { catalogue, checkAccount, directory, file, Invalid, type Reader } from './catalogue'
+import { digest, json } from './history'
+import { prepare, save } from './library'
+
+// Keep the original op bytes, retired pages and drafts available for offline
+// inspection. Never copy login, token, configuration or device state tables.
+const tables = [
+    'documents', 'templates', 'files', 'pages', 'overlays', 'assets', 'thumbnails',
+    'page_ops', 'page_snapshots', 'page_floors', 'page_legacy_snapshot_recovery',
+    'page_asset_lineage', 'page_native_ink_reanchors', 'document_imports', 'duplicate_recoveries',
+]
+function* originals(snapshot: string, user: string) {
+    const db = new Database(snapshot, { readonly: true })
+    try {
+        let root: string | undefined
+        for (const table of tables) {
+            const rows = db.query<Record<string, unknown>, [string]>(`SELECT * FROM ${table} WHERE user_id = ?`)
+            for (const row of rows.iterate(user)) {
+                delete row.user_id
+                if (table === 'files' || table === 'page_snapshots') {
+                    root ??= directory(snapshot + '-files')
+                    const name = win32.basename(String(row.path))
+                    const path = /^[a-f0-9]{64}$/.test(name) &&
+                        file(root, table === 'files' ? name : join('snapshots', name))
+                    if (!path) throw new Invalid('Missing source or checkpoint')
+                    row.bytes = readFileSync(path)
+                    delete row.path
+                }
+                const bytes = row.bytes
+                if (bytes instanceof Uint8Array) {
+                    const expected = table === 'pages' ? row.revision : row.sha256 ?? row.etag
+                    if (row.size != null && row.size !== bytes.length || expected != null && expected !== digest(bytes))
+                        throw new Invalid('Damaged backup data')
+                }
+                for (const [key, value] of Object.entries(row))
+                    if (value instanceof Uint8Array) row[key] = { base64: Buffer.from(value).toString('base64') }
+                yield { kind: 2, bytes: json({ table, row }) }
+            }
+        }
+    } finally { db.close() }
+}
+
+function env(name: string) {
+    const value = process.env[name]
+    if (!value) throw new Invalid('Set ' + name)
+    return value
+}
+
+async function main() {
+    const [command, extra] = Bun.argv.slice(2)
+    if (extra !== undefined || command !== '--prepare' && command !== '--extract-originals')
+        throw new Invalid('Choose --prepare or --extract-originals')
+    if (process.env.WEFT_API_KEY) throw new Invalid('Unset WEFT_API_KEY for offline conversion')
+    const root = resolve(env('WEFT_LEGACY_ROOT'), 'apps/cloud/src')
+    const load = (name: string) => import(pathToFileURL(join(root, name + '.ts')).href)
+    const { readCapsule, writeCapsule } = await load('retention-capsule')
+    const cache = resolve(env('WEFT_CACHE')), key = resolve(env('WEFT_KEY_FILE'))
+    const archive = key + '.originals'
+    const args = [cache, 'offline', 'account-originals-v1'] as const
+    const verify = (descriptor: unknown) => {
+        for (const frame of readCapsule(...args, descriptor))
+            if (frame.kind !== 2) throw new Invalid('Unexpected archive record')
+    }
+    if (command === '--extract-originals') {
+        const capsule = await Bun.file(archive).json()
+        verify(capsule)
+        const fd = openSync(env('WEFT_OUTPUT'), 'wx', 0o600)
+        try {
+            for (const frame of readCapsule(...args, capsule)) {
+                writeFileSync(fd, frame.bytes)
+                writeFileSync(fd, '\n')
+            }
+            fsyncSync(fd)
+        } finally { closeSync(fd) }
+        return
+    }
+
+    const snapshot = resolve(env('WEFT_SNAPSHOT')), user = env('WEFT_ACCOUNT')
+    if (!lstatSync(snapshot).isFile() ||
+        ['-journal', '-shm', '-wal'].some(ext => lstatSync(snapshot + ext, { throwIfNoEntry: false })))
+        throw new Invalid('Use a closed database snapshot')
+    const wasm = new URL('../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
+    await init({ module_or_path: await Bun.file(wasm).arrayBuffer() })
+    const { CloudStore } = await load('store')
+    const db: Reader & { close(): void } = new CloudStore(snapshot, { readOnly: true })
+    try {
+        checkAccount(db, user)
+        async function* library() {
+            const capsule = writeCapsule(...args, originals(snapshot, user))
+            verify(capsule)
+            save(archive, json(capsule))
+            yield* catalogue(db, user, snapshot, process.env.WEFT_TABLET)
+        }
+        console.log(await prepare(env('WEFT_RELAY'), cache, key, library()))
+    } finally { db.close() }
+}
+
+main().catch(e => {
+    console.error(e instanceof Invalid ? e.message : 'Conversion failed. Check the release, snapshot and output paths.')
+    process.exitCode = 1
+})
