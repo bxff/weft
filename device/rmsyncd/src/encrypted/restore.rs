@@ -5,7 +5,7 @@ use crate::{
     server::AppState,
     store::{install_new_file, sha256_hex, Store},
 };
-use weft_revisions::catalogue::notebook_pages;
+use weft_revisions::catalogue::{document_parent, notebook_pages};
 
 pub(super) fn absent(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
@@ -49,7 +49,7 @@ impl Notebook {
         }
         let metadata = read("metadata")?;
         let value: serde_json::Value = serde_json::from_slice(&metadata)?;
-        let parent = delivery::document_parent(&value)?;
+        let parent = document_parent(&value).ok_or_else(invalid)?;
         if !store.can_apply_parent(doc, parent) {
             return Err(invalid());
         }

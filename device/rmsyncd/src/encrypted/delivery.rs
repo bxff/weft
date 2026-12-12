@@ -4,7 +4,7 @@ use crate::{
     server::AppState,
     store::{atomic_write_checked, sha256_hex, Store},
 };
-use serde_json::Value;
+use weft_revisions::catalogue::metadata_parent;
 use weft_revisions::Delivery;
 
 fn framed(page: &[u8]) -> bool {
@@ -61,56 +61,6 @@ pub(super) fn native_file<'a>(
         )),
         _ => Err(invalid()),
     }
-}
-
-pub(super) fn document_parent(value: &Value) -> io::Result<&str> {
-    if value["type"] != "DocumentType" || value.get("deleted").is_some_and(|v| v != false) {
-        return Err(invalid());
-    }
-    value["parent"].as_str().ok_or_else(invalid)
-}
-
-// Install the exact revision. Bumping the version again here would turn
-// delivery into another local edit on the next scan.
-fn metadata_parent(prior: &[u8], next: &[u8]) -> io::Result<String> {
-    let mut before: Value = serde_json::from_slice(prior)?;
-    let after: Value = serde_json::from_slice(next)?;
-    let parent = document_parent(&after)?;
-    if document_parent(&before)? == "trash"
-        || after["visibleName"].as_str().is_none_or(str::is_empty)
-    {
-        return Err(invalid());
-    }
-    let version = |m: &Value| {
-        m.get("version")
-            .map_or(Ok(1), |v| v.as_u64().ok_or_else(invalid))
-    };
-    let modified = |m: &Value| {
-        m.get("lastModified").map_or(Ok(0), |v| {
-            v.as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or_else(invalid)
-        })
-    };
-    let changed =
-        before["visibleName"] != after["visibleName"] || before["parent"] != after["parent"];
-    let (old, new) = (version(&before)?, version(&after)?);
-    if new < old
-        || (changed && new == old)
-        || new == u64::MAX
-        || modified(&after)? < modified(&before)?
-    {
-        return Err(invalid());
-    }
-    for key in ["parent", "visibleName", "version", "lastModified"] {
-        if let Some(v) = after.get(key) {
-            before[key] = v.clone();
-        }
-    }
-    if before != after {
-        return Err(invalid());
-    }
-    Ok(parent.into())
 }
 
 struct Change<'a> {
@@ -338,7 +288,8 @@ impl Notebook {
             }
             let bytes = log.read(&delivery.source, key)?.ok_or_else(invalid)?;
             let (target_file, path) = if key == "metadata" {
-                let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)?;
+                let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)
+                    .ok_or_else(invalid)?;
                 (
                     Target::Metadata(parent),
                     store
@@ -366,24 +317,4 @@ impl Notebook {
         });
         Ok(changes)
     }
-}
-
-#[test]
-fn metadata_stamps_cannot_hide_other_changes() {
-    use serde_json::json;
-    let start = json!({"type":"DocumentType","parent":"","visibleName":"Notes","lastModified":"4"});
-    let accepts = |changes: Value| {
-        let mut next = start.clone();
-        next.as_object_mut()
-            .unwrap()
-            .extend(changes.as_object().unwrap().clone());
-        metadata_parent(start.to_string().as_bytes(), next.to_string().as_bytes()).is_ok()
-    };
-    assert!(accepts(json!({"lastModified":"5"})));
-    assert!(accepts(json!({"version":2,"visibleName":"Renamed"})));
-    assert!(!accepts(json!({"version":1,"parent":"folder"})));
-    assert!(!accepts(json!({"version":2,"lastModified":"3"})));
-    assert!(!accepts(json!({"version":2,"deleted":true})));
-    assert!(!accepts(json!({"version":2,"other":true})));
-    assert!(!accepts(json!({"version":u64::MAX})));
 }

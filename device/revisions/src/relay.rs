@@ -271,13 +271,24 @@ impl Relay {
                 return Ok(());
             }
             log.check_pages(&parent, &source)?;
+            let mut changes = Changes::new();
+            for key in h.merge_inputs(&parent, &source).map_err(io::Error::other)? {
+                if key != "metadata" {
+                    return Err(io::Error::other("Overlapping edits"));
+                }
+                let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
+                let base = h.merge_base(&source).map_err(io::Error::other)?;
+                changes
+                    .resolve_metadata(&read(&base)?, &read(&source)?, read(&parent)?)
+                    .map_err(io::Error::other)?;
+            }
             let bytes = h
                 .prepare(
                     self.feed.live.clone(),
                     parent.clone(),
                     Action::Merge,
                     source,
-                    Changes::new(),
+                    changes,
                 )
                 .map_err(io::Error::other)?;
             (

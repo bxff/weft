@@ -365,7 +365,11 @@ export class Notebook {
             for (const key of inputs) {
                 if (key.endsWith('/overlay')) continue
                 const [prior, incoming, current] = await triple(key)
-                if (!prior || !incoming || !current) throw Error('Incomplete page')
+                if (!prior || !incoming || !current) throw Error('Incomplete revision')
+                if (key === 'metadata') {
+                    changes.resolve_metadata(prior, incoming, current)
+                    continue
+                }
                 const result = mergeNativeEdits(prior, incoming, current)
                 if (!result.ok) throw new NativeConflict(result.reason)
                 changes.resolve(key, current, result.bytes)

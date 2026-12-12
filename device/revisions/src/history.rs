@@ -111,6 +111,17 @@ impl Changes {
         self.patch(key, Some(live), Some(merged), true)
     }
 
+    pub fn resolve_metadata(
+        &mut self,
+        base: &[u8],
+        draft: &[u8],
+        live: Vec<u8>,
+    ) -> Result<(), &'static str> {
+        let merged =
+            crate::catalogue::merge_metadata(base, draft, &live).ok_or("Overlapping edits")?;
+        self.resolve("metadata".into(), live, merged)
+    }
+
     pub fn put(
         &mut self,
         key: String,
@@ -373,7 +384,8 @@ impl History {
                     };
                     keys.insert(key);
                     if file.value.is_none()
-                        || !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
+                        || (key != "metadata"
+                            && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay")))
                         || entry.header.action == Action::Restore
                     {
                         excluded.insert(page(key));
@@ -402,7 +414,7 @@ impl History {
             let mut resolved = explicit;
             // Keys sort ink before overlay. An overlay resolution is valid
             // only alongside a three-way merge of that same page's ink.
-            let mut ink_overlap = false;
+            let mut can_resolve = false;
             let (mut edited, mut drafted, mut different) = (false, false, false);
             for key in keys {
                 let prior = self.version(&base, key);
@@ -412,8 +424,8 @@ impl History {
                 drafted |= prior != incoming;
                 different |= local != incoming;
                 let diverged = prior != incoming && incoming != local;
-                if key.ends_with("/ink") {
-                    ink_overlap = !group.is_empty()
+                if key == "metadata" || key.ends_with("/ink") {
+                    can_resolve = (key == "metadata" || !group.is_empty())
                         && !excluded.contains(group)
                         && prior.is_some()
                         && local.is_some()
@@ -425,7 +437,9 @@ impl History {
                     if check && !diverged {
                         return Err(INVALID);
                     }
-                    if replica && (!ink_overlap || prior == local || result.value.is_none()) {
+                    if (replica || check && key == "metadata")
+                        && (!can_resolve || prior == local || result.value.is_none())
+                    {
                         return Err(INVALID);
                     }
                     continue;
@@ -437,7 +451,7 @@ impl History {
                     return Err("Draft predates a page restore");
                 }
                 if prior != local {
-                    if !ink_overlap {
+                    if !can_resolve {
                         return Err("Overlapping edits");
                     }
                     overlaps.push(key.clone());
@@ -712,7 +726,7 @@ impl History {
         Ok(None)
     }
 
-    /// Exact native pages that need three-way reconciliation on the client.
+    /// Files that need three-way reconciliation on the client.
     pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
         if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
             return Err(STALE);
