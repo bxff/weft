@@ -95,13 +95,23 @@ impl Notebook {
         Ok(tip)
     }
 
-    pub(super) fn restore_missing(&self, store: &Store, pin: &str, writer: &str) -> io::Result<()> {
+    pub(super) fn staged_metadata(&self, writer: &str) -> String {
+        format!(".weft-install-{writer}-{}", self.document)
+    }
+
+    pub(super) fn restore_missing(
+        &self,
+        store: &Store,
+        pin: &str,
+        writer: &str,
+    ) -> io::Result<bool> {
         let root = &store.xochitl_dir;
         let doc = &self.document;
         let meta = root.join(format!("{doc}.metadata"));
         let folder = root.join(doc);
         let marker = format!(".weft-enroll-{writer}");
-        let log = self.journal.lock().unwrap();
+        let mut log = self.journal.lock().unwrap();
+        let ready = self.staged_metadata(writer);
         let read = |key| log.read(pin, key)?.ok_or_else(invalid);
         if !log.history().live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
             return Err(invalid());
@@ -119,12 +129,15 @@ impl Notebook {
         complete(&content, self.kind.as_deref(), |key| keys.contains(key))
             .map_err(io::Error::other)?;
         if !absent(&meta)? {
+            if !absent(&root.join(&ready))? {
+                return Err(invalid());
+            }
             // Existing copies go through exact enrollment, never repair.
             if !absent(&folder.join(&marker))? {
                 owned(&folder, &marker, pin)?;
                 sync_directory(root)?;
             }
-            return Ok(());
+            return Ok(false);
         }
         let mut targets = BTreeMap::new();
         for key in keys {
@@ -184,27 +197,39 @@ impl Notebook {
         }
         sync_directory(&folder)?;
         sync_directory(root)?;
-        // Xochitl discovers a new document through its metadata. Publish it
-        // last, after checking the entire tree, including a resumed install.
-        store.publish_document_metadata(doc, parent, &metadata, 0o666, || {
-            owned(&folder, &marker, pin)?;
-            let inventory = || scan_pages(backing_files(root, doc)?, root, doc);
-            let files = inventory()?;
-            if files.len() != targets.len() {
+        // A visible notebook is immediately editable. Make the writer
+        // durable first. A crash leaves either the staged name (resume
+        // this exact install) or visible metadata (capture new edits).
+        if absent(&root.join(&ready))? {
+            install_new_file(&root.join(&ready), &metadata, 0o666, || Ok(()))?;
+        }
+        let dir = File::open(root)?;
+        dir.sync_all()?;
+        targets.insert("metadata", root.join(&ready));
+        let inventory = || {
+            let mut files = backing_files(root, doc)?;
+            add(&mut files, "metadata".into(), root.join(&ready))?;
+            scan_pages(files, root, doc)
+        };
+        let files = inventory()?;
+        if files.len() != targets.len() {
+            return Err(invalid());
+        }
+        for (key, target) in targets {
+            let (path, stamp) = files.get(key).ok_or_else(invalid)?;
+            if path != &target {
                 return Err(invalid());
             }
-            for (key, target) in targets {
-                let (path, stamp) = files.get(key).ok_or_else(invalid)?;
-                if path != &target {
-                    return Err(invalid());
-                }
-                verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
-            }
-            if files != inventory()? {
-                return Err(invalid());
-            }
-            Ok(())
-        })
+            verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
+        }
+        log.fork_writer(writer, Some(pin))?;
+        owned(&folder, &marker, pin)?;
+        if !store.can_apply_parent(doc, parent) || files != inventory()? {
+            return Err(invalid());
+        }
+        rename_new(&dir, ready.as_ref(), meta.file_name().ok_or_else(invalid)?)?;
+        // finish_restore syncs this rename after join has pinned this writer.
+        Ok(true)
     }
 
     pub(super) async fn finish_restore(
@@ -220,6 +245,10 @@ impl Notebook {
             return Ok(());
         }
         owned(&folder, &marker, pin)?;
+        if absent(&state.store.xochitl_dir.join(format!("{doc}.metadata")))? {
+            return Err(invalid());
+        }
+        sync_directory(&state.store.xochitl_dir)?;
         if let Some(bus) = &state.dbus {
             let paths = [format!("{doc}.metadata"), format!("{doc}.content")];
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {

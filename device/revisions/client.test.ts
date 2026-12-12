@@ -379,7 +379,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             if ((batch || req.method === 'PUT') && res.ok) {
                 uploaded += batch ? rows.length : 1
                 if (uploaded > 5 && url.searchParams.get('branch') === library && !dropped) {
+                    // Stop after the commit and before any confirmation pull.
                     dropped = true
+                    await child?.exited
                     return new Response(null, { status: 502 })
                 }
             }

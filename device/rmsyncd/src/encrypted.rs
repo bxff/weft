@@ -423,15 +423,19 @@ impl Notebook {
             return Ok(());
         };
         let joined = self.journal.lock().unwrap().history().head(&relay.writer);
-        if joined.is_none() {
+        if joined.is_none() || !restore::absent(&root.join(self.staged_metadata(&relay.writer)))? {
             let _slot = relay::TRANSFERS.acquire().await.unwrap();
-            relay.bootstrap(&self.journal, &pin).await?;
+            if joined.is_none() {
+                relay.bootstrap(&self.journal, &pin).await?;
+            }
             tokio::task::block_in_place(|| {
                 if self.kind.is_some() {
                     pin = self.restore_pin(root, &pin, &relay.writer)?;
                 }
-                self.restore_missing(&state.store, &pin, &relay.writer)?;
-                self.capture(root, Some(&relay.writer), Some(&pin))
+                if !self.restore_missing(&state.store, &pin, &relay.writer)? {
+                    self.capture(root, Some(&relay.writer), Some(&pin))?;
+                }
+                Ok::<_, io::Error>(())
             })?;
             // Reload may need to retry after we have already forked.
             relay.from = Some(pin.clone());

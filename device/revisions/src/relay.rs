@@ -10,6 +10,10 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted notebook")
 }
 
+fn disconnected(e: reqwest::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, e)
+}
+
 pub const MAX_TRANSFERS: usize = 4;
 
 fn http_client() -> io::Result<Client> {
@@ -307,7 +311,7 @@ impl Feed {
             .ok_or_else(invalid)?
             .send()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(disconnected)?;
         if response.status() == 429 {
             let delay = response
                 .headers()
@@ -316,7 +320,7 @@ impl Feed {
             if let Some(seconds @ 1..=3) = delay {
                 drop(response);
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
-                response = request.send().await.map_err(io::Error::other)?;
+                response = request.send().await.map_err(disconnected)?;
             }
         }
         if !response.status().is_success() {
@@ -324,12 +328,13 @@ impl Feed {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
                 409 => io::ErrorKind::AlreadyExists,
+                500 | 502..=504 => io::ErrorKind::ConnectionAborted,
                 _ => io::ErrorKind::Other,
             };
             return Err(io::Error::new(kind, response.status().to_string()));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(io::Error::other)? {
+        while let Some(chunk) = response.chunk().await.map_err(disconnected)? {
             if bytes.len() + chunk.len() > limit {
                 return Err(invalid());
             }
@@ -458,6 +463,29 @@ impl Relay {
             .await
     }
 
+    // A reply can disappear after commit. Pull the exact ID before retrying,
+    // just as we do on success. A definite refusal still goes to the caller.
+    async fn confirm<T>(
+        &mut self,
+        disk: &Mutex<Journal>,
+        id: &str,
+        result: io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() != io::ErrorKind::ConnectionAborted)
+        {
+            return result.map(Some);
+        }
+        if !disk.lock().unwrap().history().is_confirmed(id) {
+            self.pull(disk).await?;
+            if !disk.lock().unwrap().history().is_confirmed(id) {
+                return Err(result.err().unwrap_or_else(invalid));
+            }
+        }
+        Ok(result.ok())
+    }
+
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         self.pull(disk).await?;
         let log = disk.lock().unwrap();
@@ -495,8 +523,12 @@ impl Relay {
                 .map_err(io::Error::other)
         })?;
         let id = Vault::id(&bytes);
-        self.feed.put(&id, branch, &parent, bytes).await?;
-        self.bootstrap(disk, &id).await
+        let result = self.feed.put(&id, branch, &parent, bytes).await;
+        self.confirm(disk, &id, result).await?;
+        if !disk.lock().unwrap().history().fully_confirmed() {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// A peer can publish during our last merge. The receipt pull confirms
@@ -522,7 +554,7 @@ impl Relay {
             let end = log.ids().len();
             (end, log.history().head(&self.writer).ok_or_else(invalid)?)
         };
-        let initial = self
+        let result = self
             .feed
             .push(
                 Storage::Tablet(disk),
@@ -530,17 +562,11 @@ impl Relay {
                 &self.writer,
                 self.initial,
             )
-            .await?;
-        if !disk.lock().unwrap().history().is_confirmed(&source) {
-            self.pull(disk).await?;
-            if !disk.lock().unwrap().history().is_confirmed(&source) {
-                return Err(invalid());
-            }
+            .await;
+        if let Some(initial) = self.confirm(disk, &source, result).await? {
+            self.sent = end;
+            self.initial = initial;
         }
-        // A PUT can succeed and then disappear during a relay restore.
-        // Keep retrying the same bytes until we see this writer in the feed.
-        self.sent = end;
-        self.initial = initial;
         // Use the local tip frozen before upload, including on tablets
         // enrolled before Replica. A peer can disconnect after publishing.
         let peers = Storage::Tablet(disk).with(|log| {
@@ -573,11 +599,8 @@ impl Relay {
             };
             // Accept the proposal only when it appears on the live branch.
             let id = Vault::id(&bytes);
-            self.feed.put(&id, &self.feed.live, &parent, bytes).await?;
-            self.pull(disk).await?;
-            if !disk.lock().unwrap().history().is_confirmed(&id) {
-                return Err(invalid());
-            }
+            let result = self.feed.put(&id, &self.feed.live, &parent, bytes).await;
+            self.confirm(disk, &id, result).await?;
             held.clear(); // Reconsider earlier edits against this new parent.
         }
         Ok(held)
