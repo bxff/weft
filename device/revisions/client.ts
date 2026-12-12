@@ -156,7 +156,7 @@ function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array,
 }
 
 type Folder = { document: string; metadata: string }
-type Entry = Folder & { book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+type Entry = Folder & { indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 type Access = 'online' | 'local'
 
 // One encrypted directory points to independent notebook histories. Its
@@ -297,14 +297,16 @@ export class Library {
 
     async open(document: string, mode: Access = 'online') {
         const { key: { relay }, entries, token, store, signal } = this.#current
-        const book = entries.find(item => item.document === document)?.book
-        if (!book) throw Error('Unknown notebook')
-        const { key, library, revision } = book
+        const entry = entries.find(item => item.document === document)
+        if (!entry?.book) throw Error('Unknown notebook')
+        const { key, library, revision } = entry.book
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const child = await Notebook.recover(file, relay, token, store, signal, mode)
-        if (!this.#session || signal?.aborted) {
+        const current = this.#session?.entries.find(item => item.document === document)
+        if (signal?.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
+            current.book.revision !== revision || !child.book.covers(revision, current.indexed ?? revision)) {
             child.book.close()
-            throw Error('Library closed')
+            throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
         return child
     }
@@ -477,6 +479,8 @@ export class Notebook {
     private checkOpen(busy = false) {
         if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
     }
+
+    covers(first: string, last: string) { return this.index.live_range(this.library, first, last) }
 
     directoryHead(pin: string) { return this.index.directory_head(pin) }
 

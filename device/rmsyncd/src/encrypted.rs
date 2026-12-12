@@ -75,6 +75,7 @@ struct Notebook {
     journal: Arc<Mutex<Journal>>,
     relay: Option<relay::Relay>,
     stamps: Files,
+    indexed: Option<Arc<Mutex<Option<String>>>>,
 }
 
 type Files = BTreeMap<String, (PathBuf, FileStamp)>;
@@ -259,6 +260,7 @@ impl Enrollment {
             journal: Arc::new(Mutex::new(journal)),
             relay,
             stamps: Files::new(),
+            indexed: None,
         })
     }
 }

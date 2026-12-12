@@ -93,6 +93,16 @@ impl Notebook {
         let folder = root.join(&self.document);
         let marker = format!(".weft-enroll-{writer}");
         let tip = if absent(&folder.join(&marker))? {
+            if let Some(indexed) = &self.indexed {
+                if indexed
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|id| !h.live_range(&self.library, registered, id))
+                {
+                    return Err(invalid());
+                }
+            }
             h.head(&self.library).ok_or_else(invalid)?
         } else {
             marker_pin(&folder, &marker)?

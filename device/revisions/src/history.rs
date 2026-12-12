@@ -496,6 +496,17 @@ impl History {
         })
     }
 
+    pub fn file_saves_since<'a>(
+        &'a self,
+        tip: &str,
+        stop: &'a str,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        self.path(tip)
+            .take_while(move |(id, _)| *id != stop)
+            .filter_map(move |(id, entry)| entry.files.contains_key(key).then_some(id))
+    }
+
     // First-parent order is newest first. A deletion must shadow older bytes.
     fn latest_since(&self, tip: &str, stop: &str) -> BTreeMap<&str, &File> {
         let mut files = BTreeMap::new();
@@ -977,6 +988,13 @@ impl History {
     // ancestors of the current tip. A draft receipt cannot pin a live page.
     pub fn live_contains(&self, branch: &str, id: &str) -> bool {
         branch == self.live && self.on_branch(branch, id)
+    }
+
+    /// Live saves form one chain. Insertion order is valid only within it.
+    pub fn live_range(&self, branch: &str, first: &str, last: &str) -> bool {
+        self.live_contains(branch, first)
+            && self.live_contains(branch, last)
+            && self.entries.get_index_of(first) <= self.entries.get_index_of(last)
     }
 
     pub fn on_branch(&self, branch: &str, id: &str) -> bool {

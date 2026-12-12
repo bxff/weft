@@ -1038,12 +1038,17 @@ test('one library key follows new books and their independent saves', async () =
             mkdirSync(join(live, added))
             for (const suffix of ['.metadata', '.content']) cpSync(join(live, document + suffix), join(live, added + suffix))
             writeFileSync(join(live, added, page + '.rm'), blank)
+            writeFileSync(published, JSON.stringify({
+                ...await Bun.file(published).json(), parent: '', visibleName: 'Notebook moved', version: 2,
+            }))
             // The original recovery file predates both notebooks. The proxy
             // drops the reply when the tablet publishes this registration.
             for (let i = 0; ; i++) {
                 const latest = await recover(backup)
                 try {
-                    if (latest.list().some(e => e.document === added)) {
+                    const moved = latest.list().find(e => e.document === document)?.metadata
+                    if (latest.list().some(e => e.document === added) && moved?.visibleName === 'Notebook moved') {
+                        expect(moved.parent).toBe('')
                         const { book, tip } = await latest.open(added)
                         expect(await book.read(tip, ink)).toEqual(blank)
                         book.close()

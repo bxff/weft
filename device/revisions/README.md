@@ -115,7 +115,7 @@ For a whole library, call `Library.create(relay, token, store)` once and save `l
 
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
 
-A new tablet downloads the latest confirmed copy of each book. Existing files must match. The companion skips the trash and keeps missing documents in the encrypted library. Folder renames and moves don’t sync yet.
+A new tablet downloads the latest confirmed copy of each book. Existing files must match. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
 
 Save this script in the repository root and set `PAGE_ID` to a page UUID.
 

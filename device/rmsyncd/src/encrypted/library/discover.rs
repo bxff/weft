@@ -61,10 +61,14 @@ impl Pending {
         }
         verify_member(&log, first, doc, Some(&self.kind))?;
         let tip = h.head(&self.library).ok_or_else(invalid)?;
+        if !h.is_confirmed(&tip) {
+            return Ok(None);
+        }
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         Ok(Some(Entry {
             document: doc.to_owned(),
             metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
+            indexed: (tip != first).then_some(tip),
             book: Some(Book {
                 library: self.library.clone(),
                 key: self.key.clone(),
@@ -91,6 +95,7 @@ impl Directory {
                 document: doc,
                 metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
                 book: None,
+                indexed: None,
             })),
             Some("DocumentType") => {
                 let pending = Pending::new(&store.xochitl_dir, &doc)?;

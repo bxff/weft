@@ -591,12 +591,12 @@ impl Library {
     }
 
     pub async fn open(&self, document: &str) -> io::Result<Notebook> {
-        let book = self
+        let entry = self
             .entries
             .iter()
             .find(|e| e.document == document)
-            .and_then(|e| e.book.as_ref())
             .ok_or_else(invalid)?;
+        let book = entry.book.as_ref().ok_or_else(invalid)?;
         let key = crate::RecoveryKey {
             version: 1,
             document: document.into(),
@@ -605,13 +605,21 @@ impl Library {
             key: book.key.clone(),
             revision: Some(book.revision.clone()),
         };
-        Notebook::load(
+        let child = Notebook::load(
             &self.relay,
             &self.api,
             &journal_dir(&self.cache, &book.library)?,
             &key,
         )
-        .await
+        .await?;
+        if entry.indexed.as_ref().is_some_and(|id| {
+            !child
+                .history()
+                .live_range(&book.library, &book.revision, id)
+        }) {
+            return Err(invalid());
+        }
+        Ok(child)
     }
 }
 

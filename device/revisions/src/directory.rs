@@ -20,6 +20,10 @@ pub struct Entry {
     pub metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<Book>,
+    /// Last live save that changed the listing. Enrollment still uses the
+    /// original anchor when resuming an interrupted installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed: Option<String>,
 }
 
 /// Parents before children, without relying on the depth of the folder tree.
@@ -40,20 +44,24 @@ pub fn decode(bytes: &[u8], root: &str) -> Result<Vec<Entry>, &'static str> {
     let count = entries.len();
     for raw in entries {
         // Require named fields. Serde also accepts structs as arrays.
-        if !raw.is_object() || raw.get("book").is_some_and(|book| !book.is_object()) {
+        if !raw.is_object()
+            || raw.get("book").is_some_and(|book| !book.is_object())
+            || raw.get("indexed").is_some_and(|id| !id.is_string())
+        {
             return Err(INVALID);
         }
         let entry: Entry = serde_json::from_value(raw).map_err(|_| INVALID)?;
         let meta: serde_json::Value = serde_json::from_str(&entry.metadata).map_err(|_| INVALID)?;
         let parent = meta["parent"].as_str().ok_or(INVALID)?;
         let valid = match &entry.book {
-            None => meta["type"] == "CollectionType",
+            None => meta["type"] == "CollectionType" && entry.indexed.is_none(),
             Some(book) => {
                 meta["type"] == "DocumentType"
                     && matches!(book.kind.as_str(), "notebook" | "pdf" | "epub")
                     && identifier(&book.library, 32)
                     && identifier(&book.key, 64)
                     && identifier(&book.revision, 64)
+                    && entry.indexed.as_ref().is_none_or(|id| identifier(id, 64))
                     && scopes.insert(book.library.clone())
             }
         };
