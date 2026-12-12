@@ -181,25 +181,48 @@ pub fn create(
     Some((metadata, content))
 }
 
-/// A new page starts with its own native identity and one Blank template.
+/// Build the same native catalogue for a blank page or imported pages.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn new_notebook(
-    name: &str,
-    parent: &str,
-    page: &str,
-    created: u64,
-) -> Result<Vec<u8>, &'static str> {
-    let name = name.trim();
-    if name.is_empty() || !super::uuid(page) || (!parent.is_empty() && !super::uuid(parent)) {
+pub fn new_catalogue(spec: &[u8]) -> Result<Vec<u8>, &'static str> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Catalogue {
+        name: String,
+        parent: String,
+        pages: Vec<PageEntry>,
+        created_time: u64,
+        last_modified: Option<u64>,
+        pdf_pages: Option<u64>,
+        orientation: Option<Orientation>,
+        zoom: Option<ZoomInfo>,
+    }
+    let spec: Catalogue = serde_json::from_slice(spec).map_err(|_| crate::INVALID)?;
+    if spec.name.trim().is_empty()
+        || !matches!(spec.parent.as_str(), "" | "trash") && !super::uuid(&spec.parent)
+        || spec.pdf_pages == Some(0)
+        || spec.pages.iter().any(|p| {
+            !super::uuid(&p.id)
+                || spec
+                    .pdf_pages
+                    .is_some_and(|n| p.file_index.is_some_and(|i| i >= n))
+        })
+    {
         return Err("Invalid notebook name, page or folder");
     }
-    let first = PageEntry {
-        id: page.into(),
-        last_modified: None,
-        native_index: None,
-        template: None,
-        file_index: None,
-    };
-    let files = create(name, parent, created, created, &[first], None).ok_or(crate::INVALID)?;
+    let pdf = spec.pdf_pages.map(|page_count| PdfCatalogue {
+        page_count,
+        orientation: spec.orientation.unwrap_or_default(),
+        zoom: spec.zoom.as_ref(),
+    });
+    let files = create(
+        &spec.name,
+        &spec.parent,
+        spec.created_time,
+        spec.last_modified.unwrap_or(spec.created_time),
+        &spec.pages,
+        pdf,
+    )
+    .ok_or(crate::INVALID)?;
+    super::document_order(&files.1).ok_or(crate::INVALID)?;
     serde_json::to_vec(&files).map_err(|_| crate::INVALID)
 }

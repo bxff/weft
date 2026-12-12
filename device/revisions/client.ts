@@ -9,7 +9,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, new_notebook, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_appends } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_appends } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -68,9 +68,11 @@ export function blankNotebook(document: string, name: string, parent = '', page:
 
 function firstPage(document: string, name: string, parent: string, page: string) {
     if (typeof document !== 'string' || !uuid.test(document) || typeof name !== 'string' ||
-        typeof page !== 'string' || typeof parent !== 'string' || document.toLowerCase() === parent.toLowerCase())
+        typeof page !== 'string' || typeof parent !== 'string' || parent === 'trash' || document.toLowerCase() === parent.toLowerCase())
         throw Error('Invalid notebook')
-    const [metadata, content] = decode(new_notebook(name.trim(), parent, page, BigInt(Date.now())))
+    const [metadata, content] = decode(new_catalogue(encode({
+        name: name.trim(), parent, pages: [{ id: page }], createdTime: Date.now(),
+    })))
     const changes = new Changes()
     changes.put('document', undefined, new TextEncoder().encode(document))
     changes.put('metadata', undefined, encode(metadata))

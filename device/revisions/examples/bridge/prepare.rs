@@ -9,6 +9,20 @@ use std::{
 };
 use weft_revisions::{catalogue, parse_recovery_key, source_files, Journal, Vault};
 
+fn regular(path: &Path) -> io::Result<fs::File> {
+    let before = fs::symlink_metadata(path)?;
+    let file = if before.is_file() {
+        fs::File::open(path)?
+    } else {
+        return Err(io::Error::other("Invalid source"));
+    };
+    let opened = file.metadata()?;
+    if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+        return Err(io::Error::other("Source changed"));
+    }
+    Ok(file)
+}
+
 pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
     let key = parse_recovery_key(file, &weft_revisions::relay::origin(relay)?)?;
     if key.revision.is_some() || key.document.is_empty() {
@@ -23,6 +37,10 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
     };
     let mut log = open()?;
     let mut source = env::var_os("WEFT_SOURCE");
+    let mut rendered = env::var_os("WEFT_RENDERED_PDF");
+    if rendered.is_some() && source.is_none() {
+        return Err("Missing original EPUB".into());
+    }
     let mut lines = io::stdin().lock().lines();
     loop {
         let row = lines.next().ok_or("Incomplete import")??;
@@ -61,30 +79,26 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
             }
             files.push((name, bytes));
         }
-        let pieces = if let Some(path) = source.take() {
-            let before = fs::symlink_metadata(&path)?;
-            if !before.is_file() {
-                return Err("Invalid source".into());
-            }
-            let source = fs::File::open(path)?;
-            let opened = source.metadata()?;
-            if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
-                return Err("Source changed".into());
-            }
+        let mut sources = Vec::new();
+        if let Some(path) = source.take() {
             let (_, content) = files
                 .iter()
                 .find(|(key, _)| key == "content")
                 .ok_or("Missing catalogue")?;
             let value: serde_json::Value = serde_json::from_slice(content)?;
             let kind = value["fileType"].as_str().ok_or("Missing file type")?;
-            Some(source_files(kind, source)?)
-        } else {
-            None
-        };
+            sources.push(source_files(kind, regular(Path::new(&path))?)?);
+            if let Some(pdf) = rendered.take() {
+                if kind != "epub" {
+                    return Err("Unexpected PDF".into());
+                }
+                sources.push(source_files("pdf", regular(Path::new(&pdf))?)?);
+            }
+        }
         let input = files
             .into_iter()
             .map(Ok)
-            .chain(pieces.into_iter().flatten());
+            .chain(sources.into_iter().flatten());
         log.capture(&key.library, input, || Ok(()))?;
     }
     let pin = log.history().head(&key.library).ok_or("Empty import")?;

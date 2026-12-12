@@ -9,7 +9,7 @@ import { json, record } from './history'
 export type Item = {
     document: string
     metadata: string
-    book?: { content: Uint8Array; source?: string; history: Iterable<string> }
+    book?: { content: Uint8Array; source?: string; rendered?: string; history: Iterable<string> }
 }
 
 const bridge = resolve(import.meta.dir, '../../device/target/release/examples/bridge')
@@ -22,7 +22,8 @@ async function convert(relay: string, cache: string, { document, metadata, book 
     catch { throw Error('Invalid notebook catalogue') }
     const proc = Bun.spawn([bridge, '--prepare-initial'], {
         env: { WEFT_RELAY: relay, WEFT_CACHE: join(cache, key.library), WEFT_KEY_FILE: '-',
-            ...(book.source ? { WEFT_SOURCE: book.source } : {}) },
+            ...(book.source ? { WEFT_SOURCE: book.source } : {}),
+            ...(book.rendered ? { WEFT_RENDERED_PDF: book.rendered } : {}) },
         stdin: 'pipe', stderr: 'inherit',
     })
     try {
@@ -54,14 +55,14 @@ function save(path: string, bytes: Uint8Array) {
     sync(dirname(path))
 }
 
-export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item>) {
+export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item> | AsyncIterable<Item>) {
     const key = newNotebookKey(relay)
     // The output directory must be new. Its key must live elsewhere.
     realpathSync(dirname(file))
     if (lstatSync(file, { throwIfNoEntry: false })) throw Error('Recovery file already exists')
     mkdirSync(cache, { mode: 0o700 })
     const entries = []
-    for (const item of items) entries.push(await convert(key.relay, cache, item))
+    for await (const item of items) entries.push(await convert(key.relay, cache, item))
     if (!entries.length) throw Error('Empty library')
     entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
     const bytes = json(entries)

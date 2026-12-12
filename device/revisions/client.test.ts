@@ -8,7 +8,7 @@ import { History, Vault, merge_appends } from '../target/revisions/weft_revision
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
-import { history as legacyHistory } from '../../tools/migrate/history'
+import { catalogue } from '../../tools/migrate/catalogue'
 import { encodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
@@ -766,11 +766,21 @@ test('the companion captures offline undo and image replacements, then reconcile
             const wrong = await open(old.key)
             await expect(wrong.pull()).rejects.toThrow('encrypted API key')
             wrong.close()
-            const readHistory = () => [...legacyHistory(legacy.store, ['user', document, second])]
-            expect(readHistory).toThrow('Missing image')
+            legacy.store.putDocuments('user', JSON.stringify({ documents: [
+                { id: document, type: 'notebook', name: 'Old book', pages: [{ id: second, template: 'Grid' }] },
+            ] }))
+            const readHistory = async () => {
+                for await (const { book } of catalogue(legacy.store, 'user', ':memory:')) {
+                    const page = JSON.parse(Buffer.from(book!.content).toString()).cPages.pages[0]
+                    expect(page.template.value).toBe('Grid')
+                    return Array.from(book!.history)
+                }
+                throw Error('Missing notebook')
+            }
+            await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
             legacy.store.putAsset('user', document, second, placement.filename, image)
             legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
-            const rows = readHistory().map(row => Object.fromEntries(JSON.parse(row).map(
+            const rows = (await readHistory()).map(row => Object.fromEntries(JSON.parse(row).map(
                 ([name, data]: string[]) => [name, Buffer.from(data!, 'base64')])))
             expect(rows.slice(0, 2).map(r => JSON.parse(r['origin/point']).point.snapSeq)).toEqual(snapshots)
             expect(rows[0][second + '/' + placement.filename]).toEqual(Buffer.from(image))
