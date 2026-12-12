@@ -94,6 +94,7 @@ The following routes are relative to `$PAGE`.
 
 - `GET /history` returns edit and checkpoint `points`, the operation `head`, and the retention `floor`. Pages with history also include a `restoreToken`. The default limit is 1,000 operations, plus retained checkpoints.
 - `GET /at?seq={seq}` returns the native page and overlay at an operation sequence in a binary snapshot. A sequence below the floor returns `410`.
+- `GET /at?snapshot={snapSeq}` reads the exact checkpoint listed in `/history`. Several tablet saves can share one operation sequence. Use `snapSeq` to tell them apart. A missing checkpoint returns `404`.
 - `POST /revert` restores a history point and records a new checkpoint. Include the `restoreToken` from `GET /history` with either `toSeq` (operation) or `toSnapshot` (checkpoint). Retrying the same request returns the original result. On `409`, fetch history and review the newer page before restoring. Older clients that omit the token can overwrite newer edits.
 
 ## Build a sync client

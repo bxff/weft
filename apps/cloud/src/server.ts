@@ -2859,60 +2859,39 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json(store.pageHistory(user, doc, page, limit, snapshotAuthority));
       }
 
-      // State at a past op seq: the reconstructed .rm (+ overlay) at `seq`.
-      // DELIBERATE public API surface (documented in docs/api-reference.md)
-      // for third-party/api-key tooling — no first-party client calls it.
-      const atMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/at$/.exec(
-        path,
-      );
+      const atMatch = /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/at$/.exec(path);
       if (atMatch && req.method === "GET") {
         const { doc, page } = pageParams(atMatch);
-        const seqParam = url.searchParams.get("seq");
-        const seq = Number(seqParam);
-        if (seqParam === null || !Number.isInteger(seq) || seq < 0) {
-          return json({ error: "seq must be a non-negative integer" }, 400);
+        const ops = url.searchParams.getAll("seq");
+        const snapshots = url.searchParams.getAll("snapshot");
+        const seq = Number(ops[0] ?? snapshots[0]);
+        if (ops.length + snapshots.length !== 1 || !Number.isInteger(seq) || seq < 0 ||
+            (snapshots.length && (!/^\d+$/.test(snapshots[0]!) || !Number.isSafeInteger(seq)))) {
+          return json({ error: "Choose one history point" }, 400);
+        }
+        const send = (bytes: Uint8Array, cursor: number) => new Response(bytes as unknown as BodyInit, {
+          headers: {
+            ...CORS, "content-type": "application/octet-stream", "cache-control": "no-store",
+            [snapshots.length ? "x-snapshot-seq" : "x-snapshot-op-seq"]: String(cursor),
+          },
+        });
+        // Tablet saves can share an operation cursor. Read the original
+        // checkpoint without reverting the live page or seeding a new one.
+        if (snapshots.length) {
+          const bytes = store.getSnapshotBytes(user, doc, page, seq, true);
+          return bytes ? send(bytes, seq) : json({ error: "snapshot not found" }, 404);
         }
         if (!seedSnapshotForRead(user, doc, page)) {
           const legacy = store.readUnseededLegacyCheckpoint(user, doc, page);
-          if (legacy) return new Response(legacy as unknown as BodyInit, { headers: {
-            "content-type": "application/octet-stream", "x-snapshot-op-seq": "0", ...CORS,
-          } });
+          if (legacy) return send(legacy, 0);
         }
-        let state: ReturnType<typeof store.stateAt>;
         try {
-          state = store.stateAt(user, doc, page, seq);
+          const state = store.stateAt(user, doc, page, seq);
+          return send(encodeSnapshot(state.rm, state.overlay), Math.min(seq, store.latestOpSeq(user, doc, page)));
         } catch (e) {
-          // Below the truncation floor (#52): the ops to rebuild this point
-          // were deleted by retention — refuse rather than answer with a
-          // wrong reconstruct.
-          if (e instanceof BelowFloorError) {
-            return json(
-              {
-                error:
-                  "seq predates the retained history (ops truncated by retention)",
-                floorSeq: e.floorSeq,
-              },
-              410,
-            );
-          }
-          throw e;
+          if (!(e instanceof BelowFloorError)) throw e;
+          return json({ error: "seq predates the retained history (ops truncated by retention)", floorSeq: e.floorSeq }, 410);
         }
-        // Return the framed snapshot container (rm + overlay), matching the
-        // /snapshot channel's opaque layout, plus the op seq it reflects.
-        // stateAt clamps seq>head to head, so report the EFFECTIVE seq — a
-        // header advertising a seq that doesn't exist would mislead a
-        // time-travel UI using it as a cursor.
-        const effectiveSeq = Math.min(seq, store.latestOpSeq(user, doc, page));
-        return new Response(
-          encodeSnapshot(state.rm, state.overlay) as unknown as BodyInit,
-          {
-            headers: {
-              "content-type": "application/octet-stream",
-              "x-snapshot-op-seq": String(effectiveSeq),
-              ...CORS,
-            },
-          },
-        );
       }
 
       // Clear older history below the page's truncation floor. Live bytes
