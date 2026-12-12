@@ -441,6 +441,27 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     (old == new && before.is_empty() && !clocks.is_empty()).then_some(changes)
 }
 
+// A PDF or EPUB can have pages with no annotations.
+pub fn complete(
+    content: &Value,
+    kind: Option<&str>,
+    has: impl Fn(&str) -> bool,
+) -> Result<(), &'static str> {
+    let pages = document_order(content).ok_or(crate::INVALID)?;
+    let (pdf, epub) = (has("pdf"), has("epub"));
+    let actual = content["fileType"].as_str().ok_or(crate::INVALID)?;
+    let ready = match actual {
+        "notebook" => !pdf && !epub && pages.iter().all(|id| has(&format!("{id}/ink"))),
+        "pdf" => pdf && !epub,
+        "epub" => epub,
+        _ => false,
+    };
+    if !ready || kind.is_some_and(|k| k != actual) {
+        return Err(crate::INVALID);
+    }
+    Ok(())
+}
+
 pub fn document_parent(value: &Value) -> Option<&str> {
     if value["type"] != "DocumentType" || value.get("deleted").is_some_and(|v| v != false) {
         return None;

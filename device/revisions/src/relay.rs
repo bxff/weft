@@ -179,6 +179,19 @@ fn inline(body: &str) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Validate a relay origin before preparing local keys or making requests.
+pub fn origin(relay: &str) -> io::Result<String> {
+    let url = Url::parse(relay).map_err(|_| invalid())?;
+    let origin = url.origin().ascii_serialization();
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || local && url.scheme() == "http")
+        || relay != origin && relay != format!("{origin}/")
+    {
+        return Err(invalid());
+    }
+    Ok(origin)
+}
+
 impl Feed {
     fn api(relay: &str, library: &str, api: &str) -> io::Result<Self> {
         if !api.strip_prefix("chs_").is_some_and(|v| identifier(v, 64)) {
@@ -222,13 +235,8 @@ impl Feed {
     }
 
     fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
-        let url = Url::parse(relay).map_err(|_| invalid())?;
-        let origin = url.origin().ascii_serialization();
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(url.scheme() == "https" || local && url.scheme() == "http")
-            || relay != origin && relay != format!("{origin}/")
-            || !identifier(library, 32)
-        {
+        let origin = origin(relay)?;
+        if !identifier(library, 32) {
             return Err(invalid());
         }
         Ok(Self {

@@ -31,7 +31,8 @@ impl Pending {
     fn new(root: &Path, doc: &str) -> io::Result<Self> {
         let files = inventory(root, doc)?;
         let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
-        restore::complete(&content, None, |key| files.contains_key(key))?;
+        weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
+            .map_err(io::Error::other)?;
         let kind = content["fileType"].as_str().ok_or_else(invalid)?;
         let random = || Vault::generate_key().map_err(io::Error::other);
         Ok(Self {

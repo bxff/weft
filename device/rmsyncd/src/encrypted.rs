@@ -454,9 +454,10 @@ impl Notebook {
         if self.kind.is_some() {
             let (path, stamp) = files.get("content").ok_or_else(invalid)?;
             let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
-            restore::complete(&content, self.kind.as_deref(), |key| {
+            weft_revisions::catalogue::complete(&content, self.kind.as_deref(), |key| {
                 files.contains_key(key)
-            })?;
+            })
+            .map_err(io::Error::other)?;
         }
         let verify = || {
             if inventory(root, &self.document)? != files {

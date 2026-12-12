@@ -6,7 +6,7 @@ use crate::{
     store::{install_new_file, Store},
 };
 use std::os::unix::fs::PermissionsExt;
-use weft_revisions::catalogue::{document_order, document_parent};
+use weft_revisions::catalogue::{complete, document_parent};
 
 pub(super) fn absent(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
@@ -53,27 +53,6 @@ fn marker_pin(folder: &Path, marker: &str) -> io::Result<String> {
 
 fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
     if marker_pin(folder, marker)? != pin {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-// A PDF or EPUB can have pages with no annotations.
-pub(super) fn complete(
-    content: &serde_json::Value,
-    kind: Option<&str>,
-    has: impl Fn(&str) -> bool,
-) -> io::Result<()> {
-    let pages = document_order(content).ok_or_else(invalid)?;
-    let (pdf, epub) = (has("pdf"), has("epub"));
-    let actual = content["fileType"].as_str().ok_or_else(invalid)?;
-    let ready = match actual {
-        "notebook" => !pdf && !epub && pages.iter().all(|id| has(&format!("{id}/ink"))),
-        "pdf" => pdf && !epub,
-        "epub" => epub,
-        _ => false,
-    };
-    if !ready || kind.is_some_and(|k| k != actual) {
         return Err(invalid());
     }
     Ok(())
@@ -137,7 +116,8 @@ impl Notebook {
         let mut keys = native_keys(&log, pin, log.keys(pin))?;
         keys.remove("document");
         keys.remove("metadata");
-        complete(&content, self.kind.as_deref(), |key| keys.contains(key))?;
+        complete(&content, self.kind.as_deref(), |key| keys.contains(key))
+            .map_err(io::Error::other)?;
         if !absent(&meta)? {
             // Existing copies go through exact enrollment, never repair.
             if !absent(&folder.join(&marker))? {
