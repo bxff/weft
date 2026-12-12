@@ -1075,32 +1075,33 @@ fn save_inner(path: &Path, cloud: &mut CloudState, durable: bool) -> bool {
     true
 }
 
-/// Send a request honoring ONE 429 Retry-After pause. The initial reconcile
-/// of a large library issues hundreds of sequential PUTs and can trip the
-/// server's per-user rate bucket; sleeping the advertised interval and
-/// retrying once paces the WHOLE loop to the server's rate (each send gates
-/// the next), so a first sync converges in a single pass instead of leaving
-/// 429'd items for later passes. Anything else (non-429, network error)
-/// returns unchanged for the caller's own handling.
+/// Retry once when rate limited or when a concurrent save interrupted
+/// source verification. Waiting for a full sweep can outlast the proof.
 async fn send_paced(req: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
     let retry = req.try_clone();
     let resp = req.send().await?;
-    if resp.status().as_u16() != 429 {
+    let status = resp.status().as_u16();
+    if !matches!(status, 429 | 503) {
         return Ok(resp);
     }
     let Some(retry_req) = retry else {
         return Ok(resp);
     };
-    let wait = resp
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2)
-        .clamp(1, 30);
-    eprintln!("cloud: rate limited; pacing {wait}s before retrying");
+    let (client, request) = retry_req.build_split();
+    let request = request?;
+    let delay = resp.headers().get("retry-after")
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let wait = match (status, delay) {
+        (429, seconds) => seconds.unwrap_or(2),
+        (503, Some(seconds)) if request.method() == reqwest::Method::PUT
+            && request.url().path().ends_with("/file")
+            && request.url().path().rsplit('/').nth(2) == Some("documents") => seconds,
+        _ => return Ok(resp),
+    }.clamp(1, 30);
+    eprintln!("cloud: HTTP {status}; pacing {wait}s before retrying");
+    drop(resp);
     tokio::time::sleep(Duration::from_secs(wait)).await;
-    retry_req.send().await
+    client.execute(request).await
 }
 
 #[derive(Debug)]
