@@ -486,6 +486,39 @@ impl Relay {
         Ok(result.ok())
     }
 
+    /// Open the journal with the updated credential before calling this.
+    /// A clean writer only needs to download the new receipts. With offline
+    /// edits, return a verified sibling to install in one directory exchange.
+    /// Dropping it leaves the original journal and writer unchanged.
+    pub async fn refresh_key(&self, log: &mut Journal) -> io::Result<Option<tempfile::TempDir>> {
+        let pin = self.from.as_deref().ok_or_else(invalid)?;
+        if !log.history().on_branch(&self.feed.live, pin) {
+            return Err(invalid());
+        }
+        if !log.awaiting_key() {
+            return log
+                .history()
+                .live_contains(&self.feed.live, pin)
+                .then_some(None)
+                .ok_or_else(invalid);
+        }
+        let mut staged = log.stage_key(&self.feed.live)?;
+        let (target, writer) = match &mut staged {
+            Some((_, next)) => (next, None),
+            None => (&mut *log, Some(self.writer.as_str())),
+        };
+        self.feed.pull(Storage::Local(target), writer).await?;
+        let h = target.history();
+        if !h.live_contains(&self.feed.live, pin) || !h.fully_confirmed() {
+            return Err(invalid());
+        }
+        if let Some((dir, mut next)) = staged {
+            next.resume_writer(log, &self.writer)?;
+            return Ok(Some(dir));
+        }
+        Ok(None)
+    }
+
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         self.pull(disk).await?;
         let log = disk.lock().unwrap();

@@ -26,6 +26,7 @@ pub enum Kind {
 const MAX_ROTATIONS: usize = 24;
 const KEY_ID: usize = 16;
 
+#[derive(Clone)]
 struct Key {
     id: [u8; KEY_ID],
     cut: [u8; 32],
@@ -48,6 +49,7 @@ impl Key {
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+#[derive(Clone)]
 pub struct Vault {
     scope: [u8; 16],
     keys: Vec<Key>,

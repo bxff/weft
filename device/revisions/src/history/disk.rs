@@ -2,6 +2,8 @@
 //! behind it. Only the authenticated parents determine revision ancestry.
 use super::*;
 mod capture;
+#[cfg(feature = "relay")]
+mod rotation;
 use std::collections::HashMap;
 use std::{
     fs::{self, File},
@@ -1000,7 +1002,21 @@ fn rotation_freezes_every_branch_and_keeps_history_readable() {
     assert!(log.receive(&id, &marker, &live, &root).is_err());
     log.received_locally(&fork).unwrap();
     assert!(log.append(&id, &marker).is_err());
+    let connection: crate::relay::Connection = serde_json::from_value(serde_json::json!({
+        "relay": "http://127.0.0.1:0", "replica": "03".repeat(16), "token": format!("che_{old}")
+    }))
+    .unwrap();
+    let wrong = connection.connect(&live, Some(fork.clone())).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for _ in 0..2 {
+        let error = runtime.block_on(wrong.refresh_key(&mut log)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(log.awaiting_key());
+    }
     log.receive(&id, &marker, &live, &root).unwrap();
+    assert!(runtime.block_on(wrong.refresh_key(&mut log)).is_err());
     assert!(log.submission(&stale, &late).is_err());
     assert!(log.append(&stale, &late).is_err());
     let tip = save(&mut log, &live, &id, Action::Edit, ("ink", b"xx"));
