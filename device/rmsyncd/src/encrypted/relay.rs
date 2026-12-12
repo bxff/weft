@@ -1,6 +1,9 @@
 use super::*;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 pub(super) use weft_revisions::relay::{Connection, Relay};
+
+// Bound simultaneous downloads on startup without blocking local saves.
+pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
 
 pub(super) async fn run(
     mut relay: Relay,
@@ -19,7 +22,11 @@ pub(super) async fn run(
             wake.notified().await;
             continue;
         }
-        if let Err(e) = relay.exchange(&journal).await {
+        let result = {
+            let _slot = TRANSFERS.acquire().await.unwrap();
+            relay.exchange(&journal).await
+        };
+        if let Err(e) = result {
             eprintln!("Encrypted sync pending: {e}");
             tokio::time::sleep(Duration::from_secs(5)).await;
         } else {

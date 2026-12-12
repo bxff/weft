@@ -262,7 +262,10 @@ impl Notebook {
         };
         let joined = self.journal.lock().unwrap().history().head(&relay.writer);
         if joined.is_none() {
-            relay.bootstrap(&self.journal, &pin).await?;
+            {
+                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                relay.bootstrap(&self.journal, &pin).await?;
+            }
             tokio::task::block_in_place(|| {
                 self.restore_missing(&state.store, &pin, &relay.writer)?;
                 self.capture(root, Some(&relay.writer), Some(&pin))

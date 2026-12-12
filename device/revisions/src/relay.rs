@@ -9,6 +9,17 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted notebook")
 }
 
+pub const MAX_TRANSFERS: usize = 4;
+
+fn http_client() -> io::Result<Client> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(MAX_TRANSFERS)
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(io::Error::other)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
@@ -16,6 +27,8 @@ pub struct Connection {
     token: String,
     replica: String,
     from: Option<String>,
+    #[serde(skip, default = "http_client")]
+    client: io::Result<Client>,
 }
 
 impl Connection {
@@ -28,8 +41,10 @@ impl Connection {
         {
             return Err(invalid());
         }
+        let client = self.client.as_ref().map_err(|_| invalid())?.clone();
+        let auth = Auth::Device(self.token.clone());
         Ok(Relay {
-            feed: Feed::new(&self.relay, library, Auth::Device(self.token.clone()))?,
+            feed: Feed::new(&self.relay, library, auth, client)?,
             writer: self.replica.clone(),
             from: self.from.clone(),
             sent: 0,
@@ -93,7 +108,7 @@ struct Row {
 }
 
 impl Feed {
-    fn new(relay: &str, library: &str, auth: Auth) -> io::Result<Self> {
+    fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
         let url = Url::parse(relay).map_err(|_| invalid())?;
         let origin = url.origin().ascii_serialization();
         let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -103,11 +118,6 @@ impl Feed {
         {
             return Err(invalid());
         }
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(io::Error::other)?;
         Ok(Self {
             client,
             url: format!("{origin}/api/encrypted/{library}"),
@@ -345,7 +355,8 @@ impl Notebook {
             return Err(invalid());
         }
         let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        let feed = Feed::new(relay, &key.library, Auth::Api(api_key.into()))?;
+        let auth = Auth::Api(api_key.into());
+        let feed = Feed::new(relay, &key.library, auth, http_client()?)?;
         let vault = Vault::from_hex(&key.library, &key.key).map_err(io::Error::other)?;
         let mut book = Self {
             log: Journal::open(directory, vault)?,
