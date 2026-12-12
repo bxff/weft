@@ -13,6 +13,7 @@
             pull(): Promise<void>
             pending(): Promise<string[]>
             editorTip(): string
+            saveOrder(parent: string, pages: string[], change: { add: string } | { retire: string }): Promise<string>
             pages(tip: string): Promise<string[]>
             editorPage(page: string): Promise<NotebookPage['journal']>
             read(tip: string, key: string): Promise<Uint8Array | undefined>
@@ -35,6 +36,7 @@
     let session = $state.raw<Session>()
     let pages = $state<string[]>([])
     let index = $state(0)
+    let displayed = ''
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
@@ -57,6 +59,7 @@
         if (!page) throw Error()
         const journal = await book.editorPage(page)
         if (!access.current()) return
+        displayed = journal.revision
         index = next
         pages = order
         const view: NotebookPage = {
@@ -67,7 +70,10 @@
                 ...journal,
                 async commit(parent, ops) {
                     const saved = await journal.commit(parent, ops)
-                    if (saved.revision !== parent) view.status('Saved in this browser.')
+                    if (canvas === view && saved.revision !== parent) {
+                        displayed = saved.revision
+                        status = 'Saved in this browser.'
+                    }
                     return saved
                 },
             },
@@ -75,8 +81,9 @@
         canvas = view
     }
 
-    async function run(action: 'create' | 'sync' | 'open' | 'close' | 'pair' | File | number) {
+    async function run(action: 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | File | number) {
         if (!load || !access.current() || busy) return
+        if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
         const { scope, token, pair, current, signal } = access
@@ -98,6 +105,17 @@
                 await session!.book.pull()
                 const profile = session!.tabletProfile(await pair())
                 files = { keyFile: session!.keyFile, profile: JSON.stringify(profile) }
+            } else if (action === 'add' || action === 'remove') {
+                const order = pages.slice()
+                const adding = action === 'add'
+                const id = adding ? crypto.randomUUID() : pages[index]!
+                if (adding) order.splice(index + 1, 0, id)
+                else order.splice(index, 1)
+                await session!.book.saveOrder(displayed, order, adding ? { add: id } : { retire: id })
+                if (!current()) return
+                canvas = undefined
+                status = 'Saved in this browser.'
+                await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
             } else if (action === 'close') {
                 canvas = undefined
                 files = { keyFile: session!.keyFile }
@@ -115,6 +133,7 @@
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
                 : action instanceof File ? 'Couldn’t verify this key with the current account.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
+                : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
                 : action === 'open' || typeof action === 'number' ? 'Couldn’t open this page.' : 'Couldn’t create the tablet profile.'
         } finally {
             busy = false
@@ -136,13 +155,15 @@
         <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
             <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
                 <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
-                <select class="bg-transparent" aria-label="Page" disabled={busy} value={index}
+                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         event.currentTarget.selectedIndex = index
-                        void run(next)
+                        void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
                     }}>
                     {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
+                    <option value="add">Add page</option>
+                    <option value="remove" disabled={pages.length === 1}>Remove page…</option>
                 </select>
                 <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
