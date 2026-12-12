@@ -140,6 +140,7 @@ export class Notebook {
     }
 
     head(branch: string) { return this.index.head(branch) }
+    versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
     mergeBase(source: string) { return this.index.merge_base(source) }
 
     private async required(name: string) {
@@ -222,6 +223,11 @@ export class Notebook {
         const id = Vault.id(sealed)
         await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
         return id
+    }
+
+    async stageRestore(branch: string, parent: string, source: string, page: string) {
+        const changes = this.index.page_restore(parent, source, page)
+        return this.stage(branch, parent, changes, Action.Restore, source)
     }
 
     // Integrate this exact draft tip. The caller can retry after a lost reply

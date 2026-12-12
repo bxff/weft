@@ -30,6 +30,11 @@ fn hash(bytes: Option<&[u8]>) -> Option<Fingerprint> {
 }
 
 impl Patch {
+    // A restore can point at a verified version without repeating its bytes.
+    fn reference(&self, action: Action) -> bool {
+        action == Action::Restore && self.prefix == 0 && self.suffix == 0 && self.insert.is_empty()
+    }
+
     // The output of a replacement is checked again on materialization.
     fn valid(&self, action: Action) -> bool {
         if self.before == self.after {
@@ -37,6 +42,9 @@ impl Patch {
                 && self.before.is_some_and(|v| v.len == self.prefix)
                 && self.insert.is_empty()
                 && self.suffix == 0;
+        }
+        if self.reference(action) {
+            return true;
         }
         let retained = u64::from(self.prefix) + u64::from(self.suffix);
         let size = retained + self.insert.len() as u64;
@@ -397,6 +405,30 @@ impl History {
         Ok(overlaps)
     }
 
+    fn restore_files(
+        &self,
+        parent: &str,
+        source: &str,
+        pages: &BTreeSet<&str>,
+    ) -> BTreeMap<String, Patch> {
+        let mut files = BTreeMap::new();
+        for (_, entry) in self.path(parent).take_while(|(id, _)| *id != source) {
+            for (key, file) in &entry.files {
+                if pages.contains(page(key)) {
+                    files.entry(key.clone()).or_insert_with(|| Patch {
+                        before: file.value,
+                        after: self.version(source, key),
+                        prefix: 0,
+                        suffix: 0,
+                        insert: vec![],
+                    });
+                }
+            }
+        }
+        files.retain(|_, patch| patch.before != patch.after);
+        files
+    }
+
     fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<Files, &'static str> {
         if h.branch.len() != 32
             || !h
@@ -449,16 +481,11 @@ impl History {
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
-            let touched: BTreeSet<_> = self
-                .path(&h.parent)
-                .take_while(|(id, _)| *id != h.source)
-                .flat_map(|(_, r)| r.files.keys())
-                .filter(|k| pages.contains(page(k)))
-                .collect();
-            if touched.into_iter().any(|k| {
-                changes.index(k).is_err()
-                    && self.version(&h.parent, k) != self.version(&h.source, k)
-            }) {
+            if self
+                .restore_files(&h.parent, &h.source, &pages)
+                .keys()
+                .any(|k| changes.index(k).is_err())
+            {
                 return Err(STALE);
             }
         }
@@ -475,7 +502,7 @@ impl History {
                 key.clone(),
                 File {
                     value: patch.after,
-                    from_source: false,
+                    from_source: patch.reference(h.action),
                 },
             );
         }
@@ -588,6 +615,34 @@ impl History {
         let files = self.validate(&packet)?;
         self.install(id, packet.header, files);
         Ok(())
+    }
+
+    pub fn page_versions(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {
+        if !self.contains(tip) || group.is_empty() || group.contains('/') {
+            return Err(INVALID);
+        }
+        Ok(self
+            .path(tip)
+            .filter(|(_, e)| e.files.keys().any(|k| page(k) == group))
+            .map(|(id, _)| id.to_owned())
+            .collect())
+    }
+
+    pub fn page_restore(
+        &self,
+        parent: &str,
+        source: &str,
+        group: &str,
+    ) -> Result<Changes, &'static str> {
+        if group.is_empty() || group.contains('/') || !self.path(parent).any(|(id, _)| id == source)
+        {
+            return Err(STALE);
+        }
+        let files = self.restore_files(parent, source, &BTreeSet::from([group]));
+        if files.is_empty() {
+            return Err(STALE);
+        }
+        Ok(Changes(files.into_iter().collect()))
     }
 
     pub fn source(&self, id: &str) -> Option<String> {
