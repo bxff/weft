@@ -620,7 +620,7 @@ test("#80: a web MOVE (fieldStamps.parent) never clobbers a concurrent tablet RE
 });
 
 test("authenticated exclusion sidecar hides a moved folder and its other-device descendants until it moves back", async () => {
-  const server = startCloud({ port: 0, experimentalNativeBranch: true });
+  const server = startCloud({ port: 0 });
   const account = "excluded-sidecar-move";
   const device = server.store.mintDeviceToken(account, "source tablet");
   const sibling = server.store.mintDeviceToken(account, "other tablet");
@@ -657,7 +657,6 @@ test("authenticated exclusion sidecar hides a moved folder and its other-device 
     expect(byId(catalogue.documents, child.id)?.create).toBeUndefined();
     const route = `${base}/${child.id}/pages/${page}`;
     const headers = { "x-device-token": sibling };
-    expect((await fetch(route + "/native-branch-v2", { headers })).status).toBe(403);
     expect((await fetch(route + "/assets?for-rm-revision=proof", { headers })).status).toBe(403);
     expect((await fetch(route + "/assets?live-rm-proof=1", { headers })).status).toBe(403);
     expect((await fetch(route + "/assets/fixture.png/replace", {
@@ -684,7 +683,6 @@ test("authenticated exclusion sidecar hides a moved folder and its other-device 
     expect(byId(stored(), moved.id)).toMatchObject({ parent: excluded.id, fieldStamps: { parent: 11 } });
     expect(byId(stored(), child.id)?.parent).toBe(moved.id);
     expect(visible().map(doc => doc.id)).toEqual([unrelated.id]);
-    expect((await fetch(route + "/native-branch-v2", { headers })).status).toBe(403);
 
     expect((await report(device, {
       documents: [unrelated, { ...moved, lastModified: 11 }],

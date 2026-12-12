@@ -166,6 +166,10 @@ async fn main() {
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
+    if std::env::args().any(|arg| arg.split('=').next() == Some("--publish-native-branch")) {
+        eprintln!("Staged page uploads have been retired. Keep both local files.");
+        std::process::exit(2);
+    }
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
@@ -198,7 +202,6 @@ async fn main() {
             || flag("--stage-native-capture")
             || flag("--watch-native-captures")
             || flag("--receive-native-capture")
-            || flag("--publish-native-branch")
         {
             eprintln!("Paired migration preparation is a separate command");
             std::process::exit(2);
@@ -238,11 +241,8 @@ async fn main() {
         return;
     }
     if flag("--stage-native-capture") {
-        if flag("--watch-native-captures")
-            || flag("--receive-native-capture")
-            || flag("--publish-native-branch")
-        {
-            eprintln!("Native capture staging, recovery and publication are separate commands");
+        if flag("--watch-native-captures") || flag("--receive-native-capture") {
+            eprintln!("Native capture staging and recovery are separate commands");
             std::process::exit(2);
         }
         let (Some(inbox), Some(local), Some(incoming), Some(capture), Some(doc), Some(page)) = (
@@ -281,8 +281,8 @@ async fn main() {
         return;
     }
     if flag("--watch-native-captures") {
-        if flag("--receive-native-capture") || flag("--publish-native-branch") {
-            eprintln!("Native capture watch, one-shot recovery and branch publication are separate commands");
+        if flag("--receive-native-capture") {
+            eprintln!("Native capture watch and one-shot recovery are separate commands");
             std::process::exit(2);
         }
         let (Some(inbox), Some(spool)) = (arg("--watch-native-captures"), arg("--capture-spool"))
@@ -303,10 +303,6 @@ async fn main() {
             eprintln!("Usage: rmsyncd --receive-native-capture MANIFEST --capture-spool DIRECTORY --xochitl-dir DIRECTORY");
             std::process::exit(2);
         };
-        if flag("--publish-native-branch") {
-            eprintln!("Native capture recovery and branch publication are separate commands");
-            std::process::exit(2);
-        }
         match native_capture::receive(Path::new(&manifest), Path::new(&spool), &xochitl_dir) {
             Ok(directory) => println!("{}", serde_json::json!({
                 "status": "held",
@@ -315,23 +311,6 @@ async fn main() {
             })),
             Err(error) => {
                 eprintln!("native capture: could not retain the page versions: {error}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if flag("--publish-native-branch") {
-        let (Some(manifest), Some(config)) =
-            (arg("--publish-native-branch"), arg("--cloud-config"))
-        else {
-            eprintln!("Usage: rmsyncd --publish-native-branch MANIFEST --cloud-config CONFIG");
-            std::process::exit(2);
-        };
-        let manifest = std::path::Path::new(&manifest);
-        match cloud::publish_native_branch(manifest, &config.into(), &xochitl_dir).await {
-            Ok(receipt) => println!("{receipt}"),
-            Err(error) => {
-                eprintln!("cloud: native branch was not confirmed: {error}");
                 std::process::exit(1);
             }
         }

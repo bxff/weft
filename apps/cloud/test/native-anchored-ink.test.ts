@@ -6,7 +6,7 @@ import { ANCHOR_TEXT_END, crdtId, createRootText, END_MARKER, insertText, Pen, P
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { encodeOp, encodeSnapshot, idToOpRef } from '@weft/sync-engine'
 import { startCloud } from '../src/server'
-import { stagedAnchoredInkCheckpoint } from '../src/native-anchored-ink'
+import { mergeNativeEdits } from '../../../packages/rm-format/src/native-page-merge'
 
 const tablet = '8b605240-a52d-4a72-bbd8-f6b5057e221c'
 const web = '908e2540-e957-43ac-8224-864268d80f0b'
@@ -47,8 +47,8 @@ function branchFrom(base: Uint8Array, followUp: boolean): Uint8Array {
     } else {
         const anchor = doc.blocks.find(block => block.type === 'treeNode' && block.anchorId)
         if (anchor?.type !== 'treeNode') throw new Error('Missing fixture anchor')
-        anchor.anchorId!.timestamp = nativeId(109)
-        anchor.anchorOriginX!.timestamp = nativeId(110)
+        anchor.anchorId = { ...anchor.anchorId!, timestamp: nativeId(109) }
+        anchor.anchorOriginX = { ...anchor.anchorOriginX!, timestamp: nativeId(110) }
     }
     const line = draw(doc, followUp ? 40 : 30, tablet)
     line.itemId = nativeId(followUp ? 111 : 108)
@@ -78,154 +78,25 @@ function seedNotebook(): RmDocument {
     return seed
 }
 
-test.each([false, true])('a staged anchor edit preserves a concurrent page and survives relay restart (follow-up: %s)', async (followUp) => {
-    const directory = mkdtempSync(join(tmpdir(), 'weft-native-anchor-'))
-    const options = { db: join(directory, 'relay.db'), experimentalNativeBranch: true, nativeTextConvergence: true, port: 0 }
-    let relay = startCloud(options)
-    try {
-        const seed = seedNotebook()
-        const initial = seed.serialize()
-        const baseBytes = followUp ? branchFrom(initial, false) : initial
-        let store = relay.store
-        store.putSnapshot(user, docId, pageId, encodeSnapshot(baseBytes, { shapes: [] }))
-        const base = store.reconstructDevicePage(user, docId, pageId)
-        const branch = branchFrom(base.bytes, followUp)
-        const next = RmDocument.parse(base.bytes)
-        draw(next, 20, web)
-        const textClock = next.rootTextBlock!.textItems[0]!.itemId.part2
-        const logicalClock = textClock + 500
-        const aliases = { [`${tablet}@${textClock}`]: `${tablet}@${logicalClock}` }
-        const currentSnapshot = store.putSnapshot(user, docId, pageId,
-            encodeSnapshot(next.serialize(), { shapes: [] }), false, undefined,
-            { textLineage: { [`${tablet}:${textClock}`]: { clock: logicalClock } } })
-        expect(store.guardedTextAliases(user, docId, pageId, currentSnapshot)).toEqual(aliases)
-        const erased = { author: tablet, clock: 400 }
-        store.appendOps(user, docId, pageId, [
-            encodeOp({ op: 'tombstone', id: erased }),
-            encodeOp({ op: 'upsert-object', id: 'concurrent', objType: 'draw-native', props: {},
-                rendered: [], transform: { x: 0, y: 0, rotation: 0 }, version: { ts: 1, actor: web } }),
-        ], web)
-        const current = store.reconstructDevicePage(user, docId, pageId, true)
-        const currentOverlay = store.overlayAtHead(user, docId, pageId)
-        expect(currentOverlay.shapes.map(shape => shape.shapeId)).toEqual(['concurrent'])
-        const token = store.mintDeviceToken(user, 'tablet')
-        const endpoint = () => `http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`
-        const probe = await fetch(endpoint(), { headers: { 'x-device-token': token } })
-        expect(probe.status).toBe(200)
-        const authority = probe.headers.get('x-weft-snapshot-authority')!
-        expect(authority).toBeTruthy()
-        expect(new Uint8Array(await probe.arrayBuffer())).toEqual(current.bytes)
-        const send = (bytes = branch) => fetch(endpoint(), {
-            method: 'PUT', body: Buffer.from(bytes), headers: {
-                'x-device-token': token, 'x-base-revision': base.revision,
-                'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${current.revision}"`,
-                'x-weft-snapshot-authority': authority,
-            },
-        })
-        const changedAnchor = RmDocument.parse(branch)
-        for (const block of changedAnchor.blocks) {
-            if (block.type === 'treeNode' && block.anchorId) block.anchorId.value = layer
-        }
-        expect((await send(changedAnchor.serialize())).status).toBe(422)
-        const changedAnchorType = RmDocument.parse(branch)
-        for (const block of changedAnchorType.blocks) {
-            if (block.type === 'treeNode' && block.anchorType) block.anchorType.value = 1
-        }
-        expect((await send(changedAnchorType.serialize())).status).toBe(422)
-        const wrongOrigin = RmDocument.parse(branch)
-        wrongOrigin.blocks.filter(block => block.type === 'sceneLineItem').at(-1)!.leftId = nativeId(99)
-        expect((await send(wrongOrigin.serialize())).status).toBe(422)
-        const resurrected = RmDocument.parse(branch)
-        resurrected.blocks.filter(block => block.type === 'sceneLineItem').at(-1)!.itemId = nativeId(erased.clock)
-        expect((await send(resurrected.serialize())).status).toBe(422)
-        const changes = store.changesSince(user, 0)
-        expect(store.reconstructDevicePage(user, docId, pageId, true)).toEqual(current)
-        const usage = store.usageBytes(user, 'created')
-        store.setUserQuota(user, 'created', usage + 1)
-        expect((await send()).status).toBe(507)
-        expect(store.usageBytes(user, 'created')).toBe(usage)
-        expect(store.reconstructDevicePage(user, docId, pageId, true)).toEqual(current)
-        expect(store.changesSince(user, 0)).toEqual(changes)
-        store.setUserQuota(user, 'created', 0)
-
-        const accepted = await send()
-        expect(accepted.status).toBe(200)
-        const merged = store.reconstructDevicePage(user, docId, pageId, true)
-        const receipt = await accepted.json()
-        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(branch), authority })
-        expect(merged.revision.split('+')[0]).toBe(current.revision.split('+')[0])
-        expect(merged.revision).not.toBe(current.revision)
-        expect(merged.unmatchedErases).toEqual([erased])
-        expect(store.overlayAtHead(user, docId, pageId)).toEqual(currentOverlay)
-        const mergedSnapshot = Number(merged.revision.split('+')[1])
-        expect(mergedSnapshot).toBeGreaterThan(currentSnapshot)
-        expect(store.guardedTextAliases(user, docId, pageId, mergedSnapshot)).toEqual(aliases)
-        const result = RmDocument.parse(merged.bytes)
-        const lines = result.blocks.filter(block => block.type === 'sceneLineItem')
-        expect(lines.map(line => line.line!.points[0]!.x).sort((a, b) => a - b))
-            .toEqual(followUp ? [10, 20, 30, 40] : [10, 20, 30])
-        const added = lines.find(block => block.itemId.part1 === 1 && block.itemId.part2 === (followUp ? 111 : 108))!
-        expect(added.parentId).toEqual(nativeId(100))
-        expect(added.line!.timestamp).toEqual(lineTimestamp)
-        expect(result.blocks.find(block => block.type === 'treeNode' && block.anchorId)).toMatchObject({
-            anchorId: { timestamp: nativeId(followUp ? 109 : 106), value: ANCHOR_TEXT_END },
-            anchorOriginX: { timestamp: nativeId(followUp ? 110 : 107), value: -118.75 },
-        })
-        expect(writeBlocks([result.rootTextBlock!])).toEqual(writeBlocks([seed.rootTextBlock!]))
-        const finalChanges = store.changesSince(user, 0)
-        expect(finalChanges.length).toBe(changes.length + 1)
-        expect(finalChanges.at(-1)).toMatchObject({ doc: docId, page: pageId, revision: merged.revision })
-        relay.stop()
-        relay = startCloud(options)
-        store = relay.store
-        const repeated = await send()
-        expect(repeated.status).toBe(200)
-        expect(await repeated.json()).toEqual(receipt)
-        expect(store.reconstructDevicePage(user, docId, pageId, true)).toEqual(merged)
-        expect(store.guardedTextAliases(user, docId, pageId, mergedSnapshot)).toEqual(aliases)
-        expect(store.changesSince(user, 0)).toEqual(finalChanges)
-    } finally {
-        relay.stop()
-        rmSync(directory, { recursive: true, force: true })
-    }
-})
-
-test('a staged anchor edit cannot checkpoint past an unknown live operation', async () => {
-    const authority = crypto.randomUUID()
-    const relay = startCloud({ db: ':memory:', experimentalNativeBranch: true, guardedSaveEpoch: authority, port: 0 })
-    try {
-        const store = relay.store
-        store.putSnapshot(user, docId, pageId, encodeSnapshot(seedNotebook().serialize(), { shapes: [] }))
-        const base = store.reconstructDevicePage(user, docId, pageId)
-        const branch = branchFrom(base.bytes, false)
-        store.appendOps(user, docId, pageId, [Buffer.from('{"op":"future-page-shift","x":12}')], web)
-        const current = store.reconstructDevicePage(user, docId, pageId)
-        const changes = store.changesSince(user, 0)
-        const token = store.mintDeviceToken(user, 'tablet')
-        const response = await fetch(`http://127.0.0.1:${relay.port}/api/documents/${docId}/pages/${pageId}/native-branch-v2`, {
-            method: 'PUT', body: Buffer.from(branch), headers: {
-                'x-device-token': token, 'x-base-revision': base.revision,
-                'x-weft-native-base-sha256': hash(base.bytes), 'if-match': `"${current.revision}"`,
-                'x-weft-snapshot-authority': authority,
-            },
-        })
-        expect(response.status).toBe(422)
-        expect(await response.json()).toEqual({ error: 'unsupported-native-branch' })
-        expect(store.reconstructDevicePage(user, docId, pageId)).toEqual(current)
-        expect(store.changesSince(user, 0)).toEqual(changes)
-    } finally {
-        relay.stop()
-    }
-})
-
-test.each([0, 2])('a staged anchor edit requires one unambiguous root text on its source (found %s)', (count) => {
-    const head = seedNotebook()
-    const base = RmDocument.parse(head.serialize())
-    if (count === 0) base.blocks.splice(base.blocks.indexOf(base.rootTextBlock!), 1)
-    else base.blocks.push(structuredClone(base.rootTextBlock!))
-    const bytes = base.serialize()
-    const branch = branchFrom(bytes, false)
-    expect(stagedAnchoredInkCheckpoint(bytes, branch, head.serialize(), [])).toBeNull()
+test.each([false, true])('a browser edit keeps anchored tablet ink and text (follow-up %s)', followUp => {
+    const seed = seedNotebook().serialize()
+    const base = followUp ? branchFrom(seed, false) : seed
+    const anchored = branchFrom(base, followUp)
+    const browser = RmDocument.parse(base)
+    draw(browser, 20, web)
+    const merged = mergeNativeEdits(base, browser.serialize(), anchored)
+    if (!merged.ok) throw Error(merged.reason)
+    const result = RmDocument.parse(merged.bytes)
+    const live = result.blocks.filter(b => b.type === 'sceneLineItem')
+    expect(live.map(block => block.line!.points[0]!.x).sort()).toEqual(followUp ? [10, 20, 30, 40] : [10, 20, 30])
+    const added = live.find(block => block.itemId.part2 === (followUp ? 111 : 108))!
+    expect(added.parentId).toEqual(nativeId(100))
+    expect(added.line!.timestamp).toEqual(lineTimestamp)
+    expect(result.blocks.find(block => block.type === 'treeNode' && block.anchorId)).toMatchObject({
+        anchorId: { timestamp: nativeId(followUp ? 109 : 106), value: ANCHOR_TEXT_END },
+        anchorOriginX: { timestamp: nativeId(followUp ? 110 : 107), value: -118.75 },
+    })
+    expect(writeBlocks([result.rootTextBlock!])).toEqual(writeBlocks([browser.rootTextBlock!]))
 })
 
 test.each([false, true])('a stale browser erase follows verified native ink after anchoring (erase first: %s)', async (eraseFirst) => {
@@ -285,7 +156,7 @@ test.each([false, true])('a stale browser erase follows verified native ink afte
             const changedAnchor = RmDocument.parse(native)
             const anchor = changedAnchor.blocks.find(block => block.type === 'treeNode' && block.anchorOriginX)
             if (anchor?.type !== 'treeNode' || !anchor.anchorOriginX) throw Error('Missing fixture anchor')
-            anchor.anchorOriginX.value += 20
+            anchor.anchorOriginX = { ...anchor.anchorOriginX, value: anchor.anchorOriginX.value + 20 }
             relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(changedAnchor.serialize(), overlay))
             expect((await erase()).status).toBe(422)
             relay.store.putSnapshot(user, docId, pageId, encodeSnapshot(native, overlay))

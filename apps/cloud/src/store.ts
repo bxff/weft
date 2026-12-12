@@ -43,8 +43,8 @@ import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { recoveryImageReferences, type DuplicateRecovery, type RecoveryImport } from "./recovery-import";
 import { BlockType, RmDocument, mergeNativePages, RootTextAuthorConflict, RootTextIdentityConflict, RootTextWireConflict, crdtIdEquals, mergeRootTextInto, verifyOpaqueRootText, writeBlocks, type RootTextLineage, type RootTextMergeLineage } from "@weft/rm-format";
-import { preservesStagedInk, stagedInkAdditions } from "./native-branch";
-import { nativeInkScope, stagedAnchoredInkCheckpoint, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
+import { onlyAddsInk } from "./native-ink-append";
+import { nativeInkScope, verifiedAnchoredMoves, type VerifiedInkMove } from "./native-anchored-ink";
 import {
   editPageText, pageText, PageTextError, parseTextPage,
   reconstructRm,
@@ -184,17 +184,6 @@ export class CheckpointUnavailableError extends Error {
 
 /** A relay checkpoint cannot claim to have materialized opaque data. */
 export class UnsupportedEraseFold extends Error {}
-
-export class NativeBranchConflict extends Error {
-  constructor(readonly reason: "native-head-changed" | "native-base-unproven" | "unsupported-native-branch" | "native-authority-changed" | "native-authority-required") {
-    super(reason);
-  }
-}
-
-export type NativeBranchProof = {
-  head: string; baseSha256: string; deviceDigest: string;
-  authority?: { expected: string; current: string };
-};
 
 /** Auto-compact a page once it has this many un-compacted ops of its own (seq >
  *  its latest snapshot's op_seq). Per-page count, independent of the store-wide
@@ -2821,115 +2810,6 @@ export class CloudStore {
     ).get(user, doc, page, device, basis.revision, basis.sha256) !== null;
   }
 
-  /** A reconstructable state isn't always a state ever published for this page. */
-  private hasPublishedNativeBase(user: string, doc: string, page: string, marker: string): boolean {
-    if (/^[0-9a-f]{64}$/.test(marker)) {
-      return this.getPage(user, doc, page)?.revision === marker;
-    }
-    const snapshot = /^ops:(\d+)\+(\d+)$/.exec(marker);
-    if (!snapshot) return false;
-    const opHead = Number(snapshot[1]);
-    const snapSeq = Number(snapshot[2]);
-    if (!Number.isSafeInteger(opHead) || !Number.isSafeInteger(snapSeq) || opHead + snapSeq <= 0) {
-      return false;
-    }
-    return this.db.query(
-      "SELECT 1 FROM page_snapshots WHERE user_id=? AND doc=? AND page=? AND seq=? AND op_seq=?",
-    ).get(user, doc, page, snapSeq, opHead) !== null
-      || this.db.query(
-        "SELECT 1 FROM changes WHERE user_id=? AND doc=? AND page=? AND revision=? LIMIT 1",
-      ).get(user, doc, page, marker) !== null;
-  }
-
-  applyNativeBranch(
-    user: string, doc: string, page: string, bytes: Uint8Array, baseRevision: string,
-    originClient: string, proof: NativeBranchProof,
-    checkAdmission: () => void, checkStorage: (before: number, after: number) => void,
-  ): { revision: string; changed: boolean; merged: boolean; branchSha256: string } {
-    const branchSha256 = sha256hex(bytes);
-    const capture = [
-      proof.deviceDigest, baseRevision, proof.baseSha256, proof.head, branchSha256,
-    ];
-    // Keep legacy receipts under their original key. A v2 retry must prove
-    // the exact authority from the original request, including after restart.
-    const captureId = sha256hex(Buffer.from(JSON.stringify(proof.authority
-      ? ["native-branch-v2", proof.authority.expected, ...capture] : capture)));
-    return this.publishGuardedPage(user, doc, page, () => {
-      if (!this.isOpModePage(user, doc, page)) {
-        throw new NativeBranchConflict("native-base-unproven");
-      }
-      const prior = this.nativeReceipt(user, doc, page, captureId, branchSha256,
-        proof.authority ? "native-base-unproven" : "native-authority-required");
-      if (!prior && !proof.authority) {
-        throw new NativeBranchConflict("native-authority-required");
-      }
-      if (!prior && proof.authority && proof.authority.expected !== proof.authority.current) {
-        throw new NativeBranchConflict("native-authority-changed");
-      }
-      const current = this.reconstructDevicePage(user, doc, page, true);
-      if (prior) {
-        return {
-          kind: "accepted", revision: opMarker(prior.op_seq, prior.snapshot_seq),
-          changed: false, merged: prior.merged === 1, branchSha256,
-        };
-      }
-      if (proof.head !== current.revision) {
-        throw new NativeBranchConflict("native-head-changed");
-      }
-      checkAdmission();
-      const base = baseRevision === current.revision ? current.bytes
-        : this.hasPublishedNativeBase(user, doc, page, baseRevision)
-          ? this.reconstructAtMarker(user, doc, page, baseRevision) : null;
-      if (!base || sha256hex(base) !== proof.baseSha256) {
-        throw new NativeBranchConflict("native-base-unproven");
-      }
-      const head = RmDocument.parse(current.bytes);
-      // Appending ops reserializes the current checkpoint as well as the capture.
-      if (Buffer.compare(head.serialize(), current.bytes) !== 0) {
-        throw new NativeBranchConflict("unsupported-native-branch");
-      }
-      const staged = stagedInkAdditions(base, bytes, head);
-      const checkpoint = staged ? null : stagedAnchoredInkCheckpoint(base, bytes, current.bytes, current.unmatchedErases);
-      if (!staged && !checkpoint) {
-        throw new NativeBranchConflict("unsupported-native-branch");
-      }
-      const usage = this.usageBytes(user, "created");
-      const changed = checkpoint !== null || (staged?.operations.length ?? 0) > 0;
-      if (checkpoint) {
-        // The ink op log cannot represent nested groups or the captured line
-        // timestamps. Pin the lossless checkpoint to the same tail as its overlay.
-        const opSeq = this.latestOpSeq(user, doc, page);
-        let overlay: OverlayDocument;
-        try {
-          overlay = this.overlayAtHead(user, doc, page, true);
-        } catch (error) {
-          if (error instanceof UnsupportedEraseFold) throw new NativeBranchConflict("unsupported-native-branch");
-          throw error;
-        }
-        this.putSnapshot(user, doc, page, encodeSnapshot(checkpoint, overlay), false, opSeq, {
-          unmatchedErases: current.unmatchedErases,
-          textLineage: this.checkpointTextLineage(user, doc, page, current.revision),
-        });
-        this.pruneSupersededSnapshots(user, doc, page);
-      } else if (staged?.operations.length) {
-        const { operations, newInk } = staged;
-        const stagedCount = this.stagedPageFiles!.length;
-        this.appendOps(user, doc, page, operations.map(encodeOp), DEVICE_BRIDGE_AUTHOR);
-        if (!preservesStagedInk(head, this.reconstructDevicePage(user, doc, page).bytes, operations, newInk)) {
-          throw new NativeBranchConflict("unsupported-native-branch");
-        }
-        if (this.stagedPageFiles!.length > stagedCount) {
-          this.pruneSupersededSnapshots(user, doc, page);
-        }
-      }
-      if (changed) this.recordOpChange(user, doc, page, originClient);
-      const merged = Buffer.compare(current.bytes, base) !== 0;
-      const revision = this.recordNativeReceipt(user, doc, page, captureId, branchSha256, merged);
-      checkStorage(usage, this.usageBytes(user, "created"));
-      return { kind: "accepted", revision, changed, merged, branchSha256 };
-    });
-  }
-
   private checkpointTextLineage(user: string, doc: string, page: string, marker: string): RootTextLineage | undefined {
     const seq = /^ops:\d+\+(\d+)$/.exec(marker)?.[1];
     if (!seq || seq === "0") return;
@@ -3075,14 +2955,14 @@ export class CloudStore {
   }
 
   private nativeReceipt(
-    user: string, doc: string, page: string, key: string, requestHash: string, mismatch?: NativeBranchConflict["reason"],
+    user: string, doc: string, page: string, key: string, requestHash: string,
   ) {
     const receipt = this.db.query<
-      { request_hash: string; op_seq: number; snapshot_seq: number; merged: number }, string[]
-    >(`SELECT request_hash, op_seq, snapshot_seq, merged FROM page_native_branch_receipts
+      { request_hash: string }, string[]
+    >(`SELECT request_hash FROM page_native_branch_receipts
        WHERE user_id=? AND doc=? AND page=? AND capture_id=?`).get(user, doc, page, key);
     if (receipt && receipt.request_hash !== requestHash) {
-      throw mismatch ? new NativeBranchConflict(mismatch) : new SharedTabletInkConflict();
+      throw new SharedTabletInkConflict();
     }
     return receipt;
   }
@@ -3096,7 +2976,6 @@ export class CloudStore {
     this.db.run(`INSERT INTO page_native_branch_receipts
       (user_id, doc, page, capture_id, request_hash, op_seq, snapshot_seq, merged) VALUES (?,?,?,?,?,?,?,?)`,
       [user, doc, page, key, requestHash, op, snapshot, merged ? 1 : 0]);
-    return opMarker(op, snapshot);
   }
 
   /** A stock checkpoint identifies what was installed, not what the remote author saw. */
@@ -3232,7 +3111,7 @@ export class CloudStore {
     // A stock download can have a different history from the installed
     // revision it replaced. The claimed basis can prove an ink append, but
     // cannot authorize removing a stroke or replacing page structure.
-    if (nativeProof?.stockMerge === "append" && (!causalBase || !stagedInkAdditions(causalBase, bytes, headDoc))) {
+    if (nativeProof?.stockMerge === "append" && (!causalBase || !onlyAddsInk(causalBase, bytes, headDoc))) {
       throw new SharedTabletBaseUnavailable();
     }
     let submittedDoc: RmDocument | undefined;

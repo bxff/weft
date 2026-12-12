@@ -29,16 +29,6 @@ function freshStore(): CloudStore {
     return new CloudStore(join(mkdtempSync(join(tmpdir(), 'weft-bridge-')), 't.db'))
 }
 
-async function observeNativeBranch(port: number, token: string) {
-    const url = `http://127.0.0.1:${port}/api/documents/${D}/pages/${P}/native-branch-v2`
-    const response = await fetch(url, { headers: { 'x-device-token': token } })
-    expect(response.status).toBe(200)
-    const authority = response.headers.get('x-weft-snapshot-authority')
-    expect(authority).toBeString()
-    await response.arrayBuffer()
-    return { url, authority: authority! }
-}
-
 function liveLines(rm: Uint8Array): number {
     return (RmDocument.parse(rm).blocks as unknown as { type: string; deletedLength: number }[]).filter(
         (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
@@ -540,7 +530,7 @@ test('full round-trip converges a second web peer (store level)', () => {
     expect(liveLines(peerRm)).toBe(2)
 })
 
-test('staged native publication is disabled by default while ordinary tablet sync still works', async () => {
+test('retired page routes refuse uploads without touching tablet state', async () => {
     const relay = startCloud({ port: 0 })
     const store = relay.store
     try {
@@ -553,23 +543,9 @@ test('staged native publication is disabled by default while ordinary tablet syn
         const pageUrl = `http://127.0.0.1:${relay.port}/api/documents/${D}/pages/${P}`
         const device = { 'x-device-token': store.mintDeviceToken(U, 'test tablet'), 'x-base-revision': before.revision }
         expect(store.tabletSetupState(U)).toBe('waiting')
-        const disabled = await fetch(pageUrl + '/native-branch', {
-            method: 'PUT',
-            headers: {
-                ...device,
-                'if-match': `"${before.revision}"`,
-                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(before.bytes).digest('hex'),
-            },
-            body: branch as unknown as BodyInit,
-        })
-        expect(disabled.status).toBe(403)
-        expect(await disabled.json()).toEqual({ error: 'native-branch-disabled' })
-        for (const response of [
-            await fetch(pageUrl + '/native-branch-v2', { headers: device }),
-            await fetch(pageUrl + '/native-branch-v2', { method: 'PUT', headers: device, body: Buffer.from(branch) }),
-        ]) {
-            expect(response.status).toBe(403)
-            expect(await response.json()).toEqual({ error: 'native-branch-disabled' })
+        for (const path of ['/native-branch', '/native-branch-v2']) {
+            const response = await fetch(pageUrl + path, { method: 'PUT', headers: device, body: Buffer.from(branch) })
+            expect(response.status).toBe(410)
         }
         expect(store.tabletSetupState(U)).toBe('waiting')
         expect(store.reconstructDevicePage(U, D, P)).toEqual(before)
@@ -584,194 +560,6 @@ test('staged native publication is disabled by default while ordinary tablet syn
         expect(liveLines(after.bytes)).toBe(2)
         expect(store.changesSince(U, 0)).toHaveLength(changes.length + 1)
         expect(store.tabletSetupState(U)).toBe('contacted')
-    } finally {
-        relay.stop()
-    }
-})
-
-test('a separately staged ink branch merges from its pinned base, never the live head', async () => {
-    const relay = startCloud({ experimentalNativeBranch: true, port: 0 })
-    const store = relay.store
-    const token = store.mintDeviceToken(U, 'test tablet')
-    const hash = (bytes: Uint8Array) => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
-    const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
-    try {
-        const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
-        store.putSnapshot(U, D, P, encodeSnapshotFixture(tabletDraw(empty, draw(10))))
-        const base = store.reconstructDevicePage(U, D, P)
-        const browser = RmDocument.parse(tabletDraw(base.bytes, draw(20), WEB_AUTHOR))
-        const concurrentLayer = browser.createLayer('Concurrent layer', { authorUuid: WEB_AUTHOR })
-        const browserLine = browser.blocks.filter(block => block.type === 'sceneLineItem').at(-1)!
-        browserLine.parentId = concurrentLayer
-        browserLine.leftId = crdtId(0, 0)
-        store.putSnapshot(U, D, P, encodeSnapshotFixture(browser.serialize()))
-        const current = store.reconstructDevicePage(U, D, P)
-        const { url, authority } = await observeNativeBranch(relay.port, token)
-        const native = tabletDraw(base.bytes, draw(30))
-        const headers = {
-            'x-device-token': token,
-            'x-base-revision': base.revision,
-            'x-weft-native-base-sha256': hash(base.bytes),
-            'if-match': `"${current.revision}"`,
-            'x-weft-snapshot-authority': authority,
-        }
-        const publish = (options = {}, bytes = native) => fetch(url, {
-            method: 'PUT',
-            headers: { ...headers, ...options },
-            body: bytes as unknown as BodyInit,
-        })
-        const changes = store.changesSince(U, 0)
-        const wrongBase = await publish({ 'x-base-revision': current.revision })
-        expect(wrongBase.status).toBe(422)
-        expect(await wrongBase.json()).toEqual({ error: 'native-base-unproven' })
-        expect((await publish({ 'x-base-revision': 'ops:999999+0' }, current.bytes)).status).toBe(422)
-        const syntheticEmpty = RmDocument.empty('c10d0000-0000-4000-a000-000000000001').serialize()
-        const fabricated = await publish({ 'x-base-revision': 'ops:0+0',
-            'x-weft-native-base-sha256': hash(syntheticEmpty) }, tabletDraw(syntheticEmpty, draw(40)))
-        expect(fabricated.status).toBe(422)
-        expect(await fabricated.json()).toEqual({ error: 'native-base-unproven' })
-        expect((await publish({ 'if-match': `"${base.revision}"` })).status).toBe(412)
-        const text = RmDocument.parse(native)
-        createRootText(text)
-        insertText(text, null, 'edited away from relay', { authorUuid: TABLET_AUTHOR })
-        const unsupported = await publish({}, text.serialize())
-        expect(unsupported.status).toBe(422)
-        expect(await unsupported.json()).toEqual({ error: 'unsupported-native-branch' })
-        const unrelated = await publish({}, tabletDraw(empty, draw(30)))
-        expect(unrelated.status).toBe(422)
-        expect(await unrelated.json()).toEqual({ error: 'unsupported-native-branch' })
-        const unsafeInk = RmDocument.parse(native)
-        const [originalInk, addedInk] = unsafeInk.blocks.filter(block => block.type === 'sceneLineItem')
-        addedInk!.line!.moveId = originalInk!.itemId
-        expect((await publish({}, unsafeInk.serialize())).status).toBe(422)
-        addedInk!.line!.moveId = null
-        addedInk!.rightId = originalInk!.itemId
-        expect((await publish({}, unsafeInk.serialize())).status).toBe(422)
-        expect(store.reconstructDevicePage(U, D, P)).toEqual(current)
-        expect(store.changesSince(U, 0)).toEqual(changes)
-
-        const accepted = await publish()
-        expect(accepted.status).toBe(200)
-        const merged = store.reconstructDevicePage(U, D, P)
-        const receipt = await accepted.json()
-        expect(receipt).toEqual({ revision: merged.revision, merged: true, branchSha256: hash(native), authority })
-        const after = RmDocument.parse(merged.bytes)
-        const starts = after.blocks.flatMap(block =>
-            block.type === 'sceneLineItem' && block.line && block.deletedLength === 0
-                ? [block.line.points[0]?.x]
-                : [],
-        )
-        expect(starts.sort()).toEqual([10, 20, 30])
-        expect(after.layers().find(layer => layer.label === 'Concurrent layer')?.nodeId).toEqual(concurrentLayer)
-        expect(after.blocks.find(block => block.type === 'sceneLineItem'
-            && block.line?.points[0]?.x === 20)).toMatchObject({ parentId: concurrentLayer })
-        const settledFeed = store.changesSince(U, 0)
-        const used = store.usageBytes(U, 'created')
-        // An exact historical reply uses no retained quota.
-        store.setUserQuota(U, 'created', used + 1)
-        const repeated = await publish()
-        expect(repeated.status).toBe(200)
-        expect(await repeated.json()).toEqual(receipt)
-        expect(store.reconstructDevicePage(U, D, P)).toEqual(merged)
-        expect(store.usageBytes(U, 'created')).toBe(used)
-
-        // Even an empty append would retain a new receipt, so refuse it
-        // atomically if the receipt alone would exceed the retained quota.
-        const noOp = () => publish({
-            'x-base-revision': merged.revision,
-            'x-weft-native-base-sha256': hash(merged.bytes),
-            'if-match': `"${merged.revision}"`,
-        }, merged.bytes)
-        const blocked = await noOp()
-        expect(blocked.status).toBe(507)
-        expect(await blocked.json()).toMatchObject({ reason: 'quota' })
-        expect(store.usageBytes(U, 'created')).toBe(used)
-        store.setUserQuota(U, 'created', 0)
-        const noOpAccepted = await noOp()
-        expect(noOpAccepted.status).toBe(200)
-        expect(await noOpAccepted.json()).toEqual({
-            revision: merged.revision, merged: false, branchSha256: hash(merged.bytes), authority,
-        })
-        expect(store.usageBytes(U, 'created')).toBeGreaterThan(used)
-        expect(store.changesSince(U, 0)).toEqual(settledFeed)
-    } finally {
-        relay.stop()
-    }
-})
-
-test('staged ink cannot reuse an item ID deleted from the relay head', async () => {
-    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: ':memory:' })
-    const store = relay.store
-    try {
-        const empty = RmDocument.empty(TABLET_AUTHOR).serialize()
-        const original = tabletDraw(empty, [{ x: 10, y: 10 }, { x: 20, y: 20 }])
-        store.putSnapshot(U, D, P, encodeSnapshotFixture(original))
-        const base = store.reconstructDevicePage(U, D, P)
-        store.putSnapshot(U, D, P, encodeSnapshotFixture(empty))
-        const current = store.reconstructDevicePage(U, D, P)
-        const changes = store.changesSince(U, 0)
-
-        const staged = RmDocument.parse(base.bytes)
-        const baseLine = staged.blocks.find(block => block.type === 'sceneLineItem')!
-        const reused = structuredClone(baseLine)
-        reused.line!.points = reused.line!.points.map(point => ({ ...point, x: point.x + 100 }))
-        staged.blocks.push(reused)
-
-        const token = store.mintDeviceToken(U, 'test tablet')
-        const { url, authority } = await observeNativeBranch(relay.port, token)
-        const reply = await fetch(url, {
-            method: 'PUT',
-            headers: {
-                'x-device-token': token,
-                'x-base-revision': base.revision,
-                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
-                'if-match': `"${current.revision}"`,
-                'x-weft-snapshot-authority': authority,
-            },
-            body: staged.serialize() as unknown as BodyInit,
-        })
-        expect(reply.status).toBe(422)
-        expect(await reply.json()).toEqual({ error: 'unsupported-native-branch' })
-        expect(store.reconstructDevicePage(U, D, P)).toEqual(current)
-        expect(store.changesSince(U, 0)).toEqual(changes)
-    } finally {
-        relay.stop()
-    }
-})
-
-test('a staged native ink append preserves an untouched text value', async () => {
-    const relay = startCloud({ experimentalNativeBranch: true, port: 0, db: ':memory:' })
-    try {
-        const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
-        const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
-        createRootText(doc)
-        insertText(doc, null, '\uFEFFNotebook', { authorUuid: TABLET_AUTHOR })
-        const seed = doc.serialize()
-        const marker = Buffer.from([0xef, 0xbb, 0xbf])
-        expect(Buffer.from(seed).includes(marker)).toBe(true)
-        relay.store.putSnapshot(U, D, P, encodeSnapshotFixture(seed))
-        const base = relay.store.reconstructDevicePage(U, D, P)
-        const token = relay.store.mintDeviceToken(U, 'synthetic test tablet')
-        const staged = tabletDraw(base.bytes, draw(30))
-        const { url, authority } = await observeNativeBranch(relay.port, token)
-        const reply = await fetch(url, {
-            method: 'PUT',
-            headers: {
-                'x-device-token': token,
-                'x-base-revision': base.revision,
-                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(base.bytes).digest('hex'),
-                'if-match': `"${base.revision}"`,
-                'x-weft-snapshot-authority': authority,
-            },
-            body: Buffer.from(staged),
-        })
-        expect(reply.status).toBe(200)
-        const after = relay.store.reconstructDevicePage(U, D, P).bytes
-        expect(liveLines(after)).toBe(2)
-        expect(Buffer.from(after).includes(marker)).toBe(true)
-        expect(writeBlocks([RmDocument.parse(after).rootTextBlock!])).toEqual(
-            writeBlocks([RmDocument.parse(base.bytes).rootTextBlock!]),
-        )
     } finally {
         relay.stop()
     }
@@ -1065,7 +853,7 @@ test("an idempotent tablet re-push after a text edit stays unchanged (no churn)"
 // ----- concurrency: the merge paths (owner's conflict-resolution sweep)
 
 import { deleteText, rootTextCharPositions, crdtId as mkId } from "@weft/rm-format";
-import { encodeSnapshot as encSnap, decodeSnapshot as decSnap } from "@weft/sync-engine";
+import { encodeSnapshot as encSnap } from "@weft/sync-engine";
 
 const TABLET_UUID = "f73f497f-0000-4000-a000-000000000000";
 const WEB_UUID = "c8050a7c-9999-4999-a999-000000000001";
@@ -2767,43 +2555,6 @@ test('tablet PUT retains its own visibility register when both writers reach the
                 && saved.authorTable().get(register.visible.timestamp.part1)).toBe(localAuthor)
             expect(saved.layers()[0]?.visible).toBe(visible)
         }
-    } finally {
-        relay.stop()
-    }
-})
-
-test('a staged native ink append refuses a page whose untouched wire bytes cannot round trip', async () => {
-    const relay = startCloud({ experimentalNativeBranch: true, port: 0 })
-    try {
-        const draw = (start: number) => [{ x: start, y: 2 }, { x: start + 5, y: 12 }]
-        const doc = RmDocument.parse(tabletDraw(RmDocument.empty(TABLET_AUTHOR).serialize(), draw(10)))
-        createRootText(doc)
-        const text = 'opaque staged test text'
-        insertText(doc, null, text, { authorUuid: TABLET_AUTHOR })
-        const seed = Buffer.from(doc.serialize())
-        const offset = seed.indexOf(text)
-        expect(offset).toBeGreaterThan(0)
-        seed[offset] = 0xff
-        relay.store.putSnapshot(U, D, P, encodeSnapshotFixture(seed))
-        const before = relay.store.reconstructDevicePage(U, D, P)
-        const changes = relay.store.changesSince(U, 0)
-        const token = relay.store.mintDeviceToken(U, 'synthetic tablet')
-        const { url, authority } = await observeNativeBranch(relay.port, token)
-        const response = await fetch(url, {
-            method: 'PUT',
-            headers: {
-                'x-device-token': token,
-                'x-base-revision': before.revision,
-                'x-weft-native-base-sha256': new Bun.CryptoHasher('sha256').update(before.bytes).digest('hex'),
-                'if-match': `"${before.revision}"`,
-                'x-weft-snapshot-authority': authority,
-            },
-            body: Buffer.from(tabletDraw(before.bytes, draw(30))),
-        })
-        expect(response.status).toBe(422)
-        expect(await response.json()).toEqual({ error: 'unsupported-native-branch' })
-        expect(relay.store.reconstructDevicePage(U, D, P)).toEqual(before)
-        expect(relay.store.changesSince(U, 0)).toEqual(changes)
     } finally {
         relay.stop()
     }

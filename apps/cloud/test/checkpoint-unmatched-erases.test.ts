@@ -31,7 +31,7 @@ function liveLines(bytes: Uint8Array) {
 }
 
 function open(dbPath: string, guardedSaveEpoch = "", options: {
-  nativeTextConvergence?: boolean; experimentalNativeBranch?: boolean;
+  nativeTextConvergence?: boolean;
 } = {}) {
   process.env.CLOUD_DEV_USER = "1";
   const relay = startCloud({ db: dbPath, port: 0, guardedSaveEpoch, ...options });
@@ -747,7 +747,7 @@ test("one checkpoint preserves ink erase and text lineage through truncation, re
   const dir = mkdtempSync(join(tmpdir(), "weft-both-checkpoint-sidecars-"));
   const dbPath = join(dir, "relay.sqlite");
   const authority = crypto.randomUUID();
-  const options = { nativeTextConvergence: true, experimentalNativeBranch: true };
+  const options = { nativeTextConvergence: true };
   let relay = open(dbPath, authority, options);
   const inspect = new Database(dbPath);
   const metadata = (seq = relay.store.latestSnapshotSeq(account, docId, pageId)) => inspect.query<
@@ -825,20 +825,23 @@ test("one checkpoint preserves ink erase and text lineage through truncation, re
     const device = relay.store.mintDeviceToken(account, "same capture owner");
     const other = relay.store.mintDeviceToken(account, "separate device");
     const sha256 = (bytes: Uint8Array) => new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-    const uploadCapture = (token?: string, captureAuthority = authority) => relay.request(endpoint + "/native-branch-v2", {
+    const uploadCapture = (token?: string) => relay.request(endpoint + "/rm-with-history", {
       method: "PUT", body: capturedBytes,
       headers: {
         ...(token ? { "x-device-token": token } : auth), connection: "close",
         "x-base-revision": preCapture.revision, "x-weft-native-base-sha256": sha256(preCapture.bytes),
-        "if-match": `"${preCapture.revision}"`, "x-weft-snapshot-authority": captureAuthority,
       },
     });
+    const seen = await relay.request(endpoint + "/rm", {
+      headers: { "x-device-token": device, "x-weft-native-history": "1" },
+    });
+    expect(sha256(await seen.bytes())).toBe(sha256(preCapture.bytes));
     const preCaptureUsage = relay.store.usageBytes(account, "created");
     expect((await uploadCapture()).status).toBe(403);
     const captureSave = await uploadCapture(device);
     expect(captureSave.status).toBe(200);
     const captureReceipt = await captureSave.json();
-    expect(captureReceipt.branchSha256).toBe(sha256(capturedBytes));
+    expect(captureReceipt.nativeSha256).toBe(sha256(capturedBytes));
     expect(relay.store.usageBytes(account, "created") - preCaptureUsage).toBeGreaterThan(saveReceiptBytes(account, docId, pageId));
     relay.store.compact(account, docId, pageId);
     expect(sidecars()).toEqual(expected);
@@ -850,8 +853,9 @@ test("one checkpoint preserves ink erase and text lineage through truncation, re
     relay.store.setUserQuota(account, "created", charged);
     expect(await (await save()).json()).toEqual(receipt);
     expect(await (await photo.request(relay)).json()).toEqual({ ...photo.receipt, authority: nextAuthority });
-    expect((await uploadCapture(other, nextAuthority)).status).toBe(412);
-    expect(await (await uploadCapture(device)).json()).toEqual(captureReceipt);
+    // A separate device cannot reuse the first writer’s receipt under the cap.
+    expect((await uploadCapture(other)).status).toBe(507);
+    expect(await (await uploadCapture(device)).json()).toEqual({ ...captureReceipt, revision: (await relay.get()).revision });
     expect(sidecars()).toEqual(expected);
     expect(relay.store.usageBytes(account, "created")).toBe(charged);
     relay.store.setUserQuota(account, "created", null);

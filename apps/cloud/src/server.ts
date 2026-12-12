@@ -12,11 +12,9 @@ import {
   SharedTabletBaseUnavailable,
   SharedTabletInkConflict,
   CloudStore,
-  NativeBranchConflict,
   snapshotRefusalReason,
   saveReceiptBytes,
   SnapshotUnavailable,
-  type NativeBranchProof,
   validAssetFilename,
   isRetentionQuotaError,
   type AssetLineageRequest,
@@ -281,7 +279,6 @@ type CloudOptions = {
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
   encryptedSync?: boolean | "only";
-  experimentalNativeBranch?: boolean;
   nativeTextConvergence?: boolean;
 };
 
@@ -301,7 +298,6 @@ export async function startCloudWithDeletionWitness(opts: CloudOptions = {}): Pr
 
 function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWitness; snapshot: WitnessSnapshot }): CloudServer {
   const staticDir = opts.staticDir;
-  const experimentalNativeBranch = opts.experimentalNativeBranch ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_BRANCH === "1");
   const nativeTextConvergence = opts.nativeTextConvergence ?? (process.env.WEFT_EXPERIMENTAL_NATIVE_TEXT_CONVERGENCE === "1");
   // Keep the same live relay authority as specialized placements. A restored
   // database can reuse an old snapshot number, but never this process nonce.
@@ -975,11 +971,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
 
       const pageMatch =
-        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|overlay|native-branch|native-branch-v2)$/.exec(path);
-      const scopedNative = pageMatch?.[3] === "native-branch-v2";
-      // Disabled staged imports must not touch tablet authentication timestamps.
-      if ((scopedNative || pageMatch?.[3] === "native-branch") && !experimentalNativeBranch) {
-        return json({ error: "native-branch-disabled" }, 403);
+        /^\/api\/documents\/([^/]+)\/pages\/([^/]+)\/(rm|rm-with-history|rm-observed|rm-scene|overlay)$/.exec(path);
+      if (/^\/api\/documents\/[^/]+\/pages\/[^/]+\/native-branch(?:-v2)?$/.test(path)) {
+        return json({ error: "Staged page uploads have been retired" }, 410);
       }
 
       let auth = await authenticate(req, store, opts.testClerkJwtKey);
@@ -3123,18 +3117,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (pageMatch?.[3]) {
         const { doc, page } = pageParams(pageMatch);
         const kind = pageMatch[3];
-        const uploadBranch = kind === "native-branch" || scopedNative;
         const sidecar = kind === "rm-scene";
         const stockObservation = kind === "rm-observed" || sidecar;
         const historyUpload = kind === "rm-with-history" || stockObservation;
-        if (kind === "rm" || uploadBranch || historyUpload) {
-          if (req.method === "GET" && (kind === "rm" || scopedNative)) {
-            if (scopedNative) {
-              if (auth.via !== "device") return json({ error: "Device credential required" }, 403);
-              const excluded = excludedUpload(user, doc);
-              if (excluded) return excluded;
-            }
-            if (!scopedNative && req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
+        if (kind === "rm" || historyUpload) {
+          if (req.method === "GET" && kind === "rm") {
+            if (req.headers.get("x-weft-recovery") === "1" && auth.via === "device") {
               const recovery = store.readRecoveryPage(user, doc, page,
                 req.headers.get("x-weft-native-sha256"), req.headers.get("if-none-match"));
               if (!recovery) return json({ error: "page not found" }, 404);
@@ -3164,10 +3152,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             }
             // op-mode page (#45): materialize .rm from the op log for
             // the codec-dumb daemon; legacy pages serve the blob.
-            const observation = scopedNative ? {
-              "x-weft-snapshot-authority": snapshotAuthority, "cache-control": "private, no-store",
-            } : auth.via === "device" ? nativeSyncProofHeaders : {};
-            const historyToken = !scopedNative && auth.via === "device" &&
+            const observation = auth.via === "device" ? nativeSyncProofHeaders : {};
+            const historyToken = auth.via === "device" &&
               req.headers.get("x-weft-native-history") === "1" ? req.headers.get("x-device-token") : null;
             const basisRevision = historyToken ? req.headers.get("x-base-revision") : null;
             const basisSha = basisRevision ? req.headers.get("x-weft-native-base-sha256") : null;
@@ -3216,8 +3202,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (req.method === "PUT") {
             const base = req.headers.get("x-base-revision") ?? "";
             const client = req.headers.get("x-client-id") ?? "unknown";
-            const branchToken = uploadBranch ? req.headers.get("x-device-token") : null;
-            const historyToken = !uploadBranch && auth.via === "device" &&
+            const historyToken = auth.via === "device" &&
               (historyUpload || req.headers.get("x-weft-native-history") === "1")
               ? req.headers.get("x-device-token") : null;
             if (historyUpload && !historyToken) return json({ error: "Device credential required" }, 403);
@@ -3229,7 +3214,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               return json({ error: "Invalid stock capture ID" }, 400);
             }
             const assetDigests = stockObservation ? stockAssetDigests(req.headers.get(STOCK_ASSET_DIGESTS)) : undefined;
-            const nativeProof = !uploadBranch && auth.via === "device" &&
+            const nativeProof = auth.via === "device" &&
                 (historyUpload || req.headers.get("x-weft-native-sync-proof") === "1")
               ? {
                 baseSha256: req.headers.get("x-weft-native-base-sha256"),
@@ -3243,28 +3228,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               : undefined;
             const proofHeaders = nativeProof?.historyToken ? { ...nativeHistoryHeaders, ...(captureId && { "x-weft-stock-capture-id": captureId }) }
               : nativeProof ? nativeSyncProofHeaders : undefined;
-            let proof: NativeBranchProof | undefined;
-            if (uploadBranch) {
-              if (auth.via !== "device" || !branchToken) return json({ error: "Device credential required" }, 403);
-              const head = /^"(ops:\d+\+\d+)"$/.exec(req.headers.get("if-match") ?? "")?.[1];
-              const baseSha256 = req.headers.get("x-weft-native-base-sha256") ?? "";
-              if (!head || !/^[0-9a-f]{64}$/.test(baseSha256) ||
-                  !/^(ops:\d+\+\d+|[0-9a-f]{64})$/.test(base)) {
-                return json({ error: "Invalid native branch proof" }, 400);
-              }
-              proof = { head, baseSha256, deviceDigest: new Bun.CryptoHasher("sha256").update(branchToken).digest("hex") };
-              if (scopedNative) {
-                const expected = req.headers.get("x-weft-snapshot-authority");
-                if (!isAuthority(expected)) return json({ error: "Invalid native branch authority" }, 400);
-                proof.authority = { expected, current: snapshotAuthority };
-              }
-            }
             const body = await readBytes(req, MAX_RM, touchDevice);
             if ("error" in body) return body.error;
             const observedAssets = stockObservation ? stockObservedAssets(body.bytes) : null;
             // A tablet upload can spend time reading its body after authentication.
-            const writeToken = branchToken ?? historyToken;
-            if (writeToken && store.userForDeviceToken(writeToken) !== user) {
+            if (historyToken && store.userForDeviceToken(historyToken) !== user) {
               return json({ error: "unauthorized" }, 401);
             }
             const sharedTablet = auth.via === "device" &&
@@ -3275,17 +3243,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             // they were.
             if (store.isOpModePage(user, doc, page) ||
                 (sharedTablet && store.hasLegacyPage(user, doc, page))) {
-              const guard = proof ? excludedUpload(user, doc) : uploadGuard(user, doc);
+              const guard = uploadGuard(user, doc);
               if (guard) return guard;
               let result;
               try {
                 const checkStorage = checkRetainedCheckpointQuota(user);
-                result = proof
-                  ? store.applyNativeBranch(user, doc, page, body.bytes, base, client, proof, () => {
-                      const capacity = atCapacity(user);
-                      if (capacity) throw capacity;
-                    }, checkStorage)
-                  : store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof && { ...nativeProof, observedAssets });
+                result = store.applyDevicePut(user, doc, page, body.bytes, base, client, checkStorage, sharedTablet, nativeProof && { ...nativeProof, observedAssets });
               } catch (error) {
                 if (error instanceof Response) return error;
                 const textRefusal = nativeTextConvergence ? snapshotRefusalReason(error) : undefined;
@@ -3347,11 +3310,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               // merged: the stored state holds content the tablet's bytes
               // lack (server-side union of concurrent web edits) — the
               // daemon pulls right back so the tablet converges now.
-              if ("branchSha256" in result) {
-                return json({ revision: result.revision, merged: result.merged, branchSha256: result.branchSha256,
-                  ...(proof?.authority ? { authority: proof.authority.expected } : {}),
-                });
-              }
               return json({
                 revision: result.revision, merged: result.merged,
                 ...("nativeSha256" in result && { nativeSha256: result.nativeSha256 }),
@@ -3362,7 +3320,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               const excluded = excludedUpload(user, doc);
               return excluded ?? json({ reason: "missing-native-page-basis", recoveryUnavailable: true }, 422, proofHeaders);
             }
-            if (uploadBranch) return json({ error: "native-base-unproven" }, 422);
             const guard = storageGuard(user, body.bytes.length, doc);
             if (guard) return guard;
             const result = store.putPage(
@@ -3471,10 +3428,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
       if (err instanceof UnsupportedEraseFold) {
         return json({ error: "unresolved-checkpoint-fold" }, 422);
-      }
-      if (err instanceof NativeBranchConflict) {
-        if (err.reason === "native-authority-changed") return json({ error: err.reason }, 409);
-        return json({ error: err.reason }, err.reason === "native-head-changed" ? 412 : 422);
       }
       if (err instanceof PageTextError) return json({ error: err.message }, err.status);
       const snapshotRefusal = snapshotRefusalReason(err);
