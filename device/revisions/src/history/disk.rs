@@ -103,7 +103,7 @@ impl Journal {
         let header = Header {
             branch: writer.into(),
             parent,
-            action: Action::Fork,
+            action: Action::Replica,
             source: String::new(),
         };
         let fork = self

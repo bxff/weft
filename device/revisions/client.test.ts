@@ -60,6 +60,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         await expect(b.publish(stale)).rejects.toMatchObject({ status: 409 })
         await b.publish(fork)
         expect(await b.pending()).toEqual([stale])
+        expect(await b.sync(main)).toEqual([]) // a private fork stays separate
         expect(b.mergeBase(fork)).toBe(root)
         await expect(b.stageMerge(main, current, fork)).rejects.toBe('Overlapping edits')
         expect(b.head(main)).toBe(current)
@@ -77,12 +78,16 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         }
         const images = new Changes()
         images.put('second/photo', undefined, new Uint8Array(8192).fill(7))
-        const photo = await reloaded.stage('03'.repeat(16), tip, images, Action.Fork)
+        const photo = await reloaded.stage('03'.repeat(16), tip, images, Action.Replica)
         await reloaded.publish(photo)
         const ink = await reloaded.stage(main, tip, edit(text, 'peer'))
         await reloaded.publish(ink)
-        const combined = (await reloaded.stageMerge(main, ink, photo))!
-        await reloaded.publish(combined)
+        drop = true
+        await expect(reloaded.sync(main)).rejects.toMatchObject({ status: 502 })
+        expect(await reloaded.sync(main)).toEqual([])
+        const combined = reloaded.head(main)!
+        expect(combined).not.toBe(ink)
+        expect(await reloaded.pending()).toEqual([])
         expect(await reloaded.stageMerge(main, combined, photo)).toBeUndefined()
         await b.pull()
         expect(await b.read(combined, 'second/photo')).toEqual(new Uint8Array(8192).fill(7))
@@ -458,18 +463,35 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         const root = await save(main, 'new', blank)
         const web = await read(root), tablet = await read(root)
         expect(draw(web, 10).itemId).toEqual(draw(tablet, 20).itemId)
-        const first = await save(draft, root, tablet, Action.Fork)
+        const first = await save(draft, root, tablet, Action.Replica)
         const current = await save(main, root, web)
-        const both = (await book.stageMerge(main, current, first))!
-        await book.publish(both)
+        const otherClient = await Notebook.open(credential, async () => key, new MemoryStorage())
+        try {
+            await otherClient.pull()
+            expect(await Promise.all([book.sync(main), otherClient.sync(main)])).toEqual([[], []])
+            expect(otherClient.head(main)).toBe(book.head(main))
+        } finally {
+            otherClient.close()
+        }
+        const both = book.head(main)!
+        expect(book.versions(both, 'page')).toEqual([both, current, root])
         expect(positions(await read(both))).toEqual([10, 20])
         const peerBranch = '03'.repeat(16)
         const peerFork = await book.stage(peerBranch, both, new Changes(), Action.Fork)
         await book.publish(peerFork)
         // Native Undo can physically remove a block, without writing a tombstone.
         const undo = await save(draft, first, blank)
-        const joined = (await book.stageMerge(main, both, undo))!
-        await book.publish(joined)
+        const readFile = book.read.bind(book)
+        let parallel: Promise<string[]> | undefined
+        book.read = async (id, key) => {
+            book.read = readFile
+            parallel = book.sync(main)
+            await parallel
+            return readFile(id, key)
+        }
+        expect(await book.sync(main)).toEqual([])
+        expect(await parallel).toEqual([])
+        const joined = book.head(main)!
         expect(positions(await read(joined))).toEqual([10])
         expect(positions(await read(first))).toEqual([20])
         expect(await book.stageMerge(main, joined, undo)).toBeUndefined()
@@ -497,6 +519,15 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         draw(tablet, 30)
         const late = await save(draft, back, tablet)
         await expect(book.stageMerge(main, restored, late)).rejects.toBe('Draft predates a page restore')
+        const separate = new Changes()
+        separate.put('other/ink', undefined, web.serialize())
+        await book.publish(await book.stage('04'.repeat(16), restored, separate, Action.Replica))
+        expect(await book.sync(main)).toEqual([late])
+        const head = book.head(main)!
+        expect(await book.read(head, 'other/ink')).toEqual(web.serialize())
+        expect(await book.read(head, file)).toEqual(blank.serialize())
+        expect(await book.sync(main)).toEqual([late])
+        expect(book.head(main)).toBe(head)
         expect(await book.pending()).toEqual([])
     } finally {
         book.close()

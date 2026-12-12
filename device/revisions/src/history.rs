@@ -184,6 +184,9 @@ pub enum Action {
     Merge,
     Restore,
     Adopt,
+    // A device writer opts in to automatic integration. Ordinary forks
+    // remain independent until their owner explicitly merges them.
+    Replica,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -307,7 +310,8 @@ impl History {
         let previous = &self.entries[&h.parent];
         if h.source == live
             || !self.path(&h.source).any(|(id, _)| id == live)
-            || (previous.header.action != Action::Fork || !previous.files.is_empty())
+            || (!matches!(previous.header.action, Action::Fork | Action::Replica)
+                || !previous.files.is_empty())
                 && self.base_at(&h.parent, &h.source)? != h.parent
         {
             return Err(STALE);
@@ -455,7 +459,7 @@ impl History {
                     && !changes.0.is_empty()
                     && (follows || (self.entries.is_empty() && h.parent == ROOT))
             }
-            Action::Fork => {
+            Action::Fork | Action::Replica => {
                 h.source.is_empty()
                     && !self.heads.contains_key(&h.branch)
                     && self
@@ -561,6 +565,33 @@ impl History {
         self.base_at(source, self.heads.get(&self.live).ok_or(STALE)?)
     }
 
+    pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
+        let tip = self.entries.get(source).ok_or(STALE)?;
+        Ok(
+            !(matches!(tip.header.action, Action::Replica | Action::Fork) && tip.files.is_empty())
+                && self.merge_base(source)? != source,
+        )
+    }
+
+    pub fn replica_tips(&self) -> Result<Vec<String>, &'static str> {
+        let mut tips = Vec::new();
+        for (branch, tip) in &self.heads {
+            if *branch == self.live || !self.needs_merge(tip)? {
+                continue;
+            }
+            let first = self
+                .path(tip)
+                .take_while(|(_, e)| e.header.branch == *branch)
+                .last()
+                .ok_or(STALE)?;
+            if first.1.header.action == Action::Replica {
+                tips.push(tip.clone());
+            }
+        }
+        tips.sort_unstable();
+        Ok(tips)
+    }
+
     /// Exact native pages that need three-way reconciliation on the client.
     pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
         if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
@@ -579,7 +610,7 @@ impl History {
     ) -> Result<Vec<u8>, &'static str> {
         // A fork already frozen on a peer may arrive after the live branch advanced.
         let live = self.heads.get(&self.live);
-        if action == Action::Fork && live != Some(&parent)
+        if matches!(action, Action::Fork | Action::Replica) && live != Some(&parent)
             || action == Action::Adopt && live != Some(&source)
         {
             return Err(STALE);

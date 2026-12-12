@@ -228,12 +228,7 @@ impl Relay {
             let log = disk.lock().unwrap();
             let h = log.history();
             let parent = h.head(&self.live).ok_or_else(invalid)?;
-            let base = h.merge_base(&source).map_err(io::Error::other)?;
-            // The writer's first entry is an empty fork of a live revision.
-            if base == source
-                || log.route(&source) == Some((&self.writer, &base))
-                    && log.route(&base).is_some_and(|(b, _)| b == self.live)
-            {
+            if !h.needs_merge(&source).map_err(io::Error::other)? {
                 return Ok(());
             }
             let bytes = h

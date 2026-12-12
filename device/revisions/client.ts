@@ -49,6 +49,8 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
     }
 }
 
+class NativeConflict extends Error {}
+
 export class Notebook {
     private readonly history: History
     private readonly url: string
@@ -236,7 +238,7 @@ export class Notebook {
 
     // Integrate this exact draft tip. The caller can retry after a lost reply
     // without replaying the draft on top of a newer edit or restore.
-    async stageMerge(live: string, parent: string, source: string) {
+    private async merge(parent: string, source: string) {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
         const base = this.mergeBase(source)
         if (base === source) return
@@ -248,14 +250,63 @@ export class Notebook {
                 ])
                 if (!prior || !incoming || !current) throw Error('Incomplete page')
                 const result = mergeNativeEdits(prior, incoming, current)
-                if (!result.ok) throw Error(result.reason)
+                if (!result.ok) throw new NativeConflict(result.reason)
                 changes.resolve(key, current, result.bytes)
             }
         } catch (error) {
             changes.free()
             throw error
         }
-        return this.stage(live, parent, changes, Action.Merge, source)
+        return changes
+    }
+
+    async stageMerge(live: string, parent: string, source: string) {
+        const changes = await this.merge(parent, source)
+        if (changes) return this.stage(live, parent, changes, Action.Merge, source)
+    }
+
+    // Reproducible proposals need no separate outbox. Both inputs are
+    // already durable and a lost reply is resolved by the next pull.
+    async sync(live: string) {
+        await this.pull()
+        const held: string[] = []
+        for (const source of this.index.replica_tips()) {
+            if (this.unsent.has(source)) continue
+            for (let retry = 0; ; retry++) {
+                const parent = this.head(live)
+                if (!parent || !this.index.live_contains(live, parent)) throw Error('Missing live branch')
+                let changes
+                try {
+                    changes = await this.merge(parent, source)
+                } catch (error) {
+                    if (!(error instanceof NativeConflict) && error !== 'Overlapping edits' &&
+                        error !== 'Draft predates a page restore') throw error
+                    changes = null
+                }
+                if (changes === undefined) break
+                // Another pull can finish while native page bytes are loading.
+                if (this.installing) await this.pulls
+                if (parent !== this.head(live)) {
+                    changes?.free()
+                    if (this.mergeBase(source) === source) break
+                    if (retry) throw Error('Live branch changed')
+                    continue
+                }
+                if (!changes) {
+                    held.push(source)
+                    break
+                }
+                const sealed = this.index.prepare(live, parent, Action.Merge, source, changes)
+                try {
+                    await this.send(Vault.id(sealed), sealed)
+                    break
+                } catch (error) {
+                    if (retry || (error as { status?: number })?.status !== 409) throw error
+                    await this.pull()
+                }
+            }
+        }
+        return held
     }
 
     // Call only once the local editor has installed this exact live revision.
@@ -271,13 +322,17 @@ export class Notebook {
     async publish(id: string) {
         const local = this.unsent.has(id)
         const sealed = local ? await this.required(id) : await this.required('pending/' + id)
+        await this.send(id, sealed)
+        if (!local) await this.store.delete(this.prefix + 'pending/' + id)
+    }
+
+    private async send(id: string, sealed: Uint8Array) {
         const [branch, parent] = this.index.routing(id, sealed)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
         if ((await response.json()).id !== id) throw Error('Wrong revision receipt')
         await this.pull()
         if (this.unsent.has(id) || !this.index.contains(id) || Vault.id(await this.required(id)) !== id) throw Error('Missing accepted revision')
-        if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
     pull() {
