@@ -127,11 +127,13 @@ function storageValue(bytes: Uint8Array): Uint8Array {
 }
 
 export class IdbStorage implements KeyValueStorage {
-    private db: Promise<IDBDatabase>
+    private opening?: Promise<IDBDatabase>
 
-    constructor(databaseName = DB_NAME) {
-        this.db = new Promise((resolve, reject) => {
-            const req = indexedDB.open(databaseName, 1)
+    constructor(private readonly databaseName = DB_NAME) {}
+
+    private get db() {
+        return this.opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+            const req = indexedDB.open(this.databaseName, 1)
             req.onupgradeneeded = () => req.result.createObjectStore(STORE)
             req.onsuccess = () => resolve(req.result)
             req.onerror = () => reject(req.error)

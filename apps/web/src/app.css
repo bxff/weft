@@ -1241,7 +1241,7 @@
         left: auto;
     }
     /* Menu actions still anchor their panels to the right end of this row. */
-    .wf-dock :is(.wf-dock-popover-anchor, .wf-dock-history-trigger) {
+    .wf-dock:has(.wf-sync-button) :is(.wf-dock-popover-anchor, .wf-dock-history-trigger) {
         position: absolute;
         inset: 2px 2px auto;
         visibility: hidden;

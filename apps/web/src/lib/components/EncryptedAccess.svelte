@@ -1,10 +1,12 @@
 <script lang="ts">
     import type { accessFor } from '$lib/keys'
-    import { beforeNavigate } from '$app/navigation'
+    import Editor from '../Editor.svelte'
+    import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy } from 'svelte'
 
     type Files = { keyFile: string; profile?: string }
     type Session = {
+        document: string
         keyFile: string
         tabletProfile(token: string): unknown
         book: {
@@ -12,8 +14,8 @@
             pending(): Promise<string[]>
             editorTip(): string
             pages(tip: string): Promise<string[]>
-            text(tip: string, page: string): Promise<string>
-            saveText(tip: string, page: string, draft: string): Promise<string>
+            editorPage(page: string): Promise<NotebookPage['journal']>
+            read(tip: string, key: string): Promise<Uint8Array | undefined>
             syncEditor(): Promise<string[]>
             close(): void
         }
@@ -33,44 +35,56 @@
     let session = $state.raw<Session>()
     let pages = $state<string[]>([])
     let index = $state(0)
-    let tip = $state('')
-    let draft = $state('')
-    let saved = $state('')
-    let dirty = $derived(draft !== saved)
+    let canvas = $state.raw<NotebookPage>()
+    let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
 
-    beforeNavigate(nav => {
-        if (dirty && (nav.willUnload || !confirm('Discard unsaved text?'))) nav.cancel()
-    })
     onDestroy(() => session?.book.close())
 
     function done() {
-        if (dirty && !confirm('Discard unsaved text?')) return
         session?.book.close()
         session = files = undefined
         pages = []
-        notebook = error = status = draft = saved = tip = ''
+        index = 0
+        notebook = error = status = ''
     }
 
     async function readPage(requested?: number) {
         const book = session!.book
-        const revision = book.editorTip()
-        const order = await book.pages(revision)
-        index = requested ?? Math.max(0, order.indexOf(pages[index]!))
-        pages = order
-        tip = saved = draft = ''
-        const text = await book.text(revision, pages[index]!)
+        const order = await book.pages(book.editorTip())
+        const next = requested ?? Math.max(0, order.indexOf(pages[index]!))
+        const page = order[next]
+        if (!page) throw Error()
+        const journal = await book.editorPage(page)
         if (!access.current()) return
-        draft = saved = text
-        tip = revision
+        index = next
+        pages = order
+        const view: NotebookPage = {
+            current: access.current,
+            asset: name => book.read(journal.revision, page + '/' + name),
+            status: message => { if (canvas === view) status = message },
+            journal: {
+                ...journal,
+                async commit(parent, ops) {
+                    const saved = await journal.commit(parent, ops)
+                    if (saved.revision !== parent) view.status('Saved in this browser.')
+                    return saved
+                },
+            },
+        }
+        canvas = view
     }
 
-    async function run(action: 'create' | 'sync' | 'save' | 'pair' | File | number) {
-        if (!load || !access.current() || busy || (dirty && action !== 'save')) return
+    async function run(action: 'create' | 'sync' | 'open' | 'close' | 'pair' | File | number) {
+        if (!load || !access.current() || busy) return
         busy = true
         error = ''
         const { scope, token, pair, current, signal } = access
+        let saving = !!canvas
         try {
+            if (editor) await editor.save()
+            saving = false
+            if (!current()) return
             if (action instanceof File) {
                 if (action.size > 4096) throw Error()
                 const opened = await (await load()).openBrowser(await action.text(), scope.relay, token, signal, scope.key)
@@ -84,25 +98,24 @@
                 await session!.book.pull()
                 const profile = session!.tabletProfile(await pair())
                 files = { keyFile: session!.keyFile, profile: JSON.stringify(profile) }
-            } else if (action === 'save') {
-                tip = await session!.book.saveText(tip, pages[index]!, draft)
-                saved = draft
-                status = 'Saved in this browser.'
+            } else if (action === 'close') {
+                canvas = undefined
+                files = { keyFile: session!.keyFile }
             } else if (action === 'sync') {
                 const held = await session!.book.syncEditor()
                 files = { keyFile: session!.keyFile }
-                if (pages.length) await readPage()
+                if (canvas) await readPage()
                 status = held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
                     : 'Synced with Weft.'
             } else {
-                await readPage(action)
+                await readPage(action === 'open' ? undefined : action)
             }
             if (files?.profile && current()) await refresh()
         } catch {
-            error = action instanceof File ? 'Couldn’t verify this key with the current account.'
-                : action === 'save' ? 'Couldn’t save. Copy your text before reopening the notebook.'
+            error = saving ? 'Couldn’t save this page. Try again before leaving.'
+                : action instanceof File ? 'Couldn’t verify this key with the current account.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
-                : typeof action === 'number' ? 'Couldn’t read device text on this page.' : 'Couldn’t create the tablet profile.'
+                : action === 'open' || typeof action === 'number' ? 'Couldn’t open this page.' : 'Couldn’t create the tablet profile.'
         } finally {
             busy = false
         }
@@ -119,35 +132,43 @@
 </script>
 
 {#if load}
-    <details class="mt-6 max-w-xl text-sm text-gray-b">
+    {#if canvas && session}
+        <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
+            <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
+                <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
+                <select class="bg-transparent" aria-label="Page" disabled={busy} value={index}
+                    onchange={event => {
+                        const next = event.currentTarget.selectedIndex
+                        event.currentTarget.selectedIndex = index
+                        void run(next)
+                    }}>
+                    {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
+                </select>
+                <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
+                <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
+            </header>
+            <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
+                {#key canvas}
+                    <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} />
+                {/key}
+            </div>
+            {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
+        </div>
+    {/if}
+    <details hidden={!!canvas} class="mt-6 max-w-xl text-sm text-gray-b">
         <summary class="cursor-pointer">Encrypted notebooks · Preview</summary>
         {#if files}
             <p class="mt-3 text-gray-7" aria-live="polite">
                 {#if files.profile}
                     Keep the recovery key somewhere safe. The profile holds the same key and a tablet access token. Set its permissions to 0600 on the tablet.
                 {:else}
-                    {dirty ? 'Unsaved changes' : status || 'Key verified.'}
+                    {status || 'Key verified.'}
                 {/if}
             </p>
-            {#if pages.length && !files.profile}
-                <select class="mt-3 bg-gray-0" aria-label="Page" disabled={busy || dirty} value={index}
-                    onchange={event => run(event.currentTarget.selectedIndex)}>
-                    {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
-                </select>
-                {#if tip}
-                    <textarea class="mt-2 block w-full rounded border border-gray-3 bg-gray-0 p-3 text-base"
-                        rows="9" aria-label="Device text" translate="no" spellcheck="false" autocomplete="off" {...{ autocorrect: 'off', writingsuggestions: 'false' }}
-                        autocapitalize="off" maxlength={32768} disabled={busy} bind:value={draft}></textarea>
-                {/if}
-            {/if}
             <div class="mt-3 flex flex-wrap gap-4">
                 {#if !files.profile}
-                    {#if !pages.length}
-                        <button class="wf-link" disabled={busy} onclick={() => run(0)}>Edit device text</button>
-                    {:else if dirty}
-                        <button class="wf-link" disabled={busy} onclick={() => run('save')}>Save locally</button>
-                    {/if}
-                    <button class="wf-link" disabled={busy || dirty} onclick={() => run('sync')}>Sync changes</button>
+                    <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
+                    <button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>
                 {/if}
                 <button class="wf-link" disabled={busy} onclick={() => download('notebook.weft-key', files!.keyFile)}>Save recovery key</button>
                 {#if files.profile}
@@ -155,7 +176,7 @@
                 {/if}
                 <button disabled={busy} onclick={done}>Done</button>
             </div>
-            {#if !files.profile && !pages.length}
+            {#if !files.profile}
                 <p class="mt-3 text-gray-7">A new tablet can download this notebook. If it already has a copy, the two must match.</p>
                 <button class="wf-link mt-2" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
             {/if}
@@ -172,6 +193,6 @@
             }} />
             <button class="wf-link mt-3" disabled={busy} onclick={() => picker?.click()}>Check a recovery key</button>
         {/if}
-        {#if error}<p role="alert" class="mt-2 text-red">{error}</p>{/if}
+        {#if error && !canvas}<p role="alert" class="mt-2 text-red">{error}</p>{/if}
     </details>
 {/if}

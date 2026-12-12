@@ -14,6 +14,7 @@ import {
     AssetRecordType,
     createShapeId,
     DefaultFontFamilies,
+    defaultHandleExternalTldrawContent,
     getDisplayValues,
     isShapeId,
     Mat,
@@ -105,7 +106,7 @@ import { LabelDrafts, type LabelDraftState } from './label-drafts'
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, transport, uuidv4 } from '../transport'
-import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
+import { blobToDataUrl, fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { decodeRmPointData } from '@weft/rm-ink'
 import { guardedReplicaStorage, idb as storage } from '../idb'
@@ -161,8 +162,16 @@ export type NotebookReplica = {
     readonly signal: AbortSignal
 }
 
+export interface NotebookPage {
+    journal: import('@weft/sync-engine').PageJournal
+    current(): boolean
+    asset(name: string): Promise<Uint8Array | undefined>
+    status(message: string): void
+}
+
 export interface ControllerOptions {
-    transport: Transport
+    transport: Transport | null
+    notebook?: NotebookPage
     replica?: NotebookReplica & { revoke: () => void }
     requireFreshBootstrap?: boolean
     docId: string
@@ -241,14 +250,17 @@ export class StudioController {
     private imageRelay = ''
     private imageOwnerBinding?: Promise<void>
 
+    get canImportImages() { return !this.opts.notebook }
+
     get interruptedImageRecovery(): 'enabled' | 'secure-connection-required' | 'disabled' {
+        if (this.opts.notebook) return 'disabled'
         if (isManagedHosted() && import.meta.env.PUBLIC_HOSTED_IMAGE_RECOVERY !== '1') return 'disabled'
         return globalThis.crypto?.subtle && globalThis.navigator?.locks ? 'enabled' : 'secure-connection-required'
     }
 
     private imageTransportCurrent(): boolean {
-        return !this.disposed && this.imageRelay === apiBase() &&
-            (this.opts.replica ? this.replicaScopeCurrent() : isCurrentTransport(this.opts.transport))
+        return !this.opts.notebook && !this.disposed && this.imageRelay === apiBase() &&
+            (this.opts.replica ? this.replicaScopeCurrent() : isCurrentTransport(this.transport))
     }
 
     private currentImageScope(): string | null {
@@ -304,7 +316,7 @@ export class StudioController {
         const current = () => this.currentImageScope() !== null
         if (!current()) throw new Error('Connect with the original account and relay.')
         // Never use the offline/cached manifest to authorize download or discard.
-        const docs = await this.opts.transport.listDocuments()
+        const docs = await this.transport.listDocuments()
         if (!current() || !this.canReadImagePage(docs)) throw new Error('The relay could not verify access to this page.')
         return current
     }
@@ -411,7 +423,13 @@ export class StudioController {
     private docListUnsub: (() => void) | null = null
 
     private replicaScopeBlocked = false
+    private get transport(): Transport {
+        if (!this.opts.transport || this.opts.notebook) throw Error('No page transport')
+        return this.opts.transport
+    }
+
     private replicaScopeCurrent(): boolean {
+        if (this.opts.notebook) return this.opts.notebook.current()
         const replica = this.opts.replica
         return !replica || (!this.replicaScopeBlocked && !replica.signal.aborted &&
             replica.account.key === guardedPageScope()?.key)
@@ -466,7 +484,7 @@ export class StudioController {
 
     /** Fold a doclist into pageMeta (this doc's type, template, pdf index). */
     private adoptDocs(
-        docs: Awaited<ReturnType<ControllerOptions['transport']['listDocuments']>>,
+        docs: Awaited<ReturnType<Transport['listDocuments']>>,
     ): void {
         try {
             const doc = docs.find((d) => d.id === this.opts.docId)
@@ -488,6 +506,7 @@ export class StudioController {
     }
 
     private get replicaKey(): string {
+        if (this.opts.notebook) return 'journal/' + this.opts.notebook.journal.revision + '/' + this.opts.pageId
         return replicaLockKey(`${this.opts.docId}/${this.opts.pageId}`, this.opts.replica?.account.key)
     }
 
@@ -505,6 +524,30 @@ export class StudioController {
             `weft:open start@ ${(navAt !== undefined ? t0 - navAt : t0).toFixed(0)}ms after nav`,
         )
         this.editor = editor
+        if (this.opts.notebook) {
+            const { docId, pageId, clientId, notebook } = this.opts
+            this.session = OfflineSession.fromJournal(docId, pageId, notebook.journal, {
+                clientId, onPatch: patch => this.onPatches([patch]),
+            })
+            // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
+            for (const kind of ['files', 'url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
+                editor.registerExternalContentHandler(kind, null)
+            }
+            editor.registerExternalAssetHandler('url', null)
+            editor.registerExternalAssetHandler('file', null)
+            editor.registerExternalContentHandler('tldraw', async input => {
+                const { assets, shapes } = input.content
+                if (!assets.length && shapes.every(shape => shape.type === 'group' || SYNCABLE.has(shape.type))) {
+                    await defaultHandleExternalTldrawContent(editor, input)
+                }
+            })
+            this.opts.onPageAvailable?.()
+            void this.ensureFont()
+        } else if (!await this.openReplica(lap)) return false
+        return this.mountCanvas(lap)
+    }
+
+    private async openReplica(lap: (label: string) => void): Promise<boolean> {
         this.imageRelay = apiBase()
         this.imageOwner = this.photoOwner = libraryCacheScope()
         const scope = this.opts.replica?.account.key
@@ -530,7 +573,7 @@ export class StudioController {
         lap('meta-cache')
         // Use the same authenticated metadata source as the notebook header.
         // Page reads and writes still use the account-bound session transport.
-        const metadataSource = this.opts.replica ? transport() : this.opts.transport
+        const metadataSource = this.opts.replica ? transport() : this.transport
         const loadDocs = () => {
             if (this.disposed || !this.replicaScopeCurrent()) return
             void cachedDocuments(metadataSource).then((docs) => {
@@ -541,7 +584,7 @@ export class StudioController {
                 lap('doclist (background)')
             }).catch(() => {})
         }
-        void this.opts.transport.health().then(() => {
+        void this.transport.health().then(() => {
             if (this.disposed || !this.replicaScopeCurrent()) return
             if (this.session) this.onMetaChanged?.()
         }).catch(() => {})
@@ -549,7 +592,7 @@ export class StudioController {
         // Template and page metadata follow the tablet's doc-list events.
         const sub = metadataSource as { subscribeDocList?: (h: () => void) => () => void }
         this.docListUnsub = sub.subscribeDocList?.(loadDocs) ?? null
-        const assets = this.opts.transport as {
+        const assets = this.transport as {
             subscribePageAssets?: (handler: (event?: { doc: string; page: string; file: string }) => void) => () => void
         }
         this.assetUnsub = assets.subscribePageAssets?.((event) => {
@@ -600,7 +643,7 @@ export class StudioController {
         this.deviceTextScope = libraryViewScope()
         this.sessionOpening = OfflineSession.open(
             pageStorage,
-            this.opts.transport,
+            this.transport,
             this.opts.docId,
             this.opts.pageId,
             {
@@ -684,7 +727,12 @@ export class StudioController {
             return false
         }
         this.registerImageDrop()
+        return true
+    }
+
+    private mountCanvas(lap: (label: string) => void): boolean {
         this.renderInitial()
+        if (this.opts.notebook && this.hasUnreadableShapes) throw Error('Unsupported page')
         lap('render')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
@@ -971,8 +1019,9 @@ export class StudioController {
     }
 
     private ordinarySnapshotScope(relay = this.imageRelay): string | null {
+        if (this.opts.notebook) return null
         if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== relay ||
-            (!this.opts.replica && !isCurrentTransport(this.opts.transport))) return null
+            (!this.opts.replica && !isCurrentTransport(this.transport))) return null
         const current = libraryViewScope()
         return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
     }
@@ -1035,7 +1084,7 @@ export class StudioController {
 
     /** Called once the canvas can be edited from a freshly fetched checkpoint. */
     recordConfirmedOpen(): void {
-        if (!this.opts.requireFreshBootstrap || this.confirmedOpenSent) return
+        if (this.opts.notebook || !this.opts.requireFreshBootstrap || this.confirmedOpenSent) return
         this.confirmedOpenSent = true
         void this.recordWebOpen(true)
     }
@@ -1162,14 +1211,14 @@ export class StudioController {
         if (isPaperProScene || Number.isFinite(minX)) {
             centered = isPaperProScene || minX < -50
             try {
-                localStorage.setItem(cacheKey, centered ? '1' : '0')
+                if (!this.opts.notebook) localStorage.setItem(cacheKey, centered ? '1' : '0')
             } catch {
                 /* storage full/blocked: cache is best-effort */
             }
         } else {
             let cached: string | null = null
             try {
-                cached = localStorage.getItem(cacheKey)
+                if (!this.opts.notebook) cached = localStorage.getItem(cacheKey)
             } catch {
                 /* ignore */
             }
@@ -2005,13 +2054,23 @@ export class StudioController {
                 this.remote(() => this.editor.updateAssets([{ ...live, props: { ...live.props, src: url } }]))
             }
         }
-        void fetchDataUrl(path, asset.props.mimeType ?? 'image/png', (url) => {
+        const load = this.opts.notebook ? this.notebookImage(this.opts.notebook, filename) : fetchDataUrl(path, asset.props.mimeType ?? 'image/png', (url) => {
             // A refresh keeps the already-visible image until validation succeeds.
             const live = this.editor.getAsset(id)
             if (live?.type === 'image' && live.props.src === EMPTY_PHOTO_SRC) install(url)
-        }, loading.signal).then(install).finally(() => {
+        }, loading.signal)
+        void load.then(install).catch(() => {
+            if (!this.disposed && !loading.signal.aborted) this.opts.notebook?.status('Couldn’t load an image.')
+        }).finally(() => {
             if (this.loadingNativeImages.get(id) === loading) this.loadingNativeImages.delete(id)
         })
+    }
+
+    private async notebookImage(notebook: NotebookPage, name: string): Promise<string> {
+        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(name)) throw Error()
+        const data = await notebook.asset(name)
+        if (!data) throw Error()
+        return blobToDataUrl(new Blob([data.slice()], { type: /\.png$/i.test(name) ? 'image/png' : 'image/jpeg' }))
     }
 
     // ----- local edits -> engine -----
@@ -2579,7 +2638,7 @@ export class StudioController {
         }
         const paragraphs = linearizeRootText(text)
         const richText = paragraphsToRichText(paragraphs)
-        if (import.meta.env.PUBLIC_GUARDED_SAVES === '1') {
+        if (!this.opts.notebook && import.meta.env.PUBLIC_GUARDED_SAVES === '1') {
             this.renderedDeviceText = {
                 richText,
                 nativeBasis: this.nativeTextSignature(),
@@ -2911,7 +2970,7 @@ export class StudioController {
             // marks pass: reconcile inline bold/italic (rm format codes 1-4)
             this.stageDeviceTextMarks(lines, stage)
         } catch (err) {
-            console.error('weft: device-text commit failed:', err)
+            if (!this.opts.notebook) console.error('weft: device-text commit failed:', err)
             throw err
         }
     }
@@ -3316,7 +3375,7 @@ export class StudioController {
                         await this.session.stageImagePlacement({ ...placement, placementAuthority, placementAssetHash }, bytes)
                     } else {
                         // Keep the existing upload until the browser and relay can recover it.
-                        await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
+                        await this.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
                         await seedAssetBytes(
                             `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
                             bytes,

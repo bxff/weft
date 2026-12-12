@@ -24,9 +24,14 @@
                 // unsupported or denied: fine
             }
         })()
-        // Replica LRU sweep, off the critical path (never touches a replica
-        // with unpushed work; see replicaSweep.ts).
-        void import('$lib/replicaSweep').then((m) => m.sweepReplicas())
+    })
+
+    // Only the library and ordinary editor use the replica cache.
+    let swept = false
+    $effect(() => {
+        if (swept || !/^\/(?:library|app)(?:\/|$)/.test(page.url.pathname)) return
+        swept = true
+        void import('$lib/replicaSweep').then(m => m.sweepReplicas())
     })
 </script>
 
