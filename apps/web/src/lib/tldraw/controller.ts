@@ -250,8 +250,6 @@ export class StudioController {
     private imageRelay = ''
     private imageOwnerBinding?: Promise<void>
 
-    get canImportImages() { return !this.opts.notebook }
-
     get interruptedImageRecovery(): 'enabled' | 'secure-connection-required' | 'disabled' {
         if (this.opts.notebook) return 'disabled'
         if (isManagedHosted() && import.meta.env.PUBLIC_HOSTED_IMAGE_RECOVERY !== '1') return 'disabled'
@@ -530,7 +528,7 @@ export class StudioController {
                 clientId, onPatch: patch => this.onPatches([patch]),
             })
             // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
-            for (const kind of ['files', 'url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
+            for (const kind of ['url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
                 editor.registerExternalContentHandler(kind, null)
             }
             editor.registerExternalAssetHandler('url', null)
@@ -726,11 +724,11 @@ export class StudioController {
             session.dispose()
             return false
         }
-        this.registerImageDrop()
         return true
     }
 
     private mountCanvas(lap: (label: string) => void): boolean {
+        this.registerImageDrop()
         this.renderInitial()
         if (this.opts.notebook && this.hasUnreadableShapes) throw Error('Unsupported page')
         lap('render')
@@ -3317,10 +3315,11 @@ export class StudioController {
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
             const insert = async () => {
+                const notebook = this.opts.notebook
                 if (this.imageOwnerBinding) await this.imageOwnerBinding
-                else if (this.imageOwner === null) await this.bindImageOwner()
+                else if (!notebook && this.imageOwner === null) await this.bindImageOwner()
                 const scope = this.currentImageScope()
-                const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
+                const ownerIsCurrent = () => notebook ? !this.disposed && notebook.current() : !!scope && scope === this.currentImageScope()
                 const checkTarget = () => {
                     if (!ownerIsCurrent()) throw new Error('The notebook account changed')
                     const layers = this.listLayers()
@@ -3337,7 +3336,8 @@ export class StudioController {
                 let placementAssetHash: string | undefined
                 let bytes: Uint8Array
                 try {
-                    if (this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
+                    if (!notebook && this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
+                    if (notebook && file.size > 20 * 1024 * 1024) throw Error('Photo exceeds 20 MiB')
                     checkTarget()
                     const buffer = await file.arrayBuffer()
                     bytes = new Uint8Array(buffer)
@@ -3371,7 +3371,10 @@ export class StudioController {
                     vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
                 }
                 try {
-                    if (placementAssetHash) {
+                    if (notebook) {
+                        await this.session.insertJournalImage(placement, bytes)
+                        if (ownerIsCurrent()) this.remote(() => this.renderInkItems(this.ownedItemKeys()))
+                    } else if (placementAssetHash) {
                         await this.session.stageImagePlacement({ ...placement, placementAuthority, placementAssetHash }, bytes)
                     } else {
                         // Keep the existing upload until the browser and relay can recover it.

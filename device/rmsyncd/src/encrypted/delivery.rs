@@ -4,7 +4,7 @@ use crate::{
     server::AppState,
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
-use weft_revisions::catalogue::{check_catalogue, metadata_parent, PageChanges};
+use weft_revisions::catalogue::{check_catalogue, metadata_parent, valid_image, PageChanges};
 use weft_revisions::Delivery;
 
 fn framed(page: &[u8]) -> bool {
@@ -22,19 +22,6 @@ fn framed(page: &[u8]) -> bool {
         data = &rest[length..];
     }
     data.is_empty()
-}
-
-fn valid_image(file: &str, bytes: &[u8]) -> bool {
-    let image = if file.ends_with(".png") {
-        bytes.len() > 45
-            && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
-            && bytes[16..20] != [0; 4]
-            && bytes[20..24] != [0; 4]
-            && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
-    } else {
-        bytes.len() > 16 && bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9])
-    };
-    valid_asset_filename(file) && bytes.len() as u64 <= MAX_ASSET_BYTES && image
 }
 
 pub(super) enum Target<'a> {

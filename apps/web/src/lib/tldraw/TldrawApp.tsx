@@ -245,7 +245,6 @@ function sameRect(a: PageGeometry, b: PageGeometry): boolean {
  *  row (capped at 8 items) next to the overlay text tool instead of
  *  overflowing into the "more" menu. */
 function WeftToolbar() {
-    const controller = useContext(InkControllerContext)
     return (
         <DefaultToolbar>
             {/* first 8 stay in the visible row; geo shapes overflow into the
@@ -258,7 +257,7 @@ function WeftToolbar() {
             <ArrowToolbarItem />
             <TextToolbarItem />
             <TldrawUiMenuToolItem toolId="device-text" />
-            {controller?.canImportImages && <AssetToolbarItem />}
+            <AssetToolbarItem />
             <LineToolbarItem />
             <RectangleToolbarItem />
             <EllipseToolbarItem />
@@ -1578,7 +1577,7 @@ export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootst
                     onMount={setEditor}
                     components={components}
                     overrides={uiOverrides}
-                    acceptedImageMimeTypes={notebook ? NO_VIDEO : ACCEPTED_IMAGE_MIME_TYPES}
+                    acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
                     acceptedVideoMimeTypes={NO_VIDEO}
                 >
                     {/* SDK layout slots unmount in focus mode. Notebook actions

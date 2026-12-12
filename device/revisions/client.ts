@@ -2,14 +2,15 @@
 // owns the credential and supplies authorization separately for each request.
 import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
-import { applyOps, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
+import { validPlacement } from '../../packages/sync-engine/src/image-publication'
+import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { decodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, History, Vault, parse_recovery_key, notebook_pages, revise_pages, independent_move, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -611,14 +612,14 @@ export class Notebook {
         const revision = this.editorTip()
         return {
             revision, ...await this.page(revision, page), authorUuid: bytesToUuidLE(bytes(this.editorId)),
-            commit: async (parent, ops) => {
-                const view = await this.savePage(parent, page, ops)
+            commit: async (parent, ops, photo) => {
+                const view = await this.savePage(parent, page, ops, photo)
                 return { ...view, overlay: view.overlay! }
             },
         }
     }
 
-    private async savePage(parent: string, page: string, edit: string | LocalOp[]) {
+    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array) {
         const { key, before, doc } = await this.nativePage(parent, page)
         const shapes = page + '/overlay'
         const prior = typeof edit === 'string' ? undefined : await this.read(parent, shapes)
@@ -631,13 +632,20 @@ export class Notebook {
         if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
         const authorUuid = bytesToUuidLE(bytes(this.editorId))
-        let next, overlay: OverlayDocument | undefined
+        let next, overlay: OverlayDocument | undefined, asset: string | undefined
         let imageMoves: ApplyResult['imageMoves']
         if (typeof edit === 'string') {
             editPageText(doc, doc, edit, authorUuid)
         } else {
             for (const op of edit) {
-                if (op.type === 'insert-image') throw Error('Image placement requires an asset')
+                if (op.type === 'insert-image') {
+                    if (edit.length !== 1 || !photo || !validPlacement(op) || !valid_image(op.filename, photo) ||
+                        (op.layer && !hasLayer(doc, op.layer)) ||
+                        doc.blocks.some(b => b.type === 'sceneImageInfo' && b.images.some(i => i.uuid === op.assetUuid))) {
+                        throw Error('Invalid image placement')
+                    }
+                    asset = page + '/' + op.filename
+                }
                 if (op.type === 'edit-root-text') for (const run of op.inserts ?? []) {
                     if (run.text !== undefined) checkText(run.text)
                 }
@@ -658,6 +666,7 @@ export class Notebook {
             const changes = new Changes()
             changes.put(key, before, after)
             if (next) changes.put(shapes, prior, next)
+            if (asset) changes.put(asset, undefined, photo)
             revision = await this.saveEdit(parent, changes)
         }
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }

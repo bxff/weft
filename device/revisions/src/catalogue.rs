@@ -3,6 +3,36 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const MAX_PAGES: usize = 4096;
+pub const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Image asset filenames: tight allow-list, no traversal.
+pub fn valid_asset_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "png" | "jpg" | "jpeg") {
+        return false;
+    }
+    !stem.is_empty()
+        && stem.len() <= 64
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn valid_image(file: &str, bytes: &[u8]) -> bool {
+    let image = if file.ends_with(".png") {
+        bytes.len() > 45
+            && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+            && bytes[16..20] != [0; 4]
+            && bytes[20..24] != [0; 4]
+            && bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82")
+    } else {
+        bytes.len() > 16 && bytes.starts_with(&[0xff, 0xd8, 0xff]) && bytes.ends_with(&[0xff, 0xd9])
+    };
+    valid_asset_filename(file) && bytes.len() as u64 <= MAX_ASSET_BYTES && image
+}
 
 pub fn uuid(value: &str) -> bool {
     value.len() == 36

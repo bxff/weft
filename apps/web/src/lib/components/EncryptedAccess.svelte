@@ -59,17 +59,19 @@
         if (!page) throw Error()
         const journal = await book.editorPage(page)
         if (!access.current()) return
+        let assetRevision = journal.revision
         displayed = journal.revision
         index = next
         pages = order
         const view: NotebookPage = {
             current: access.current,
-            asset: name => book.read(journal.revision, page + '/' + name),
+            asset: name => book.read(assetRevision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
             journal: {
                 ...journal,
-                async commit(parent, ops) {
-                    const saved = await journal.commit(parent, ops)
+                async commit(parent, ops, photo) {
+                    const saved = await journal.commit(parent, ops, photo)
+                    assetRevision = saved.revision
                     if (canvas === view && saved.revision !== parent) {
                         displayed = saved.revision
                         status = 'Saved in this browser.'

@@ -6,7 +6,7 @@
 
 import { decodePublicationBytes, encodePublicationBytes, newPublicationId, type BrowserPublication } from './browser-publication'
 import { assertNoOpaqueRootText, RmDocument, RootTextWireConflict, type CrdtId } from '@weft/rm-format'
-import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, layerRefToId, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
+import { NativeTextReferenceConflict, acceptedTextEdit, applyOps, hasLayer, captureTextReferences, mapRootTextReferences, nativeTextPlanBasis, publicationTextReferences, resolveAcceptedTextIds, type ApplyOptions, type ImageMoveOp, type LocalOp, type RootTextEdit } from './apply-ops'
 import { diffPage, snapshotKnownState } from './differ'
 import {
     applyInkDeltas,
@@ -223,7 +223,7 @@ type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
 export interface PageJournal extends PageView {
     authorUuid: string
-    commit(parent: string, ops: LocalOp[]): Promise<PageView & { imageMoves?: Map<ImageMoveOp, ItemRef> }>
+    commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & { imageMoves?: Map<ImageMoveOp, ItemRef> }>
 }
 
 export interface OfflineSessionOptions extends ApplyOptions {
@@ -596,12 +596,9 @@ export class OfflineSession {
                     await hold(key, record, true)
                     return false
                 }
-                if (image.layer) {
-                    const id = layerRefToId(this.baseDoc, image.layer)
-                    if (!id || !this.baseDoc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)) {
-                        await hold(key, record, true)
-                        return false
-                    }
+                if (image.layer && !hasLayer(this.baseDoc, image.layer)) {
+                    await hold(key, record, true)
+                    return false
                 }
                 const photo = await this.photoStorage.get(this.photoKey(key))
                 if (!ready()) return false
@@ -1298,6 +1295,26 @@ export class OfflineSession {
             ? scope : undefined
     }
 
+    // A photo and its placement commit together. Keep the bytes out of
+    // the ordinary operation queue, including when storage is full.
+    insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {
+        return this.writePending(async () => {
+            if (!this.journal || this.pendingOps.length) throw Error('Save pending edits before adding a photo')
+            await this.commitJournal([op], bytes)
+        })
+    }
+
+    private async commitJournal(ops: LocalOp[], photo?: Uint8Array) {
+        const view = await this.journal!.commit(this.baseRevision, ops, photo)
+        this.baseRevision = view.revision
+        this.baseDoc = view.doc
+        this.overlay = view.overlay
+        this.committedMoves = view.imageMoves
+        this.pendingOps = []
+        this.pendingVersion++
+        this.viewIncr = null
+    }
+
     /** Reconcile must not publish the in-memory queue until its local write
      *  commits. A failed write leaves the edits for an explicit save retry or
      *  a later apply, both of which persist the entire queue. */
@@ -1305,16 +1322,7 @@ export class OfflineSession {
         this.assertOrdinarySnapshotWritable()
         this.pendingLocallyCommitted = false
         if (this.journal) {
-            if (this.pendingOps.length) {
-                const view = await this.journal.commit(this.baseRevision, this.pendingOps)
-                this.baseRevision = view.revision
-                this.baseDoc = view.doc
-                this.overlay = view.overlay
-                this.committedMoves = view.imageMoves
-                this.pendingOps = []
-                this.pendingVersion++
-                this.viewIncr = null
-            }
+            if (this.pendingOps.length) await this.commitJournal(this.pendingOps)
         } else await this.persistPending()
         this.pendingLocallyCommitted = true
     }
@@ -1430,7 +1438,8 @@ export class OfflineSession {
         }
     }
 
-    private validateRootTextCreation(op: LocalOp): void {
+    private validateLocalOp(op: LocalOp): void {
+        if (this.journal && op.type === 'insert-image') throw Error('An image requires its file')
         if (op.type === 'edit-root-text' && op.create && !this.baseDoc.rootTextBlock) {
             assertNoOpaqueRootText(this.baseDoc)
         }
@@ -1453,7 +1462,7 @@ export class OfflineSession {
         try {
             await this.writePending(async () => {
                 this.assertOrdinarySnapshotWritable()
-                for (const op of captured) this.validateRootTextCreation(op)
+                for (const op of captured) this.validateLocalOp(op)
                 beforeEnqueue?.()
                 if (this.canStageExactLayer && captured.length && captured.every(op => op.type === 'create-layer')) {
                     const proof = this.currentExactCheckpoint()!
@@ -1584,7 +1593,7 @@ export class OfflineSession {
             const mayStageTyped = !!exactBasis && this.exactTypedSaveBasis === exactBasis
             try {
                 const result = plan((op) => {
-                    this.validateRootTextCreation(op)
+                    this.validateLocalOp(op)
                     if (op.type === 'edit-root-text' && !op.textIntentId &&
                         (this.currentScopedTextOwner() || this.publication?.scopedLayers ||
                             (this.ordinarySnapshotOffered && this.opts.ordinarySnapshotScope?.()))) {

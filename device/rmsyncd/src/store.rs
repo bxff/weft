@@ -179,20 +179,7 @@ impl FileStamp {
     }
 }
 
-/// Image asset filenames: tight allow-list, no traversal.
-pub fn valid_asset_filename(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    if !matches!(ext, "png" | "jpg" | "jpeg") {
-        return false;
-    }
-    !stem.is_empty()
-        && stem.len() <= 64
-        && stem
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
+pub use weft_revisions::catalogue::valid_asset_filename;
 
 /// A doc/page id that cannot escape its store directory (defense-in-depth
 /// behind the route guards: never let a traversable segment reach the fs).

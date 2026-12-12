@@ -23,7 +23,7 @@ const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
-pub(crate) const MAX_ASSET_BYTES: u64 = 20 * 1024 * 1024;
+pub(crate) use weft_revisions::catalogue::MAX_ASSET_BYTES;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

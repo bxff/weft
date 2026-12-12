@@ -49,6 +49,11 @@ export function layerRefToId(doc: RmDocument, ref: LayerRef): CrdtId | null {
     return null
 }
 
+export function hasLayer(doc: RmDocument, ref: LayerRef) {
+    const id = layerRefToId(doc, ref)
+    return !!id && doc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)
+}
+
 export function layerIdToRef(doc: RmDocument, id: CrdtId): LayerRef {
     if (id.part1 === 0) return { authorUuid: null, clock: id.part2 }
     const uuid = doc.authorTable().get(id.part1)

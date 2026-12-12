@@ -43,7 +43,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
 
 After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a profile for a second tablet. If the notebook is missing, the companion downloads the verified version, including its pages and images, before it appears in the library. This works for v2 notebooks in My files or an existing folder. If a copy already exists, the files must match exactly.
 
-Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. You can view existing images. Adding images and opening PDFs aren’t supported yet.
+Choose **Open notebook** to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. PDFs aren’t supported yet.
 
 **Sync changes** uploads saved edits and merges tablet changes in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If a browser closes after uploading, a tablet can finish merging edits to different pages. Combining two edits to the same page still needs the browser.
 
