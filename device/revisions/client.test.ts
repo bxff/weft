@@ -134,6 +134,7 @@ test('the companion captures offline undo and image replacements, then reconcile
     const root = mkdtempSync(join(tmpdir(), 'weft-offline-'))
     const live = join(root, 'tablet'), document = crypto.randomUUID(), page = crypto.randomUUID()
     const images = join(live, document, page), ink = images + '.rm'
+    const second = crypto.randomUUID(), received = join(live, document, second + '.rm')
     const config = join(root, 'cloud.json')
     const { key, library } = newNotebookKey('https://example.org')
     const dir = join(root, 'history-' + library)
@@ -154,7 +155,11 @@ test('the companion captures offline undo and image replacements, then reconcile
     try {
         mkdirSync(images, { recursive: true })
         writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
-        writeFileSync(join(live, document + '.content'), JSON.stringify({ pages: [page] }))
+        writeFileSync(join(live, document + '.content'), JSON.stringify({
+            fileType: 'notebook', formatVersion: 2,
+            cPages: { pages: [{ id: page, idx: { value: 'aa' } }, { id: second, idx: { value: 'bb' } }] },
+        }))
+        writeFileSync(received, blank)
         writeFileSync(ink, blank)
         const photo = join(images, 'photo.png')
         writeFileSync(photo, 'before')
@@ -230,7 +235,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             await child.exited
             await web.pull()
             expect(await web.read([...packets.keys()][1]!, page + '/ink')).toEqual(drawn)
-            const peer = await web.stage(library, web.head(library)!, edit('', 'browser'))
+            const browser = new Changes()
+            browser.put(second + '/ink', blank, drawn)
+            const peer = await web.stage(library, web.head(library)!, browser)
             await web.publish(peer)
             writeFileSync(photo, 'offline')
             child = start()
@@ -246,9 +253,28 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(files().at(-1)).toEndWith(combined)
             expect(web.mergeBase(web.head(draft)!)).toBe(web.head(draft)!)
             expect(await web.read(combined, page + '/photo.png')).toEqual(encode('offline'))
-            expect(await web.read(combined, 'page/text')).toEqual(encode('browser'))
+            expect(await web.read(combined, second + '/ink')).toEqual(drawn)
             expect(await web.read(peer, page + '/photo.png')).toEqual(encode('after'))
             expect(puts).toHaveLength(7)
+            child.kill()
+            await child.exited
+            expect(await Bun.file(received).bytes()).toEqual(blank)
+            writeFileSync(join(live, document + '.metadata'), JSON.stringify({ visibleName: 'Notes' }))
+            child = start()
+            await wait(() => puts.length >= 8)
+            await web.pull()
+            const installed = web.head(draft)!
+            expect(web.mergeBase(installed)).toBe(installed)
+            expect(await Bun.file(received).bytes()).toEqual(drawn)
+            expect(await Bun.file(ink).bytes()).toEqual(blank)
+            expect(await Bun.file(photo).text()).toBe('offline')
+            expect(await Bun.file(join(live, document + '.metadata')).json()).toEqual({ visibleName: 'Notes' })
+            child.kill()
+            await child.exited
+            child = start()
+            await Bun.sleep(500)
+            expect(files()).toHaveLength(9)
+            expect(puts).toHaveLength(8)
             expect(unexpected).toBe(false)
         } finally {
             web.close()

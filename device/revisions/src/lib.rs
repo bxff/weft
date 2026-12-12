@@ -157,5 +157,5 @@ mod tests {
 
 mod history;
 #[cfg(unix)]
-pub use history::disk::Journal;
+pub use history::disk::{Delivery, Journal};
 pub use history::{Action, Changes, History};

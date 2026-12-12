@@ -1,5 +1,6 @@
 //! A notebook's native files are local inputs. Only the sealed journal may
 //! cross the relay boundary, including while a tablet is catching up.
+mod delivery;
 mod relay;
 use crate::native_capture::{
     open_separate_capture_directory, regular_file, require_private, uuid, MAX_PAGE_BYTES,
@@ -274,7 +275,12 @@ impl Notebook {
 pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
     for mut book in notebooks {
         let mut events = state.events.subscribe();
-        let root = state.store.xochitl_dir.clone();
+        let state = state.clone();
+        #[cfg(target_os = "linux")]
+        let state = crate::server::AppState {
+            store: state.store.with_editor_page_locks(),
+            ..state
+        };
         let writer = book.relay.as_ref().map(|r| r.writer.clone());
         tokio::spawn(async move {
             let wake = Arc::new(tokio::sync::Notify::new());
@@ -282,10 +288,8 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
                 tokio::spawn(relay.run(book.journal.clone(), wake.clone()));
             }
             loop {
-                match tokio::task::block_in_place(|| book.capture(&root, writer.as_deref())) {
-                    Ok(true) => wake.notify_one(),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("Encrypted capture pending: {e}"),
+                if let Err(e) = book.update(&state, writer.as_deref(), &wake).await {
+                    eprintln!("Encrypted notebook pending: {e}");
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
             }

@@ -502,7 +502,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>).await
+        self.write_page_inner(doc, page, base_revision, bytes, None::<fn() -> std::io::Result<()>>, true).await
     }
 
     pub(crate) async fn write_pulled_page(
@@ -513,7 +513,16 @@ impl Store {
         bytes: &[u8],
         record_install: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<String, WriteError> {
-        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install)).await
+        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install), true).await
+    }
+
+    /// The encrypted writer certifies the page against its journal before
+    /// reloading it. Bumping metadata here would look like a new local edit.
+    pub(crate) async fn install_journal_page(
+        &self, doc: &str, page: &str, base_revision: &str, bytes: &[u8],
+        record_install: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<String, WriteError> {
+        self.write_page_inner(doc, page, base_revision, bytes, Some(record_install), false).await
     }
 
     async fn write_page_inner(
@@ -523,6 +532,7 @@ impl Store {
         base_revision: &str,
         bytes: &[u8],
         record_install: Option<impl FnOnce() -> std::io::Result<()>>,
+        refresh: bool,
     ) -> Result<String, WriteError> {
         if !safe_id(doc) || !safe_id(page) {
             return Err(WriteError::Io(std::io::Error::new(
@@ -578,7 +588,9 @@ impl Store {
         }
 
         let new_hash: [u8; 32] = Sha256::digest(bytes).into();
-        self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
+        if refresh {
+            self.finish_page_write(doc, page, old_hash.as_ref(), &new_hash).await;
+        }
         Ok(hex::encode(new_hash))
     }
 

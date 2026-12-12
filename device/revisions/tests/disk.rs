@@ -90,3 +90,55 @@ fn an_uncertain_install_never_replaces_a_packet_or_advances_the_head() {
     open().append(&id, &bytes).unwrap();
     assert_eq!(open().history().head(&branch), Some(id));
 }
+
+#[test]
+fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let live = "01".repeat(16);
+    let writer = "02".repeat(16);
+    let mut log = open();
+    let mut save = |branch: &str, parent: &str, action, value: Option<u8>| {
+        let mut changes = Changes::new();
+        if let Some(n) = value {
+            log.add_change(&mut changes, parent, "p/ink".into(), Some(vec![n]))
+                .unwrap();
+        }
+        let bytes = log
+            .history()
+            .prepare(branch.into(), parent.into(), action, String::new(), changes)
+            .unwrap();
+        let id = Vault::id(&bytes);
+        log.append(&id, &bytes).unwrap();
+        id
+    };
+    let root = save(&live, "new", Edit, Some(1));
+    let fork = save(&writer, &root, Fork, None);
+    let target = save(&live, &root, Edit, Some(2));
+    let delivery = log.delivery(&writer, false).unwrap().unwrap();
+    log.stage_delivery(&delivery).unwrap();
+    let mut changes = Changes::new();
+    log.add_change(&mut changes, &target, "p/ink".into(), Some(vec![3]))
+        .unwrap();
+    let newer = log
+        .history()
+        .prepare(live, target.clone(), Edit, String::new(), changes)
+        .unwrap();
+    log.append(&Vault::id(&newer), &newer).unwrap();
+    drop(log);
+    let mut log = open();
+    let resumed = log.delivery(&writer, true).unwrap().unwrap();
+    assert_eq!(resumed.parent, fork);
+    assert_eq!(resumed.source, target);
+    assert_eq!(resumed.keys, ["p/ink"]);
+    log.finish_delivery(resumed).unwrap();
+    drop(log);
+    let log = open();
+    assert!(log.delivery(&writer, true).unwrap().is_none());
+    let tip = log.history().head(&writer).unwrap();
+    assert_eq!(log.read(&tip, "p/ink").unwrap(), Some(vec![2]));
+    assert_eq!(
+        log.delivery(&writer, false).unwrap().unwrap().source,
+        Vault::id(&newer)
+    );
+}

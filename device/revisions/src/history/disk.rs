@@ -8,6 +8,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub struct Delivery {
+    pub parent: String,
+    pub source: String,
+    pub keys: Vec<String>,
+    sealed: Vec<u8>,
+}
+
 pub struct Journal {
     root: PathBuf,
     lock: File,
@@ -125,6 +132,78 @@ impl Journal {
         Ok(())
     }
 
+    /// An interrupted installation must finish before another capture can
+    /// claim those bytes as a new local edit.
+    pub fn delivery(&self, writer: &str, resume: bool) -> io::Result<Option<Delivery>> {
+        let h = &self.history;
+        let Some(parent) = h.head(writer) else {
+            return Ok(None);
+        };
+        let (source, sealed, files) = if resume {
+            let path = self.root.join(".pending-delivery");
+            if !path.try_exists()? {
+                return Ok(None);
+            }
+            let sealed = read_packet(&path)?;
+            let id = Vault::id(&sealed);
+            if h.contains(&id) {
+                self.clear_delivery()?;
+                return Ok(None);
+            }
+            let packet = decode(&h.vault, &id, &sealed).map_err(io::Error::other)?;
+            if packet.header.action != Action::Adopt || packet.header.branch != writer {
+                return Err(io::Error::other(INVALID));
+            }
+            let files = h.validate(&packet).map_err(io::Error::other)?;
+            (packet.header.source, sealed, files)
+        } else {
+            let source = h.head(&h.live).ok_or_else(|| io::Error::other(STALE))?;
+            let header = Header {
+                branch: writer.into(),
+                parent: parent.clone(),
+                source: source.clone(),
+                action: Action::Adopt,
+            };
+            let Ok(files) = h.adopt(&header) else {
+                return Ok(None);
+            };
+            if files.is_empty() {
+                return Ok(None);
+            }
+            let sealed = h
+                .prepare(
+                    writer.into(),
+                    parent.clone(),
+                    Action::Adopt,
+                    source.clone(),
+                    Changes::new(),
+                )
+                .map_err(io::Error::other)?;
+            (source, sealed, files)
+        };
+        Ok(Some(Delivery {
+            parent,
+            source,
+            keys: files.into_keys().collect(),
+            sealed,
+        }))
+    }
+
+    pub fn stage_delivery(&mut self, delivery: &Delivery) -> io::Result<()> {
+        self.persist(&self.root.join(".pending-delivery"), &delivery.sealed)
+    }
+
+    pub fn finish_delivery(&mut self, delivery: Delivery) -> io::Result<()> {
+        self.append(&Vault::id(&delivery.sealed), &delivery.sealed)?;
+        self.clear_delivery()
+    }
+
+    fn clear_delivery(&self) -> io::Result<()> {
+        self.check_root()?;
+        fs::remove_file(self.root.join(".pending-delivery"))?;
+        self.lock.sync_all()
+    }
+
     pub fn append(&mut self, id: &str, sealed: &[u8]) -> io::Result<()> {
         self.accept(id, sealed, true, None)
     }
@@ -137,6 +216,24 @@ impl Journal {
         parent: &str,
     ) -> io::Result<()> {
         self.accept(id, sealed, true, Some((branch, parent)))
+    }
+
+    fn persist(&mut self, path: &Path, sealed: &[u8]) -> io::Result<()> {
+        if self.uncertain {
+            return Err(io::Error::other("Reopen the local journal"));
+        }
+        self.check_root()?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".pending-")
+            .tempfile_in(&self.root)?;
+        staged.write_all(sealed)?;
+        staged.as_file().sync_all()?;
+        self.uncertain = true;
+        staged.persist_noclobber(path).map_err(|e| e.error)?;
+        self.lock.sync_all()?;
+        self.check_root()?;
+        self.uncertain = false;
+        Ok(())
     }
 
     fn accept(
@@ -160,19 +257,7 @@ impl Journal {
         let files = self.history.validate(&packet).map_err(io::Error::other)?;
         let slot = self.order.len();
         if write {
-            self.check_root()?;
-            let mut staged = tempfile::Builder::new()
-                .prefix(".pending-")
-                .tempfile_in(&self.root)?;
-            staged.write_all(sealed)?;
-            staged.as_file().sync_all()?;
-            self.uncertain = true;
-            staged
-                .persist_noclobber(self.path(slot, id))
-                .map_err(|e| e.error)?;
-            self.lock.sync_all()?;
-            self.check_root()?;
-            self.uncertain = false;
+            self.persist(&self.path(slot, id), sealed)?;
         }
         self.history.install(id, packet.header, files);
         self.slots.insert(id.into(), slot);
