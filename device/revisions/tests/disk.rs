@@ -134,7 +134,16 @@ fn interrupted_delivery_keeps_its_original_target_even_after_the_relay_advances(
     assert_eq!(resumed.parent, fork);
     assert_eq!(resumed.source, target);
     assert_eq!(resumed.keys, ["p/ink"]);
-    log.finish_delivery(resumed).unwrap();
+    assert!(!resumed.committed);
+    assert!(log
+        .finish_delivery(&resumed, || Err(std::io::Error::other("stop")))
+        .is_err());
+    drop(log);
+    let mut log = open();
+    let cleanup = log.delivery(&writer, true).unwrap().unwrap();
+    assert!(cleanup.committed);
+    assert_eq!(cleanup.source, target);
+    log.finish_delivery(&cleanup, || Ok(())).unwrap();
     drop(log);
     let log = open();
     assert!(log.delivery(&writer, true).unwrap().is_none());

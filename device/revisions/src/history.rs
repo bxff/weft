@@ -694,7 +694,7 @@ impl History {
 
     fn validate(&self, packet: &Packet, proposal: bool) -> Result<Files, &'static str> {
         let files = self.project(packet, proposal)?;
-        self.check_sources(&packet.header, &files)?;
+        self.check_sources(&packet.header, &files, proposal)?;
         Ok(files)
     }
 

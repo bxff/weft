@@ -92,7 +92,12 @@ pub fn source_files(
 impl History {
     // The index already authenticates every file's digest and length. Check
     // the combined fingerprint before advancing a head, even during replay.
-    pub(super) fn check_sources(&self, h: &Header, files: &Files) -> Result<(), &'static str> {
+    pub(super) fn check_sources(
+        &self,
+        h: &Header,
+        files: &Files,
+        proposal: bool,
+    ) -> Result<(), &'static str> {
         if h.action == Action::Part {
             return Ok(());
         }
@@ -105,6 +110,9 @@ impl History {
                     .get(k)
                     .map_or_else(|| self.version(&h.parent, k), |f| f.value)
             };
+            if proposal && value(key).is_none_or(|file| file.len == 0) {
+                return Err(INVALID);
+            }
             let name = format!("{key}.parts");
             let marker = value(&name);
             let count = marker.map_or(0, |v| v.len as usize).div_ceil(RECORD);
@@ -162,10 +170,31 @@ fn a_source_is_visible_only_as_a_complete_file() {
         log.history().head(&live).unwrap()
     };
     let mut log = open();
+    // Older SDKs could publish an empty source. It must not hide the
+    // valid revision that followed it when reopening the journal.
+    let mut changes = Changes::new();
+    changes.put("pdf".into(), None, Some(Vec::new())).unwrap();
+    let header = Header {
+        branch: live.clone(),
+        parent: ROOT.into(),
+        action: Action::Edit,
+        source: String::new(),
+    };
+    let packet = Packet { header, changes };
+    assert!(log.history().validate(&packet, true).is_err());
+    let sealed = log
+        .history()
+        .vault
+        .seal(Kind::Revision, &postcard::to_allocvec(&packet).unwrap())
+        .unwrap();
+    log.append(&Vault::id(&sealed), &sealed).unwrap();
     let bytes = vec![3; 3 * CHUNK + 7];
     let big = capture(&mut log, &bytes);
-    let broken = [Ok(("pdf.1".into(), vec![4; CHUNK]))];
-    assert!(log.capture(&live, broken, || Ok(())).is_err());
+    for (name, bytes) in [("pdf.1", vec![4; CHUNK]), ("pdf", Vec::new())] {
+        assert!(log
+            .capture(&live, [Ok((name.into(), bytes))], || Ok(()))
+            .is_err());
+    }
     assert_eq!(log.history().head(&live).as_ref(), Some(&big));
     let short = capture(&mut log, &bytes[..CHUNK]);
     assert_eq!(log.history().changed_keys(&short).unwrap(), ["pdf"]);

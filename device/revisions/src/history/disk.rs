@@ -11,6 +11,7 @@ use std::{
 };
 
 pub struct Delivery {
+    pub committed: bool,
     pub parent: String,
     pub source: String,
     pub keys: Vec<String>,
@@ -403,13 +404,19 @@ impl Journal {
             }
             let sealed = read_packet(&path)?;
             let id = Vault::id(&sealed);
-            if h.contains(&id) {
-                self.clear_delivery()?;
-                return Ok(None);
-            }
             let packet = decode(&h.vault, &id, &sealed).map_err(io::Error::other)?;
             if packet.header.action != Action::Adopt || packet.header.branch != writer {
                 return Err(io::Error::other(INVALID));
+            }
+            if let Some(receipt) = h.entries.get(&id) {
+                // The new writer head is durable. Only local cleanup remains.
+                return Ok(Some(Delivery {
+                    committed: true,
+                    parent: packet.header.parent,
+                    source: packet.header.source,
+                    keys: source::keys(&receipt.files),
+                    sealed,
+                }));
             }
             let files = h.validate(&packet, false).map_err(io::Error::other)?;
             (packet.header.source, sealed, files)
@@ -427,6 +434,7 @@ impl Journal {
             (source, sealed, files)
         };
         Ok(Some(Delivery {
+            committed: false,
             parent,
             source,
             keys: source::keys(&files),
@@ -438,12 +446,13 @@ impl Journal {
         self.persist(&self.root.join(".pending-delivery"), &delivery.sealed)
     }
 
-    pub fn finish_delivery(&mut self, delivery: Delivery) -> io::Result<()> {
+    pub fn finish_delivery(
+        &mut self,
+        delivery: &Delivery,
+        cleanup: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.append(&Vault::id(&delivery.sealed), &delivery.sealed)?;
-        self.clear_delivery()
-    }
-
-    fn clear_delivery(&self) -> io::Result<()> {
+        cleanup()?;
         self.check_root()?;
         fs::remove_file(self.root.join(".pending-delivery"))?;
         self.lock.sync_all()

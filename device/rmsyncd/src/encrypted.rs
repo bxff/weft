@@ -251,7 +251,7 @@ fn native_keys<'a>(
     Ok(native)
 }
 
-fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
+fn document_files(root: &Path, doc: &str) -> io::Result<Files> {
     let mut files = backing_files(root, doc)?;
     add(
         &mut files,
@@ -269,6 +269,14 @@ fn backing_files(root: &Path, doc: &str) -> io::Result<Files> {
             add(&mut files, ext.into(), path)?;
         }
     }
+    Ok(files)
+}
+
+fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
+    scan_pages(document_files(root, doc)?, root, doc)
+}
+
+fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
     let folder = root.join(doc);
     if restore::absent(&folder)? {
         return Ok(files);

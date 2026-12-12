@@ -16,6 +16,33 @@ pub(super) fn absent(path: &Path) -> io::Result<bool> {
     }
 }
 
+pub(super) fn clear_partial(folder: &Path, name: &str) -> io::Result<()> {
+    if !absent(&folder.join(name))? {
+        regular_file(&File::open(folder)?, name.as_ref(), MAX_SOURCE_BYTES)?;
+        fs::remove_file(folder.join(name))?;
+    }
+    Ok(())
+}
+
+pub(super) fn stage(
+    log: &Journal,
+    tip: &str,
+    key: &str,
+    folder: &Path,
+    name: &str,
+) -> io::Result<tempfile::NamedTempFile> {
+    let mut staged = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .prefix(name)
+        .rand_bytes(0)
+        .tempfile_in(folder)?;
+    if !log.copy_file(tip, key, staged.as_file_mut())? {
+        return Err(invalid());
+    }
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
 fn owned(folder: &Path, marker: &str, pin: &str) -> io::Result<()> {
     if !folder.symlink_metadata()?.is_dir() {
         return Err(invalid());
@@ -111,10 +138,7 @@ impl Notebook {
         // Reuse the enrollment's single staging name. An interrupted source
         // must not consume space for a second, complete copy on retry.
         let partial = format!("{marker}.part");
-        if !absent(&folder.join(&partial))? {
-            regular_file(&File::open(&folder)?, partial.as_ref(), MAX_SOURCE_BYTES)?;
-            fs::remove_file(folder.join(&partial))?;
-        }
+        clear_partial(&folder, &partial)?;
         for (&key, path) in &targets {
             let dir = path.parent().ok_or_else(invalid)?;
             if absent(dir)? {
@@ -124,15 +148,7 @@ impl Notebook {
                 return Err(invalid());
             }
             if absent(path)? {
-                let mut staged = tempfile::Builder::new()
-                    .permissions(fs::Permissions::from_mode(0o666))
-                    .prefix(&partial)
-                    .rand_bytes(0)
-                    .tempfile_in(&folder)?;
-                if !log.copy_file(pin, key, staged.as_file_mut())? {
-                    return Err(invalid());
-                }
-                staged.as_file().sync_all()?;
+                let staged = stage(&log, pin, key, &folder, &partial)?;
                 if !absent(&meta)? {
                     return Err(invalid());
                 }
@@ -148,7 +164,8 @@ impl Notebook {
         // last, after checking the entire tree, including a resumed install.
         store.publish_document_metadata(doc, parent, &metadata, 0o666, || {
             owned(&folder, &marker, pin)?;
-            let files = backing_files(root, doc)?;
+            let inventory = || scan_pages(backing_files(root, doc)?, root, doc);
+            let files = inventory()?;
             if files.len() != targets.len() {
                 return Err(invalid());
             }
@@ -159,7 +176,7 @@ impl Notebook {
                 }
                 verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
             }
-            if files != backing_files(root, doc)? {
+            if files != inventory()? {
                 return Err(invalid());
             }
             Ok(())

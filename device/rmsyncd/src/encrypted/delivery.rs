@@ -1,10 +1,15 @@
 use super::*;
 use crate::{
-    native_capture::{directory, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES},
+    native_capture::{
+        directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
+    },
     server::AppState,
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
-use weft_revisions::catalogue::{check_catalogue, metadata_parent, valid_image, PageChanges};
+use sha2::{Digest, Sha256};
+use weft_revisions::catalogue::{
+    check_catalogue, document_order, metadata_parent, valid_image, PageChanges,
+};
 use weft_revisions::{ink::framed, Delivery};
 
 pub(super) enum Target<'a> {
@@ -13,6 +18,7 @@ pub(super) enum Target<'a> {
     Ink(&'a str),
     Metadata(String),
     Catalogue,
+    Source,
 }
 
 pub(super) fn native_file<'a>(
@@ -47,7 +53,7 @@ impl Change<'_> {
     fn page(&self) -> Option<&str> {
         match self.target_file {
             Target::Ink(page) | Target::Asset(page, _) | Target::RetireAsset(page, _) => Some(page),
-            Target::Metadata(_) | Target::Catalogue => None,
+            Target::Metadata(_) | Target::Catalogue | Target::Source => None,
         }
     }
 
@@ -60,28 +66,26 @@ impl Change<'_> {
         Ok(())
     }
 
-    fn current(path: &Path) -> io::Result<Option<String>> {
+    fn current(path: &Path, limit: u64) -> io::Result<Option<String>> {
         let parent = path.parent().ok_or_else(invalid)?;
         match parent.symlink_metadata() {
             Ok(m) if m.is_dir() => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             _ => return Err(invalid()),
         }
-        let file = match regular_file(
-            &File::open(parent)?,
-            path.file_name().unwrap(),
-            MAX_PAGE_BYTES,
-        ) {
+        let file = match regular_file(&File::open(parent)?, path.file_name().unwrap(), limit) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        hash_payload(&file, MAX_PAGE_BYTES, true, None).map(Some)
+        hash_payload(&file, limit, true, None).map(Some)
     }
 
     fn check_scene(&self, store: &Store, doc: &str) -> io::Result<()> {
         if let Target::RetireAsset(page, _) = self.target_file {
-            if Self::current(&store.page_path(doc, page))?.as_ref() != Some(&self.target) {
+            if Self::current(&store.page_path(doc, page), MAX_PAGE_BYTES)?.as_ref()
+                != Some(&self.target)
+            {
                 return Err(invalid());
             }
         }
@@ -119,8 +123,65 @@ impl Change<'_> {
         dir.sync_all()
     }
 
+    fn source_slot(&self, tip: &str) -> String {
+        format!(".weft-{tip}-{}", self.key)
+    }
+
+    fn install_source(
+        &self,
+        book: &Notebook,
+        tip: &str,
+        resume: bool,
+        verify: impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let root = self.path.parent().ok_or_else(invalid)?;
+        let slot = self.source_slot(tip);
+        let partial = format!("{slot}.part");
+        if resume {
+            restore::clear_partial(root, &partial)?;
+        }
+        let ready = root.join(&slot);
+        if restore::absent(&ready)? {
+            let staged =
+                restore::stage(&book.journal.lock().unwrap(), tip, self.key, root, &partial)?;
+            staged.persist_noclobber(&ready).map_err(|e| e.error)?;
+            sync_directory(root)?;
+        }
+        if Self::current(&ready, MAX_SOURCE_BYTES)?.as_ref() != Some(&self.target) {
+            return Err(invalid());
+        }
+        let dir = File::open(root)?;
+        let name = self.path.file_name().ok_or_else(invalid)?;
+        verify()?;
+        if self.prior.is_none() {
+            rename_new(&dir, slot.as_ref(), name)?;
+        } else {
+            // Keep the displaced file until its bytes match the captured
+            // predecessor. A late edit must survive even if it won the rename.
+            exchange_entries(&dir, slot.as_ref(), name)?;
+        }
+        dir.sync_all()
+    }
+
+    fn verify_source(&self, tip: &str) -> io::Result<Option<PathBuf>> {
+        let root = self.path.parent().ok_or_else(invalid)?;
+        let slot = self.source_slot(tip);
+        if let Some(displaced) = Self::current(&root.join(&slot), MAX_SOURCE_BYTES)? {
+            if Some(displaced) != self.prior {
+                return Err(invalid());
+            }
+            return Ok(Some(root.join(slot)));
+        }
+        Ok(None)
+    }
+
     fn installed(&self) -> io::Result<bool> {
-        let value = Self::current(&self.path)?;
+        let limit = if matches!(self.target_file, Target::Source) {
+            MAX_SOURCE_BYTES
+        } else {
+            MAX_PAGE_BYTES
+        };
+        let value = Self::current(&self.path, limit)?;
         let expected = if let Target::RetireAsset(_, staged) = &self.target_file {
             if !restore::absent(staged)? {
                 return if value.is_none() {
@@ -177,6 +238,9 @@ impl Notebook {
         let store = &state.store;
         let doc = &self.document;
         let (changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        if delivery.committed {
+            return self.finish(&delivery, &changes);
+        }
         let check = || self.check(store, &changes, &delivery, &pages);
         if changes.is_empty() {
             if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
@@ -186,7 +250,7 @@ impl Notebook {
             if !resume {
                 log.stage_delivery(&delivery)?;
             }
-            return log.finish_delivery(delivery);
+            return log.finish_delivery(&delivery, || Ok(()));
         }
         let mut guards = Vec::new();
         for page in changes
@@ -197,13 +261,15 @@ impl Notebook {
         {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
         }
-        tokio::task::block_in_place(|| -> io::Result<()> {
+        let catalogue = tokio::task::block_in_place(|| -> io::Result<Files> {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
-            let catalogue = check()?;
-            let content = store.xochitl_dir.join(format!("{doc}.content"));
+            let mut catalogue = check()?;
             // A fresh blank notebook can have a catalogue but no page directory.
-            if !pages.added.is_empty() {
+            if changes
+                .iter()
+                .any(|c| matches!(c.target_file, Target::Ink(_)) && c.prior.is_none())
+            {
                 let folder = store.xochitl_dir.join(doc);
                 if restore::absent(&folder)? {
                     fs::create_dir(folder)?;
@@ -211,6 +277,14 @@ impl Notebook {
                 sync_directory(&store.xochitl_dir)?;
             }
             for change in &changes {
+                if !resume && matches!(change.target_file, Target::Source) {
+                    let slot = change.source_slot(&delivery.source);
+                    if !restore::absent(&store.xochitl_dir.join(&slot))?
+                        || !restore::absent(&store.xochitl_dir.join(format!("{slot}.part")))?
+                    {
+                        return Err(invalid());
+                    }
+                }
                 if let Target::RetireAsset(_, staged) = &change.target_file {
                     // Once the image moved, the new scene was already on
                     // disk. Even a return to the original bytes is a later edit.
@@ -255,10 +329,7 @@ impl Notebook {
                         lock.verify()?;
                     }
                     c.check_destination(store, doc)?;
-                    if FileStamp::from_metadata(&content.symlink_metadata()?).as_ref()
-                        != Some(&catalogue)
-                        || c.installed()?
-                    {
+                    if document_files(&store.xochitl_dir, doc)? != catalogue || c.installed()? {
                         return Err(invalid());
                     }
                     Ok(())
@@ -266,6 +337,14 @@ impl Notebook {
                 if let Target::RetireAsset(page, staged) = &c.target_file {
                     verify()?;
                     c.retire(store, doc, page, staged, resume)?;
+                    continue;
+                }
+                if matches!(c.target_file, Target::Source) {
+                    c.install_source(self, &delivery.source, resume, verify)?;
+                    add(&mut catalogue, c.key.into(), c.path.clone())?;
+                    if !c.installed()? {
+                        return Err(invalid());
+                    }
                     continue;
                 }
                 let bytes = self
@@ -280,9 +359,12 @@ impl Notebook {
                     store.write_asset_if(doc, page, file, &bytes, true, || verify().is_ok())?;
                 } else {
                     atomic_write_checked(&c.path, &bytes, true, |_| verify())?;
+                    if matches!(c.target_file, Target::Catalogue | Target::Metadata(_)) {
+                        add(&mut catalogue, c.key.into(), c.path.clone())?;
+                    }
                 }
             }
-            Ok(())
+            Ok(catalogue)
         })?;
         drop(guards);
         let mut paths = Vec::new();
@@ -293,7 +375,10 @@ impl Notebook {
                     .await
                     .map_err(|_| invalid())?,
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
-                Target::RetireAsset(..) | Target::Metadata(_) | Target::Catalogue => (),
+                Target::RetireAsset(..)
+                | Target::Metadata(_)
+                | Target::Catalogue
+                | Target::Source => (),
             }
             paths.push(
                 c.path
@@ -303,19 +388,40 @@ impl Notebook {
                     .into_owned(),
             );
         }
+        if document_files(&store.xochitl_dir, doc)? != catalogue {
+            return Err(invalid());
+        }
         if let Some(bus) = &state.dbus {
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::other("Editor reload pending"));
             }
         }
-        check()?;
+        if check()? != catalogue {
+            return Err(invalid());
+        }
         for c in &changes {
             c.check_scene(store, doc)?;
             if !c.installed()? {
                 return Err(invalid());
             }
         }
-        self.journal.lock().unwrap().finish_delivery(delivery)
+        self.finish(&delivery, &changes)
+    }
+
+    fn finish(&self, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
+        let mut displaced = Vec::new();
+        for c in changes {
+            if matches!(c.target_file, Target::Source) {
+                displaced.extend(c.verify_source(&delivery.source)?);
+            }
+        }
+        self.journal.lock().unwrap().finish_delivery(delivery, || {
+            for file in displaced {
+                fs::remove_file(&file)?;
+                sync_directory(file.parent().ok_or_else(invalid)?)?;
+            }
+            Ok(())
+        })
     }
 
     fn check(
@@ -324,9 +430,44 @@ impl Notebook {
         changes: &[Change],
         delivery: &Delivery,
         pages: &PageChanges,
-    ) -> io::Result<FileStamp> {
+    ) -> io::Result<Files> {
         let mut files = inventory(&store.xochitl_dir, &self.document)?;
-        let order = store.notebook_order(&self.document).ok_or_else(invalid)?;
+        let (path, stamp) = files.get("content").ok_or_else(invalid)?;
+        let bytes = read_stamped(path, stamp)?;
+        let content: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let order = document_order(&content).ok_or_else(invalid)?;
+        let source = content["fileType"].as_str().ok_or_else(invalid)?;
+        // A pending receipt can outlive the process. A matching page ID
+        // alone doesn't prove the annotation belongs on this background.
+        if !delivery.keys.iter().any(|k| k == "content")
+            && self
+                .stamps
+                .get("content")
+                .is_none_or(|(_, saved)| saved != stamp)
+        {
+            let log = self.journal.lock().unwrap();
+            if !log.verify_entry(&delivery.parent, "content", &bytes)? {
+                return Err(invalid());
+            }
+        }
+        if matches!(source, "pdf" | "epub") {
+            let log = self.journal.lock().unwrap();
+            let expected = log.keys(&delivery.parent);
+            for key in ["pdf", "epub"] {
+                if changes.iter().any(|c| c.key == key) {
+                    continue; // The swap checks its own before and after.
+                }
+                let current = files.get(key);
+                if (source == key && current.is_none())
+                    || current.is_some() != expected.contains(key)
+                {
+                    return Err(invalid());
+                }
+                if let Some((path, stamp)) = current.filter(|_| current != self.stamps.get(key)) {
+                    verify_capture(&log, &delivery.parent, capture_file(key, path, stamp)?)?;
+                }
+            }
+        }
         // A pen save after capture must not disappear behind a tombstone.
         // Changed files in this delivery have their own before/after checks.
         if !pages.retired.is_empty() || !pages.added.is_empty() {
@@ -356,18 +497,30 @@ impl Notebook {
         }
         for c in changes {
             c.check_destination(store, &self.document)?;
+            if matches!(c.target_file, Target::Source)
+                && !(source == c.key || source == "epub" && c.key == "pdf")
+            {
+                return Err(invalid());
+            }
             if let Some(page) = c.page() {
                 if pages.added.contains(page) {
                     continue;
                 }
+                // A first annotation creates the native page. Its catalogue
+                // entry and background already exist.
+                let first = source != "notebook"
+                    && changes.iter().any(|v| {
+                        matches!(v.target_file, Target::Ink(id) if id == page) && v.prior.is_none()
+                    });
                 if !(order.iter().any(|p| p == page) || pages.retired.contains(page))
-                    || !files.contains_key(&format!("{page}/ink"))
+                    || !first && !files.contains_key(&format!("{page}/ink"))
                 {
                     return Err(invalid());
                 }
             }
         }
-        Ok(files.remove("content").ok_or_else(invalid)?.1)
+        files.retain(|key, _| !key.contains('/'));
+        Ok(files)
     }
 
     fn prepare<'a>(
@@ -384,7 +537,26 @@ impl Notebook {
             delivery.keys.iter().map(String::as_str),
         )? {
             if matches!(key, "pdf" | "epub") {
-                return Err(invalid());
+                let digest = |tip: &str| -> io::Result<_> {
+                    let mut hash = Sha256::new();
+                    Ok(log
+                        .copy_file(tip, key, &mut hash)?
+                        .then(|| hex::encode(hash.finalize())))
+                };
+                let prior = digest(&delivery.parent)?;
+                let target = digest(&delivery.source)?
+                    .filter(|h| h != &sha256_hex(&[]))
+                    .ok_or_else(invalid)?;
+                if prior.as_ref() != Some(&target) {
+                    changes.push(Change {
+                        key,
+                        target_file: Target::Source,
+                        path: store.xochitl_dir.join(format!("{}.{key}", self.document)),
+                        prior,
+                        target,
+                    });
+                }
+                continue;
             }
             let mut previous = log.read(&delivery.parent, key)?;
             let prior = previous.as_deref().map(sha256_hex);
@@ -450,7 +622,7 @@ impl Notebook {
             });
         }
         changes.sort_by_key(|c| match c.target_file {
-            Target::Asset(..) => 0,
+            Target::Asset(..) | Target::Source => 0,
             Target::Ink(_) => 1,
             Target::RetireAsset(..) => 2,
             Target::Metadata(_) => 3,
@@ -464,7 +636,7 @@ impl Notebook {
                 _ => None,
             })
             .collect();
-        if pages.added != added {
+        if !pages.added.is_subset(&added) {
             return Err(invalid());
         }
         Ok((changes, pages))
