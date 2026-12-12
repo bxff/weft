@@ -203,17 +203,6 @@ struct Packet {
     changes: Changes,
 }
 
-impl Packet {
-    // A merge must take its catalogue from one of the checked inputs.
-    // An intentional reorder or removal belongs in its own edit.
-    fn check_proposal(&self) -> Result<(), &'static str> {
-        if self.header.action == Action::Merge && self.changes.index("content").is_ok() {
-            return Err("A merge cannot replace the catalogue");
-        }
-        Ok(())
-    }
-}
-
 struct File {
     value: Option<Fingerprint>,
     from_source: bool,
@@ -242,8 +231,7 @@ pub struct History {
 
 impl History {
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
-        packet.check_proposal()?;
-        self.validate(&packet)?;
+        self.validate(&packet, true)?;
         let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
         if plain.len() > LIMIT - 1 - NONCE - TAG {
             return Err("Revision too large");
@@ -361,6 +349,7 @@ impl History {
         parent: &str,
         source: &str,
         files: &mut Files,
+        proposal: bool,
     ) -> Result<Vec<String>, &'static str> {
         let base = self.merge_base(source)?;
         if base == source {
@@ -372,9 +361,6 @@ impl History {
             for key in entry.files.keys() {
                 groups.entry(page(key)).or_insert_with(BTreeSet::new);
             }
-        }
-        if files.keys().any(|k| !groups.contains_key(page(k))) {
-            return Err(INVALID);
         }
         let mut overlaps = Vec::new();
         let mut excluded = BTreeSet::new();
@@ -398,8 +384,22 @@ impl History {
                 }
             }
         }
+        // Old receipts replay exactly. New resolutions can only name
+        // files the draft changed, even within a single page.
+        let check = proposal && !files.is_empty();
+        if check && files.contains_key("content") {
+            return Err("A merge cannot replace the catalogue");
+        }
+        for key in files.keys() {
+            let group = groups.get(page(key)).ok_or(INVALID)?;
+            if check && !group.contains(key) {
+                return Err(INVALID);
+            }
+        }
+        let replica = check && self.is_replica(&self.entries[source].header.branch);
         for (group, keys) in groups {
-            let mut resolved = files.keys().any(|k| page(k) == group);
+            let explicit = files.keys().any(|k| page(k) == group);
+            let mut resolved = explicit;
             let ink_only = !group.is_empty() && !excluded.contains(group);
             let (mut edited, mut drafted, mut different) = (false, false, false);
             for key in keys {
@@ -409,14 +409,25 @@ impl History {
                 edited |= prior != local;
                 drafted |= prior != incoming;
                 different |= local != incoming;
-                if prior == incoming || incoming == local || files.contains_key(key) {
+                let native = ink_only && prior.is_some() && local.is_some() && incoming.is_some();
+                let diverged = prior != incoming && incoming != local;
+                if let Some(result) = files.get(key) {
+                    if check && !diverged {
+                        return Err(INVALID);
+                    }
+                    if replica && (!native || prior == local || result.value.is_none()) {
+                        return Err(INVALID);
+                    }
+                    continue;
+                }
+                if !diverged {
                     continue;
                 }
                 if restored.contains(group) {
                     return Err("Draft predates a page restore");
                 }
                 if prior != local {
-                    if !ink_only || prior.is_none() || incoming.is_none() || local.is_none() {
+                    if !native {
                         return Err("Overlapping edits");
                     }
                     overlaps.push(key.clone());
@@ -431,7 +442,7 @@ impl History {
                     },
                 );
             }
-            if resolved && !drafted {
+            if resolved && !drafted || check && explicit && !edited && !restored.contains(group) {
                 return Err(INVALID);
             }
             if drafted && different && !resolved && (edited || restored.contains(group)) {
@@ -465,7 +476,11 @@ impl History {
         files
     }
 
-    fn validate(&self, Packet { header: h, changes }: &Packet) -> Result<Files, &'static str> {
+    fn validate(
+        &self,
+        Packet { header: h, changes }: &Packet,
+        proposal: bool,
+    ) -> Result<Files, &'static str> {
         if h.branch.len() != 32
             || !h
                 .branch
@@ -546,7 +561,9 @@ impl History {
             );
         }
         if h.action == Action::Merge
-            && !self.integrate(&h.parent, &h.source, &mut files)?.is_empty()
+            && !self
+                .integrate(&h.parent, &h.source, &mut files, proposal)?
+                .is_empty()
         {
             return Err("Overlapping edits");
         }
@@ -690,7 +707,7 @@ impl History {
         if self.heads.get(&self.live).map(String::as_str) != Some(parent) {
             return Err(STALE);
         }
-        self.integrate(parent, source, &mut Files::new())
+        self.integrate(parent, source, &mut Files::new(), true)
     }
 
     pub fn prepare(
@@ -725,7 +742,7 @@ impl History {
         let h = &packet.header;
         let mut route = vec![h.branch.clone(), h.parent.clone()];
         if h.action == Action::Merge && !self.contains(id) {
-            packet.check_proposal()?;
+            self.validate(&packet, true)?;
             route.push(packet.header.source);
         }
         Ok(route)
@@ -745,7 +762,7 @@ impl History {
         if self.entries.contains_key(id) {
             return Ok(());
         }
-        let files = self.validate(&packet)?;
+        let files = self.validate(&packet, false)?;
         self.install(id, packet.header, files);
         Ok(())
     }

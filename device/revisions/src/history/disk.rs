@@ -193,8 +193,9 @@ impl Journal {
         let packet = decode(&self.history.vault, id, sealed).map_err(io::Error::other)?;
         let h = &packet.header;
         if !self.history.contains(id) {
-            packet.check_proposal().map_err(io::Error::other)?;
-            self.history.validate(&packet).map_err(io::Error::other)?;
+            self.history
+                .validate(&packet, true)
+                .map_err(io::Error::other)?;
             if h.action == Action::Merge {
                 self.check_pages(&h.parent, &h.source)?;
             }
@@ -247,7 +248,7 @@ impl Journal {
             if packet.header.action != Action::Adopt || packet.header.branch != writer {
                 return Err(io::Error::other(INVALID));
             }
-            let files = h.validate(&packet).map_err(io::Error::other)?;
+            let files = h.validate(&packet, false).map_err(io::Error::other)?;
             (packet.header.source, sealed, files)
         } else {
             let Some((header, files)) = h.adoption(writer) else {
@@ -335,7 +336,10 @@ impl Journal {
             self.packet(id)?;
             return Ok(());
         }
-        let files = self.history.validate(&packet).map_err(io::Error::other)?;
+        let files = self
+            .history
+            .validate(&packet, false)
+            .map_err(io::Error::other)?;
         let slot = self.order.len();
         if write {
             self.persist(&self.path(slot, id), sealed)?;
@@ -356,6 +360,26 @@ fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(all(test, feature = "relay"))]
+fn save(
+    log: &mut Journal,
+    branch: &str,
+    parent: &str,
+    action: Action,
+    (file, bytes): (&str, &[u8]),
+) -> String {
+    let mut changes = Changes::new();
+    log.add_change(&mut changes, parent, file.into(), Some(bytes.to_vec()))
+        .unwrap();
+    let packet = log
+        .history
+        .prepare(branch.into(), parent.into(), action, String::new(), changes)
+        .unwrap();
+    let id = Vault::id(&packet);
+    log.append(&id, &packet).unwrap();
+    id
+}
+
+#[cfg(all(test, feature = "relay"))]
 #[test]
 fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
     let page = "01234567-89ab-cdef-0123-456789abcdef";
@@ -365,19 +389,13 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         let dir = tempfile::tempdir().unwrap();
         let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
         let live = "01".repeat(16);
-        let mut save = |branch: &str, parent: &str, action, (file, bytes): (&str, &[u8])| {
-            let mut changes = Changes::new();
-            log.add_change(&mut changes, parent, file.into(), Some(bytes.to_vec()))
-                .unwrap();
-            let packet = log
-                .history
-                .prepare(branch.into(), parent.into(), action, String::new(), changes)
-                .unwrap();
-            let id = Vault::id(&packet);
-            log.append(&id, &packet).unwrap();
-            id
-        };
-        let root = save(&live, ROOT, Action::Edit, ("content", old.as_bytes()));
+        let root = save(
+            &mut log,
+            &live,
+            ROOT,
+            Action::Edit,
+            ("content", old.as_bytes()),
+        );
         let ink = format!("{page}/ink");
         let mut edits = [
             ("content", new.as_bytes()),
@@ -386,8 +404,8 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         if !retirement_first {
             edits.reverse();
         }
-        let source = save(&"02".repeat(16), &root, Action::Fork, edits[1]);
-        let parent = save(&live, &root, Action::Edit, edits[0]);
+        let source = save(&mut log, &"02".repeat(16), &root, Action::Fork, edits[1]);
+        let parent = save(&mut log, &live, &root, Action::Edit, edits[0]);
         let packet = log
             .history
             .prepare(
@@ -409,4 +427,44 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         assert!(log.submission(&Vault::id(&packet), &packet).is_ok());
         assert!(log.check_pages(&parent, &source).is_err());
     }
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn old_merge_receipts_remain_readable_but_cannot_be_submitted_as_new_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let live = "01".repeat(16);
+    let parent = save(&mut log, &live, ROOT, Action::Edit, ("p/ink", &[1]));
+    let source = save(
+        &mut log,
+        &"02".repeat(16),
+        &parent,
+        Action::Replica,
+        ("p/ink", &[2]),
+    );
+    let mut changes = Changes::new();
+    changes
+        .put("p/ink".into(), Some(vec![1]), Some(vec![3]))
+        .unwrap();
+    let packet = Packet {
+        header: Header {
+            branch: live,
+            parent,
+            source,
+            action: Action::Merge,
+        },
+        changes,
+    };
+    let bytes = log
+        .history
+        .vault
+        .seal(Kind::Revision, &postcard::to_allocvec(&packet).unwrap())
+        .unwrap();
+    let id = Vault::id(&bytes);
+    assert!(log.history.routing(&id, &bytes).is_err());
+    assert!(log.submission(&id, &bytes).is_err());
+    log.append(&id, &bytes).unwrap();
+    assert_eq!(log.read(&id, "p/ink").unwrap(), Some(vec![3]));
+    assert!(log.submission(&id, &bytes).is_ok());
 }

@@ -247,6 +247,14 @@ fn integrating_a_draft_reuses_its_original_files_and_respects_later_restores() {
     );
     assert_eq!(log.head(&live).as_ref(), Some(&back));
     assert_eq!(log.head(&draft).as_ref(), Some(&late));
+    for (key, prior) in [("p/photo", Some(vec![2])), ("p/hidden", None)] {
+        let mut unrelated = Changes::new();
+        unrelated
+            .put("p/overlay".into(), None, Some(vec![10]))
+            .unwrap();
+        unrelated.put(key.into(), prior, Some(vec![9])).unwrap();
+        assert!(save(&mut log, &live, &back, Merge, &late, unrelated).is_err());
+    }
     let mut explicit = Changes::new();
     explicit
         .put("p/overlay".into(), None, Some(vec![10]))
