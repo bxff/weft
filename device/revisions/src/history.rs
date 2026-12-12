@@ -903,11 +903,12 @@ impl History {
         source: String,
         changes: Changes,
     ) -> Result<Vec<u8>, &'static str> {
-        // A fork already frozen on a peer may arrive after the live branch advanced.
+        // A replica's first stroke can finish after a pull. validate() still
+        // requires its parent to be an authenticated live revision.
         let live = self.tip(&self.live);
         if action == Action::Part
             || action == Action::Edit && !source.is_empty()
-            || matches!(action, Action::Fork | Action::Replica) && live != Some(&parent)
+            || action == Action::Fork && live != Some(&parent)
             || action == Action::Adopt && live != Some(&source)
         {
             return Err(STALE);

@@ -120,6 +120,8 @@ export class Notebook {
     private installing = false
     private closed = false
     private pulls = Promise.resolve()
+    private writes = Promise.resolve()
+    private displayed?: string
     private signal?: AbortSignal
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
@@ -274,7 +276,7 @@ export class Notebook {
     editorTip(live = this.library) {
         const head = this.head(live)
         if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
-        return this.head(this.editorId) ?? head
+        return this.head(this.editorId) ?? this.displayed ?? head
     }
 
     // A restore must see any edit saved by another tab before it sends.
@@ -287,19 +289,66 @@ export class Notebook {
         try { return await work() } finally { busyEditors.delete(this.store) }
     }
 
-    saveEdit(parent: string, changes: Changes) {
+    // Network I/O stays outside this queue. A save and a received revision
+    // must advance the in-memory index and the durable cursor in the same order.
+    private write<T>(work: () => Promise<T>) {
+        const next = this.writes.then(work)
+        this.writes = next.then(() => {}, () => {})
+        return next
+    }
+
+    private edit<T>(work: () => Promise<T>) {
+        return this.withEditor(() => this.write(work))
+    }
+
+    private requireParent(parent: string, fromCanvas = false) {
+        const expected = fromCanvas ? this.editorTip() : this.head(this.editorId) ?? this.head(this.library)
+        if (!parent || parent !== expected) throw Error('Page changed. Reopen it before editing.')
+    }
+
+    private recordEdit(parent: string, changes: Changes) {
         const writer = this.editorId
-        return this.withEditor(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, ''))
+        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Replica, '')
+    }
+
+    saveEdit(parent: string, changes: Changes) {
+        return this.edit(() => {
+            this.requireParent(parent)
+            return this.recordEdit(parent, changes)
+        })
+    }
+
+    async exchangeEditor(live = this.library) {
+        await this.flushDraft(this.editorId)
+        return this.sync(live)
+    }
+
+    editorUpdate() {
+        if (this.head(this.editorId)) return this.index.adoption_target(this.editorId)
+        const live = this.head(this.library)
+        return this.displayed && this.displayed !== live ? live : undefined
+    }
+
+    // Called when the canvas is idle. The editor may have saved again since
+    // the exchange finished, in which case the old proposal is obsolete.
+    adoptEditor(parent: string, target: string) {
+        return this.edit(async () => {
+            if (!target || parent !== this.editorTip() || target !== this.editorUpdate()) throw Error('Page changed')
+            if (!this.head(this.editorId)) {
+                await this.checkEditor()
+                this.displayed = target
+                return target
+            }
+            return this.append(this.editorId, parent, new Changes(), Action.Adopt, target)
+        })
     }
 
     async syncEditor(live = this.library) {
-        const writer = this.editorId
-        await this.flushDraft(writer)
-        const held = await this.sync(live)
-        const target = this.index.adoption_target(writer)
+        const held = await this.exchangeEditor(live)
+        const target = this.editorUpdate()
         if (target) {
-            await this.stageAdoption(writer, this.head(writer)!, target)
-            await this.flushDraft(writer)
+            await this.adoptEditor(this.editorTip(), target)
+            await this.flushDraft(this.editorId)
         }
         return held
     }
@@ -308,7 +357,7 @@ export class Notebook {
         if (writer === this.editorId || (!this.tips.has(writer) && (await this.savedEditor())?.writer === writer)) {
             throw Error('Reserved editor branch')
         }
-        return this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, '')
+        return this.write(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, ''))
     }
 
     private async append(writer: string, parent: string, changes: Changes, action: Action, source: string) {
@@ -355,7 +404,7 @@ export class Notebook {
         if (action === Action.Merge) await this.checkPages(parent, source)
         if (this.tips.has(branch)) {
             const append = () => this.append(branch, parent, changes, action, source)
-            return branch === this.editorId ? this.withEditor(append) : append()
+            return branch === this.editorId ? this.edit(append) : this.write(append)
         }
         if (!this.index.live_contains(branch, parent) &&
             (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditor())?.writer === branch)) {
@@ -610,34 +659,37 @@ export class Notebook {
                     sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
                 }
                 sealed ??= new Uint8Array(await (await this.request('/' + id)).arrayBuffer())
-                if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
-                if (this.unsent.has(parent)) throw Error('Missing draft parent')
-                this.history.ingest(branch, parent, id, sealed)
-                this.installing = true
-                const cursor = encode({ count: this.count + 1, last: id })
-                try {
-                    if (this.unsent.has(this.history.source(id)!)) throw Error('Missing draft source')
-                    const outcome = await this.store.commitSave?.({
-                        expected: [this.cursor, local],
-                        checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
-                        queue: { key: this.prefix + 'entry/' + this.count, bytes: encode({ id, branch, parent }) },
-                        mayWrite: () => !this.closed && !this.signal?.aborted,
-                    })
-                    // A second tab may already have committed the same feed entry.
-                    if (outcome === 'conflict') {
-                        const saved: Header = decode(await this.required('entry/' + this.count))
-                        if (saved.id !== id || saved.branch !== branch || saved.parent !== parent ||
-                            Vault.id(await this.required(id)) !== id) throw Error('Conflicting local history')
-                    } else if (outcome !== 'committed') throw Error('Cannot persist notebook history')
-                } catch (error) {
-                    this.close()
-                    throw error
-                }
-                this.unsent.delete(id)
-                this.installing = false
-                this.count++
-                this.cursor = cursor
-                this.last = id
+                await this.write(async () => {
+                    if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
+                    if (this.unsent.has(parent)) throw Error('Missing draft parent')
+                    this.history.ingest(branch, parent, id, sealed)
+                    this.installing = true
+                    const cursor = encode({ count: this.count + 1, last: id })
+                    try {
+                        if (this.unsent.has(this.history.source(id)!)) throw Error('Missing draft source')
+                        const outcome = await this.store.commitSave?.({
+                            expected: [this.cursor, local],
+                            checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
+                            queue: { key: this.prefix + 'entry/' + this.count, bytes: encode({ id, branch, parent }) },
+                            mayWrite: () => !this.closed && !this.signal?.aborted,
+                        })
+                        // A second tab may already have committed the same feed entry.
+                        if (outcome === 'conflict') {
+                            const saved: Header = decode(await this.required('entry/' + this.count))
+                            if (saved.id !== id || saved.branch !== branch || saved.parent !== parent ||
+                                Vault.id(await this.required(id)) !== id) throw Error('Conflicting local history')
+                        } else if (outcome !== 'committed') throw Error('Cannot persist notebook history')
+                    } catch (error) {
+                        this.close()
+                        throw error
+                    } finally {
+                        this.installing = false
+                    }
+                    this.unsent.delete(id)
+                    this.count++
+                    this.cursor = cursor
+                    this.last = id
+                })
             }
             if (rows.length < 128) return
         }
@@ -662,11 +714,19 @@ export class Notebook {
 
     async saveText(parent: string, page: string, draft: string) {
         checkText(draft)
-        return (await this.savePage(parent, page, draft)).revision
+        return (await this.edit(() => this.savePage(parent, page, draft))).revision
     }
 
     async saveOps(parent: string, page: string, ops: LocalOp[]) {
-        return (await this.savePage(parent, page, ops)).revision
+        return (await this.edit(() => this.savePage(parent, page, ops))).revision
+    }
+
+    private async checkEditor() {
+        const [tip, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
+        const writer = this.head(this.editorId)
+        if (writer !== this.tips.get(this.editorId) || !sameBytes(cursor, this.cursor) ||
+            !sameBytes(tip, writer ? encode(writer) : null)) throw Error('Sync your changes in the other tab')
+        return writer
     }
 
     // Pin the live head a reader saw. A preview never follows the writer
@@ -674,10 +734,8 @@ export class Notebook {
     async editorHistory(page: string) {
         const parent = this.head(this.library)
         if (!parent || !(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
-        const [tip, cursor] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
-        const writer = this.head(this.editorId)
-        if (!sameBytes(cursor, this.cursor) || !sameBytes(tip, writer ? encode(writer) : null) ||
-            parent !== this.head(this.library) || writer && (this.index.needs_merge(writer) || this.index.adoption_target(this.editorId))) {
+        const writer = await this.checkEditor()
+        if (parent !== this.head(this.library) || this.editorUpdate() || writer && this.index.needs_merge(writer)) {
             throw Error('Sync your changes before restoring this page')
         }
         return { parent, versions: this.versions(parent, page) }
@@ -698,27 +756,30 @@ export class Notebook {
 
     async editorPage(page: string, preview?: string): Promise<PageJournal> {
         const revision = preview ?? this.editorTip()
+        if (!preview && !this.head(this.editorId)) this.displayed = revision
         return {
             revision, ...await this.page(revision, page), authorUuid: bytesToUuidLE(bytes(this.editorId)),
             commit: async (parent, ops, photo) => {
                 if (preview !== undefined) throw Error('Read-only page')
-                const view = await this.savePage(parent, page, ops, photo)
+                const view = await this.edit(() => this.savePage(parent, page, ops, photo, true))
                 return { ...view, overlay: view.overlay! }
             },
         }
     }
 
-    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array) {
+    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, fromCanvas = false) {
         const { key, before, doc } = await this.nativePage(parent, page)
         const shapes = page + '/overlay'
         const prior = typeof edit === 'string' ? undefined : await this.read(parent, shapes)
         const live = this.head(this.library)!
-        if (parent !== live && !(await this.pages(live)).includes(page)) {
+        // A gesture can finish after a peer retired the open page. Keep
+        // that edit on its writer without putting the page back in the book.
+        if (!fromCanvas && parent !== live && !(await this.pages(live)).includes(page)) {
             // A new page can still be private to this writer.
             const base = this.index.merge_base(parent)
             if ((await this.pages(base)).includes(page)) throw Error('Page was retired')
         }
-        if (parent !== this.editorTip() || live !== this.head(this.library)) throw Error('Page changed. Reopen it before editing.')
+        this.requireParent(parent, fromCanvas)
         if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
         const authorUuid = bytesToUuidLE(bytes(this.editorId))
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
@@ -756,14 +817,19 @@ export class Notebook {
             changes.put(key, before, after)
             if (next) changes.put(shapes, prior, next)
             if (asset) changes.put(asset, undefined, photo)
-            revision = await this.saveEdit(parent, changes)
+            revision = await this.recordEdit(parent, changes)
         }
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }
 
-    async saveOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
+    saveOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
+        return this.edit(() => this.editOrder(parent, pages, change))
+    }
+
+    private async editOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
         const before = await this.read(parent, 'content')
-        if (!before || parent !== this.editorTip()) throw Error('Reopen the notebook before moving pages')
+        if (!before) throw Error('Reopen the notebook before moving pages')
+        this.requireParent(parent)
         const actor = bytesToUuidLE(bytes(this.editorId))
         const add = change && 'add' in change ? change.add : undefined
         const retire = change && 'retire' in change ? change.retire : undefined
@@ -772,7 +838,7 @@ export class Notebook {
         const changes = new Changes()
         changes.put('content', before, after)
         if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
-        return this.saveEdit(parent, changes)
+        return this.recordEdit(parent, changes)
     }
 
     async pages(tip: string) {
@@ -782,6 +848,7 @@ export class Notebook {
     }
 
     async read(tip: string, key: string) {
+        if (this.installing) await this.writes
         const reader = this.index.reader(tip, key)
         let finished = false
         try {

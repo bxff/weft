@@ -970,9 +970,9 @@ test('offline text writers keep distinct authors and preserve the native ink', a
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
     const { key } = relay.store.mintApiKey('u', 'text', true)
-    const disk = new MemoryStorage()
+    const disk = new MemoryStorage(), otherDisk = new MemoryStorage()
     const open = (storage = new MemoryStorage()) => Notebook.open(credential, async () => key, storage)
-    const a = await open(disk), b = await open()
+    const a = await open(disk), b = await open(otherDisk)
     try {
         const page = crypto.randomUUID(), live = credential.library
         const seed = new Changes()
@@ -1006,9 +1006,33 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const x = textSession.localRevision!
         expect(a.editorTip()).toBe(x)
         await expect(textSession.applyStableLocalBatch(() => {})).rejects.toThrow('Page closed')
-        const y = await b.saveText(root, page, before + 'β')
-        await expect(b.saveText(root, page, 'stale')).rejects.toBeTruthy()
+        const column = await b.editorPage(page)
+        const reader = await open(otherDisk)
+        await reader.editorPage(page)
         await a.syncEditor(live)
+        const peer = a.head(live)!
+        // The first keystroke finishes while the other browser's new live
+        // revision is between validation and its durable local commit.
+        const persist = otherDisk.commitSave.bind(otherDisk)
+        let typing!: ReturnType<typeof column.commit>
+        otherDisk.commitSave = save => {
+            if (save.checkpoint[1][0].endsWith(peer)) typing = column.commit(root, [
+                { type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'β' }] },
+            ])
+            return persist(save)
+        }
+        expect(await b.exchangeEditor()).toEqual([])
+        otherDisk.commitSave = persist
+        const y = (await typing).revision
+        expect(b.editorTip()).toBe(y)
+        await reader.pull()
+        expect(reader.editorUpdate()).toBe(peer)
+        await expect(reader.saveText(root, page, 'stale')).rejects.toThrow('Page changed')
+        await expect(reader.adoptEditor(root, peer)).rejects.toThrow('other tab')
+        expect(reader.editorTip()).toBe(root)
+        reader.close()
+        await expect(b.adoptEditor(root, peer)).rejects.toThrow('Page changed')
+        await expect(b.saveText(root, page, 'stale')).rejects.toBeTruthy()
         expect(await b.syncEditor(live)).toEqual([])
         const tip = b.head(live)!
         expect([before + 'αβ', before + 'βα']).toContain(await b.text(tip, page))
@@ -1100,6 +1124,7 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         tab.close()
         const removed = new Changes()
         removed.put('content', encode(JSON.stringify(content)), encode(JSON.stringify({ ...content, cPages: { pages: [other] } })))
+        const gesture = await a.editorPage(page)
         const retired = await b.stage(live, b.head(live)!, removed)
         await b.publish(retired)
         await expect(b.saveText(b.editorTip(), page, 'hidden')).rejects.toThrow('Page was retired')
@@ -1109,6 +1134,10 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         await expect(a.editorHistory(page)).rejects.toThrow('no longer')
         expect(a.head(live)).toBe(retired)
         expect(await a.text(offline, page)).toBe(before + 'α offline')
+        const kept = await gesture.commit(offline, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'λ' }] }])
+        expect(await a.syncEditor()).toEqual([kept.revision])
+        expect(await a.text(kept.revision, page)).toContain('λ')
+        expect(await a.pages(a.head(live)!)).toEqual([other.id])
     } finally {
         a.close()
         b.close()
