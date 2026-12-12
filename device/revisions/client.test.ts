@@ -7,6 +7,7 @@ import { History, Vault } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
+import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey } from './client'
@@ -639,6 +640,38 @@ test('the companion captures offline undo and image replacements, then reconcile
             child = start(retry)
             await wait(() => puts.length >= 30)
             expect(await Bun.file(asset).bytes()).toEqual(image)
+            child.kill()
+            await child.exited
+            const liveTip = web.head(library)!
+            const archive = crypto.randomUUID().replaceAll('-', '')
+            const originals = [blank, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
+            const snapshots = originals.map(bytes => cloud.store.putSnapshot('user', document, second, bytes))
+            let changeSource = false
+            const importer = await Notebook.open({ key, library, relay: endpoint }, async () => {
+                if (changeSource && importer.head(archive)) {
+                    changeSource = false
+                    cloud.store.revertToSnapshot('user', document, second, snapshots[0]!)
+                }
+                return script
+            }, new MemoryStorage())
+            await importer.pull()
+            changeSource = true
+            const copyHistory = () => importer.stageLegacyHistory(archive, document, second)
+            await expect(copyHistory()).rejects.toThrow('Page history changed during import')
+            const partial = importer.head(archive)
+            const copied = await copyHistory()
+            await importer.flushDraft(archive)
+            importer.close()
+            const restored = await recover(keyFile)
+            try {
+                expect(restored.tip).toBe(liveTip)
+                const history = restored.book.versions(copied, 'archive').reverse()
+                expect(history).toHaveLength(4)
+                expect(history[1]).toBe(partial)
+                expect(await Promise.all(history.slice(0, 2).map(id => restored.book.read(id, 'archive/page')))).toEqual(originals)
+                await expect(restored.book.stageMerge(library, liveTip, copied))
+                    .rejects.toBe('Archived history cannot replace a live page')
+            } finally { restored.book.close() }
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })

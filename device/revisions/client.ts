@@ -4,6 +4,7 @@ import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { applyOps, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
+import { decodeSnapshot } from '../../packages/sync-engine/src/snapshot'
 import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
@@ -219,10 +220,10 @@ export class Notebook {
         return value
     }
 
-    private async request(path: string, body?: Uint8Array, parent?: string) {
+    private async request(path: string, body?: Uint8Array, parent?: string, base = this.url) {
         const token = await this.token()
         if (!token || this.closed) throw Error('Notebook is locked')
-        const response = await fetch(this.url + path, {
+        const response = await fetch(base + path, {
             method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: this.signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
@@ -341,6 +342,57 @@ export class Notebook {
         const id = Vault.id(sealed)
         await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
         return id
+    }
+
+    // Copy old page containers onto a private fork. A retry verifies the
+    // saved prefix before extending it. Only flushDraft contacts the new feed.
+    async stageLegacyHistory(writer: string, document: string, page: string) {
+        const live = this.head(this.library)
+        if (!live || !uuid.test(document) || !uuid.test(page) ||
+            !sameBytes(await this.read(live, 'document') ?? null, new TextEncoder().encode(document)) ||
+            !(await this.pages(live)).includes(page)) throw Error('Wrong notebook or page')
+        const base = new URL(this.url).origin + '/api/documents/' + document + '/pages/' + page
+        const get = (path: string) => this.request(path, undefined, undefined, base)
+        const inventory = async () => (await get('/history?limit=5000')).json()
+        const before = await inventory()
+        type Point = { kind: 'snapshot' | 'op' | 'revert'; seq: number; snapSeq?: number }
+        const points: Point[] = before.points
+        if (!before.restoreToken || before.floor !== 0 || !Array.isArray(points) || !points.length ||
+            points.filter(p => p.kind !== 'snapshot').length >= 5000) throw Error('Incomplete page history')
+        const tip = this.head(writer)
+        const saved = tip ? this.versions(tip, 'archive').reverse() : []
+        if (tip && (saved.at(-1) !== tip || saved.length > points.length)) throw Error('Wrong archive branch')
+        let parent = live
+        let previous: Uint8Array | undefined, previousPoint: Uint8Array | undefined
+        for (const [i, point] of points.entries()) {
+            const snapshot = point.kind === 'snapshot'
+            const cursor = snapshot ? point.snapSeq : point.seq
+            if (cursor === undefined || !Number.isSafeInteger(cursor) || cursor < 0 ||
+                !['snapshot', 'op', 'revert'].includes(point.kind)) throw Error('Invalid history point')
+            const response = await get('/at?' + (snapshot ? 'snapshot=' : 'seq=') + cursor)
+            if (response.headers.get(snapshot ? 'x-snapshot-seq' : 'x-snapshot-op-seq') !== String(cursor))
+                throw Error('History point changed')
+            const data = await response.bytes()
+            const { rm, overlay } = decodeSnapshot(data)
+            RmDocument.parse(rm)
+            if (!Array.isArray(overlay?.shapes)) throw Error('Invalid archived overlay')
+            const address = encode({ document, page, point })
+            const id = saved[i]
+            if (id) {
+                if (!sameBytes(await this.read(id, 'archive/point') ?? null, address) ||
+                    !sameBytes(await this.read(id, 'archive/page') ?? null, data)) throw Error('History point changed')
+                parent = id
+            } else {
+                const changes = new Changes()
+                changes.put('archive/point', previousPoint, address)
+                changes.put('archive/page', previous, data)
+                parent = await this.saveDraft(writer, parent, changes)
+            }
+            previous = data
+            previousPoint = address
+        }
+        if (!sameBytes(encode(before), encode(await inventory()))) throw Error('Page history changed during import')
+        return parent
     }
 
     async stageRestore(branch: string, parent: string, source: string, page: string) {

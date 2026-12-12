@@ -113,3 +113,17 @@ To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its 
 When catching up, clients request up to 128 revisions at a time. The relay includes encrypted packets up to 1 KiB in the same response. The client fetches larger packets separately and verifies each revision before advancing.
 
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
+
+### Copy earlier page versions
+
+For a page that already exists in both libraries on the same relay, the JavaScript SDK can copy the old timeline into a separate encrypted branch. This sends the original notebook and page IDs to the legacy API. The live pages stay as they are.
+
+```ts
+const writer = crypto.randomUUID().replaceAll('-', '')
+const tip = await book.stageLegacyHistory(writer, documentId, pageId)
+await book.flushDraft(writer)
+```
+
+Keep the writer ID and use the same local store to retry. Read `book.versions(tip, 'archive')` for the revision IDs. At each revision, `archive/point` holds the original history entry as JSON and `archive/page` holds the binary snapshot with its ink and overlay.
+
+This copies page versions only. Image files and unsent edits need a separate transfer. The importer stops if the timeline changes, has been truncated or has at least 5,000 operations. Each change, including its history entry and encryption overhead, must fit in 32 MiB.

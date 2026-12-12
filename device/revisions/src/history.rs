@@ -443,6 +443,9 @@ impl History {
         }
         let replica = check && self.is_replica(&self.entries[source].header.branch);
         for (group, keys) in groups {
+            if group == "archive" {
+                return Err("Archived history cannot replace a live page");
+            }
             let explicit = files.keys().any(|k| page(k) == group);
             let mut resolved = explicit;
             // Keys sort ink before overlay. An overlay resolution is valid
@@ -603,6 +606,13 @@ impl History {
             // The recovery key and the tablet profile name the same notebook
             // for the lifetime of this journal, including on private branches.
             if key.is_empty()
+                || (page(key) == "archive"
+                    && h.action != Action::Fork
+                    && !(h.action == Action::Edit
+                        && self
+                            .entries
+                            .get(&h.parent)
+                            .is_some_and(|e| e.files.contains_key("archive/point"))))
                 || (key == "document" && h.parent != ROOT)
                 || !patch.valid(h.action)
                 || self.version(&h.parent, key) != patch.before
