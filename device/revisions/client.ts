@@ -238,7 +238,7 @@ export class Notebook {
         const chain: [string, string][] = []
         for (let id = tip; !this.history.contains(id);) {
             if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid draft tip')
-            const [branch, parent] = this.history.routing(id, await this.required(id))
+            const [branch, parent] = this.history.routing(id, await this.required(id), false)
             if (branch !== writer || !parent) throw Error('Wrong draft branch')
             chain.push([id, parent])
             id = parent
@@ -257,7 +257,7 @@ export class Notebook {
         const tip = decode(bytes)
         if (typeof tip !== 'string' || !/^[0-9a-f]{64}$/.test(tip)) throw Error('Invalid editor tip')
         const packet = await this.required(tip)
-        const [writer] = this.index.routing(tip, packet)
+        const [writer] = this.index.routing(tip, packet, false)
         if (!writer) throw Error('Invalid editor writer')
         return { tip, writer }
     }
@@ -454,7 +454,7 @@ export class Notebook {
     }
 
     private async send(id: string, sealed: Uint8Array) {
-        const [branch, parent, source] = this.index.routing(id, sealed)
+        const [branch, parent, source] = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)

@@ -620,6 +620,8 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await Bun.file(join(folder, added + '.rm')).bytes()).toEqual(await web.read(written, added + '/ink'))
             expect(await Bun.file(join(folder, page + '.rm')).bytes()).toEqual(drawn)
             expect(await web.read(prior, page + '/ink')).toEqual(drawn)
+            await expect(web.stageRestore(library, web.head(library)!, current, added))
+                .rejects.toBe('No saved page at this revision')
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })

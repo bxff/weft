@@ -84,6 +84,18 @@ impl Patch {
 pub struct Changes(Vec<(String, Patch)>);
 
 impl Changes {
+    // Retirement changes the catalogue. A page restore must keep its native file.
+    fn check_ink(&self) -> Result<(), &'static str> {
+        if self
+            .0
+            .iter()
+            .any(|(key, patch)| patch.after.is_none() && native_ink(key))
+        {
+            return Err("No saved page at this revision");
+        }
+        Ok(())
+    }
+
     fn index(&self, key: &str) -> Result<usize, usize> {
         self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
     }
@@ -229,6 +241,10 @@ struct Entry {
 // Top-level files belong to the notebook catalogue.
 fn page(key: &str) -> &str {
     key.split_once('/').map_or("", |(id, _)| id)
+}
+
+fn native_ink(key: &str) -> bool {
+    key.strip_suffix("/ink").is_some_and(crate::catalogue::uuid)
 }
 
 // Keep only the index in memory. Hosts persist the sealed packets by ID.
@@ -464,6 +480,9 @@ impl History {
                 if !diverged {
                     continue;
                 }
+                if proposal && incoming.is_none() && native_ink(key) {
+                    return Err("Overlapping edits");
+                }
                 if restored.contains(group) {
                     return Err("Draft predates a page restore");
                 }
@@ -565,6 +584,9 @@ impl History {
         }
         if !changes.0.is_sorted_by(|a, b| a.0 < b.0) {
             return Err(INVALID);
+        }
+        if proposal {
+            changes.check_ink()?;
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
@@ -773,13 +795,24 @@ impl History {
     }
 
     /// Derive routing from the authenticated packet even for an offline retry.
-    pub fn routing(&self, id: &str, sealed: &[u8]) -> Result<Vec<String>, &'static str> {
+    pub fn routing(
+        &self,
+        id: &str,
+        sealed: &[u8],
+        proposal: bool,
+    ) -> Result<Vec<String>, &'static str> {
         let packet = decode(&self.vault, id, sealed)?;
         let h = &packet.header;
         let mut route = vec![h.branch.clone(), h.parent.clone()];
-        if h.action == Action::Merge && !self.contains(id) {
-            self.validate(&packet, true)?;
-            route.push(packet.header.source);
+        // A local draft may be indexed before upload. Reopening its queue
+        // must still work when the next submission needs to be held.
+        if proposal {
+            if h.action == Action::Merge {
+                self.validate(&packet, true)?;
+                route.push(packet.header.source);
+            } else {
+                packet.changes.check_ink()?;
+            }
         }
         Ok(route)
     }
@@ -858,7 +891,9 @@ impl History {
         if files.is_empty() {
             return Err(STALE);
         }
-        Ok(Changes(files.into_iter().collect()))
+        let changes = Changes(files.into_iter().collect());
+        changes.check_ink()?;
+        Ok(changes)
     }
 
     pub fn source(&self, id: &str) -> Option<String> {

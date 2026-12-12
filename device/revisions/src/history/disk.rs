@@ -579,7 +579,7 @@ fn old_merge_receipts_remain_readable_but_cannot_be_submitted_as_new_edits() {
         .seal(Kind::Revision, &postcard::to_allocvec(&packet).unwrap())
         .unwrap();
     let id = Vault::id(&bytes);
-    assert!(log.history.routing(&id, &bytes).is_err());
+    assert!(log.history.routing(&id, &bytes, true).is_err());
     assert!(log.submission(&id, &bytes).is_err());
     log.append(&id, &bytes).unwrap();
     assert_eq!(log.read(&id, "p/ink").unwrap(), Some(vec![3]));
