@@ -67,7 +67,8 @@
     onMount(() => {
         const controller = new AbortController()
         const relay = connection().cloudUrl
-        watchRelayChange(() => { enabled = canDelete = false; controller.abort() }, controller.signal)
+        const close = () => { enabled = canDelete = false; controller.abort() }
+        watchRelayChange(close, controller.signal)
         void fetch(relay + '/api/health', { signal: controller.signal }).then(async response => {
             if (!response.ok) return
             const health = await response.json()
@@ -75,7 +76,7 @@
             enabled = health.accountExport === true
             canDelete = health.accountDeletion === true
         }).catch(() => {})
-        return () => controller.abort()
+        return close
     })
 
     async function download() {

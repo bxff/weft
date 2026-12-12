@@ -3,7 +3,7 @@
  * notes via the same cloud API. Management calls require a session token: an
  * API key cannot mint/list/revoke keys.
  */
-import { getAuthToken, guardedBearer, guardedPageScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
+import { clerkEnabled, getAuthToken, guardedBearer, guardedPageScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
 
 export interface AccessEntry {
     id: string
@@ -38,7 +38,12 @@ export function watchAccess(change: (next?: Access) => void) {
     }
     void getAuthToken().catch(() => null).then(() => {
         select()
-        watchGuardedPageScope(select, lifetime.signal)
+        watchGuardedPageScope(() => {
+            select()
+            // Modal sign-in stays on this page. Select the account only once
+            // the signed session has supplied its issuer and subject.
+            if (!selected && clerkEnabled()) void getAuthToken().catch(() => null)
+        }, lifetime.signal)
     })
     return () => { lifetime.abort(); clearTimeout(expiry); selected?.close() }
 }

@@ -3,8 +3,9 @@
     import { onMount } from 'svelte'
     import { browser } from '$app/environment'
     import { page } from '$app/state'
+    import { encryptedSite } from '$lib/settings'
     let { children } = $props()
-    const encryptedOnly = browser && document.body.hasAttribute('data-encrypted-only')
+    const encryptedOnly = browser && encryptedSite()
     const lightSite = $derived(/^\/(?:settings|login|install|join|docs|privacy|terms)(?:\/|$)/.test(page.url.pathname))
 
     // The static shell has a fallback title. Update it on every client-side route change.

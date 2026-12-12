@@ -1,14 +1,17 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { clerkEnabled, signIn } from '$lib/auth'
     import { watchAccess, type Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import EncryptedAccess from './EncryptedAccess.svelte'
 
     let access = $state.raw<Access>()
+    let ready = $state(false)
 
     onMount(() => watchAccess(next => {
         access = next
-        if (!next) location.replace('/login')
+        ready = true
+        if (!next && !clerkEnabled()) location.replace('/login')
     }))
 </script>
 
@@ -18,6 +21,9 @@
         <main>
             {#if access}
                 {#key access}<EncryptedAccess {access} />{/key}
+            {:else if ready && clerkEnabled()}
+                <h1 class="wf-page-title mt-6 mb-4">Sign in to see your notebooks</h1>
+                <button class="wf-link" onclick={() => void signIn('/library')}>Sign in</button>
             {/if}
         </main>
     </div>

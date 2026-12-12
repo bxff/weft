@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount, type Snippet } from 'svelte'
-    import { docsUrl } from '$lib/settings'
+    import { docsUrl, encryptedSite } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
 
     let { signInReturnPath, libraryAccount }: { signInReturnPath?: string; libraryAccount?: Snippet } = $props()
@@ -10,7 +10,7 @@
     let ready = $state(false)
 
     onMount(() => {
-        encryptedOnly = document.body.hasAttribute('data-encrypted-only')
+        encryptedOnly = encryptedSite()
         if (libraryAccount) return
         if (clerkEnabled()) {
             void currentUserLabel()

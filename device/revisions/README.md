@@ -26,6 +26,8 @@ HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=only bun apps/cloud/src/server.ts \
 
 Use a new database for `--db`. The relay remembers to accept only encrypted revisions after a restart or backup restore. Older builds can’t open this database.
 
+If you serve the web app separately, build it with `PUBLIC_ENCRYPTED_SYNC=only` and set `PUBLIC_CLOUD_URL` to the relay. For hosted sign-in use `PUBLIC_CLERK_PUBLISHABLE_KEY` in the web build and `CLERK_SECRET_KEY` in place of `WEFT_PASSWORD` on the relay. Account exports contain encrypted revisions. Keep the recovery key separately.
+
 [Sign in](http://127.0.0.1:8080/login) with that password. Choose **Create library** and save your recovery key. You’ll need it to open your notes again.
 
 Choose **Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery key and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.

@@ -1,6 +1,9 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { signOut } from '$lib/auth'
+    import { guardedAccountEmail, signOut } from '$lib/auth'
+    import { clerkPublishableKey, encryptedSite } from '$lib/settings'
+    import AccountDataControls from '$lib/components/AccountDataControls.svelte'
+    import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
     import { watchAccess, type Access, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
@@ -29,7 +32,7 @@
         devices = []
         keys = []
         encryptedSync = undefined
-        encryptedOnly = document.body.hasAttribute('data-encrypted-only')
+        encryptedOnly = encryptedSite()
         keyScope = 'encrypted'
         creating = loading = false
         if (access) void refresh()
@@ -110,7 +113,7 @@
 
 {#snippet row(kind: 'device' | 'key', id: string, label: string, preview: string, used: number | null)}
     <li class="flex items-center justify-between gap-4 py-3.5">
-        <div class="min-w-0">
+        <div class="min-w-0 [overflow-wrap:anywhere]">
             <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
             <div class="mt-0.5 text-[11.5px]" style="color: var(--gray-7)">
                 {kind === 'device' ? 'device' : preview.startsWith('chs_') ? 'encrypted API key' : 'API key'} · <code>{preview}</code> · {fmtUsed(used)}
@@ -132,37 +135,50 @@
 <div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
     <SiteHeader />
 
-  <main>
+  <main class="min-w-0">
     <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Access</h1>
 
     {#if loading}
         <p class="text-gray-7">Loading…</p>
     {:else if !access}
         <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Sign in to manage access</h2>
-        <a href={encryptedOnly ? "/login" : "/settings"} class="wf-link mt-4 inline-block">Go to sign in →</a>
+        <a href={encryptedOnly ? "/library" : "/settings"} class="wf-link mt-4 inline-block">Go to sign in →</a>
     {:else}
         {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
 
         {#if encryptedOnly}
+            {#if access.scope.clerkAccount}
+                {#key access}
+                    {@const email = guardedAccountEmail(access.scope)}
+                    <div class="mb-4 grid gap-2">
+                        {#if email}<p class="wf-account-identity">{email}</p>{/if}
+                        <AccountDataControls />
+                        {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
+                            <WeftPlusBilling />
+                        {/if}
+                    </div>
+                {/key}
+            {/if}
             <a class="wf-link mr-4" href="/library">Open library</a>
             <button class="wf-link mb-4" onclick={() => void signOut()}>Sign out</button>
         {/if}
         <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            Manage paired tablets and API keys. Revoke access if you lose a tablet or stop using an app.
             {#if encryptedOnly}
-                API keys can read and write encrypted revisions. Opening a notebook also takes its recovery key.
+                An API key lets an app sync encrypted notes. It needs your recovery key to read them.
+                {#if access.scope.clerkAccount}Keep that key to open your exports.{/if}
             {:else}
+                Manage paired tablets and API keys. Revoke access if you lose a tablet or stop using an app.
                 See the <a href="/docs/api" class="wf-link">API reference</a>.
             {/if}
         </p>
 
         <div class="mt-6 flex flex-wrap items-center gap-3">
-            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex flex-wrap items-center gap-3">
+            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="flex min-w-0 flex-wrap items-center gap-3">
                 <input
                     bind:value={newLabel}
-                    placeholder="New API key name (e.g. my-app)"
+                    aria-label="API key name" placeholder="API key name"
                     data-testid="key-label"
-                    class="w-72 border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
+                    class="w-72 max-w-full border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
                     style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
                 />
                 {#if encryptedSync && !encryptedOnly}
@@ -186,7 +202,7 @@
             <div class="mt-4 border p-4" style="border-color: var(--blue); border-radius: var(--radius); background: var(--gray-0)">
                 <p class="text-[13px]" style="color: var(--blue)">Copy this key now. You won’t see it again after you leave this page.</p>
                 <div class="mt-2 flex items-center gap-2">
-                    <code class="wf-icode flex-1 overflow-x-auto py-2 text-[12px]" data-testid="key-secret">{fresh.key}</code>
+                    <code class="wf-icode min-w-0 flex-1 break-all py-2 text-[12px]" data-testid="key-secret">{fresh.key}</code>
                     <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
                 </div>
             </div>
