@@ -1061,13 +1061,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
                 new Set(have.map(row => row[0])).size !== have.length) {
               return json({ error: "Invalid notebook list" }, 400, headers);
             }
-            return json(have.filter(([scope, tips]) => revisions.since(user, scope, tips, 0, true) === null)
+            return json(have.filter(([scope, tips]) => revisions.since(user, scope, tips, 0, "probe") === null)
               .map(([scope]) => scope), 200, headers);
           }
           if (!valid(have)) {
             return json({ error: "Invalid revision list" }, 400, headers);
           }
-          const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")));
+          const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
+            url.searchParams.get("batch") === "1" ? "batch" : undefined);
           return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);
         }
         if (req.method === "GET" && id) {

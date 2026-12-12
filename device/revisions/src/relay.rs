@@ -10,6 +10,7 @@ fn invalid() -> io::Error {
 }
 
 pub const MAX_TRANSFERS: usize = 4;
+const INLINE_LIMIT: usize = 4096;
 
 fn http_client() -> io::Result<Client> {
     Client::builder()
@@ -249,9 +250,9 @@ impl Feed {
             let request = self
                 .client
                 .post(&self.url)
-                .query(&[("inline", "1")])
+                .query(&[("inline", "1"), ("batch", "1")])
                 .body(have);
-            let rows: Vec<Row> = serde_json::from_slice(&self.request(request, 256 << 10).await?)?;
+            let rows: Vec<Row> = serde_json::from_slice(&self.request(request, 768 << 10).await?)?;
             let count = rows.len();
             if count > 128 {
                 return Err(invalid());
@@ -294,11 +295,12 @@ impl Feed {
                 }
                 let bytes = match packet {
                     Some(body) => {
-                        let mut data = [0; 1024];
+                        let mut data = vec![0; INLINE_LIMIT];
                         let len = STANDARD
                             .decode_slice(body, &mut data)
                             .map_err(|_| invalid())?;
-                        data[..len].to_vec()
+                        data.truncate(len);
+                        data
                     }
                     None => {
                         self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)

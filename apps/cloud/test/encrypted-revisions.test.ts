@@ -129,6 +129,14 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     server.store.setUserQuota("owner", "created", null);
     const competing = await Promise.all([put(4, b), put(5, b)]);
     expect(competing.map(r => r.status).sort()).toEqual([200, 409]);
+    const full = Buffer.alloc(4096, 1), large = Buffer.alloc(4097, 1);
+    const insert = (bytes: Buffer, parent: string) =>
+      request("/" + digest(bytes) + "?branch=" + draft, "owner", bytes, parent);
+    expect((await insert(full, c)).status).toBe(200);
+    expect((await insert(large, digest(full))).status).toBe(200);
+    const inline = async (query: string) => (await (await pull([b, c], query)).json() as {packet?: string}[]).map(r => r.packet);
+    expect(await inline("?inline=2")).toEqual([undefined, undefined, undefined]);
+    expect(await inline("?inline=2&batch=1")).toEqual([undefined, full.toString("base64"), undefined]);
     const total = server.store.usageBytes("owner", "created");
     server.stop();
     server = startCloud({ port: 0, db, encryptedSync: false });

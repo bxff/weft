@@ -21,6 +21,7 @@ export type RevisionInfo = {
 }
 type Header = { id: string; parent: string; branch: string }
 type Token = () => Promise<string>
+const INLINE_LIMIT = 4096
 
 // Cancelling one exchange must not cancel a shared credential refresh.
 async function credential(token: Token, signal?: AbortSignal) {
@@ -857,7 +858,7 @@ export class Notebook {
 
     private async receive(inline: boolean, signal?: AbortSignal) {
         while (true) {
-            const feed = await this.request(inline ? '?inline=1' : '', signal, { body: encode(this.index.frontier()) })
+            const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
             const rows: (Header & { packet?: string })[] = await feed.json()
             if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
             for (const { id, branch, parent, packet } of rows) {
@@ -866,9 +867,9 @@ export class Notebook {
                 const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
                 let sealed = local ?? staged
                 if (packet !== undefined) {
-                    if (typeof packet !== 'string' || packet.length > 1368) throw Error('Invalid inline revision')
+                    if (typeof packet !== 'string' || packet.length > 4 * Math.ceil(INLINE_LIMIT / 3)) throw Error('Invalid inline revision')
                     const decoded = atob(packet)
-                    if (decoded.length > 1024 || btoa(decoded) !== packet) throw Error('Invalid inline revision')
+                    if (decoded.length > INLINE_LIMIT || btoa(decoded) !== packet) throw Error('Invalid inline revision')
                     sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
                 }
                 sealed ??= new Uint8Array(await (await this.request('/' + id, signal)).arrayBuffer())

@@ -56,7 +56,8 @@ export class EncryptedRevisions {
 
   // Seek once per branch, including branches this reader has never seen.
   // Sequence numbers only order this batch. They never leave the relay.
-  since(user: string, library: string, have: string[], inline = 0, probe = false) {
+  since(user: string, library: string, have: string[], inline = 0, mode?: "probe" | "batch") {
+    const probe = mode === "probe";
     return this.db.transaction(() => {
       const known = new Map<string, number>();
       for (const id of have) {
@@ -84,10 +85,11 @@ export class EncryptedRevisions {
       }
       if (!batch.length) return [];
       const first = Number.isInteger(inline) && inline > 0 ? batch[inline - 1] ?? null : null;
-      return this.db.query<Revision & { bytes: Uint8Array | null }, [number | null, string, string, string]>(`
-        SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=1024 THEN bytes END AS bytes
+      // The original readers reserve 1 KiB per row. Opt in to 128 × 4 KiB.
+      return this.db.query<Revision & { bytes: Uint8Array | null }, [number | null, number, string, string, string]>(`
+        SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=? THEN bytes END AS bytes
         FROM encrypted_revisions WHERE user_id=? AND library=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq
-      `).all(first, user, library, JSON.stringify(batch)).map(({ bytes, ...row }) => {
+      `).all(first, mode === "batch" ? 4096 : 1024, user, library, JSON.stringify(batch)).map(({ bytes, ...row }) => {
         if (!bytes) return row;
         verify({ id: row.id, bytes });
         return { ...row, packet: Buffer.from(bytes).toString("base64") };
