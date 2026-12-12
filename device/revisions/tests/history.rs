@@ -52,6 +52,12 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
         &a,
         page(Some(b"x"), Some(b"xy")),
     );
+    assert_eq!(
+        log.revisions_since(&merged, Some(root.clone())).unwrap(),
+        [b.clone(), merged.clone()]
+    );
+    assert!(log.revisions_since(&merged, Some(a.clone())).is_err());
+    assert_eq!(log.changed_keys(&merged).unwrap(), ["ink"]);
     assert!(log
         .prepare(
             "03".repeat(16),
@@ -132,7 +138,7 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
 fn a_small_edit_is_a_delta_bound_to_its_actual_input() {
     let live = "01".repeat(16);
     let mut log = history();
-    let ink = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+    let ink = &std::array::from_fn::<_, 4096, _>(|i| i as u8);
     let first = log
         .prepare(
             live.clone(),

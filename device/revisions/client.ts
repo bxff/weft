@@ -269,9 +269,16 @@ export class Notebook {
         }
     }
 
-    // Flush a frozen request before any network I/O. Its ciphertext ID is
-    // stable across retries and different tabs never overwrite each other.
+    private async checkPages(parent: string, source: string) {
+        const catalogue = this.index.check_pages(parent, source)
+        if (!catalogue) return
+        const bytes = await this.read(catalogue, 'content')
+        if (!bytes) throw Error('Missing notebook catalogue')
+        this.index.check_pages(parent, source, bytes)
+    }
+
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
+        if (action === Action.Merge) await this.checkPages(parent, source)
         if (this.tips.has(branch)) return this.append(branch, parent, changes, action, source)
         if (!this.index.live_contains(branch, parent) &&
             (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditor())?.writer === branch)) {
@@ -297,15 +304,6 @@ export class Notebook {
         const base = this.mergeBase(source)
         if (base === source) return
         const inputs = this.index.merge_inputs(parent, source)
-        const catalogues = [
-            [parent, this.index.required_pages(base, parent, source)],
-            [source, this.index.required_pages(base, source, parent)],
-        ] as const
-        for (const [catalogue, required] of catalogues) {
-            if (!required.length) continue
-            const pages = await this.pages(catalogue)
-            if (!required.every(id => pages.includes(id))) throw new NativeConflict('Concurrent page retirement')
-        }
         const changes = new Changes()
         try {
             for (const key of inputs) {
@@ -365,6 +363,10 @@ export class Notebook {
                     await this.send(Vault.id(sealed), sealed)
                     break
                 } catch (error) {
+                    if (error === 'Concurrent page retirement') {
+                        held.push(source)
+                        break
+                    }
                     if (retry || (error as { status?: number })?.status !== 409) throw error
                     await this.pull()
                 }
@@ -391,7 +393,8 @@ export class Notebook {
     }
 
     private async send(id: string, sealed: Uint8Array) {
-        const [branch, parent] = this.index.routing(id, sealed)
+        const [branch, parent, source] = this.index.routing(id, sealed)
+        if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         const response = await this.request('/' + id + '?branch=' + branch, sealed, parent)
         if ((await response.json()).id !== id) throw Error('Wrong revision receipt')

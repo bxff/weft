@@ -157,6 +157,8 @@ mod tests {
 
 pub mod catalogue;
 mod history;
+#[cfg(all(unix, feature = "relay"))]
+pub mod relay;
 #[cfg(unix)]
 pub use history::disk::{Delivery, Journal};
 pub use history::{Action, Changes, History};

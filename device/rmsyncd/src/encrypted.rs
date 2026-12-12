@@ -315,7 +315,7 @@ pub fn spawn(notebooks: Vec<Notebook>, state: &crate::server::AppState) {
                     eprintln!("Encrypted enrollment pending: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                tokio::spawn(relay.run(book.journal.clone(), wake.clone()));
+                tokio::spawn(relay::run(relay, book.journal.clone(), wake.clone()));
             }
             loop {
                 if let Err(e) = book.update(&state, writer.as_deref(), &wake).await {

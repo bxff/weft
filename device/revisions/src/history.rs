@@ -203,6 +203,17 @@ struct Packet {
     changes: Changes,
 }
 
+impl Packet {
+    // A merge must take its catalogue from one of the checked inputs.
+    // An intentional reorder or removal belongs in its own edit.
+    fn check_proposal(&self) -> Result<(), &'static str> {
+        if self.header.action == Action::Merge && self.changes.index("content").is_ok() {
+            return Err("A merge cannot replace the catalogue");
+        }
+        Ok(())
+    }
+}
+
 struct File {
     value: Option<Fingerprint>,
     from_source: bool,
@@ -231,6 +242,7 @@ pub struct History {
 
 impl History {
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
+        packet.check_proposal()?;
         self.validate(&packet)?;
         let plain = postcard::to_allocvec(&packet).map_err(|_| INVALID)?;
         if plain.len() > LIMIT - 1 - NONCE - TAG {
@@ -614,20 +626,31 @@ impl History {
     }
 
     /// A catalogue can retire a page without deleting its native file.
-    /// Check these edits against the other writer's catalogue before merging.
-    pub fn required_pages(
+    /// Return the revision to read when a merge needs its catalogue.
+    /// Unrelated edits need no file reads.
+    pub fn check_pages(
         &self,
-        base: &str,
-        catalogue: &str,
-        edits: &str,
-    ) -> Result<Vec<String>, &'static str> {
-        if ![base, catalogue, edits].iter().all(|id| self.contains(id)) {
+        parent: &str,
+        source: &str,
+        content: Option<Vec<u8>>,
+    ) -> Result<Option<String>, &'static str> {
+        if !self.on_branch(&self.live, parent) {
             return Err(STALE);
         }
-        let content = self.version(catalogue, "content");
-        if content == self.version(base, "content") || content == self.version(edits, "content") {
-            return Ok(vec![]);
+        let base = self.base_at(source, parent)?;
+        let local = self.version(parent, "content");
+        let incoming = self.version(source, "content");
+        if local == incoming {
+            return Ok(None);
         }
+        let prior = self.version(&base, "content");
+        let (catalogue, edits) = if local == prior {
+            (source, parent)
+        } else if incoming == prior {
+            (parent, source)
+        } else {
+            return Err("Overlapping edits");
+        };
         let mut keys = BTreeSet::new();
         for (_, entry) in self.path(edits).take_while(|(id, _)| *id != base) {
             keys.extend(
@@ -640,11 +663,26 @@ impl History {
         let mut required = BTreeSet::new();
         for key in keys {
             let value = self.version(edits, key);
-            if value != self.version(base, key) && value != self.version(catalogue, key) {
+            if value != self.version(&base, key) && value != self.version(catalogue, key) {
                 required.insert(page(key).to_owned());
             }
         }
-        Ok(required.into_iter().collect())
+        if required.is_empty() {
+            return Ok(None);
+        }
+        let Some(bytes) = content else {
+            return Ok(Some(catalogue.to_owned()));
+        };
+        if hash(Some(&bytes)) != self.version(catalogue, "content") {
+            return Err(INVALID);
+        }
+        for id in crate::catalogue::notebook_pages(&bytes)? {
+            required.remove(&id);
+        }
+        if !required.is_empty() {
+            return Err("Concurrent page retirement");
+        }
+        Ok(None)
     }
 
     /// Exact native pages that need three-way reconciliation on the client.
@@ -683,8 +721,14 @@ impl History {
 
     /// Derive routing from the authenticated packet even for an offline retry.
     pub fn routing(&self, id: &str, sealed: &[u8]) -> Result<Vec<String>, &'static str> {
-        let h = decode(&self.vault, id, sealed)?.header;
-        Ok(vec![h.branch, h.parent])
+        let packet = decode(&self.vault, id, sealed)?;
+        let h = &packet.header;
+        let mut route = vec![h.branch.clone(), h.parent.clone()];
+        if h.action == Action::Merge && !self.contains(id) {
+            packet.check_proposal()?;
+            route.push(packet.header.source);
+        }
+        Ok(route)
     }
 
     pub fn ingest(
@@ -704,6 +748,42 @@ impl History {
         let files = self.validate(&packet)?;
         self.install(id, packet.header, files);
         Ok(())
+    }
+
+    /// Chronological first-parent revisions, excluding the supplied cursor.
+    /// A cursor from an unrelated branch must never silently skip a change.
+    pub fn revisions_since(
+        &self,
+        tip: &str,
+        cursor: Option<String>,
+    ) -> Result<Vec<String>, &'static str> {
+        if !self.contains(tip) {
+            return Err(STALE);
+        }
+        let mut revisions = Vec::new();
+        for (id, _) in self.path(tip) {
+            if cursor.as_deref() == Some(id) {
+                revisions.reverse();
+                return Ok(revisions);
+            }
+            revisions.push(id.to_owned());
+        }
+        if cursor.is_some() {
+            return Err(STALE);
+        }
+        revisions.reverse();
+        Ok(revisions)
+    }
+
+    pub fn changed_keys(&self, revision: &str) -> Result<Vec<String>, &'static str> {
+        Ok(self
+            .entries
+            .get(revision)
+            .ok_or(STALE)?
+            .files
+            .keys()
+            .cloned()
+            .collect())
     }
 
     pub fn page_versions(&self, tip: &str, group: &str) -> Result<Vec<String>, &'static str> {

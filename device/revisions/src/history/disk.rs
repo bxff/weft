@@ -149,6 +149,36 @@ impl Journal {
         })
     }
 
+    #[cfg(feature = "relay")]
+    pub(crate) fn check_pages(&self, parent: &str, source: &str) -> io::Result<()> {
+        let check = |bytes| {
+            self.history
+                .check_pages(parent, source, bytes)
+                .map_err(io::Error::other)
+        };
+        if let Some(id) = check(None)? {
+            let bytes = self
+                .read(&id, "content")?
+                .ok_or_else(|| io::Error::other(INVALID))?;
+            check(Some(bytes))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn submission(&self, id: &str, sealed: &[u8]) -> io::Result<(String, String)> {
+        let packet = decode(&self.history.vault, id, sealed).map_err(io::Error::other)?;
+        let h = &packet.header;
+        if !self.history.contains(id) {
+            packet.check_proposal().map_err(io::Error::other)?;
+            self.history.validate(&packet).map_err(io::Error::other)?;
+            if h.action == Action::Merge {
+                self.check_pages(&h.parent, &h.source)?;
+            }
+        }
+        Ok((packet.header.branch, packet.header.parent))
+    }
+
     /// A missing file is an edit only when explicitly supplied as None.
     pub fn add_change(
         &self,
@@ -300,4 +330,60 @@ fn read_packet(path: &Path) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(INVALID));
     }
     fs::read(path)
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
+    let page = "01234567-89ab-cdef-0123-456789abcdef";
+    let old = r#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[{"id":"01234567-89ab-cdef-0123-456789abcdef","idx":{"value":"aa"}}]}}"#;
+    let new = old.replace(page, "11234567-89ab-cdef-0123-456789abcdef");
+    for retirement_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+        let live = "01".repeat(16);
+        let mut save = |branch: &str, parent: &str, action, (file, bytes): (&str, &[u8])| {
+            let mut changes = Changes::new();
+            log.add_change(&mut changes, parent, file.into(), Some(bytes.to_vec()))
+                .unwrap();
+            let packet = log
+                .history
+                .prepare(branch.into(), parent.into(), action, String::new(), changes)
+                .unwrap();
+            let id = Vault::id(&packet);
+            log.append(&id, &packet).unwrap();
+            id
+        };
+        let root = save(&live, ROOT, Action::Edit, ("content", old.as_bytes()));
+        let ink = format!("{page}/ink");
+        let mut edits = [
+            ("content", new.as_bytes()),
+            (ink.as_str(), b"stroke".as_slice()),
+        ];
+        if !retirement_first {
+            edits.reverse();
+        }
+        let source = save(&"02".repeat(16), &root, Action::Fork, edits[1]);
+        let parent = save(&live, &root, Action::Edit, edits[0]);
+        let packet = log
+            .history
+            .prepare(
+                live,
+                parent.clone(),
+                Action::Merge,
+                source.clone(),
+                Changes::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            log.submission(&Vault::id(&packet), &packet)
+                .unwrap_err()
+                .to_string(),
+            "Concurrent page retirement"
+        );
+        // Replaying an old merge must not change an in-flight check of its inputs.
+        log.append(&Vault::id(&packet), &packet).unwrap();
+        assert!(log.submission(&Vault::id(&packet), &packet).is_ok());
+        assert!(log.check_pages(&parent, &source).is_err());
+    }
 }
