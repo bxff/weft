@@ -1,6 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 
+// One JSON string per writer or private branch. New branches must leave
+// room for every reader to submit a complete set of tips in one request.
+export const FRONTIER_BYTES = 1024 * 1024;
+const MAX_BRANCHES = Math.floor((FRONTIER_BYTES - 1) / 67);
+
 export type Revision = { id: string; branch: string; parent: string };
 type Stored = Revision & { bytes: Uint8Array; library: string };
 
@@ -44,21 +49,43 @@ export class EncryptedRevisions {
   }
 
   private position(user: string, library: string, id: string) {
-    return this.db.query<{ seq: number }, string[]>(
-      "SELECT seq FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
-    ).get(user, library, id)?.seq;
+    return this.db.query<{ seq: number; branch: string }, string[]>(
+      "SELECT seq, branch FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
+    ).get(user, library, id);
   }
 
-  since(user: string, library: string, after: string | null, inline = 0) {
+  // Seek once per branch, including branches this reader has never seen.
+  // Sequence numbers only order this batch. They never leave the relay.
+  since(user: string, library: string, have: string[], inline = 0) {
     return this.db.transaction(() => {
-      const seq = after === null ? 0 : this.position(user, library, after);
-      if (seq === undefined) return null;
-      // Cap each batch at 128 KiB of ciphertext before base64 encoding.
-      const first = Number.isInteger(inline) && inline > 0 && inline <= 128 ? seq + inline : null;
-      return this.db.query<Revision & { bytes: Uint8Array | null }, [number | null, string, string, number]>(`
+      const known = new Map<string, number>();
+      for (const id of have) {
+        const tip = this.position(user, library, id);
+        if (!tip || known.has(tip.branch)) return null;
+        known.set(tip.branch, tip.seq);
+      }
+      const next = this.db.query<{ branch: string }, string[]>(`
+        SELECT branch FROM encrypted_revisions WHERE user_id=? AND library=? AND branch>?
+        ORDER BY branch LIMIT 1
+      `);
+      const changes = this.db.query<{ seq: number }, [string, string, string, number, number]>(`
+        SELECT seq FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? AND seq>? AND seq<?
+        ORDER BY seq LIMIT 128
+      `);
+      const batch: number[] = [];
+      for (let row = next.get(user, library, ""); row; row = next.get(user, library, row.branch)) {
+        const missing = changes.all(user, library, row.branch, known.get(row.branch) ?? 0, batch[127] ?? Number.MAX_SAFE_INTEGER);
+        if (!missing.length) continue;
+        for (const { seq } of missing) batch.push(seq);
+        batch.sort((a, b) => a - b);
+        if (batch.length > 128) batch.length = 128;
+      }
+      if (!batch.length) return [];
+      const first = Number.isInteger(inline) && inline > 0 ? batch[inline - 1] ?? null : null;
+      return this.db.query<Revision & { bytes: Uint8Array | null }, [number | null, string, string, string]>(`
         SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=1024 THEN bytes END AS bytes
-        FROM encrypted_revisions WHERE user_id=? AND library=? AND seq>? ORDER BY seq LIMIT 128
-      `).all(first, user, library, seq).map(({ bytes, ...row }) => {
+        FROM encrypted_revisions WHERE user_id=? AND library=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq
+      `).all(first, user, library, JSON.stringify(batch)).map(({ bytes, ...row }) => {
         if (!bytes) return row;
         verify({ id: row.id, bytes });
         return { ...row, packet: Buffer.from(bytes).toString("base64") };
@@ -98,7 +125,14 @@ export class EncryptedRevisions {
       // A draft starts at an existing revision. Only the first branch creates a root.
       if (head || seq === 1) {
         if (parent !== (head ?? "new")) return null;
-      } else if (!this.position(user, library, parent)) return null;
+      } else {
+        if (!this.position(user, library, parent)) return null;
+        if (seq > MAX_BRANCHES && this.db.query(`
+          SELECT DISTINCT branch FROM encrypted_revisions WHERE user_id=? AND library=? LIMIT 1 OFFSET ?
+        `).get(user, library, MAX_BRANCHES - 1)) {
+          return Response.json({ error: "Too many notebook branches" }, { status: 422 });
+        }
+      }
 
       const refusal = admit(bytes.length + REVISION_OVERHEAD);
       if (refusal) return refusal;

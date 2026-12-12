@@ -3,7 +3,7 @@ use crate::{identifier, Action, Changes, Journal, Vault};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::{Client, RequestBuilder, Url};
 use serde::Deserialize;
-use std::{collections::HashSet, io, sync::Mutex, time::Duration};
+use std::{io, sync::Mutex, time::Duration};
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid encrypted notebook")
@@ -80,8 +80,6 @@ struct Feed {
     url: String,
     auth: Auth,
     live: String,
-    seen: HashSet<String>,
-    after: String,
 }
 
 // The companion shares its journal with the file watcher. SDK callers
@@ -114,6 +112,7 @@ struct Row {
     id: String,
     branch: String,
     parent: String,
+    packet: Option<String>,
 }
 
 impl Feed {
@@ -132,8 +131,6 @@ impl Feed {
             url: format!("{origin}/api/encrypted/{library}"),
             auth,
             live: library.into(),
-            seen: HashSet::new(),
-            after: String::new(),
         })
     }
 
@@ -177,74 +174,74 @@ impl Feed {
         Ok(())
     }
 
-    async fn pull(&mut self, mut disk: Storage<'_>, writer: Option<&str>) -> io::Result<()> {
+    async fn pull(&self, mut disk: Storage<'_>, writer: Option<&str>) -> io::Result<()> {
         loop {
-            let mut request = self.client.get(&self.url);
-            if !self.after.is_empty() {
-                request = request.query(&[("after", &self.after)]);
-            }
-            // Local capture order can differ from feed order. This count only
-            // hints which bodies to include. Verify every row on restart.
-            let known = disk
-                .with(|log| Ok(log.ids().len()))?
-                .saturating_sub(self.seen.len());
-            if known < 128 {
-                request = request.query(&[("inline", known + 1)]);
-            }
-            #[derive(Deserialize)]
-            struct Entry {
-                #[serde(flatten)]
-                row: Row,
-                packet: Option<String>,
-            }
-            let rows: Vec<Entry> =
-                serde_json::from_slice(&self.request(request, 256 << 10).await?)?;
+            let have = disk.with(|log| Ok(serde_json::to_vec(&log.history().frontier())?))?;
+            let request = self
+                .client
+                .post(&self.url)
+                .query(&[("inline", "1")])
+                .body(have);
+            let rows: Vec<Row> = serde_json::from_slice(&self.request(request, 256 << 10).await?)?;
             let count = rows.len();
             if count > 128 {
                 return Err(invalid());
             }
-            for Entry {
-                row: Row { id, branch, parent },
-                packet,
-            } in rows
-            {
-                if !identifier(&id, 64)
-                    || self.seen.contains(&id)
-                    || (parent == "new" && (!self.seen.is_empty() || branch != self.live))
-                    || (parent != "new" && !self.seen.contains(&parent))
-                {
-                    return Err(invalid());
-                }
-                let known = disk.with(|log| match log.route(&id) {
-                    Some(pair) if pair != (branch.as_str(), parent.as_str()) => Err(invalid()),
-                    entry => Ok(entry.is_some()),
-                })?;
-                if !known || packet.is_some() {
-                    if !known && writer == Some(&branch) {
-                        return Err(invalid());
-                    }
-                    let bytes = match packet {
-                        Some(body) => {
-                            let mut data = [0; 1024];
-                            let len = STANDARD
-                                .decode_slice(body, &mut data)
-                                .map_err(|_| invalid())?;
-                            data[..len].to_vec()
-                        }
-                        None => {
-                            self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
-                                .await?
-                        }
-                    };
-                    disk.with(|log| log.receive(&id, &bytes, &branch, &parent))?;
-                }
-                self.after.clone_from(&id);
-                self.seen.insert(id);
+            if count > 0 {
+                let result = self.receive(&mut disk, writer, rows).await;
+                // Keep the verified prefix even if a later download failed.
+                let _ = disk.with(|log| log.save_frontier());
+                result?;
             }
             if count < 128 {
                 return Ok(());
             }
         }
+    }
+
+    async fn receive(
+        &self,
+        disk: &mut Storage<'_>,
+        writer: Option<&str>,
+        rows: Vec<Row>,
+    ) -> io::Result<()> {
+        for Row {
+            id,
+            branch,
+            parent,
+            packet,
+        } in rows
+        {
+            if !identifier(&id, 64) || (parent == "new" && branch != self.live) {
+                return Err(invalid());
+            }
+            let known = disk.with(|log| match log.route(&id) {
+                Some(pair) if pair != (branch.as_str(), parent.as_str()) => Err(invalid()),
+                entry => Ok(entry.is_some()),
+            })?;
+            if !known || packet.is_some() {
+                if !known && writer == Some(&branch) {
+                    return Err(invalid());
+                }
+                let bytes = match packet {
+                    Some(body) => {
+                        let mut data = [0; 1024];
+                        let len = STANDARD
+                            .decode_slice(body, &mut data)
+                            .map_err(|_| invalid())?;
+                        data[..len].to_vec()
+                    }
+                    None => {
+                        self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
+                            .await?
+                    }
+                };
+                disk.with(|log| log.receive(&id, &bytes, &branch, &parent))?;
+            } else {
+                disk.with(|log| log.received_locally(&id))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -257,8 +254,8 @@ impl Relay {
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         self.pull(disk).await?;
-        if !self.feed.seen.contains(pin) || self.feed.seen.len() != disk.lock().unwrap().ids().len()
-        {
+        let log = disk.lock().unwrap();
+        if !log.history().is_confirmed(pin) || !log.history().fully_confirmed() {
             return Err(invalid());
         }
         Ok(())
@@ -271,17 +268,18 @@ impl Relay {
             let end = log.ids().len();
             (end, log.history().head(&self.writer).ok_or_else(invalid)?)
         };
-        while self.sent < end {
+        let mut initial = self.initial;
+        for slot in self.sent..end {
             let pending = Storage::Tablet(disk).with(|log| {
-                let id = &log.ids()[self.sent];
+                let id = &log.ids()[slot];
                 let (branch, parent) = log.route(id).ok_or_else(invalid)?;
                 // Only the originating tablet can have unsent live revisions
                 // before its first fork. Never republish a missing peer entry.
-                self.initial &= branch == self.feed.live;
-                if self.feed.seen.contains(id) {
+                initial &= branch == self.feed.live;
+                if log.history().is_confirmed(id) {
                     return Ok(None);
                 }
-                if branch != self.writer && !self.initial {
+                if branch != self.writer && !initial {
                     return Err(invalid());
                 }
                 Ok(Some((
@@ -294,11 +292,17 @@ impl Relay {
             if let Some((id, branch, parent, bytes)) = pending {
                 self.feed.put(&id, &branch, &parent, bytes).await?;
             }
-            self.sent += 1;
         }
-        if !self.feed.seen.contains(&source) {
+        if !disk.lock().unwrap().history().is_confirmed(&source) {
             self.pull(disk).await?;
+            if !disk.lock().unwrap().history().is_confirmed(&source) {
+                return Err(invalid());
+            }
         }
+        // A PUT can succeed and then disappear during a relay restore.
+        // Keep retrying the same bytes until we see this writer in the feed.
+        self.sent = end;
+        self.initial = initial;
         // Use the local tip frozen before upload, including on tablets
         // enrolled before Replica. A peer can disconnect after publishing.
         let peers = Storage::Tablet(disk).with(|log| {
@@ -309,7 +313,7 @@ impl Relay {
         })?;
         let mut held = Ok(());
         for tip in std::iter::once(source).chain(peers) {
-            if !self.feed.seen.contains(&tip) {
+            if !disk.lock().unwrap().history().is_confirmed(&tip) {
                 return Err(invalid());
             }
             let proposal = Storage::Tablet(disk).with(|log| self.propose(log, tip));
@@ -322,11 +326,11 @@ impl Relay {
                     continue;
                 }
             };
-            // Only the ordered feed can confirm a proposal won the live head.
+            // Accept the proposal only when it appears on the live branch.
             let id = Vault::id(&bytes);
             self.feed.put(&id, &self.feed.live, &parent, bytes).await?;
             self.pull(disk).await?;
-            if !self.feed.seen.contains(&id) {
+            if !disk.lock().unwrap().history().is_confirmed(&id) {
                 return Err(invalid());
             }
         }
@@ -448,9 +452,7 @@ impl Notebook {
     /// Pull all published branches. A truncated feed cannot replace local history.
     pub async fn sync(&mut self) -> io::Result<()> {
         self.feed.pull(Storage::Local(&mut self.log), None).await?;
-        if self.feed.seen.len() != self.log.ids().len()
-            || self.history().head(self.library()).is_none()
-        {
+        if !self.history().fully_confirmed() || self.history().head(self.library()).is_none() {
             return Err(invalid());
         }
         Ok(())
@@ -465,7 +467,7 @@ impl Notebook {
             .put(&id, &route[0], &route[1], sealed.to_vec())
             .await?;
         self.sync().await?;
-        if !self.feed.seen.contains(&id) {
+        if !self.history().is_confirmed(&id) {
             return Err(invalid());
         }
         Ok(id)

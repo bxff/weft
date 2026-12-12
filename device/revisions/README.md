@@ -55,6 +55,10 @@ Choose **Open notebook** to draw, type or edit layers. Use the page menu to inse
 
 While the notebook is open, Weft sends saved edits and checks for updates. A change from another device appears when you finish drawing or typing. Choose **Sync** to check immediately.
 
+Each device remembers the last revision it received from each writer. After a restart it sends those IDs to the relay and asks for what it missed. If two tablets both edited yesterday’s page offline, the order they reconnect doesn’t tell Weft which edits they saw. Each save records its starting revision. A merge links to both versions.
+
+The relay can group encrypted saves by branch and see their sizes and upload times. The clients decrypt the changes and check their history. If the relay no longer recognizes one of those IDs, sync stops and keeps the local copy.
+
 Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. It can also combine new pen strokes on the same page when both writers kept the default layer and earlier ink intact. Pages with text, images or browser shapes still need the browser for overlapping edits.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.

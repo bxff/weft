@@ -33,6 +33,7 @@ import {
   signSelfHostToken,
 } from "./auth";
 import { MAX_TEXT_UNITS, PageTextError, decodeSnapshotBatch, encodeSnapshot, InkIdentityConflict, SceneEraseAuthorConflict, SNAPSHOT_BATCH_CONTENT_TYPE, SnapshotImageConflict } from "@weft/sync-engine";
+import { FRONTIER_BYTES } from "./encrypted-revisions";
 import { accountExportHasMissingImages, streamNotebookExport } from "./account-export";
 import { SourceProofBusy } from "./source-pressure";
 import { HOSTED_STORAGE_RESERVE, isStorageCapacityError, StorageHeadroomError } from "./storage-headroom";
@@ -1041,9 +1042,20 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (!encrypted || !revisions || !match) return json({ error: "not found" }, 404);
         const library = match[1]!, id = match[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
-        if (req.method === "GET" && !id) {
-          const rows = revisions.since(user, library, url.searchParams.get("after"), Number(url.searchParams.get("inline")));
-          return rows ? json(rows, 200, headers) : json({ error: "Unknown revision" }, 409, headers);
+        const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
+          (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user);
+        if (!id && (req.method === "GET" || req.method === "POST")) {
+          if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
+          const body = req.method === "POST" ? await readJson(req, FRONTIER_BYTES) : { text: "[]" };
+          if ("error" in body) return body.error;
+          if (store.isAccountFenced(user)) return accountClosed();
+          if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
+          const have = JSON.parse(body.text);
+          if (!Array.isArray(have) || have.some(tip => typeof tip !== "string" || !/^[a-f0-9]{64}$/.test(tip))) {
+            return json({ error: "Invalid revision list" }, 400, headers);
+          }
+          const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")));
+          return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);
         }
         if (req.method === "GET" && id) {
           const row = revisions.read(user, library, id);
@@ -1064,8 +1076,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (bytes.length < 41 || bytes[0] !== 1 || hash(bytes) !== id) {
           return json({ error: "Invalid encrypted revision" }, 400);
         }
-        if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
-            (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!, true) !== user)) {
+        if (expired()) {
           return json({ error: "unauthorized" }, 401);
         }
         const result = revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));

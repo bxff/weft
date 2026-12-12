@@ -120,6 +120,8 @@ impl Journal {
             log.remove_original(slot)?;
         }
         log.compact()?;
+        #[cfg(feature = "relay")]
+        log.load_frontier();
         Ok(log)
     }
 
@@ -327,6 +329,47 @@ impl Journal {
         Ok(())
     }
 
+    // A lost cache costs a new listing. It never discards a packet or
+    // advances past a local capture that the relay has not acknowledged.
+    #[cfg(feature = "relay")]
+    fn load_frontier(&mut self) {
+        let h = &mut self.history;
+        let Some(bytes) = read_bounded(&self.root.join(".pending-frontier"), 1 << 20)
+            .ok()
+            .and_then(|v| h.vault.decrypt(Kind::Data, &v, "frontier/1").ok())
+        else {
+            return;
+        };
+        let Ok(tips) = postcard::from_bytes::<Vec<&str>>(&bytes) else {
+            return;
+        };
+        if tips.iter().all(|id| h.contains(id)) {
+            for id in tips {
+                h.confirm(id);
+            }
+        }
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn save_frontier(&self) -> io::Result<()> {
+        let bytes = postcard::to_allocvec(&self.history.frontier()).map_err(io::Error::other)?;
+        let sealed = self
+            .history
+            .vault
+            .encrypt(Kind::Data, &bytes, "frontier/1")
+            .map_err(io::Error::other)?;
+        self.cache(&self.root.join(".pending-frontier"), &sealed)
+    }
+
+    #[cfg(feature = "relay")]
+    pub(crate) fn received_locally(&mut self, id: &str) -> io::Result<()> {
+        let h = &mut self.history;
+        h.check_receipt(id, &h.entries[id].header)
+            .map_err(io::Error::other)?;
+        h.confirm(id);
+        Ok(())
+    }
+
     #[cfg(feature = "relay")]
     pub(crate) fn check_pages(&self, parent: &str, source: &str) -> io::Result<()> {
         let check = |bytes| {
@@ -469,7 +512,9 @@ impl Journal {
         branch: &str,
         parent: &str,
     ) -> io::Result<()> {
-        self.accept(id, sealed, true, Some((branch, parent)))
+        self.accept(id, sealed, true, Some((branch, parent)))?;
+        self.history.confirm(id);
+        Ok(())
     }
 
     fn persist(&mut self, path: &Path, sealed: &[u8]) -> io::Result<()> {
@@ -502,7 +547,7 @@ impl Journal {
         }
         let Some((header, files)) = self
             .history
-            .incoming(id, sealed, route)
+            .incoming(id, sealed, route, route.is_some())
             .map_err(io::Error::other)?
         else {
             self.packet(id)?;
@@ -561,6 +606,32 @@ fn save(
     let id = Vault::id(&packet);
     log.append(&id, &packet).unwrap();
     id
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn restart_keeps_confirmed_tips_separate_from_offline_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let (live, writer) = ("01".repeat(16), "02".repeat(16));
+    let mut log = open();
+    let root = save(&mut log, &live, ROOT, Action::Edit, ("a", b"first"));
+    let fork = save(&mut log, &writer, &root, Action::Replica, ("b", b"ink"));
+    let pending = save(&mut log, &writer, &fork, Action::Edit, ("b", b"offline"));
+    let peer = save(&mut log, &live, &root, Action::Edit, ("a", b"peer"));
+    for id in [&root, &peer, &fork] {
+        log.received_locally(id).unwrap();
+    }
+    log.save_frontier().unwrap();
+    drop(log);
+    let log = open();
+    assert_eq!(log.history.frontier(), [peer, fork]);
+    assert!(!log.history.is_confirmed(&pending));
+    drop(log);
+    fs::write(dir.path().join(".pending-frontier"), b"truncated").unwrap();
+    let log = open();
+    assert!(log.history.frontier().is_empty());
+    assert_eq!(log.read(&pending, "b").unwrap().unwrap(), b"offline");
 }
 
 #[cfg(all(test, feature = "relay"))]

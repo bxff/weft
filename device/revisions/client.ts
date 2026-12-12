@@ -133,7 +133,6 @@ export class Notebook {
     private readonly tips = new Map<string, string>()
     private readonly unsent = new Map<string, string>()
     private count = 0
-    private last = ''
     private installing = false
     private closed = false
     private pulls = Promise.resolve()
@@ -156,13 +155,14 @@ export class Notebook {
             if (book.cursor) {
                 const { count, last } = decode(book.cursor)
                 if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
+                let lastSeen
                 while (book.count < count) {
                     const row: Header = decode(await book.required('entry/' + book.count))
-                    book.history.ingest(row.branch, row.parent, row.id, await book.required(row.id))
+                    book.history.receive(row.branch, row.parent, row.id, await book.required(row.id))
                     book.count++
-                    book.last = row.id
+                    lastSeen = row.id
                 }
-                if (last !== book.last) throw Error('Incomplete history')
+                if (last !== lastSeen) throw Error('Incomplete history')
             }
             const drafts = book.prefix + 'draft/'
             for (const name of await store.keys(drafts)) {
@@ -253,7 +253,7 @@ export class Notebook {
         if (!legacy && /^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
         if (legacy && !/^chk_[a-f0-9]{64}$/.test(token)) throw Error('Expected a legacy API key')
         const response = await fetch((legacy?.base ?? this.url) + path, {
-            method: body ? 'PUT' : 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
+            method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
         })
@@ -676,10 +676,7 @@ export class Notebook {
 
     private async receive(inline: boolean, signal?: AbortSignal) {
         while (true) {
-            const query = new URLSearchParams()
-            if (this.last) query.set('after', this.last)
-            if (inline) query.set('inline', '1')
-            const feed = await this.request('?' + query, signal)
+            const feed = await this.request(inline ? '?inline=1' : '', signal, { body: encode(this.index.frontier()) })
             const rows: (Header & { packet?: string })[] = await feed.json()
             if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
             for (const { id, branch, parent, packet } of rows) {
@@ -695,13 +692,10 @@ export class Notebook {
                 }
                 sealed ??= new Uint8Array(await (await this.request('/' + id, signal)).arrayBuffer())
                 await this.write(async () => {
-                    if (this.index.contains(id) && !this.unsent.has(id)) throw Error('Duplicate revision')
-                    if (this.unsent.has(parent)) throw Error('Missing draft parent')
-                    this.history.ingest(branch, parent, id, sealed)
+                    this.index.receive(branch, parent, id, sealed)
                     this.installing = true
                     const cursor = encode({ count: this.count + 1, last: id })
                     try {
-                        if (this.unsent.has(this.history.source(id)!)) throw Error('Missing draft source')
                         const outcome = await this.store.commitSave?.({
                             expected: [this.cursor, local],
                             checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
@@ -723,7 +717,6 @@ export class Notebook {
                     this.unsent.delete(id)
                     this.count++
                     this.cursor = cursor
-                    this.last = id
                 })
             }
             if (rows.length < 128) return

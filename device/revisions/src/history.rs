@@ -272,6 +272,8 @@ pub struct History {
     entries: IndexMap<String, Entry>,
     heads: BTreeMap<String, Branch>,
     parts: BTreeMap<String, String>,
+    // Last confirmed physical packet per branch. Local edits can be ahead.
+    confirmed: BTreeMap<String, usize>,
     live: String,
 }
 
@@ -310,16 +312,43 @@ impl History {
         id: &str,
         sealed: &[u8],
         route: Option<(&str, &str)>,
+        receipt: bool,
     ) -> Result<Option<(Header, Files)>, &'static str> {
         let packet = decode(&self.vault, id, sealed)?;
         if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
             return Err(INVALID);
+        }
+        if receipt {
+            self.check_receipt(id, &packet.header)?;
         }
         if self.contains(id) {
             return Ok(None);
         }
         let files = self.validate(&packet, false)?;
         Ok(Some((packet.header, files)))
+    }
+
+    #[cfg(all(unix, feature = "relay"))]
+    pub(crate) fn fully_confirmed(&self) -> bool {
+        self.parts
+            .values()
+            .chain(self.heads.values().map(|b| &b.tip))
+            .all(|id| self.is_confirmed(id))
+    }
+
+    fn check_receipt(&self, id: &str, header: &Header) -> Result<(), &'static str> {
+        if self.is_confirmed(id)
+            || (header.parent != ROOT && !self.is_confirmed(&header.parent))
+            || (!header.source.is_empty() && !self.is_confirmed(&header.source))
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    fn confirm(&mut self, id: &str) {
+        let (slot, _, entry) = self.entries.get_full(id).unwrap();
+        self.confirmed.insert(entry.header.branch.clone(), slot);
     }
 
     fn install(&mut self, id: &str, header: Header, files: Files) {
@@ -816,6 +845,7 @@ impl History {
             entries: IndexMap::new(),
             heads: BTreeMap::new(),
             parts: BTreeMap::new(),
+            confirmed: BTreeMap::new(),
             live: String::new(),
         }
     }
@@ -1007,9 +1037,40 @@ impl History {
         id: &str,
         sealed: &[u8],
     ) -> Result<(), &'static str> {
-        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)))? {
+        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)), false)? {
             self.install(id, header, files);
         }
+        Ok(())
+    }
+
+    /// A branch advances one packet at a time. Slot order is meaningful
+    /// only within that branch, even when the local journal interleaves peers.
+    pub fn is_confirmed(&self, id: &str) -> bool {
+        self.entries.get_full(id).is_some_and(|(slot, _, e)| {
+            self.confirmed
+                .get(&e.header.branch)
+                .is_some_and(|&tip| slot <= tip)
+        })
+    }
+
+    pub fn frontier(&self) -> Vec<String> {
+        self.confirmed
+            .values()
+            .map(|&slot| self.entries.get_index(slot).unwrap().0.clone())
+            .collect()
+    }
+
+    pub fn receive(
+        &mut self,
+        branch: &str,
+        parent: &str,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
+        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)), true)? {
+            self.install(id, header, files);
+        }
+        self.confirm(id);
         Ok(())
     }
 

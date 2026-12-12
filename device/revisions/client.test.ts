@@ -953,7 +953,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         expect(await book.read(joined, 'other/ink')).toEqual(encode('concurrent'))
         expect(await book.pending()).toEqual([])
         await second.pull()
-        const writer = relay.store.encrypted!.since('u', library, root)!.find(row => row.id === saved)!.branch
+        const writer = relay.store.encrypted!.since('u', library, [root])!.find(row => row.id === saved)!.branch
         await expect(second.stageAdoption(writer, joined, book.head(library)!)).rejects.toThrow('Reopen this draft')
         second.close()
         book.close()

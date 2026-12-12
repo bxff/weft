@@ -94,8 +94,17 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
     let mut restarted = history();
     disk.swap(1, 2); // a previously frozen fork arrived after the live edit
     for (branch, parent, id, bytes) in &disk {
-        restarted.ingest(branch, parent, id, bytes).unwrap();
+        if id == &a {
+            // The fork is on disk, but the relay has not confirmed its upload.
+            restarted.ingest(branch, parent, id, bytes).unwrap();
+            let (live, before, receipt, seal) = &disk[3];
+            assert!(restarted.receive(live, before, receipt, seal).is_err());
+            assert!(!restarted.contains(receipt));
+            assert_eq!(restarted.frontier(), std::slice::from_ref(&b));
+        }
+        restarted.receive(branch, parent, id, bytes).unwrap();
     }
+    assert_eq!(restarted.frontier(), [restored.clone(), next.clone()]);
     // The draft has identical ink but its cache belongs to another revision.
     assert!(restarted.resume(&a, "ink", &cached).is_err());
     let mut corrupt = cached.clone();

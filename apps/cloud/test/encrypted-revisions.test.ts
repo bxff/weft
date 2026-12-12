@@ -22,6 +22,10 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
       headers: { authorization: "Bearer dev:" + user, ...(parent && { "x-base-revision": parent }) },
       ...(body && { body }),
     }));
+  const pull = (have: string[], query = "", user = "owner") =>
+    server.fetch(new Request("http://localhost/api/encrypted/" + library + query, {
+      method: "POST", headers: { authorization: "Bearer dev:" + user }, body: JSON.stringify(have),
+    }));
   const put = (n: number, parent: string, branch = main) =>
     request("/" + digest(packet(n)) + "?branch=" + branch, "owner", packet(n), parent);
   const [a, b, c, d] = [1, 2, 3, 4].map(i => digest(packet(i))) as [string, string, string, string];
@@ -71,13 +75,19 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect((await put(3, a, draft)).status).toBe(200);
     expect((await put(2, a, draft)).status).toBe(409);
     expect((await put(2, b)).status).toBe(409);
-    expect(await (await request("?after=" + a)).json()).toEqual([
+    expect(await (await pull([a])).json()).toEqual([
       { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft },
     ]);
-    expect(await (await request("?after=" + a + "&inline=2")).json()).toEqual([
+    expect(await (await pull([a], "?inline=2")).json()).toEqual([
       { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft, packet: packet(3).toString("base64") },
     ]);
-    expect((await request("?after=" + d)).status).toBe(409);
+    expect(await (await pull([a, c])).json()).toEqual([{ id: b, parent: a, branch: main }]);
+    expect(await (await pull([b])).json()).toEqual([{ id: c, parent: a, branch: draft }]);
+    expect((await pull([a, b])).status).toBe(409);
+    expect((await pull([d])).status).toBe(409);
+    expect((await pull([c], "", "other")).status).toBe(409);
+    expect((await pull(["bad"])).status).toBe(400);
+    expect((await request("?after=" + c)).status).toBe(409);
     expect((await request("/" + a, "other")).status).toBe(404);
     expect(await (await request("", "other")).json()).toEqual([]);
     const used = server.store.usageBytes("owner", "created");
@@ -98,7 +108,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect((await tablet(feed)).status).toBe(401);
     expect((await put(4, b)).status).toBe(507);
     expect(await (await put(1, "new")).json()).toEqual({ id: a, head: b });
-    expect(await (await request("?after=" + c)).json()).toEqual([]);
+    expect(await (await pull([c, b])).json()).toEqual([]);
     expect(Buffer.from(await (await request("/" + a)).arrayBuffer())).toEqual(packet(1));
     expect(server.store.usageBytes("owner", "created")).toBe(used);
     server.store.setUserQuota("owner", "created", null);
@@ -113,7 +123,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect(archive.includes(packet(3))).toBe(true);
     expect(archive.includes(Buffer.from(c))).toBe(true);
     server.store.stageAccountPurge("owner");
-    expect(server.store.encrypted!.since("owner", library, null)).toEqual([]);
+    expect(server.store.encrypted!.since("owner", library, [])).toEqual([]);
     expect((await put(4, "new")).status).toBe(410);
   } finally {
     server.stop();
