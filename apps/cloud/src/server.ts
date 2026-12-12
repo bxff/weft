@@ -274,6 +274,7 @@ type CloudOptions = {
   testClerkJwtKey?: string;
   testAccountDeletionRetryMs?: number;
   testBillingProvider?: BillingProvider;
+  encryptedSync?: boolean;
   experimentalNativeBranch?: boolean;
   nativeTextConvergence?: boolean;
 };
@@ -325,7 +326,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let stopping = false;
   const dbPath = opts.db ?? ":memory:";
   const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
-  const store = new CloudStore(dbPath, { nativeTextConvergence });
+  const encrypted = opts.encryptedSync ?? process.env.WEFT_ENCRYPTED_SYNC === "1";
+  const store = new CloudStore(dbPath, { nativeTextConvergence, encrypted });
   store.guardDeletionLedgerStartup(dbPath, process.env, prepared?.snapshot);
   if (process.env.CLERK_SECRET_KEY || CAPACITY_BYTES > 0 || process.env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.trim() ||
       process.env.WEFT_RETENTION_CAPSULE_DIR) {
@@ -1019,6 +1021,44 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       counters.requests++;
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
+
+      if (path.startsWith("/api/encrypted/")) {
+        const revisions = store.encrypted;
+        const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
+        if (!encrypted || !revisions || !match) return json({ error: "not found" }, 404);
+        const library = match[1]!, id = match[2];
+        const headers = { ...CORS, "cache-control": "private, no-store" };
+        if (req.method === "GET" && !id) {
+          const rows = revisions.since(user, library, url.searchParams.get("after"));
+          return rows ? json(rows, 200, headers) : json({ error: "Unknown revision" }, 409, headers);
+        }
+        if (req.method === "GET" && id) {
+          const row = revisions.read(user, library, id);
+          return row ? new Response(Buffer.from(row.bytes), { headers: { ...headers, "content-type": "application/octet-stream" } })
+            : json({ error: "not found" }, 404, headers);
+        }
+        if (req.method !== "PUT" || !id) return json({ error: "method not allowed" }, 405);
+        const branch = url.searchParams.get("branch");
+        const parent = req.headers.get("x-base-revision");
+        if (!branch || !/^[a-f0-9]{32}$/.test(branch) || !parent ||
+            (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent))) {
+          return json({ error: "Invalid branch or parent" }, 400);
+        }
+        const body = await readBytes(req, MAX_RM, touchDevice);
+        if ("error" in body) return body.error;
+        if (store.isAccountFenced(user)) return accountClosed();
+        const { bytes } = body;
+        if (bytes.length < 41 || bytes[0] !== 1 || new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
+          return json({ error: "Invalid encrypted revision" }, 400);
+        }
+        if ((auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
+            (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!) !== user)) {
+          return json({ error: "unauthorized" }, 401);
+        }
+        const result = revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
+        if (result instanceof Response) return result;
+        return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
+      }
 
       const freeWindow = syncWindow.free(user);
       const retentionHeaders = { "cache-control": "private, no-store", vary: "Authorization, X-Device-Token" };

@@ -42,9 +42,9 @@ export function accountReceiptTables(db: Database): ReceiptTable[] {
   });
 }
 
-export function accountRetentionTables(db: Database): "document_retention"[] {
-  return db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='document_retention'").get()
-    ? ["document_retention"] : [];
+const OPTIONAL_TABLES = ["document_retention", "encrypted_revisions"] as const;
+export function optionalAccountTables(db: Database) {
+  return OPTIONAL_TABLES.filter(table => db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table));
 }
 
 // A relay rolled back after paired sync still owns these rows.
@@ -76,10 +76,10 @@ export function accountNativeInkTables(db: Database): NativeInkTable[] {
 }
 
 const REQUIRED_TABLES = [...ACCOUNT_PURGE_ORDER, "config"];
-const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, ...NATIVE_INK_TABLES, "document_retention", "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
+const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, ...NATIVE_INK_TABLES, ...OPTIONAL_TABLES, "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
 
 interface RelayAccountPurgePlan {
-  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | NativeInkTable | "document_retention"; count: number }>;
+  rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | NativeInkTable | typeof OPTIONAL_TABLES[number]; count: number }>;
   blobs: ReadonlyArray<{ folder: "" | "snapshots" | "capsules"; name: string }>;
 }
 
@@ -100,7 +100,7 @@ export function planRelayAccountPurge(db: Database, userId: string): RelayAccoun
 
     // Run after parent page history so trigger-owned receipts go first, then
     // explicitly sweep orphan receipts whose page stream is already absent.
-    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...accountRetentionTables(db)].map(table => ({
+    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...optionalAccountTables(db)].map(table => ({
       table,
       count: db.query<{ count: number }, [string]>(
         `SELECT COUNT(*) AS count FROM ${table} WHERE user_id = ?`,

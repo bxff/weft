@@ -3,6 +3,7 @@
  * rmsyncd (sha256 of bytes; missing page == empty revision '').
  */
 
+import { EncryptedRevisions, REVISION_OVERHEAD } from "./encrypted-revisions";
 import { ImportError, validateImportParent, type DocumentImport } from "./document-import";
 import { editPageText, pageText, PageTextError, parseTextPage } from "./page-text";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
@@ -525,17 +526,21 @@ export class CloudStore {
   private readonly hasNativeInkMoves: boolean;
   private readonly deferredCompactions = new Map<string, number>();
   private db: Database;
+  readonly encrypted: EncryptedRevisions | undefined;
+  private readonly usageTables = USAGE_TABLES.slice();
   private readonly opColumn: OpStorageColumn;
   private stagedPageFiles: string[] | null = null;
   private retiredPageFiles: string[] | null = null;
   /** Directory for large blobs (document source files) kept off the DB. */
   private filesDir: string;
   private readonly nativeTextConvergence: boolean;
-  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false } = {}) {
+  constructor(path = ":memory:", { readOnly = false, nativeTextConvergence = false, encrypted = false } = {}) {
     if (readOnly && path === ":memory:") throw new Error("Export snapshot requires a file-backed database");
     this.readOnly = readOnly;
     this.dbPath = path;
     this.db = new Database(path, readOnly ? { readonly: true } : undefined);
+    this.encrypted = EncryptedRevisions.open(this.db, encrypted && !readOnly);
+    if (this.encrypted) this.usageTables.push(["encrypted_revisions", "bytes", "created"]);
     this.nativeTextConvergence = nativeTextConvergence;
     this.opColumn = opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
@@ -1074,7 +1079,7 @@ export class CloudStore {
       for (const event of ["ai", "ad", "au"]) {
         this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
       }
-      for (const [table, column, cls] of USAGE_TABLES) {
+      for (const [table, column, cls] of this.usageTables) {
         ensureUsageTriggers(this.db, table, cls,
           this.usageSize(table, column, "OLD."), this.usageSize(table, column, "NEW."));
       }
@@ -1083,6 +1088,7 @@ export class CloudStore {
   }
 
   private usageSize(table: string, column: string | null, prefix: "" | "OLD." | "NEW." = ""): string {
+    if (table === "encrypted_revisions") return `(length(${prefix}bytes) + ${REVISION_OVERHEAD})`;
     if (table === "page_ops") return opUsageSize(this.opColumn, prefix);
     if (table === "page_snapshots") return snapshotUsageSize(prefix);
     return storageBytes(column, prefix);
@@ -1092,7 +1098,7 @@ export class CloudStore {
   private recomputeUsage(): void {
     this.db.transaction(() => {
       this.db.run("DELETE FROM user_usage");
-      for (const [table, column, cls] of USAGE_TABLES) {
+      for (const [table, column, cls] of this.usageTables) {
         this.db.run(
           `INSERT INTO user_usage(user_id, class, bytes)
              SELECT user_id, '${cls}', COALESCE(SUM(${this.usageSize(table, column)}), 0)
@@ -2332,7 +2338,7 @@ export class CloudStore {
         return pages.every(p => !retained.has(p.id) || this.verifyRecoveredPage(user, notebook.id, p.id))
           ? "replay" : "unverified";
       }
-      const hasRows = USAGE_TABLES.some(([table]) =>
+      const hasRows = this.usageTables.some(([table]) =>
         !!this.db.query(`SELECT 1 FROM ${table} WHERE user_id=? LIMIT 1`).get(user));
       if (receipt || list.documents.length || hasRows ||
           this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? LIMIT 1").get(user)) {

@@ -1,0 +1,93 @@
+import type { Database } from "bun:sqlite";
+import { withFullDurability } from "./sqlite-durability";
+
+export type Revision = { id: string; branch: string; parent: string };
+type Stored = Revision & { bytes: Uint8Array; library: string };
+
+// One row is the publication, its retry receipt and its position in the feed.
+// Branch names, edit records and content dependencies stay inside the envelope.
+export class EncryptedRevisions {
+  constructor(private db: Database) {}
+
+  static open(db: Database, create: boolean) {
+    if (create) db.exec(`
+      CREATE TABLE IF NOT EXISTS encrypted_revisions (
+        user_id TEXT NOT NULL, library TEXT NOT NULL, seq INTEGER NOT NULL,
+        branch TEXT NOT NULL, parent TEXT NOT NULL, id TEXT NOT NULL, bytes BLOB NOT NULL,
+        PRIMARY KEY (user_id, library, seq), UNIQUE (user_id, library, id)
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS encrypted_heads ON encrypted_revisions(user_id, library, branch, seq);
+    `);
+    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='encrypted_revisions'").get()) {
+      return new EncryptedRevisions(db);
+    }
+  }
+
+  private position(user: string, library: string, id: string) {
+    return this.db.query<{ seq: number }, string[]>(
+      "SELECT seq FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
+    ).get(user, library, id)?.seq;
+  }
+
+  since(user: string, library: string, after: string | null) {
+    return this.db.transaction(() => {
+      const seq = after === null ? 0 : this.position(user, library, after);
+      if (seq === undefined) return null;
+      return this.db.query<Revision, [string, string, number]>(`
+        SELECT id, branch, parent FROM encrypted_revisions
+        WHERE user_id=? AND library=? AND seq>? ORDER BY seq LIMIT 128
+      `).all(user, library, seq);
+    })();
+  }
+
+  read(user: string, library: string, id: string) {
+    const row = this.db.query<Stored, string[]>(
+      "SELECT library, branch, parent, id, bytes FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
+    ).get(user, library, id);
+    if (row) verify(row);
+    return row;
+  }
+
+  *export(user: string) {
+    for (const row of this.db.query<Stored, [string]>(
+      "SELECT library, branch, parent, id, bytes FROM encrypted_revisions WHERE user_id=? ORDER BY library, seq",
+    ).iterate(user)) {
+      verify(row);
+      yield row;
+    }
+  }
+
+  append(user: string, record: Stored, admit: (growth: number) => Response | null) {
+    const { library, branch, parent, id, bytes } = record;
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      const head = this.db.query<{ id: string }, string[]>(`
+        SELECT id FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? ORDER BY seq DESC LIMIT 1
+      `).get(user, library, branch)?.id;
+      const prior = this.read(user, library, id);
+      if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
+
+      const seq = this.db.query<{ next: number }, string[]>(`
+        SELECT coalesce(max(seq),0)+1 AS next FROM encrypted_revisions WHERE user_id=? AND library=?
+      `).get(user, library)!.next;
+      // A draft starts at an existing revision. Only the first branch creates a root.
+      if (head || seq === 1) {
+        if (parent !== (head ?? "new")) return null;
+      } else if (!this.position(user, library, parent)) return null;
+
+      const refusal = admit(bytes.length + REVISION_OVERHEAD);
+      if (refusal) return refusal;
+      this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)`, [user, library, seq, branch, parent, id, bytes]);
+      return { id, head: id };
+    }).immediate(), "at-least-FULL");
+  }
+}
+
+// Account for the fixed IDs, index entries and row overhead, including tiny edits.
+export const REVISION_OVERHEAD = 512;
+
+function verify({ id, bytes }: Stored) {
+  if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
+    throw new Error("Encrypted revision failed its integrity check");
+  }
+}

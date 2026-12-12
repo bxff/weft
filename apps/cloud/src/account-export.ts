@@ -104,7 +104,7 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
   async function* entries() {
     yield* tarEntry("about.json", json({
       format: "weft-notebooks-v1", exportedAt: new Date().toISOString(),
-      scope: "Visible synced library and account templates at download start. Excludes trashed, deleted, excluded, tablet-only and retained orphaned content, login data, and history.",
+      scope: "Visible synced library and account templates at download start. Excludes trashed, deleted, excluded, tablet-only and retained orphaned content, login data, and ordinary history. Encrypted libraries include their sealed revision history.",
       integrity: "If complete.json is missing, this download is incomplete. Request a new export.",
     }), open);
     const documents = visibleLibrary(store, user);
@@ -147,6 +147,13 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
       if (!bytes) throw new Error("A template changed during export");
       yield* tarEntry("templates/" + i + "/template.json", json(template), open);
       yield* tarEntry("templates/" + i + "/content", bytes.bytes, open);
+    }
+    let sequence = 0;
+    for (const { bytes, ...header } of store.encrypted?.export(user) ?? []) {
+      open();
+      const path = "encrypted/" + sequence++;
+      yield* tarEntry(path + "/revision.json", json(header), open);
+      yield* tarEntry(path + "/content", bytes, open);
     }
     const end: Uint8Array[] = [];
     for await (const part of tarEntry("complete.json", json({ complete: true }), open)) end.push(part);
