@@ -1,0 +1,64 @@
+# Encrypted notebook preview
+
+Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
+
+## Try it locally
+
+From the repository root, with Bun and Rust installed, run the integration test. It starts a local relay and two companion profiles, edits a copy of a notebook and checks the files after a restart. No tablet is required.
+
+```sh
+bun install --frozen-lockfile
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.123 --locked
+sh device/revisions/build.sh
+(cd device && cargo build --release --locked -p rmsyncd)
+HOST=127.0.0.1 bun test device/revisions/client.test.ts
+```
+
+Build the site after the WebAssembly client. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
+
+```sh
+bun run --cwd apps/web build
+HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=1 bun apps/cloud/src/server.ts \
+  --static-dir apps/web/build --db "$(mktemp -d)/preview.db"
+```
+
+[Sign in](http://127.0.0.1:8080/login) with that password in a fresh browser profile. In **Settings → Access → Encrypted notebooks**, create a profile with the UUID of a test notebook. Store the recovery key separately. The profile contains both the decryption key and a device token. Keep both files outside the checkout and the notebook directory. Set the profile’s permissions to `0600`.
+
+To run the companion on a local copy, set `TEST_LIBRARY` to the directory containing the notebook’s `.metadata`, `.content` and page folder. Set `PROFILE` to the path of the downloaded profile. The companion stores encrypted history beside it.
+
+```sh
+device/target/release/rmsyncd --no-dbus --port 0 \
+  --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
+```
+
+After the first upload, **Check a recovery key** verifies the notebook without writing to it. Save the updated key to record the latest revision. **Add tablet** creates a new writer for a second copy that matches that revision exactly.
+
+**Sync changes** merges uploaded tablet edits in the browser. Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. The companion alone can combine edits to different pages.
+
+If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
+
+## Read a page with Bun
+
+Save this script in the repository root. Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to an API key from Access and `PAGE_ID` to a page UUID. Set `WEFT_KEY_FILE` to the recovery file path. The API key authorizes requests. The recovery key decrypts the response.
+
+```ts
+import { init, MemoryStorage, Notebook } from './device/revisions/client'
+
+const wasm = Bun.file('device/target/revisions/weft_revisions_bg.wasm')
+await init({ module_or_path: await wasm.arrayBuffer() })
+const { book, tip } = await Notebook.recover(
+    await Bun.file(process.env.WEFT_KEY_FILE!).text(),
+    process.env.WEFT_RELAY!,
+    async () => process.env.WEFT_API_KEY!, new MemoryStorage(),
+)
+try {
+    const page = await book.read(tip, process.env.PAGE_ID + '/ink')
+    if (!page) throw Error('Page not found')
+    console.log(page.byteLength)
+} finally {
+    book.close()
+}
+```
+
+The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
