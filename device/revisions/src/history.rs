@@ -504,6 +504,16 @@ impl History {
         self.entries.contains_key(id)
     }
 
+    // Every branch advances linearly, so all of its accepted revisions are
+    // ancestors of the current tip. A draft receipt cannot pin a live page.
+    pub fn live_contains(&self, branch: &str, id: &str) -> bool {
+        branch == self.live
+            && self
+                .entries
+                .get(id)
+                .is_some_and(|e| e.header.branch == branch)
+    }
+
     pub fn head(&self, branch: &str) -> Option<String> {
         self.heads.get(branch).cloned()
     }

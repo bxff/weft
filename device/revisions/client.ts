@@ -2,7 +2,7 @@
 // owns the credential and supplies authorization separately for each request.
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import init, { Action, Changes, History, Vault } from '../target/revisions/weft_revisions.js'
-import { IdbStorage, MemoryStorage, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
+import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
 export type NotebookKey = { relay: string; library: string; key: string }
@@ -27,6 +27,28 @@ export function newNotebookKey(relay: string): NotebookKey {
     }
 }
 
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+
+function validateKey({ library, key }: NotebookKey) {
+    if (typeof library !== 'string' || !/^[0-9a-f]{32}$/.test(library) ||
+        typeof key !== 'string' || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid notebook key')
+}
+
+// Save the tablet profile and separate recovery file with mode 0600.
+// An existing credential can enable sync on a previously offline notebook.
+export function createTabletEnrollment(trustedRelay: string, document: string, token: string, credential = newNotebookKey(trustedRelay)) {
+    validateKey(credential)
+    if (typeof document !== 'string' || !uuid.test(document) || typeof token !== 'string' || !/^chd_[0-9a-f]{32}$/.test(token)) throw Error('Invalid tablet enrollment')
+    const { library, key } = credential
+    const relay = origin(trustedRelay)
+    if (relay !== origin(credential.relay)) throw Error('Unexpected relay')
+    const replica = crypto.randomUUID().replaceAll('-', '')
+    return {
+        profile: { encrypted: [{ document, library, key }], sync: { relay, token, replica } },
+        keyFile: JSON.stringify({ version: 1, relay, library, key, document, revision: null }),
+    }
+}
+
 export class Notebook {
     private readonly history: History
     private readonly url: string
@@ -40,7 +62,7 @@ export class Notebook {
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         const { relay, library, key } = credential
-        if (!/^[0-9a-f]{32}$/.test(library) || !/^[0-9a-f]{64}$/.test(key)) throw Error('Invalid notebook key')
+        validateKey(credential)
         this.url = origin(relay) + '/api/encrypted/' + library
         this.prefix = this.url + '/'
         this.history = new History(new Vault(bytes(library), bytes(key)))
@@ -62,6 +84,35 @@ export class Notebook {
                 if (last !== book.last) throw Error('Incomplete history')
             }
             return book
+        } catch (error) {
+            book.close()
+            throw error
+        }
+    }
+
+    // The relay comes from the user's connection settings. A file must never
+    // choose the destination for the caller's access token.
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage) {
+        const invalid = Error('Invalid notebook key file')
+        let data
+        try { data = JSON.parse(file) } catch { throw invalid }
+        if (data?.version !== 1 || Object.keys(data).length !== 6 || data.relay !== origin(relay) ||
+            typeof data.document !== 'string' || !uuid.test(data.document) ||
+            !(data.revision === null || typeof data.revision === 'string' && /^[0-9a-f]{64}$/.test(data.revision))) throw invalid
+        const { library, key, document, revision } = data as NotebookKey & { document: string; revision: string | null }
+        const book = await Notebook.open({ relay, library, key }, token, store)
+        try {
+            await book.pull()
+            const tip = book.head(library)
+            if (!tip || !book.index.live_contains(library, revision ?? tip)) throw Error('Incomplete notebook history')
+            const identity = await book.read(tip, 'document')
+            if (!sameBytes(identity ?? null, new TextEncoder().encode(document))) throw invalid
+            return {
+                book, library, document, tip,
+                get keyFile() {
+                    return JSON.stringify({ version: 1, relay: origin(relay), library, key, document, revision: book.head(library) })
+                },
+            }
         } catch (error) {
             book.close()
             throw error

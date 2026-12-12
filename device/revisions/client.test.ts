@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { History, Vault } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, MemoryStorage, Notebook, init, newNotebookKey } from './client'
+import { Action, Changes, createTabletEnrollment, MemoryStorage, Notebook, init, newNotebookKey } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -200,11 +200,12 @@ test('the companion captures offline undo and image replacements, then reconcile
         const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
         const endpoint = 'http://127.0.0.1:' + cloud.port
         const token = cloud.store.mintDeviceToken('user', 'tablet')
-        const script = cloud.store.mintApiKey('user', 'script').key
+        const { id, key: script } = cloud.store.mintApiKey('user', 'script')
         const puts: string[] = []
         let dropped = false, unexpected = false
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
             const url = new URL(req.url)
+            if (req.headers.get('authorization')) return fetch(endpoint + url.pathname + url.search, req)
             if (!url.pathname.startsWith('/api/encrypted/' + library) || req.headers.get('x-device-token') !== token)
                 unexpected = true
             const res = await fetch(endpoint + url.pathname + url.search, req)
@@ -227,8 +228,13 @@ test('the companion captures offline undo and image replacements, then reconcile
             throw Error('Missing encrypted sync')
         }
         try {
-            const sync = { relay: 'http://127.0.0.1:' + proxy.port, token, replica: draft }
-            writeFileSync(config, JSON.stringify({ encrypted, sync }))
+            const relay = 'http://127.0.0.1:' + proxy.port
+            const { profile, keyFile } = createTabletEnrollment(relay, document, token, { relay, key, library })
+            const draft = profile.sync.replica
+            expect(createTabletEnrollment(relay, document, token).profile.sync.replica).not.toBe(draft)
+            expect(keyFile).not.toContain(token)
+            rmSync(config)
+            writeFileSync(config, JSON.stringify(profile), { mode: 0o600, flag: 'wx' })
             child = start()
             await wait(() => puts.length === 5)
             child.kill()
@@ -276,6 +282,22 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(files()).toHaveLength(9)
             expect(puts).toHaveLength(8)
             expect(unexpected).toBe(false)
+
+            const recover = (file: string) => Notebook.recover(file, relay, async () => script, new MemoryStorage())
+            const recovered = await recover(keyFile)
+            expect(recovered.tip).toBe(combined)
+            expect(await recovered.book.read(combined, second + '/ink')).toEqual(drawn)
+            const pinned = recovered.keyFile
+            expect(pinned).not.toContain(script)
+            recovered.book.close()
+            await expect(recover(keyFile.replace(key, 'ab'.repeat(32)))).rejects.toBeTruthy()
+            await expect(recover(pinned.replace(combined, 'cd'.repeat(32)))).rejects.toThrow('Incomplete notebook history')
+            await expect(recover(pinned.replace(combined, installed))).rejects.toThrow('Incomplete notebook history')
+            await expect(recover(JSON.stringify({ ...JSON.parse(pinned), token }))).rejects.toThrow('Invalid notebook key file')
+            await expect(Notebook.recover(keyFile, endpoint, async () => { throw Error('Unexpected token request') },
+                new MemoryStorage())).rejects.toThrow('Invalid notebook key file')
+            cloud.store.revokeApiKey('user', id)
+            await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
         } finally {
             web.close()
             proxy.stop(true)
