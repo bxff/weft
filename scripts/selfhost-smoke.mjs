@@ -35,27 +35,40 @@ try {
         ws.close()
     })
 
-    const page = await context.newPage()
+    let page = await context.newPage()
     const health = await page.request.get(origin + '/api/health')
     assert.equal(health.status(), 200)
     assert.equal((await health.json()).authMode, 'password')
     assert.equal((await page.request.get(origin + '/api/documents')).status(), 401)
 
-    const login = await page.goto(origin + '/login')
-    assert.equal(login?.status(), 200, 'Self-host login page')
-    assert.match(login.headers()['content-type'] ?? '', /^text\/html\b/)
-    try {
-        await page.getByTestId('selfhost-password').fill(password)
-    } catch (error) {
-        console.error('Login form unavailable at', new URL(page.url()).pathname, 'JS errors', (await page.pageErrors()).length)
-        for (const request of await page.requests()) {
-            if (!['document', 'script'].includes(request.resourceType())) continue
-            const response = request.existingResponse()
-            if (!response?.ok() || request.failure()) {
-                console.error(new URL(request.url()).pathname, response?.status() ?? '-', request.failure()?.errorText ?? '')
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const login = await page.goto(origin + '/login')
+            assert.equal(login?.status(), 200, 'Self-host login page')
+            assert.match(login.headers()['content-type'] ?? '', /^text\/html\b/)
+            await page.getByTestId('selfhost-password').fill(password)
+            break
+        } catch (error) {
+            if (error.code === 'ERR_ASSERTION') throw error
+            const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
+            const errors = await page.pageErrors()
+            // Chromium can drop the first imports when Docker adds a network interface.
+            const interrupted = failed.length && failed.every(r =>
+                ['document', 'script'].includes(r.resourceType()) && new URL(r.url()).origin === origin &&
+                r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
+            if (!attempt && interrupted && errors.every(e =>
+                e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))) {
+                await page.close()
+                page = await context.newPage()
+                continue
             }
+            console.error('Login form unavailable at', new URL(page.url()).pathname, 'JS errors', errors.length)
+            for (const r of failed) {
+                if (!['document', 'script'].includes(r.resourceType())) continue
+                console.error(new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
+            }
+            throw error
         }
-        throw error
     }
     // A full-page navigation can still be loading the library bundle after
     // click() returns. Check the authenticated read before timing UI rendering.
