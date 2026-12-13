@@ -90,6 +90,44 @@ pub fn source_files(
 }
 
 impl History {
+    // One physical parent chain, one visible edit. Both the tablet and
+    // browser finish large imports with the same small commit record.
+    pub(super) fn encode_part(
+        &self,
+        branch: &str,
+        base: &str,
+        changes: Changes,
+    ) -> Result<(Vec<u8>, Header, Files), &'static str> {
+        let parent = self.parts.get(branch).map_or(base, String::as_str);
+        self.encode(Packet {
+            header: Header {
+                branch: branch.into(),
+                parent: parent.into(),
+                action: Action::Part,
+                source: String::new(),
+            },
+            changes,
+        })
+    }
+
+    pub(super) fn close_capture(
+        &self,
+        branch: &str,
+        base: &str,
+        changes: Changes,
+    ) -> Result<(Vec<u8>, Header, Files), &'static str> {
+        let source = self.parts.get(branch);
+        self.encode(Packet {
+            header: Header {
+                branch: branch.into(),
+                parent: source.map_or(base, String::as_str).into(),
+                action: Action::Edit,
+                source: source.cloned().unwrap_or_default(),
+            },
+            changes,
+        })
+    }
+
     // The index already authenticates every file's digest and length. Check
     // the combined fingerprint before advancing a head, even during replay.
     pub(super) fn check_sources(
@@ -145,6 +183,43 @@ impl History {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl History {
+    /// Append to a new, unpublished document. Keep the part chain private
+    /// until the final receipt and directory entry can be committed together.
+    pub fn import_part(
+        &mut self,
+        branch: &str,
+        mut changes: Changes,
+    ) -> Result<Vec<u8>, &'static str> {
+        if !self.heads.is_empty() || !self.entries.is_empty() && self.live != branch {
+            return Err(STALE);
+        }
+        if changes.index("content").is_ok() {
+            if let Some(parent) = self.parts.get(branch) {
+                let mut list = Vec::new();
+                for i in 0..PIECES {
+                    let Some(piece) = self.version(parent, &part("pdf", i)) else {
+                        break;
+                    };
+                    record(&mut list, piece);
+                }
+                if list.len() > RECORD {
+                    changes.put("pdf.parts".into(), None, Some(list))?;
+                }
+            }
+        }
+        let (sealed, header, files) = self.encode_part(branch, ROOT, changes)?;
+        self.install(&Vault::id(&sealed), header, files);
+        Ok(sealed)
+    }
+
+    pub fn finish_import(&self, branch: &str) -> Result<Vec<u8>, &'static str> {
+        if !self.heads.is_empty() || !self.parts.contains_key(branch) {
+            return Err(STALE);
+        }
+        self.close_capture(branch, ROOT, Changes::new())
+            .map(|(packet, _, _)| packet)
+    }
+
     /// Stable across annotations. The part record binds every chunk of a
     /// large PDF, even if only its last chunk changes.
     pub fn pdf_id(&self, tip: &str) -> Option<String> {

@@ -107,6 +107,7 @@ export class CloudStore {
   }
 
   stageAccountPurge(userId: string, providerTag?: string): void {
+    this.encrypted.expireUploads(userId);
     stageAccountPurge(this.db, userId, providerTag);
   }
 

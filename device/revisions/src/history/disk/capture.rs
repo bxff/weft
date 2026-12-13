@@ -348,20 +348,12 @@ impl Journal {
         if changes.is_empty() {
             return verify();
         }
-        let mut header = Header {
-            branch: branch.into(),
-            parent: base.into(),
-            action: Action::Edit,
-            source: String::new(),
-        };
         if let Some(dir) = &directory {
             self.write_part(dir, branch, base, std::mem::take(&mut changes))?;
-            header.parent.clone_from(&self.history.parts[branch]);
-            header.source.clone_from(&header.parent);
         }
         let (sealed, header, files) = self
             .history
-            .encode(Packet { header, changes })
+            .close_capture(branch, base, changes)
             .map_err(io::Error::other)?;
         let id = Vault::id(&sealed);
         let end = self.ids().len();
@@ -403,16 +395,9 @@ impl Journal {
         base: &str,
         changes: Changes,
     ) -> io::Result<()> {
-        let parent = self.history.parts.get(branch).map_or(base, String::as_str);
-        let header = Header {
-            branch: branch.into(),
-            parent: parent.into(),
-            action: Action::Part,
-            source: String::new(),
-        };
         let (sealed, header, files) = self
             .history
-            .encode(Packet { header, changes })
+            .encode_part(branch, base, changes)
             .map_err(io::Error::other)?;
         self.stage_packet(dir, &sealed)?;
         self.history.install(&Vault::id(&sealed), header, files);

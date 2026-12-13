@@ -1,12 +1,12 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
-    import { ChevronDown, ChevronRight, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff } from '@lucide/svelte'
+    import { ChevronDown, ChevronRight, Download, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import Editor from '../Editor.svelte'
-    import { NotebookPdf } from '../pdf-render'
+    import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy, tick } from 'svelte'
 
@@ -217,7 +217,45 @@
         schedule(650)
     }
 
-    type Action = 'keys' | 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
+    // Retry the same document ID in the selected folder after a lost reply.
+    // Only the unlocked view holds the selected File objects.
+    let imports = $state.raw<{ file: File; document: string; parent: string }[]>([])
+    function importFiles(files: FileList | null) {
+        if (!files?.length || busy || imports.length || !access.current()) return
+        imports = Array.from(files, file => ({ file, document: crypto.randomUUID(), parent: folder }))
+        void run('import')
+    }
+
+    function drop(event: DragEvent) {
+        if (canvas || !library || !event.dataTransfer?.types.includes('Files')) return
+        event.preventDefault()
+        if (event.type === 'drop' && saved && !profile && !editing && !managing)
+            importFiles(event.dataTransfer.files)
+    }
+
+    async function importOne({ file, document, parent }: typeof imports[number]) {
+        if (!navigator.onLine) throw Error()
+        const name = file.name.replace(/\.(rm|pdf)$/i, '').trim() || 'Imported'
+        const pdf = /\.pdf$/i.test(file.name)
+        const limit = pdf ? 128 : 32
+        if (!pdf && !/\.rm$/i.test(file.name)) return 'Choose a PDF or a standalone .rm page.'
+        if (file.size > limit * 1024 * 1024) return 'This file exceeds the ' + limit + ' MiB limit.'
+        try {
+            if (pdf) {
+                const info = await inspectPdf(file, access.signal)
+                if (!access.current()) return
+                if (!info) return 'Choose a readable PDF with up to 650 pages and no password.'
+                await library!.importPdf(name, parent, document, file, info.count, info.landscape)
+            } else await library!.importPage(name, parent, document, file)
+        } catch (cause) {
+            if (cause instanceof Error && ['Invalid PDF', 'Expected a standalone v6 page without linked images'].includes(cause.message))
+                return cause.message
+            throw cause
+        }
+    }
+
+    type Action = 'keys' | 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | File | Item | number
+        | { original: Item }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
@@ -254,6 +292,15 @@
                     list()
                 }
                 saved = file !== undefined
+            } else if (action === 'import') {
+                status = ''
+                while (imports.length && current()) {
+                    const next = imports[0]!
+                    const issue = await importOne(next)
+                    if (!current()) return
+                    imports = imports.slice(1)
+                    if (issue) error += '“' + next.file.name + '” ' + issue + ' '
+                }
             } else if (action === 'keys') {
                 managing = true
             } else if (action === 'pair') {
@@ -263,6 +310,14 @@
                 const device = await pair()
                 if (!current()) return
                 profile = JSON.stringify((library ?? session!).tabletProfile(device))
+            } else if (typeof action === 'object' && 'original' in action) {
+                const { book } = await library!.open(action.original.document, mode())
+                try {
+                    const source = await book.read(book.editorTip(), 'pdf')
+                    if (!source) throw Error()
+                    const name = action.original.metadata.visibleName
+                    download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
+                } finally { book.close() }
             } else if (typeof action === 'object' && ('create' in action || 'patch' in action)) {
                 try {
                     if ('create' in action) await library!.createItem(action.create, action.name, folder, action.document)
@@ -331,6 +386,10 @@
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
+                : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab unlocked to retry.'
+                    : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
+                    : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
+                : typeof action === 'object' && 'original' in action ? 'Couldn’t download the original PDF.'
                 : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
                 : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
@@ -355,21 +414,22 @@
                 : 'Couldn’t open this page.'
         } finally {
             busy = saving = false
+            if (action === 'import' && current()) list()
             if (library && !canvas) schedule(0)
         }
     }
 
-    function download(name: string, contents: string) {
+    function download(name: string, contents: string | Blob) {
         if (!access.current()) return
         const link = document.createElement('a')
-        link.href = URL.createObjectURL(new Blob([contents], { type: 'application/octet-stream' }))
+        link.href = URL.createObjectURL(typeof contents === 'string' ? new Blob([contents], { type: 'application/octet-stream' }) : contents)
         link.download = name
         link.click()
         setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     }
 </script>
 
-<svelte:window ononline={() => schedule(0)} />
+<svelte:window ononline={() => schedule(0)} ondragover={drop} ondrop={drop} />
 <svelte:document onvisibilitychange={() => { if (!document.hidden) schedule(0) }} />
 
 {#if canvas && session}
@@ -482,7 +542,16 @@
                 <div class="flex flex-wrap items-center gap-4">
                     {#if library && saved && !profile}
                         {#key folder}
-                            <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })} />
+                            <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })}>
+                                {#snippet upload()}
+                                    <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
+                                        <Upload size={16} aria-hidden="true" />
+                                        <input class="sr-only" type="file" accept=".pdf,.rm" multiple aria-label="Import files"
+                                            disabled={busy || !!imports.length}
+                                            onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
+                                    </label>
+                                {/snippet}
+                            </LibraryCreate>
                         {/key}
                     {/if}
                     {#if !saved || !library}
@@ -524,6 +593,15 @@
             {/if}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
             {#if library}
+                {#if imports[0]}
+                    <div class="mb-3 flex flex-wrap items-center gap-3">
+                        <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
+                        {#if !busy}
+                            <button class="wf-link" onclick={() => run('import')}>Retry import</button>
+                            <button class="wf-link" onclick={() => { imports = []; error = '' }}>Cancel import</button>
+                        {/if}
+                    </div>
+                {/if}
                 {#if paused || waiting}
                     <p class="mb-3 text-gray-7" role="status">
                         {paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
@@ -551,6 +629,11 @@
                                     </DropdownMenu.Trigger>
                                     <DropdownMenu.Portal>
                                         <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
+                                            {#if item.kind === 'pdf'}
+                                                <DropdownMenu.Item onSelect={() => void run({ original: item })}>
+                                                    <Download size={16} /> Download original PDF
+                                                </DropdownMenu.Item>
+                                            {/if}
                                             <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'rename', item } }}>
                                                 <Pencil size={16} /> Rename
                                             </DropdownMenu.Item>

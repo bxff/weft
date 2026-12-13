@@ -155,7 +155,12 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     }));
     const row = (scope: string, n: number, parent: string) =>
       [scope, main, parent, digest(packet(n)), packet(n).toString("base64")];
-    const group = [row(library, 1, "new"), row(draft, 2, "new"), row(library, 3, a)];
+    const group = [[library, main, "new", a, ""], row(draft, 2, "new"), row(library, 3, a)];
+    const stage = (user: string) => request("/" + a + "?stage=1", user, packet(1), "new");
+    expect((await stage("other")).status).toBe(200);
+    expect((await commit(group)).status).toBe(409);
+    expect((await stage("group")).status).toBe(200);
+    expect((await request("/" + a, "group")).status).toBe(404);
     const usage = () => server.store.usageTotal("group");
     const conflict = await commit([...group, row(library, 4, a)]);
     expect(conflict.status).toBe(409);

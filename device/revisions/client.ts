@@ -1,6 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
+import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
@@ -73,19 +73,65 @@ export function blankNotebook(document: string, name: string, parent = '', page:
     return firstPage(document, name, parent, page).changes
 }
 
-function firstPage(document: string, name: string, parent: string, page: string) {
+function firstPage(document: string, name: string, parent: string, page: string, media?: Media) {
     if (typeof document !== 'string' || !uuid.test(document) || typeof name !== 'string' ||
         typeof page !== 'string' || typeof parent !== 'string' || parent === 'trash' || document.toLowerCase() === parent.toLowerCase())
         throw Error('Invalid notebook')
     const [metadata, content] = decode(new_catalogue(encode({
-        name: name.trim(), parent, pages: [{ id: page }], createdTime: Date.now(),
+        name: name.trim(), parent, createdTime: Date.now(), pdfPages: media?.pdfPages, orientation: media?.landscape ? 'landscape' : 'portrait',
+        pages: media?.pdfPages ? Array.from({ length: media.pdfPages }, (_, fileIndex) => ({ id: crypto.randomUUID(), fileIndex })) : [{ id: page }],
     })))
     const changes = new Changes()
-    changes.put('document', undefined, new TextEncoder().encode(document))
+    if (!media) changes.put('document', undefined, new TextEncoder().encode(document))
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(content))
-    changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
+    if (!media) changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
     return { changes, metadata: JSON.stringify(metadata) }
+}
+
+const pieceSize = 16 * 1024 * 1024
+type Media = { file: Blob; pdfPages?: number; landscape?: boolean }
+type NewBook = { entry: Entry; initial: Upload[]; parts: Uint8Array[] }
+const transfer = Symbol()
+
+async function prepareBook(key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
+    const page = crypto.randomUUID()
+    const count = media?.pdfPages
+    const { changes, metadata } = firstPage(document, name, parent, page, media)
+    const history = new History(vaultFor(key))
+    const parts: Uint8Array[] = []
+    const branch = key.library
+    try {
+        if (media) {
+            const { file } = media
+            const field = count ? 'pdf' : page + '/ink'
+            // As on the tablet, a source up to 32 MiB keeps one logical
+            // filename. Above that size each piece gets a separate slot.
+            const split = file.size > pieceSize * 2
+            for (let offset = 0; offset < file.size; offset += pieceSize) {
+                signal.throwIfAborted()
+                const chunk = new Changes()
+                if (!offset) chunk.put('document', undefined, new TextEncoder().encode(document))
+                const data = new Uint8Array(await file.slice(split ? offset : 0, offset + pieceSize).arrayBuffer())
+                const before = !split && offset ? data.subarray(0, offset) : undefined
+                chunk.put(split && offset ? field + '.' + offset / pieceSize : field, before, data)
+                parts.push(history.import_part(branch, chunk))
+            }
+            parts.push(history.import_part(branch, changes))
+        }
+        const packet = media ? history.finish_import(branch) : history.prepare(branch, 'new', Action.Edit, '', changes)
+        const revision = Vault.id(packet)
+        const entry: Entry = { document, metadata, book: { library: branch, key: key.key, revision, kind: count ? 'pdf' : 'notebook' } }
+        const initial: Upload[] = []
+        let previous = 'new'
+        for (const part of parts) {
+            const id = Vault.id(part)
+            initial.push([branch, branch, previous, id, part.length <= 128 * 1024 ? base64(part) : ''])
+            previous = id
+        }
+        initial.push(upload(branch, branch, previous, revision, packet))
+        return { entry, parts, initial }
+    } finally { history.free() }
 }
 
 function base64(bytes: Uint8Array) {
@@ -186,6 +232,7 @@ async function keyLock<T>(store: KeyValueStorage, exclusive: boolean, work: () =
 
 export class Library {
     #children = new AbortController()
+    #imports = new WeakMap<Blob, { identity: string; prepared: NewBook }>()
     #session: OpenLibrary | undefined
 
     private constructor(session: OpenLibrary) { this.#session = session }
@@ -290,45 +337,111 @@ export class Library {
     // Keep the document ID across retries. The first page and its key
     // become reachable together, even when a reply is lost.
     async createItem(kind: 'notebook' | 'folder', name: string, parent = '', document: string = crypto.randomUUID()) {
+        if (kind !== 'notebook' && kind !== 'folder') throw Error('Invalid library entry')
+        return this.#create(kind, name, parent, document)
+    }
+
+    async importPdf(name: string, parent: string, document: string, file: Blob, pages: number, landscape = false) {
+        if (!Number.isSafeInteger(pages) || pages < 1 || pages > 650 || file.size > 8 * pieceSize ||
+            !(await file.slice(0, 1024).text()).includes('%PDF-')) throw Error('Invalid PDF')
+        return this.#create('pdf', name, parent, document, { file, pdfPages: pages, landscape })
+    }
+
+    async importPage(name: string, parent: string, document: string, file: Blob) {
+        const invalid = Error('Expected a standalone v6 page without linked images')
+        if (!file.size || file.size > 2 * pieceSize) throw invalid
+        try {
+            const bytes = new Uint8Array(await file.arrayBuffer())
+            const blocks = [...readBlocks(bytes, { strictFraming: true })]
+            if (!blocks.some(b => b.type === 'treeNode' || b.type === 'rootText') ||
+                blocks.some(b => b.type === 'raw' || b.type === 'sceneImageInfo' && b.images.length ||
+                    b.type === 'sceneImageItem' && !b.deletedLength || b.type === 'sceneGlyphItem' && b.glyph)) throw invalid
+            const visited = new Set<Group>()
+            const visit = (group: Group, depth: number) => {
+                if (depth > 128 || visited.has(group)) throw invalid
+                visited.add(group)
+                for (const [, child] of group.children.entries()) if (child.kind === 'group') visit(child, depth + 1)
+            }
+            visit(buildTree(blocks).root, 0)
+            parseTextPage(bytes)
+        } catch { throw invalid }
+        return this.#create('notebook', name, parent, document, { file })
+    }
+
+    async #sameImport(document: string, media: Media) {
+        const { book } = await this.open(document)
+        try {
+            let first: string | undefined
+            for (const row of book.trace()) if (row.action === 'Edit') { first = row.revision; break }
+            if (!first) return false
+            const content = decode((await book.read(first, 'content'))!)
+            if (media.pdfPages && (media.pdfPages !== content.pageCount ||
+                (content.orientation === 'landscape') !== !!media.landscape)) return false
+            const field = media.pdfPages ? 'pdf' : (await book.pages(first))[0] + '/ink'
+            const saved = await book.read(first, field)
+            return saved && sameBytes(saved, new Uint8Array(await media.file.arrayBuffer()))
+        } finally { book.close() }
+    }
+
+    async #create(kind: 'notebook' | 'folder' | 'pdf', name: string, parent: string, document: string, media?: Media) {
         name = itemName(name)
-        if (!['notebook', 'folder'].includes(kind) || typeof document !== 'string' || !uuid.test(document))
-            throw Error('Invalid library entry')
+        if (typeof document !== 'string' || !uuid.test(document)) throw Error('Invalid library entry')
+        const { signal } = this.#current
+        const lifetime = signal ? AbortSignal.any([this.#children.signal, signal]) : this.#children.signal
+        let prepared: NewBook | undefined
         for (let attempt = 0; ; attempt++) {
             await this.refresh()
             const visible = this.list(true)
             if (parent && !visible.some(item => item.document === parent && item.kind === 'folder'))
                 throw Error('Missing folder')
-            const saved = visible.find(item => item.document === document)
+            const saved = this.list().find(item => item.document === document)
             if (saved) {
-                if (saved.metadata.visibleName !== name || saved.metadata.parent !== parent || saved.kind !== kind)
+                if (saved.metadata.visibleName !== name || saved.metadata.parent !== parent || saved.kind !== kind ||
+                    media && !await this.#sameImport(document, media))
                     throw Error('Document ID already in use')
+                if (media) { this.#imports.delete(media.file); return document }
                 break
             }
-            const { tip, entries, key: { relay } } = this.#current
-            const now = String(Date.now())
-            let entry: Entry, initial: Upload | undefined
+            const { tip, entries, key: { relay }, token } = this.#current
+            let entry: Entry
             if (kind === 'folder') {
+                const now = String(Date.now())
                 entry = { document, metadata: JSON.stringify({ type: 'CollectionType', visibleName: name, parent,
                     createdTime: now, lastModified: now, new: false, pinned: false, source: '' }) }
             } else {
-                const key = newNotebookKey(relay)
-                const { changes, metadata } = firstPage(document, name, parent, crypto.randomUUID())
-                const history = new History(vaultFor(key))
-                try {
-                    const packet = history.prepare(key.library, 'new', Action.Edit, '', changes)
-                    const revision = Vault.id(packet)
-                    entry = { document, metadata, book: { library: key.library, key: key.key, revision, kind } }
-                    initial = upload(key.library, key.library, 'new', revision, packet)
-                } finally { history.free() }
+                if (!prepared) {
+                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape])
+                    const retry = media && this.#imports.get(media.file)
+                    prepared = retry?.identity === identity ? retry.prepared
+                        : await prepareBook(newNotebookKey(relay), document, name, parent, lifetime, media)
+                    if (media) {
+                        this.#imports.set(media.file, { identity, prepared })
+                        await Notebook[transfer](prepared, relay, token, lifetime)
+                    }
+                }
+                entry = prepared.entry
             }
             try {
-                await this.#save(tip, [...entries, entry], initial)
+                await this.#save(tip, [...entries, entry], prepared?.initial)
                 break
             } catch (error) {
                 if (attempt || (error as { status?: number }).status !== 409) throw error
             }
         }
-        if (kind === 'notebook') (await this.open(document)).book.close()
+        if (media && prepared) {
+            this.#imports.delete(media.file)
+            const { store, key: { relay } } = this.#current
+            // A confirmed import is already durable. Running out of browser
+            // space while warming its local cache must not prompt a re-upload.
+            try {
+                for (const [i, body] of prepared.parts.entries()) {
+                    lifetime.throwIfAborted()
+                    const [scope, , , id] = prepared.initial[i]!
+                    await store.set(relay + '/api/encrypted/' + scope + '/' + id, body)
+                }
+                ;(await this.open(document)).book.close()
+            } catch { lifetime.throwIfAborted() }
+        } else if (kind === 'notebook') (await this.open(document)).book.close()
         return document
     }
 
@@ -356,7 +469,7 @@ export class Library {
                 if (metadata === entry.metadata && !row) return
                 const next = { ...entry, metadata }
                 if (child) next.indexed = row?.[3] ?? child.tip
-                await this.#save(tip, entries.map(e => e === entry ? next : e), row)
+                await this.#save(tip, entries.map(e => e === entry ? next : e), row && [row])
                 return
             } catch (e) {
                 if (attempt >= 2 || (e as { status?: number })?.status !== 409) throw e
@@ -436,7 +549,7 @@ export class Library {
         await this.#save(tip, entries)
     }
 
-    async #save(tip: string, entries: Entry[], initial?: Upload) {
+    async #save(tip: string, entries: Entry[], initial?: Upload[]) {
         const { root, key: { library }, bytes } = this.#current
         if (this.#current.tip !== tip || root.directoryHead(tip) !== tip)
             throw Object.assign(Error('Library changed'), { status: 409 })
@@ -557,6 +670,8 @@ export class Library {
     }
 
     close() {
+        this.#children.abort()
+        this.#imports = new WeakMap()
         this.#session?.root.close()
         this.#session = undefined
     }
@@ -599,6 +714,19 @@ export class Notebook {
         this.url = origin(credential.relay) + '/api/encrypted/' + this.library
         this.prefix = this.url + '/'
         this.history = new History(vaultFor(credential))
+    }
+
+    static async [transfer]({ entry, parts, initial }: NewBook, relay: string, token: Token, signal: AbortSignal) {
+        const { key, library } = entry.book!
+        const book = new Notebook({ relay, library, key }, token, new MemoryStorage())
+        try {
+            for (const [i, body] of parts.entries()) {
+                const [, , , id, inline] = initial[i]!
+                if (inline) continue
+                const receipt = await book.request('/' + id + '?stage=1', signal, { body, parent: 'new' })
+                if ((await receipt.json()).id !== id) throw Error('Wrong upload receipt')
+            }
+        } finally { book.close() }
     }
 
     static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'local') {
@@ -730,7 +858,7 @@ export class Notebook {
         return { metadata, row: upload(this.library, this.library, tip, Vault.id(sealed), sealed) }
     }
 
-    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload) {
+    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload[]) {
         const changes = new Changes()
         changes.put('directory', before, after)
         const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
@@ -1256,11 +1384,11 @@ export class Notebook {
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload) {
+    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload[]) {
         if (parent && source) await this.checkPages(parent, source)
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         try {
-            if (initial) await this.commit([initial, upload(this.library, branch!, parent!, id, sealed)], signal)
+            if (initial) await this.commit([...initial, upload(this.library, branch!, parent!, id, sealed)], signal)
             else {
                 const response = await this.request('/' + id + '?branch=' + branch, signal, { body: sealed, parent })
                 if ((await response.json()).id !== id) throw Error('Wrong revision receipt')

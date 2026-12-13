@@ -2,13 +2,19 @@ import type { PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist'
 
 export type PaperImage = { data: string; w: number; h: number }
 
-export async function paintPage(page: PDFPageProxy, signal: AbortSignal, failed?: Promise<never>): Promise<PaperImage> {
+function pageSize(page: PDFPageProxy) {
     const { width: w, height: h } = page.getViewport({ scale: 1 })
-    const viewport = page.getViewport({ scale: Math.min(2, 8192 / Math.max(w, h), Math.sqrt(16_000_000 / (w * h))) })
+    const scale = Math.min(2, 8192 / Math.max(w, h), Math.sqrt(16_000_000 / (w * h)))
+    if (!(w * scale >= 1 && h * scale >= 1)) throw Error('Invalid PDF dimensions')
+    return { w, h, scale }
+}
+
+export async function paintPage(page: PDFPageProxy, signal: AbortSignal, failed?: Promise<never>): Promise<PaperImage> {
+    const { w, h, scale } = pageSize(page)
+    const viewport = page.getViewport({ scale })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
-    if (!canvas.width || !canvas.height) throw Error('Invalid PDF dimensions')
     const paint = page.render({ viewport, canvas })
     const cancel = () => paint.cancel()
     signal.addEventListener('abort', cancel, { once: true })
@@ -20,6 +26,39 @@ export async function paintPage(page: PDFPageProxy, signal: AbortSignal, failed?
         return { data, w, h }
     } finally {
         signal.removeEventListener('abort', cancel)
+    }
+}
+
+async function openPdf(read: () => Promise<Uint8Array | undefined>, signal: AbortSignal) {
+    const [data, pdfjs, worker] = await Promise.all([
+        read(), import('pdfjs-dist'), import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+    ])
+    if (!data || signal.aborted) throw Error()
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default
+    return pdfjs.getDocument({ data, verbosity: 0 })
+}
+
+export async function inspectPdf(file: File, signal: AbortSignal) {
+    const task = await openPdf(async () => new Uint8Array(await file.arrayBuffer()), signal)
+    const close = () => task.destroy().catch(() => {})
+    signal.addEventListener('abort', close, { once: true })
+    try {
+        const pdf = await task.promise
+        const count = pdf.numPages
+        if (!Number.isSafeInteger(count) || count < 1 || count > 650) return
+        // Check every leaf without rendering or retaining page bitmaps.
+        let landscape = false
+        for (let i = 1; i <= count; ++i) {
+            signal.throwIfAborted()
+            const { w, h } = pageSize(await pdf.getPage(i))
+            if (i === 1) landscape = w > h
+        }
+        return { count, landscape }
+    } catch {
+        return
+    } finally {
+        signal.removeEventListener('abort', close)
+        if (!signal.aborted) await close()
     }
 }
 
@@ -36,12 +75,7 @@ export class NotebookPdf {
         try {
             if (this.reader?.id !== id) {
                 this.close()
-                const [data, pdfjs, worker] = await Promise.all([
-                    read(), import('pdfjs-dist'), import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
-                ])
-                if (!data || signal.aborted) throw Error()
-                pdfjs.GlobalWorkerOptions.workerSrc = worker.default
-                this.reader = { id, task: pdfjs.getDocument({ data, verbosity: 0 }) }
+                this.reader = { id, task: await openPdf(read, signal) }
             }
             const pdf = await this.reader.task.promise
             const page = await pdf.getPage(index + 1)

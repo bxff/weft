@@ -610,7 +610,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           : json({ error: "not found" }, 404, headers);
       }
       if (req.method !== "PUT" || !id) return json({ error: "method not allowed" }, 405);
-      const branch = url.searchParams.get("branch");
+      const staging = url.searchParams.has("stage");
+      const branch = staging ? library : url.searchParams.get("branch");
       const parent = req.headers.get("x-base-revision");
       if (!branch || !/^[a-f0-9]{32}$/.test(branch) || !parent ||
           (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent))) {
@@ -626,7 +627,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (expired()) {
         return json({ error: "unauthorized" }, 401);
       }
-      const result = revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
+      const result = staging
+        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, n))
+        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
       if (result instanceof Response) return failure(result);
       return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
     }
@@ -809,9 +812,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       "weft-cloud: self-host mode (shared-password login via WEFT_PASSWORD)",
     );
   }
+  const cleanup = setInterval(() => store.encrypted.expireUploads(), 60_000).unref();
   const stop = () => {
     if (stopping) return;
     stopping = true;
+    clearInterval(cleanup);
     deletion?.stop();
     if (backupTimer) clearInterval(backupTimer);
     server.stop(true);

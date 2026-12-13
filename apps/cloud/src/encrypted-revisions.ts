@@ -100,6 +100,9 @@ export class EncryptedRevisions {
         db.exec("ALTER TABLE encrypted_revisions ADD COLUMN rotation BLOB");
       }
       db.exec(`
+        CREATE TEMP TABLE IF NOT EXISTS uploads (
+          user TEXT, scope TEXT, id TEXT, expires INTEGER, bytes BLOB, PRIMARY KEY(user,scope,id)
+        );
         CREATE INDEX IF NOT EXISTS encrypted_rotations ON encrypted_revisions(user_id,library,seq DESC,rotation)
           WHERE rotation IS NOT NULL;
         CREATE TRIGGER IF NOT EXISTS encrypted_key_floor BEFORE INSERT ON encrypted_revisions
@@ -240,17 +243,49 @@ export class EncryptedRevisions {
     }
   }
 
+  // Parts do not enter the feed, backups or usage counter until the
+  // directory and the complete notebook commit in the same transaction.
+  expireUploads(user?: string) {
+    this.db.run("DELETE FROM temp.uploads WHERE expires <= ? OR user = ?", [Date.now(), user ?? null]);
+  }
+
+  stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission) {
+    this.expireUploads();
+    const until = Date.now() + 15 * 60_000;
+    this.db.run("UPDATE temp.uploads SET expires=? WHERE user=? AND scope=?", [until, user, library]);
+    if (this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND id=?").get(user, library, id))
+      return { id };
+    const rejected = admit(bytes.length + REVISION_OVERHEAD);
+    if (rejected) return rejected;
+    // Bound both the bytes and the number of temporary records. SQLite
+    // owns the staging files and drops them when the relay closes.
+    const usage = this.db.query<{ total: number; own: number }, [string]>(`
+      SELECT total(length(bytes) + 512) AS total,
+             total(CASE WHEN user=? THEN length(bytes) + 512 END) AS own FROM temp.uploads
+    `).get(user)!;
+    if (usage.total + bytes.length > 512 << 20 || usage.own + bytes.length > 260 << 20)
+      return Response.json({ error: "Temporary upload space is full" }, { status: 503 });
+    this.db.run("INSERT INTO temp.uploads VALUES (?,?,?,?,?)", [user, library, id, until, bytes]);
+    return { id };
+  }
+
   commit(user: string, input: unknown, admit: Admission, rotate = false) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
     const records: Stored[] = [];
     const frontiers = new Map<string, string[]>();
+    let staged = 0;
     for (const row of input) {
       if (!Array.isArray(row) || row.length !== (rotate ? 6 : 5) || !row.slice(0, 5).every(v => typeof v === "string")) return invalid();
       const [library, branch, parent, id, packet, tips] = row;
-      if (!library || !branch || !parent || !id || !packet ||
+      if (!library || !branch || !parent || !id ||
           !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
+      if (!rotate && packet === "") {
+        if (++staged > 12) return invalid();
+        records.push({ library, branch, parent, id, bytes: new Uint8Array() });
+        continue;
+      }
       const bytes = Buffer.from(packet, "base64");
       if (!validEnvelope(bytes) || bytes.length > (rotate ? 32 * 1024 * 1024 : FRONTIER_BYTES) || bytes.toString("base64") !== packet ||
           new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) return invalid();
@@ -279,6 +314,21 @@ export class EncryptedRevisions {
         if (known && known !== records.length) throw conflict();
       }
       return records.map(record => {
+        if (!record.bytes.length) {
+          const args = [user, record.library, record.id] as const;
+          const pending = this.db.query<{ bytes: Uint8Array }, [string, string, string, number]>(
+            "SELECT bytes FROM temp.uploads WHERE user=? AND scope=? AND id=? AND expires>?",
+          ).get(...args, Date.now());
+          // A retry after a lost response may already have a permanent receipt.
+          if (!pending) {
+            const saved = this.read(...args);
+            if (!saved || saved.branch !== record.branch || saved.parent !== record.parent) throw conflict();
+            return saved.id;
+          }
+          verify({ bytes: pending.bytes, id: record.id });
+          this.db.run("DELETE FROM temp.uploads WHERE user=? AND scope=? AND id=?", [...args]);
+          record = { ...record, bytes: pending.bytes };
+        }
         const saved = this.insert(user, record, admit, rotate);
         // Roll back the entire group, including any usage charges.
         if (!saved) throw conflict();

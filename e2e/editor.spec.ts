@@ -1,7 +1,39 @@
 import { expect, test } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { RmDocument } from '../packages/rm-format/src/index'
+import { colorPagesPdf } from './pdf-fixture'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, unlock } from './notebook'
+
+test('import pages in a folder and recover the original PDF', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Inbox', 'folder')
+    await button(page, 'Inbox').click()
+    const pdf = colorPagesPdf(['1 0 0', '0 0 1'])
+    await context.setOffline(true)
+    await page.getByLabel('Import files').setInputFiles([
+        { name: 'Colors.PDF', mimeType: 'application/pdf', buffer: pdf },
+        { name: 'Loose.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(RmDocument.empty(crypto.randomUUID()).serialize()) },
+    ])
+    await expect(button(page, 'Retry import')).toBeVisible()
+    await context.setOffline(false)
+    await button(page, 'Retry import').click()
+    await expect(button(page, 'Loose')).toBeEnabled()
+    await button(page, 'My files').click()
+    await expect(button(page, 'Colors')).toHaveCount(0)
+    await button(page, 'Inbox').click()
+    await openNotebook(page, 'Colors')
+    const paper = page.getByTestId('pdf-underlay')
+    await expect(paper).toBeVisible()
+    const first = await paper.getAttribute('src')
+    await page.getByLabel('Page', { exact: true }).selectOption('1')
+    await expect(paper).not.toHaveAttribute('src', first!)
+    await expect(paper).toBeVisible()
+    await button(page, 'Close').click()
+    await button(page, 'Actions for Colors').click()
+    const saved = page.waitForEvent('download')
+    await page.getByRole('menuitem', { name: 'Download original PDF' }).click()
+    expect(await readFile(await (await saved).path())).toEqual(pdf)
+})
 
 test('draw, undo, redo and download the current native page', async ({ page }) => {
     await createLibrary(page)
