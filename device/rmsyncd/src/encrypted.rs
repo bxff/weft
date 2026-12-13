@@ -76,21 +76,34 @@ pub struct EnrollmentSet {
 // future changes can be recorded locally without either service.
 type Writers = Vec<std::sync::Weak<relay::Signal>>;
 
+#[derive(Default)]
+struct Progress {
+    writers: Option<Writers>,
+    stock_pending: bool,
+}
+
 #[derive(Default, Clone)]
-pub(crate) struct OfflineHistory(Arc<Mutex<Option<Writers>>>);
+pub(crate) struct OfflineHistory(Arc<Mutex<Progress>>);
 
 impl OfflineHistory {
-    pub(crate) fn pending(&self) -> Option<usize> {
-        self.0.lock().unwrap().as_ref().map(|writers| {
-            writers
-                .iter()
-                .filter(|writer| {
-                    !writer
-                        .upgrade()
-                        .is_some_and(|s| s.recording.load(std::sync::atomic::Ordering::Acquire))
-                })
-                .count()
-        })
+    pub(crate) fn report(&self, health: &mut serde_json::Value) {
+        use std::sync::atomic::Ordering::Acquire;
+        let progress = self.0.lock().unwrap();
+        let mut waiting = 0usize;
+        health["historyPending"] = serde_json::json!(progress.writers.as_ref().map(|writers| {
+            let mut pending = writers.len();
+            for signal in writers.iter().filter_map(std::sync::Weak::upgrade) {
+                pending -= usize::from(signal.recording.load(Acquire));
+                waiting += usize::from(signal.held.load(Acquire));
+            }
+            pending
+        }));
+        if waiting != 0 {
+            health["mergePending"] = waiting.into();
+        }
+        if progress.stock_pending {
+            health["stockScanPending"] = true.into();
+        }
     }
 }
 

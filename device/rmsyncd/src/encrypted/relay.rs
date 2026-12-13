@@ -16,6 +16,7 @@ pub(super) struct Signal {
     pub received: Notify,
     ready: AtomicBool,
     pub(super) recording: AtomicBool,
+    pub(super) held: AtomicBool,
     tips: Mutex<Vec<String>>,
 }
 
@@ -26,6 +27,7 @@ impl Signal {
             received: Notify::new(),
             ready: AtomicBool::new(false),
             recording: AtomicBool::new(false),
+            held: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
         })
     }
@@ -115,6 +117,7 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
         signal.received.notify_one();
         active = match result {
             Ok(held) => {
+                signal.held.store(!held.is_empty(), Ordering::Release);
                 if !held.is_empty() {
                     eprintln!("Encrypted merge waiting for another edit");
                 }

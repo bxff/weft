@@ -14,7 +14,12 @@ impl Directory {
         sync: &relay::Connection,
         additions: &mut Vec<Entry>,
     ) -> io::Result<()> {
-        let mut guard = peer.project()?;
+        let mut guard = peer.project().inspect_err(|e| {
+            // An active worker still owns the copy. Keep the last scan result.
+            if e.kind() != io::ErrorKind::WouldBlock {
+                self.offline.0.lock().unwrap().stock_pending = true;
+            }
+        })?;
         guard.begin_capture();
         let current = || guard.admission.current();
         let changed = self
@@ -26,7 +31,9 @@ impl Directory {
                 guard.has_baseline(),
                 (sync, additions),
             )
-            .await?;
+            .await;
+        self.offline.0.lock().unwrap().stock_pending = changed.is_err();
+        let changed = changed?;
         if guard.captured() || changed {
             peer.request();
         }

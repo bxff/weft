@@ -63,6 +63,8 @@ On the tablet, set `editor` and `stock` to separate, frozen copies of the two li
 
 Keep `paired.json` on your computer for upgrades. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
 
+Run `bun apps/cli/src/cli.ts doctor` to check for edits waiting to merge and for problems reading the reMarkable copy. Offline history means the tablet can record edits. Check the reMarkable app to confirm delivery there.
+
 The editor keeps its usual files. reMarkable sync uses the working copy. The companion records edits from each in the same encrypted history. It waits for reMarkable sync to finish a pass before updating that copy.
 
 Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the companion, reconnecting a tablet or changing its key. Once the update finishes, reuse the original `paired.json` to resume paired sync.

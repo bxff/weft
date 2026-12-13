@@ -895,9 +895,15 @@ function checkHistory() {
 }
 
 function showHistory(result: string) {
-    let pending: number | null | undefined
-    try { pending = JSON.parse(result).historyPending }
+    let state
+    try { state = JSON.parse(result) }
     catch { return }
+    const pending = state?.historyPending
+    const held = state?.mergePending
+    if (Number.isSafeInteger(held) && held > 0) {
+        console.log(`Edits are waiting to merge in ${held} ${held === 1 ? 'notebook' : 'notebooks'}.`)
+    }
+    if (state?.stockScanPending === true) console.log('Weft couldn’t finish checking the reMarkable copy.')
     if (pending === undefined || pending !== null && (!Number.isSafeInteger(pending) || pending < 0)) return
     if (pending === 0) return console.log('Offline history is ready for registered notebooks.')
     console.log(pending === null ? 'Checking the library.' :

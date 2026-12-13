@@ -35,7 +35,7 @@ async fn health(
         "dbus": state.dbus.is_some(),
     });
     if let Some(history) = offline {
-        result["historyPending"] = json!(history.pending());
+        history.report(&mut result);
     }
     Json(result)
 }
