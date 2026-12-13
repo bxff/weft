@@ -251,7 +251,10 @@ export class IdbStorage implements KeyValueStorage {
                         result = 'conflict'
                         return
                     }
-                    for (const [key, bytes] of [...checkpoint, ...writes]) {
+                    // The verified checkpoint may already hold a large import.
+                    // Writing it again can consume twice its size against quota.
+                    const changed = checkpoint.filter(([, value], i) => value !== expected[i])
+                    for (const [key, bytes] of [...changed, ...writes]) {
                         if (bytes) store.put(storageValue(bytes), key)
                         else store.delete(key)
                     }

@@ -94,7 +94,10 @@ test.describe('storage', () => {
         }
         await importPdf('Recent')
         await importPdf('Older')
+        // Reading online could silently download a prematurely evicted PDF.
+        await context.setOffline(true)
         await read('Recent')
+        await context.setOffline(false)
         await importPdf('Latest')
         await context.setOffline(true)
         await read('Recent')
