@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  rmSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -114,6 +114,7 @@ if [[ $1 == run ]]; then
   [[ $(cat app-revision) == new && -f apps/web/.env ]] || exit 5
   mkdir -p apps/web/build
   printf '<p>new</p>' > apps/web/build/index.html
+  printf 'staged' > apps/web/build/.new
 else exec ${JSON.stringify(realBun)} "$@"
 fi
 `)
@@ -138,8 +139,14 @@ fi
 
 test('managed upgrade backs up data, switches exact source and keeps operator settings', (t) => {
   const f = fixture(t)
+  const build = join(f.dir, 'apps/web/build')
+  const mounted = statSync(build).ino
+  writeFileSync(join(build, '.old'), 'prior')
   const first = f.upgrade()
   assert.equal(first.status, 0, first.stderr)
+  assert.equal(statSync(build).ino, mounted)
+  assert.equal(existsSync(join(build, '.old')), false)
+  assert.equal(readFileSync(join(build, '.new'), 'utf8'), 'staged')
   assert.equal(f.git('rev-parse', 'HEAD'), f.target)
   assert.equal(readFileSync(join(f.dir, 'apps/web/build/index.html'), 'utf8'), '<p>new</p>')
   assert.equal(readFileSync(join(f.dir, 'apps/web/.env'), 'utf8'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
@@ -147,6 +154,7 @@ test('managed upgrade backs up data, switches exact source and keeps operator se
   const backup = join(f.state, 'backups', f.backups()[0])
   assert.match(readFileSync(join(backup, 'data/weft.db'), 'utf8'), /^SQLite format 3/)
   assert.equal(readFileSync(join(backup, 'data/weft.db-files/note'), 'utf8'), 'bytes')
+  assert.equal(readFileSync(join(backup, 'web-build/.old'), 'utf8'), 'prior')
   assert.equal(readFileSync(join(backup, 'web-build/index.html'), 'utf8'), '<p>old</p>')
   assert.equal(existsSync(join(f.state, 'activation-pending')), false)
   const second = f.upgrade({ from: f.target })

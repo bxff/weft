@@ -72,6 +72,7 @@ node "$root/scripts/selfhost-smoke.mjs" "$origin"
 test "$(git rev-parse HEAD)" = "$WEFT_UPGRADE_COMMIT"
 updated=$("${compose[@]}" ps -q cloud)
 test "$(docker inspect --format '{{index .Config.Labels "page.weft.selfhost.revision"}}' "$updated")" = "$WEFT_UPGRADE_COMMIT"
+docker exec "$updated" cat /web/index.html | cmp - apps/web/build/index.html
 started=$(docker inspect --format '{{.State.StartedAt}}' "$updated")
 # A scheduler that made its decision before this upgrade must not restart it.
 if WEFT_UPGRADE_EXPECT_FROM="$previous" bash "$root/scripts/selfhost-upgrade.sh" "$WEFT_UPGRADE_TAG" "$WEFT_UPGRADE_COMMIT"; then

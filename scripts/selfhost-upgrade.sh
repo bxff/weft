@@ -148,6 +148,7 @@ for env in .env .env.local .env.production .env.production.local; do
     [[ ! -f "apps/web/$env" ]] || cp -- "apps/web/$env" "$stage/apps/web/$env"
 done
 (cd "$stage"; umask 022; bun install --frozen-lockfile; bun run --cwd apps/web build)
+[[ ! -L apps/web/build && ! -L "$stage/apps/web/build" ]] || fail 'editor build directories cannot be symlinks'
 [[ -s "$stage/apps/web/build/index.html" && -s apps/web/build/index.html ]] || fail 'the previous and target editor builds must both exist'
 artifact="weft-local:sha-$revision"
 docker build --label "page.weft.selfhost.revision=$revision" \
@@ -184,8 +185,14 @@ printf '%s\n' "$backup" > "$state/activation-pending"
 resume_old=0
 active_stage=1
 git switch --no-overwrite-ignore --detach "$revision"
-mv -- apps/web/build "$backup/web-build"
-mv -- "$stage/apps/web/build" apps/web/build
+# Keep the bind-mounted directory in place. A VM can retain the previous
+# directory at this path even after Compose recreates the container.
+mkdir -- "$backup/web-build"
+(
+    shopt -s dotglob
+    mv -- apps/web/build/* "$backup/web-build/"
+    mv -- "$stage/apps/web/build/"* apps/web/build/
+)
 docker tag "$artifact" "$new_image"
 compose up -d --no-deps --no-build --pull never --force-recreate cloud
 new_id=$(compose ps -q cloud)
