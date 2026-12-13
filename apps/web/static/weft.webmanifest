@@ -1,0 +1,13 @@
+{
+    "name": "weft",
+    "id": "/",
+    "start_url": "/",
+    "display": "standalone",
+    "theme_color": "#ffffff",
+    "background_color": "#ffffff",
+    "icons": [
+        { "src": "/icons/weft-192.png", "sizes": "192x192", "type": "image/png" },
+        { "src": "/icons/weft-512.png", "sizes": "512x512", "type": "image/png" },
+        { "src": "/icons/weft-maskable-1024.png", "sizes": "1024x1024", "type": "image/png", "purpose": "maskable" }
+    ]
+}

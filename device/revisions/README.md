@@ -268,6 +268,8 @@ try {
 
 To create a notebook in **My files**, call `await library.createItem('notebook', 'Field notes')`. Use `'folder'` to create a folder. The third argument is the parent folder ID. To retry after a lost reply, pass the same document UUID as the fourth argument on each attempt. The relay saves the blank page and library entry together.
 
+To move several items together, pass the selected entries from `library.list(true)` to `await library.moveItems(items, source, destination)`. Use folder IDs or `''` for the root. Each entry carries its listing revision. The relay accepts the entire move or none of it. A batch can include up to 127 files plus the directory, subject to the 1 MiB request limit.
+
 To reorder pages, pass every live page ID to `await book.saveOrder(tip, ids)`. To insert a blank page, include a fresh UUID in the list and pass `{ add: uuid }` as the third argument. The returned revision is ready to edit offline.
 
 To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its ink and images stay in history. The notebook must keep at least one page. Call `await book.syncEditor()` to send your changes.

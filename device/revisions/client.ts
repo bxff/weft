@@ -764,25 +764,73 @@ export class Library {
             throw Error('Invalid library change')
         const request = { ...patch }
         if (request.name !== undefined) request.name = itemName(request.name)
+        return this.#update(new Map([[document, revision]]), request)
+    }
+
+    async moveItems(items: readonly { document: string; listingRevision: string }[], source: string, parent: string) {
+        if (!Array.isArray(items) || !items.length || typeof source !== 'string' || typeof parent !== 'string' ||
+            source === parent || items.some(item => typeof item?.document !== 'string' || typeof item.listingRevision !== 'string'))
+            throw Error('Invalid library move')
+        const selected = new Map(items.map(({ document, listingRevision }) => [document, listingRevision]))
+        if (selected.size !== items.length) throw Error('Duplicate library item')
+        return this.#update(selected, { parent }, source)
+    }
+
+    async #update(selected: Map<string, string>, request: ListingPatch, source?: string) {
+        const base = this.#current.tip
+        const target = request.parent && this.list(true).find(item => item.document === request.parent && item.kind === 'folder')
+        if (source !== undefined && request.parent && !target) throw Error('Missing folder')
+        const stale = Object.assign(Error('Read the item again'), { status: 409 })
         for (let attempt = 0; ; attempt++) {
             await this.refresh()
-            const visible = this.list(true)
-            if (!visible.some(item => item.document === document)) throw Error('Missing document or folder')
             const { root, entries, tip } = this.#current
-            const entry = entries.find(e => e.document === document)!
-            const child = entry.book && await this.open(document)
+            const visible = new Map(this.list(true).map(item => [item.document, item]))
+            const folders = new Map<string, Map<string, string>>()
+            // The destination shown in the dialog includes every ancestor.
+            // Recheck the path if a peer changed the directory during the move.
+            if (target && tip !== base) {
+                const byId = new Map(entries.map(entry => [entry.document, entry]))
+                let id: string = target.document
+                while (id) {
+                    const folder = visible.get(id)
+                    if (folder?.kind !== 'folder') throw stale
+                    id = folder.metadata.parent
+                    await root[editListing](byId.get(folder.document)!, tip, base, {}, folders, id)
+                }
+            }
+            let books = 0
+            for (const document of selected.keys()) {
+                const item = visible.get(document)
+                if (!item || source !== undefined && item.metadata.parent !== source) throw stale
+                if (item.availability) throw new TabletRequired()
+                if (item.kind !== 'folder') books++
+            }
+            // One of the relay's 128 rows is the directory. Never split a move.
+            if (books > 127) throw Object.assign(Error('Move up to 127 notebooks at once'), { status: 413 })
+            const rows: Upload[] = []
+            const next = entries.slice()
+            for (const [i, entry] of entries.entries()) {
+                const revision = selected.get(entry.document)
+                if (revision === undefined) continue
+                const child = entry.book && await this.open(entry.document)
+                try {
+                    const { metadata, row } = await (child?.book ?? root)[editListing](entry, child?.tip ?? tip, revision, request, folders, source)
+                    const parent = JSON.parse(metadata).parent
+                    if (parent && visible.get(parent)?.kind !== 'folder') throw Error('Missing folder')
+                    if (metadata === entry.metadata && !row) continue
+                    const changed = { ...entry, metadata }
+                    if (child) changed.indexed = row?.[3] ?? child.tip
+                    if (row) rows.push(row)
+                    next[i] = changed
+                } finally { child?.book.close() }
+            }
+            if (next.every((entry, i) => entry === entries[i])) return
             try {
-                const { metadata, row } = await (child?.book ?? root)[editListing](entry, child?.tip ?? tip, revision, request)
-                const parent = JSON.parse(metadata).parent
-                if (parent && !visible.some(item => item.document === parent && item.kind === 'folder')) throw Error('Missing folder')
-                if (metadata === entry.metadata && !row) return
-                const next = { ...entry, metadata }
-                if (child) next.indexed = row?.[3] ?? child.tip
-                await this.#save(tip, entries.map(e => e === entry ? next : e), row && [row])
+                await this.#save(tip, next, rows.length ? rows : undefined)
                 return
             } catch (e) {
                 if (attempt >= 2 || (e as { status?: number })?.status !== 409) throw e
-            } finally { child?.book.close() }
+            }
         }
     }
 
@@ -1308,23 +1356,32 @@ export class Notebook {
 
     directoryHead(pin: string) { return this.index.directory_head(pin) }
 
-    async [editListing](entry: Entry, tip: string, base: string, patch: ListingPatch) {
+    async [editListing](entry: Entry, tip: string, base: string, patch: ListingPatch,
+        folders: Map<string, Map<string, string>>, source?: string) {
         const key = entry.book ? 'metadata' : 'directory'
         const stale = Object.assign(Error('Read the item again'), { status: 409 })
         const raw = async (at: string) => {
-            const bytes = await this.read(at, key)
-            if (!bytes) throw stale
-            if (entry.book) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-            const entries = decode(read_directory(bytes, this.library)) as Entry[]
-            const folder = entries.find(e => e.document === entry.document && !e.book)
-            if (!folder) throw stale
-            return folder.metadata
+            // Read each older directory once, even for a large folder selection.
+            let listing = !entry.book && folders.get(at)
+            if (!listing) {
+                const bytes = await this.read(at, key)
+                if (!bytes) throw stale
+                if (entry.book) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+                const entries = decode(read_directory(bytes, this.library)) as Entry[]
+                listing = new Map(entries.filter(e => !e.book).map(e => [e.document, e.metadata]))
+                folders.set(at, listing)
+            }
+            const metadata = listing.get(entry.document)
+            if (!metadata) throw stale
+            return metadata
         }
         let versions
         try { versions = this.index.file_versions(tip, base, key) }
         catch { throw stale }
         const before = entry.book ? await raw(tip) : entry.metadata
         const current = JSON.parse(before)
+        // A second directory may have moved the same child independently.
+        if (source !== undefined && current.parent !== source) throw stale
         const { name = current.visibleName, parent = current.parent, pinned = current.pinned ?? false } = patch
         const metadata = edit_listing(before, name, parent, pinned, BigInt(Date.now()))
         // A move can follow a rename. A rename cannot overwrite another
@@ -1334,7 +1391,7 @@ export class Notebook {
             const old = JSON.parse(await raw(id))
             if (old.deleted || old.type !== current.type ||
                 name !== current.visibleName && old.visibleName !== current.visibleName ||
-                parent !== current.parent && old.parent !== current.parent ||
+                (source !== undefined || parent !== current.parent) && old.parent !== current.parent ||
                 pinned !== (current.pinned ?? false) && (old.pinned ?? false) !== (current.pinned ?? false)) throw stale
         }
         if (!entry.book || metadata === before) return { metadata }
@@ -1713,7 +1770,10 @@ export class Notebook {
     }
 
     private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit', access?: Enrollment) {
-        const response = await this.request(path, signal, { body: encode(access ? { rows, access } : rows) })
+        const body = encode(access ? { rows, access } : rows)
+        if (path === 'commit' && body.length > 1 << 20)
+            throw Object.assign(Error('Encrypted changes too large for one commit'), { status: 413 })
+        const response = await this.request(path, signal, { body })
         const ids = await response.json()
         if (!Array.isArray(ids) || ids.length !== rows.length || rows.some((row, i) => row[3] !== ids[i]))
             throw Error('Wrong revision receipts')

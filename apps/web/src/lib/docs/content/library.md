@@ -21,7 +21,9 @@ Stay signed in and open [Library](/library) in the same browser. Weft keeps rece
 
 ## Move items
 
-Open the menu beside a notebook or folder in [Library](/library). Choose **Move**, open the destination and select **Move here**. A folder moves with its contents. The same menu lets you rename, pin or unpin an item.
+Drag a file or folder onto another folder in [Library](/library). You can also choose **Move** from the item’s menu, open the destination and choose **Move here**.
+
+To move several items together, choose **Select items** from the same menu. Select the files and folders, then choose **Move**. Folders keep their contents. Files marked **Not syncing** need to return from the tablet before you can select them.
 
 A move can sync alongside a rename. If two devices move the same item to different folders, the first move the library accepts stays visible. Check the destination before trying again.
 

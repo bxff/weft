@@ -1491,6 +1491,76 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
     }
 })
 
+test('one encrypted move guards every notebook, folder and destination across retries', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    let before: ((rows: string[][]) => Promise<void>) | undefined
+    let drop = false
+    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
+        const { pathname, search } = new URL(request.url)
+        const hook = pathname === '/api/encrypted/commit' && before
+        if (hook) {
+            before = undefined
+            await hook(await request.clone().json())
+        }
+        const response = await fetch('http://127.0.0.1:' + relay.port + pathname + search, request)
+        if (hook && drop && response.ok) { drop = false; return new Response(null, { status: 502 }) }
+        return response
+    } })
+    const origin = 'http://127.0.0.1:' + proxy.port
+    const { key } = relay.store.mintApiKey('u', 'moves')
+    const token = async () => key
+    const library = await Library.create(origin, token, new MemoryStorage())
+    const fresh = () => Library.recover(library.keyFile, origin, token, new MemoryStorage())
+    const peer = await fresh()
+    try {
+        const archive = await library.createItem('folder', 'Archive')
+        const to = await library.createItem('folder', 'Destination', archive)
+        const folder = await library.createItem('folder', 'Plans')
+        const nested = await library.createItem('folder', 'Nested', folder)
+        const a = await library.createItem('notebook', 'A')
+        const b = await library.createItem('notebook', 'B')
+        const item = (id: string) => library.list(true).find(x => x.document === id)!
+        const selection = [item(a), item(b), item(folder)]
+        const move = () => library.moveItems(selection, '', to)
+        await expect(library.moveItems(selection, '', nested)).rejects.toBe('Missing folder or folder cycle')
+        await expect(library.moveItems([...selection, item(b)], '', to)).rejects.toThrow()
+        await expect(library.moveItems([item(a), { ...item(b), listingRevision: item(a).listingRevision }], '', to))
+            .rejects.toMatchObject({ status: 409 })
+        await expect(library.moveItems(selection, nested, to)).rejects.toMatchObject({ status: 409 })
+        const usage = () => relay.store.usageTotal('u')
+        const total = usage()
+        before = async rows => {
+            // Allow just the first encrypted child. The second must roll it back.
+            relay.store.setUserQuota('u', total + Buffer.from(rows[0]![4]!, 'base64').length + 512)
+        }
+        await expect(move()).rejects.toMatchObject({ status: 507 })
+        expect(usage()).toBe(total)
+        relay.store.setUserQuota('u', null)
+        before = async () => { await peer.updateItem(archive, item(archive).listingRevision, { parent: folder }) }
+        await expect(move()).rejects.toMatchObject({ status: 409 })
+        for (const row of selection) expect(item(row.document).metadata.parent).toBe('')
+        await library.updateItem(archive, item(archive).listingRevision, { parent: '' })
+        before = async () => {
+            await peer.updateItem(a, item(a).listingRevision, { name: 'Updated', pinned: true })
+            before = async rows => { expect(rows).toHaveLength(3) }
+            drop = true
+        }
+        await move()
+        expect(drop).toBe(false)
+        await peer.refresh()
+        for (const { document } of selection)
+            expect(peer.list().find(x => x.document === document)!.metadata.parent).toBe(to)
+        expect(item(a).metadata).toMatchObject({ visibleName: 'Updated', pinned: true })
+        expect(item(nested).metadata.parent).toBe(folder)
+        for (const id of [a, b]) {
+            const { book, tip } = await peer.open(id)
+            expect(tip).toBe(item(id).listingRevision)
+            expect(JSON.parse(new TextDecoder().decode(await book.read(tip, 'metadata'))).parent).toBe(to)
+            book.close()
+        }
+    } finally { peer.close(); library.close(); proxy.stop(true); relay.stop() }
+})
+
 test('one library key follows new books and their independent saves', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))
     const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), testLocal: true })
@@ -2269,7 +2339,9 @@ test('a saved replacement key opens the same history after a lost reply', async 
         expect(unsent.editorAuthor).toBe(author)
         expect((await unsent.pending()).length).toBe(4)
         const [resumed] = unsent.drafts()
-        expect(resumed).toEqual({ branch: named.branch, name: 'Projet α', revision: unsent.head(named.branch) })
+        const revision = unsent.head(named.branch)
+        expect(revision).toBeString()
+        expect(resumed).toEqual({ branch: named.branch, name: 'Projet α', revision: revision! })
         await unsent.flushDraft(named.branch)
         await unsent.syncEditor()
         unsent.close()

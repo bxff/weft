@@ -2,7 +2,7 @@
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff, Upload, X } from '@lucide/svelte'
+    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, SquareCheck, Pencil, Pin, PinOff, Upload, X } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -10,6 +10,7 @@
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
+    import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
     import Editor from '../Editor.svelte'
@@ -69,6 +70,7 @@
     const path = $derived(folderPath(folder, cards))
     let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise'; item: Item; file?: File }>()
     let fileTarget = $state('')
+    let grid = $state<ReturnType<typeof LibraryGrid>>()
     let identity = $state<string | null>(null)
     onMount(() => {
         if (access.signedIn()) void currentUserLabel().then(label => {
@@ -85,8 +87,8 @@
         error = ''
         void tick().then(() => {
             const trigger = document.getElementById('library-card-actions-' + id)
-                ?? document.getElementById('library-settings')
-            trigger?.focus()
+                ?? document.getElementById('library-sort-trigger') ?? document.getElementById('library-settings')
+            trigger?.focus({ preventScroll: true })
         })
     }
     const sorts = { lastModified: 'Last modified', lastOpened: 'Last opened', created: 'Date created', name: 'Name' }
@@ -355,7 +357,7 @@
     function drop(event: DragEvent) {
         if (settings || access.localOnly || canvas || !library || !event.dataTransfer?.types.includes('Files')) return
         event.preventDefault()
-        if (editing || syncDialog?.open || busy) return
+        if (editing || syncDialog?.open || grid?.selecting() || busy) return
         const id = event.target instanceof Element && event.target.closest<HTMLElement>('[data-pdf]')?.dataset.pdf
         const item = id && entries.get(id)
         if (event.type === 'dragover') {
@@ -397,7 +399,7 @@
     }
 
     type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
-        | { request: string } | { original: Item }
+        | { request: string } | { original: Item } | { move: Item[]; parent: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
@@ -458,6 +460,27 @@
                     const name = action.original.metadata.visibleName
                     download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
                 } finally { book.close() }
+            } else if (typeof action === 'object' && 'move' in action) {
+                if (!connected) {
+                    error = 'Reconnect to move these items.'
+                    return
+                }
+                const { move, parent } = action
+                const source = move[0]!.metadata.parent
+                status = ''
+                try {
+                    await library!.moveItems(move, source, parent)
+                    await library!.refresh(signal)
+                } finally {
+                    if (current()) list()
+                }
+                if (!current()) return
+                if (editing?.kind === 'move') dismiss()
+                const count = move.filter(item => entries.get(item.document)?.metadata.parent === parent).length
+                const name = parent ? entries.get(parent)?.metadata.visibleName ?? 'the destination' : 'Library'
+                if (count === move.length) status = `Moved ${count} ${count === 1 ? 'item' : 'items'} to ${name}.`
+                else error = `Only ${count} of ${move.length} items are in ${name}. Check the Library before retrying.`
+                return true
             } else if (typeof action === 'object' && ('create' in action || 'patch' in action)) {
                 try {
                     if ('create' in action) await library!.createItem(action.create, action.name, folder, action.document)
@@ -545,6 +568,12 @@
                 : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
                     : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
                     : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
+                : typeof action === 'object' && 'move' in action ? (cause as { status?: number }).status === 413
+                    ? action.move.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
+                        : 'That selection is too large to move at once. Select fewer items.'
+                    : (cause as { status?: number }).status === 409
+                        ? 'The selection changed. Close this dialog and select the items again.'
+                        : 'Couldn’t confirm the move. Check the folder before trying again.'
                 : typeof action === 'object' && 'original' in action ? 'Couldn’t download the original PDF.'
                 : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
                 : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
@@ -582,7 +611,7 @@
     }
 </script>
 
-{#snippet actions(item: Item)}
+{#snippet actions(item: Item, select: () => void)}
     <DropdownMenu.Root>
         {#if !access.localOnly && !item.availability}
             <DropdownMenu.Trigger class="wf-library-card-menu-button" disabled={busy}
@@ -603,10 +632,13 @@
                         <Download size={16} /> Download original PDF
                     </DropdownMenu.Item>
                 {/if}
+                <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={select}>
+                    <SquareCheck size={16} aria-hidden="true" /> Select items
+                </DropdownMenu.Item>
                 <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'rename', item } }}>
                     <Pencil size={16} /> Rename
                 </DropdownMenu.Item>
-                <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
+                <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
                     <FolderInput size={16} /> Move
                 </DropdownMenu.Item>
                 <DropdownMenu.Item onSelect={() => void run({ item, patch: { pinned: !item.metadata.pinned } })}>
@@ -847,7 +879,7 @@
                                     <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
                                         <Upload size={16} aria-hidden="true" />
                                         <input class="sr-only" type="file" accept=".pdf,.rm" multiple aria-label="Import files"
-                                            disabled={busy || !!imports.length}
+                                            disabled={busy || !!imports.length || grid?.selecting()}
                                             onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
                                     </label>
                                 {/snippet}
@@ -936,55 +968,16 @@
                     </p>
                 {/if}
                 {#if visible.length}
-                    <span hidden id="library-pinned">Pinned</span>
-                    {#if folders.length}
-                        <div class="wf-library-grid wf-library-folders">
-                            {#each folders as item (item.document)}
-                                <div class="wf-library-folder library-item">
-                                    <button class="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left cursor-pointer"
-                                        title={item.metadata.visibleName} aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                                        disabled={busy} onclick={() => folder = item.document}>
-                                        <FolderClosed size={18} class="shrink-0" aria-hidden="true" />
-                                        <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
-                                        {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
-                                    </button>
-                                    {@render actions(item)}
-                                </div>
-                            {/each}
-                        </div>
-                    {/if}
-                    <div class="wf-library-grid">
-                        {#each notebooks as item (item.document)}
-                            <div class="wf-library-card" data-pdf={item.kind === 'pdf' ? item.document : undefined}
-                                data-drop-target={fileTarget === item.document}>
-                                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy}
-                                    aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                                    onclick={() => item.availability ? showSync(item) : run(item)}>
-                                    <span class="wf-library-cover relative block aspect-[3/4] overflow-hidden">
-                                        <span class="wf-library-cover-placeholder" aria-hidden="true">
-                                            {#if item.availability}<CloudOff size={28} strokeWidth={1.5} />
-                                            {:else if item.kind === 'notebook'}<Notebook size={28} strokeWidth={1.5} />
-                                            {:else}<FileText size={28} strokeWidth={1.5} />{/if}
-                                        </span>
-                                    </span>
-                                    <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
-                                    {#if item.availability}<span class="sr-only">{syncLabel(item)}</span>{/if}
-                                </button>
-                                <div class="wf-library-card-detail min-h-8">
-                                    <div class="wf-library-card-meta">
-                                        {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
-                                        {#if item.availability}
-                                            <button class="cursor-pointer hover:underline" disabled={busy} onclick={() => showSync(item)}>{syncLabel(item)}</button>
-                                        {:else}
-                                            <span>{item.kind === 'pdf' ? 'PDF' : item.kind === 'epub' ? 'EPUB' : 'Notebook'}</span>
-                                            {#if caption(item)}<span class="wf-library-card-caption">{caption(item)}</span>{/if}
-                                        {/if}
-                                    </div>
-                                    {@render actions(item)}
-                                </div>
-                            </div>
-                        {/each}
-                    </div>
+                    {#key folder}
+                        <LibraryGrid bind:this={grid} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                            readOnly={access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={actions}
+                            visit={item => {
+                                if (item.kind === 'folder') { folder = item.document; status = error = '' }
+                                else if (item.availability) void showSync(item)
+                                else void run(item)
+                            }}
+                            move={(move, parent) => run({ move, parent })} bind:error />
+                    {/key}
                 {:else}
                     <p class="text-gray-7">{folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
                         : 'Create a notebook or add your tablet in Settings.'}</p>
@@ -1002,8 +995,8 @@
         {:else if editing && editing.kind !== 'revise'}
             {@const item = editing.item}
             <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} {busy} {error}
-                close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ item, patch: { parent } })} />
-        {:else if error}
+                close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ move: [item], parent })} />
+        {:else if error && !grid?.inDialog()}
             <p role="alert" class="mt-3 text-red">{error}</p>
         {/if}
     </section>
@@ -1021,7 +1014,6 @@
     .plus-plan:hover { background: var(--library-control); }
     .plus-plan:focus-visible { outline-offset: -3px; }
     .compact { display: inline-flex; align-items: center; flex: none; }
-    .library-item { gap: 0; padding: 0 4px 0 0; }
     @media (max-width: 479px) {
         .wf-library-ancestor { font-size: 14px; }
         .wf-library-heading:has(.wf-library-ancestor) { row-gap: 4px; }

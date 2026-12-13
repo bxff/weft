@@ -43,7 +43,7 @@
         busy: boolean
         error: string
         close: () => void
-        rename: (name: string) => void
+        rename?: (name: string) => void
         move: (parent: string) => void
         root?: string
     } = $props()
@@ -103,7 +103,7 @@
     }}>
     {#if action.kind === 'rename'}
         <h3 id="library-action-title">Rename {target}</h3>
-        <form onsubmit={event => { event.preventDefault(); void rename(name.trim()) }}>
+        <form onsubmit={event => { event.preventDefault(); void rename?.(name.trim()) }}>
             <label class="block">
                 Name
                 <input bind:this={field} bind:value={name} class="wf-dialog-input"
