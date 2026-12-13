@@ -71,32 +71,20 @@ pub(super) fn isolate_erasures<'a>(
     for &id in base.layers.keys().chain(base.trees.keys()) {
         require(hit(id).is_none() || covered.contains(&id))?;
     }
-    let records = |data| rows(data).filter(|r| r[7] != 9);
     let next = base.items.values().map(Item::end).max()?;
     // A retry may extend or repeat an author's chain, never fork it.
     let mut chains = HashMap::new();
     for (page, data, authors) in [(&*local, incoming, names), (&*live, current, head)] {
-        let mut input = records(data);
-        require(
-            previous.iter().all(|(k, v)| authors.get(k) == Some(v))
-                && records(old).all(|row| Some(row) == input.next())
-                && input.all(|row| row[7] == 5)
-                && page.items.len() > base.items.len(),
-        )?;
+        let start = pen_tail((old, previous), (page, data, authors))?;
+        require(start == base.items.len())?;
         let mut ends = HashMap::new();
-        for (&id, pen) in page.items.iter().skip(base.items.len()) {
-            let Value::Line((mut payload, _), time, None) = pen.value else {
-                return None;
-            };
-            pen_payload(&mut payload, pen.header[2], false)?;
+        for (&id, pen) in page.items.iter().skip(start) {
             let from = ends.insert(id.0, id).unwrap_or(anchor.links.id);
             require(
-                id.0 != 0
-                    && !previous.contains_key(&id.0)
+                !previous.contains_key(&id.0)
                     && id.1 >= next
                     && id.1 > from.1
                     && pen.parent == parent
-                    && time == id
                     && pen.links.left == from
                     && pen.links.right == END
                     && chains
@@ -133,6 +121,55 @@ pub(super) fn isolate_erasures<'a>(
         *slot = Record::Raw(record);
     }
     Some(())
+}
+
+// Accept extra author declarations, but every old slot and every
+// non-author record must survive byte for byte before the new strokes.
+fn pen_tail(
+    (before, old): (&[u8], &Table),
+    (scene, after, names): (&Page, &[u8], &Table),
+) -> Option<usize> {
+    require(old.iter().all(|(k, v)| names.get(k) == Some(v)))?;
+    let records = |bytes| rows(bytes).filter(|row| row[7] != 9);
+    let mut input = records(after);
+    require(records(before).all(|row| Some(row) == input.next()))?;
+    let mut start = scene.items.len();
+    for row in input {
+        require(row[7] == 5)?;
+        start = start.checked_sub(1)?;
+    }
+    require(start < scene.items.len())?;
+    for (&id, pen) in scene.items.iter().skip(start) {
+        let Value::Line((mut payload, _), time, None) = pen.value else {
+            return None;
+        };
+        require(id.0 != 0 && time == id && !scene.unbound.contains_key(&id))?;
+        pen_payload(&mut payload, pen.header[2], false)?;
+    }
+    Some(start)
+}
+
+// A post-install save can append pen input to a page with typed text
+// or photos. Require the original record stream and slots, and validate
+// the new origins before using the install as the writer's predecessor.
+#[cfg(unix)]
+pub(crate) fn appended_to(parent: Option<&[u8]>, target: &[u8], after: &[u8]) -> Option<()> {
+    let names = authors(after)?;
+    let old = authors(target)?;
+    let scene = Page::read(after, &Slots::new(&names, &names)?)?;
+    let start = pen_tail((target, &old), (&scene, after, &names))?;
+    let occupied = if let Some(parent) = parent {
+        let page = Page::read(parent, &Slots::new(&authors(parent)?, &names)?)?;
+        Some(ranges(&page.items)?)
+    } else {
+        None
+    };
+    let fresh: Vec<_> = scene.items.keys().skip(start).copied().collect();
+    if let Some(prior) = occupied {
+        require(fresh.iter().all(|&id| covering(&prior, id).is_none()))?;
+    }
+    scene.distinct(ranges(&scene.items)?)?;
+    scene.verify(&fresh, HashSet::new())
 }
 
 fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {

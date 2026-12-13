@@ -3,6 +3,8 @@
 mod clones;
 pub(super) mod images;
 mod scene;
+#[cfg(unix)]
+pub(crate) use scene::appended_to;
 mod text;
 
 use super::{block, field, number, pen_payload, require, tag, HEADER};

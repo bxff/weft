@@ -17,6 +17,7 @@ pub(super) enum Target<'a> {
     Ink(&'a str),
     Metadata(String),
     Catalogue,
+    PageData,
     Source,
 }
 
@@ -52,13 +53,15 @@ struct Change<'a> {
     path: PathBuf,
     prior: Option<String>,
     target: String,
+    // On restart a later tablet save can extend the bytes we installed.
+    continued: Option<String>,
 }
 
 impl Change<'_> {
     fn page(&self) -> Option<&str> {
         match self.target_file {
             Target::Ink(page) | Target::Asset(page, _) | Target::RetireAsset(page, _) => Some(page),
-            Target::Metadata(_) | Target::Catalogue | Target::Source => None,
+            Target::Metadata(_) | Target::Catalogue | Target::PageData | Target::Source => None,
         }
     }
 
@@ -201,7 +204,7 @@ impl Change<'_> {
         };
         if value.as_ref() == expected {
             Ok(true)
-        } else if value == self.prior {
+        } else if self.continued.is_none() && value == self.prior {
             Ok(false)
         } else {
             Err(invalid())
@@ -267,32 +270,21 @@ impl Notebook {
         let state = local.state;
         let store = &state.store;
         let doc = &self.document;
-        let (changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        let (mut changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
         local.verify()?;
         if delivery.committed {
             return self
                 .finish(local, &delivery, &changes)
                 .map(|_| !changes.is_empty());
         }
+        let cancel =
+            resume && local.stock.is_none() && self.resume_edits(&delivery, &mut changes)?;
         let check = || {
             if self.kind.is_some() && store.hidden(doc)? {
                 return Err(invalid());
             }
             self.check(store, &changes, &delivery, &pages)
         };
-        if resume {
-            if let [change] = changes.as_slice() {
-                if matches!(change.target_file, Target::Ink(_)) && change.installed().is_err() {
-                    if local.stock.is_some() {
-                        return Err(invalid());
-                    }
-                    return self
-                        .resume_pen(store, change, &delivery, &pages)
-                        .await
-                        .map(|_| false);
-                }
-            }
-        }
         if changes.is_empty() {
             if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
@@ -455,15 +447,18 @@ impl Notebook {
                     .unwrap()
                     .read(&delivery.source, c.key)?
                     .ok_or_else(invalid)?;
-                if matches!(c.target_file, Target::Ink(_)) && c.prior.is_none() {
+                if matches!(c.target_file, Target::Ink(_) | Target::PageData) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
                     store.write_asset_if(doc, page, file, &bytes, verify)?;
                 } else {
                     atomic_write_checked(&c.path, &bytes, verify)?;
-                    if matches!(c.target_file, Target::Catalogue | Target::Metadata(_)) {
-                        add(&mut catalogue, c.key.into(), c.path.clone())?;
-                    }
+                }
+                if matches!(
+                    c.target_file,
+                    Target::Catalogue | Target::Metadata(_) | Target::PageData
+                ) {
+                    add(&mut catalogue, c.key.into(), c.path.clone())?;
                 }
             }
             Ok(catalogue)
@@ -472,15 +467,24 @@ impl Notebook {
         let mut paths = Vec::new();
         for c in &changes {
             match c.target_file {
-                Target::Ink(page) => store
-                    .certify_page_for_refresh(doc, page, c.prior.as_deref(), &c.target)
-                    .await
-                    .map_err(|_| invalid())?,
+                Target::Ink(page) => {
+                    let certify = |old| store.certify_page_for_refresh(doc, page, old, &c.target);
+                    // The interrupted pass may already have refreshed the tree.
+                    if certify(c.prior.as_deref()).await.is_err() {
+                        certify(Some(c.continued.as_deref().ok_or_else(invalid)?))
+                            .await
+                            .map_err(|_| invalid())?;
+                    }
+                }
                 Target::Asset(page, _) => store.certify_initial_asset(doc, page, &c.path)?,
                 Target::RetireAsset(..)
                 | Target::Metadata(_)
                 | Target::Catalogue
+                | Target::PageData
                 | Target::Source => (),
+            }
+            if c.continued.is_some() {
+                continue;
             }
             paths.push(
                 c.path
@@ -493,11 +497,13 @@ impl Notebook {
         if document_files(&store.xochitl_dir, doc)? != catalogue {
             return Err(invalid());
         }
-        if let Some(bus) = &state.dbus {
+        if let Some(bus) = state.dbus.as_ref().filter(|_| !paths.is_empty()) {
             if !crate::dbus::trigger_reload(bus, doc, &paths).await {
                 return Err(io::Error::other("Editor reload pending"));
             }
         }
+        #[cfg(target_os = "linux")]
+        let _lock = store.lock_editor_page(doc)?;
         if check()? != catalogue {
             return Err(invalid());
         }
@@ -507,61 +513,60 @@ impl Notebook {
                 return Err(invalid());
             }
         }
-        self.finish(local, &delivery, &changes).map(|_| true)
+        if cancel {
+            local.verify()?;
+            self.journal.lock().unwrap().cancel_delivery(&delivery)?;
+            return Ok(false);
+        }
+        self.finish(local, &delivery, &changes)
+            .map(|_| !paths.is_empty())
     }
 
-    // A pen save can land between installing a page and committing its
-    // receipt. Keep the newer file and identify which page the pen changed.
-    async fn resume_pen(
-        &self,
-        store: &Store,
-        c: &Change<'_>,
-        delivery: &Delivery,
-        pages: &PageChanges,
-    ) -> io::Result<()> {
-        let (Target::Ink(page), Some(prior)) = (&c.target_file, c.prior.as_deref()) else {
-            return Err(invalid());
-        };
-        let doc = &self.document;
-        let check = || self.check(store, std::slice::from_ref(c), delivery, pages);
-        let catalogue = check()?;
-        let stamp = || FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid);
-        let before = stamp()?;
-        let bytes = read_stamped(&c.path, &before)?;
-        let hash = sha256_hex(&bytes);
-        if hash == prior || hash == c.target {
-            return Err(invalid());
+    // A pen save can land after any file in a delivery. Prove each continuation
+    // separately and pin its hash for the ordinary group checks. Never install
+    // over a later save. The next capture records it against the sealed receipt.
+    fn resume_edits(&self, delivery: &Delivery, changes: &mut [Change]) -> io::Result<bool> {
+        let single = changes.len() == 1;
+        let mut cancel = false;
+        let mut ink = BTreeMap::new();
+        for c in &mut *changes {
+            if !matches!(
+                c.target_file,
+                Target::Ink(_) | Target::Metadata(_) | Target::Catalogue
+            ) || c.installed().is_ok()
+            {
+                continue;
+            }
+            let stamp =
+                FileStamp::from_metadata(&c.path.symlink_metadata()?).ok_or_else(invalid)?;
+            let bytes = read_stamped(&c.path, &stamp)?;
+            let hash = sha256_hex(&bytes);
+            if Some(&hash) == c.prior.as_ref() || hash == c.target {
+                return Err(invalid());
+            }
+            let log = self.journal.lock().unwrap();
+            if let Target::Ink(page) = c.target_file {
+                if !log.continued_ink(delivery, c.key, &bytes)? {
+                    // Only a single-page delivery can be withdrawn as a unit.
+                    if !single {
+                        return Err(invalid());
+                    }
+                    cancel = true;
+                }
+                ink.insert(page, hash.clone());
+            } else if !log.independent_file(&delivery.source, c.key, &bytes)? {
+                return Err(invalid());
+            }
+            c.continued = Some(std::mem::replace(&mut c.target, hash));
         }
-        let adopted = self
-            .journal
-            .lock()
-            .unwrap()
-            .continued_ink(delivery, &bytes)?;
-        drop(bytes);
-        // The tree update may already have run before the interruption.
-        let certify = |previous| store.certify_page_for_refresh(doc, page, Some(previous), &hash);
-        if certify(prior).await.is_err() {
-            certify(&c.target).await.map_err(|_| invalid())?;
+        for c in changes {
+            if let Target::RetireAsset(page, _) = c.target_file {
+                if let Some(hash) = ink.get(page) {
+                    c.target = hash.clone();
+                }
+            }
         }
-        let _guard = store.page_lock(doc, page).await.lock_owned().await;
-        #[cfg(target_os = "linux")]
-        let locks = store.lock_editor_page(doc)?;
-        if check()? != catalogue {
-            return Err(invalid());
-        }
-        let mut log = self.journal.lock().unwrap();
-        #[cfg(target_os = "linux")]
-        if let Some(lock) = &locks {
-            lock.verify()?;
-        }
-        if stamp()? != before {
-            return Err(invalid());
-        }
-        if adopted {
-            log.finish_delivery(delivery, || Ok(()))
-        } else {
-            log.cancel_delivery(delivery)
-        }
+        Ok(cancel)
     }
 
     fn finish(&self, local: Local<'_>, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
@@ -707,6 +712,7 @@ impl Notebook {
                     .ok_or_else(invalid)?;
                 if prior.as_ref() != Some(&target) {
                     changes.push(Change {
+                        continued: None,
                         key,
                         target_file: Target::Source,
                         path: store.xochitl_dir.join(format!("{}.{key}", self.document)),
@@ -744,6 +750,7 @@ impl Notebook {
                 let staged =
                     path.with_file_name(format!(".weft-retire-{}-{name}", delivery.source));
                 changes.push(Change {
+                    continued: None,
                     key,
                     path,
                     prior,
@@ -759,6 +766,13 @@ impl Notebook {
                     Target::Catalogue,
                     store.xochitl_dir.join(format!("{}.content", self.document)),
                 )
+            } else if key == "pagedata" {
+                (
+                    Target::PageData,
+                    store
+                        .xochitl_dir
+                        .join(format!("{}.pagedata", self.document)),
+                )
             } else if key == "metadata" {
                 let parent = metadata_parent(previous.as_deref().ok_or_else(invalid)?, &bytes)
                     .ok_or_else(invalid)?;
@@ -772,6 +786,7 @@ impl Notebook {
                 native_file(store, &self.document, key, &bytes)?
             };
             changes.push(Change {
+                continued: None,
                 key,
                 target_file,
                 path,
@@ -783,7 +798,7 @@ impl Notebook {
             Target::Asset(..) | Target::Source => 0,
             Target::Ink(_) => 1,
             Target::RetireAsset(..) => 2,
-            Target::Metadata(_) => 3,
+            Target::Metadata(_) | Target::PageData => 3,
             // Updating the catalogue invalidates the guard on all other files.
             Target::Catalogue => 4,
         });

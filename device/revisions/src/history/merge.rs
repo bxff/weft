@@ -182,6 +182,18 @@ impl History {
                 assets.push(name);
             }
         }
+        let replaced_saves = |tip: &str, stop: &str| -> Result<_, &'static str> {
+            let mut replaced = false;
+            let mut saves = Vec::new();
+            for id in self.file_saves_since(tip, stop, &key) {
+                let file = &self.entries[id].files[&key];
+                if replaced {
+                    saves.push((id.to_owned(), file.value.ok_or(OVERLAP)?));
+                }
+                replaced = !file.appended;
+            }
+            Ok(saves)
+        };
         let mut observation = None;
         let quick = if prior == draft || draft == live {
             Some(live.clone())
@@ -198,7 +210,7 @@ impl History {
         let mut retry = None;
         let mut aliases = Vec::new();
         let mut needs_original = false;
-        let result = if observation.is_some() || quick.is_some() {
+        let mut result = if observation.is_some() || quick.is_some() {
             quick
         } else {
             let branch = &self.entries[source].header.branch;
@@ -255,19 +267,36 @@ impl History {
             if !aliases.is_empty() || retry.is_some() {
                 // A native Undo can drop both a pen and its author table.
                 // Check only versions followed by a replacement since this fork.
-                let mut replaced = false;
-                let start = self.origin(source)?.1;
-                for id in self.file_saves_since(parent, start, &key) {
-                    let file = &self.entries[id].files[&key];
-                    if replaced {
-                        check.push((id.to_owned(), file.value.ok_or(OVERLAP)?));
-                    }
-                    replaced = !file.appended;
-                }
+                check = replaced_saves(parent, self.origin(source)?.1)?;
             }
             check.extend(witness);
             merged
         };
+        // A stock copy may publish a stroke before the writer's offline
+        // Undo. Compare only live additions absent from the current draft.
+        if prior != live
+            && draft != live
+            && result.is_some()
+            && aliases.is_empty()
+            && self.heads[&self.entries[source].header.branch].kind == Action::Replica
+            && self.file_saves_since(source, &base, &key).nth(1).is_some()
+            && self.observed_ink(parent, &key)
+        {
+            let saves = replaced_saves(source, &base)?;
+            if !saves.is_empty() {
+                let merged = result.as_deref().ok_or(OVERLAP)?;
+                let page =
+                    ink::observe_from(&prior, &prior, merged).filter(|page| page.matches(merged));
+                if let Some(mut page) = page.filter(|_| overlays == [None; 3]) {
+                    page.exclude(&draft).ok_or(OVERLAP)?;
+                    check = saves;
+                    observation = Some(page);
+                    result = None;
+                } else if prior == draft {
+                    return Err(OVERLAP);
+                }
+            }
+        }
         Ok(PageMerge {
             key,
             tips: (parent.to_owned(), source.to_owned()),

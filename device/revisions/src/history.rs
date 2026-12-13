@@ -944,6 +944,14 @@ impl History {
         }
     }
 
+    fn observed_ink(&self, parent: &str, key: &str) -> bool {
+        self.path(parent)
+            .find(|(_, e)| e.files.contains_key(key))
+            .is_some_and(|(_, e)| {
+                e.header.action == Action::Merge && self.observed(&e.header.source)
+            })
+    }
+
     // A merge refers to the frozen draft. Peers derive the same file links
     // from its ancestry, so an unchanged photo never needs a second upload.
     fn integrate(
@@ -1110,9 +1118,20 @@ impl History {
                     && prior != incoming
                     && incoming != local;
                 edited |= prior != local || observed;
-                drafted |= prior != incoming;
+                // A writer may have added and physically undone the exact
+                // stroke already published by a stock copy. A zero net
+                // change still needs a decision against the new live page.
+                let undo = (proposal || files.contains_key(key))
+                    && prior == incoming
+                    && prior != local
+                    && prior.is_some()
+                    && native_ink(key)
+                    && replaced.contains(key)
+                    && self.heads[&self.entries[source].header.branch].kind == Action::Replica
+                    && self.observed_ink(parent, key);
+                drafted |= prior != incoming || undo;
                 different |= local != incoming;
-                let diverged = prior != incoming && incoming != local;
+                let diverged = (prior != incoming || undo) && incoming != local;
                 if group.is_empty() {
                     can_resolve = false;
                 }
@@ -1744,19 +1763,16 @@ impl History {
             let value = f.value?;
             (check && seen.insert(value.digest)).then(|| id.to_owned())
         };
-        // A restore also fences the intermediate saves an earlier merge
-        // published. A physical Undo can be wholly inside that suffix.
-        if self.restored.values().any(|p| p.contains(page(key))) {
-            self.published(parent)
-                .into_iter()
-                .rev()
-                .filter_map(|id| check(id, &self.entries[id]))
-                .collect()
-        } else {
-            self.path(parent)
-                .filter_map(|(id, entry)| check(id, entry))
-                .collect()
-        }
+        // A replica can draw and Undo entirely inside one offline suffix.
+        // Omission on an observed copy alone does not prove Undo. A restore
+        // also fences the intermediate observations an earlier merge published.
+        let restored = self.restored.values().any(|p| p.contains(page(key)));
+        self.published(parent)
+            .into_iter()
+            .rev()
+            .filter(|id| restored || !self.observed(id))
+            .filter_map(|id| check(id, &self.entries[id]))
+            .collect()
     }
 
     pub fn is_replica(&self, branch: &str) -> bool {

@@ -811,14 +811,13 @@ impl Journal {
         self.persist(&self.delivery_path(&delivery.writer), &delivery.sealed)
     }
 
-    /// Resume a single native page. An overlay stays in the journal, so a
-    /// verified erase of a newly projected line still identifies its source.
-    pub fn continued_ink(&self, d: &Delivery, after: &[u8]) -> io::Result<bool> {
+    /// Identify which page the pen extended, independently of any companion
+    /// files or API receipts in this delivery.
+    pub fn continued_ink(&self, d: &Delivery, key: &str, after: &[u8]) -> io::Result<bool> {
         let stale = || io::Error::other(STALE);
-        let key = d.keys.first().ok_or_else(stale)?;
         let page = key.strip_suffix("/ink").ok_or_else(stale)?;
         let overlay = format!("{page}/overlay");
-        if d.keys.len() > 2 || d.keys.get(1).is_some_and(|k| k != &overlay) {
+        if !d.keys.iter().any(|k| k == key) {
             return Err(stale());
         }
         let (_, origin) = self.history.origin(&d.parent).map_err(io::Error::other)?;
@@ -831,15 +830,20 @@ impl Journal {
         {
             return Err(stale());
         }
-        let read = |id: &str| self.read_entry(id, key)?.ok_or_else(stale);
-        let (parent, installed) = (read(&d.parent)?, read(&d.source)?);
+        let parent = self.read_entry(&d.parent, key)?;
+        let installed = self.read_entry(&d.source, key)?.ok_or_else(stale)?;
         let shapes = self.read_entry(&d.source, &overlay)?;
-        if shapes.is_none() && self.history.version(&d.parent, &overlay).is_none() {
-            if let Some(adopted) = crate::ink::continued(&parent, &installed, after) {
-                return Ok(adopted);
+        if let Some(prior) = parent.as_deref() {
+            if shapes.is_none() && self.history.version(&d.parent, &overlay).is_none() {
+                if let Some(adopted) = crate::ink::continued(prior, &installed, after) {
+                    return Ok(adopted);
+                }
             }
         }
-        crate::ink::erased_new(&parent, &installed, after).ok_or_else(stale)?;
+        if crate::ink::appended_to(parent.as_deref(), &installed, after).is_none() {
+            crate::ink::erased_new(parent.as_deref().ok_or_else(stale)?, &installed, after)
+                .ok_or_else(stale)?;
+        }
         if let Some(shapes) = shapes {
             crate::overlay::reconcile_overlay(&installed, after, &shapes).ok_or_else(stale)?;
         }

@@ -590,6 +590,18 @@ pub(crate) fn observe_from(base: &[u8], current: &[u8], incoming: &[u8]) -> Opti
 }
 
 impl Observation {
+    // Before checking Undo, an earlier observation must reproduce the
+    // accepted page exactly, including its author slots and wire order.
+    pub fn matches(&self, live: &[u8]) -> bool {
+        !self.reorder && live.strip_prefix(self.prefix.as_slice()) == Some(self.records.as_slice())
+    }
+
+    pub fn exclude(&mut self, draft: &[u8]) -> Option<()> {
+        self.verify(draft)?;
+        self.edits.retain(|_, e| e.previous == Previous::Absent);
+        Some(())
+    }
+
     pub fn check(&mut self, previous: &[u8]) -> bool {
         self.verify(previous).is_some()
     }
@@ -658,7 +670,7 @@ impl Observation {
 
 mod native;
 #[cfg(unix)]
-pub(crate) use native::erased_new;
+pub(crate) use native::{appended_to, erased_new};
 pub(crate) use native::{
     live_lines, merge as reconcile, merge_recording, unused_aliases, Origin, Portable,
 };

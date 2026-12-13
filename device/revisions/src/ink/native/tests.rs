@@ -709,3 +709,90 @@ fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<
     assert!(lines.contains_key(&([2; 16], 17)));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
+    use crate::{Journal, Vault};
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let (main, writer) = ("01".repeat(16), "02".repeat(16));
+    let key = "01234567-89ab-cdef-0123-456789abcdef/ink";
+    log.capture(&main, [Ok(("api/text".into(), vec![1]))], || Ok(()))?;
+    log.fork_writer(&writer, None)?;
+    let mut first = page(2);
+    stroke(&mut first, (1, 14), END, 0, false);
+    log.capture(
+        &main,
+        [
+            Ok((key.into(), first.data.clone())),
+            Ok(("api/text".into(), vec![2])),
+        ],
+        || Ok(()),
+    )?;
+    let delivery = log.delivery(&writer, false)?.unwrap();
+    let mut other = page(2);
+    stroke(&mut other, (2, 15), END, 1, false);
+    assert!(log.continued_ink(&delivery, key, &other.data).is_err());
+    stroke(&mut first, (2, 15), (1, 14), 1, false);
+    assert!(log.continued_ink(&delivery, key, &first.data)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
+    use crate::{Journal, Vault};
+    for additional in [true, false] {
+        for (observed, first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = tempfile::tempdir()?;
+            let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+            let (live, writer, stock) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+            let id = "01234567-89ab-cdef-0123-456789abcdef";
+            let key = format!("{id}/ink");
+            let save = |log: &mut Journal, writer: &str, ink: &Writer| {
+                log.capture(writer, [Ok((key.clone(), ink.data.clone()))], || Ok(()))
+            };
+            let merge = |log: &mut Journal, branch: &str| {
+                let source = log.history().head(branch).unwrap();
+                let (_, bytes) = log.prepare_merge(&source)?.unwrap();
+                log.append(&Vault::id(&bytes), &bytes)
+            };
+            let blank = page(2);
+            save(&mut log, &live, &blank)?;
+            if observed {
+                log.fork_mirror(&writer, None)?;
+            } else {
+                log.fork_writer(&writer, None)?;
+            }
+            let mut early = page(2);
+            stroke(&mut early, (2, 14), END, 0, false);
+            save(&mut log, &writer, &early)?;
+            save(&mut log, &writer, &blank)?;
+            if additional {
+                let mut later = page(2);
+                stroke(&mut later, (1, 16), END, 2, false);
+                save(&mut log, &writer, &later)?;
+            }
+            if first {
+                merge(&mut log, &writer)?;
+            }
+            log.fork_mirror(&stock, None)?;
+            stroke(&mut early, (2, 15), (2, 14), 1, false);
+            save(&mut log, &stock, &early)?;
+            merge(&mut log, &stock)?;
+            if !first {
+                merge(&mut log, &writer)?;
+            }
+            drop(log);
+            let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+            let head = log.history().head(&live).unwrap();
+            let bytes = log.read(&head, &key)?.unwrap();
+            let lines = live_lines(&bytes).unwrap();
+            assert_eq!(lines.contains_key(&([2; 16], 14)), observed);
+            assert!(lines.contains_key(&([2; 16], 15)));
+            assert_eq!(lines.contains_key(&([1; 16], 16)), additional);
+        }
+    }
+    Ok(())
+}

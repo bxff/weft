@@ -63,7 +63,9 @@ On the tablet, set `editor` and `stock` to separate, frozen copies of the two li
 
 Keep `paired.json` on your computer for upgrades. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
 
-Run `bun apps/cli/src/cli.ts doctor` to check for edits waiting to merge and for problems reading the reMarkable copy. Each PDF or EPUB must be at most 128 MiB. If `weft doctor` reports an oversized file, keep a separate backup of the original and its annotations. Weft cannot save new edits to that document. Other notebooks continue syncing. Offline history means the tablet can record edits. Check the reMarkable app to confirm delivery there.
+Run `bun apps/cli/src/cli.ts doctor` to check for pending edits and unreadable files. Weft can’t save edits to a PDF or EPUB larger than 128 MiB. Back up the original and its annotations separately. Other notebooks still sync with Weft.
+
+An unreadable or oversized file in the reMarkable copy can pause the entire reMarkable Cloud sync. Check the reMarkable app to confirm delivery.
 
 The editor keeps its usual files. reMarkable sync uses the working copy. The companion records edits from each in the same encrypted history. It waits for reMarkable sync to finish a pass before updating that copy.
 

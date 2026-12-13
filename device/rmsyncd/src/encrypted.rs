@@ -1242,7 +1242,14 @@ mod tests {
         book.stamps.clear();
         {
             let mut log = book.journal.lock().unwrap();
-            log.capture(&main, [Ok((key.clone(), edit.to_vec()))], || Ok(()))?;
+            log.capture(
+                &main,
+                [
+                    Ok((key.clone(), edit.to_vec())),
+                    Ok(("pagedata".into(), b"Blank\n".to_vec())),
+                ],
+                || Ok(()),
+            )?;
         }
         assert!(book.update(install).await.is_err());
         assert_eq!(fs::read(&page)?, original);
@@ -1274,6 +1281,10 @@ mod tests {
                 Some(pending.source.as_str())
             );
             assert!(log.delivery(&writer, true)?.is_none());
+            assert_eq!(
+                fs::read(root.path().join(format!("{doc}.pagedata")))?,
+                b"Blank\n"
+            );
         }
         fs::write(&page, original)?;
         assert!(book.update(revoked).await.is_err());
