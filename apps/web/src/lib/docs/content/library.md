@@ -58,4 +58,4 @@ Use **Revise PDF** when a new draft changes the page order or adds pages. Weft k
 2. Choose the new file. For each page with notes, check the suggested match or choose a destination. Choose **Skip** to leave those notes on the original.
 3. Choose **Save new PDF**. Your handwriting, text and images stay at the same positions on the pages you picked.
 
-Weft compares page previews for short documents. Larger files and repeated pages need manual placement. Each destination can take notes from one original page.
+Weft suggests a match when the preview and text agree and the page appears just once in each PDF. For blank, repeated or changed pages, pick a destination yourself. Each new page can take notes from one original page.

@@ -1,6 +1,6 @@
 import type { PDFDocumentLoadingTask, PDFPageProxy } from 'pdfjs-dist'
 
-export type PaperImage = { data: string; w: number; h: number }
+export type PaperImage = { data: string; w: number; h: number; blank?: boolean }
 
 function pageSize(page: PDFPageProxy) {
     const { width: w, height: h } = page.getViewport({ scale: 1 })
@@ -23,8 +23,11 @@ export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview
         signal.throwIfAborted()
         const data = preview ? canvas.toDataURL() : canvas.toDataURL('image/jpeg', 0.85)
         if (data === 'data:,') throw Error('Could not draw PDF page')
-        return { data, w, h }
+        const blank = preview && new Uint32Array(canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data.buffer)
+            .every(pixel => pixel === 0xffffffff)
+        return { data, w, h, blank }
     } finally {
+        canvas.width = 0
         signal.removeEventListener('abort', cancel)
     }
 }

@@ -40,7 +40,10 @@ test('import pages in a folder and recover the original PDF', async ({ page, con
 
 test('revise a PDF and carry annotated pages onto unique and manually chosen backgrounds', async ({ page }) => {
     await createLibrary(page)
-    const pdf = (name: string, colors: string[]) => ({ name, mimeType: 'application/pdf', buffer: colorPagesPdf(colors) })
+    // The first sheet is unique. Blue repeats, even in the revised file.
+    const pdf = (name: string, colors: string[]) => ({
+        name, mimeType: 'application/pdf', buffer: colorPagesPdf([...colors, ...Array<string>(31).fill('0 0 1')]),
+    })
     await page.getByLabel('Import files').setInputFiles(pdf('Old.pdf', ['1 0 0', '0 0 1']))
     await openNotebook(page, 'Old')
     await addText(page, 'Move this')
@@ -59,6 +62,7 @@ test('revise a PDF and carry annotated pages onto unique and manually chosen bac
     await dataTransfer.dispose()
     const destination = page.getByRole('combobox', { name: 'New page', exact: true })
     await expect(destination).toHaveValue('1')
+    await expect(page.locator('[data-shape-type=text]')).toContainText('Move this')
     await page.getByRole('combobox', { name: 'Original page', exact: true }).selectOption({ index: 1 })
     await expect(button(page, 'Save new PDF')).toBeDisabled()
     await destination.selectOption({ label: '2' })

@@ -142,7 +142,7 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
-    preview?: boolean
+    preview?: boolean | 'fit'
     paper?: import('../pdf-render').PaperImage | undefined
     journal: import('@weft/sync-engine').PageJournal & {
         source?: import('../../../../../device/revisions/client').PageSource | undefined

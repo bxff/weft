@@ -517,7 +517,8 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         void controller.start(editor).then(started => {
             if (!started || cancelled) return
             const geo = controller.getPageGeometry()
-            editor.setCamera(pageWidthCamera(editor, geo, 0.6))
+            const limit = notebook.preview === 'fit' ? (editor.getViewportScreenBounds().h - 32) / geo.h : 0.6
+            editor.setCamera(pageWidthCamera(editor, geo, limit))
             controller.initialCameraReady.set(true)
             editor.clearHistory()
             if (notebook.preview) {
