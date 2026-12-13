@@ -3,7 +3,7 @@ title: Paired sync
 description: Use Weft and reMarkable Cloud together on Paper Pro.
 ---
 
-The standard installation pauses reMarkable Cloud. On Paper Pro, you can try syncing your whole library with both Weft and reMarkable’s apps. **Paired sync is experimental.** The encrypted build still needs a full round trip through a signed-in reMarkable account.
+Paired sync lets you edit the same notebook in Weft and reMarkable’s apps. It’s experimental and available on Paper Pro. The standard installation pauses reMarkable Cloud.
 
 ## Why there are two copies on the tablet
 
@@ -11,7 +11,7 @@ The notebook you open on the tablet is the one Weft syncs with your browser. reM
 
 If you add a note in the reMarkable app, its sync service downloads it to the second copy. The Weft companion records the change, combines it with your other edits and updates the page you open on the tablet. In the other direction, it waits until reMarkable’s sync service is idle before updating that second copy.
 
-**reMarkable Cloud gets a readable copy.** Weft’s end-to-end encryption covers the Weft relay. reMarkable [uses Google-managed keys for its cloud storage](https://business.remarkable.com/security-guide).
+**reMarkable Cloud gets a readable copy.** Its sync service can upload your whole tablet library, including notebooks you exclude from Weft. Weft’s encryption covers the copy on the Weft relay. reMarkable [uses Google-managed keys for its cloud storage](https://business.remarkable.com/security-guide).
 
 ## Existing tablets
 

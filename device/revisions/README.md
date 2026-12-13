@@ -52,9 +52,10 @@ This opt-in sends a second copy to reMarkable Cloud. Weft’s encryption covers 
 
 Use a disposable account and an encrypted directory from **Add tablet**. If you already have a paired test profile, use its `account_sha256` for the same reMarkable account. This is the SHA-256 digest of the reMarkable user ID. Keep the original libraries and backups.
 
-On the tablet, set `editor` and `stock` to separate, frozen copies of the two libraries. Use a private directory for `archive` and a new path for `working`, both outside the libraries and the Weft installation. Choose a new UUID for `migration_id`.
+On the tablet, set `editor` and `stock` to separate, frozen copies of the two libraries. Set `archive` and `working` to new paths outside the libraries and the Weft installation. Choose a new UUID for `migration_id`. Create only the archive directory.
 
 ```sh
+mkdir -m 700 "$archive"
 /home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
   --editor-snapshot "$editor" --stock-snapshot "$stock" \
   --migration-id "$migration_id" --stock-working "$working" \
