@@ -30,9 +30,24 @@ struct Route {
 
 type Index = HashMap<String, Vec<(Route, u64, usize)>>;
 
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Tablet,
+    Returning,
+    Initial,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    documents: Vec<serde::de::IgnoredAny>,
+    #[serde(default)]
+    window: Vec<(String, String, String, State)>,
+}
+
 // An account can have more than one library. Find the directory first,
 // then open only its notebooks. Never extract an archive path.
-fn index(file: &File) -> io::Result<Index> {
+fn index(file: &File) -> io::Result<(Index, Manifest)> {
     let mut archive = tar::Archive::new(file);
     let mut entries = archive.entries_with_seek()?.raw(true);
     let mut next = || {
@@ -57,9 +72,11 @@ fn index(file: &File) -> io::Result<Index> {
         return Err(invalid());
     }
     let documents = next()?;
-    if documents.path_bytes() != b"documents.json".as_slice()
-        || json(documents)?["documents"] != serde_json::json!([])
-    {
+    if documents.path_bytes() != b"documents.json".as_slice() || documents.size() > 2 << 20 {
+        return Err(invalid());
+    }
+    let manifest: Manifest = serde_json::from_reader(documents).map_err(|_| invalid())?;
+    if !manifest.documents.is_empty() || manifest.window.len() > 8193 {
         return Err(invalid());
     }
     for n in 0usize.. {
@@ -93,7 +110,7 @@ fn index(file: &File) -> io::Result<Index> {
             .or_default()
             .push((route, data.raw_file_position(), data.size() as usize));
     }
-    Ok(map)
+    Ok((map, manifest))
 }
 
 fn export_files(log: &Journal, scope: &str, doc: &str, root: &Path) -> io::Result<()> {
@@ -136,10 +153,30 @@ fn export_files(log: &Journal, scope: &str, doc: &str, root: &Path) -> io::Resul
     Ok(())
 }
 
-pub fn recover(relay: &str, key: &[u8], cache: &Path, path: &str) -> io::Result<PathBuf> {
+pub fn recover(
+    relay: &str,
+    key: &[u8],
+    cache: &Path,
+    path: &str,
+    hosted: bool,
+) -> io::Result<PathBuf> {
     let key = parse_recovery_key(key, relay).map_err(|_| invalid())?;
     let file = File::open(path)?;
-    let mut index = index(&file)?;
+    let (mut index, manifest) = index(&file)?;
+    let mut window = HashMap::new();
+    for (root, scope, anchor, mut state) in manifest.window {
+        let rows = index.get(&scope);
+        if state == State::Initial && rows.is_some_and(|r| r.iter().any(|(h, ..)| h.id == anchor)) {
+            state = State::Returning;
+        }
+        if state == State::Tablet && rows.is_some()
+            || window
+                .insert(scope, (root, anchor, state, rows.is_some()))
+                .is_some()
+        {
+            return Err(invalid());
+        }
+    }
     let dest = tempfile::Builder::new()
         .prefix("weft-")
         .permissions(Permissions::from_mode(0o700))
@@ -172,8 +209,49 @@ pub fn recover(relay: &str, key: &[u8], cache: &Path, path: &str) -> io::Result<
             .ok_or_else(invalid)?;
         let entries = key.directory(&head, |at| root.read(at, "directory"))?;
         drop(root);
+        let mut missing = Vec::new();
+        let mut returning = Vec::new();
+        let mut partial = Vec::new();
         for entry in entries {
             if let Some(b) = entry.book {
+                if let Some((root, anchor, state, started)) = window.remove(&b.library) {
+                    // Another library can register this same notebook at a later
+                    // revision. Its return applies here too, never its omissions.
+                    if root == key.library && anchor != b.revision
+                        || root != key.library && state != State::Returning
+                    {
+                        return Err(invalid());
+                    }
+                    let meta: Value = serde_json::from_str(&entry.metadata)?;
+                    let title = meta["visibleName"].clone();
+                    if state == State::Returning {
+                        returning.push(title);
+                    } else {
+                        if !hosted
+                            || entry.indexed.is_some()
+                            || key.pinned_tips(&b.library).is_some()
+                        {
+                            return Err(invalid());
+                        }
+                        if state == State::Tablet {
+                            missing.push(title);
+                        } else {
+                            // An interrupted first save can contain authenticated
+                            // Parts but must never hide a complete revision.
+                            if started {
+                                let log = open(&b.library, &b.key, None)?;
+                                if !log.ids().all(|id| {
+                                    log.route(id).is_some_and(|(branch, _)| branch == b.library)
+                                        && !log.history().on_branch(&b.library, id)
+                                }) {
+                                    return Err(invalid());
+                                }
+                            }
+                            partial.push(title);
+                        }
+                        continue;
+                    }
+                }
                 let log = open(&b.library, &b.key, Some(&b.revision))?;
                 if !log.history().covers_key(&key)
                     || entry
@@ -189,6 +267,31 @@ pub fn recover(relay: &str, key: &[u8], cache: &Path, path: &str) -> io::Result<
                     entry.metadata,
                 )?;
             }
+        }
+        // A tablet may stop after deferring a first save, before publishing
+        // its directory entry. Every listed, indexed or pinned book was checked above.
+        window.retain(|_, (root, ..)| *root == key.library);
+        for (scope, (_, anchor, state, started)) in &window {
+            if !hosted
+                || *started
+                || *state == State::Returning
+                || scope.len() != 32
+                || anchor.len() != 64
+                || !scope
+                    .bytes()
+                    .chain(anchor.bytes())
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(invalid());
+            }
+        }
+        let unlisted = window.len();
+        if unlisted > 0 || !missing.is_empty() || !returning.is_empty() || !partial.is_empty() {
+            eprintln!("Partial recovery. The relay reports {} tablet-only notebooks, {} incomplete first uploads, {} still syncing and {unlisted} unlisted. Check coverage.json against your tablet.", missing.len(), partial.len(), returning.len());
+            serde_json::to_writer_pretty(
+                File::create_new(dest.path().join("coverage.json"))?,
+                &serde_json::json!({"reportedTabletOnly": missing, "stillSyncing": returning, "incompleteFirstUpload": partial, "unlisted": unlisted}),
+            )?;
         }
     } else {
         export_files(&root, &key.library, &key.document, dest.path())?;

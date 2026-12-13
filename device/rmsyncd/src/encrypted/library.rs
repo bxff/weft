@@ -16,6 +16,8 @@ pub(crate) struct Key {
     library: String,
     key: String,
     from: String,
+    #[serde(default, deserialize_with = "weft_revisions::present_pins")]
+    pins: Option<weft_revisions::Pins>,
 }
 
 struct OpenBook {
@@ -119,6 +121,7 @@ pub(super) struct Directory {
     home: File,
     library: String,
     journal: Mutex<Journal>,
+    pins: Option<weft_revisions::Pins>,
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
     local: folders::Enrollment,
@@ -134,7 +137,7 @@ pub(super) struct Directory {
 
 impl Key {
     pub(super) fn connect(&self, sync: &relay::Connection) -> io::Result<(Vault, relay::Relay)> {
-        if sync.from.is_some() {
+        if sync.from.is_some() || self.pins.as_ref().is_some_and(|p| !p.valid(&self.library)) {
             return Err(invalid());
         }
         let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
@@ -184,6 +187,7 @@ impl Key {
             path,
             home,
             library: self.library,
+            pins: self.pins,
             journal: Mutex::new(journal),
             local,
             moves: folders::Moves::default(),
@@ -399,6 +403,9 @@ impl Directory {
         let head = journal.history().directory_head(pin).ok_or_else(invalid)?;
         let bytes = journal.read(&head, "directory")?.ok_or_else(invalid)?;
         let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
+        if let Some(pins) = &self.pins {
+            pins.check(&entries, false).map_err(io::Error::other)?;
+        }
         // A rename may change metadata. It may never substitute the keys of
         // an enrolled writer or reuse a book's scope for another document.
         let mut remaining = self.opened.len();
@@ -691,6 +698,25 @@ impl Directory {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 self.renew_key(doc, book.clone(), journal, relay.ok_or_else(invalid)?);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            // Fetch missing checkpoints without blocking other notebooks. Reopen
+            // and verify the durable journal before any native restore or fork.
+            if self
+                .pins
+                .as_ref()
+                .is_some_and(|pins| !journal.history().has_pin_packets(pins))
+            {
+                let mut remote = relay.ok_or_else(invalid)?;
+                let pin = book.revision.clone();
+                self.renewing.insert(
+                    doc.clone(),
+                    tokio::spawn(async move {
+                        let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                        remote.bootstrap(&Mutex::new(journal), &pin).await?;
+                        Ok(None)
+                    }),
+                );
                 return Err(io::ErrorKind::WouldBlock.into());
             }
             let mut child = tokio::task::block_in_place(|| {

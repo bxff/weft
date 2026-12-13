@@ -35,13 +35,16 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
   };
   const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v, null, 2));
   async function* entries() {
+    const window = snapshot.revisions.exportWindow(user);
+    const returning = window.filter(row => row[3] !== 'tablet').length;
     yield* tarEntry("about.json", json({
       format: "weft-notebooks-v1", exportedAt: new Date().toISOString(),
       scope: "Encrypted notebook revision history at download start. Your notebook keys are required to read it.",
+      ...(window.length && { coverage: `The relay reports ${window.length - returning} tablet-only notebooks with no uploads and ${returning} unfinished syncs. Check the tablet before relying on this export.` }),
       integrity: "If complete.json is missing, this download is incomplete. Request a new export.",
     }), open);
     // Required by the v1 archive format. The catalogue is itself encrypted.
-    yield* tarEntry("documents.json", json({ documents: [] }), open);
+    yield* tarEntry("documents.json", json({ documents: [], ...(window.length && { window }) }), open);
     let sequence = 0;
     for (const { bytes, ...header } of snapshot.revisions.export(user, live.recovery)) {
       open();

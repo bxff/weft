@@ -119,6 +119,12 @@ cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -
 
 The bridge uses no API token or connection to Weft. It prints the path to a new private folder. `files` contains readable notebooks, images and sources. If a page has browser data, look in `extra`. Its `keys.json` lists the name of each numbered file. `history` keeps the encrypted revisions for this key. Keep the original archive and key.
 
+Check `about.json` for unfinished syncs and tablet-only notebooks. The presence of `complete.json` confirms that the download finished.
+
+By default, recovery stops if any notebook is missing. To recover just the hosted saves, use `--recover-hosted-export` in place of `--recover-export`. Check `coverage.json` against your tablet. It lists omitted titles, unfinished uploads and a count of notebooks that never reached the catalogue. If a first upload stopped partway through, the encrypted parts stay in `history`. Finish syncing and export again to get a readable copy.
+
+Both modes check the revisions named in the directory and recovery key. They stop if any of those saves are missing.
+
 You get the last complete save on each live branch at export time. The key can verify the revisions in the archive. It can’t tell you whether a newer save exists elsewhere.
 
 ## Connect another app
@@ -186,7 +192,7 @@ Open a library with `Library.fromApiKey(secret, relay, store)` after initializin
 
 While online, call `await library.verifiedKeyFile()` to save a new recovery file before exporting your data. Weft reads each notebook in turn and records its confirmed branch heads, including unmerged drafts. Resolve pending edits first. If a restored server or account export is missing a recorded save, opening that notebook fails. Later edits can still be missing, so keep the file that goes with each backup.
 
-The synchronous `library.keyFile` getter skips this check. It preserves a version 3 file you opened, or returns a version 2 directory key. Version 3 files can be up to 4 MiB. Older clients require an upgrade to read them. Tablet profiles use their own enrollment checks.
+The synchronous `library.keyFile` getter skips this check. It preserves a version 3 file you opened, or returns a version 2 directory key. Version 3 files can be up to 4 MiB. Older clients require an upgrade to read them. New tablet profiles carry the checkpoints from the version 3 key you opened or most recently verified. Older profiles retain their original checks when you reconnect them.
 
 If you register the same notebook in two libraries and change keys in one, open the notebook there and pass its new `keyFile` to `otherLibrary.add([keyFile])`. This updates the key and keeps the notebook in its folder. If the key changes again during the update, repeat with the latest file.
 
@@ -196,7 +202,7 @@ For an interactive editor, call `await library.markOpened(item.document, book)` 
 
 Each item in `library.list(true)` includes a `listingRevision`. To move one, call `await library.updateItem(item.document, item.listingRevision, { parent: folderId })`. Include `name` or `pinned` to change them in the same save.
 
-A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
+A library profile syncs the tablet’s library, except for Trash and items you’ve paused. Use `await library.pairTablet(issueDeviceToken)` to check saved receipts before requesting a token. If you already have a device token, `library.tabletProfile(deviceToken)` packages the same checkpoints without contacting the relay. Save the result as a private profile. The companion checks each notebook against its local journal before installing it. If a notebook is unavailable, other notebooks can sync while it waits. Profiles with checkpoints require an updated companion. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
 
 A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save.
 

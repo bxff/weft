@@ -60,7 +60,7 @@
         error = ''
         try {
             // File.text() silently drops a UTF-8 byte order mark.
-            const text = file.size <= (change ? 4096 : 8192)
+            const text = file.size <= (change ? 4096 : 1 << 20)
                 ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(await file.arrayBuffer()) : ''
             if (!current()) return
             if (!change) {

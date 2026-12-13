@@ -384,6 +384,18 @@ export class EncryptedRevisions {
     return row && unpack(row);
   }
 
+  // Only an initial deferral can account for a missing notebook. Archived
+  // books are exported from recovery. Returning packets always travel too.
+  exportWindow(user: string) {
+    return this.db.query(`SELECT root,lower(hex(library)),anchor,
+      CASE WHEN state!='returning' THEN 'tablet' WHEN prefix IS NULL THEN 'returning' ELSE 'initial' END
+      FROM sync_window w
+      WHERE user_id=? AND (state='returning' OR
+        (state IN ('tablet','requested') AND prefix IS NOT NULL AND charge IS NULL
+         AND NOT EXISTS (SELECT 1 FROM encrypted_revisions e WHERE e.user_id=w.user_id AND e.library=w.library)))
+      ORDER BY library`).values(user) as [string, string, string, string][];
+  }
+
   *export(user: string, source?: Recovery) {
     for (const row of this.db.query<Stored<Identifier>, [string]>(
       "SELECT library, branch, parent, id, bytes FROM encrypted_revisions WHERE user_id=? ORDER BY library, seq",

@@ -1469,6 +1469,77 @@ test('one local API key keeps saved child pins and checks authorization on every
     }
 })
 
+test('hosted-only export distinguishes a tablet-only book from missing history and verifies partial uploads', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-export-'))
+    const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const { key } = relay.store.mintApiKey('u', 'sdk')
+    const lib = await Library.create(url, async () => key, new MemoryStorage())
+    try {
+        const synced = await lib.createItem('notebook', 'Synced')
+        const prior = await lib.verifiedKeyFile()
+        const doc = await lib.importPdf('Tablet', '', crypto.randomUUID(), new Blob(['%PDF-test']), 1)
+        const required = await lib.verifiedKeyFile()
+        const { library, book, keyFile } = await lib.open(doc)
+        book.close()
+        const alias = await Library.create(url, async () => key, new MemoryStorage())
+        await alias.add([keyFile])
+        const other = alias.keyFile
+        alias.close()
+        const rows = [...relay.store.encrypted.export('u')].filter(r => r.library === library)
+        const db = relay.store['db'], scope = Buffer.from(library, 'hex'), tar = join(root, 'export.tar')
+        const download = async () => writeFileSync(tar, await new Response(streamNotebookExport(relay.store, 'u', () => {})).bytes())
+        // A tablet can stop after first deferral, before publishing its directory entry.
+        const pending = Buffer.alloc(16, 0xab), anchor = 'cd'.repeat(32)
+        db.run(`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state,prefix)
+            VALUES ('u',?,?,?,1,1,'tablet',?)`, [pending, JSON.parse(prior).library, anchor, JSON.stringify([anchor])])
+        await download()
+        await withBridge(url, '', required, async bridge => {
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+            const partial = await bridge('--recover-hosted-export', tar)
+            expect(await Bun.file(join(partial, 'coverage.json')).json()).toMatchObject({ unlisted: 1 })
+            expect(await Bun.file(join(partial, 'files', doc + '.pdf')).text()).toBe('%PDF-test')
+        })
+        // Keep an authenticated directory and reconstruct three first-upload snapshots.
+        db.run("DELETE FROM encrypted_revisions WHERE user_id='u' AND library=?", [scope])
+        await withBridge(url, '', prior, async bridge => {
+            const hosted = () => bridge('--recover-hosted-export', tar)
+            await download()
+            await expect(hosted()).rejects.toThrow()
+            db.run(`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state,prefix)
+                VALUES ('u',?,?,?,1,1,'requested',?)`, [scope, JSON.parse(prior).library, rows.at(-1)!.id, JSON.stringify(rows.map(r => r.id))])
+            await download()
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+            const restored = await hosted()
+            expect(await Bun.file(join(restored, 'files', synced + '.metadata')).exists()).toBeTrue()
+            expect(await Bun.file(join(restored, 'coverage.json')).json()).toMatchObject({ reportedTabletOnly: ['Tablet'], unlisted: 1 })
+            await withBridge(url, '', required, async pinned => { await expect(pinned('--recover-hosted-export', tar)).rejects.toThrow() })
+            db.run("UPDATE sync_window SET state='returning',device='tablet' WHERE library=?", [scope])
+            const upload = (i: number) => relay.store.encrypted.append('u', rows.at(i)!, () => null, 'tablet')
+            for (let i = 0; i < rows.length - 1; i++) upload(i)
+            await download()
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+            expect(await Bun.file(join(await hosted(), 'coverage.json')).json()).toMatchObject({ incompleteFirstUpload: ['Tablet'] })
+            upload(-1)
+            await download()
+            expect(await Bun.file(join(await hosted(), 'files', doc + '.pdf')).text()).toBe('%PDF-test')
+            await withBridge(url, '', other, async linked => {
+                const copy = await linked('--recover-export', tar)
+                expect(await Bun.file(join(copy, 'coverage.json')).json()).toMatchObject({ stillSyncing: ['Tablet'], unlisted: 0 })
+            })
+            // A returning book is no longer just a deferral.
+            db.run("UPDATE sync_window SET state='returning',device='tablet',prefix=NULL WHERE library=?", [pending])
+            await download()
+            await expect(hosted()).rejects.toThrow()
+        })
+    } finally {
+        lib.close()
+        relay.stop()
+        relay.store.close()
+        rmSync(root, { recursive: true, force: true })
+    }
+})
+
 test('saved library key rejects a missing notebook edit or draft, even when the directory is current', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-proof-'))
     const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), testLocal: true })
@@ -1507,6 +1578,11 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         await expect(library.verifiedKeyFile()).rejects.toThrow('pending edits')
         await book.flushDraft(draft.branch)
         const saved = await library.verifiedKeyFile()
+        const profile = await library.pairTablet(async () => 'che_' + '78'.repeat(32))
+        expect(profile.directory.pins).toEqual(JSON.parse(saved).pins)
+        const renewed = await library.reconnectTablet(JSON.stringify(profile), async () => 'che_' + '89'.repeat(32))
+        expect(renewed.directory).toEqual(profile.directory)
+        expect(renewed.sync.replica).toBe(profile.sync.replica)
         await stale(saved, current)
         await withBridge(url, '', live, async bridge => { await bridge('--recover-export', tar) })
         await withBridge(url, '', saved, async bridge => {

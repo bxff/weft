@@ -210,7 +210,42 @@ fn identifier(value: &str, length: usize) -> bool {
 }
 
 pub const RECOVERY_LIMIT: usize = 4 * 1024 * 1024;
-type Pins = Vec<(String, Vec<String>)>;
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct Pins(Vec<(String, Vec<String>)>);
+
+impl Pins {
+    fn tips(&self, scope: &str) -> Option<&[String]> {
+        let i = self
+            .0
+            .binary_search_by(|(id, _)| id.as_str().cmp(scope))
+            .ok()?;
+        Some(&self.0[i].1)
+    }
+
+    pub fn valid(&self, library: &str) -> bool {
+        self.0.windows(2).all(|w| w[0].0 < w[1].0)
+            && self.0.iter().all(|(id, tips)| {
+                id != library
+                    && identifier(id, 32)
+                    && !tips.is_empty()
+                    && tips.iter().all(|t| identifier(t, 64))
+                    && tips.windows(2).all(|w| w[0] < w[1])
+            })
+    }
+    pub fn check(&self, entries: &[directory::Entry], exact: bool) -> Result<(), &'static str> {
+        let scopes: std::collections::HashSet<_> = entries
+            .iter()
+            .filter_map(|e| Some(&e.book.as_ref()?.library))
+            .collect();
+        if exact && self.0.len() != scopes.len()
+            || self.0.iter().any(|(id, _)| !scopes.contains(id))
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,7 +265,7 @@ pub struct RecoveryKey {
 }
 
 // Sorted pairs avoid duplicate JSON object keys and keep lookups logarithmic.
-fn present_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Pins>, D::Error> {
+pub fn present_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Pins>, D::Error> {
     Pins::deserialize(d).map(Some)
 }
 
@@ -247,6 +282,10 @@ impl RecoveryKey {
 }
 
 impl RecoveryKey {
+    pub fn pinned_tips(&self, scope: &str) -> Option<&[String]> {
+        self.pins.as_ref()?.tips(scope)
+    }
+
     // Check the complete set at the saved revision. Later additions need no pin.
     pub fn checked_directory(
         &self,
@@ -255,15 +294,7 @@ impl RecoveryKey {
     ) -> Result<Vec<directory::Entry>, &'static str> {
         let entries = directory::decode(bytes, &self.library)?;
         if let Some(pins) = &self.pins {
-            let scopes: std::collections::HashSet<_> = entries
-                .iter()
-                .filter_map(|e| Some(&e.book.as_ref()?.library))
-                .collect();
-            if self.revision.as_deref() == Some(at) && pins.len() != scopes.len()
-                || pins.iter().any(|(id, _)| !scopes.contains(id))
-            {
-                return Err(INVALID);
-            }
+            pins.check(&entries, self.revision.as_deref() == Some(at))?;
         }
         Ok(entries)
     }
@@ -288,18 +319,7 @@ pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'sta
     let valid = match (key.version, &key.pins) {
         (1, None) => file.len() <= 4096 && !key.document.is_empty(),
         (2, None) => file.len() <= 4096 && key.document.is_empty() && pin.is_some(),
-        (3, Some(pins)) => {
-            key.document.is_empty()
-                && pin.is_some()
-                && pins.windows(2).all(|w| w[0].0 < w[1].0)
-                && pins.iter().all(|(id, tips)| {
-                    id != &key.library
-                        && identifier(id, 32)
-                        && !tips.is_empty()
-                        && tips.iter().all(|t| identifier(t, 64))
-                        && tips.windows(2).all(|w| w[0] < w[1])
-                })
-        }
+        (3, Some(pins)) => key.document.is_empty() && pin.is_some() && pins.valid(&key.library),
         _ => false,
     };
     if !valid

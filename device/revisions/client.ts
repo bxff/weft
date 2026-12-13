@@ -31,6 +31,16 @@ type Enroll = (profile: string) => Promise<Enrollment>
 type Rotation = [...Upload, tips: string[]]
 const evict = Symbol()
 const cached = Symbol()
+const confirmPins = Symbol()
+type TabletPins = [string, string[]][]
+const profileLimit = 1 << 20
+function profileDirectory(library: string, key: string, relay: string, from: string, pins?: TabletPins) {
+    const directory = { library, key, from, ...pins?.length && { pins } }
+    // Exact length before minting a device token or updating a profile.
+    if (encode({ directory, sync: { relay, token: '', replica: '' } }).length + 68 + 32 > profileLimit)
+        throw Error('Tablet profile too large')
+    return directory
+}
 const rotate = Symbol()
 const editListing = Symbol()
 type ListingPatch = { name?: string; parent?: string; pinned?: boolean }
@@ -364,6 +374,7 @@ export class Library {
     #children = new AbortController()
     #imports = new WeakMap<Blob, { identity: string; prepared: NewBook }>()
     #session: OpenLibrary | undefined
+    #verified: string | undefined
 
     private constructor(session: OpenLibrary) {
         this.#session = session
@@ -618,38 +629,67 @@ export class Library {
         pins.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
         const file = JSON.stringify({ version: 3, ...key, revision: tip, pins })
         readKey(file, key.relay)
+        this.#verified = file
         return file
     }
 
+    #directory() {
+        const { key: { library, key, relay }, tip, proof } = this.#current
+        const file = this.#verified ?? proof?.file
+        return profileDirectory(library, key, relay, tip, file && JSON.parse(file).pins)
+    }
+
     tabletProfile(token: string) {
-        const { key: { library, key, relay }, tip } = this.#current
-        return { directory: { library, key, from: tip }, sync: tabletConnection(relay, token) }
+        return { directory: this.#directory(), sync: tabletConnection(this.#current.key.relay, token) }
     }
 
     get hasChangedKey() { return this.#current.key.key.includes('.') }
 
     // Validate locally before issuing a credential. A different writer
     // cannot reopen this tablet's journal or deliver its offline edits.
-    async reconnectTablet(file: string, pair: Token) {
-        const { directory, sync } = this.renewTablet(file)
-        return { directory, sync: tabletConnection(sync.relay, await pair(), sync.replica) }
+    async pairTablet(pair: Token, file?: string) {
+        const prior = file === undefined ? undefined : this.renewTablet(file)
+        const directory = prior?.directory ?? this.#directory()
+        const known = this.#verified ?? this.#current.proof?.file
+        const saved: TabletPins = prior && known ? JSON.parse(known).pins : []
+        const { key, tip, entries, token, signal } = this.#current
+        // Only query the feed for known receipts. An archived book keeps its
+        // pins so the tablet can check them when it returns.
+        const scopes = new Map(entries.flatMap(e => e.book ? [[e.book.library, e.book] as const] : []))
+        const required = directory.pins ?? []
+        for (const [scope, tips] of JSON.stringify(saved) === JSON.stringify(required) ? required : [...saved, ...required]) {
+            const book = scopes.get(scope)
+            if (!book) throw Error('Missing registered notebook')
+            if (!this.#unavailable[scope]) await Notebook[confirmPins]({ ...book, relay: key.relay }, tips, token, signal)
+        }
+        if (tip !== this.#current.tip || this.#children.signal.aborted) throw Error('Library changed')
+        return { directory, sync: tabletConnection(key.relay, await pair(), prior?.sync.replica) }
     }
+
+    reconnectTablet(file: string, pair: Token) { return this.pairTablet(pair, file) }
 
     // Keep this tablet's original writer and enrollment point across key changes.
     renewTablet(file: string) {
         const { root, key: { library, key, relay }, tip } = this.#current
         const invalid = Error('Choose the original tablet profile for this library')
-        if (file.length > 8192 || this.#children.signal.aborted) throw invalid
+        if (file.length > profileLimit || this.#children.signal.aborted) throw invalid
         let prior
         try { prior = JSON.parse(file) } catch { throw invalid }
         const directory = prior?.directory, sync = prior?.sync
-        if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(directory).length !== 3 ||
+        const pins: TabletPins | undefined = directory?.pins
+        if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(directory).length !== (pins === undefined ? 3 : 4) ||
+            (pins === undefined && file.length > 8192) ||
             Object.keys(sync).length !== 3 || directory.library !== library || sync.relay !== relay ||
             typeof directory.key !== 'string' || directory.key !== key && !key.startsWith(directory.key + '.') ||
             typeof directory.from !== 'string' || root.directoryHead(directory.from) !== tip ||
             typeof sync.replica !== 'string' || sync.replica === library || !/^[0-9a-f]{32}$/.test(sync.replica))
             throw invalid
-        return { directory: { library, key, from: directory.from as string }, sync: tabletConnection(relay, sync.token, sync.replica) }
+        if (pins !== undefined) {
+            readKey(JSON.stringify({ version: 3, library, key, relay, revision: directory.from, pins }), relay)
+            const scopes = new Set(this.#current.entries.map(e => e.book?.library))
+            if (!pins.length || pins.some(([scope]) => !scopes.has(scope))) throw invalid
+        }
+        return { directory: profileDirectory(library, key, relay, directory.from, pins), sync: tabletConnection(relay, sync.token, sync.replica) }
     }
 
     // The browsing cache is local. Sorting must never count as opening a file.
@@ -1142,6 +1182,7 @@ export class Library {
 
     close() {
         this.#children.abort()
+        this.#verified = undefined
         this.#imports = new WeakMap()
         this.#session?.root.close()
         this.#session?.proof?.key.free()
@@ -1231,6 +1272,14 @@ export class Notebook {
             book.close()
             return Notebook[cached]({ ...key, key: prior }, token, store, signal)
         } catch (error) { book.close(); throw error }
+    }
+
+    static async [confirmPins](key: NotebookKey, tips: string[], token: Token, signal?: AbortSignal) {
+        const book = new Notebook(key, token, new MemoryStorage())
+        try {
+            const response = await book.request('', signal, { body: encode(tips) })
+            if (!Array.isArray(await response.json())) throw Error('Incomplete notebook history')
+        } finally { book.close() }
     }
 
     async [windowControl](value: unknown, force: boolean, signal?: AbortSignal) {

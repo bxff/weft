@@ -110,14 +110,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .take(weft_revisions::RECOVERY_LIMIT as u64 + 1)
             .read_to_end(&mut file)?;
     }
-    if args.peek().is_some_and(|arg| arg == "--recover-export") {
+    let hosted = args
+        .peek()
+        .is_some_and(|arg| arg == "--recover-hosted-export");
+    if hosted || args.peek().is_some_and(|arg| arg == "--recover-export") {
         let path = args
             .nth(1)
             .filter(|_| args.len() == 0)
             .ok_or("Expected one export path")?;
         println!(
             "{}",
-            export::recover(&relay, &file, cache, &path)?.display()
+            export::recover(&relay, &file, cache, &path, hosted)?.display()
         );
         return Ok(());
     }

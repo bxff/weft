@@ -546,6 +546,26 @@ pub struct History {
 }
 
 impl History {
+    // A tablet can reopen locally authenticated packets without its
+    // optional frontier cache. A first join still requires bootstrap.
+    pub fn has_pin_packets(&self, pins: &crate::Pins) -> bool {
+        self.matches_pins(pins, false)
+    }
+
+    fn matches_pins(&self, pins: &crate::Pins, confirmed: bool) -> bool {
+        let Some(tips) = pins.tips(&hex::encode(self.vault.scope)) else {
+            return true; // The notebook was added after this recovery file.
+        };
+        let mut branches = BTreeSet::new();
+        tips.iter().all(|id| {
+            (!confirmed || self.is_confirmed(id))
+                && self
+                    .entries
+                    .get(id)
+                    .is_some_and(|e| branches.insert(&e.header.branch))
+        }) && branches.contains(&self.live)
+    }
+
     #[cfg(all(unix, feature = "relay"))]
     pub(crate) fn accepts_writer(&self, writer: &str, mirror: bool) -> bool {
         self.heads.get(writer).is_none_or(|b| {
@@ -2156,18 +2176,9 @@ impl History {
     // A receipt authenticates all earlier revisions in that branch, including
     // drafts that have since been retired. Local pending packets don't count.
     pub fn covers_key(&self, key: &crate::RecoveryKey) -> bool {
-        key.pins.as_ref().is_none_or(|pins| {
-            let scope = hex::encode(self.vault.scope);
-            let Ok(i) = pins.binary_search_by(|(id, _)| id.cmp(&scope)) else {
-                return true; // The notebook was added after this recovery file.
-            };
-            let mut branches = BTreeSet::new();
-            pins[i]
-                .1
-                .iter()
-                .all(|id| self.is_confirmed(id) && branches.insert(&self.entries[id].header.branch))
-                && branches.contains(&self.live)
-        })
+        key.pins
+            .as_ref()
+            .is_none_or(|pins| self.matches_pins(pins, true))
     }
 
     pub fn frontier(&self) -> Vec<String> {

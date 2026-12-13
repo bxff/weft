@@ -446,7 +446,7 @@
                 managing = true
             } else if (reconnect) {
                 const file = action.reconnect
-                if (!library || file.size > 8192) throw Error()
+                if (!library || file.size > 1 << 20) throw Error()
                 if (await library.refresh()) list()
                 const updated = await library.reconnectTablet(await file.text(), pair)
                 if (current()) profile = JSON.stringify(updated)
@@ -454,9 +454,8 @@
                 if (library) {
                     if (await library.refresh()) list()
                 } else await session!.book.pull()
-                const device = await pair()
-                if (!current()) return
-                profile = JSON.stringify((library ?? session!).tabletProfile(device))
+                const paired = library ? await library.pairTablet(pair) : session!.tabletProfile(await pair())
+                if (current()) profile = JSON.stringify(paired)
             } else if (typeof action === 'object' && 'request' in action) {
                 syncError = ''
                 syncClose?.focus()

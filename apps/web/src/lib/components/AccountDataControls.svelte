@@ -141,6 +141,12 @@
                 </button>
             {/if}
         </div>
+        {#if enabled}
+            <p class="wf-account-description">
+                The export includes your archived notebooks.
+                Back up your tablet separately for notebooks and edits that haven’t synced.
+            </p>
+        {/if}
         {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
         {#if enabled && error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
         {#if canDelete && emailUnavailable}

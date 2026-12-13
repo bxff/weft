@@ -530,6 +530,7 @@ fn test_stock(tmp: &Path, live: &Path) -> io::Result<(Directory, relay::Connecti
         library: "a".repeat(32),
         key: "b".repeat(64),
         from: "c".repeat(64),
+        pins: None,
     }
     .open(&sync, &tmp.canonicalize()?, &live.canonicalize()?)?;
     let stock = AppState {
