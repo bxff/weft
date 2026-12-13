@@ -561,11 +561,7 @@ impl Notebook {
                     return Err(invalid());
                 }
                 if let Some((path, stamp)) = current.filter(|_| current != self.stamps.get(key)) {
-                    verify_capture(
-                        &log,
-                        vec![&delivery.parent],
-                        capture_file(key, path, stamp)?,
-                    )?;
+                    verify_capture(&log, &delivery.parent, capture_file(key, path, stamp)?)?;
                 }
             }
         }

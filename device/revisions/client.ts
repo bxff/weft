@@ -22,7 +22,7 @@ export type PageSource = {
 }
 export type RevisionInfo = {
     revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
-    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror'
+    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror' | 'Import'
 }
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]

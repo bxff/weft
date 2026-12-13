@@ -476,25 +476,40 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
 
 // Keep one set of candidates across the complete capture. A tablet with
 // yesterday's ink and today's metadata may match neither revision.
-fn verify_capture<'a>(
+fn matching_snapshot<'a>(
     log: &Journal,
-    mut pins: Vec<&'a str>,
+    pins: Vec<&'a str>,
     inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
-) -> io::Result<&'a str> {
+    allow_independent: bool,
+) -> io::Result<(&'a str, Vec<String>)> {
+    let mut candidates = pins
+        .into_iter()
+        .map(|pin| (pin, Vec::new()))
+        .collect::<Vec<_>>();
     for item in inputs {
         let (key, bytes) = item?;
-        for i in (0..pins.len()).rev() {
-            if !log.verify_entry(pins[i], &key, &bytes)? {
-                pins.remove(i);
+        for i in (0..candidates.len()).rev() {
+            let (pin, independent) = &mut candidates[i];
+            if !log.verify_entry(pin, &key, &bytes)? {
+                if allow_independent && log.independent_page(pin, &key, &bytes)? {
+                    independent.push(key.clone());
+                } else {
+                    candidates.remove(i);
+                }
             }
         }
-        if pins.is_empty() {
+        if candidates.is_empty() {
             break;
         }
     }
-    pins.into_iter()
-        .next()
+    candidates
+        .into_iter()
+        .min_by_key(|(_, independent)| !independent.is_empty())
         .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))
+}
+
+fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
+    matching_snapshot(log, vec![pin], inputs, false).map(drop)
 }
 
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
@@ -696,9 +711,30 @@ impl Notebook {
                     pins.push(pin.as_str());
                 }
             }
-            candidates.selected = verify_capture(&journal, pins, inputs)?.to_owned();
+            let (selected, independent) =
+                matching_snapshot(&journal, pins, inputs, self.kind.is_some())?;
+            candidates.selected = selected.to_owned();
+            let selected = candidates.selected.as_str();
             verify()?;
-            Some(candidates.selected.as_str())
+            if !independent.is_empty() {
+                let writer = writer.ok_or_else(invalid)?;
+                if local.stock.is_some() {
+                    journal.fork_mirror(writer, Some(selected))?;
+                } else {
+                    journal.fork_import(writer, selected)?;
+                }
+                // Keep the entire first save before releasing the book.
+                // Reopen only the differing pages, one at a time.
+                let pages = independent.into_iter().map(|key| {
+                    let (path, stamp) = &files[&key];
+                    Ok((key, read_stamped(path, stamp)?))
+                });
+                journal.capture(writer, pages, verify)?;
+                self.stamps = files;
+                local.wake.notify_one();
+                return Ok(true);
+            }
+            Some(selected)
         } else {
             let branch = writer
                 .filter(|w| journal.history().head(w).is_some())
@@ -904,6 +940,35 @@ mod tests {
         assert!(!book.join(capture, &pin).await?);
         assert!(!page.exists());
         assert!(book.join(install, &pin).await?);
+
+        // An existing copy can change again before its first poll.
+        let other = "03".repeat(16);
+        let imported = Local {
+            writer: Some(&other),
+            ..capture
+        };
+        fs::write(&page, edit)?;
+        book.stamps.clear();
+        assert!(book.join(imported, &pin).await?);
+        drop(book.journal);
+        fs::write(&page, original)?;
+        let mut log = open()?;
+        log.receive(&pin, &log.packet(&pin)?, &main, "new")?;
+        confirm(&mut log, &pin)?;
+        let first = log.history().head(&other).unwrap();
+        assert_eq!(log.read(&first, &key)?.unwrap(), edit);
+        book.journal = Arc::new(Mutex::new(log));
+        book.stamps.clear();
+        book.update(imported).await?;
+        {
+            let log = book.journal.lock().unwrap();
+            assert_eq!(
+                log.read(&log.history().head(&other).unwrap(), &key)?
+                    .unwrap(),
+                original
+            );
+        }
+        book.stamps.clear();
         {
             let mut log = book.journal.lock().unwrap();
             log.capture(&main, [Ok((key.clone(), edit.to_vec()))], || Ok(()))?;

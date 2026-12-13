@@ -74,8 +74,18 @@ impl Journal {
         Err(stale())
     }
 
-    /// Two offline tablets can register the same initial files under
-    /// different keys. Replay the losing writer at that exact snapshot.
+    /// A complete page can be kept on its own branch until both scenes
+    /// reconcile. Everything else must match the same native snapshot.
+    pub fn independent_page(&self, pin: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        Ok(native_ink(key)
+            && crate::ink::framed(bytes)
+            && self
+                .read_entry(pin, key)?
+                .is_some_and(|b| crate::ink::framed(&b)))
+    }
+
+    /// Two offline tablets can register the same book under different
+    /// keys. Preserve the first independent ink and replay later saves.
     /// Check an interrupted import save by save before resuming it.
     pub fn enroll_from(
         &mut self,
@@ -103,7 +113,7 @@ impl Journal {
         {
             return Err(stale());
         }
-        let source = prior.local_saves(old, first)?;
+        let mut source = prior.local_saves(old, first)?;
         let read = |id, key: &str| prior.read_entry(id, key)?.ok_or_else(stale);
         // Compare physical keys as well as logical names. A large PDF can
         // begin with exactly the bytes of a smaller one.
@@ -115,17 +125,37 @@ impl Journal {
         {
             return Err(stale());
         }
+        let mut independent = Files::new();
         for (key, file) in &initial.files {
-            if file.value.is_none()
-                || target.get(key.as_str()).and_then(|f| f.value) != file.value
-                || !self.verify_entry(pin, key, &read(first, key)?)?
-            {
+            if !target.contains_key(key.as_str()) {
                 return Err(stale());
             }
+            let bytes = read(first, key)?;
+            if !self.verify_entry(pin, key, &bytes)? {
+                if !self.independent_page(pin, key, &bytes)? {
+                    return Err(stale());
+                }
+                independent.insert(key.clone(), file.clone());
+            }
         }
-        self.fork(writer, Some(pin), h.heads[old].kind)?;
+        let mut kind = h.heads[old].kind;
+        if !independent.is_empty() {
+            if kind == Action::Replica {
+                kind = Action::Import;
+            }
+            source.insert(0, (first, &independent));
+        }
+        self.fork(writer, Some(pin), kind)?;
         let saved = self.local_saves(writer, pin)?;
-        if saved.len() > source.len() || saved.iter().zip(&source).any(|(a, b)| a.1 != b.1) {
+        // A full initial page can become a delta against the registered
+        // copy. Compare the resulting files, independent of their storage.
+        if saved.len() > source.len()
+            || saved.iter().zip(&source).any(|((_, a), (_, b))| {
+                a.len() != b.len()
+                    || a.iter()
+                        .any(|(k, f)| b.get(k).is_none_or(|g| f.value != g.value))
+            })
+        {
             return Err(stale());
         }
         for (id, files) in source.into_iter().skip(saved.len()) {

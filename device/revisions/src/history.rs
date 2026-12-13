@@ -342,11 +342,14 @@ pub enum Action {
     // The file replaced by cloud sync may be newer than the page its
     // author edited. Missing ink on this writer is never proof of Undo.
     Mirror,
+    // An existing editor copy first joined with independent ink. Only
+    // the first adoption establishes the editor's common starting page.
+    Import,
 }
 
 impl Action {
     fn replica(self) -> bool {
-        matches!(self, Self::Replica | Self::Mirror)
+        matches!(self, Self::Replica | Self::Mirror | Self::Import)
     }
 
     fn fork(self) -> bool {
@@ -431,7 +434,7 @@ impl DraftReplay {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct File {
     value: Option<Fingerprint>,
     from_source: bool,
@@ -782,7 +785,8 @@ impl History {
         let (files, restored) = self.adopt(&header).ok()?;
         // A restore can return to the exact bytes already on this device.
         // Acknowledge it once so the next edit starts after the restore.
-        (restored || !files.is_empty()).then_some((header, files))
+        let imported = self.heads[writer].kind == Action::Import && self.observed(&header.parent);
+        (restored || imported || !files.is_empty()).then_some((header, files))
     }
 
     fn adopt(&self, h: &Header) -> Result<(Files, bool), &'static str> {
@@ -1143,7 +1147,7 @@ impl History {
                     && !changes.0.is_empty()
                     && (follows || (self.entries.is_empty() && h.parent == ROOT))
             }
-            Action::Fork | Action::Replica | Action::Mirror => {
+            Action::Fork | Action::Replica | Action::Mirror | Action::Import => {
                 h.source.is_empty()
                     && !self.heads.contains_key(&h.branch)
                     && self.on_branch(&self.live, &h.parent)
@@ -1326,7 +1330,11 @@ impl History {
         self.entries
             .get(source)
             .and_then(|e| self.heads.get(&e.header.branch))
-            .is_some_and(|b| b.kind == Action::Mirror)
+            .is_some_and(|b| match b.kind {
+                Action::Mirror => true,
+                Action::Import => self.origin(source).is_ok_and(|(start, live)| start == live),
+                _ => false,
+            })
     }
 
     /// An adopted page stops being the writer's base, but an older copy

@@ -179,6 +179,10 @@ impl Journal {
         self.fork(writer, pin, Action::Replica)
     }
 
+    pub fn fork_import(&mut self, writer: &str, pin: &str) -> io::Result<()> {
+        self.fork(writer, Some(pin), Action::Import)
+    }
+
     pub fn fork_mirror(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
         self.fork(writer, pin, Action::Mirror)
     }
@@ -189,7 +193,7 @@ impl Journal {
         }
         if let Some(branch) = self.history.heads.get(writer) {
             return if branch.kind == action
-                || action == Action::Replica && branch.kind == Action::Fork
+                || action == Action::Replica && matches!(branch.kind, Action::Fork | Action::Import)
             {
                 Ok(())
             } else {

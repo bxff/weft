@@ -225,7 +225,7 @@ impl Notebook {
             if path != &target {
                 return Err(invalid());
             }
-            verify_capture(&log, vec![pin], capture_file(key, path, stamp)?)?;
+            verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
         }
         local.fork(&mut log, Some(pin))?;
         owned(&folder, &marker, pin)?;

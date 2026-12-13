@@ -979,6 +979,21 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         expect(await book.sync(main)).toEqual([late])
         expect(positions(await read(input))).toEqual([10, 50])
         expect(positions(await read(book.head(main)!))).toEqual([50])
+
+        const owner = '06'.repeat(16)
+        const shared = book.head(main)!
+        const independent = await read(root)
+        draw(independent, 60)
+        const imported = await save(owner, shared, independent, Action.Import)
+        await book.sync(main)
+        const paired = book.head(main)!
+        expect(positions(await read(paired)).sort()).toEqual([50, 60])
+        // After the first confirmed adoption an editor can undo normally.
+        const installed = await book.stageAdoption(owner, imported, paired)
+        await book.publish(installed)
+        await save(owner, installed, await read(shared))
+        await book.sync(main)
+        expect(positions(await read(book.head(main)!))).toEqual([50])
     } finally {
         book.close()
         cloud.stop()
