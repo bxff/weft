@@ -200,11 +200,15 @@ impl Links {
     }
 }
 
+// Field 8 is an optional fixed-width pen attribute after the IDs.
+// Keep it in projection equality even when the editor doesn't render it.
+type Pen<'a> = (&'a [u8], Option<u32>);
+
 #[derive(Clone, Copy, PartialEq)]
 enum Value<'a> {
     Empty,
     Group(Key),
-    Line(&'a [u8], Key, Option<Key>),
+    Line(Pen<'a>, Key, Option<Key>),
     Image(Placement<'a>),
     Opaque(&'a [u8]),
 }
@@ -245,7 +249,13 @@ impl<'a> Item<'a> {
                 } else {
                     None
                 };
-                Value::Line(pen, time, moved)
+                let attribute = if val.is_empty() {
+                    None
+                } else {
+                    require(var(&mut val)? == 0x84)?;
+                    Some(number(&mut val)?)
+                };
+                Value::Line((pen, attribute), time, moved)
             };
             require(val.is_empty() && b.is_empty())?;
             value
@@ -269,11 +279,15 @@ impl<'a> Item<'a> {
                     w.data.push(2);
                     w.key(0x2f, node)
                 }),
-                Value::Line(pen, time, moved) => w.sub(0x6c, |w| {
+                Value::Line((pen, attribute), time, moved) => w.sub(0x6c, |w| {
                     w.data.extend(pen);
                     w.key(0x6f, time);
                     if let Some(id) = moved {
                         w.key(0x7f, id)
+                    }
+                    if let Some(value) = attribute {
+                        w.var(0x84);
+                        w.data.extend(value.to_le_bytes());
                     }
                 }),
                 Value::Image(img) => w.sub(0x6c, |w| img.write(w)),
@@ -298,7 +312,7 @@ impl<'a> Item<'a> {
 }
 
 type Portable = (Uuid, u64);
-type Projection<'a> = (&'a [u8], Portable, Option<[u8; 32]>);
+type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 
 /// Compare native ownership by pen data and parent identity, independent of
 /// author slots. Hidden layers still own their ink, erased links do not.

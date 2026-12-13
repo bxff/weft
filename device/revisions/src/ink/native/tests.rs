@@ -50,7 +50,7 @@ fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
         value: if deleted {
             Value::Empty
         } else {
-            Value::Line(&pen, id, None)
+            Value::Line((&pen, None), id, None)
         },
     }
     .write(w)
@@ -59,6 +59,35 @@ fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
 fn read(bytes: &[u8]) -> Page<'_> {
     let t = authors(bytes).unwrap();
     Page::read(bytes, &Slots::new(&t, &t).unwrap()).unwrap()
+}
+
+#[test]
+fn trailing_pen_attribute_survives_merge_and_changes_the_projection() {
+    let mut base = page(0);
+    let id = (1, 14);
+    stroke(&mut base, id, END, 0, false);
+    let table = authors(&base.data).unwrap();
+    let mut scene = read(&base.data);
+    let Value::Line((_, attribute), ..) = &mut scene.items.get_mut(&id).unwrap().value else {
+        unreachable!()
+    };
+    *attribute = Some(123);
+    let mut extended = scene.write(&table, &table, 0).unwrap();
+    assert!(extended.ends_with(&[0x84, 1, 123, 0, 0, 0]));
+    assert_ne!(
+        live_lines(&base.data).unwrap(),
+        live_lines(&extended).unwrap()
+    );
+    let mut other = page(2);
+    stroke(&mut other, (2, 15), END, 1, false);
+    let empty = page(0).data;
+    for (a, b) in [(&extended, &other.data), (&other.data, &extended)] {
+        let bytes = merge(&empty, a, b, true, &[]).unwrap();
+        assert!(read(&bytes).items[&id].value == scene.items[&id].value);
+    }
+    let tag = extended.len() - 6;
+    extended[tag] = 0x85;
+    assert!(merge(&empty, &extended, &other.data, true, &[]).is_none());
 }
 
 #[test]

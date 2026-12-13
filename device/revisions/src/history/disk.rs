@@ -757,7 +757,9 @@ impl Journal {
         };
         if !valid || result.is_err() {
             let h = &mut self.history;
-            h.entries.truncate(start);
+            for (id, _) in h.entries.drain(start..) {
+                h.restored.remove(&id);
+            }
             h.rotations.truncate(generation);
             if start == 0 {
                 h.live.clear();
@@ -940,18 +942,22 @@ fn a_bad_last_row_or_interrupted_write_cannot_confirm_a_pack() {
     let mut batch = || {
         std::array::from_fn::<_, GROUP, _>(|i| {
             let parent = source.head(&branch).unwrap_or_else(|| ROOT.into());
-            let mut edits = Changes::new();
-            edits
-                .put(source.entries.len().to_string(), None, Some(vec![i as u8]))
-                .unwrap();
+            let n = source.entries.len();
+            let (action, target, edits) = if i == 2 {
+                let target = source.entries.get_index(n - 2).unwrap().0;
+                let edits = source
+                    .page_restore(&parent, target, &(n - 1).to_string())
+                    .unwrap();
+                (Action::Restore, target.clone(), edits)
+            } else {
+                let mut edits = Changes::new();
+                edits
+                    .put(format!("{n}/photo"), None, Some(vec![i as u8]))
+                    .unwrap();
+                (Action::Edit, String::new(), edits)
+            };
             let body = source
-                .prepare(
-                    branch.clone(),
-                    parent.clone(),
-                    Action::Edit,
-                    String::new(),
-                    edits,
-                )
+                .prepare(branch.clone(), parent.clone(), action, target, edits)
                 .unwrap();
             let id = Vault::id(&body);
             source.receive(&branch, &parent, &id, &body).unwrap();
@@ -970,10 +976,12 @@ fn a_bad_last_row_or_interrupted_write_cannot_confirm_a_pack() {
     bad[GROUP - 1].1 = ROOT;
     assert!(!log.receive_group(bad).unwrap());
     assert!(log.ids().len() == 0 && log.history.frontier().is_empty());
+    assert!(log.history.restored.is_empty());
     let pack = postcard::to_allocvec(&good.map(|r| r.3)).unwrap();
     let path = log.path(0, &format!("+{}", Vault::id(&pack)));
     fs::write(&path, &pack).unwrap();
     assert!(log.receive_group(good).is_err());
+    assert!(log.history.restored.is_empty());
     assert!(log.append(good[0].2, good[0].3).is_err());
     assert!(log.ids().len() == 0 && log.history.frontier().is_empty());
     drop(log);
@@ -988,7 +996,9 @@ fn a_bad_last_row_or_interrupted_write_cannot_confirm_a_pack() {
     bad[GROUP - 1].1 = ROOT;
     assert!(!log.receive_group(bad).unwrap());
     assert_eq!(log.history.frontier(), prior);
+    assert_eq!(log.history.restored.len(), 1);
     assert!(log.receive_group(next).unwrap());
+    assert_eq!(log.history.restored, source.restored);
     assert_eq!(log.history.frontier(), source.frontier());
 }
 
