@@ -531,6 +531,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             }
             controller.onMetaChanged = updateBounds
             grow = setInterval(updateBounds, 2000)
+            if (!notebook.preview) notebook.ready?.()
         }).catch(() => {
             if (!cancelled) setFailed(true)
         })

@@ -32,6 +32,29 @@
     let requested: Request = 'create'
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
+    let policy = $state.raw<Library['syncWindow']>()
+    let syncDialog = $state<HTMLDialogElement>()
+    let subject = $state.raw<Item>()
+    let syncClose = $state<HTMLButtonElement>()
+    let syncError = $state('')
+    const selected = $derived(subject && entries.get(subject.document))
+    const kind = $derived(selected?.kind === 'pdf' ? 'PDF' : selected?.kind === 'epub' ? 'book' : 'notebook')
+    const allowance = $derived.by(() => {
+        const n = policy?.limit ?? 0
+        for (const [unit, size] of [['GiB', 2 ** 30], ['MiB', 2 ** 20], ['KiB', 1024]] as const)
+            if (n >= size && n % size === 0) return n / size + ' ' + unit
+        return n.toLocaleString() + ' bytes'
+    })
+    const limited = $derived(policy?.capacity ? 'Weft is out of server space. Try again later.'
+        : policy?.paused ? 'Sync paused at the ' + allowance + ' limit. Connect your tablet so Weft can make room.' : '')
+
+    async function showSync(item?: Item) {
+        subject = item
+        syncError = error = ''
+        await tick()
+        syncDialog?.showModal()
+    }
+
     let paused = $state(false)
     let waiting = $state(false)
     let connected = $state(navigator.onLine)
@@ -58,6 +81,7 @@
             a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
 
     function list() {
+        policy = library!.syncWindow
         entries = new Map(library!.list(true).map(item => [item.document, item]))
         if (!entries.has(folder)) folder = ''
     }
@@ -85,6 +109,7 @@
             clearTimeout(timer)
             background?.stop.abort()
             terms?.close()
+            syncDialog?.close()
             editing = undefined
             imports = []
             managing = false
@@ -110,7 +135,11 @@
             if (signal.aborted || !access.current() || open !== library) return
             if (changed) list()
             paused = false
-            waiting = (await open.resumeEdits(signal, session)) > 0
+            const retrying = (await open.resumeEdits(signal, session)) > 0
+            if (signal.aborted || !access.current() || open !== library) return
+            // An offline open can request a return even without pending edits.
+            if (!session && policy && [...entries.values()].some(item => item.availability === 'tablet')) list()
+            waiting = retrying
         } catch {
             if (!signal.aborted && access.current() && open === library) paused = true
         }
@@ -184,12 +213,25 @@
                 }
             }
             status = syncStatus(held)
-        } catch {
-            if (current() && editor?.idleNotebook()) status = 'Sync paused. Weft will retry.'
+        } catch (cause) {
+            if (current() && editor?.idleNotebook()) status = (cause as { status?: number })?.status === 423
+                ? 'Open this file on your tablet to resume sync.'
+                : 'Sync paused. Weft will retry.'
         }
     }
 
+    // Reading the encrypted page can succeed even if the editor fails to load.
+    // Count one foreground visit once the user can edit the notebook.
+    let visited = false
+    function viewed() {
+        if (!canvas || preview || !session || document.hidden || !access.current()) return
+        if (!library || visited) return void session.book.viewed()
+        visited = true
+        void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
+    }
+
     function closeBook() {
+        visited = false
         pdf.close()
         session?.book.close()
         session = canvas = preview = undefined
@@ -217,6 +259,7 @@
         const view: NotebookPage = {
             preview: !!history, paper,
             current: access.current,
+            ready: () => { if (canvas === view) viewed() },
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
             pendingText: pending => { if (canvas === view) pendingText = pending },
@@ -250,7 +293,7 @@
     function drop(event: DragEvent) {
         if (access.localOnly || canvas || (!library && !pending) || !event.dataTransfer?.types.includes('Files')) return
         event.preventDefault()
-        if (event.type === 'drop' && library && !profile && !editing && !managing)
+        if (event.type === 'drop' && library && !profile && !editing && !managing && !syncDialog?.open)
             importFiles(event.dataTransfer.files)
     }
 
@@ -276,7 +319,7 @@
     }
 
     type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | File | Item | number
-        | { original: Item }
+        | { request: string } | { original: Item }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
@@ -343,6 +386,11 @@
                 const device = await pair()
                 if (!current()) return
                 profile = JSON.stringify((library ?? session!).tabletProfile(device))
+            } else if (typeof action === 'object' && 'request' in action) {
+                syncError = ''
+                syncClose?.focus()
+                await library!.requestSync(action.request, AbortSignal.any([signal, AbortSignal.timeout(12000)]))
+                if (current()) list()
             } else if (typeof action === 'object' && 'original' in action) {
                 const { book } = await library!.open(action.original.document, mode())
                 try {
@@ -368,7 +416,6 @@
                 if (!current()) return opened.book.close()
                 session = opened
                 await readPage()
-                if (current() && canvas && !document.hidden) void opened.book.viewed()
             } else if (action === 'add' || action === 'remove') {
                 const order = pages.slice()
                 const adding = action === 'add'
@@ -420,7 +467,17 @@
         } catch (cause) {
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
+            if (typeof action === 'object' && 'request' in action) {
+                if (current() && syncDialog?.open) syncError = 'Couldn’t confirm the request. Try again.'
+                return
+            }
+            if ((cause as { status?: number })?.status === 423 && library && current() && !editing) {
+                list()
+                if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
+                    return void showSync(action)
+            }
             error = pending ? 'Choose the recovery key you just saved for this library.'
+                : (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
                 : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
@@ -471,7 +528,7 @@
 <svelte:window ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} />
 <svelte:document onvisibilitychange={() => {
     if (document.hidden) return
-    if (canvas && !preview && access.current()) void session?.book.viewed()
+    if (editor?.idleNotebook()) viewed()
     schedule(0)
 }} />
 
@@ -558,6 +615,45 @@
     </section>
 {:else if !canvas}
     <section class="wf-library text-sm">
+        <dialog bind:this={syncDialog} class="wf-dialog wf-library-dialog" aria-labelledby="sync-title"
+            onclose={() => { subject = undefined; syncError = '' }}>
+            <h3 id="sync-title" class="wrap-anywhere">{subject ? selected?.metadata.visibleName ?? subject.metadata.visibleName : 'Weft Free'}</h3>
+            <div role="status">
+                {#if !subject}
+                    <p>Weft syncs notebooks, PDFs and books for 50 days after you last open them. Older files can stop syncing sooner if you reach {allowance}.</p>
+                    <p class="mt-3">Select a file marked <strong>On tablet</strong> to bring it back. Back up your tablet before resetting it.</p>
+                {:else if !selected}
+                    <p>This item is no longer in your library.</p>
+                {:else if !selected.availability}
+                    <p>Ready to open.</p>
+                {:else if !connected || access.localOnly}
+                    <p>Open this {kind} on your tablet while it’s online. To request it here, reconnect to Weft.</p>
+                {:else if selected.availability === 'requested'}
+                    <p>Waiting for your tablet to come online. You can close this window.</p>
+                {:else if selected.availability === 'returning'}
+                    <p>Syncing this {kind} from your tablet. You can close this window.</p>
+                {:else}
+                    <p>Open this {kind} on your tablet, or request it here. It will sync when your tablet is online.</p>
+                {/if}
+                {#if limited && connected && !access.localOnly && (!selected || selected.availability)}<p class="mt-3">{limited}</p>{/if}
+            </div>
+            {#if syncError && selected?.availability === 'tablet' && connected && !access.localOnly}
+                <p class="mt-2" role="alert">{syncError}</p>
+            {/if}
+            <div class="wf-dialog-actions items-center">
+                {#if policy?.free && (!selected || selected.availability)}
+                    <a class="wf-link mr-auto max-[440px]:mb-1 max-[440px]:w-full" href="/docs/library#free-sync" target="_blank" rel="noopener">How Free sync works</a>
+                {/if}
+                <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
+                {#if selected && !selected.availability}
+                    <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
+                        onclick={() => { syncDialog?.close(); void run(selected!) }}>Open</button>
+                {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
+                    <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
+                        onclick={() => void run({ request: selected!.document })}>{busy ? 'Requesting…' : 'Request sync'}</button>
+                {/if}
+            </div>
+        </dialog>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = 'create'; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
@@ -592,6 +688,9 @@
                     {/each}
                 {:else}
                     <h1>{library ? 'My files' : session ? 'Notebook' : 'Encrypted library'}</h1>
+                {/if}
+                {#if library && !profile && policy?.free}
+                    <button class="wf-nav ml-2 shrink-0 text-sm font-normal cursor-pointer" disabled={busy} onclick={() => showSync()}>Free sync</button>
                 {/if}
             </nav>
             {#if library || session || pending}
@@ -676,7 +775,9 @@
                         {/if}
                     </div>
                 {/if}
-                {#if !access.localOnly && (paused || waiting)}
+                {#if limited && !access.localOnly && connected}
+                    <p class="mb-3 text-gray-7" role="status">{limited}</p>
+                {:else if !access.localOnly && (paused || waiting)}
                     <p class="mb-3 text-gray-7" role="status">
                         {paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
                     </p>
@@ -689,15 +790,22 @@
                             <div class="wf-library-folder library-item">
                                 <button class="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left cursor-pointer"
                                     title={item.metadata.visibleName} aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined} disabled={busy}
-                                    onclick={() => { if (folderItem) folder = item.document; else void run(item) }}>
+                                    onclick={() => { if (folderItem) folder = item.document; else if (item.availability) void showSync(item); else void run(item) }}>
                                     {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
                                     {:else if item.kind === 'notebook'}<Notebook size={18} class="shrink-0" aria-hidden="true" />
                                     {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
-                                    <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
+                                    <span class="min-w-0">
+                                        <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
+                                        {#if item.availability}
+                                            <span class="block text-xs font-normal text-(--library-muted)">
+                                                {item.availability === 'tablet' ? 'On tablet' : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'}
+                                            </span>
+                                        {/if}
+                                    </span>
                                     {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
                                 </button>
                                 <DropdownMenu.Root>
-                                    {#if !access.localOnly}
+                                    {#if !access.localOnly && !item.availability}
                                         <DropdownMenu.Trigger class="wf-library-card-menu-button" disabled={busy}
                                             id={`library-card-actions-${item.document}`} aria-label={`Actions for ${item.metadata.visibleName}`}>
                                             <ChevronDown size={16} aria-hidden="true" />

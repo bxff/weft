@@ -3,6 +3,20 @@ title: Library and PDFs
 description: Organize notebooks, import pages and move notes onto a revised PDF.
 ---
 
+## Free sync
+
+If your account uses the 50-day window, choose **Free sync** in [My files](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
+
+**On tablet** means you need your tablet to open the file in Weft. Its pages, attachments and history are unavailable in the browser. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. You can close the window while you wait. The file returns to the same place.
+
+Opening the synced file starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. If nothing can make room, new uploads wait.
+
+**Before resetting your tablet**, [back up your notes](/docs/editing#download-your-notes). A file or edit that never synced may exist only on the tablet. [reMarkable Cloud](/docs/paired-sync) has its own sync status.
+
+## Offline in the browser
+
+Open your library with your recovery key in the same browser. Weft keeps recent files as space allows. When it needs room, it removes older local copies that you can download again. If a file is missing here, reconnect to open it. Sync your edits before clearing site data.
+
 ## Move items
 
 Open the menu beside a notebook or folder in [My files](/library). Choose **Move**, open the destination and select **Move here**. A folder moves with its contents. The same menu lets you rename, pin or unpin an item.

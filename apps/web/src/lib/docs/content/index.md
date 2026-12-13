@@ -51,13 +51,15 @@ Weft leaves the tablet’s editor and sync programs in place. A firmware change 
 
 ### What happens after 50 days?
 
-In this encrypted release, leaving a notebook unopened for 50 days won’t remove it. If your library reaches its storage limit, new uploads pause. Keep your local edits until they sync. [reMarkable Cloud has its own 50-day rule without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
+If you see **Free sync** in [My files](/library), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in the list. Open it on your connected tablet or choose **Request sync** in Weft. [What stays available](/docs/library#free-sync).
+
+[reMarkable Cloud has its own 50-day rule without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 
 <a id="plans"></a>
 
 ### Is Weft free? What’s Weft+?
 
-The hosted beta is free. Weft+ is planned for larger libraries at US$3.99 a month or US$39.99 a year.
+The hosted beta is free. We’re planning Weft+ for larger libraries, with more storage and no 50-day cutoff. The planned price is US$3.99 a month or US$39.99 a year.
 
 <a id="can-i-use-my-own-server"></a>
 

@@ -17,6 +17,8 @@ Your content stays yours. You give me permission to store, process, transmit, an
 
 Hosted Weft is for personal notebooks. Do not use it to store clinical records or regulated client files. Do not access another account without permission, use Weft to upload unlawful content, or deliberately disrupt the service.
 
+If you see [Free sync](/docs/library#free-sync) in My files, a file can stop syncing 50 days after you last opened it, or sooner if you reach your storage limit. Open it on your connected tablet to sync it again. Keep a backup before replacing or resetting your tablet.
+
 ## Keeping a copy and leaving
 
 Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Your devices encrypt your notes before upload. Keep your recovery key private and separate from your backup. I can’t replace it or decrypt your notes for you.

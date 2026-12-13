@@ -85,12 +85,22 @@ For Clerk accounts, set `WEFT_ACCOUNT_EXPORT=1` in the relay environment with th
 
 ## Monitor the relay and storage
 
-The encrypted relay keeps the history of each notebook. The old `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` setting has no effect. Clients need the earlier revisions to open a library on a new device. At the storage limit, uploads pause and reads still work.
+Self-hosted libraries keep their full history by default. At the storage limit, uploads pause and reads still work.
 
 - **Health.** Check `docker compose logs cloud` and monitor `http://cloud:8080/api/health` from the Compose network and `/api/health` on the public origin. The optional `uptime` service listens on `127.0.0.1:3001`.
 - **Capacity.** Set `WEFT_CAPACITY_BYTES` to the space available for all accounts. From 80% usage, new accounts can receive HTTP 503. Writes that would exceed 85% receive HTTP 507 with `reason: "capacity"`. Reads remain available. To expand storage, stop the relay, copy the full data directory, remount it and update the limit.
 - **Quota.** Each account gets 1 GiB by default. All revisions count, including PDFs, images and handwriting. Weft charges the encrypted packet size plus 512 bytes per revision. Set `WEFT_QUOTA_CREATED_BYTES` to change the default or `0` to remove the per-account limit.
 - **Rate limits.** Each account can send 100 requests per second with a burst of 500. Set `WEFT_RATE_RPS` and `WEFT_RATE_BURST` in a Compose override to adjust these limits.
+
+### Optional Free sync window
+
+The [50-day window](/docs/library#free-sync) requires Clerk accounts and an independent restore. Leave it off if your only copy is the live database.
+
+1. Restore a verified backup from the same deployment with its deletion ledger. Keep that restored database read-only on independent storage, outside backup rotation. Set `WEFT_SYNC_WINDOW_RESTORE` to its absolute path inside the relay container.
+2. Set `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` to the exact Clerk user IDs, separated by commas. Set `WEFT_FREE_SYNC_CAP_BYTES` to change the default 1 GiB cap. A lower account quota still applies.
+3. Restart the relay. An item can leave active storage only once the tablet and the restore match its full encrypted history. A newer save needs a newer backup.
+
+Keep the mounted restore unchanged while the relay runs. To replace it, stop the relay and mount a fresh verified restore that includes every archived item. Removing an account from the list stops new removals. Keep the restore mounted until all its files are back in active storage.
 
 ### Check usage and change a quota
 

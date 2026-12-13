@@ -150,6 +150,7 @@ export interface NotebookPage {
     current(): boolean
     asset(name: string): Promise<Uint8Array | undefined>
     status(message: string): void
+    ready?(): void
     pendingText?(pending: boolean): void
 }
 

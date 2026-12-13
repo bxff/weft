@@ -29,8 +29,10 @@ Select a version to preview it. Choose **Back** to return or **Restore** to brin
 
 ## Download your notes
 
-Sync your devices. In **My files**, choose **Manage keys → Save recovery key** for each library. Weft checks each notebook in turn and writes the IDs of the latest saves to the key file. Keep it for this export. A newer key can require edits that the export doesn’t contain.
+Back up your tablet over [USB](/install#backup). This saves its native files. To include editable browser shapes and Weft history, also export your library.
 
-In [Access](/settings/keys), choose **Export** if available. The archive contains encrypted revisions that reached the relay. If `complete.json` is missing, download it again.
+Sync your devices. Check for [files marked On tablet](/docs/library#free-sync) and bring them back if you can. In **My files**, choose **Manage keys → Save recovery key** for each library. Weft checks each notebook in turn and writes the IDs of the latest saves to the key file. Keep it for this export. A newer key can require edits that the export doesn’t contain.
 
-Store those keys separately from the archive. A key saved later may be too new to open it. [Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. A [USB backup](/install#backup) saves the tablet’s native files. Keep the export for browser shapes and history.
+In [Access](/settings/keys), choose **Export** if available. The archive contains the encrypted revisions that reached Weft, including archived copies. It can’t include files or edits that never synced. If `complete.json` is missing, download it again.
+
+Store those keys separately from the archive. A key saved later may be too new to open it. [Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files.

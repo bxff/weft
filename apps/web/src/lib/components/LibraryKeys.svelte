@@ -28,9 +28,10 @@
         try {
             const file = await library.verifiedKeyFile()
             if (current()) download('library.weft-key', file)
-        } catch {
+        } catch (cause) {
             unchecked = true
-            error = 'Couldn’t check every notebook. You can save your existing key now and try again after syncing.'
+            error = (cause as { status?: number })?.status === 423 ? 'Some items are still on your tablet. Sync them to check every notebook.'
+                : 'Couldn’t check every notebook. You can save your existing key now and try again after syncing.'
         } finally { busy = false }
     }
 
@@ -41,8 +42,9 @@
         error = ''
         try {
             change = await library.prepareRotation()
-        } catch {
-            error = 'Couldn’t prepare a new key. Sync your changes and try again.'
+        } catch (cause) {
+            error = (cause as { status?: number })?.status === 423 ? 'Sync the items marked On tablet before changing your key.'
+                : 'Couldn’t prepare a new key. Sync your changes and try again.'
         } finally { busy = false }
     }
 

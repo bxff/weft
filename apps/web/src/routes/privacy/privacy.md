@@ -19,6 +19,8 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Your synced library.** Your browser and tablet encrypt notebook names, folders, handwriting, text, images, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer.
 
+- **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
+
 - **Keys and local files.** Your browser reads your recovery key locally. The tablet profile contains a copy of the key and a device token. The relay receives the token during sync. It doesn’t receive the recovery key. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
 
 - **Service and support information.** Running the service can involve processing your IP address and request details. If you contact me, I receive your contact details and what you choose to send. Please keep recovery keys, tablet profiles and API keys private.
@@ -49,11 +51,11 @@ Nürnberg is the location of the primary notebook relay. Service administration,
 
 ## Browser storage
 
-Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser may keep encrypted revisions and pending edits after you sign out. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
+Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser keeps recent encrypted files and their last viewing times for offline use. It may keep those copies and pending edits after you sign out. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
 
 ## How long information stays
 
-Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts.
+Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts. On Free sync, a previously synced item marked **On tablet** can still have an encrypted copy in the recovery archive. It remains part of your account export.
 
 When you import a large file, the relay holds encrypted pieces until it receives the complete upload. Unfinished uploads expire after 15 minutes of inactivity.
 
