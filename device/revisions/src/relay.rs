@@ -479,6 +479,19 @@ impl Relay {
             .collect()
     }
 
+    fn check_writers(&self, log: &Journal) -> io::Result<()> {
+        let h = log.history();
+        if !h.accepts_writer(&self.writer, false)
+            || self
+                .stock
+                .as_ref()
+                .is_some_and(|s| !h.accepts_writer(s, true))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub fn ready(&self, log: &Journal) -> bool {
         self.writers()
             .iter()
@@ -521,6 +534,7 @@ impl Relay {
     /// edits, return a verified sibling to install in one directory exchange.
     /// Dropping it leaves the original journal and writer unchanged.
     pub async fn refresh_key(&self, log: &mut Journal) -> io::Result<Option<tempfile::TempDir>> {
+        self.check_writers(log)?;
         let pin = self.from.as_deref().ok_or_else(invalid)?;
         if !log.history().on_branch(&self.feed.live, pin) {
             return Err(invalid());
@@ -545,6 +559,7 @@ impl Relay {
         }
         if let Some((dir, mut next)) = staged {
             next.resume_writers(log, &writers)?;
+            self.check_writers(&next)?;
             return Ok(Some(dir));
         }
         Ok(None)
@@ -620,6 +635,7 @@ impl Relay {
         let writers = self.writers();
         let (end, sources) = {
             let log = disk.lock().unwrap();
+            self.check_writers(&log)?;
             let sources: Vec<_> = writers
                 .iter()
                 .filter_map(|w| log.history().head(w))
@@ -705,12 +721,24 @@ impl Relay {
                         return Err(conflict());
                     }
                 }
-                let ink = crate::ink::merge_ink(
-                    &read(&base)?,
-                    &read(&source)?,
-                    &live,
-                    h.shared_page(&base, &key),
-                )
+                let incoming = read(&source)?;
+                let ink = if h.observed(&source) {
+                    let mut page =
+                        crate::ink::observe_ink(&live, &incoming).ok_or_else(conflict)?;
+                    for id in h.undo_bases(&parent, &source, &key) {
+                        if !page.check(&read(&id)?) {
+                            return Err(conflict());
+                        }
+                    }
+                    page.finish()
+                } else {
+                    crate::ink::merge_ink(
+                        &read(&base)?,
+                        &incoming,
+                        &live,
+                        h.shared_page(&base, &key),
+                    )
+                }
                 .ok_or_else(conflict)?;
                 changes.resolve(key, live, ink)
             }

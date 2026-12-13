@@ -339,6 +339,19 @@ pub enum Action {
     Part,
     // Advances the live key after checking all old branch tips.
     Rotate,
+    // The file replaced by cloud sync may be newer than the page its
+    // author edited. Missing ink on this writer is never proof of Undo.
+    Mirror,
+}
+
+impl Action {
+    fn replica(self) -> bool {
+        matches!(self, Self::Replica | Self::Mirror)
+    }
+
+    fn fork(self) -> bool {
+        self == Self::Fork || self.replica()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -422,6 +435,7 @@ impl DraftReplay {
 struct File {
     value: Option<Fingerprint>,
     from_source: bool,
+    appended: bool,
 }
 type Files = BTreeMap<String, File>;
 
@@ -463,6 +477,13 @@ pub struct History {
 }
 
 impl History {
+    #[cfg(all(unix, feature = "relay"))]
+    pub(crate) fn accepts_writer(&self, writer: &str, mirror: bool) -> bool {
+        self.heads
+            .get(writer)
+            .is_none_or(|b| b.kind.fork() && (b.kind == Action::Mirror) == mirror)
+    }
+
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
         self.encode(packet).map(|(sealed, _, _)| sealed)
     }
@@ -769,8 +790,7 @@ impl History {
         let previous = &self.entries[&h.parent];
         if h.source == live
             || !self.path(&h.source).any(|(id, _)| id == live)
-            || (!matches!(previous.header.action, Action::Fork | Action::Replica)
-                || !previous.files.is_empty())
+            || (!previous.header.action.fork() || !previous.files.is_empty())
                 && self.base_at(&h.parent, &h.source)? != h.parent
         {
             return Err(STALE);
@@ -784,6 +804,7 @@ impl History {
                     files.entry(key.clone()).or_insert_with(|| File {
                         value: self.version(&h.source, key),
                         from_source: true,
+                        appended: false,
                     });
                 }
             }
@@ -822,9 +843,13 @@ impl History {
         }
         let (start, fork) = self.origin(source)?;
         let mut groups = BTreeMap::new();
+        let mut replaced = BTreeSet::new();
         for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
-            for key in entry.files.keys() {
+            for (key, file) in &entry.files {
                 groups.entry(page(key)).or_insert_with(BTreeSet::new);
+                if !file.appended {
+                    replaced.insert(key);
+                }
             }
         }
         let mut overlaps = Vec::new();
@@ -894,6 +919,7 @@ impl History {
             }
         }
         let replica = check && self.is_replica(&self.entries[source].header.branch);
+        let mirror = self.observed(source);
         for (group, keys) in groups {
             if group == "archive" {
                 return Err("Archived history cannot replace a live page");
@@ -914,7 +940,14 @@ impl History {
                     catalogue_only &= matches!(key.as_str(), "metadata" | "content")
                         && (prior == local || prior == incoming);
                 }
-                edited |= prior != local;
+                // Reconcile a stock replacement even when Weft has not
+                // changed. The two versions may not have a common editor.
+                let observed = mirror
+                    && native_ink(key)
+                    && prior.is_some()
+                    && prior != incoming
+                    && incoming != local;
+                edited |= prior != local || observed;
                 drafted |= prior != incoming;
                 different |= local != incoming;
                 let diverged = prior != incoming && incoming != local;
@@ -924,7 +957,7 @@ impl History {
                         && prior.is_some()
                         && local.is_some()
                         && incoming.is_some()
-                        && prior != local
+                        && (prior != local || observed)
                         && diverged;
                 }
                 if let Some(result) = files.get(key) {
@@ -932,7 +965,7 @@ impl History {
                         return Err(INVALID);
                     }
                     if (replica || check && key == "metadata")
-                        && (!can_resolve || prior == local || result.value.is_none())
+                        && (!can_resolve || prior == local && !observed || result.value.is_none())
                     {
                         return Err(INVALID);
                     }
@@ -947,9 +980,19 @@ impl History {
                 if restored.contains(group) {
                     return Err("Draft predates a page restore");
                 }
-                if prior != local {
+                if prior != local || observed {
                     if !can_resolve {
                         return Err("Overlapping edits");
+                    }
+                    // Receiving a whole prior page again after an adoption
+                    // cannot reverse a restore. Record the receipt unchanged.
+                    if observed
+                        && self
+                            .path(parent)
+                            .any(|(_, e)| e.files.get(key).is_some_and(|f| f.value == incoming))
+                    {
+                        resolved = true;
+                        continue;
                     }
                     overlaps.push(key.clone());
                     resolved = true;
@@ -960,6 +1003,7 @@ impl History {
                     File {
                         value: incoming,
                         from_source: true,
+                        appended: !replaced.contains(key),
                     },
                 );
             }
@@ -1087,6 +1131,7 @@ impl History {
                         File {
                             value: file.value,
                             from_source: true,
+                            appended: false,
                         },
                     )
                 })
@@ -1098,7 +1143,7 @@ impl History {
                     && !changes.0.is_empty()
                     && (follows || (self.entries.is_empty() && h.parent == ROOT))
             }
-            Action::Fork | Action::Replica => {
+            Action::Fork | Action::Replica | Action::Mirror => {
                 h.source.is_empty()
                     && !self.heads.contains_key(&h.branch)
                     && self.on_branch(&self.live, &h.parent)
@@ -1166,6 +1211,7 @@ impl History {
                 File {
                     value: patch.after,
                     from_source: patch.reference(h.action),
+                    appended: patch.before.is_some_and(|v| v.len == patch.prefix),
                 },
             );
         }
@@ -1260,10 +1306,8 @@ impl History {
 
     pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
         let tip = self.entries.get(source).ok_or(STALE)?;
-        Ok(
-            !(matches!(tip.header.action, Action::Replica | Action::Fork) && tip.files.is_empty())
-                && self.merge_base(source)? != source,
-        )
+        Ok(!(tip.header.action.fork() && tip.files.is_empty())
+            && self.merge_base(source)? != source)
     }
 
     pub fn adoption_target(&self, writer: &str) -> Option<String> {
@@ -1278,16 +1322,41 @@ impl History {
             .collect()
     }
 
+    pub fn observed(&self, source: &str) -> bool {
+        self.entries
+            .get(source)
+            .and_then(|e| self.heads.get(&e.header.branch))
+            .is_some_and(|b| b.kind == Action::Mirror)
+    }
+
+    /// An adopted page stops being the writer's base, but an older copy
+    /// can still arrive from another tablet. Check only live versions that
+    /// were replaced, skipping intervening strokes appended to the file.
+    pub fn undo_bases(&self, parent: &str, source: &str, key: &str) -> Vec<String> {
+        if !self.observed(source) {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut replaced = false;
+        self.path(parent)
+            .filter_map(|(id, entry)| {
+                let f = entry.files.get(key)?;
+                let check = replaced;
+                replaced = !f.appended;
+                let value = f.value?;
+                (check && seen.insert(value.digest)).then(|| id.to_owned())
+            })
+            .collect()
+    }
+
     pub fn is_replica(&self, branch: &str) -> bool {
-        self.heads
-            .get(branch)
-            .is_some_and(|b| b.kind == Action::Replica)
+        self.heads.get(branch).is_some_and(|b| b.kind.replica())
     }
 
     pub fn replica_tips(&self) -> Result<Vec<String>, &'static str> {
         let mut tips = Vec::new();
         for b in self.heads.values() {
-            if b.kind == Action::Replica && self.needs_merge(&b.tip)? {
+            if b.kind.replica() && self.needs_merge(&b.tip)? {
                 tips.push(b.tip.clone());
             }
         }

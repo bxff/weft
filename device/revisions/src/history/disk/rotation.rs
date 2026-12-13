@@ -141,7 +141,7 @@ fn change_key_during_delivery_or_a_later_offline_capture() -> io::Result<()> {
         let marker = log.history.prepare_rotation(&key, Changes::new()).unwrap();
         let delivery = log.delivery(&writer, false)?.unwrap();
         log.stage_delivery(&delivery)?;
-        log.fork_writer(&stock, Some(&root))?;
+        log.fork_mirror(&stock, Some(&root))?;
         let second = log.delivery(&stock, false)?.unwrap();
         log.stage_delivery(&second)?;
         if step == 2 {
@@ -187,6 +187,7 @@ fn change_key_during_delivery_or_a_later_offline_capture() -> io::Result<()> {
             next.finish_delivery(&pending, || Ok(()))?;
         }
         let tip = next.history.head(&stock).unwrap();
+        assert!(next.history.observed(&tip));
         let expected = if step < 2 {
             b"b".to_vec()
         } else {

@@ -176,8 +176,25 @@ impl Journal {
     // Enrollment may pin an older live revision whose exact files were
     // verified on disk. Like an offline fork it can arrive after a newer edit.
     pub fn fork_writer(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
-        if self.history.head(writer).is_some() || self.history.entries.is_empty() {
+        self.fork(writer, pin, Action::Replica)
+    }
+
+    pub fn fork_mirror(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {
+        self.fork(writer, pin, Action::Mirror)
+    }
+
+    fn fork(&mut self, writer: &str, pin: Option<&str>, action: Action) -> io::Result<()> {
+        if self.history.entries.is_empty() {
             return Ok(());
+        }
+        if let Some(branch) = self.history.heads.get(writer) {
+            return if branch.kind == action
+                || action == Action::Replica && branch.kind == Action::Fork
+            {
+                Ok(())
+            } else {
+                Err(io::Error::other(STALE))
+            };
         }
         let parent = pin
             .map(str::to_owned)
@@ -186,7 +203,7 @@ impl Journal {
         let header = Header {
             branch: writer.into(),
             parent,
-            action: Action::Replica,
+            action,
             source: String::new(),
         };
         let fork = self

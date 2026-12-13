@@ -8,8 +8,8 @@ import type { PageJournal } from '../../packages/sync-engine/src/offline-session
 import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink } from '../target/revisions/weft_revisions.js'
+import { mergeNativeEdits, mergeNativePages } from '../../packages/rm-format/src/native-page-merge'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink, observe_ink } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -22,7 +22,7 @@ export type PageSource = {
 }
 export type RevisionInfo = {
     revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
-    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate'
+    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror'
 }
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
@@ -1032,16 +1032,38 @@ export class Notebook {
                 }
                 const overlay = key.replace(/\/ink$/, '/overlay')
                 const versions = await triple(overlay)
-                const ink = versions.some(Boolean) ? undefined
-                    : merge_ink(prior, incoming, current, this.index.shared_page(base, key))
-                if (ink) {
-                    changes.resolve(key, current, ink)
-                    continue
+                const observed = this.index.observed(source)
+                const bases = this.index.undo_bases(parent, source, key)
+                let ink: Uint8Array | undefined
+                if (!versions.some(Boolean)) {
+                    if (observed) {
+                        const page = observe_ink(current, incoming)
+                        if (page) {
+                            try {
+                                for (const id of bases) {
+                                    if (!page.check((await this.read(id, key))!)) throw new NativeConflict('Ambiguous prior edit')
+                                }
+                            } catch (error) {
+                                page.free()
+                                throw error
+                            }
+                            ink = page.finish()
+                        }
+                    } else ink = merge_ink(prior, incoming, current, this.index.shared_page(base, key))
                 }
-                const result = mergeNativeEdits(prior, incoming, current)
-                if (!result.ok) throw new NativeConflict(result.reason)
-                changes.resolve(key, current, result.bytes)
-                const shapes = mergeShapes(result.bytes, ...versions)
+                if (!ink) {
+                    const result = observed ? mergeNativePages(prior, incoming, current)
+                        : mergeNativeEdits(prior, incoming, current)
+                    if (!result.ok) throw new NativeConflict(result.reason)
+                    for (const id of bases) {
+                        const other = mergeNativePages((await this.read(id, key))!, incoming, current)
+                        if (!other.ok || !sameBytes(other.bytes, result.bytes)) throw new NativeConflict('Ambiguous prior edit')
+                    }
+                    ink = result.bytes
+                }
+                changes.resolve(key, current, ink)
+                if (!versions.some(Boolean)) continue
+                const shapes = mergeShapes(ink, ...versions)
                 if (inputs.has(overlay)) changes.resolve(overlay, versions[2]!, encode(shapes))
             }
         } catch (error) {

@@ -48,7 +48,8 @@ impl Journal {
     }
 
     // A pending tablet writer starts with an empty replica fork. Before
-    // registration there are no other devices to deliver into this copy.
+    // registration both writers defer delivery. In particular, never put
+    // a merged page into the stock copy before its key is confirmed.
     fn local_saves(&self, writer: &str, pin: &str) -> io::Result<Vec<(&str, &Files)>> {
         let stale = || io::Error::other(STALE);
         let tip = self.history.tip(writer).ok_or_else(stale)?;
@@ -59,7 +60,7 @@ impl Journal {
                 return Err(stale());
             }
             match h.action {
-                Action::Replica if entry.files.is_empty() && h.parent == pin => {
+                kind if kind.replica() && entry.files.is_empty() && h.parent == pin => {
                     saves.reverse();
                     return Ok(saves);
                 }
@@ -87,11 +88,12 @@ impl Journal {
         prior.ready(old)?;
         let stale = || io::Error::other(STALE);
         let h = &prior.history;
+        // An observed writer can have an explicit merge even without a
+        // peer. Locate its real starting point instead of guessing from the
+        // files in the newest merge.
         let (first, initial) = h
             .path(h.tip(&h.live).ok_or_else(stale)?)
-            .find(|(_, e)| {
-                e.header.action != Action::Merge || e.files.values().any(|f| !f.from_source)
-            })
+            .find(|(_, e)| e.header.action != Action::Merge || !h.on_branch(old, &e.header.source))
             .ok_or_else(stale)?;
         if h.heads.len() != 2
             || !h.parts.is_empty()
@@ -121,7 +123,7 @@ impl Journal {
                 return Err(stale());
             }
         }
-        self.fork_writer(writer, Some(pin))?;
+        self.fork(writer, Some(pin), h.heads[old].kind)?;
         let saved = self.local_saves(writer, pin)?;
         if saved.len() > source.len() || saved.iter().zip(&source).any(|(a, b)| a.1 != b.1) {
             return Err(stale());
@@ -392,7 +394,7 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
         .unwrap()
     };
     draw(&mut b, &live, 8);
-    a.fork_writer(&old, None).unwrap();
+    a.fork_mirror(&old, None).unwrap();
     draw(&mut a, &old, 5);
     let newer = b.history.head(&live).unwrap();
     assert!(b.enroll_from(&writer, &newer, &a, &old).is_err());
@@ -400,6 +402,8 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
     assert!(b.history.head(&writer).is_none());
     b.enroll_from(&writer, &first, &a, &old).unwrap();
     let imported = b.history.head(&writer).unwrap();
+    assert!(b.history.observed(&imported));
+    assert!(b.fork_writer(&writer, None).is_err());
     drop(b);
     draw(&mut a, &old, 6);
     let mut b = Journal::open(remote.path(), Vault::new(&[2; 16], &[2; 32]).unwrap()).unwrap();

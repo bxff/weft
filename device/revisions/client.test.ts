@@ -876,7 +876,7 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
     const { key } = cloud.store.mintApiKey('user', 'script', true)
     const book = await Notebook.open(credential, async () => key, new MemoryStorage())
-    const file = 'page/ink'
+    const page = crypto.randomUUID(), file = page + '/ink'
     const save = async (branch: string, parent: string, doc: RmDocument, action = Action.Edit, source = '') => {
         const change = new Changes()
         change.put(file, parent === 'new' ? undefined : await book.read(parent, file), doc.serialize())
@@ -903,7 +903,7 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
             otherClient.close()
         }
         const both = book.head(main)!
-        expect(book.versions(both, 'page')).toEqual([both, current, root])
+        expect(book.versions(both, page)).toEqual([both, current, root])
         expect(positions(await read(both))).toEqual([10, 20])
         const peerBranch = '03'.repeat(16)
         const peerFork = await book.stage(peerBranch, both, new Changes(), Action.Fork)
@@ -940,12 +940,12 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         const detour = await save(draft, undo, web)
         const back = await save(draft, detour, tablet, Action.Restore, first)
         await expect(book.stageMerge(main, duplicate, back)).rejects.toBe('Overlapping edits')
-        await expect(book.stageRestore(main, duplicate, detour, 'page')).rejects.toBe('Revision does not follow this history')
-        await expect(book.stageRestore(main, duplicate, peerTip, 'page')).rejects.toBe('Revision does not follow this history')
-        const restored = await book.stageRestore(main, duplicate, root, 'page')
+        await expect(book.stageRestore(main, duplicate, detour, page)).rejects.toBe('Revision does not follow this history')
+        await expect(book.stageRestore(main, duplicate, peerTip, page)).rejects.toBe('Revision does not follow this history')
+        const restored = await book.stageRestore(main, duplicate, root, page)
         await book.publish(restored)
         expect(await book.read(restored, file)).toEqual(await book.read(root, file))
-        expect(book.versions(restored, 'page')[0]).toBe(restored)
+        expect(book.versions(restored, page)[0]).toBe(restored)
         draw(tablet, 30)
         const late = await save(draft, back, tablet)
         await expect(book.stageMerge(main, restored, late)).rejects.toBe('Draft predates a page restore')
@@ -962,6 +962,20 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         expect(await book.sync(main)).toEqual([late])
         expect(book.head(main)).toBe(head)
         expect(await book.pending()).toEqual([])
+
+        // A remote editor can still have the old page open after stock
+        // sync has installed a restore. Only the extra stroke is new.
+        const mirror = '05'.repeat(16)
+        const copy = await save(mirror, head, web, Action.Mirror)
+        expect(await book.sync(main)).toEqual([late])
+        expect(positions(await read(book.head(main)!))).toEqual([])
+        const ack = await book.stageAdoption(mirror, copy, book.head(main)!)
+        await book.publish(ack)
+        draw(web, 50)
+        const input = await save(mirror, ack, web)
+        expect(await book.sync(main)).toEqual([late])
+        expect(positions(await read(input))).toEqual([10, 50])
+        expect(positions(await read(book.head(main)!))).toEqual([50])
     } finally {
         book.close()
         cloud.stop()

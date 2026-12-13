@@ -355,10 +355,9 @@ pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option
                 &mut incoming
             };
             retained(other, record, mark)?;
-            require(record[mark..].starts_with(&[0x54, 0, 0, 0, 0]))?;
-            result.extend_from_slice(&((mark + 5 - 8) as u32).to_le_bytes());
-            result.extend_from_slice(&record[4..mark]);
-            result.extend_from_slice(&[0x54, 1, 0, 0, 0]);
+            let start = result.len();
+            result.extend_from_slice(&record[..mark + 5]);
+            erase(&mut result[start..], mark)?;
             continue;
         }
         let a = retained(&mut incoming, record, mark)?;
@@ -424,10 +423,43 @@ fn align<'a>(out: &mut Vec<u8>, mut head: Authors<'a>, other: &Authors<'a>) -> O
     Some(slots)
 }
 
+fn erase(record: &mut [u8], mark: usize) -> Option<()> {
+    require(record[mark..] == [0x54, 0, 0, 0, 0])?;
+    record[..4].copy_from_slice(&((mark + 5 - 8) as u32).to_le_bytes());
+    record[mark + 1] = 1;
+    Some(())
+}
+
+type Range = std::ops::Range<usize>;
+
+struct Edit {
+    position: usize,
+    mark: usize,
+    erase: Option<Range>,
+    seen: bool,
+}
+
+// Only additions and erases that would change the live page need to be
+// checked against Undo and restores. Keep their original payloads until
+// every older version has been checked for conflicting IDs.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub struct Observation {
+    prefix: Vec<u8>,
+    records: Vec<u8>,
+    order: Vec<(u32, Range)>,
+    reorder: bool,
+    edits: std::collections::BTreeMap<Id, Edit>,
+}
+
 /// Neither file proves what the other editor saw. Retain missing strokes.
 /// Only an explicit erasure of the same item can replace it.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn combine_ink(current: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
+    observe_ink(current, incoming)?.finish()
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn observe_ink(current: &[u8], incoming: &[u8]) -> Option<Observation> {
     use std::collections::HashMap;
     const LIMIT: usize = 32 << 20;
     require(current.len().max(incoming.len()) <= LIMIT)?;
@@ -471,7 +503,7 @@ pub fn combine_ink(current: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
     let mut positions = HashMap::<Id, (usize, bool)>::new();
     let mut records = Vec::new();
     let mut order = Vec::<(u32, std::ops::Range<usize>)>::new();
-    let mut size = result.len();
+    let mut edits = std::collections::BTreeMap::new();
     let mut output = common.clocks;
     let mut reorder = false;
     for (mut data, slots, second) in [(a, local, false), (b, remote, true)] {
@@ -506,29 +538,110 @@ pub fn combine_ink(current: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
                     retained(&mut erased, line, mark)?;
                     require(erased.is_empty())?;
                     if old.len() > new.len() {
-                        size -= old.len() - new.len();
-                        *prior = range;
+                        edits.insert(
+                            key,
+                            Edit {
+                                position: *slot,
+                                mark,
+                                erase: Some(range),
+                                seen: false,
+                            },
+                        );
                     }
                 }
             } else {
+                if second && range.len() > mark + 5 {
+                    edits.insert(
+                        key,
+                        Edit {
+                            position: order.len(),
+                            mark,
+                            erase: None,
+                            seen: false,
+                        },
+                    );
+                }
                 let last = &mut output[key.0 as usize];
                 reorder |= key.1 < *last;
                 *last = key.1;
                 positions.insert(key, (order.len(), second));
-                size += range.len();
                 order.push((item.1, range));
             }
         }
     }
-    require(size <= LIMIT)?;
-    result.reserve(size - result.len());
-    // Each accepted left origin has a strictly smaller clock. Preserve
-    // file order except when an earlier sibling of the same pen arrived late.
-    if reorder {
-        order.sort_by_key(|(clock, _)| *clock);
+    Some(Observation {
+        prefix: result,
+        records,
+        order,
+        reorder,
+        edits,
+    })
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+impl Observation {
+    pub fn check(&mut self, previous: &[u8]) -> bool {
+        self.verify(previous).is_some()
     }
-    for (_, range) in order {
-        result.extend_from_slice(&records[range]);
+
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        for edit in self.edits.into_values() {
+            let record = &mut self.order[edit.position].1;
+            if let Some(tombstone) = edit.erase {
+                if !edit.seen {
+                    *record = tombstone;
+                }
+            } else if edit.seen {
+                // An old line can still be the left origin of a new stroke.
+                record.end = record.start + edit.mark + 5;
+                erase(&mut self.records[record.clone()], edit.mark)?;
+            }
+        }
+        let tail: usize = self.order.iter().map(|(_, r)| r.len()).sum();
+        require(self.prefix.len() + tail <= 32 << 20)?;
+        self.prefix.reserve(tail);
+        // Each accepted left origin has a strictly smaller clock.
+        if self.reorder {
+            self.order.sort_by_key(|(clock, _)| *clock);
+        }
+        for (_, range) in self.order {
+            self.prefix.extend_from_slice(&self.records[range]);
+        }
+        Some(self.prefix)
     }
-    Some(result)
+}
+
+impl Observation {
+    fn verify(&mut self, previous: &[u8]) -> Option<()> {
+        let (head, _) = scene(&self.prefix)?;
+        let (authors, data) = scene(previous)?;
+        let (prefix, group, _) = layer(data, &authors)?;
+        let mut data = &data[prefix.len() + group.len()..];
+        let mut slots = [0; 256];
+        for (id, uuid) in authors {
+            if let Some((&slot, _)) = head.iter().find(|(_, v)| **v == uuid) {
+                slots[id as usize] = slot;
+            }
+        }
+        let mut mapped = Vec::new();
+        let mut cursor = Frontier::EMPTY;
+        while !data.is_empty() {
+            let mut before = data;
+            let ((author, clock), _, mark) = cursor.line(&mut data, true, None)?;
+            let slot = slots[author as usize];
+            let key = (slot, clock);
+            let Some((_, edit)) = self.edits.range_mut(key..=(slot, cursor.left.1)).next() else {
+                continue;
+            };
+            require(cursor.left.1 == clock && mark == edit.mark)?;
+            mapped.clear();
+            cursor.line(&mut before, true, Some((&mut mapped, &slots)))?;
+            let line = &self.records[self.order[edit.position].1.clone()];
+            let mut older = &mapped[..];
+            retained(&mut older, line, mark)?;
+            require(older.is_empty())?;
+            edit.seen |= edit.erase.is_none() || mapped.len() < line.len();
+        }
+        Some(())
+    }
 }
