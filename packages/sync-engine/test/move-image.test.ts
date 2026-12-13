@@ -4,6 +4,7 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
 import { applyOps, type ImageMoveOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
 import {
@@ -52,6 +53,21 @@ function imageDoc(): { doc: RmDocument; itemRef: { authorUuid: string; clock: nu
 }
 
 describe('move-image', () => {
+    test('an exhausted clock cannot remove an image or leave a partial registration', () => {
+        const { doc, itemRef } = imageDoc()
+        const image = doc.blocks.find(b => b.type === 'sceneImageItem')!.image!
+        const opts = { authorUuid: ASSET }
+        const insert = { type: 'insert-image' as const, assetUuid: AUTHOR, filename: AUTHOR + '.png', vertices: image.vertices }
+        image.timestamp = crdtId(1, RESERVED_CLOCK_FLOOR - 2)
+        const before = doc.serialize()
+        expect(() => applyOps(doc, { shapes: [] }, [insert], opts)).toThrow(/clock/)
+        expect(doc.serialize()).toEqual(before)
+        image.timestamp = crdtId(1, RESERVED_CLOCK_FLOOR - 1)
+        const full = doc.serialize()
+        expect(() => applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices: image.vertices }], opts)).toThrow(/clock/)
+        expect(doc.serialize()).toEqual(full)
+    })
+
     test('tombstones the old item and re-appends with new placement', () => {
         const { doc, itemRef } = imageDoc()
         const before = RmDocument.parse(doc.serialize())

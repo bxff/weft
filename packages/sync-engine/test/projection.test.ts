@@ -179,6 +179,14 @@ describe('per-part incremental re-mint (the 17k-op-page fix, 2026-07-09)', () =>
         expect(liveKeys(doc)).toHaveLength(1)
     })
 
+    test('replacing a shape after native Undo can reuse the removed clock', () => {
+        const doc = base(), overlay: OverlayDocument = { shapes: [] }
+        applyOps(doc, overlay, [shapeOp('shape:a')], { authorUuid: AUTHOR })
+        doc.blocks.pop()
+        applyOps(doc, overlay, [shapeOp('shape:a', 1, 1, 5)], { authorUuid: AUTHOR })
+        expect(liveKeys(doc)).toHaveLength(1)
+    })
+
     test('a DETACHED existing shape never reuses: re-attach re-mints everything and kills the old ink', () => {
         const doc = base()
         const overlay: OverlayDocument = { shapes: [] }
@@ -395,7 +403,7 @@ test.each([false, true])('fresh shape batches match serial allocation (reserved 
     if (reservedBoundary) {
         applyOps(seed, { shapes: [] }, [shapeOp('shape:seed')], { authorUuid: AUTHOR })
         const line = seed.blocks.find((block) => block.type === 'sceneLineItem')!
-        line.line!.timestamp = crdtId(line.itemId.part1, RESERVED_CLOCK_FLOOR - 3)
+        line.line!.timestamp = crdtId(line.itemId.part1, RESERVED_CLOCK_FLOOR - 8) // Seven strokes still fit.
     }
     const candidate = RmDocument.parse(seed.serialize())
     const control = RmDocument.parse(seed.serialize())
@@ -407,9 +415,10 @@ test.each([false, true])('fresh shape batches match serial allocation (reserved 
     const clockScans = spyOn(candidate, 'maxClock')
     const frontierScans = spyOn(candidate, 'appendFrontier')
     applyOps(candidate, candidateOverlay, shapes, opts)
-    if (!reservedBoundary) {
-        expect(clockScans).toHaveBeenCalledTimes(1)
-        expect(frontierScans).toHaveBeenCalledTimes(1)
+    expect(clockScans).toHaveBeenCalledTimes(1)
+    expect(frontierScans).toHaveBeenCalledTimes(1)
+    if (reservedBoundary) {
+        expect(() => applyOps(candidate, candidateOverlay, [shapeOp('shape:d')], opts)).toThrow(/clock/)
     }
     expect(candidateOverlay).toEqual(controlOverlay)
     expect(candidate.serialize()).toEqual(control.serialize())

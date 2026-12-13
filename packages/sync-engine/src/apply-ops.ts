@@ -256,21 +256,6 @@ function applyLocalOps(
                         else if (!prefixIntact) reused.delete(part.partKey)
                     }
                 }
-                // Tombstone the parts NOT carried forward — for EVERY existing
-                // shape, detached included (re-attach re-projects from props;
-                // the old surviving strokes must die or they linger as loose
-                // double-rendered ink — pruneInkShapes keys on exactly this).
-                if (existing) {
-                    const resolver = new RefResolver(doc)
-                    for (const part of existing.rendered) {
-                        if (reused.has(part.partKey)) continue
-                        for (const ref of part.items) {
-                            const id = resolver.toId(ref)
-                            if (!id) continue
-                            doc.tombstone(id)
-                        }
-                    }
-                }
                 // Batch-mint the strokes of CHANGED/NEW parts in one append (one
                 // clock+frontier computation, not one per stroke — the page
                 // -build O(n^2) hot path). Remember each part's stroke count
@@ -309,6 +294,17 @@ function applyLocalOps(
                     authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}),
                 })
                 const resolver = new RefResolver(doc) // author table stable post-append
+                if (existing) {
+                    // Native Undo can free a clock still named by the old overlay.
+                    const firstNew = blocks[0]?.itemId.part2 ?? Infinity
+                    for (const part of existing.rendered) {
+                        if (reused.has(part.partKey)) continue
+                        for (const ref of part.items) {
+                            const id = resolver.toId(ref)
+                            if (id && id.part2 < firstNew) doc.tombstone(id)
+                        }
+                    }
+                }
                 const freshRendered = new Map<string, RenderedPart>()
                 let cursor = 0
                 for (const part of freshParts) {
@@ -360,37 +356,28 @@ function applyLocalOps(
                 break
             }
             case 'insert-image': {
-                const author = doc.resolveAuthor(opts.authorUuid)
-                // registry: ensure a SceneImageInfo block carries this asset
-                let info = doc.blocks.find((b) => b.type === 'sceneImageInfo')
-                if (info && info.type === 'sceneImageInfo') {
-                    if (!info.images.some((img) => img.uuid === op.assetUuid)) {
-                        const ts = crdtId(author, doc.maxClock(author) + 1)
-                        info.images.push({
-                            uuid: op.assetUuid,
-                            filename: lww(ts, op.filename),
-                            flags: lww(ts, new Uint8Array([17, 0])),
-                        })
+                let info = doc.blocks.find(b => b.type === 'sceneImageInfo')
+                const registered = info?.images.some(img => img.uuid === op.assetUuid)
+                const first = doc.nextId(opts.authorUuid, registered ? 1 : 2)
+                if (!registered) {
+                    if (!info) {
+                        info = {
+                            type: 'sceneImageInfo', version: { min: 3, current: 3 },
+                            extraData: new Uint8Array(0), images: [],
+                        }
+                        doc.blocks.push(info)
                     }
-                } else {
-                    const ts = crdtId(author, doc.maxClock(author) + 1)
-                    doc.blocks.push({
-                        type: 'sceneImageInfo',
-                        version: { min: 3, current: 3 },
-                        extraData: new Uint8Array(0),
-                        images: [
-                            {
-                                uuid: op.assetUuid,
-                                filename: lww(ts, op.filename),
-                                flags: lww(ts, new Uint8Array([17, 0])),
-                            },
-                        ],
+                    info.images.push({
+                        uuid: op.assetUuid,
+                        filename: lww(first, op.filename),
+                        flags: lww(first, new Uint8Array([17, 0])),
                     })
                 }
+                const placement = registered ? first : crdtId(first.part1, first.part2 + 1)
                 doc.appendImage(
                     {
                         kind: 'image',
-                        uuid: lww(crdtId(author, doc.maxClock(author) + 1), uuidToBytesLE(op.assetUuid)),
+                        uuid: lww(placement, uuidToBytesLE(op.assetUuid)),
                         timestamp: crdtId(0, 0), // set by appendImage
                         vertices: [...op.vertices],
                         indices: [0, 1, 2, 2, 3, 0],
@@ -413,11 +400,11 @@ function applyLocalOps(
                 const [block] = matches
                 if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
                 const image = block.image
-                doc.tombstone(block.itemId)
                 const moved = doc.appendImage(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
+                doc.tombstone(block.itemId)
                 imageMoves ??= new Map()
                 imageMoves.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
@@ -505,8 +492,8 @@ function applyLocalOps(
                                     y: Math.round(point.y * 100) / 100,
                                 }))
                             const line = { ...block.line, points, moveId: id }
-                            doc.tombstone(id)
                             append(line, block.parentId)
+                            doc.tombstone(id)
                             if (!registered) {
                                 registered = true
                                 resolver = new RefResolver(doc)
