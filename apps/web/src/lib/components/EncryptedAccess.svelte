@@ -347,6 +347,7 @@
                 if (!current()) return opened.book.close()
                 session = opened
                 await readPage()
+                if (current() && canvas && !document.hidden) void opened.book.viewed()
             } else if (action === 'add' || action === 'remove') {
                 const order = pages.slice()
                 const adding = action === 'add'
@@ -398,6 +399,8 @@
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
+                : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
+                : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
                 : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab unlocked to retry.'
                     : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
                     : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
@@ -443,7 +446,11 @@
 </script>
 
 <svelte:window ononline={() => schedule(0)} ondragover={drop} ondrop={drop} />
-<svelte:document onvisibilitychange={() => { if (!document.hidden) schedule(0) }} />
+<svelte:document onvisibilitychange={() => {
+    if (document.hidden) return
+    if (canvas && !preview && access.current()) void session?.book.viewed()
+    schedule(0)
+}} />
 
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">

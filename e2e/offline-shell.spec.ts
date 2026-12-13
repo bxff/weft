@@ -1,7 +1,12 @@
+import { randomFillSync } from 'node:crypto'
 import { expect, test } from '@playwright/test'
+import { onePagePdf } from './pdf-fixture'
 import { addText, button, createItem, createLibrary, login, openNotebook, unlock } from './notebook'
 
 test('a saved edit survives an offline reload and reaches another browser from My files', async ({ browser, context, page }) => {
+    await page.addInitScript(() => {
+        navigator.storage.persist = async () => { sessionStorage.setItem('requested-storage', 'yes'); return false }
+    })
     const key = await createLibrary(page)
     await createItem(page, 'Offline notebook')
     await openNotebook(page, 'Offline notebook')
@@ -31,6 +36,7 @@ test('a saved edit survives an offline reload and reaches another browser from M
     const cached = await page.evaluate(async () =>
         (await Promise.all((await caches.keys()).map(async id => (await caches.open(id)).keys()))).flat().map(req => new URL(req.url).pathname))
     expect(cached.some(path => path.includes('weft_revisions') && path.endsWith('.wasm'))).toBe(true)
+    expect(await page.evaluate(() => sessionStorage.getItem('requested-storage'))).toBeNull()
     expect(cached.every(path => !path.startsWith('/api/'))).toBe(true)
 })
 
@@ -64,3 +70,38 @@ for (const otherBook of ['Open', 'Other']) {
         }
     })
 }
+
+test.describe('storage', () => {
+    // Keep the app bundle out of the test quota.
+    test.use({ serviceWorkers: 'block' })
+
+    test('keeps recently read PDFs offline and downloads an evicted PDF on demand', async ({ page, context, baseURL }) => {
+        const cdp = await context.newCDPSession(page)
+        const origin = new URL(baseURL!).origin
+        await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 7 * 1024 * 1024 })
+        await createLibrary(page)
+        const pdf = onePagePdf(120, 120, 0, 3 * 1024 * 1024)
+        // Keep the PDF large after compression.
+        randomFillSync(pdf, pdf.indexOf(' '.repeat(1024)), 3 * 1024 * 1024)
+        const read = async (name: string) => {
+            await openNotebook(page, name)
+            await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+            await button(page, 'Close').click()
+        }
+        const importPdf = async (name: string) => {
+            await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: pdf })
+            await read(name)
+        }
+        await importPdf('Recent')
+        await importPdf('Older')
+        await read('Recent')
+        await importPdf('Latest')
+        await context.setOffline(true)
+        await read('Recent')
+        await read('Latest')
+        await button(page, 'Older').click()
+        await expect(page.getByText('Reconnect to open this document.')).toBeVisible()
+        await context.setOffline(false)
+        await read('Older')
+    })
+})

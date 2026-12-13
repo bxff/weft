@@ -89,10 +89,58 @@ function storageValue(bytes: Uint8Array): Uint8Array {
     return bytes
 }
 
+function keyRange(prefix: string) {
+    const tail = prefix.charCodeAt(prefix.length - 1)
+    return Number.isFinite(tail) && tail < 0xffff
+        ? IDBKeyRange.bound(prefix, prefix.slice(0, -1) + String.fromCharCode(tail + 1), false, true)
+        : undefined
+}
+
 export class IdbStorage implements KeyValueStorage {
     private opening?: Promise<IDBDatabase>
 
     constructor(private readonly databaseName: string) {}
+
+    // Only retry an aborted transaction. The original save compares its
+    // pointers and checks the caller is still active on every attempt.
+    makeRoom?: () => Promise<boolean>
+
+    hold(prefix: string, signal?: AbortSignal) {
+        return new Promise<() => void>((ready, reject) => {
+            navigator.locks.request(this.databaseName + '/' + prefix, { mode: 'shared', ...signal && { signal } },
+                () => new Promise<void>(release => ready(() => release()))).catch(reject)
+        })
+    }
+
+    whenIdle(prefix: string, work: () => Promise<boolean>) {
+        return navigator.locks.request(this.databaseName + '/' + prefix, { ifAvailable: true },
+            lock => lock ? work() : false)
+    }
+
+    has(key: string) {
+        return this.tx('readonly', store => store.getKey(key)).then(id => id !== undefined)
+    }
+
+    // Even a small replacement marker can abort at quota. Recheck the
+    // pointers and delete the selected keys together, without any puts.
+    removeIf(prefix: string, expected: [string, Uint8Array | null][], select: (names: string[]) => string[]) {
+        return this.transaction('readwrite', (store, abort) => {
+            const reads = expected.map(([key]) => store.get(key))
+            const names = store.getAllKeys(keyRange(prefix))
+            let removed = false
+            names.onsuccess = () => {
+                try {
+                    if (!reads.every((r, i) => r.result === undefined ? expected[i]![1] === null :
+                        r.result instanceof Uint8Array && sameBytes(r.result, expected[i]![1]))) return
+                    for (const key of select(names.result.map(String))) {
+                        store.delete(key)
+                        removed = true
+                    }
+                } catch (error) { abort(error) }
+            }
+            return () => removed
+        }, true)
+    }
 
     private get db() {
         return this.opening ??= new Promise<IDBDatabase>((resolve, reject) => {
@@ -106,7 +154,7 @@ export class IdbStorage implements KeyValueStorage {
     private async transaction<T>(
         mode: IDBTransactionMode,
         run: (store: IDBObjectStore, abortWith: (error: unknown) => void) => () => T,
-        strict = false,
+        strict = false, retry = false,
     ): Promise<T> {
         const db = await this.db
         return new Promise<T>((resolve, reject) => {
@@ -116,9 +164,17 @@ export class IdbStorage implements KeyValueStorage {
                 reject(new Error('This browser cannot confirm strict local storage'))
                 return
             }
-            transaction.onabort = () => reject(transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError'))
+            transaction.onabort = () => {
+                const error = transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError')
+                if (error.name !== 'QuotaExceededError' || !retry || !this.makeRoom) return reject(error)
+                this.makeRoom().then(freed => {
+                    if (freed) resolve(this.transaction(mode, run, strict, retry))
+                    else reject(error)
+                }, () => reject(error))
+            }
             let readResult: () => T
             const abortWith = (error: unknown) => {
+                retry = false
                 reject(transaction.error ?? error)
                 try { transaction.abort() } catch { /* already inactive */ }
             }
@@ -203,13 +259,13 @@ export class IdbStorage implements KeyValueStorage {
                 } catch (error) { abortWith(error) }
             }
             return () => result
-        }, commit.strict)
+        }, commit.strict, true)
     }
     async setStrict(key: string, value: Uint8Array): Promise<void> {
         await this.transaction('readwrite', store => {
             store.put(value, key)
             return () => {}
-        }, true)
+        }, true, true)
     }
     async delete(key: string, ...others: string[]): Promise<void> {
         await this.transaction('readwrite', (store) => {
@@ -219,11 +275,7 @@ export class IdbStorage implements KeyValueStorage {
         })
     }
     async keys(prefix: string): Promise<string[]> {
-        const tail = prefix.charCodeAt(prefix.length - 1)
-        const range = Number.isFinite(tail) && tail < 0xffff
-            ? IDBKeyRange.bound(prefix, prefix.slice(0, -1) + String.fromCharCode(tail + 1), false, true)
-            : undefined
-        const all = await this.tx<IDBValidKey[]>('readonly', (s) => s.getAllKeys(range))
+        const all = await this.tx<IDBValidKey[]>('readonly', (s) => s.getAllKeys(keyRange(prefix)))
         return all.map(String).filter((k) => k.startsWith(prefix))
     }
 }

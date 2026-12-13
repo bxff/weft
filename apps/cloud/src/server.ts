@@ -600,6 +600,23 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (!validTips(have)) {
           return json({ error: "Invalid revision list" }, 400, headers);
         }
+        if (url.searchParams.has("verify")) {
+          // A browser about to free local space needs the encrypted packets
+          // themselves to be readable, including earlier revisions of a PDF.
+          if (!have.length || have.length > 128 || new Set(have).size !== have.length)
+            return json({ error: "Invalid receipt list" }, 400, headers);
+          let read = 0;
+          for (const id of have) {
+            const row = revisions.read(user, library, id);
+            if (!row) return json({ verified: false }, 200, headers);
+            if ((read += row.bytes.length) >= 16 << 20) {
+              read = 0;
+              await Bun.sleep(0);
+              if (store.isAccountFenced(user) || expired()) return accountClosed();
+            }
+          }
+          return json({ verified: true }, 200, headers);
+        }
         const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
           url.searchParams.get("batch") === "1" ? "batch" : undefined);
         return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);

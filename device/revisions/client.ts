@@ -25,6 +25,8 @@ type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
 
 type Rotation = [...Upload, tips: string[]]
+const evict = Symbol()
+const cached = Symbol()
 const rotate = Symbol()
 const editListing = Symbol()
 type ListingPatch = { name?: string; parent?: string; pinned?: boolean }
@@ -286,7 +288,37 @@ export class Library {
     #imports = new WeakMap<Blob, { identity: string; prepared: NewBook }>()
     #session: OpenLibrary | undefined
 
-    private constructor(session: OpenLibrary) { this.#session = session }
+    private constructor(session: OpenLibrary) {
+        this.#session = session
+        const { store } = session
+        if (store instanceof IdbStorage && globalThis.navigator?.locks) {
+            store.makeRoom = () => Library.#makeRoom(store, session, () =>
+                !this.#children.signal.aborted && this.#session === session)
+        }
+    }
+
+    // Run only on quota pressure. Verification and background sync can
+    // populate a notebook without making it more recent than one you read.
+    static async #makeRoom(store: IdbStorage, session: OpenLibrary, valid: () => boolean) {
+        if (!navigator.onLine || !valid() || session.signal?.aborted) return false
+        const limit = AbortSignal.timeout(15000)
+        const { entries, key } = session
+        const candidates = await Promise.all(entries.map(async entry => {
+            if (!entry.book) return
+            const prefix = key.relay + '/api/encrypted/' + entry.book.library + '/'
+            const [view, cursor] = await store.getPair(prefix + 'view', prefix + 'cursor')
+            if (!cursor) return
+            const order = view ? Number(new TextDecoder().decode(view)) : 0
+            if (Number.isFinite(order)) return { entry, prefix, view, order }
+        }))
+        const active = () => !limit.aborted && valid() && !session.signal?.aborted && session.entries === entries
+        for (const item of candidates.filter(x => x !== undefined).sort((a, b) => a.order - b.order)) {
+            if (!active()) break
+            const { entry, prefix, view } = item
+            if (await store.whenIdle(prefix, () => Notebook[evict](session, entry, store, view, active, limit)).catch(() => false)) return true
+        }
+        return false
+    }
 
     get #current() {
         if (!this.#session) throw Error('Library closed')
@@ -311,16 +343,35 @@ export class Library {
         relay = origin(relay)
         const parsed = parseKey(file, relay)
         let root
+        const previous = store instanceof IdbStorage ? store.makeRoom : undefined
         try {
             const { document, revision, library } = parsed
             if (document || !revision) throw Error('Expected a library key')
             const key = { relay, library, key: parsed.key }
             const proof = parsed.pinned() ? { file, key: parsed } : undefined
+            if (mode !== 'local' && store instanceof IdbStorage && globalThis.navigator?.locks) {
+                store.makeRoom = async () => {
+                    if (!navigator.onLine || signal?.aborted) return false
+                    const prior = await Notebook[cached](key, token, store, signal)
+                    try {
+                        const pin = prior.head(library)
+                        if (!pin) return false
+                        // Newer recovery files can name books this directory
+                        // hasn't seen. Require the pins on candidates and unlock.
+                        const old = await Library.#read(prior, library, pin)
+                        return await Library.#makeRoom(store, { root: prior, key, token, store, signal, proof, ...old }, () => true)
+                    } finally { prior.close() }
+                }
+            }
             root = await Notebook.open(key, token, store, signal, mode)
             const snapshot = await Library.#read(root, library, revision, proof)
             if (!proof) parsed.free()
             return new Library({ root, key, token, store, signal, proof, ...snapshot })
         } catch (error) {
+            if (store instanceof IdbStorage) {
+                if (previous) store.makeRoom = previous
+                else delete store.makeRoom
+            }
             parsed.free()
             root?.close()
             throw error
@@ -823,6 +874,7 @@ export class Notebook {
     private readonly library: string
     private readonly url: string
     private readonly prefix: string
+    private release?: () => void
     private cursor: Uint8Array | null = null
     private editorId = crypto.randomUUID().replaceAll('-', '')
     private readonly tips = new Map<string, string>()
@@ -855,6 +907,87 @@ export class Notebook {
                 if ((await receipt.json()).id !== id) throw Error('Wrong upload receipt')
             }
         } finally { book.close() }
+    }
+
+    // At quota during a key change, the browser may still have the
+    // pre-rotation packets. Inspect only that authenticated prefix for
+    // eviction. Opening the book still requires the supplied key and pins.
+    static async [cached](key: NotebookKey, token: Token, store: IdbStorage, signal?: AbortSignal): Promise<Notebook> {
+        const book = new Notebook(key, token, store)
+        if (signal) book.signal = signal
+        try {
+            await book.resumeHistory()
+            if (!book.cursor || book.head(key.library)) return book
+            const changes = Array.from(book.trace()).filter(row => row.action === 'Rotate').length
+            const prior = key.key.split('.').slice(0, changes + 1).join('.')
+            if (prior === key.key) return book
+            book.close()
+            return Notebook[cached]({ ...key, key: prior }, token, store, signal)
+        } catch (error) { book.close(); throw error }
+    }
+
+    async viewed() {
+        if (this.store instanceof IdbStorage && !this.closed)
+            await this.store.set(this.prefix + 'view', encode(performance.timeOrigin + performance.now())).catch(() => {})
+    }
+
+    // Work under an exclusive, non-blocking cache lock. Open the confirmed
+    // journal only. In particular, never resume a draft while freeing space.
+    static async [evict](session: OpenLibrary, entry: Entry, store: IdbStorage, view: Uint8Array | null, active: () => boolean, limit: AbortSignal) {
+        const { key, library, revision } = entry.book!
+        const url = session.key.relay + '/api/encrypted/' + library
+        const prefix = url + '/'
+        const [editor, outbox] = await store.getPair(prefix + 'editor', 'outbox/' + url)
+        if (outbox || !sameBytes(await store.get(prefix + 'view'), view)) return false
+        const book = await Notebook[cached]({ relay: session.key.relay, key, library }, session.token, store, session.signal)
+        try {
+            if (!active() || !book.cursor || !book.coversProof(session.proof) || !book.covers(revision, entry.indexed ?? revision) ||
+                book.forks().length || book.index.replica_tips().length || editor && !book.hasRevision(decode(editor))) return false
+            const all = Array.from(book.trace(), row => row.revision)
+            const ids = new Set(all)
+            if (!ids.size || ids.size !== book.count) return false
+            // A relay restored from an older backup may lack earlier packets.
+            for (let i = 0; i < all.length; i += 128) {
+                if (!active()) return false
+                const response = await book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })
+                if ((await response.json()).verified !== true) return false
+            }
+            return await store.removeIf(prefix, [
+                [prefix + 'cursor', book.cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
+            ], names => {
+                if (!active()) return []
+                const drop = []
+                for (const name of names) {
+                    const k = name.slice(prefix.length)
+                    if (k === 'view' || k.startsWith('cache/') || ids.has(k)) drop.push(name)
+                    else if (k !== 'editor' && k !== 'cursor' && !k.startsWith('entry/')) return []
+                }
+                return drop
+            })
+        } finally { book.close() }
+    }
+
+    // Keep the receipt list and all trust anchors. Return the first packet
+    // last, so an interrupted download is still recognizable on restart.
+    private async refill(store: IdbStorage, mode: Access) {
+        const first = await store.get(this.prefix + 'entry/0')
+        if (!first) return
+        const id = (header: Uint8Array) => {
+            const value = decode(header).id
+            if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw Error('Invalid local receipt')
+            return value
+        }
+        if (await store.has(this.prefix + id(first))) return
+        if (mode === 'local') throw Error('Reconnect to open this document')
+        const { count } = decode(await this.required('cursor'))
+        if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
+        for (let i = count - 1; i >= 0; i--) {
+            const receipt = id(await this.required('entry/' + i))
+            if (await store.has(this.prefix + receipt)) continue
+            const packet = new Uint8Array(await (await this.request('/' + receipt)).arrayBuffer())
+            if (Vault.id(packet) !== receipt) throw Error('Missing accepted revision')
+            await store.setStrict(this.prefix + receipt, packet)
+        }
     }
 
     private async resumeHistory() {
@@ -893,6 +1026,14 @@ export class Notebook {
         const book = new Notebook(credential, token, store)
         if (signal) book.signal = signal
         try {
+            if (store instanceof IdbStorage) {
+                if (globalThis.navigator?.locks) {
+                    book.release = await store.hold(book.prefix, signal)
+                    signal?.addEventListener('abort', book.release, { once: true })
+                    signal?.throwIfAborted()
+                }
+                await book.refill(store, mode)
+            }
             await book.resumeHistory()
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
@@ -951,6 +1092,10 @@ export class Notebook {
     }
 
     close() {
+        if (this.release) {
+            this.release()
+            this.signal?.removeEventListener('abort', this.release)
+        }
         if (!this.closed) this.history.free()
         this.closed = true
     }
