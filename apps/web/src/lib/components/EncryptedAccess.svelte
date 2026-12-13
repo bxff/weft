@@ -401,7 +401,7 @@
             preview: !!history, paper,
             camera: history ? undefined : nav.camera(page),
             templates: journal.template && owner ? {
-                current: journal.template,
+                current: history?.versions[0] === revision ? history.template ?? journal.template : journal.template,
                 load: () => owner.templates(),
                 pick: template => { if (!history && canvas === view) void run({ template }) },
             } : undefined,
@@ -874,8 +874,8 @@
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
             {:else if preview}
-                <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
-                <select class="bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
+                <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run('back')}>Back</button>
+                <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         event.currentTarget.value = displayed
@@ -902,7 +902,7 @@
                     {:else if access.localOnly || !connected}
                         <span class="text-xs">Reconnect to restore this version.</span>
                     {:else if navigator.locks}
-                        <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
+                        <button class="wf-path-button shrink-0 text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
                     {:else}
                         <span class="text-xs">This browser can only preview versions.</span>
                     {/if}
@@ -911,7 +911,7 @@
                 <button class="wf-editor-icon" disabled={busy} onclick={() => run('close')} aria-label="Close" data-tooltip="Back to Library">
                     <ArrowLeft size={18} aria-hidden="true" />
                 </button>
-                <NotebookHeader bind:this={header} {pages} {names} {index} {title} busy={busy || excluded} notebook={!canvas.journal.source}
+                <NotebookHeader bind:this={header} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded} notebook={!canvas.journal.source}
                     jump={run} rename={(page, name, previous) => run({ page, name, previous })} />
                 <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => run('history')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>

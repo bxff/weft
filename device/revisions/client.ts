@@ -2498,7 +2498,7 @@ export class Notebook {
             throw Error('Sync your changes before restoring this page')
         }
         const versions = this.index.page_saves(parent, page)
-        const { source: paper } = await this.pageInfo(parent, page)
+        const { source: paper, template } = await this.pageInfo(parent, page)
         const matchesPaper = (other?: PageSource) => samePaper(paper, other)
         if (!versions[0] || paper && versions[0] !== parent && !matchesPaper((await this.pageInfo(versions[0], page)).source)) {
             versions.unshift(parent)
@@ -2507,7 +2507,7 @@ export class Notebook {
         // A separate writer can be behind on unrelated pages. Compare its
         // own work to its merge base, never to today's live page.
         const separate = held.filter(id => !this.index.same_page(this.mergeBase(id), id, page))
-        return { parent, versions, sources, separate, pending, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+        return { parent, versions, sources, separate, pending, template, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
     }
 
     async restorePage(page: string, parent: string, source: string) {

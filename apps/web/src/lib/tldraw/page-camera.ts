@@ -71,6 +71,7 @@ export function restorePageCamera(editor: Editor, view: PageCamera | undefined, 
     let timer: ReturnType<typeof setTimeout> | undefined
     const flush = () => {
         if (!timer || !view) return
+        window.removeEventListener('beforeunload', flush)
         clearTimeout(timer)
         timer = undefined
         const { x, y, z } = editor.getCamera()
@@ -80,6 +81,7 @@ export function restorePageCamera(editor: Editor, view: PageCamera | undefined, 
         if (fitting || a.x === b.x && a.y === b.y && a.z === b.z) return
         manual = true
         if (!view) return
+        if (!timer) window.addEventListener('beforeunload', flush)
         clearTimeout(timer)
         timer = setTimeout(flush, 250)
     })
