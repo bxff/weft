@@ -129,6 +129,16 @@
             rejectedScope = null
             paintSelectedAccount()
             docs = fresh
+            // A refresh can move or remove selected items. Don't reselect them if they return.
+            if (selected.length && !visibleSelected.length) {
+                const focused = document.activeElement
+                finishSelection()
+                if (focused?.closest('.bulk-toolbar, .bulk-card-select, .bulk-folder')) {
+                    void restoreGridFocus(focused)
+                }
+            } else if (selected.length !== visibleSelected.length) {
+                selected = visibleSelected.map(doc => doc.id)
+            }
             unauthorized = false
             error = null
             loaded = true
@@ -350,7 +360,6 @@
     let cardAction = $state<
         { kind: 'rename' | 'move'; doc: DocumentInfo } | { kind: 'bulk-move'; ids: string[]; source: string } | null
     >(null)
-    let selecting = $state(false)
     let selected = $state<string[]>([])
     let selectionTrigger: string | null = null
     let doneButton: HTMLButtonElement | undefined = $state()
@@ -362,9 +371,11 @@
     const selectables = $derived(docs.filter(doc => doc.parent === currentFolder &&
         (doc.type === 'folder' || doc.pages.length > 0)))
     const visibleSelected = $derived(selectables.filter(doc => selected.includes(doc.id)))
+    const selecting = $derived(visibleSelected.length > 0)
     const allSelected = $derived(selectables.length > 0 && visibleSelected.length === selectables.length)
 
     function toggleItem(id: string) {
+        if (selected.includes(id) && visibleSelected.length === 1) return void exitSelection()
         selected = selected.includes(id) ? selected.filter(existing => existing !== id) : [...selected, id]
     }
 
@@ -372,10 +383,8 @@
         if (!selectables.length || revision || importBusy || selecting) return
         selectionTrigger = trigger
         selected = [initialId]
-        moveFeedback = null
-        selecting = true
         await tick()
-        doneButton?.focus()
+        doneButton?.focus({ preventScroll: true })
     }
 
     // Long press lets touch users select a folder without adding any permanent
@@ -415,19 +424,34 @@
     }
 
     function finishSelection() {
-        selecting = false
         selected = []
         consumedHold = undefined
         cancelFolderHold()
+    }
+
+    // A refresh can remove both the focused control and the item that started
+    // selection. Keep the next Tab in the visible grid, not at the page header.
+    async function restoreGridFocus(previous: Element) {
+        await tick()
+        if (previous.isConnected || document.activeElement !== document.body || selecting || cardDialog?.open) return
+        // The next tab stop after a card link is its action menu, below the title.
+        const items = document.querySelectorAll<HTMLElement>('.bulk-folder, .wf-library-card-link')
+        for (const item of items) {
+            const { bottom } = (item.closest('.wf-library-card') ?? item).getBoundingClientRect()
+            if (bottom > 0 && bottom < innerHeight) {
+                item.focus({ preventScroll: true })
+                return
+            }
+        }
+        document.getElementById('library-sort-trigger')?.focus({ preventScroll: true })
     }
 
     async function exitSelection() {
         finishSelection()
         await tick()
         const trigger = selectionTrigger && document.getElementById(selectionTrigger)
-        const fallback = document.getElementById('library-sort-trigger')
-        if (trigger) trigger.focus()
-        else fallback?.focus()
+        const target = trigger || document.getElementById('library-sort-trigger')
+        target?.focus({ preventScroll: true })
         selectionTrigger = null
     }
 
@@ -977,7 +1001,10 @@
             {#if selecting}
                 <div class="bulk-toolbar" role="group" aria-label="Selection tools">
                     <span role="status">{visibleSelected.length} selected</span>
-                    <button type="button" class="bulk-action" onclick={() => selected = allSelected ? [] : selectables.map(doc => doc.id)}>
+                    <button type="button" class="bulk-action" onclick={() => {
+                        if (allSelected) void exitSelection()
+                        else selected = selectables.map(doc => doc.id)
+                    }}>
                         {allSelected ? 'Deselect all' : 'Select all'}
                     </button>
                     <button type="button" class="bulk-action bulk-primary" bind:this={bulkMoveButton}
@@ -1062,7 +1089,7 @@
                             {#if !selecting && !revision && !importBusy}
                                 <button type="button" class="bulk-folder-entry" aria-label={`Select ${folder.name}`}
                                     onclick={() => void startSelection(folder.id, `library-folder-${folder.id}`)}>
-                                    <SquareCheck size={17} aria-hidden="true" />
+                                    <span class="bulk-check" aria-hidden="true"></span>
                                 </button>
                             {/if}
                         </div>
@@ -1235,6 +1262,9 @@
                                     </DropdownMenu.Content>
                                 </DropdownMenu.Portal>
                             </DropdownMenu.Root>
+                            {:else}
+                                <!-- Reserve the same space as the menu, including its larger touch target. -->
+                                <span class="wf-library-card-menu-button invisible" aria-hidden="true"></span>
                             {/if}
                         </div>
                         {#if pdfDownloadError?.id === doc.id}
@@ -1380,7 +1410,7 @@
     .bulk-feedback { margin-bottom: 1rem; font-size: 0.875rem; color: var(--library-muted); }
     .bulk-feedback[role='alert'] { color: #8c321e; }
     .bulk-folder-wrap { position: relative; display: grid; min-width: 0; }
-    .bulk-folder { width: 100%; -webkit-touch-callout: none; }
+    .bulk-folder { position: relative; width: 100%; padding-inline-end: 2.75rem; -webkit-touch-callout: none; }
     .bulk-folder-entry {
         position: absolute;
         inset-block: 0;
@@ -1400,10 +1430,8 @@
         outline-offset: -2px;
         pointer-events: auto;
     }
-    .bulk-folder-wrap:has(.bulk-folder-entry:focus-visible) .bulk-folder { padding-inline-end: 2.75rem; }
     @media (hover: hover) {
-        .bulk-folder-wrap:has(.bulk-folder-entry) .bulk-folder { padding-inline-end: 2.75rem; }
-        .bulk-folder-wrap:is(:hover, :focus-within) .bulk-folder-entry { opacity: 1; pointer-events: auto; }
+        .bulk-folder-wrap:hover .bulk-folder-entry { opacity: 1; pointer-events: auto; }
         .bulk-folder-wrap:has(.bulk-folder-entry:hover) .bulk-folder { background: var(--library-selection); }
     }
     .bulk-card-select { position: absolute; inset: 0; z-index: 1; width: 100%; border-radius: 8px; cursor: pointer; }
@@ -1420,7 +1448,8 @@
         color: #fff;
     }
     .bulk-card-select .bulk-check { position: absolute; top: 0.5rem; right: 0.5rem; }
-    .bulk-folder-check { margin-inline-start: auto; }
+    /* The folder has a 1px border; the overlaid entry button does not. */
+    .bulk-folder-check { position: absolute; inset-inline-end: calc(0.625rem - 1px); top: 50%; transform: translateY(-50%); }
     .bulk-check[data-checked='true'] { border-color: #34463b; background: #34463b; }
     .wf-library-folder[data-bulk-selected='true'] { border-color: #647469; background: var(--library-selection); }
     .wf-library-card[data-bulk-selected='true'] .wf-library-cover { outline: 2px solid #647469; outline-offset: 2px; }
