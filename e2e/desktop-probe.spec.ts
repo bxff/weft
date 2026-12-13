@@ -286,7 +286,7 @@ test.describe('high-density notebook camera', () => {
         await devicePut(await deviceToken(), notebook, sheet, doc.serialize())
         await page.goto(`/app/${notebook}/${sheet}`)
         await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
-        const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
+        const detail = page.locator('[data-weft-ink-ready] canvas[data-weft-paper-pro-ink][data-camera]')
         await expect(detail).toBeVisible()
         const clip = { x:745, y:376, width:110, height:148 }
         const atScale = (z: number) => expect.poll(() => detail.evaluate((c: HTMLCanvasElement) =>
