@@ -130,7 +130,15 @@
             paintSelectedAccount()
             docs = fresh
             // A refresh can move or remove selected items. Don't reselect them if they return.
-            if (selected.length !== visibleSelected.length) selected = visibleSelected.map(doc => doc.id)
+            if (selected.length && !visibleSelected.length) {
+                const focused = document.activeElement
+                finishSelection()
+                if (focused?.closest('.bulk-toolbar, .bulk-card-select, .bulk-folder')) {
+                    void restoreGridFocus(focused)
+                }
+            } else if (selected.length !== visibleSelected.length) {
+                selected = visibleSelected.map(doc => doc.id)
+            }
             unauthorized = false
             error = null
             loaded = true
@@ -375,7 +383,6 @@
         if (!selectables.length || revision || importBusy || selecting) return
         selectionTrigger = trigger
         selected = [initialId]
-        moveFeedback = null
         await tick()
         doneButton?.focus({ preventScroll: true })
     }
@@ -420,6 +427,23 @@
         selected = []
         consumedHold = undefined
         cancelFolderHold()
+    }
+
+    // A refresh can remove both the focused control and the item that started
+    // selection. Keep the next Tab in the visible grid, not at the page header.
+    async function restoreGridFocus(previous: Element) {
+        await tick()
+        if (previous.isConnected || document.activeElement !== document.body || selecting || cardDialog?.open) return
+        // The next tab stop after a card link is its action menu, below the title.
+        const items = document.querySelectorAll<HTMLElement>('.bulk-folder, .wf-library-card-link')
+        for (const item of items) {
+            const { bottom } = (item.closest('.wf-library-card') ?? item).getBoundingClientRect()
+            if (bottom > 0 && bottom < innerHeight) {
+                item.focus({ preventScroll: true })
+                return
+            }
+        }
+        document.getElementById('library-sort-trigger')?.focus({ preventScroll: true })
     }
 
     async function exitSelection() {

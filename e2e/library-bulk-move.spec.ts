@@ -43,6 +43,65 @@ async function begin(page: Page, name: string) {
 
 const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 
+const libraryGeometry = (page: Page) => page.locator([
+    '.wf-library-folder', '.wf-library-folder-name', '.wf-library-card', '.wf-library-card-title',
+    '.wf-library-card-meta', '.wf-library-card-meta > span',
+].join(',')).evaluateAll(nodes => nodes.map(node => {
+    const { x, y, width, height } = node.getBoundingClientRect()
+    return [x + scrollX, y + scrollY, width, height]
+}))
+
+test('selecting again after a successful move keeps the grid in place until navigation', async ({
+    request, context, page, baseURL,
+}) => {
+    const fx = await fixture(request, context, baseURL!)
+    const { tools, move } = await begin(page, fx.notebook.name)
+    await move.click()
+    const dialog = page.getByRole('dialog', { name: 'Move 1 item' })
+    await dialog.getByRole('button', { name: fx.archive.name }).click()
+    await dialog.getByRole('button', { name: 'Move here' }).click()
+    const feedback = page.getByRole('status').filter({ hasText: 'Moved 1 item to Archive.' })
+    await expect(feedback).toBeVisible()
+    const folder = named(page, fx.source.name)
+    await folder.hover()
+    const before = await libraryGeometry(page)
+    await named(page, `Select ${fx.source.name}`).click()
+    await expect(tools).toBeVisible()
+    expect(await libraryGeometry(page)).toEqual(before)
+    await tools.getByRole('button', { name: 'Done' }).click()
+    await expect(tools).toHaveCount(0)
+    expect(await libraryGeometry(page)).toEqual(before)
+    await folder.click()
+    await expect(page).toHaveURL(new RegExp(`[?]folder=${fx.source.id}$`))
+    await expect(feedback).toHaveCount(0)
+})
+
+test('losing the last selection on refresh keeps keyboard navigation in the visible grid', async ({
+    request, context, page, baseURL,
+}) => {
+    await page.setViewportSize({ width: 768, height: 540 })
+    const fx = await fixture(request, context, baseURL!)
+    const documents = Array.from({ length: 24 }, (_, index) => ({
+        ...fx.untouched, id: crypto.randomUUID(), name: `Extra ${index}`, pages: [{ id: crypto.randomUUID() }],
+    }))
+    expect((await request.put('/api/documents', { headers: fx.headers, data: { documents } })).ok()).toBe(true)
+    const { tools } = await begin(page, fx.notebook.name)
+    await expect(tools.getByRole('button', { name: 'Done' })).toBeFocused()
+    await page.evaluate(() => window.scrollTo(0, 539))
+    const scrolled = await page.evaluate(() => scrollY)
+    expect(scrolled).toBeGreaterThan(0)
+    const move = await request.post('/api/library/move', {
+        headers: fx.headers, data: { ids: [fx.notebook.id], source: '', destination: fx.archive.id },
+    })
+    expect(move.ok()).toBe(true)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect(tools).toHaveCount(0)
+    await expect(page.locator('.wf-library-card-link:focus')).toBeInViewport()
+    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
+    await page.keyboard.press('Tab')
+    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
+})
+
 test('selects folders, notebooks and a PDF; moves them together without flattening descendants', async ({
     request, context, page, baseURL,
 }) => {
@@ -194,20 +253,13 @@ test('clearing selection keeps folder icons, rows, captions and scroll position 
     const cards = page.locator('.wf-library-card')
     await expect(cards).toHaveCount(3)
     await page.evaluate(() => document.fonts.ready)
-    const geometry = () => page.locator([
-        '.wf-library-folder', '.wf-library-folder-name', '.wf-library-card', '.wf-library-card-title',
-        '.wf-library-card-meta', '.wf-library-card-meta > span',
-    ].join(',')).evaluateAll(nodes => nodes.map(node => {
-        const { x, y, width, height } = node.getBoundingClientRect()
-        return [x + scrollX, y + scrollY, width, height]
-    }))
-    const normal = await geometry()
+    const normal = await libraryGeometry(page)
     await folder.hover()
     const icon = await entry.locator('.bulk-check').boundingBox()
     await entry.click()
     await expect(tools).toBeVisible()
     expect(await folder.locator('.bulk-check').boundingBox()).toEqual(icon)
-    expect(await geometry()).toEqual(normal)
+    expect(await libraryGeometry(page)).toEqual(normal)
     await page.mouse.move(0, 0)
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
     const scrolled = await page.evaluate(() => scrollY)
@@ -218,7 +270,7 @@ test('clearing selection keeps folder icons, rows, captions and scroll position 
     await expect(entry).toHaveCSS('opacity', '0')
     await expect(page.locator('[data-bulk-selected="true"]')).toHaveCount(0)
     expect(await page.evaluate(() => scrollY)).toBe(scrolled)
-    expect(await geometry()).toEqual(normal)
+    expect(await libraryGeometry(page)).toEqual(normal)
 
     await cards.last().getByRole('button', { name: /^Actions for / }).click()
     await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
@@ -234,7 +286,7 @@ test('clearing selection keeps folder icons, rows, captions and scroll position 
     await expect(page).toHaveURL(/\/library$/)
     const link = page.getByRole('link', { name: fx.notebook.name, exact: true })
     await expect(link).toHaveAttribute('href', `/app/${fx.notebook.id}/${fx.notebook.pages[0].id}`)
-    expect(await geometry()).toEqual(normal)
+    expect(await libraryGeometry(page)).toEqual(normal)
 })
 
 test('folder selection controls fit beside both short and wrapped names', async ({ request, context, page, baseURL }) => {
