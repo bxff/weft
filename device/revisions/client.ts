@@ -6,7 +6,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -638,6 +638,13 @@ export class Library {
     get keyFile() {
         const { key, tip, proof } = this.#current
         return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
+    }
+
+    // Templates are a separate sealed file in the root journal. A notebook
+    // key alone cannot fetch another tablet's collection.
+    templates() {
+        const { root, tip } = this.#current
+        return root.read(tip, 'templates')
     }
 
     // During file recovery, verify the exact saved branches before replacing
@@ -2338,28 +2345,31 @@ export class Notebook {
         }
     }
 
-    private async pageSource(tip: string, page: string): Promise<PageSource | undefined> {
+    private async pageInfo(tip: string, page: string): Promise<{ source: PageSource | undefined; template?: string }> {
         const content = await this.read(tip, 'content')
         if (!content) throw Error('Missing notebook catalogue')
         const c = decode(content)
         const mapped = page_index(content, page)
-        if (c.fileType === 'notebook') return
+        if (c.fileType === 'notebook') {
+            const name = c.cPages.pages.find((p: { id: string }) => p.id === page)?.template?.value
+            return { source: undefined, template: typeof name === 'string' && name ? name : 'Blank' }
+        }
         const pdfId = this.index.pdf_id(tip) ?? null
         if (!pdfId && (c.fileType === 'pdf' || mapped >= 0)) throw Error('Missing PDF background')
         const { customZoomCenterX: centerX, customZoomPageWidth: pageWidth, customZoomPageHeight: pageHeight } = c
         const zoom = [centerX, pageWidth, pageHeight].every(Number.isFinite) && pageWidth > 0 && pageHeight > 0
             ? { centerX, pageWidth, pageHeight } : null
-        return { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom }
+        return { source: { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom } }
     }
 
     private async nativePage(tip: string, page: string) {
-        const source = await this.pageSource(tip, page)
+        const info = await this.pageInfo(tip, page)
         const key = page + '/ink'
         const before = await this.read(tip, key)
         // Source pages are sparse until their first annotation. A missing
         // file in a notebook or a previously saved page is never a blank.
-        if (!before && (!source || this.index.ever_saved(tip, key))) throw Error('Missing native page')
-        return { key, before, source, doc: before ? parseTextPage(before) : RmDocument.empty(page) }
+        if (!before && (!info.source || this.index.ever_saved(tip, key))) throw Error('Missing native page')
+        return { key, before, ...info, doc: before ? parseTextPage(before) : RmDocument.empty(page) }
     }
 
     async text(tip: string, page: string) {
@@ -2367,8 +2377,8 @@ export class Notebook {
     }
 
     async page(tip: string, page: string) {
-        const { doc, source } = await this.nativePage(tip, page)
-        return { doc, source, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
+        const { doc, source, template } = await this.nativePage(tip, page)
+        return { doc, source, template, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
     }
 
     // Scripts supply a full draft and the save they read. Allocate text IDs
@@ -2391,7 +2401,7 @@ export class Notebook {
             const base = revision === parent ? { doc, source } : await this.nativePage(revision, page)
             if (!samePaper(source, base.source)) throw stale
             for (const at of check) {
-                const prior = await this.pageSource(at, page).catch(() => { throw stale })
+                const { source: prior } = await this.pageInfo(at, page).catch(() => { throw stale })
                 if (!samePaper(source, prior)) throw stale
             }
             if (before && !sameBytes(before, doc.serialize())) throw new PageTextError(422, 'Unsupported native page')
@@ -2457,9 +2467,9 @@ export class Notebook {
             throw Error('Sync your changes before restoring this page')
         }
         const versions = this.index.page_saves(parent, page)
-        const paper = await this.pageSource(parent, page)
+        const { source: paper } = await this.pageInfo(parent, page)
         const matchesPaper = (other?: PageSource) => samePaper(paper, other)
-        if (!versions[0] || paper && versions[0] !== parent && !matchesPaper(await this.pageSource(versions[0], page))) {
+        if (!versions[0] || paper && versions[0] !== parent && !matchesPaper((await this.pageInfo(versions[0], page)).source)) {
             versions.unshift(parent)
         }
         const sources = versions.map(id => this.index.restored_from(id))
@@ -2487,7 +2497,7 @@ export class Notebook {
         })
     }
 
-    async editorPage(page: string, preview?: string): Promise<PageJournal & { source: PageSource | undefined }> {
+    async editorPage(page: string, preview?: string): Promise<PageJournal & { source: PageSource | undefined; template: string | undefined }> {
         const revision = preview ?? this.editorTip()
         const authorUuid = this.editorAuthor
         let live = this.head(this.library)!, retry: string | undefined
@@ -2649,6 +2659,18 @@ export class Notebook {
         if (parent !== this.head(this.library)) throw Object.assign(Error('Read the page again'), { status: 409 })
         const changes = await this.pageRename(parent, page, name)
         return changes ? this.commitLive(parent, changes) : parent
+    }
+
+    setTemplate(parent: string, page: string, name: string) {
+        return this.edit(async () => {
+            this.requireParent(parent, true)
+            const before = await this.catalogue(parent)
+            const after = set_template(before, page, name, this.editorAuthor)
+            if (sameBytes(before, after)) return parent
+            const changes = new Changes()
+            changes.put('content', before, after)
+            return this.recordEdit(parent, changes)
+        })
     }
 
     saveOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {

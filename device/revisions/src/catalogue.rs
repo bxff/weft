@@ -281,6 +281,63 @@ fn clock(pages: &[Value], slots: &HashSet<u64>, strict: bool) -> Option<u64> {
     (!strict || counter < 1 << 48).then_some(counter)
 }
 
+fn register(cp: &mut Value, actor: &str) -> Option<(u64, HashSet<u64>)> {
+    let registry = cp.get_mut("uuids")?.as_array_mut()?;
+    let (authors, slots) = authors(registry)?;
+    let slot = if let Some(slot) = authors.get(actor) {
+        *slot
+    } else {
+        let slot = slots.iter().copied().max().unwrap_or(0) + 1;
+        if slot > u16::MAX.into() {
+            return None;
+        }
+        registry.push(json!({ "first": actor, "second": slot }));
+        slot
+    };
+    Some((slot, slots))
+}
+
+pub fn template_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+// A pick touches only the native register and, for a new editor, its slot.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn set_template(
+    content: &[u8],
+    id: &str,
+    name: &str,
+    actor: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let invalid = "Cannot change this template";
+    let mut doc: Value = serde_json::from_slice(content).map_err(|_| invalid)?;
+    if !uuid(actor)
+        || !template_name(name)
+        || !ordered_pages(&doc)
+            .ok_or(invalid)?
+            .any(|(page, _)| page == id)
+    {
+        return Err(invalid);
+    }
+    let cp = &mut doc["cPages"];
+    let (owner, slots) = register(cp, actor).ok_or(invalid)?;
+    let pages = cp["pages"].as_array_mut().ok_or(invalid)?;
+    let version = clock(pages, &slots, true).ok_or(invalid)? + 1;
+    let template = &mut pages.iter_mut().find(|p| p["id"] == id).ok_or(invalid)?["template"];
+    if template["value"].as_str().unwrap_or("Blank") == name {
+        return Ok(content.to_vec());
+    }
+    template["value"] = name.into();
+    template["timestamp"] = format!("{owner}:{version}").into();
+    let bytes = serde_json::to_vec(&doc).map_err(|_| invalid)?;
+    check_catalogue(content, &bytes).ok_or(invalid)?;
+    Ok(bytes)
+}
+
 /// Build a native catalogue, preserving existing pages and their clocks.
 /// Only explicitly retired pages can disappear from the live order.
 pub fn revise(
@@ -312,18 +369,7 @@ pub fn revise(
         .and_then(|id| pages.iter().position(|page| page.0 == id));
 
     let cp = content.get_mut("cPages")?;
-    let registry = cp.get_mut("uuids")?.as_array_mut()?;
-    let (authors, slots) = authors(registry)?;
-    let slot = if let Some(slot) = authors.get(actor) {
-        *slot
-    } else {
-        let slot = slots.iter().copied().max().unwrap_or(0) + 1;
-        if slot > u16::MAX.into() {
-            return None;
-        }
-        registry.push(json!({ "first": actor, "second": slot }));
-        slot
-    };
+    let (slot, slots) = register(cp, actor)?;
     let original = std::mem::take(cp.get_mut("pages")?);
     let mut tombstones = Vec::new();
     let mut existing = BTreeMap::new();
@@ -691,7 +737,9 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
                     changes.retired.insert(id.to_owned());
                 }
                 "idx" if position(page).is_some() => {}
-                "template" if changes.added.contains(id) => {}
+                "template"
+                    if changes.added.contains(id)
+                        || register["value"].as_str().is_some_and(template_name) => {}
                 _ => return None,
             }
             prior[field]["timestamp"] = register["timestamp"].clone();

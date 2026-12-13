@@ -8,9 +8,9 @@ import {
     useMenuIsOpen,
     useValue,
 } from 'tldraw'
-import { Layers } from 'lucide-react'
+import { FileText, Layers } from 'lucide-react'
 
-type Panel = 'layers'
+type Panel = 'layers' | 'template'
 
 export function useNotebookPanel(id: Panel) {
     return useMenuIsOpen(`weft-${id}`)
@@ -41,11 +41,11 @@ export function NotebookPanel({ id, title, children }: { id: Panel; title: strin
     const offset = wide ? Math.max(8, triggerLeft - (container.right - 164)) : 8
     const alignOffset = wide ? (triggerBounds?.height ?? 40) + 6 : 0
     return (
-        <TldrawUiPopover id={`weft-${id}`} className="wf-dock-popover-anchor">
+        <TldrawUiPopover id={`weft-${id}`} className={id === 'template' ? 'wf-dock-popover-anchor max-sm:invisible max-sm:absolute' : 'wf-dock-popover-anchor'}>
             <TldrawUiPopoverTrigger>
                 <TldrawUiButton ref={trigger} type="icon" className="wf-dock-trigger" title={title} tooltip={title}
                     data-testid={`${id}-toggle`}>
-                    <Layers aria-hidden="true" />
+                    {id === 'layers' ? <Layers aria-hidden="true" /> : <FileText aria-hidden="true" />}
                 </TldrawUiButton>
             </TldrawUiPopoverTrigger>
             {open && <TldrawUiPopoverContent side={wide ? 'left' : 'bottom'} align={wide ? 'start' : 'end'}

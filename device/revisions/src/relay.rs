@@ -652,15 +652,37 @@ impl Relay {
         parent: &str,
         entries: &[crate::directory::Entry],
     ) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(entries)?;
+        crate::directory::decode(&bytes, &self.feed.live).map_err(io::Error::other)?;
+        self.prepare_root(disk, parent, "directory", bytes)
+    }
+
+    pub fn prepare_templates(
+        &self,
+        disk: &Mutex<Journal>,
+        parent: &str,
+        bytes: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
+        if bytes.len() > crate::directory::TEMPLATE_LIMIT {
+            return Err(invalid());
+        }
+        self.prepare_root(disk, parent, "templates", bytes)
+    }
+
+    fn prepare_root(
+        &self,
+        disk: &Mutex<Journal>,
+        parent: &str,
+        key: &str,
+        after: Vec<u8>,
+    ) -> io::Result<Vec<u8>> {
         let branch = &self.feed.live;
         Storage::Tablet(disk).with(|log| {
             if log.history().directory_head(parent).as_deref() != Some(parent) {
                 return Err(invalid());
             }
-            let after = serde_json::to_vec(entries)?;
-            crate::directory::decode(&after, branch).map_err(io::Error::other)?;
             let mut changes = Changes::new();
-            log.add_change(&mut changes, parent, "directory".into(), Some(after))?;
+            log.add_change(&mut changes, parent, key.into(), Some(after))?;
             log.history()
                 .prepare(
                     branch.clone(),

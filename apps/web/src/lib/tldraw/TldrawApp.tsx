@@ -120,6 +120,7 @@ import { pageWidthCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
+import { useTemplates } from './TemplatePanel'
 import { panelProse } from './panel-styles'
 import { RM_SCALE } from '@weft/rm-ink'
 
@@ -201,10 +202,11 @@ function downloadBytes(bytes: Uint8Array, filename: string, mime: string): void 
 
 /** The default main menu plus a "Download .rm" item: the native reMarkable v6
  *  page file, alongside tldraw's PNG/SVG/JSON exports. */
-function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement) {
+function weftMainMenu(controller: StudioController, pageId: string, target?: HTMLElement, templates?: boolean) {
     return function WeftMainMenu() {
         const editor = useEditor()
         const [, setLayersOpen] = useNotebookPanel('layers')
+        const [, setTemplatesOpen] = useNotebookPanel('template')
         if (!target) return null
         const notebookActions = (
             <>
@@ -213,6 +215,7 @@ function weftMainMenu(controller: StudioController, pageId: string, target?: HTM
                         editor.setCamera(pageWidthCamera(editor, controller.getPageGeometry()), { immediate: true })
                     }} />
                 <TldrawUiMenuItem id="layers" label="Layers" readonlyOk onSelect={() => setLayersOpen(true)} />
+                {templates && <TldrawUiMenuItem id="template" label="Page templates" onSelect={() => setTemplatesOpen(true)} />}
             </>
         )
         return createPortal(
@@ -288,7 +291,7 @@ function TabletWidthGuides({ geo }: { geo: PageGeometry }) {
     )
 }
 
-function PageChrome({ geo, visiblePdf }: { geo: PageGeometry; visiblePdf?: string | undefined }) {
+function PageChrome({ geo, visiblePdf, template }: { geo: PageGeometry; visiblePdf?: string | undefined; template?: string | undefined }) {
     const [failed, setFailed] = useState(false)
     return (
         <>
@@ -304,6 +307,9 @@ function PageChrome({ geo, visiblePdf }: { geo: PageGeometry; visiblePdf?: strin
                     pointerEvents: 'none',
                 }}
             />
+            {template && <img src={template} alt="" draggable={false} data-testid="template-underlay"
+                style={{ position: 'absolute', left: geo.x, top: geo.y, width: geo.w, height: geo.h,
+                    maxWidth: 'none', opacity: 0.9, pointerEvents: 'none' }} />}
             {visiblePdf && (
                 <img
                     src={visiblePdf}
@@ -545,7 +551,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         }
     }, [controller, editor, notebook, onController])
 
-    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget), [controller, pageId, menuTarget])
+    const WeftMainMenu = useMemo(() => weftMainMenu(controller, pageId, menuTarget, !!notebook.templates), [controller, pageId, menuTarget, notebook])
 
     const components = useMemo(
         () => ({
@@ -569,8 +575,9 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         [controller],
     )
 
-    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data },
-        [canvasPage, notebook])
+    const { image, panel } = useTemplates(notebook.templates, canvasPage)
+    const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
+        [canvasPage, notebook, image])
     const dock = (
         <div className="wf-dock" role="document" inert={pageBlocked}>
         {conflictDraft && (
@@ -597,6 +604,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             </div>
         )}
         <LayersPanel controller={controller} />
+        {panel}
         </div>
     )
 

@@ -2711,3 +2711,35 @@ test('encrypted page names follow the page, independently of ink and native orde
         } finally { local.close() }
     } finally { first.close(); peer.close(); relay.stop() }
 })
+
+test('a shared template follows the notebook without replacing a peer’s ink', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const endpoint = 'http://127.0.0.1:' + relay.port
+    const { key } = relay.store.mintApiKey('owner', 'editor')
+    const token = async () => key
+    const library = await Library.create(endpoint, token, new MemoryStorage())
+    const document = await library.createItem('notebook', 'Design')
+    const root = await Notebook.open(JSON.parse(library.keyFile), token, new MemoryStorage(), undefined, 'online')
+    try {
+        const files = encode(JSON.stringify({ Grid: ['tablet', 'template', btoa('{"items":[]}')] }))
+        const changes = new Changes()
+        changes.put('templates', undefined, files)
+        await root.publish(await root.stage(root.library, root.head(root.library)!, changes))
+        await library.refresh()
+        expect(await library.templates()).toEqual(files)
+        const { book, tip, keyFile } = await library.open(document)
+        const { book: other } = await Notebook.recover(keyFile, endpoint, token, new MemoryStorage())
+        try {
+            const page = (await book.pages(tip))[0]!
+            expect(await book.setTemplate(tip, page, 'Blank')).toBe(tip)
+            await expect(book.setTemplate(tip, page, '../bad')).rejects.toBeTruthy()
+            const edit = await book.setTemplate(tip, page, 'Grid')
+            expect(await book.read(edit, page + '/ink')).toEqual(await book.read(tip, page + '/ink'))
+            await other.saveText(tip, page, 'Idea')
+            await other.syncEditor()
+            expect(await book.syncEditor()).toEqual([])
+            expect(await book.text(book.editorTip(), page)).toBe('Idea')
+            expect((await book.editorPage(page)).template).toBe('Grid')
+        } finally { book.close(); other.close() }
+    } finally { root.close(); library.close(); relay.stop() }
+})

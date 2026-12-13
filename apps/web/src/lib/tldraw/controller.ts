@@ -142,6 +142,13 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
+    templates?: {
+        current: string
+        load(): Promise<Uint8Array | undefined>
+        pick(name: string): void
+        changed?: (name: string) => void
+        refresh?: () => void
+    } | undefined
     preview?: boolean | 'fit'
     paper?: import('../pdf-render').PaperImage | undefined
     journal: import('@weft/sync-engine').PageJournal & {
@@ -173,6 +180,7 @@ export interface PageGeometry {
     h: number
     /** Paper Pro centered-x convention. */
     centered: boolean
+    templateSize?: [number, number]
 }
 
 /** EVIDENCE E17: ink units per PDF point (exact on Quran customZoom axes). */
@@ -629,6 +637,8 @@ export class StudioController {
             w: wRm * s,
             h: hRm * s,
             centered,
+            templateSize: isPaperProScene ? [PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT]
+                : [LEGACY_NOTEBOOK_WIDTH, LEGACY_NOTEBOOK_HEIGHT],
         }
     }
 

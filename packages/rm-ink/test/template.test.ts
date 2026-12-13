@@ -203,3 +203,9 @@ describe('expression evaluator: logical operators (device corpus uses ||)', () =
         expect(() => evalTemplateExpr('nope || 1', v)).toThrow()
     })
 })
+
+test('custom repeats cannot expand without a bound', () => {
+    const group = { type: 'group', boundingBox: { x: 0, y: 0, width: 1, height: 1 },
+        repeat: { rows: 1e20 }, children: [{ type: 'path', data: ['M', 0, 0] }] }
+    expect(() => renderTemplateSvg({ items: [group] }, { width: 1404, height: 1872 })).toThrow('Template too large')
+})

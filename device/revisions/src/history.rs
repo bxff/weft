@@ -1533,7 +1533,12 @@ impl History {
                     && (e.header.action == Action::Rotate && e.files.is_empty()
                         || matches!(e.header.action, Action::Edit | Action::Rotate)
                             && e.files.len() == 1
-                            && e.files.get("directory").is_some_and(|f| f.value.is_some()))
+                            && (e.files.get("directory").is_some_and(|f| f.value.is_some())
+                                || e.header.action == Action::Edit
+                                    && e.parent.is_some()
+                                    && e.files.get("templates").and_then(|f| f.value).is_some_and(
+                                        |v| v.len as usize <= crate::directory::TEMPLATE_LIMIT,
+                                    )))
             }))
         .then_some(head)
     }

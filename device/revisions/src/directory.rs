@@ -4,6 +4,8 @@ use crate::{catalogue::uuid, identifier, INVALID};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub const TEMPLATE_LIMIT: usize = 4 * 1024 * 1024;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Book {

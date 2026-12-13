@@ -188,7 +188,10 @@
         const current = () => !signal.aborted && access.current() && open === library
         try {
             // A different browser can pause sync while this page is open.
-            if (open && await open.refresh(signal) && current()) list()
+            if (open && await open.refresh(signal) && current()) {
+                list()
+                if (!excluded) canvas?.templates?.refresh?.()
+            }
             if (!current() || preview) return
             const denied = !excluded && !active?.availability && canvas && session &&
                 await exchange(session, canvas, displayed, signal)
@@ -253,6 +256,7 @@
                         displayed = revision
                         pages = order
                         names = labels
+                        if (view.templates && data.template) view.templates.changed?.(data.template)
                         index = next
                         try {
                             idle.refreshJournal(parent, { revision, ...data })
@@ -327,8 +331,14 @@
         pages = order
         names = nav.names
         title = nav.title
+        const owner = library
         const view: NotebookPage = {
             preview: !!history, paper,
+            templates: journal.template && owner ? {
+                current: journal.template,
+                load: () => owner.templates(),
+                pick: template => { if (!history && canvas === view) void run({ template }) },
+            } : undefined,
             current: access.current,
             ready: () => {
                 if (canvas !== view || !access.current()) return
@@ -419,7 +429,7 @@
 
     type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
         | { sync: string; enabled: boolean }
-        | { page: string; name: string; previous: string | undefined }
+        | { page: string; name: string; previous: string | undefined } | { template: string }
         | { request: string } | { original: Item } | { move: Item[]; parent: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
@@ -485,16 +495,19 @@
                     const name = action.original.metadata.visibleName
                     download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
                 } finally { book.close() }
-            } else if (typeof action === 'object' && 'page' in action) {
-                if (action.previous !== names[action.page]) throw Error('Page name changed')
+            } else if (typeof action === 'object' && ('page' in action || 'template' in action)) {
+                if ('page' in action && action.previous !== names[action.page]) throw Error('Page name changed')
                 const book = session!.book
-                const revision = await book.renamePage(displayed, action.page, action.name)
+                const revision = 'template' in action
+                    ? await book.setTemplate(displayed, pages[index]!, action.template)
+                    : await book.renamePage(displayed, action.page, action.name)
                 if (!current()) return
                 const idle = editor?.idleNotebook()
                 if (idle) {
                     idle.refreshJournal(displayed, { revision, doc: idle.document, overlay: idle.currentOverlay })
                     displayed = revision
-                    names = { ...names, [action.page]: action.name }
+                    if ('template' in action) canvas?.templates?.changed?.(action.template)
+                    else names = { ...names, [action.page]: action.name }
                 } else await readPage()
                 status = 'Saved in this browser.'
                 schedule(650)
@@ -615,6 +628,7 @@
                 : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
                     : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
                     : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
+                : typeof action === 'object' && 'template' in action ? 'Couldn’t change this page template.'
                 : typeof action === 'object' && 'page' in action ? 'Couldn’t save this page name. Check the page and try again.'
                 : typeof action === 'object' && 'move' in action ? (cause as { status?: number }).status === 413
                     ? action.move.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
@@ -644,7 +658,7 @@
                 : 'Couldn’t open this page.'
         } finally {
             busy = saving = false
-            if (typeof action === 'object' && 'page' in action && current()) {
+            if (typeof action === 'object' && ('page' in action || 'template' in action) && current()) {
                 await tick()
                 editor?.resumeInput()
             }
@@ -782,7 +796,7 @@
 </dialog>
 
 {#if canvas && session}
-    <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
+    <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0 max-sm:[--wf-dock-width:48px]!" style:--wf-dock-width={canvas.templates ? '90px' : '48px'}>
         <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} inert={excluded} class="wf-header-menu"></span>
             {#if busy && !saving}

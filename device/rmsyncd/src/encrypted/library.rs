@@ -6,6 +6,7 @@ mod folders;
 #[cfg(any(test, target_os = "linux"))]
 mod mirror;
 mod rotation;
+mod templates;
 mod window;
 use super::*;
 use crate::server::AppState;
@@ -130,6 +131,7 @@ pub(super) struct Directory {
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
+    templates_due: std::time::Instant,
     covers: cover::Scan,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
@@ -196,6 +198,7 @@ impl Key {
             local,
             moves: folders::Moves::default(),
             window: window::Window::default(),
+            templates_due: std::time::Instant::now(),
             covers: cover::Scan::default(),
             dirty: false,
             trash: Default::default(),
@@ -380,11 +383,16 @@ impl Directory {
             self.sync_window(&head, &entries, state, registry, &mut additions, !changed)
                 .await?;
         }
-        if offline || (!changed && additions.is_empty()) {
-            if !offline {
-                self.scan_covers(visible, sync, &state.store, registry);
-            }
+        if offline {
             return Ok(false);
+        }
+        if !changed && additions.is_empty() {
+            self.scan_covers(visible, sync, &state.store, registry);
+            return if batch || !self.renewing.is_empty() {
+                Ok(false)
+            } else {
+                self.share_templates(&head).await
+            };
         }
         // Give a bulk import one second to collect other completed books.
         let ready = additions.iter().filter(|e| e.book.is_some()).count();
