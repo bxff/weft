@@ -710,7 +710,7 @@ pub fn document_parent(value: &Value) -> Option<&str> {
     if value["type"] != "DocumentType" || value.get("deleted").is_some_and(|v| v != false) {
         return None;
     }
-    value["parent"].as_str().filter(|&p| p != "trash")
+    value["parent"].as_str().filter(|p| p.is_empty() || uuid(p))
 }
 
 fn timestamp(raw: &Value) -> Option<u64> {
@@ -829,11 +829,32 @@ pub(crate) fn independent_metadata(prior: &[u8], incoming: &[u8]) -> bool {
         .is_some_and(|(a, b)| same_document(&a, &b).is_some())
 }
 
-pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
+const LISTING: [&str; 4] = ["parent", "visibleName", "pinned", "new"];
+
+// Remember which fields changed between two identical-looking listings.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn changed_fields(before: &[u8], after: &[u8]) -> Result<u8, &'static str> {
+    let parse = |bytes| serde_json::from_slice::<Value>(bytes).map_err(|_| "Invalid listing");
+    let (a, b) = (parse(before)?, parse(after)?);
+    let mut changed = 0;
+    for (i, key) in LISTING.iter().enumerate() {
+        if a[key] != b[key] {
+            changed |= 1 << i;
+        }
+    }
+    Ok(changed)
+}
+
+pub(crate) fn merge_metadata(
+    base: &[u8],
+    draft: &[u8],
+    live: &[u8],
+    changed: u8,
+) -> Option<Vec<u8>> {
     let mut result: Value = serde_json::from_slice(base).ok()?;
     let a: Value = serde_json::from_slice(draft).ok()?;
     let b: Value = serde_json::from_slice(live).ok()?;
-    if a != b && b == result && metadata_parent(base, draft).is_some() {
+    if changed == 0 && a != b && b == result && metadata_parent(base, draft).is_some() {
         return Some(draft.to_vec());
     }
     let (version, modified) = stamps(&result)?;
@@ -841,14 +862,13 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
         |m| update(&result, m).or_else(|| same_document(&result, m).and_then(|_| stamps(m)));
     let (av, at) = input(&a)?;
     let (bv, bt) = input(&b)?;
-    for key in ["parent", "visibleName", "pinned", "new"] {
+    // The first accepted move wins. Keep a rename or pin from the other
+    // writer unless that field also changed since its last agreement.
+    for (i, key) in LISTING.iter().enumerate() {
         if a.get(key).is_none() && b.get(key).is_none() {
             continue;
         }
-        if a[key] != b[key] && a[key] != result[key] && b[key] != result[key] {
-            return None;
-        }
-        result[key] = if a[key] == result[key] {
+        result[*key] = if changed & (1 << i) != 0 || b[key] != result[key] {
             &b[key]
         } else {
             &a[key]
@@ -949,7 +969,10 @@ fn metadata_stamps_cannot_hide_other_changes() {
     assert!(!accepts(json!({"pinned":1})));
     assert!(!accepts(json!({"lastOpened":"6","lastOpenedPage":-2})));
     assert!(accepts(json!({"version":2,"visibleName":"Renamed"})));
-    assert!(!accepts(json!({"version":1,"parent":"folder"})));
+    assert!(!accepts(
+        json!({"version":1,"parent":"01b7c47a-d1c2-4c13-848c-95951cfe149b"})
+    ));
+    assert!(!accepts(json!({"version":2,"parent":"bad"})));
     assert!(!accepts(json!({"version":2,"lastModified":"3"})));
     assert!(!accepts(json!({"version":2,"deleted":true})));
     assert!(!accepts(json!({"version":2,"other":true})));
@@ -965,30 +988,33 @@ fn renaming_and_moving_commute() {
         .unwrap()
     };
     let base = metadata("A", "", 1u64);
-    let moved = metadata("A", "folder", 3);
+    let moved = metadata("A", "01b7c47a-d1c2-4c13-848c-95951cfe149b", 3);
     let named = metadata("B", "", 2);
     for (a, b) in [(&moved, &named), (&named, &moved)] {
         assert_eq!(
-            merge_metadata(&base, a, b),
-            Some(metadata("B", "folder", 4))
+            merge_metadata(&base, a, b, 0),
+            Some(metadata("B", "01b7c47a-d1c2-4c13-848c-95951cfe149b", 4))
         );
     }
-    assert_eq!(merge_metadata(&base, &named, &metadata("C", "", 2)), None);
     assert_eq!(
-        merge_metadata(&base, &moved, &metadata("B", "", u64::MAX - 1)),
+        merge_metadata(&base, &named, &metadata("C", "", 2), 0),
+        Some(metadata("C", "", 3))
+    );
+    assert_eq!(
+        merge_metadata(&base, &moved, &metadata("B", "", u64::MAX - 1), 0),
         None
     );
     let base = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"9","lastOpenedPage":8}"#;
-    let moved = br#"{"type":"DocumentType","parent":"folder","visibleName":"A","lastOpened":"10","lastOpenedPage":2}"#;
+    let moved = br#"{"type":"DocumentType","parent":"01b7c47a-d1c2-4c13-848c-95951cfe149b","visibleName":"A","lastOpened":"10","lastOpenedPage":2}"#;
     let named = br#"{"type":"DocumentType","parent":"","visibleName":"B","lastOpened":"9","lastOpenedPage":8,"pinned":true}"#;
     let recent = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"11","lastOpenedPage":1}"#;
     assert!(metadata_parent(recent, moved).is_none());
-    let older = merge_metadata(recent, moved, named).unwrap();
+    let older = merge_metadata(recent, moved, named, 0).unwrap();
     let result: Value = serde_json::from_slice(&older).unwrap();
     assert_eq!(result["lastOpened"], "11");
     assert_eq!(result["lastOpenedPage"], 1);
     let turn = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"9","lastOpenedPage":1}"#;
-    let merged = merge_metadata(base, turn, named).unwrap();
+    let merged = merge_metadata(base, turn, named, 0).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&merged).unwrap()["lastOpenedPage"],
         1
@@ -997,11 +1023,11 @@ fn renaming_and_moving_commute() {
         (moved.as_slice(), named.as_slice()),
         (named.as_slice(), moved.as_slice()),
     ] {
-        let merged = merge_metadata(base, a, b).unwrap();
+        let merged = merge_metadata(base, a, b, 0).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&merged).unwrap(),
             json!({
-                "type":"DocumentType","parent":"folder","visibleName":"B",
+                "type":"DocumentType","parent":"01b7c47a-d1c2-4c13-848c-95951cfe149b","visibleName":"B",
                 "lastOpened":"10","lastOpenedPage":2,"pinned":true
             })
         );

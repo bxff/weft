@@ -543,8 +543,24 @@ impl Journal {
             let draft = read(source, &key)?;
             if key == "content" {
                 changes.resolve_catalogue(&read(&base, &key)?, &draft, &read(&parent, &key)?)
+            } else if key == "metadata" && h.replayed_metadata(&parent, source) {
+                let live = read(&parent, &key)?;
+                changes.resolve(key, live.clone(), live)
             } else if key == "metadata" {
-                changes.resolve_metadata(&read(&base, &key)?, &draft, read(&parent, &key)?)
+                let prior = read(&base, &key)?;
+                let fields = |bytes: &[u8]| {
+                    crate::catalogue::changed_fields(&prior, bytes).map_err(io::Error::other)
+                };
+                let mut changed = 0;
+                if fields(&draft)? != 0 {
+                    for id in h
+                        .intervening_listings(&parent, source)
+                        .map_err(io::Error::other)?
+                    {
+                        changed |= fields(&read(&id, &key)?)?;
+                    }
+                }
+                changes.resolve_metadata(&prior, &draft, read(&parent, &key)?, changed)
             } else {
                 let group = key.strip_suffix("/ink").ok_or_else(invalid)?;
                 let overlay = format!("{group}/overlay");
@@ -1429,38 +1445,58 @@ fn a_stock_photo_cannot_undo_a_restore_after_adoption() -> io::Result<()> {
 
 #[cfg(all(test, feature = "relay"))]
 #[test]
-fn a_stock_file_cannot_replay_an_old_title_after_adoption() -> io::Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
-    let (live, stock) = ("01".repeat(16), "02".repeat(16));
-    let title = |name| {
-        serde_json::to_vec(&serde_json::json!({
-            "type": "DocumentType", "parent": "", "visibleName": name
-        }))
-        .unwrap()
+fn a_delayed_move_or_title_does_not_undo_a_published_change() -> io::Result<()> {
+    let other = "01b7c47a-d1c2-4c13-848c-95951cfe149b";
+    let late_folder = "13eec039-9921-4452-8289-d1e207fb2022";
+    let (live, writer) = ("01".repeat(16), "02".repeat(16));
+    let meta = |folder, name| {
+        let value = serde_json::json!({"type":"DocumentType","parent":folder,"visibleName":name});
+        serde_json::to_vec(&value).unwrap()
     };
-    let edit = |log: &mut Journal, branch: &str, parent: &str, name| {
+    let edit = |j: &mut Journal, branch: &str, folder, name| {
+        let parent = j.history.head(branch).unwrap_or_else(|| ROOT.into());
         save(
-            log,
+            j,
             branch,
-            parent,
+            &parent,
             Action::Edit,
-            ("metadata", &title(name)),
+            ("metadata", &meta(folder, name)),
         )
     };
-    let first = edit(&mut log, &live, ROOT, "A");
-    log.fork_mirror(&stock, None)?;
-    let prior = edit(&mut log, &live, &first, "B");
-    edit(&mut log, &live, &prior, "C");
-    let d = log.delivery(&stock, false)?.unwrap();
-    log.stage_delivery(&d)?;
-    log.finish_delivery(&d, || Ok(()))?;
-    let late = edit(&mut log, &stock, &Vault::id(&d.sealed), "B");
-    assert_eq!(
-        log.prepare_merge(&late).unwrap_err().to_string(),
-        "Overlapping edits"
-    );
-    let fresh = edit(&mut log, &stock, &late, "D");
-    assert!(log.prepare_merge(&fresh)?.is_some());
+    for stock in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        edit(&mut log, &live, "", "A");
+        if stock {
+            log.fork_mirror(&writer, None)?;
+        } else {
+            log.fork_writer(&writer, None)?;
+        }
+        edit(&mut log, &live, other, "A");
+        edit(&mut log, &live, "", "A");
+        drop(log);
+        let mut log = open()?;
+        // Keep the independent rename, then replay the old title and the
+        // rejected move. Neither should put the notebook back in the other folder.
+        for (folder, name) in [(late_folder, "New"), ("", "A"), (late_folder, "New")] {
+            let late = edit(&mut log, &writer, folder, name);
+            let (_, packet) = log.prepare_merge(&late)?.unwrap();
+            let id = Vault::id(&packet);
+            log.append(&id, &packet)?;
+            assert!(log.prepare_merge(&late)?.is_none());
+            let d = log.delivery(&writer, false)?.unwrap();
+            log.stage_delivery(&d)?;
+            log.finish_delivery(&d, || Ok(()))?;
+            for tip in [id, Vault::id(&d.sealed)] {
+                assert_eq!(log.read(&tip, "metadata")?.unwrap(), meta("", "New"));
+            }
+            if !stock {
+                break;
+            }
+        }
+        let fresh = edit(&mut log, &writer, "", "Later");
+        assert!(log.prepare_merge(&fresh)?.is_some());
+    }
     Ok(())
 }

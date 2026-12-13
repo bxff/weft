@@ -6,7 +6,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -1478,7 +1478,16 @@ export class Notebook {
                 if (!prior || !incoming || !current) throw Error('Incomplete revision')
                 if (key === 'content' || key === 'metadata') {
                     if (key === 'content') changes.resolve_catalogue(prior, incoming, current)
-                    else changes.resolve_metadata(prior, incoming, current)
+                    else if (this.index.replayed_metadata(parent, source)) changes.resolve(key, current, current)
+                    else {
+                        let changed = 0
+                        if (changed_fields(prior, incoming)) for (const id of this.index.intervening_listings(parent, source)) {
+                            const before = await this.read(id, key)
+                            if (!before) throw Error('Incomplete revision')
+                            changed |= changed_fields(prior, before)
+                        }
+                        changes.resolve_metadata(prior, incoming, current, changed)
+                    }
                     continue
                 }
                 const overlay = key.replace(/\/ink$/, '/overlay')

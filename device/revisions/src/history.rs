@@ -298,9 +298,10 @@ impl Changes {
         base: &[u8],
         draft: &[u8],
         live: Vec<u8>,
+        changed: u8,
     ) -> Result<(), &'static str> {
-        let merged =
-            crate::catalogue::merge_metadata(base, draft, &live).ok_or("Overlapping edits")?;
+        let merged = crate::catalogue::merge_metadata(base, draft, &live, changed)
+            .ok_or("Overlapping edits")?;
         self.resolve("metadata".into(), live, merged)
     }
 
@@ -1064,10 +1065,10 @@ impl History {
                     catalogue_only &= matches!(key.as_str(), "metadata" | "content")
                         && (prior == local || prior == incoming);
                 }
-                // Reconcile a stock replacement even when Weft has not
-                // changed. The two versions may not have a common editor.
-                let observed = (mirror && (native_ink(key) || proposal && key == "metadata")
-                    || proposal && key == "content")
+                // Check native moves and catalogues even on a quiet live
+                // branch. A previous destination may already have come and gone.
+                let observed = (mirror && native_ink(key)
+                    || proposal && matches!(key.as_str(), "metadata" | "content"))
                     && prior.is_some()
                     && prior != incoming
                     && incoming != local;
@@ -1098,14 +1099,10 @@ impl History {
                     {
                         return Err(INVALID);
                     }
-                    // A mirror may replay an old versionless title after adoption.
-                    // Accept a stale read position only when live stays unchanged.
                     if observed
                         && key == "metadata"
                         && result.value != local
-                        && self
-                            .path(parent)
-                            .any(|(_, e)| e.files.get(key).is_some_and(|f| f.value == incoming))
+                        && self.replayed_metadata(parent, source)
                     {
                         return Err("Overlapping edits");
                     }
@@ -1567,6 +1564,63 @@ impl History {
         self.base_at(source, self.tip(&self.live).ok_or(STALE)?)
     }
 
+    // Without a version, an older stock file can replay a name or parent
+    // the tablet has already replaced. Accept the receipt, keep live bytes.
+    pub fn replayed_metadata(&self, parent: &str, source: &str) -> bool {
+        if !self.observed(source) {
+            return false;
+        }
+        let Some(incoming) = self.version(source, "metadata") else {
+            return false;
+        };
+        let same = |e: &Entry| {
+            e.files
+                .get("metadata")
+                .is_some_and(|f| f.value == Some(incoming))
+        };
+        // A rejected destination may only exist on the original writer.
+        // Its latest accepted tip includes all earlier saves on that branch.
+        let mut writers = BTreeSet::new();
+        self.path(parent).any(|(_, e)| {
+            if same(e) {
+                return true;
+            }
+            if e.header.action != Action::Merge {
+                return false;
+            }
+            let tip = &e.header.source;
+            let branch = &self.entries[tip].header.branch;
+            self.is_replica(branch)
+                && writers.insert(branch)
+                && self
+                    .path(tip)
+                    .take_while(|(_, draft)| draft.header.branch == *branch)
+                    .any(|(_, draft)| same(draft))
+        })
+    }
+
+    /// Find moves and renames that changed back before an offline writer
+    /// reconnected. Stop at its last adoption or accepted merge.
+    pub fn intervening_listings(
+        &self,
+        parent: &str,
+        source: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        let (start, fork) = self.origin(source)?;
+        let base = self.base_at(source, parent)?;
+        let mut ids = Vec::new();
+        for (id, entry) in self.path(parent).take_while(|(id, _)| *id != fork) {
+            if id != parent && entry.files.contains_key("metadata") {
+                ids.push(id.to_owned());
+            }
+            let h = &entry.header;
+            if start != base && h.action == Action::Merge && h.source == base {
+                break;
+            }
+        }
+        Ok(ids)
+    }
+
     // A prior merge can include edits the writer has never seen. Only
     // infer an Undo on the live side if it actually had the writer's page.
     pub fn shared_page(&self, base: &str, key: &str) -> bool {
@@ -1764,7 +1818,18 @@ impl History {
             if self.version(edits, "metadata") != self.version(&base, "metadata")
                 && self.version(catalogue, "metadata") == self.version(&base, "metadata")
             {
-                return Ok(vec![catalogue.to_owned(), base, edits.to_owned()]);
+                // An old stock listing will be acknowledged unchanged. Check
+                // the catalogue against the listing that will actually survive.
+                let retained = if edits == source && self.replayed_metadata(parent, source) {
+                    &base
+                } else {
+                    edits
+                };
+                return Ok(vec![
+                    catalogue.to_owned(),
+                    base.clone(),
+                    retained.to_owned(),
+                ]);
             }
             return Ok(if required.is_empty() && !incoming_catalogue {
                 vec![]
