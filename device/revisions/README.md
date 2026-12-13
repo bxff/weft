@@ -108,7 +108,9 @@ If sync stalls, check the companion’s terminal. `Encrypted enrollment pending`
 
 ## Open an account export offline
 
-Before downloading an export, choose **Settings → Advanced recovery → Save recovery key**. The offline reader needs this file. A sign-in recovery code only works with the relay. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
+Before downloading an export, choose **Settings → Advanced recovery → Save recovery key**. The file records the directory, notebook and draft revisions this client verified. A returning client checks the history it already has. A new client signing in with a password alone can accept a consistent older backup. Keep the matching key file separately for each export.
+
+A sign-in recovery code only works with the relay. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
 
 ```sh
 export WEFT_RELAY=https://your-relay.example

@@ -35,4 +35,6 @@ Back up your tablet over [USB](/install#backup). This saves its native files. To
 2. Choose [Settings](/settings) **→ Advanced recovery → Save recovery key**. Save this `.weft-key` file for this export. Your sign-in recovery code won’t open the archive.
 3. In [Devices and API keys](/settings/keys), choose **Export** if available. The archive contains encrypted revisions and archived copies that reached Weft. Check `about.json` for unfinished syncs and notebooks still on the tablet. If `complete.json` is missing, download the archive again.
 
-Keep the key file separate. A file saved later may refer to edits missing from the archive. [Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. If some notebooks never reached Weft, you can recover the ones that did and check the missing titles against your tablet.
+Store the key file separately. It records which versions your browser had seen. If the archive is missing one, the reader stops. A password alone can open your notes on a new computer, but it can’t tell you whether a backup is up to date.
+
+[Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. If some notebooks never reached Weft, you can recover the ones that did and check the missing titles against your tablet.
