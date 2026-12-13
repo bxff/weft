@@ -118,10 +118,80 @@ test('Free rotation waits for current proof and restores the original history be
             prove(resume)()
             expect(restored.encrypted.blocked('u', scope)).toBe(false)
             expect(restored.encrypted.read('u', scope, last.id)).toEqual(last)
-        } finally { restored.close() }
+            const opened = Date.now() + 5 * 60_000
+            setSystemTime(opened)
+            // No click, restore, or automatic poll resets the 50 days.
+            const pending = prove(resume)
+            resume({ open: [scope, first.id, last.id] })
+            expect(pending).toThrow()
+            setSystemTime(opened + 50 * 86_400_000 - 1)
+            expect(resume({ items }).checks).toHaveLength(0)
+            setSystemTime(opened + 50 * 86_400_000)
+            expect(resume({ items }).checks).toHaveLength(1)
+        } finally { setSystemTime(); restored.close() }
         fs.renameSync(copy, copy + '.old')
         expect(() => store.backup(dest)).toThrow('Recovery mount changed')
     } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Free requests wait for refused edits and start at most one batch until proof or timeout', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-queue-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const now = Date.now(), day = 86_400_000
+    setSystemTime(now)
+    try {
+        store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
+        const device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        const rows = Array.from({ length: 13 }, (_, n) => {
+            const library = n.toString(16).padStart(32, '0')
+            const packet = { ...revision(n), library, branch: library }
+            store.encrypted.append('u', packet, () => null)
+            return packet
+        })
+        const directory = rows[0]!, alias = rows[1]!, current = rows[2]!, warm = rows[3]!, old = rows.slice(4)
+        const copy = join(root, 'independent.db')
+        cpSync(join(store.backup(join(root, 'archive')), 'weft.db'), copy)
+        store.mount(copy)
+        const window = new SyncWindow(store['db'], store.encrypted, store.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+        let limit = store.usageTotal('u')
+        const admit = (bytes: number, scope: string) => {
+            if (store.usageTotal('u') + bytes <= limit) return null
+            window.refused('u', scope, bytes)
+            return new Response(null, { status: 507 })
+        }
+        const send = (body: object, dir = directory) => window.handle('u', device, dir.library,
+            { head: dir.id, ...body }, limit, admit)
+        const items = rows.slice(2).map(({ library, id }, i) => [library, id, 'aa'.repeat(16),
+            now - (i < 2 ? i : 51) * day, 'seen'])
+        const confirm = ([scope, nonce]: string[]) => {
+            const row = rows.find(x => x.library === scope)!
+            const digest = new Bun.CryptoHasher('sha256').update(nonce!).update(Buffer.from(row.id, 'hex')).update(row.bytes)
+            send({ confirm: [nonce, digest.digest('hex')] })
+        }
+        for (let i = 0; i < 2; i++) send({ items }).checks!.forEach(confirm)
+        const request = old[0]!.library
+        expect(() => send({ request }, alias)).toThrow()
+        send({ request, scopes: [request] }, alias)
+        for (const row of old) send({ request: row.library })
+        expect(send({}).status).toHaveLength(9)
+        expect(() => send({ open: [current.library, warm.id, current.id] })).toThrow()
+        limit = store.usageTotal('u')
+        const write = () => store.encrypted.append('u', { ...revision(99, current.id),
+            library: current.library, branch: current.library }, admit)
+        expect(write()).toBeInstanceOf(Response)
+        setSystemTime(now + 1000)
+        const pressure = send({ items })
+        expect(pressure.checks!.map(([scope]) => scope)).toEqual([warm.library])
+        confirm(pressure.checks![0]!)
+        const uploads = () => send({ items }).status!.filter(([, state]) => state === 'upload').length
+        expect(uploads()).toBe(0)
+        expect(write()).toHaveProperty('id')
+        limit *= 10
+        expect(uploads()).toBe(8)
+        expect(uploads()).toBe(8)
+        setSystemTime(now + 31_000)
+        expect(uploads()).toBe(9)
+    } finally { setSystemTime(); store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
 test('corrupt packets cannot be published as a valid backup', () => {

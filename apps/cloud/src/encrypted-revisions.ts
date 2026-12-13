@@ -291,8 +291,9 @@ export class EncryptedRevisions {
     }
     // Both restores and first uploads stay private to the returning tablet
     // until it has also sent any local edits made while the book was away.
-    this.db.run(`UPDATE sync_window SET state='returning', device=?, replica=?, checksum=NULL, charge=NULL
-      WHERE user_id=? AND library=? AND state!='online'`, [device, replica, user, scope]);
+    this.db.run(`UPDATE sync_window SET state='returning', device=?, replica=?, checksum=NULL, charge=NULL,
+      returned=CASE WHEN state='returning' THEN returned ELSE ? END
+      WHERE user_id=? AND library=? AND state!='online'`, [device, replica, Date.now(), user, scope]);
   }
 
   sequence(user: string, scope: string) {

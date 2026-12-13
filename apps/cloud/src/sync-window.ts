@@ -4,6 +4,8 @@ import { withFullDurability } from "./sqlite-durability";
 
 const DAY = 86_400_000;
 const WINDOW = 50 * DAY;
+const BATCH = 8;
+const PROOF_INTERVAL = 30_000;
 const id = (value: unknown, length = 32): value is string =>
   typeof value === "string" && value.length === length && /^[a-f0-9]+$/.test(value);
 const key = (scope: string) => Buffer.from(scope, "hex");
@@ -65,7 +67,8 @@ export class SyncWindow {
       "SELECT bytes FROM user_usage WHERE user_id=? AND class='created'").get(user)?.bytes ?? 0;
     if (usage + need.growth <= limit) return;
     const target = this.book(user, need.scope);
-    return { ...need, priority: target?.state === "online" ? target.used : need.time };
+    return { ...need, restore: target?.state === "requested" || target?.state === "tablet",
+      priority: target?.state === "online" ? target.used : need.time };
   }
 
   private book(user: string, scope: string) {
@@ -95,7 +98,7 @@ export class SyncWindow {
     // A library is never eligible as a child, including through another registration.
     if (scope === root || this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND root=?").get(user, scope))
       throw invalid();
-    if (this.db.query("SELECT 1 FROM sync_window WHERE user_id=? LIMIT 1 OFFSET 8192").get(user)) throw invalid();
+    if (this.db.query("SELECT 1 FROM sync_window WHERE user_id=? LIMIT 1 OFFSET 8191").get(user)) throw invalid();
     this.db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,replica,prefix)
       VALUES (?,?,?,?,?,?,?,?,?)`, [user, key(scope), root, anchor, action === "open" ? Date.now() : opened || Date.now(), opened,
       exists ? "online" : "tablet", exists ? null : replica, exists ? null : JSON.stringify([...parts, anchor])]);
@@ -159,24 +162,29 @@ export class SyncWindow {
         "SELECT 1 FROM encrypted_revisions WHERE user_id=? AND library=? AND branch!=library LIMIT 1"
       ).get(user, key(root))) throw retry();
       const checks: [string, string][] = [];
-      const visible = new Set([...(scopes ?? []), request]);
+      const visible = new Set(scopes ?? []);
       if (confirm !== undefined) {
         if (!device || !Array.isArray(confirm) || confirm.length !== 2 || !id(confirm[0]) || !id(confirm[1], 64)) throw invalid();
         this.confirm(user, device, root, head, confirm[0], confirm[1], limit);
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
         const [scope, anchor, tip] = open;
-        if (this.head(user, scope) !== tip || this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
+        if (this.head(user, scope) !== tip || !this.anchored(user, scope, anchor) ||
+            this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
           throw retry();
         this.db.run("UPDATE sync_window SET used=max(used+1,?) WHERE user_id=? AND library=?", [Date.now(), user, key(scope)]);
       } else if (request !== undefined) {
-        if (!id(request) || !this.book(user, request)) throw invalid();
+        if (!id(request)) throw invalid();
+        const book = this.book(user, request);
+        // A second directory may list the same notebook under a later pin.
+        if (!book || book.root !== root && !visible.has(request)) throw invalid();
         this.db.run(`UPDATE sync_window SET state='requested' WHERE user_id=? AND library=? AND state='tablet'`,
           [user, key(request)]);
       } else if (items !== undefined) {
         if (!device || !Array.isArray(items) || items.length > 512) throw invalid();
         const rootSeq = this.log.sequence(user, root);
         const candidates: { scope: string; replica: string; book: Book; opened: number }[] = [];
+        const returns: { scope: string; replica: string; book: Book; active: boolean }[] = [];
         const seen = new Set<string>();
         for (const row of items) {
           if (!Array.isArray(row) || row.length < 5 || row.length > 6) throw invalid();
@@ -211,12 +219,9 @@ export class SyncWindow {
             if (book.replica !== replica && !(retired && (book.charge || this.anchored(user, scope, anchor)))) continue;
             if (book.state === "requested" || book.state === "tablet" && (renewed || action === "resume" || !free) ||
                 book.state === "returning" && retired) {
-              try {
-                this.log.thaw(this.source, user, scope, device, replica, admit);
-              } catch (error) {
-                // A full account needs the other, colder books in this very batch.
-                if (!(error instanceof Response && error.status === 507)) throw error;
-              }
+              // Reauthentication of an interrupted upload never consumes another slot.
+              if (book.state === "returning") this.log.thaw(this.source, user, scope, device, replica, admit);
+              else returns.push({ scope, replica, book, active: renewed || action === "resume" });
               continue;
             }
             if (book.state !== "returning" || book.device !== device) continue;
@@ -227,8 +232,38 @@ export class SyncWindow {
           p.rootSeq === rootSeq).map(([nonce, p]) => [p.scope, { nonce, p }]));
         // Rotate checks across batches even when some books never finish a
         // proof. This order is only a scheduling hint and may be forgotten.
-        const need = this.waiting(user, limit);
         const rank = (scope: string) => this.lastChecked.get(device + scope) ?? 0;
+        const attempted = (scope: string) => {
+          const slot = device + scope;
+          this.lastChecked.delete(slot);
+          this.lastChecked.set(slot, ++this.turn);
+          if (this.lastChecked.size > 32768) this.lastChecked.delete(this.lastChecked.keys().next().value!);
+        };
+        if (returns.length) {
+          // A return reserves one slot through confirmation or one proof
+          // interval. An interrupted tablet must not block the next one.
+          const busy = this.db.query<{ n: number }, [string, number]>(
+            "SELECT count(*) n FROM sync_window WHERE user_id=? AND state='returning' AND returned>?")
+            .get(user, Date.now() - PROOF_INTERVAL)!.n;
+          let slots = BATCH - busy;
+          for (const { scope, replica, book } of returns.sort((a, b) =>
+            rank(a.scope) - rank(b.scope) || Number(b.active) - Number(a.active))) {
+            if (slots <= 0) break;
+            // Do not take space just freed for a refused write before its
+            // retry arrives. A newer sequence or timeout releases the hint.
+            const need = this.waiting(user, limit - (book.charge ?? limit));
+            if (need && need.growth <= limit && !need.restore) continue;
+            attempted(scope);
+            try {
+              this.log.thaw(this.source, user, scope, device, replica, admit);
+            } catch (error) {
+              // A full account needs the other, colder books in this very batch.
+              if (!(error instanceof Response && error.status === 507)) throw error;
+            }
+            slots--;
+          }
+        }
+        const need = this.waiting(user, limit);
         for (const { scope, replica, book, opened } of candidates.sort((a, b) =>
           rank(a.scope) - rank(b.scope) || Number(b.book.state === "returning") - Number(a.book.state === "returning")
             || a.book.used - b.book.used)) {
@@ -244,14 +279,11 @@ export class SyncWindow {
             if (existing) this.proofs.delete(existing.nonce);
             const nonce = crypto.randomUUID().replaceAll("-", "");
             this.proofs.set(nonce, { user, device, root, rootSeq, head, scope, replica, opened, used: book.used,
-              state: book.state, seq, expires: Date.now() + 30_000 });
+              state: book.state, seq, expires: Date.now() + PROOF_INTERVAL });
             checks.push([scope, nonce]);
           }
-          const slot = device + scope;
-          this.lastChecked.delete(slot);
-          this.lastChecked.set(slot, ++this.turn);
-          if (this.lastChecked.size > 32768) this.lastChecked.delete(this.lastChecked.keys().next().value!);
-          if (checks.length === 8) break;
+          attempted(scope);
+          if (checks.length === BATCH) break;
         }
       }
       const status = this.db.query<{ scope: string; state: string; root: string; device: string | null }, [string]>(

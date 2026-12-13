@@ -7,7 +7,7 @@ description: Organize notebooks, import pages and move notes onto a revised PDF.
 
 If your account uses the 50-day window, choose **Settings → Storage & sync** in [Library](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
 
-**Not syncing** means the file is on your tablet. Weft still lists its name and folder, but your browser can’t fetch its pages, attachments or history. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. If your tablet is offline, the request waits. Keep the tablet awake and online until the file returns to the same place.
+**Not syncing** means the file is on your tablet. Weft still lists its name and folder, but your browser can’t fetch its pages, attachments or history. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. If your tablet is offline, the request waits. Keep it awake and online until the file returns. If you request several files, Weft brings them back in batches of up to eight. Pending edits get space first.
 
 Once the file returns, you have at least five minutes to open it. Opening it starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. If nothing can make room, new uploads wait.
 
