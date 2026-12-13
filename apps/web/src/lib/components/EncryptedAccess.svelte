@@ -18,7 +18,9 @@
     import Editor from '../Editor.svelte'
     import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
-    import { onDestroy, onMount, tick } from 'svelte'
+    import { onDestroy, onMount, tick, untrack } from 'svelte'
+    import { pushState, replaceState } from '$app/navigation'
+    import { place } from '$lib/library-link'
 
     type Client = typeof import('../../../../../device/revisions/client')
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
@@ -55,7 +57,9 @@
     const limited = $derived(policy?.capacity ? 'Weft is out of server space. Try again later.'
         : policy?.paused ? 'Sync paused at the ' + allowance + ' limit. Connect your tablet so Weft can make room.' : '')
 
-    async function showSync(item?: Item) {
+    let syncPage: string | undefined
+    async function showSync(item?: Item, page?: string) {
+        syncPage = page
         subject = item
         syncError = error = ''
         await tick()
@@ -135,7 +139,9 @@
         if (settings) selection = library!.list().filter(item => !item.trashed)
         entries = new Map(library!.list(true).map(item => [item.document, item]))
         if (active?.availability) visited = false
+        if (active) folder = active.metadata.parent
         if (!entries.has(folder)) folder = ''
+        if (!busy) address()
     }
     let busy = $state(false)
     let saving = $state(false)
@@ -276,6 +282,7 @@
                     throw Error()
                 } finally {
                     busy = false
+                    address()
                 }
             }
             status = syncStatus(held)
@@ -300,6 +307,58 @@
         void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
     }
 
+    // A shallow history traversal does not run SvelteKit's navigation hooks.
+    // Use the same save barrier as a click, serializing rapid Back/Forward.
+    let pendingLink = $state(false)
+    let following = $state(false)
+    $effect(() => {
+        if (pendingLink && library && !settings && !busy && !following) untrack(() => void follow())
+    })
+
+    function address(push = false) {
+        if (!library || settings || pendingLink || following || !access.current()) return
+        const target = canvas && session && pages[index] ? 'app/' + session.document + '/' + pages[index]
+            : folder ? 'folder/' + folder : ''
+        const hash = target ? '#' + library.id + '/' + target : ''
+        if (location.hash !== hash) (push ? pushState : replaceState)('/library' + hash, {})
+    }
+
+    function enter(id: string) {
+        folder = id
+        status = error = ''
+        address(true)
+    }
+
+    async function follow() {
+        pendingLink = false
+        following = true
+        try {
+            if (editing || grid?.inDialog() || imports.length || terms?.open || profile || managing) return
+            const link = place(location.hash)
+            const item = link && (!link.scope || link.scope === library!.id) ? entries.get(link.id) : undefined
+            if (location.hash && (!item || (item.kind === 'folder') !== (link?.kind === 'folder'))) {
+                error = 'This link is unavailable in this library.'
+                return
+            }
+            syncDialog?.close()
+            if (session && (!item || session.document !== item.document)) {
+                await run('close')
+                if (session || pendingLink || !access.current()) return
+                if (item && !entries.has(item.document)) return
+            }
+            const target = item && entries.get(item.document)
+            if (!target || target.kind === 'folder') enter(target?.document ?? '')
+            else {
+                folder = target.metadata.parent
+                if (target.availability) await showSync(target, link?.page)
+                else await run(target, link?.page)
+            }
+        } finally {
+            following = false
+            address()
+        }
+    }
+
     function closeBook() {
         visited = false
         pdf.close()
@@ -312,13 +371,18 @@
         index = 0
     }
 
-    async function readPage(requested?: number, history?: PageHistory, version?: string) {
+    async function readPage(requested?: number | string, history?: PageHistory, version?: string) {
         const book = session!.book
-        const nav = await book.navigation(history?.parent ?? book.editorTip())
+        const parent = history?.parent ?? book.editorTip()
+        // Validate the exact target against a pulled update before replacing the canvas.
+        const update = typeof requested === 'string' ? book.editorUpdate() : undefined
+        const nav = await book.navigation(update ?? parent)
         const order = nav.pages
-        const next = requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
+        const next = typeof requested === 'string' ? order.indexOf(requested)
+            : requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
         const page = order[next]
-        if (!page) throw Error()
+        if (!page) throw Error('Page link unavailable')
+        if (update) await book.adoptEditor(parent, update)
         const journal = await book.editorPage(page, version ?? history?.versions[0])
         const { source, revision } = journal
         const paper = source && source.fileIndex !== null
@@ -334,6 +398,7 @@
         const owner = library
         const view: NotebookPage = {
             preview: !!history, paper,
+            camera: history ? undefined : nav.camera(page),
             templates: journal.template && owner ? {
                 current: journal.template,
                 load: () => owner.templates(),
@@ -342,7 +407,7 @@
             current: access.current,
             ready: () => {
                 if (canvas !== view || !access.current()) return
-                if (!history && requested !== undefined) void nav.remember(page).catch(() => {})
+                if (!history && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
@@ -433,7 +498,7 @@
         | { request: string } | { original: Item } | { move: Item[]; parent: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
-    async function run(action: Action) {
+    async function run(action: Action, linkedPage?: string) {
         if (!access.current() || busy) return
         const reconnect = typeof action === 'object' && 'reconnect' in action
         if (excluded && action !== 'close' && action !== 'back') return
@@ -545,10 +610,12 @@
                 status = ''
                 return true
             } else if (typeof action === 'object') {
-                const opened = await library!.open(action.document, mode())
-                if (!current()) return opened.book.close()
-                session = opened
-                await readPage()
+                if (!session) {
+                    const opened = await library!.open(action.document, mode())
+                    if (!current()) return opened.book.close()
+                    session = opened
+                }
+                await readPage(linkedPage)
             } else if (action === 'add' || action === 'remove') {
                 const order = pages.slice()
                 const adding = action === 'add'
@@ -562,6 +629,7 @@
                 await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
             } else if (action === 'close') {
                 canvas = undefined
+                address(true)
                 pdf.close()
                 clearTimeout(timer)
                 if (library) {
@@ -619,9 +687,10 @@
                 list()
                 if (active?.availability) return void showSync(active)
                 if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
-                    return void showSync(action)
+                    return void showSync(action, linkedPage)
             }
             error = (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
+                : cause instanceof Error && cause.message === 'Page link unavailable' ? 'This page is no longer available.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
                 : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
@@ -664,6 +733,7 @@
             }
             if (action === 'import' && current()) list()
             if (library && !canvas) schedule(0)
+            address(action !== 'remove')
         }
     }
 
@@ -715,7 +785,7 @@
     </DropdownMenu.Root>
 {/snippet}
 
-<svelte:window ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
+<svelte:window onhashchange={() => pendingLink = true} ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={() => {
     if (document.hidden) return
     if (editor?.idleNotebook()) viewed()
@@ -739,7 +809,7 @@
 {/if}
 
 <dialog bind:this={syncDialog} class="wf-library wf-dialog wf-library-dialog text-sm" aria-labelledby="sync-title"
-    onclose={() => { subject = undefined; syncError = '' }}>
+    onclose={() => { if (!syncDialog?.open) { subject = undefined; syncError = '' } }}>
     {#if selected?.availability === 'tablet'}
         <img class="mx-auto mb-4 mt-1" width="184" height="78" src={syncPaused} alt="" />
     {/if}
@@ -780,7 +850,7 @@
         <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
         {#if !canvas && selected && !selected.availability}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                onclick={() => { syncDialog?.close(); void run(selected!) }}>Open</button>
+                onclick={() => { syncDialog?.close(); void run(selected!, syncPage) }}>Open</button>
         {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
                 onclick={() => void run({ request: selected!.document })}>{busy ? 'Requesting…' : 'Request sync'}</button>
@@ -916,12 +986,12 @@
                 {#if library && !settings}
                     {#if path.length}
                         <button class={path.length === 1 ? 'wf-library-tool' : 'wf-library-ancestor'} aria-label="Back to Library"
-                            disabled={busy} onclick={() => folder = ''}>
+                            disabled={busy} onclick={() => enter('')}>
                             {#if path.length === 1}<ArrowLeft size={18} aria-hidden="true" />{:else}Library{/if}
                         </button>
                         {#each path.slice(0, -1) as part}
                             <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
-                            <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = part.id}>{part.name}</button>
+                            <button class="wf-library-ancestor" disabled={busy} onclick={() => enter(part.id)}>{part.name}</button>
                         {/each}
                         {#if path.length > 1}<ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />{/if}
                     {:else}
@@ -994,6 +1064,7 @@
                 account = state
                 if ('book' in result) session = result
                 else {
+                    pendingLink = !settings && !!location.hash
                     library = result
                     list()
                     schedule(0)
@@ -1034,7 +1105,7 @@
                         <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={actions}
                             visit={item => {
-                                if (item.kind === 'folder') { folder = item.document; status = error = '' }
+                                if (item.kind === 'folder') enter(item.document)
                                 else if (item.availability) void showSync(item)
                                 else void run(item)
                             }}

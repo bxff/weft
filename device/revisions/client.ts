@@ -635,6 +635,8 @@ export class Library {
         return true
     }
 
+    get id() { return this.#current.key.library }
+
     get keyFile() {
         const { key, tip, proof } = this.#current
         return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
@@ -2743,11 +2745,22 @@ export class Notebook {
         const native = pages.includes(opened?.value) ? opened.value : fallback
         const hint = JSON.stringify([opened?.timestamp, opened?.value, meta?.lastOpened, last])
         const slot = this.prefix + 'cache/position'
-        const prior = await this.store.get(slot).catch(() => null)
+        const cameras = this.prefix + 'cache/cameras'
+        const [prior, data] = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
+        type Camera = { x: number; y: number; z: number }
+        const views: (Camera & { page: string })[] = JSON.parse(data && this.index.open_position('cameras', data) || '[]')
         const saved = prior && this.index.open_position(hint, prior)
         const index = pages.indexOf(saved && pages.includes(saved) ? saved : native)
         return {
             pages, names, title: String(meta?.visibleName ?? ''), index: Math.max(0, index),
+            // Views are local to this encrypted notebook. The page IDs stay inside the ciphertext.
+            camera: (page: string) => ({
+                initial: views.find(v => v.page === page),
+                save: async (camera: Camera) => {
+                    const recent = [{ page, ...camera }, ...views.filter(v => v.page !== page)].slice(0, 32)
+                    await this.store.set(cameras, this.index.seal_position('cameras', JSON.stringify(recent)))
+                },
+            }),
             // Only a successful, explicit page turn should replace the bookmark.
             // Never publish it or refresh it when adopting a tablet edit.
             remember: async (page: string) => {

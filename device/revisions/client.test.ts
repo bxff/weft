@@ -2662,6 +2662,11 @@ test('encrypted page names follow the page, independently of ink and native orde
         await peer.pull()
         const nav = await first.navigation(first.editorTip())
         await nav.remember(other)
+        const view = { x: 40, y: -15, z: 1.5 }
+        await nav.camera(page).save(view)
+        const [key] = (await disk.keys('')).filter(k => k.endsWith('/cache/cameras'))
+        expect(new TextDecoder().decode((await disk.get(key!))!)).not.toContain(page)
+        expect((await peer.navigation(peer.editorTip())).camera(page).initial).toBeUndefined()
         const [slot] = (await disk.keys('')).filter(k => k.endsWith('/cache/position'))
         expect(new TextDecoder().decode((await disk.get(slot!))!)).not.toContain(other)
         expect((await peer.navigation(peer.editorTip())).index).toBe(0)
@@ -2678,7 +2683,10 @@ test('encrypted page names follow the page, independently of ink and native orde
         first.close()
         const local = await open(disk)
         try {
-            expect(await local.navigation(local.editorTip())).toMatchObject({ names: { [page]: label }, index: 1 })
+            const reopened = await local.navigation(local.editorTip())
+            expect(reopened).toMatchObject({ names: { [page]: label }, index: 1 })
+            expect(reopened.camera(page).initial).toMatchObject(view)
+            expect(reopened.camera(other).initial).toBeUndefined()
             const written = await peer.saveText(peer.editorTip(), page, 'Ink')
             await peer.renamePage(written, other, 'Second')
             expect(await peer.syncEditor()).toEqual([])

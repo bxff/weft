@@ -471,8 +471,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     const stats = req.method === "GET" && path === "/api/admin/stats";
     const quota = req.method === "PUT" && path === "/api/admin/quota";
     const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
-    if (path === "/" || /^\/join\/?$/.test(path) || path.startsWith("/app/")) {
-      return new Response(null, { status: 302, headers: { location: "/library" } });
+    const folder = path === "/library" && url.searchParams.get("folder");
+    if (path === "/" || /^\/join\/?$/.test(path) || path.startsWith("/app/") || folder) {
+      const legacy = folder && /^[a-f0-9-]{36}$/i.test(folder) ? "#folder/" + folder
+        : /^\/app\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/?$/i.test(path) ? "#" + path.slice(1).replace(/\/$/, "") : "";
+      return new Response(null, { status: 302, headers: { location: "/library" + legacy, "referrer-policy": "no-referrer" } });
     }
     const access = req.method === "POST" && path === "/api/account/library";
     const issueDevice = req.method === "POST" && path === "/api/pair/encrypted";

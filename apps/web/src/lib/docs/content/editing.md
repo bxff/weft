@@ -3,7 +3,15 @@ title: Editing and sync
 description: Check a save, understand overlapping edits and restore a page.
 ---
 
-Open a notebook to draw, type or edit layers. Drop or paste a PNG or JPEG up to 20 MiB. In the page menu, **Add page** inserts a blank page after the current one. **Remove page** leaves at least one page in the notebook.
+Open a notebook to draw, type or edit layers. Drop or paste a PNG or JPEG up to 20 MiB.
+
+## Find a page
+
+Select the page number or name to jump to another page. Choose **Rename page** from its menu to give it a name in Weft. **Create new page** inserts a blank page after the current one.
+
+Bookmark the page to come back to it. You’ll need the same Weft account to open the link. This browser remembers your zoom and position on recent pages.
+
+In a notebook, open **Page templates** to choose a background from your tablet.
 
 ## Did my edit sync?
 

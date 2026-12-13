@@ -183,6 +183,7 @@ for (const after of [false, true]) {
                 await expect(page.getByRole('dialog').getByRole('alert')).toContainText('selection changed')
             }
             await other.reload()
+            if (after) await button(other, 'Back to Library').click()
             await expect(button(other, after ? 'Beta' : 'Alpha')).toBeVisible()
             await button(other, 'Archive').click()
             await expect(button(other, after ? 'Alpha' : 'Beta')).toBeVisible()

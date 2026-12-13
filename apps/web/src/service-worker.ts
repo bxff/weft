@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { base, build, files, version } from '$service-worker'
+import { legacyPlace } from './lib/library-link'
 
 const worker = self as unknown as ServiceWorkerGlobalScope
 const cachePrefix = `weft-shell:${worker.registration.scope}:`
@@ -222,6 +223,10 @@ worker.addEventListener('fetch', (event) => {
     const url = new URL(request.url)
     if (request.method !== 'GET' || url.origin !== worker.location.origin) return
 
+    if (request.mode === 'navigate' && (url.pathname.startsWith('/app/') || url.pathname === cleanShell)) {
+        const hash = legacyPlace(url)
+        if (hash) return event.respondWith(Response.redirect(new URL(cleanShell + hash, url)))
+    }
     if (request.mode === 'navigate' && (url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
         event.respondWith((async () => {
             try {

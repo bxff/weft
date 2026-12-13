@@ -16,9 +16,8 @@ test('a saved edit survives an offline reload and reaches another browser from t
     await context.setOffline(true)
     await addText(page, 'Written offline')
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    // A page link should reopen the same offline page directly.
     await page.reload()
-    await expect(button(page, 'Sort documents')).toBeVisible()
-    await openNotebook(page, 'Offline notebook')
     await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Written offline')
     await button(page, 'Close').click()
     await expect(button(page, 'Offline notebook')).toBeVisible()

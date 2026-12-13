@@ -116,7 +116,7 @@ const NO_VIDEO: string[] = []
 import { PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
-import { pageWidthCamera } from './page-camera'
+import { pageWidthCamera, restorePageCamera } from './page-camera'
 import { weftRendererOptions } from './renderer-options'
 import { useInteracting } from './use-interacting'
 import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
@@ -519,12 +519,15 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
         })
         let cancelled = false
+        let stopCamera: (() => void) | undefined
         let grow: ReturnType<typeof setInterval> | undefined
         void controller.start(editor).then(started => {
             if (!started || cancelled) return
             const geo = controller.getPageGeometry()
-            const limit = notebook.preview === 'fit' ? (editor.getViewportScreenBounds().h - 32) / geo.h : 0.6
-            editor.setCamera(pageWidthCamera(editor, geo, limit))
+            stopCamera = restorePageCamera(editor, notebook.camera, () => {
+                const limit = notebook.preview === 'fit' ? (editor.getViewportScreenBounds().h - 32) / geo.h : 0.6
+                return pageWidthCamera(editor, geo, limit)
+            })
             controller.initialCameraReady.set(true)
             editor.clearHistory()
             if (notebook.preview) {
@@ -544,6 +547,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         })
         return () => {
             cancelled = true
+            stopCamera?.()
             clearInterval(grow)
             onController(null)
             controllers.delete(editor)

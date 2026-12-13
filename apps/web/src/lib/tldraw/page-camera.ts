@@ -50,3 +50,47 @@ export function pageWidthCamera(editor: Editor, paper: { x: number; y: number; w
         z,
     }
 }
+
+export interface PageCamera {
+    initial: Camera | undefined
+    save(value: Camera): Promise<void>
+    flush?: () => void
+}
+
+// Follow the fitted width through resizes until the reader moves the camera.
+export function restorePageCamera(editor: Editor, view: PageCamera | undefined, fit: () => Camera) {
+    editor.setCamera(view?.initial ?? fit(), { immediate: true })
+    let manual = !!view?.initial
+    let fitting = false
+    const resize = () => {
+        if (manual) return
+        fitting = true
+        editor.setCamera(fit(), { immediate: true })
+        fitting = false
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const flush = () => {
+        if (!timer || !view) return
+        clearTimeout(timer)
+        timer = undefined
+        const { x, y, z } = editor.getCamera()
+        void view.save({ x, y, z }).catch(() => {})
+    }
+    const unwatch = editor.store.sideEffects.registerAfterChangeHandler('camera', (a, b) => {
+        if (fitting || a.x === b.x && a.y === b.y && a.z === b.z) return
+        manual = true
+        if (!view) return
+        clearTimeout(timer)
+        timer = setTimeout(flush, 250)
+    })
+    if (view) view.flush = flush
+    editor.on('resize', resize)
+    window.addEventListener('pagehide', flush)
+    return () => {
+        unwatch()
+        editor.off('resize', resize)
+        window.removeEventListener('pagehide', flush)
+        if (view) delete view.flush
+        flush()
+    }
+}

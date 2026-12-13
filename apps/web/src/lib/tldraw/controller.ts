@@ -142,6 +142,7 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
+    camera?: import('./page-camera').PageCamera | undefined
     templates?: {
         current: string
         load(): Promise<Uint8Array | undefined>

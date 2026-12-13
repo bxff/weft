@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { replaceState } from '$app/navigation'
+    import { legacyPlace, resumedPlace, signInPath } from '$lib/library-link'
     import { clerkEnabled, signIn } from '$lib/auth'
     import { watchAccess, type Access } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
@@ -12,9 +14,18 @@
     let reconnect = $state(false)
 
     onMount(registerNotebookWorker)
+    onMount(() => {
+        if (settings) return
+        const url = new URL(location.href)
+        const hash = url.hash === '#resume' ? resumedPlace() : legacyPlace(url)
+        if (hash !== undefined) queueMicrotask(() => replaceState('/library' + hash, {}))
+    })
     onMount(() => watchAccess(next => {
         if (!next && (!navigator.onLine || access?.localOnly)) reconnect = true
-        else if (!next && !clerkEnabled()) location.replace('/login')
+        else if (!next && !clerkEnabled()) {
+            const target = !access && !settings && signInPath()
+            location.replace(target && target.includes('#') ? '/login?next=' + encodeURIComponent(target) : '/login')
+        }
         access = next
         ready = true
     }, { library: true }))
@@ -31,7 +42,7 @@
                 <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
             {:else if ready && clerkEnabled()}
                 <h1 class="wf-page-title mt-6 mb-4">Sign in to see your notebooks</h1>
-                <button class="wf-link" onclick={() => void signIn(settings ? '/settings' : '/library')}>Sign in</button>
+                <button class="wf-link" onclick={() => void signIn(settings ? '/settings' : signInPath())}>Sign in</button>
             {/if}
         </main>
     </div>

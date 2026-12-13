@@ -47,6 +47,10 @@ Send JSON with `Content-Type: application/json` and the same `x-api-key` header.
 - `POST /api/documents/new` accepts `{"kind":"notebook","name":"Field notes"}`. Use `"folder"` for a folder. Supply the same lowercase UUID as `id` on every attempt if your script retries.
 - `PATCH /api/documents/{id}` takes the item’s `listingRevision` and any of `name`, `pinned` or `parent`. Use a folder ID for `parent` or `""` for **My files**. On `409`, read the listing again before deciding whether to retry.
 
+## Name a page
+
+The notebook response includes an optional `name` on each page. Send `PATCH /api/documents/{id}/pages/{page}/name` with the notebook’s `revision` and the new `name`. Use 1 to 256 characters. If you get a `409`, fetch the notebook again before retrying.
+
 ## Edit page text
 
 Set `PAGE_ID` to a `doc.pages[].id` from the notebook response. Export the page URL for Python.

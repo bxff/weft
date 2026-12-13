@@ -73,6 +73,7 @@
     }
 
     export async function save() {
+        notebook.camera?.flush?.()
         controller?.completeNavigationGesture()
         controller?.blurForNavigation()
         await controller?.saveBeforeNavigation()
