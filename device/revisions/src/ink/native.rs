@@ -311,6 +311,41 @@ impl<'a> Item<'a> {
     }
 }
 
+/// A tablet can erase part of an incoming browser shape before the
+/// installation receipt was committed. Require an explicit erase of a
+/// newly delivered stroke and byte-identical records everywhere else.
+#[cfg(unix)]
+pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<()> {
+    let table = authors(target)?;
+    let slots = Slots::new(&table, &table)?;
+    let prior = Page::read(parent, &Slots::new(&authors(parent)?, &table)?)?;
+    let occupied = ranges(&prior.items)?;
+    let installed = Page::read(target, &slots)?;
+    installed.distinct(ranges(&installed.items)?)?;
+    let mut target = target.strip_prefix(HEADER)?;
+    let mut after = after.strip_prefix(HEADER)?;
+    let mut seen = false;
+    while !target.is_empty() {
+        let (original, current) = (target, after);
+        let (kind, _, body) = block(&mut target)?;
+        let (_, _, new) = block(&mut after)?;
+        if original[..original.len() - target.len()] == current[..current.len() - after.len()] {
+            continue;
+        }
+        require(kind == 5 && original[4..8] == current[4..8])?;
+        let header = original[4..8].try_into().ok()?;
+        let stroke = Item::read(header, body, &slots)?;
+        require(
+            matches!(stroke.value, Value::Line(..))
+                && stroke.links.id.0 != 0
+                && covering(&occupied, stroke.links.id).is_none()
+                && Item::read(header, new, &slots)? == stroke.erase(header),
+        )?;
+        seen = true;
+    }
+    require(seen && after.is_empty())
+}
+
 type Portable = (Uuid, u64);
 type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 

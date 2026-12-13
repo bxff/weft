@@ -654,6 +654,8 @@ impl Observation {
 }
 
 mod native;
+#[cfg(unix)]
+pub(crate) use native::erased_new;
 pub(crate) use native::{live_lines, merge as reconcile, Origin};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not

@@ -168,6 +168,33 @@ fn same_author_may_replay_but_cannot_reuse_a_clock() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn only_an_erase_of_new_ink_identifies_the_installed_page() {
+    let draw = |old, new| {
+        let mut w = page(2);
+        stroke(&mut w, (1, 14), END, 0, old);
+        if let Some(erased) = new {
+            stroke(&mut w, (2, 15), (1, 14), 1, erased);
+        }
+        w.data
+    };
+    let parent = draw(false, None);
+    let target = draw(false, Some(false));
+    let erased = draw(false, Some(true));
+    assert!(erased_new(&parent, &target, &erased).is_some());
+    assert!(erased_new(&parent, &target, &draw(true, Some(false))).is_none());
+    assert!(erased_new(&parent, &target, &draw(true, Some(true))).is_none());
+    assert!(erased_new(&parent, &target, &parent).is_none());
+    let mut dup = page(2);
+    stroke(&mut dup, (1, 14), END, 0, false);
+    stroke(&mut dup, (2, 15), (1, 14), 1, false);
+    stroke(&mut dup, (2, 15), (1, 14), 1, false);
+    let suffix = &dup.data[target.len()..];
+    assert!(erased_new(&parent, &dup.data, &[erased.as_slice(), suffix].concat()).is_none());
+    assert!(erased_new(&parent, &target, &erased[..erased.len() - 1]).is_none());
+}
+
 #[test]
 fn an_unmatched_erase_cannot_hide_a_new_or_restored_line() {
     let base = page(0).data;

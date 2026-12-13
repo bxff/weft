@@ -275,7 +275,7 @@ impl Notebook {
                 .map(|_| !changes.is_empty());
         }
         let check = || self.check(store, &changes, &delivery, &pages);
-        if resume && delivery.keys.len() == 1 {
+        if resume {
             if let [change] = changes.as_slice() {
                 if matches!(change.target_file, Target::Ink(_)) && change.installed().is_err() {
                     if local.stock.is_some() {
@@ -506,8 +506,7 @@ impl Notebook {
     }
 
     // A pen save can land between installing a page and committing its
-    // receipt. Keep the newer file. Capture it against the version that
-    // contains the longest verified prefix of the new strokes.
+    // receipt. Keep the newer file and identify which page the pen changed.
     async fn resume_pen(
         &self,
         store: &Store,
