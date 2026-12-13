@@ -137,6 +137,7 @@ import { libraryCacheScope } from '../library-cache'
 import { idb } from '../idb'
 import { openSource, SMALL_MAX, type SourceHandle } from '../sourceFile'
 import type { PdfPreview } from '../pdf-preview'
+import { paintPage } from '../pdf-render'
 import type { PageTemplateSource } from '../page-template'
 import { HistoryPanel } from './HistoryPanel'
 import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
@@ -437,6 +438,7 @@ function PageChrome({
     meta,
     docId,
     onPdfSize,
+    notebook,
     firstPreview,
     pdfPreview,
     loadTemplate,
@@ -446,6 +448,7 @@ function PageChrome({
     meta: PageMeta
     docId: string
     onPdfSize?: (w: number, h: number) => void
+    notebook?: NotebookPage
     firstPreview?: PdfPreview | null
     pdfPreview?: Promise<PdfPreview | null>
     loadTemplate: PageTemplateSource
@@ -457,7 +460,7 @@ function PageChrome({
     const [pdfImage, setPdfImage] = useState<{ source: typeof pdfSource; data: string } | null>(null)
     const initialPdf = firstPreview?.docId === docId && firstPreview.index === pdfIndex && firstPreview.isCurrent()
         ? firstPreview.data : null
-    const visiblePdf = pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
+    const visiblePdf = notebook ? notebook.paper?.data : pdfImage?.source === pdfSource ? pdfImage.data : initialPdf
     // A tablet-only source has no usable PDF body on the relay yet.
     const [coldSource, setColdSource] = useState<typeof pdfSource | null>(null)
     const [loadedPdf, setLoadedPdf] = useState<typeof pdfSource | null>(null)
@@ -500,7 +503,7 @@ function PageChrome({
         // was never opened has no conversion yet -> pdf.js throws -> no
         // underlay until the device generates it.
         const { docId, index: pdfIndex } = pdfSource
-        if (pdfIndex === null) return
+        if (notebook || pdfIndex === null) return
         let cancelled = false
         const lifetime = new AbortController()
         setPdfImage(null)
@@ -661,24 +664,8 @@ function PageChrome({
                 if (!active()) return
                 const vp1 = page.getViewport({ scale: 1 })
                 onPdfSize?.(vp1.width, vp1.height)
-                const viewport = page.getViewport({ scale: 2 })
-                const canvas = document.createElement('canvas')
-                canvas.width = viewport.width
-                canvas.height = viewport.height
-                const paint = page.render({
-                    canvasContext: canvas.getContext('2d')!,
-                    viewport,
-                    canvas,
-                } as never)
-                const cancelPaint = () => paint.cancel()
-                lifetime.signal.addEventListener('abort', cancelPaint, { once: true })
-                try {
-                    await (rangeFailure ? Promise.race([paint.promise, rangeFailure]) : paint.promise)
-                } finally {
-                    lifetime.signal.removeEventListener('abort', cancelPaint)
-                }
+                const { data } = await paintPage(page, lifetime.signal, rangeFailure)
                 if (!active()) return
-                const data = canvas.toDataURL('image/jpeg', 0.85)
                 waitingFor = undefined
                 setColdSource(null)
                 setPdfImage({ source: pdfSource, data })
@@ -733,7 +720,7 @@ function PageChrome({
             lifetime.abort()
             clearTimeout(retry)
         }
-    }, [pdfSource, onPdfSize, pdfPreview])
+    }, [pdfSource, onPdfSize, pdfPreview, notebook])
 
     const pdfNotice = pdfIndex === null ? null
         : coldSource === pdfSource ? 'Open this document on your connected tablet. The PDF will appear here when its source finishes syncing.'
@@ -1330,10 +1317,10 @@ export function TldrawApp({ docId, pageId, notebook, replica, requireFreshBootst
     }, [controller])
     const underlay = useMemo(() => canvasPage?.controller === controller
         ? {
-            geo: canvasPage.geo, meta: canvasPage.meta, docId, onPdfSize, firstPreview: canvasPage.firstPreview,
+            geo: canvasPage.geo, meta: canvasPage.meta, docId, notebook, onPdfSize, firstPreview: canvasPage.firstPreview,
             pdfPreview, loadTemplate, templatePreview: pdfSourcePageIndex(canvasPage.meta) === null ? previewName : null,
         }
-        : null, [canvasPage, controller, docId, onPdfSize, pdfPreview, loadTemplate, previewName])
+        : null, [canvasPage, controller, docId, notebook, onPdfSize, pdfPreview, loadTemplate, previewName])
 
     const syncNeedsAttention = !!conflictDraft || labelDrafts !== 'none'
     const cloudSynced = status === 'synced' && !syncNeedsAttention

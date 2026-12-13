@@ -169,7 +169,10 @@ export type NotebookReplica = {
 
 export interface NotebookPage {
     preview?: boolean
-    journal: import('@weft/sync-engine').PageJournal
+    paper?: import('../pdf-render').PaperImage | undefined
+    journal: import('@weft/sync-engine').PageJournal & {
+        source?: import('../../../../../device/revisions/client').PageSource | undefined
+    }
     current(): boolean
     asset(name: string): Promise<Uint8Array | undefined>
     status(message: string): void
@@ -530,6 +533,11 @@ export class StudioController {
         this.editor = editor
         if (this.opts.notebook) {
             const { docId, pageId, clientId, notebook } = this.opts
+            const { source } = notebook.journal
+            if (source) {
+                this.pageMeta = { ...source, template: null, pages: [{ id: pageId }] }
+                if (notebook.paper) this.pdfPtSize = { w: notebook.paper.w, h: notebook.paper.h }
+            }
             this.session = OfflineSession.fromJournal(docId, pageId, notebook.journal, {
                 clientId, onPatch: patch => this.onPatches([patch]),
             })

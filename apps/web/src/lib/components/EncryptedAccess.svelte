@@ -4,6 +4,7 @@
     import LibraryKeys from './LibraryKeys.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import Editor from '../Editor.svelte'
+    import { NotebookPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy } from 'svelte'
 
@@ -49,12 +50,14 @@
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
 
+    const pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
 
     onDestroy(() => {
         clearTimeout(timer)
         background?.stop.abort()
+        pdf.close()
         session?.book.close()
         library?.close()
     })
@@ -114,7 +117,8 @@
                 try {
                     const revision = await book.adoptEditor(parent, target)
                     if (!access.current() || canvas !== view) return
-                    if (!data || book.editorAuthor !== view.journal.authorUuid) await readPage()
+                    if (!data || book.editorAuthor !== view.journal.authorUuid ||
+                        JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
                     else {
                         displayed = revision
                         pages = order
@@ -127,6 +131,14 @@
                             await readPage()
                         }
                     }
+                } catch {
+                    // Once the writer has adopted a replacement, the old
+                    // sheet must never accept new strokes.
+                    if (canvas === view && book.editorTip() !== parent) {
+                        closeBook()
+                        error = 'Couldn’t open the updated page. Reopen the document to try again.'
+                    }
+                    throw Error()
                 } finally {
                     busy = false
                 }
@@ -138,6 +150,7 @@
     }
 
     function closeBook() {
+        pdf.close()
         session?.book.close()
         session = canvas = preview = undefined
         displayed = ''
@@ -152,13 +165,17 @@
         const page = order[next]
         if (!page) throw Error()
         const journal = await book.editorPage(page, version ?? history?.versions[0])
-        if (!access.current()) return
+        const { source, revision } = journal
+        const paper = source && source.fileIndex !== null
+            ? await pdf.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), access.signal)
+            : undefined
+        if (!access.current() || session?.book !== book) return pdf.close()
         preview = history
         displayed = journal.revision
         index = next
         pages = order
         const view: NotebookPage = {
-            preview: !!history,
+            preview: !!history, paper,
             current: access.current,
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
@@ -247,6 +264,7 @@
                 await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
             } else if (action === 'close') {
                 canvas = undefined
+                pdf.close()
                 clearTimeout(timer)
                 if (library) {
                     status = ''
@@ -280,8 +298,11 @@
                 await readPage(action === 'open' ? undefined : action)
             }
         } catch (cause) {
-            if (library && !canvas) closeBook()
+            if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
+            else if (library && !canvas) closeBook()
             error = saving ? 'Couldn’t save this page. Try again before leaving.'
+                : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
+                : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
                 : action instanceof File ? 'Couldn’t verify this key with the current account.'
                 : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
@@ -338,7 +359,9 @@
                     {/each}
                 </select>
                 {#if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
-                    {#if navigator.locks}
+                    {#if !preview.matchesPaper(canvas.journal.source)}
+                        <span class="text-xs">This version uses a different page background.</span>
+                    {:else if navigator.locks}
                         <button class="wf-path-button text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
                     {:else}
                         <span class="text-xs">This browser can only preview versions.</span>
@@ -353,8 +376,10 @@
                         void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
                     }}>
                     {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
-                    <option value="add">Add page</option>
-                    <option value="remove" disabled={pages.length === 1}>Remove page…</option>
+                    {#if !canvas.journal.source}
+                        <option value="add">Add page</option>
+                        <option value="remove" disabled={pages.length === 1}>Remove page…</option>
+                    {/if}
                 </select>
                 <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
                 <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
@@ -448,16 +473,12 @@
                     <div class="wf-library-grid wf-library-folders">
                         {#each visible as item (item.document)}
                             {@const folderItem = item.kind === 'folder'}
-                            {@const supported = folderItem || item.kind === 'notebook'}
-                            <button class="wf-library-folder" title={item.metadata.visibleName} disabled={busy || !supported}
+                            <button class="wf-library-folder" title={item.metadata.visibleName} disabled={busy}
                                 onclick={() => { if (folderItem) folder = item.document; else void run(item) }}>
                                 {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
-                                {:else if supported}<Notebook size={18} class="shrink-0" aria-hidden="true" />
+                                {:else if item.kind === 'notebook'}<Notebook size={18} class="shrink-0" aria-hidden="true" />
                                 {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
-                                <span>
-                                    <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
-                                    {#if !supported}<span class="text-xs font-normal text-gray-7">{item.kind.toUpperCase()} · Open on tablet</span>{/if}
-                                </span>
+                                <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
                             </button>
                         {/each}
                     </div>
