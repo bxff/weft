@@ -16,7 +16,7 @@ mod document_reload;
 mod page_catalogue;
 #[cfg(target_os = "linux")]
 mod qt_lock;
-pub(crate) use page_catalogue::{NotebookView, PageProjection};
+pub(crate) use page_catalogue::PageProjection;
 
 #[derive(Clone)]
 pub struct Store {

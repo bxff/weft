@@ -1,26 +1,11 @@
-use std::{
-    ffi::OsStr,
-    fs::File,
-    io::{self, Write},
-    path::Path,
-};
+use std::{ffi::OsStr, fs::File, io, path::Path};
 
-use crate::native_capture::{exchange_entries, regular_file, uuid};
+use super::{sha256_hex, sync_directory, Store};
+use crate::native_capture::regular_file;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use weft_revisions::catalogue::{notebook_pages, revise};
-
-use super::{sha256_hex, sync_directory, PageEntry, Store};
 
 const MAX_CATALOGUE: u64 = 32 << 20;
 const STAGED_PREFIX: &str = ".weft-catalogue-";
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NotebookView {
-    pub before: Vec<String>,
-    pub retired: Vec<String>,
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct PageProjection {
@@ -40,13 +25,6 @@ impl PageProjection {
     }
 }
 
-fn deferred() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::WouldBlock,
-        "native notebook catalogue changed or is unsupported",
-    )
-}
-
 fn read_leaf(root: &Path, leaf: &str) -> io::Result<(File, Vec<u8>)> {
     let dir = File::open(root)?;
     let file = regular_file(&dir, OsStr::new(leaf), MAX_CATALOGUE)?;
@@ -55,14 +33,6 @@ fn read_leaf(root: &Path, leaf: &str) -> io::Result<(File, Vec<u8>)> {
 }
 
 impl Store {
-    pub(crate) fn notebook_order(&self, doc: &str) -> Option<Vec<String>> {
-        if !uuid(doc) {
-            return None;
-        }
-        let (_, bytes) = read_leaf(&self.xochitl_dir, &format!("{doc}.content")).ok()?;
-        notebook_pages(&bytes).ok()
-    }
-
     /// The staging name holds the proposed bytes before the swap and the
     /// original catalogue afterward, even if the editor saves again.
     pub(crate) fn notebook_projection_installed(
@@ -87,145 +57,26 @@ impl Store {
             }
         }
     }
-
-    pub(crate) fn project_notebook_catalogue(
-        &self,
-        doc: &str,
-        view: &NotebookView,
-        pages: &[PageEntry],
-        actor: &str,
-        prepare: impl FnOnce(PageProjection) -> io::Result<()>,
-    ) -> io::Result<bool> {
-        if !uuid(doc) {
-            return Err(deferred());
-        }
-        #[cfg(target_os = "linux")]
-        let locks = (!self.stock_owns_index)
-            .then(|| super::qt_lock::NotebookLocks::acquire(doc))
-            .transpose()?;
-        let content = format!("{doc}.content");
-        let meta = format!("{doc}.metadata");
-        let (file, original) = read_leaf(&self.xochitl_dir, &content)?;
-        let (_, metadata) = read_leaf(&self.xochitl_dir, &meta)?;
-        let meta_value: Value = serde_json::from_slice(&metadata)?;
-        if meta_value["type"] != "DocumentType"
-            || meta_value["deleted"].as_bool() == Some(true)
-            || meta_value["parent"] == "trash"
-        {
-            return Err(deferred());
-        }
-        let next = revise(
-            serde_json::from_slice(&original)?,
-            &view.before,
-            &view.retired,
-            &pages
-                .iter()
-                .map(|p| (p.id.as_str(), p.template.as_deref()))
-                .collect::<Vec<_>>(),
-            actor,
-        )
-        .ok_or_else(deferred)?;
-        let bytes = serde_json::to_vec(&next)?;
-        self.record_document_reload(doc, true)?;
-        file.sync_all()?;
-        let mut staged = tempfile::Builder::new()
-            .prefix(STAGED_PREFIX)
-            .tempfile_in(&self.xochitl_dir)?;
-        staged.write_all(&bytes)?;
-        staged
-            .as_file()
-            .set_permissions(file.metadata()?.permissions())?;
-        staged.as_file().sync_all()?;
-        sync_directory(&self.xochitl_dir)?;
-        let name = staged
-            .path()
-            .file_name()
-            .and_then(OsStr::to_str)
-            .ok_or_else(deferred)?
-            .to_owned();
-        staged.disable_cleanup(true);
-        prepare(PageProjection {
-            before: view.before.clone(),
-            after: pages.iter().map(|page| page.id.clone()).collect(),
-            staged: name.clone(),
-            before_sha256: sha256_hex(&original),
-            after_sha256: sha256_hex(&bytes),
-        })?;
-        #[cfg(target_os = "linux")]
-        if let Some(locks) = &locks {
-            locks.verify()?;
-        }
-        if read_leaf(&self.xochitl_dir, &content)?.1 != original
-            || read_leaf(&self.xochitl_dir, &meta)?.1 != metadata
-        {
-            return Err(deferred());
-        }
-        let directory = File::open(&self.xochitl_dir)?;
-        exchange_entries(&directory, OsStr::new(&name), OsStr::new(&content))?;
-        // Keep the old catalogue until the relay acknowledges the swap.
-        Ok(sync_directory(&self.xochitl_dir).is_ok())
-    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn projection_requires_the_observed_catalogue_and_keeps_the_native_page() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path().to_owned());
-        let doc = "11111111-1111-4111-a111-111111111111";
-        let actor = "22222222-2222-4222-a222-222222222222";
-        let a = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
-        let b = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
-        let pages = [a, b].map(|id| PageEntry {
-            id: id.into(),
-            template: None,
-            file_index: None,
-            native_index: None,
-            last_modified: None,
-        });
-        assert!(store.create_notebook(doc, "Notes", "", 123, &pages));
-        let native = store.page_path(doc, a);
-        std::fs::write(&native, b"native page").unwrap();
-        let content = format!("{doc}.content");
-        let original = read_leaf(dir.path(), &content).unwrap().1;
-        let view = NotebookView {
-            before: vec![a.into(), b.into()],
-            retired: vec![],
-        };
-        let reordered = [pages[1].clone(), pages[0].clone()];
-        assert!(store
-            .project_notebook_catalogue(doc, &view, &reordered, actor, |_| {
-                Err(io::Error::other("could not record projection"))
-            })
-            .is_err());
-        assert_eq!(read_leaf(dir.path(), &content).unwrap().1, original);
-        let mut receipt = None;
-        assert!(!store
-            .project_notebook_catalogue(doc, &view, &reordered, actor, |projection| {
-                assert_eq!(
-                    store.notebook_projection_installed(&projection),
-                    Some(false)
-                );
-                receipt = Some(projection);
-                super::super::fail_directory_sync_once(dir.path());
-                Ok(())
-            })
-            .unwrap());
-        let receipt = receipt.unwrap();
-        super::super::fail_directory_sync_once(dir.path());
-        assert_eq!(store.notebook_projection_installed(&receipt), None);
-        assert_eq!(store.notebook_projection_installed(&receipt), Some(true));
-        assert_eq!(store.notebook_order(doc).unwrap(), [b, a]);
-        assert_eq!(store.list_documents()[0].cover_page.as_deref(), Some(a));
-        assert!(store
-            .project_notebook_catalogue(doc, &view, &pages, actor, |_| unreachable!())
-            .is_err());
-        std::fs::write(dir.path().join(&content), original).unwrap();
-        assert_eq!(store.notebook_projection_installed(&receipt), Some(true));
-        store.remove_notebook_projection(&receipt);
-        assert_eq!(std::fs::read(native).unwrap(), b"native page");
-    }
+#[test]
+fn an_old_receipt_requires_a_durable_catalogue_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_owned());
+    let receipt = PageProjection {
+        before: vec![],
+        after: vec![],
+        staged: ".weft-catalogue-a".into(),
+        before_sha256: sha256_hex(b"original"),
+        after_sha256: sha256_hex(b"proposed"),
+    };
+    let staged = dir.path().join(&receipt.staged);
+    std::fs::write(&staged, b"proposed").unwrap();
+    assert_eq!(store.notebook_projection_installed(&receipt), Some(false));
+    std::fs::write(&staged, b"original").unwrap();
+    super::fail_directory_sync_once(dir.path());
+    assert_eq!(store.notebook_projection_installed(&receipt), None);
+    assert_eq!(store.notebook_projection_installed(&receipt), Some(true));
+    store.remove_notebook_projection(&receipt);
+    assert!(!staged.exists());
 }
