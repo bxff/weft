@@ -102,6 +102,15 @@ fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
             assert!(!restarted.contains(receipt));
             assert_eq!(restarted.frontier(), std::slice::from_ref(&b));
         }
+        let before = restarted.frontier();
+        restarted.stage_receipt(branch, parent, id, bytes).unwrap();
+        assert_eq!(restarted.frontier(), before);
+        assert!(!restarted.is_confirmed(id));
+        assert!(restarted.ingest(branch, parent, id, bytes).is_err());
+        assert!(history().finish_receipt(true).is_err());
+        restarted.finish_receipt(false).unwrap();
+        assert!(restarted.finish_receipt(true).is_err());
+        assert_eq!(restarted.contains(id), id == &a);
         restarted.receive(branch, parent, id, bytes).unwrap();
     }
     assert_eq!(restarted.frontier(), [restored.clone(), next.clone()]);

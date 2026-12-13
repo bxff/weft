@@ -506,6 +506,7 @@ struct File {
     appended: bool,
 }
 type Files = BTreeMap<String, File>;
+type Incoming = Option<(Header, Files)>;
 
 struct Entry {
     parent: Option<usize>,
@@ -540,6 +541,7 @@ pub struct History {
     parts: BTreeMap<String, String>,
     // Last confirmed physical packet per branch. Local edits can be ahead.
     confirmed: BTreeMap<String, usize>,
+    receipt: Option<(String, Incoming)>,
     // Page groups restored by a save, including restores published via a merge.
     restored: BTreeMap<String, BTreeSet<String>>,
     live: String,
@@ -645,7 +647,10 @@ impl History {
         sealed: &[u8],
         route: Option<(&str, &str)>,
         receipt: bool,
-    ) -> Result<Option<(Header, Files)>, &'static str> {
+    ) -> Result<Incoming, &'static str> {
+        if self.receipt.is_some() {
+            return Err(STALE);
+        }
         let packet = decode(&self.vault, id, sealed)?;
         if route.is_some_and(|(b, p)| packet.header.branch != b || packet.header.parent != p) {
             return Err(INVALID);
@@ -700,12 +705,21 @@ impl History {
         Ok(())
     }
 
+    fn apply_receipt(&mut self, id: &str, incoming: Incoming) {
+        if let Some((header, files)) = incoming {
+            self.install(id, header, files);
+        }
+        self.confirm(id);
+    }
+
     fn confirm(&mut self, id: &str) {
         let (slot, _, entry) = self.entries.get_full(id).unwrap();
         self.confirmed.insert(entry.header.branch.clone(), slot);
     }
 
     fn install(&mut self, id: &str, header: Header, files: Files) {
+        // An unpublished import can install a part without going through incoming.
+        self.receipt = None;
         if header.action == Action::Rotate {
             self.rotations.push(self.entries.len());
         }
@@ -1514,6 +1528,7 @@ impl History {
             heads: BTreeMap::new(),
             parts: BTreeMap::new(),
             confirmed: BTreeMap::new(),
+            receipt: None,
             restored: BTreeMap::new(),
             live: String::new(),
         }
@@ -2200,10 +2215,30 @@ impl History {
         id: &str,
         sealed: &[u8],
     ) -> Result<(), &'static str> {
-        if let Some((header, files)) = self.incoming(id, sealed, Some((branch, parent)), true)? {
-            self.install(id, header, files);
+        let incoming = self.incoming(id, sealed, Some((branch, parent)), true)?;
+        self.apply_receipt(id, incoming);
+        Ok(())
+    }
+
+    // An IndexedDB transaction may abort after validation. Don't advance
+    // the in-memory frontier or expose a new head until it commits.
+    pub fn stage_receipt(
+        &mut self,
+        branch: &str,
+        parent: &str,
+        id: &str,
+        sealed: &[u8],
+    ) -> Result<(), &'static str> {
+        let incoming = self.incoming(id, sealed, Some((branch, parent)), true)?;
+        self.receipt = Some((id.to_owned(), incoming));
+        Ok(())
+    }
+
+    pub fn finish_receipt(&mut self, commit: bool) -> Result<(), &'static str> {
+        let (id, incoming) = self.receipt.take().ok_or(STALE)?;
+        if commit {
+            self.apply_receipt(&id, incoming);
         }
-        self.confirm(id);
         Ok(())
     }
 

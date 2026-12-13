@@ -2314,7 +2314,7 @@ export class Notebook {
                 await this.write(async () => {
                     // A local canvas retry can install this exact receipt while the request is in flight.
                     if (this.count !== expected) return
-                    this.index.receive(branch, parent, id, sealed)
+                    this.index.stage_receipt(branch, parent, id, sealed)
                     this.installing = true
                     const cursor = encode({ count: this.count + 1, last: id })
                     try {
@@ -2330,8 +2330,16 @@ export class Notebook {
                             if (saved.id !== id || saved.branch !== branch || saved.parent !== parent ||
                                 Vault.id(await this.required(id)) !== id) throw Error('Conflicting local history')
                         } else if (outcome !== 'committed') throw Error('Cannot persist notebook history')
+                        this.checkOpen()
+                        this.history.finish_receipt(true)
                     } catch (error) {
-                        this.close()
+                        // Keep the canvas retryable only after an atomic local quota abort
+                        // at the same cursor. Ambiguous writes and divergent receipts close it.
+                        const aborted = this.store instanceof IdbStorage && this.cursor &&
+                            error instanceof DOMException && error.name === 'QuotaExceededError' &&
+                            sameBytes(this.cursor, await this.store.get(this.prefix + 'cursor').catch(() => null))
+                        if (aborted && !this.closed && !this.signal?.aborted) this.history.finish_receipt(false)
+                        else this.close()
                         throw error
                     } finally {
                         this.installing = false

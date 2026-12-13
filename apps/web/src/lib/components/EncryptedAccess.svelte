@@ -163,6 +163,7 @@
     let status = $state('')
     let notice = $state('')
     let pendingText = $state(false)
+    let typing = $state(false)
 
     const pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
@@ -418,6 +419,7 @@
                     status = message
                 } else notice = message
             },
+            editingText: active => { if (canvas === view) typing = active },
             pendingText: pending => { if (canvas === view) pendingText = pending },
             journal: {
                 ...journal,
@@ -434,7 +436,7 @@
             },
         }
         notice = ''
-        pendingText = false
+        pendingText = typing = false
         canvas = view
         schedule(650)
     }
@@ -927,10 +929,11 @@
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
                     {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
+                        : typing ? 'Finish editing to save text.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
                         : notice || (access.localOnly && status !== 'Saved in this browser.' ? 'Editing offline.'
                             : active?.availability && status === 'Synced with Weft.' ? '' : status)}
-                    {#if active?.availability && !pendingText && !error && !notice}
+                    {#if active?.availability && !typing && !pendingText && !error && !notice}
                         <span class="sm:hidden bg-gray-0">{syncLabel(active)}</span>
                     {/if}
                 </span>

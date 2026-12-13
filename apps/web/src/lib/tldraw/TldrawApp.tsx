@@ -492,6 +492,9 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         },
     }), [notebook])
     const pageBlocked = !canvasPage || failed
+    // Native text remains in the editor until onEditEnd commits the paragraph.
+    const typing = useValue('editing device text', () => editor?.getEditingShapeId() === 'shape:device-text', [editor])
+    useEffect(() => notebook.editingText?.(typing), [notebook, typing])
 
     async function copyConflictDraft() {
         if (!conflictDraft || !navigator.clipboard) return

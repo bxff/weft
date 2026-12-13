@@ -244,6 +244,40 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await other.close()
 })
 
+test('retries text after a background sync runs out of browser storage', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Journal')
+    await openNotebook(page, 'Journal')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await page.getByTestId('tools.device-text').click()
+    const text = '[data-shape-type=device-text] .ProseMirror'
+    await expect(page.locator(text)).toBeFocused()
+    await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put
+        IDBObjectStore.prototype.put = function (value, key) {
+            if (typeof key === 'string' && key.includes('/api/encrypted/') && !document.body.dataset.retry) {
+                if (key.includes('/entry/')) document.body.dataset.aborted = 'yes'
+                if (key.includes('/entry/') || key.endsWith('/editor')) throw new DOMException('Full', 'QuotaExceededError')
+            }
+            return put.call(this, value, key)
+        }
+    })
+    await page.keyboard.type('Keep me')
+    await expect(page.getByText('Finish editing to save text.')).toBeVisible()
+    await expect(page.locator('body')).toHaveAttribute('data-aborted', 'yes')
+    await page.keyboard.press('Escape')
+    await expect(page.getByText('Couldn’t save text.')).toBeVisible()
+    await button(page, 'Close').click()
+    await expect(page.getByRole('alert')).toContainText('save')
+    await page.evaluate(() => document.body.dataset.retry = 'yes')
+    await button(page, 'Close').click()
+    await expect(button(page, 'Journal')).toBeEnabled()
+    await page.reload()
+    await openNotebook(page, 'Journal')
+    await page.getByTestId('tools.device-text').click()
+    await expect(page.locator(text)).toHaveText('Keep me')
+})
+
 test('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
     let book = '', held = '', requested = 0, uploaded = false, renewed = false, opened = false
     await page.route('**/api/encrypted/**', async route => {
@@ -281,6 +315,7 @@ test('a notebook held while editing sends its pending changes when the tablet re
     await expect(page.getByText('Saved in this browser.')).toBeVisible()
     await expect.poll(async () => { await poll(); return renewed }).toBe(true)
     await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await page.unrouteAll({ behavior: 'wait' })
 })
 
 test('folder and page links stay local and Back saves the page', async ({ page }) => {

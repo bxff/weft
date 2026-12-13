@@ -160,6 +160,7 @@ export interface NotebookPage {
     status(message: string): void
     ready?(): void
     pendingText?(pending: boolean): void
+    editingText?(active: boolean): void
 }
 
 export interface ControllerOptions {
