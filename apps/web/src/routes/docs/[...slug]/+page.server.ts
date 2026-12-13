@@ -3,6 +3,7 @@ import { error } from '@sveltejs/kit'
 import type { PageServerLoad, EntryGenerator } from './$types'
 
 // Prerendered at build (Shiki runs build-time only; nothing ships to client).
+export const ssr = true
 export const prerender = true
 
 export const entries: EntryGenerator = () => [

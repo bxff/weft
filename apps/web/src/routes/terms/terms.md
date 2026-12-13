@@ -3,7 +3,7 @@ title: Hosted Terms
 description: Terms for using Weft’s hosted editor and notebook sync service.
 ---
 
-Version: 7 December 2026.
+Version of 13 December 2026.
 
 ## What these terms cover
 
@@ -19,7 +19,9 @@ Hosted Weft is for personal notebooks. Do not use it to store clinical records o
 
 ## Keeping a copy and leaving
 
-Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Before closing your account, choose **Export** in [Settings](/settings). **Delete account** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. If the button is unavailable, you can request deletion by email. The [Privacy Notice](/privacy) has contact details and explains how long backup copies can remain.
+Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Your devices encrypt your notes before upload. Keep your recovery key private and separate from your backup. I can’t replace it or decrypt your notes for you.
+
+Before closing your account, check your backup. If **Export** is available in [Access](/settings/keys), you can [download and verify your encrypted history](/docs/editing#download-your-notes). **Delete account** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. If the button is unavailable, you can request deletion by email. The [Privacy Notice](/privacy) has contact details and explains what may remain in backups.
 
 I may pause access to address abuse, a security issue, or legal obligations. I may change or shut down the hosted service. Where reasonably possible, I’ll give affected users advance notice and a chance to export before a planned shutdown. Nothing in these terms limits rights or remedies you have under mandatory law.
 

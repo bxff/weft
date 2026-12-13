@@ -35,9 +35,9 @@
             <div>
                 <p class="my-4 first:mt-0 last:mb-0" style="color: var(--gray-e)">
                     weft syncs reMarkable notebooks with a browser editor using the tablet&rsquo;s
-                    native notebook files. Handwriting, typed text, images and PDF annotations sync
-                    both ways. If you add strokes on both sides, weft merges them. You can restore
-                    an earlier version of a page.
+                    native notebook files. Your browser and tablet merge edits and encrypt them
+                    before upload. Keep your recovery key to reopen your notes and restore earlier
+                    versions of a page.
                 </p>
 
                 <!-- Primary action: sign in (hosted). -->
@@ -68,10 +68,10 @@
                 {/if}
 
                 <p class="my-4">
-                    <a href="/install" class="wf-link">Setup</a>: Paper Pro is supported; reMarkable 1 and 2
-                    are experimental. Back up your notes first: turning on Developer Mode factory-resets
-                    the Paper Pro. weft replaces reMarkable Cloud sync while installed, so new edits
-                    won&rsquo;t appear in reMarkable&rsquo;s apps.
+                    <a href="/install" class="wf-link">Set up a Paper Pro</a> or try experimental support for reMarkable 1 and 2.
+                    Back up your notes first. Enabling Developer Mode erases the Paper Pro. The standard setup pauses reMarkable Cloud sync. Optional
+                    <a class="wf-link" href="/docs/paired-sync">paired sync</a> gives reMarkable&rsquo;s
+                    service a separate readable copy on Paper Pro.
                 </p>
 
                 <p class="my-4">
@@ -93,7 +93,7 @@
                             <h3>Weft+</h3>
                             <p class="price">US$3.99 <span>/ month</span></p>
                             <p class="plan-note">or US$39.99 per year</p>
-                            <p>More storage and access to older notebooks in the browser while your tablet is offline.</p>
+                            <p>Planned for larger libraries.</p>
                         </article>
                         <article class="plan organizations">
                             <h3>Organizations</h3>

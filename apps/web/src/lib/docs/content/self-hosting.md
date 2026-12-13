@@ -71,6 +71,12 @@ bun apps/cli/src/cli.ts doctor
 
 Keep the tablet online until `doctor` reports that offline history is ready. Open a synced notebook in a second browser with **Open with key** and check a page. To update the companion, rebuild it and rerun `setup` without `--profile` to keep its keys and history.
 
+## Reconnect a tablet
+
+If tablet access expires, open **My files → Manage keys → Reconnect tablet**. Choose the profile you saved for that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
+
+**Add tablet** starts a new device history. Use it for a different tablet.
+
 ## Update or back up Weft
 
 The `cloud-data` volume holds the relay database. Back up the server and keep your library keys separately. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
@@ -87,7 +93,7 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
-Finish syncing each device. In **My files**, choose **Manage keys → Change recovery key**. Save the new file and select it when Weft asks. Keep both keys until Weft confirms the change.
+Finish syncing each device and keep each tablet’s original profile. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **My files**, choose **Manage keys → Change recovery key**. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
 Use the new key in each browser. For each tablet, choose **Manage keys → Update tablet profile**, select its original profile and save the updated copy. Install it on the same tablet.
 
@@ -96,4 +102,4 @@ bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-aut
 bun apps/cli/src/cli.ts doctor
 ```
 
-Keep the tablet online until offline history is ready. The new key opens earlier versions too. The old key can still open earlier copies. If you lose a device, revoke its access in **Access**.
+Keep the tablet online until offline history is ready. The new key opens earlier versions too. The old key can still open earlier copies. If you lose a device, revoke its token in [Access](/settings/keys).

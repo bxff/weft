@@ -81,7 +81,7 @@ Check `/api/health` and open a notebook in a fresh browser using its recovery ke
 
 ### Account exports
 
-For Clerk accounts, set `WEFT_ACCOUNT_EXPORT=1` in the relay environment with the matching browser origin and Clerk issuer from [the setup guide](/docs/self-hosting#separate-accounts-with-clerk). The download contains that account’s encrypted revision history. If `complete.json` is missing, download it again. Use each library’s recovery key to [open an export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline). Keep taking server backups for full deployment recovery.
+For Clerk accounts, set `WEFT_ACCOUNT_EXPORT=1` in the relay environment with the matching browser origin and Clerk issuer from [the setup guide](/docs/self-hosting#separate-accounts-with-clerk). The download contains that account’s encrypted revision history. Download the archive from [Access](/settings/keys). If `complete.json` is missing, download it again. Use each library’s recovery key to [open an export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline). Keep taking server backups for full deployment recovery.
 
 ## Monitor the relay and storage
 

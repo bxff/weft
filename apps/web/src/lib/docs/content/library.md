@@ -1,46 +1,35 @@
 ---
 title: Library and PDFs
-description: Organize notebooks, import PDFs, and carry handwritten notes between PDF drafts.
+description: Organize notebooks, import pages and move notes onto a revised PDF.
 ---
 
 ## Move items
 
-Drag a notebook onto a folder to move it. For several items, choose **Select items**, select the notebooks or folders, then choose **Move**. Open the destination and choose **Move here**. A moved folder keeps its contents.
+Open the menu beside a notebook or folder in [My files](/library). Choose **Move**, open the destination and select **Move here**. A folder moves with its contents. The same menu lets you rename, pin or unpin an item.
 
-If the tablet sends an unreadable folder list or a folder loop, Weft keeps the last synced list and retries when the tablet can send a complete one.
+A move can sync alongside a rename. If two devices move the same item to different folders, the first move the library accepts stays visible. Check the destination before trying again.
 
 ## Import a file
 
-Drop a PDF into a folder in [your library](/library) or choose **Import files**. A single reMarkable v6 `.rm` page with no linked images can also be imported as a notebook.
+Open the destination folder and choose **Import PDF or .rm** while online.
 
-## Carry handwritten notes into a revised PDF
+- **PDF** — up to 128 MiB and 650 pages, without a password.
+- **Native page** — one standalone reMarkable v6 `.rm` file up to 32 MiB, with no linked images.
 
-1. Drop the new PDF onto the annotated original, or choose **Revise…** on the original.
-2. Weft matches identical pages that appear once in each PDF. For a changed or repeated page, use **Review** to pick a destination for its notes or skip it.
-3. Choose **Save new draft**. Your original stays in the library, and copied strokes remain editable at their original positions.
+If an import pauses, keep the tab unlocked, reconnect and choose **Retry import**.
 
-Sync the original pages first. Each PDF can be up to 650 pages and 32 MiB. Sending the draft to the tablet requires a companion with PDF import support.
+## Download the original PDF
 
-## Storage limits
+Choose **Download original PDF** from the PDF’s menu to get the file without your Weft annotations.
 
-| What uses space | Default per account |
-| --- | --- |
-| Notes, ink, images, and edit history | 1 GiB |
-| Source PDFs and PDF previews of EPUBs | 3 GiB |
+If the PDF background is missing, open the document on your tablet and let it sync before reopening it in the browser.
 
-Relay operators can change these limits. Check your allowance in [Settings → Storage & sync](/settings).
+## Revise a PDF
 
-- **PDF allowance full.** A tablet upload can replace server copies of older tablet PDF backgrounds, starting with the least recently opened. Originals stay on the tablet. Handwriting, history, and PDFs imported in the browser stay on the relay. If there’s still too little space, the relay declines the upload and keeps the existing files.
-- **Notes allowance full.** New edits that need more space may wait to upload.
+Use **Revise PDF** when a new draft changes the page order or adds pages. Weft keeps the original and its history.
 
-## The 50-day Free window
+1. Finish syncing your notes. Open the original PDF’s menu in **My files** and choose **Revise PDF**.
+2. Choose the new file. For each page with notes, check the suggested match or choose a destination. Choose **Skip** to leave those notes on the original.
+3. Choose **Save new PDF**. Your handwriting, text and images stay at the same positions on the pages you picked.
 
-Recent notebooks and PDFs sync after pairing, up to the allowance shown in [Storage & sync](/settings). You can edit those files with the tablet asleep.
-
-- Opening a document online restarts its 50 days after it syncs. For documents already hosted when you join the trial, the first such sync starts the clock.
-- After 50 days, Weft can drop its copy only if the tablet has all pages and attachments, no edits are pending, and a separate backup matches the editable history. If the relay can’t safely make room, the upload pauses.
-- **On tablet** means you need the connected tablet to reopen that document. Open it on the tablet or select it in the library to bring it back. Hosted exports skip tablet-only files. [USB backup guide](/install#backup)
-
-## Missing PDF background
-
-If you can see your handwriting on a blank page, open the document on the connected tablet. In [Storage & sync](/settings), make sure the document and its folder are included, then choose **Check again** after the tablet has had time to upload the PDF.
+Weft compares page previews for short documents. Larger files and repeated pages need manual placement. Each destination can take notes from one original page.

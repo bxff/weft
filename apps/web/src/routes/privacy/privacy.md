@@ -3,7 +3,7 @@ title: Privacy Notice
 description: How hosted Weft handles sign-in, synced notebooks, and privacy requests.
 ---
 
-Last revised 7 December 2026.
+Last revised 13 December 2026.
 
 ## Who runs Weft and what this notice covers
 
@@ -17,27 +17,29 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Account and sign-in information.** Clerk handles sign-in, including Google sign-in. The relay uses your Clerk account ID to associate your synced notebooks with your account. When you’re signed in, Weft displays your primary email address, or your username or account ID if no primary email address is available.
 
-- **Your synced library.** Pairing your tablet with hosted Weft sends a copy of your synced notebooks and related library data to the relay. This can include titles and folders, handwriting and typed text, PDFs and images, and edit history. Weft also uses pairing and device identifiers to connect your tablet to the right account. The Weft software installed on your tablet reads local notebook files to send changes and updates those files when it applies changes from the relay.
+- **Your synced library.** Your browser and tablet encrypt notebook names, folders, handwriting, text, images, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer.
 
-- **Service and support information.** Running the service can involve processing network and request information, such as an IP address or request details. If you contact me, I receive your contact details and what you choose to send. If the relay receives a sync failure report, it can include an error message, app version, source, timestamp, and diagnostic details such as hashed notebook or page identifiers.
+- **Keys and local files.** Your browser reads your recovery key locally. The tablet profile contains a copy of the key and a device token. The relay receives the token during sync. It doesn’t receive the recovery key. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
+
+- **Service and support information.** Running the service can involve processing your IP address and request details. If you contact me, I receive your contact details and what you choose to send. Please keep recovery keys, tablet profiles and API keys private.
 
 ## How we use it
 
-We use account, device, and notebook information to provide the service you ask for: signing in, pairing a tablet, syncing notebooks, editing in the browser, and keeping revisions and backups. We use limited operational information to keep the service working and secure, respond to support and privacy requests, and comply with applicable legal obligations.
+We use account and device information to sign you in and pair your tablet. We store encrypted revisions to sync your devices and keep backups. We use limited operational information to keep the service working and secure, respond to support and privacy requests, and comply with applicable legal obligations.
 
 Where data protection law requires a lawful basis, I use account and sync information as necessary to provide the service you request under our agreement. Where appropriate, I rely on legitimate interests to manage beta access, keep the service secure and reliable, and respond to requests. I process information to comply with legal obligations when required. Weft does not use notebook contents for advertising or to train AI models.
 
-**Hosted sync is not end-to-end encrypted.** The relay can read the notebook data it needs to process. Do not use hosted Weft as your only copy of important material or to store clinical records or regulated third-party files.
+**The relay can’t decrypt your encrypted library.** When you use the hosted editor, you trust the code Weft sends to your browser to handle your key and notes locally. Keep an independent backup and store your recovery key separately. Weft can’t replace a lost key. Do not use hosted Weft to store clinical records or regulated third-party files.
 
 ## Information about other people
 
-A notebook you sync can contain information about someone else. Weft receives that information from the notebook, not from the person it’s about. I do not search notebooks to identify or contact the people mentioned in them. If you believe a notebook contains information about you, you can make a privacy request even if you don’t use Weft. Please describe the request without attaching a notebook or sensitive files.
+Your encrypted notebooks may contain information about someone else. I can’t search their contents for names. If you believe a notebook contains information about you, you can make a privacy request even if you don’t use Weft. Please describe the request without attaching a notebook or sensitive files.
 
 ## Providers and storage locations
 
 - **Netcup** hosts the notebook relay in Nürnberg, Germany.
 
-- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including synced notebook data. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the decryption key.
+- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including encrypted notebook revisions. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the key for those deletion records.
 
 - **Clerk** handles account authentication. If you sign in with Google, **Google** handles that part of sign-in.
 
@@ -47,25 +49,25 @@ Nürnberg is the location of the primary notebook relay. Service administration,
 
 ## Browser storage
 
-Weft and its sign-in provider use browser storage for session and service functions. Weft can also keep copies of notebook pages, thumbnails, and pending edits in your browser so it can reopen them and support offline use. Signing out does not necessarily clear those copies. You can clear Weft site data in your browser settings, but save or sync pending edits first.
+Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser may keep encrypted revisions and pending edits after you sign out. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
 
 ## How long information stays
 
-I keep synced notebook data and revisions while they are stored in your hosted library. Disconnecting a tablet does not start a deletion or retention timer. The beta does not automatically delete inactive accounts.
+Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts.
 
-For accounts using the [50-day sync window](/docs/library), Weft may move an inactive notebook out of the browser library’s active storage. An encrypted recovery copy lets Weft bring back the editable notebook and its history when your tablet reconnects.
+When you import a large file, the relay holds encrypted pieces until it receives the complete upload. Unfinished uploads expire after 15 minutes of inactivity.
 
-Weft keeps the last 24 successful hourly backups, so deleted notebooks normally leave those backups within about a day. A backup outage or a separate copy made before a server change can leave an older copy in storage longer. A request to delete hosted data is separate from deleting files from your tablet or clearing your browser.
+Deleting your account removes the hosted library. Copies may remain in backups until those backups rotate. Backups made before the switch to encrypted sync may contain readable notes. Deleting hosted data leaves files on your tablet and in your browser.
 
 Weft keeps the deletion record after account closure so it can remove your data from a restored backup before that backup goes online. The record contains no notebook contents or email address.
 
-I keep support messages and service records as needed to handle requests, diagnose problems, keep Weft secure, and meet any applicable legal obligations. The relay stores up to 200 sync failure reports per account.
+I keep support messages and service records as needed to handle requests, diagnose problems, keep Weft secure, and meet any applicable legal obligations.
 
 ## Your choices and rights
 
-You can download your synced notebooks or delete your hosted account in [Settings](/settings). For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
+Look in [Access](/settings/keys) for **Export** and **Delete account**. You’ll need each library’s recovery key to [open an encrypted export](/docs/editing#download-your-notes). For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
 
-Disconnecting your tablet stops syncing but does not remove the hosted copy. Deleting your Google account or clearing your browser does not delete data on the relay. Deleting hosted data does not erase your original tablet files, local browser copies on other devices, or files you exported.
+Deleting your Google account or clearing your browser does not delete data on the relay. Deleting hosted data does not erase your original tablet files, local browser copies on other devices, or files you exported.
 
 ## Changes to this notice
 

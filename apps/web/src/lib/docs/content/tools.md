@@ -1,14 +1,14 @@
 ---
 title: Packages and tablet tools
-description: Use Weft’s npm packages or give a coding agent access to a physical reMarkable for testing.
+description: Work with native pages, back up tablet files and install a companion release.
 ---
 
 ## npm packages
 
 <a id="read-and-write-a-rm-page"></a>
-[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes reMarkable v6 pages. Install it with `npm install @bxff/rm-format`. [Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format)
+[`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes standalone reMarkable v6 pages. Install it with `npm install @bxff/rm-format` and [try the Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format). For whole notebooks and their history, use the [encrypted SDK](/docs/api#sdk).
 
-[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) installs Weft and backs up or restores native tablet notebooks over USB. Run `bunx @bxff/weft` to list commands, or `bunx @bxff/weft restore --help` to see the restore options.
+[`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) backs up or restores native tablet notebooks over USB. Run `bunx @bxff/weft` to list commands, or `bunx @bxff/weft restore --help` to see the restore options.
 
 Turn on the tablet’s USB web interface before backing up. Choose a new output folder.
 
@@ -26,7 +26,7 @@ See [Restore and check your notebooks](/install#restore) for USB setup and folde
 
 ## Tablet tools
 
-Build [`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#build) and set up SSH to your test tablet. Then use it to see the screen before and after a tap.
+[`weft-tablet`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#build) gives developers and coding agents a way to test on a real reMarkable over SSH. You can draw with the pen, tap a control or export a PDF. Here’s how to check what changed after a tap.
 
 ```sh
 weft-tablet wake
@@ -42,12 +42,13 @@ weft-tablet screenshot after.png
 
 ## Install a verified tablet release
 
-Use a stable tablet release tag from a computer with an authenticated GitHub CLI.
+From the source checkout, use an authenticated GitHub CLI and a stable tablet release that supports encrypted profiles. Replace the example tag and path with your release and [tablet profile](/install).
 
 ```sh
-bunx @bxff/weft setup --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json \
+  --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
 ```
 
 The installer checks the binary’s GitHub provenance, architecture, tag, and source commit before uploading it. The first verified install sets a version floor. Later installs reject older releases and changes to a version’s source or binary. Verified installs use manual rollback.
 
-To [build from source](/docs/self-hosting#build-the-tablet-companion), run `bun apps/cli/src/cli.ts setup` from the checkout after building the companion.
+For a local build, [build the companion](/docs/self-hosting#build-the-tablet-companion) and [install your profile](/docs/self-hosting#install-an-encrypted-profile).

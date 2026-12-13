@@ -77,7 +77,7 @@ Each save records the bytes that changed. For instance, adding your first stroke
 
 The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
-New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. Replace earlier script keys with an encrypted API key.
+A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Manage keys → Reconnect tablet** and select the original profile for that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
 
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
@@ -100,17 +100,17 @@ The relay can group encrypted saves by branch and see their sizes and upload tim
 
 The tablet and browser use the same Rust code to combine handwriting, text, layers, images and browser shapes. Either one can finish a merge after the other uploads its edits and goes offline. If one writer removes a layer while another draws on it, Weft keeps the layer and the new ink. An erase of an older stroke still applies.
 
-Private branches stay separate. If a change predates a restore or two different strokes have the same author and clock, Weft keeps the input revision on its branch. You can still read it through the SDK.
+A page that can’t be safely combined stays on its writer’s branch. For example, if an older pen save turns up after a restore, you can still read the earlier revision with the SDK. It won’t undo the restore.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 
 ## Open an account export offline
 
-On an encrypted-only relay, download the archive in **Settings**. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
+If your hosted account offers **Export**, download the archive from **Access**. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
 
 ```sh
 export WEFT_RELAY=https://your-relay.example
-export WEFT_KEY_FILE=/path/to/library-key.json
+export WEFT_KEY_FILE=/path/to/library.weft-key
 export WEFT_CACHE="$(mktemp -d)"
 cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --recover-export /path/to/weft.tar
 ```
@@ -121,7 +121,7 @@ You get the last complete save on each live branch at export time. The key can v
 
 ## Connect another app
 
-In **Settings → Access**, choose **Encrypted notebooks** and create an API key. Copy it now. The key lets the app read and write encrypted revisions across your account. It also needs a local recovery key for the library or an individual notebook.
+In **Access**, enter a name and choose **Create API key**. Copy it now. The key lets the app read and write encrypted revisions across your account. It also needs a local recovery key for the library or an individual notebook.
 
 Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to the new key and `WEFT_KEY_FILE` to the recovery file path. Only the API key goes to the relay.
 
@@ -136,7 +136,7 @@ sh device/revisions/build.sh
 bun device/revisions/examples/http.ts
 ```
 
-Your script sends its API key to `127.0.0.1`. The adapter reads and edits the page locally. Only the encrypted changes and your authorization go to the relay.
+In a second terminal, set `WEFT_API_KEY` and run the first request. Export `DOC_ID` from a notebook’s `documents[].id` before running the second. Your script sends its API key to `127.0.0.1`. The adapter reads and edits the page locally. Only the encrypted changes and your authorization go to the relay.
 
 ```sh
 DOCS=http://127.0.0.1:8990/api/documents
@@ -144,7 +144,7 @@ curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS"
 curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS/$DOC_ID"
 ```
 
-Use the document’s `doc.pages` to choose a page. This example appends a line to the typed text.
+Export `PAGE_ID` from the notebook’s `doc.pages[].id`. This example appends a line to the typed text.
 
 ```python
 import json
@@ -170,29 +170,30 @@ Keep the revision you read. If the reply goes missing, retry the same text and r
 
 ### Rust
 
-On macOS or Linux, run the bridge from a checkout. It prints one JSON line per revision on the live branch. Each line lists the files that changed, including removals.
+On macOS or Linux, use the bridge with your library key. The first command after setup lists notebook and folder names. Set `DOC_ID` to a notebook’s `document` value for the second command.
 
 ```sh
 export WEFT_CACHE="$(mktemp -d)"
-cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge
+cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --library
+cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --library "$DOC_ID"
 ```
 
-With a library key, pass `-- --library` after `bridge` to list notebook and folder names. Pass `-- --library "$DOCUMENT_ID"` to read a notebook’s revisions.
+The second command prints one JSON line per live revision with the files that changed, including removals. With a single-notebook key, omit `--library "$DOC_ID"`.
 
-Keep that directory for the next run. Pass `-- "$LAST_REVISION"` after `bridge` to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
+Keep that directory for the next run. Append `"$LAST_REVISION"` to the second command to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
 
 For a one-time import, use `Journal::capture` to write each save to a new local notebook. Keep the original journal and put its final revision ID in the notebook key file. Set `WEFT_CACHE` to the journal directory and run the bridge with `--publish-initial`. It checks the uploaded history against a fresh download. After an interruption, rerun it with the same directory and key. Only add the notebook to your library after the command prints the expected revision.
 
-To follow a save across devices, pass `--trace` instead of a cursor. With a library key, use `-- --library "$DOCUMENT_ID" --trace`. The bridge syncs first, so it shows confirmed saves. To see edits waiting to upload, iterate over `book.trace()` in the local JavaScript session or call `journal.history().trace(index)` in Rust, starting at zero. The output leaves out filenames and page contents.
+To follow a save across devices, pass `--trace` instead of a cursor. With a library key, use `-- --library "$DOC_ID" --trace`. The bridge syncs first, so it shows confirmed saves. To see edits waiting to upload, iterate over `book.trace()` in the local JavaScript session or call `journal.history().trace(index)` in Rust, starting at zero. The output leaves out filenames and page contents.
 
 Match packets by ID across devices. The ID is the SHA-256 hash of the encrypted bytes. Rows can arrive in a different order. A large save spans several packets. Its closing `Edit` points to the last `Part` as its parent.
 
 For example, you draw a circle offline in save B while the tablet saves an underline in C. A `Merge` with parent C and source B keeps both. If you restore C, the new `Restore` points back to that merge as its parent and to C as its source. You can still reopen the page with both marks.
 
-To build your own integration, [start with the bridge](https://github.com/bxff/weft/blob/codex/encrypted-history/device/revisions/examples/bridge.rs). Add the SDK to your project with Cargo.
+To build your own integration, [start with the bridge](examples/bridge.rs). Add the SDK to your project with Cargo.
 
 ```sh
-cargo add weft-revisions --git https://github.com/bxff/weft --branch codex/encrypted-history
+cargo add weft-revisions --path /path/to/weft/device/revisions
 ```
 
 `book.read(&revision, &file)?` returns the bytes at that revision or `None` for a removed file. A page’s native file is named `<page UUID>/ink`. Use `book.pages(&revision)?` for page order.
@@ -228,24 +229,28 @@ Folder edits stay in `folder-<document UUID>` under the same history directory. 
 
 To read a local copy with the Rust SDK, call `Vault::local_copy` on the directory vault with the profile’s `replica` and the document UUID. Open the subdirectory named by the returned branch with `Journal::open` and the returned vault. Each revision’s `files` entry lists the files present at that save. For an earlier key, use the recovery key from that time.
 
-Save this script in the repository root and set `PAGE_ID` to a page UUID.
+Save this script in the repository root. Use a library key and export `DOC_ID` and `PAGE_ID` as in the HTTP example.
 
 ```ts
-import { init, MemoryStorage, Notebook } from './device/revisions/client'
+import { init, Library, MemoryStorage } from './device/revisions/client'
 
 const wasm = Bun.file('device/target/revisions/weft_revisions_bg.wasm')
 await init({ module_or_path: await wasm.arrayBuffer() })
-const { book, tip } = await Notebook.recover(
+const library = await Library.recover(
     await Bun.file(process.env.WEFT_KEY_FILE!).text(),
     process.env.WEFT_RELAY!,
     async () => process.env.WEFT_API_KEY!, new MemoryStorage(),
 )
 try {
-    const page = await book.read(tip, process.env.PAGE_ID + '/ink')
-    if (!page) throw Error('Page not found')
-    console.log(page.byteLength)
+    const { book, tip } = await library.open(process.env.DOC_ID!)
+    try {
+        const page = await book.read(tip, process.env.PAGE_ID + '/ink')
+        console.log(page?.byteLength ?? 0)
+    } finally {
+        book.close()
+    }
 } finally {
-    book.close()
+    library.close()
 }
 ```
 
@@ -257,7 +262,36 @@ To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its 
 
 To set up a new tablet with several notebooks, call `Notebook.recover` for each one on the same relay. Pass the open sessions to `restoreTablet(deviceToken, sessions)` and save the returned profile on the new tablet. Use a fresh encrypted tablet token. Each notebook starts at its own verified revision.
 
-The browser and tablet send up to 128 small saves in one request. The relay accepts the group together. Each save keeps its own revision ID. Readers request up to 128 revisions at a time. The relay includes encrypted packets up to 4 KiB in the same response. Older clients and relays use a 1 KiB limit. The client fetches larger packets separately and verifies each revision before advancing.
+### Named drafts
+
+A draft starts at a notebook revision and shares the files already there. Its name and changes are encrypted. Anyone with notebook access and its key can read a synced draft. Only the client with its local writer record can keep editing it. Use persistent storage if you’ll close the app before you’re done.
+
+Given a `Changes` object built against `tip`, save a draft and send it to the relay.
+
+```ts
+const { book, tip, library: live } = await library.open(documentId)
+const draft = await book.createDraft('Margin notes', tip)
+const revision = await book.saveDraft(draft.branch, draft.revision, changes)
+await book.flushDraft(draft.branch)
+```
+
+The tablet still shows the live notebook. Pull changes and review the version you’ll merge into.
+
+```ts
+await book.pull()
+const parent = book.head(live)!
+// Review the page at parent before publishing.
+const merge = await book.stageMerge(live, parent, revision)
+if (merge) await book.publish(merge)
+```
+
+`book.drafts()` lists names, branch IDs and current revisions. To close a draft, call `await book.retireDraft(branch, revision)` with its last confirmed revision, then `await book.flushDraft(branch)`. Retry the flush after a disconnect. Closing the draft keeps earlier revisions and any merged pages in history.
+
+### What sync transfers
+
+Each writer has a chain of saves. The client sends the last revision it verified on each chain. The relay returns missing packets in groups of up to 128. A new client downloads the retained history.
+
+An edit stores the changed bytes where possible. The client periodically saves an encrypted checkpoint so it can open the page without applying every earlier edit. The tablet can pack several verified packets into one file. Both operations preserve the original revision IDs.
 
 The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
 
