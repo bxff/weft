@@ -1398,11 +1398,12 @@ export class Notebook {
     // without replaying the draft on top of a newer edit or restore.
     private async merge(parent: string, source: string) {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
-        const base = this.mergeBase(source)
-        if (base === source) return
+        if (!this.index.needs_merge(source)) return
         const inputs = this.index.merge_inputs(parent, source)
         const changes = new Changes()
+        if (!inputs.length) return changes
         try {
+            const base = this.mergeBase(source)
             const triple = (key: string) => Promise.all([
                 this.read(base, key), this.read(source, key), this.read(parent, key),
             ])
