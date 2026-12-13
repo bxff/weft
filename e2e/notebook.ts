@@ -16,7 +16,16 @@ export async function createLibrary(page: Page) {
     await button(page, 'Create library').click()
     const saved = page.waitForEvent('download')
     await button(page, 'Save recovery key').click()
-    return readFile(await (await saved).path())
+    const key = await readFile(await (await saved).path())
+    await chooseSavedKey(page, key)
+    await expect(button(page, 'Add tablet')).toBeVisible()
+    return key
+}
+
+export async function chooseSavedKey(page: Page, key: Buffer) {
+    const picker = page.waitForEvent('filechooser')
+    await button(page, 'Choose saved key').click()
+    await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
 }
 
 export async function unlock(page: Page, key: Buffer) {

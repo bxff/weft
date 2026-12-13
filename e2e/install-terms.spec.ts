@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
+import { chooseSavedKey } from './notebook'
 
 test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }, testInfo) => {
     const password = 'setup-test-password'
@@ -20,7 +21,15 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await expect(page.getByRole('alert')).toContainText('There isn’t enough storage to create a library.')
         await button('Create library').click()
         await expect(page.getByText('I agree to the Hosted Terms.')).not.toBeVisible()
+        const download = page.waitForEvent('download')
         await button('Save recovery key').click()
+        const key = await readFile(await (await download).path())
+        await expect(button('New notebook')).toHaveCount(0)
+        await expect(button('Add tablet')).toHaveCount(0)
+        await chooseSavedKey(page, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), key]))
+        await expect(page.getByRole('alert')).toContainText('Choose the recovery key')
+        await expect(button('Add tablet')).toHaveCount(0)
+        await chooseSavedKey(page, key)
         await page.route('**/api/pair/encrypted', route => route.fulfill({ json: {} }), { times: 1 })
         await button('Add tablet').click()
         await expect(page.getByRole('alert')).toContainText('Couldn’t create the tablet profile.')

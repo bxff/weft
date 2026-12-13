@@ -110,7 +110,11 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 }
                 const recovery = page.waitForEvent('download')
                 await button('Save recovery key').click()
+                // Closing the new library before confirmation must leave a usable copy.
+                await expect(button('Choose saved key')).toBeVisible()
+                await expect(button('Add tablet')).toHaveCount(0)
                 await button('Lock').click()
+                await expect(button('Open with key')).toBeVisible()
                 await page.locator('input[type=file]').setInputFiles(await (await recovery).path())
                 await button('Add tablet').click()
                 await expect(page.getByRole('dialog')).toBeVisible()

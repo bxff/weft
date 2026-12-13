@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. On your own domain, open `/login` and sign in. In **My files**, choose **Create library** and **Save recovery key**. Store a private copy away from the server. A password reset cannot replace this key.
+1. On your own domain, open `/login` and sign in. In **My files**, choose **Create library** and **Save recovery key**. Select the downloaded file with **Choose saved key**. Store a private copy away from the server. A password reset cannot replace this key.
 2. Choose **Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
 3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
 4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.

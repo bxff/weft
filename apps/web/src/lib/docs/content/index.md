@@ -8,7 +8,7 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 ## Open your first notebook
 
 1. Sign in to [My files](/library) and choose **Create library**.
-2. Choose **Save recovery key**. Keep the `.weft-key` file somewhere private, separate from your backups. You’ll need it to open your library again.
+2. Choose **Save recovery key**, then **Choose saved key** and select the downloaded file. Keep the `.weft-key` file somewhere private, separate from your backups. You’ll need it to open your library again.
 3. Choose **New notebook**, [import a file](/docs/library#import-a-file) or [copy notes onto a revised PDF](/docs/library#revise-a-pdf).
 
 Choose **Lock** when you’re done. To return, choose **Open with key** and select your file.

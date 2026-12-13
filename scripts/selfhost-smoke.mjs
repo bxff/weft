@@ -82,6 +82,15 @@ try {
     }
     await button('Create library').click()
     const key = await save('Save recovery key')
+    const choose = button('Choose saved key')
+    // The upgrade smoke starts on an older build that may enable enrollment immediately.
+    if (process.env.WEFT_UPGRADE_CHECKOUT) await expect(choose.or(button('Add tablet'))).toBeVisible()
+    if (!process.env.WEFT_UPGRADE_CHECKOUT || await choose.isVisible()) {
+        await expect(button('Add tablet')).toHaveCount(0)
+        const picker = page.waitForEvent('filechooser')
+        await choose.click()
+        await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+    }
     const pairing = page.waitForRequest(r => r.url() === origin + '/api/pair/encrypted' && r.method() === 'POST')
     await button('Add tablet').click()
     const session = { authorization: await (await pairing).headerValue('authorization') }
