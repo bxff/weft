@@ -251,6 +251,33 @@ test('nested erase records survive new strokes only while unchanged in all three
     expect(resolve(bad.base, bad.local, bad.head)).toBeUndefined()
 })
 
+test('new pens preserve an older erase spanning a root layer membership', () => {
+    const initial = RmDocument.empty(owner)
+    const parentId = initial.defaultLayerId()!
+    const erase = initial.appendLine(line(1), { authorUuid: owner, parentId })
+    initial.tombstone(erase.itemId)
+    initial.createLayer('Second', { authorUuid: owner })
+    const anchor = initial.appendLine(line(2), { authorUuid: owner, parentId })
+    initial.tombstone(anchor.itemId)
+    erase.deletedLength = anchor.itemId.part2 - erase.itemId.part2
+    anchor.leftId = crdtId(erase.itemId.part1, anchor.itemId.part2 - 1)
+    const { base, local, head } = branches(initial)
+    const pen = local.appendLine(line(20), { authorUuid: tablet, parentId })
+    head.appendLine(line(30), { authorUuid: relay, parentId })
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        const merged = merge(base, a, b)
+        expect(live(merged)).toHaveLength(2)
+        expect(merged.layers()).toEqual(initial.layers())
+        for (const row of [erase, anchor]) expect(merged.findLineItem(row.itemId)).toEqual(row)
+        expect(resolve(base, a, merged, false)).toEqual(merged.serialize())
+    }
+    pen.line!.tool = Pen.ERASER
+    expect(resolve(base, local, head)).toBeUndefined()
+    pen.line!.tool = Pen.FINELINER_2
+    local.findLineItem(erase.itemId)!.deletedLength--
+    expect(resolve(base, head, local)).toBeUndefined()
+})
+
 test('simultaneous ink and text cannot claim the same author clock', () => {
     const { base, local, head } = branches()
     createRootText(local)
@@ -323,7 +350,7 @@ test('ink follows a moved group without restoring its deleted parent', () => {
     }
     const hidden = RmDocument.parse(moved.serialize())
     hidden.createLayer('Detached', { authorUuid: owner })
-    const unreachable = hidden.blocks.findLast(b => b.type === 'sceneGroupItem')!
+    const unreachable = hidden.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
     unreachable.parentId = link.parentId
     unreachable.leftId = link.itemId
     for (const observed of [false, true]) for (const [draft, head] of [[moved, peer], [peer, moved]] as const) {
@@ -333,7 +360,7 @@ test('ink follows a moved group without restoring its deleted parent', () => {
         expect(doc.layers().map(l => l.nodeId)).toEqual([inner])
         expect([...doc.tree().walk()].map(([, item]) => item.kind)).toEqual(['group', 'line'])
         expect(merge_scene(base, draft.serialize(), result, observed, [])).toEqual(result)
-        const later = doc.blocks.findLast(b => b.type === 'sceneGroupItem')!
+        const later = doc.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
         later.deletedLength = 1
         later.nodeId = null
         expect(RmDocument.parse(merge_scene(result, doc.serialize(), result, observed, [])!).layers()).toHaveLength(0)
@@ -381,7 +408,8 @@ test('unassigned timestamps stay on the original strokes and photos', () => {
     const photo = addImage(initial, owner, localImage)
     const missing = crdtId(2, 99)
     pen.line!.timestamp = missing
-    photo.image!.uuid.timestamp = photo.image!.timestamp = missing
+    photo.image!.timestamp = missing
+    photo.image!.uuid = lww(missing, photo.image!.uuid.value)
     photo.extraValueData = Uint8Array.of(0x5f, 1, 7)
     const { base, local, head } = branches(initial)
     local.appendLine(line(20), { authorUuid: tablet })

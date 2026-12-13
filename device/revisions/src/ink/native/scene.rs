@@ -3,6 +3,147 @@
 //! then verify each affected layer and sequence in the resulting scene.
 use super::*;
 
+// Some older erases span the IDs of a layer in a different list. We can
+// append independent pens when all three inputs have an identical past.
+// Never use one of these spans to infer an erase, a move or an Undo.
+pub(super) fn isolate_erasures<'a>(
+    (base, old, previous): (&mut Page<'a>, &'a [u8], &Table),
+    (local, incoming, names): (&mut Page<'a>, &'a [u8], &Table),
+    (live, current, head): (&mut Page<'a>, &'a [u8], &Table),
+) -> Option<()> {
+    let spans: Ranges = base
+        .items
+        .iter()
+        .filter(|(id, i)| id.0 != 0 && i.header[3] == 5 && i.links.deleted > 1)
+        .map(|(&id, i)| (id, i.end()))
+        .collect();
+    let hit = |key| covering(&spans, key);
+    if spans.is_empty() || !base.layers.keys().any(|&id| hit(id).is_some()) {
+        return Some(());
+    }
+    disjoint(&spans)?;
+    require(
+        head.values()
+            .chain(names.values())
+            .all(|id| id[7] >> 4 != 8)
+            && base.text.is_none()
+            && base.images.is_empty()
+            && base.unbound.is_empty()
+            && base
+                .opaque
+                .iter()
+                .all(|r| matches!(r, Opaque::Migration(..))),
+    )?;
+    let parent = local.items.last()?.1.parent;
+    let anchor = base.items.values().rev().find(|row| row.parent == parent)?;
+    require(
+        parent != ROOT
+            && hit(parent).is_none()
+            && anchor.links.deleted == 1
+            && anchor.links.right == END
+            && matches!(anchor.header[3], 5 | 8)
+            && base.layers.get(&parent)?.target(0x7c).is_none(),
+    )?;
+    // A collision must be an intact, unambiguous root membership pair.
+    let mut covered = HashSet::new();
+    for (&id, item) in &base.items {
+        require(matches!(
+            item.value,
+            Value::Empty | Value::Group(_) | Value::Line(..)
+        ))?;
+        let Some(start) = hit(id).filter(|&k| k != id) else {
+            continue;
+        };
+        let Value::Group(layer) = item.value else {
+            return None;
+        };
+        require(
+            item.parent == ROOT
+                && id.1 + 1 < spans[&start]
+                && layer.1 + 1 < spans[&start]
+                && base.trees.get(&layer)?.parent == ROOT
+                && hit(layer) == Some(start)
+                && !base.items.contains_key(&layer)
+                && base.items[&start].parent == parent
+                && covered.insert(layer),
+        )?;
+    }
+    for &id in base.layers.keys().chain(base.trees.keys()) {
+        require(hit(id).is_none() || covered.contains(&id))?;
+    }
+    let records = |data| rows(data).filter(|r| r[7] != 9);
+    let next = base.items.values().map(Item::end).max()?;
+    // A retry may extend or repeat an author's chain, never fork it.
+    let mut chains = HashMap::new();
+    for (page, data, authors) in [(&*local, incoming, names), (&*live, current, head)] {
+        let mut input = records(data);
+        require(
+            previous.iter().all(|(k, v)| authors.get(k) == Some(v))
+                && records(old).all(|row| Some(row) == input.next())
+                && input.all(|row| row[7] == 5)
+                && page.items.len() > base.items.len(),
+        )?;
+        let mut ends = HashMap::new();
+        for (&id, pen) in page.items.iter().skip(base.items.len()) {
+            let Value::Line((mut payload, _), time, None) = pen.value else {
+                return None;
+            };
+            pen_payload(&mut payload, pen.header[2], false)?;
+            let from = ends.insert(id.0, id).unwrap_or(anchor.links.id);
+            require(
+                id.0 != 0
+                    && !previous.contains_key(&id.0)
+                    && id.1 >= next
+                    && id.1 > from.1
+                    && pen.parent == parent
+                    && time == id
+                    && pen.links.left == from
+                    && pen.links.right == END
+                    && chains
+                        .insert((id.0, from), pen)
+                        .is_none_or(|old| old == pen),
+            )?;
+        }
+    }
+    // Collapse only overlaps in the temporary index. The layer IDs and
+    // membership IDs belong to the root list, not the erased pen list.
+    // Links to an erase's implicit tail still refer to that same erase.
+    let crossed: HashSet<_> = covered.into_iter().filter_map(hit).collect();
+    let count = base.items.len();
+    for page in [&mut *base, local, &mut *live] {
+        for item in page.items.values_mut().take(count) {
+            if crossed.contains(&item.links.id) {
+                item.links.deleted = 1;
+            }
+            for end in [&mut item.links.left, &mut item.links.right] {
+                if let Some(id) =
+                    hit(*end).filter(|id| crossed.contains(id) && end.1 + 1 == spans[id])
+                {
+                    *end = id;
+                }
+            }
+        }
+    }
+    base.verify(
+        &base.items.keys().copied().collect::<Vec<_>>(),
+        HashSet::new(),
+    )?;
+    // Keep the complete original records in the output.
+    for (slot, record) in live.order.iter_mut().zip(rows(current)) {
+        *slot = Record::Raw(record);
+    }
+    Some(())
+}
+
+fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = &data[HEADER.len()..];
+    std::iter::from_fn(move || {
+        let row = rest;
+        block(&mut rest)?;
+        Some(&row[..row.len() - rest.len()])
+    })
+}
+
 pub(super) fn merge<'a>(
     base: Page<'a>,
     mut local: Page<'a>,

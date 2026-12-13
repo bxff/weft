@@ -917,17 +917,18 @@ pub(crate) fn merge_recording(
     verified: &[String],
     aliases: &mut Vec<Portable>,
 ) -> Option<Vec<u8>> {
+    let (old, current) = (base, live);
     let previous = authors(base)?;
     let size = (live.len() + incoming.len().saturating_sub(base.len()) + 128).min(MAX_BYTES);
-    let local = authors(incoming)?;
+    let local_authors = authors(incoming)?;
     let head = authors(live)?;
     let mut table = head.clone();
     table.insert(0, [0; 16]);
-    let live = Page::read(live, &Slots::new(&head, &table)?)?;
+    let mut live = Page::read(live, &Slots::new(&head, &table)?)?;
     let reserved: BTreeSet<_> = live.unbound.values().map(|v| v.0).collect();
     let names: BTreeSet<_> = previous
         .values()
-        .chain(local.values())
+        .chain(local_authors.values())
         .copied()
         .map(uuid)
         .collect();
@@ -938,8 +939,13 @@ pub(crate) fn merge_recording(
         }
     }
     let mut base = Page::read(base, &Slots::new(&previous, &table)?)?;
-    let mut local = Page::read(incoming, &Slots::new(&local, &table)?)?;
+    let mut local = Page::read(incoming, &Slots::new(&local_authors, &table)?)?;
     require(live.same_unbound(&base) && live.same_unbound(&local))?;
+    scene::isolate_erasures(
+        (&mut base, old, &previous),
+        (&mut local, incoming, &local_authors),
+        (&mut live, current, &head),
+    )?;
     clones::align(&mut base, &mut local, &live, &mut table, origin, aliases)?;
     let result = scene::merge(base, local, live, &table, origin, verified)?;
     result.write(&head, &table, size)
