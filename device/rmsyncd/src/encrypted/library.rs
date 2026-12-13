@@ -166,6 +166,30 @@ impl Key {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl EnrollmentSet {
+    // Bind admission to this directory and its journal. A copy of the
+    // profile alone cannot create a second writer with an empty history.
+    pub(crate) fn pairing_receipt(&self, opt_in: &[u8]) -> io::Result<(PathBuf, String)> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = self.directory.as_ref().ok_or_else(invalid)?;
+        let root = dir.home.metadata()?;
+        let log = dir.path.join("directory").symlink_metadata()?;
+        let profile = crate::store::sha256_hex(opt_in);
+        let binding = format!("{profile}:{}:{}:{}:{}", root.dev(), root.ino(), log.dev(), log.ino());
+        Ok((dir.path.join("paired-v2"), binding))
+    }
+
+    // Warm the installed journal before activation. An offline reboot can
+    // then find local writers without waiting for either service.
+    pub(crate) async fn verify_directory(&mut self) -> io::Result<()> {
+        let dir = self.directory.as_deref_mut().ok_or_else(invalid)?;
+        let pin = dir.relay.from.clone().ok_or_else(invalid)?;
+        dir.relay.bootstrap(&dir.journal, &pin).await?;
+        dir.entries(&pin).map(drop)
+    }
+}
+
 impl Directory {
     pub(super) fn spawn(
         mut self,

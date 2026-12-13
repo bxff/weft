@@ -497,36 +497,12 @@ fn load_page_install_intents(state_path: &Path, store: &Store, cloud: &mut Cloud
     }
 }
 
-struct SyncReplica {
-    state: AppState,
-    config: CloudConfig,
-    state_path: PathBuf,
-    paired_catalogues: bool,
-    #[cfg(target_os = "linux")]
-    stock: Option<(Arc<crate::paired::Peer>, ObservationJournal)>,
-}
-
-pub fn spawn(state: AppState, config: CloudConfig, state_path: PathBuf) {
-    let replica = SyncReplica {
-        state, config, state_path, paired_catalogues: false,
-        #[cfg(target_os = "linux")]
-        stock: None,
-    };
-    spawn_replicas(replica.config.clone(), vec![replica]);
-}
-
-/// All replicas here must have been verified to belong to the same account.
-/// Use one socket to wake their independent apply loops.
-fn spawn_replicas(config: CloudConfig, replicas: Vec<SyncReplica>) {
-    use std::sync::atomic::AtomicU64;
-
-    let wakes: Vec<_> = replicas.iter()
-        .map(|_| Arc::new(RelayWake::default()))
-        .collect();
-    let online_since = Arc::new(AtomicU64::new(0));
-    let connection_epoch = Arc::new(AtomicU64::new(0));
+pub fn spawn(mut state: AppState, config: CloudConfig, state_path: PathBuf) {
+    let wake = Arc::new(RelayWake::default());
+    let online_since = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let connection_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     tokio::spawn(ws_wake_loop(
-        config, wakes.clone(), online_since.clone(), connection_epoch.clone(),
+        config.clone(), vec![wake.clone()], online_since.clone(), connection_epoch.clone(),
     ));
     // A bounded request budget also covers suspended connections. On wake a
     // stale pooled route otherwise blocks a replica until the kernel timeout.
@@ -537,111 +513,6 @@ fn spawn_replicas(config: CloudConfig, replicas: Vec<SyncReplica>) {
         .timeout(Duration::from_secs(600))
         .build()
         .expect("reqwest client");
-    for (index, (replica, wake)) in replicas.into_iter().zip(wakes).enumerate() {
-        spawn_replica(
-            replica, client.clone(), wake, online_since.clone(), connection_epoch.clone(), index != 0,
-        );
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn verify_paired_credentials(
-    config: &CloudConfig,
-    replica_token: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if config.token == replica_token {
-        return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
-    }
-    let response = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()?
-        .head(format!("{}/api/documents", config.url))
-        .header("x-device-token", &config.token)
-        .header("x-weft-replica-token", replica_token)
-        .send().await?;
-    if response.status() != reqwest::StatusCode::NO_CONTENT
-        || response.headers().get("x-weft-replica-verified").is_none_or(|value| value != "1")
-    {
-        return Err(std::io::Error::other("relay did not verify the paired device credentials").into());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn open_paired_observations(
-    state_dir: &Path,
-    library: &crate::stock_worker::Library,
-    account: &str,
-    replica: &CloudConfig,
-) -> std::io::Result<ObservationJournal> {
-    let (device, inode) = library.recovery_identity()?;
-    let relay_identity = cloud_identity(replica);
-    let scope = crate::store::sha256_hex(
-        format!("{relay_identity}:{account}:{device}:{inode}").as_bytes(),
-    );
-    ObservationJournal::open(state_dir.join("stock-observations-v1.json"), scope)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn check_paired_observations(
-    state_dir: &Path,
-    library: &crate::stock_worker::Library,
-    account: &str,
-    replica: &CloudConfig,
-) -> std::io::Result<()> {
-    open_paired_observations(state_dir, library, account, replica).map(drop)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn spawn_paired(
-    editor: (AppState, CloudConfig, PathBuf),
-    stock: (AppState, CloudConfig, PathBuf),
-    peer: Arc<crate::paired::Peer>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let (mut editor_state, config, editor_path) = editor;
-    let (mut stock_state, stock_config, stock_path) = stock;
-    if config.url != stock_config.url || stock_state.dbus.is_some() {
-        return Err(std::io::Error::other("paired sync requires separate replicas of one relay account").into());
-    }
-    verify_paired_credentials(&config, &stock_config.token).await?;
-    let state_root = |path: &PathBuf| path.parent().map(Path::to_path_buf)
-        .ok_or_else(|| std::io::Error::other("replica is missing a state directory"));
-    let stock_state_dir = state_root(&stock_path)?;
-    peer.library.verify_replica_separation(
-        &editor_state.store.xochitl_dir, &stock_state.store.xochitl_dir,
-        &state_root(&editor_path)?, &stock_state_dir,
-    )?;
-    let observations = open_paired_observations(
-        &stock_state_dir, &peer.library, &peer.account, &stock_config,
-    )?;
-    // Install the hold before either spawned task can start the vendor writer.
-    peer.recovery_held.store(
-        !observations.is_empty() || stock_recovery::install::Page::pending(&stock_path.with_file_name("stock-page-installs")),
-        Ordering::Release,
-    );
-    editor_state.store = editor_state.store.with_editor_page_locks();
-    stock_state.store = stock_state.store.with_stock_index();
-    spawn_replicas(config.clone(), vec![
-        SyncReplica { state: editor_state, config, state_path: editor_path, paired_catalogues: true, stock: None },
-        SyncReplica { state: stock_state, config: stock_config, state_path: stock_path, paired_catalogues: true, stock: Some((peer, observations)) },
-    ]);
-    Ok(())
-}
-
-fn spawn_replica(
-    replica: SyncReplica,
-    client: reqwest::Client,
-    wake: Arc<RelayWake>,
-    online_since: Arc<std::sync::atomic::AtomicU64>,
-    connection_epoch: Arc<std::sync::atomic::AtomicU64>,
-    partial_inventory: bool,
-) {
-    let SyncReplica {
-        mut state, config, state_path, paired_catalogues,
-        #[cfg(target_os = "linux")]
-        stock,
-    } = replica;
     if state.dbus.is_some() {
         state.store = state.store.with_document_reload_queue(state_path.with_file_name("document-reloads-v1"));
     }
@@ -662,80 +533,8 @@ fn spawn_replica(
         };
         cloud = reconcile_state_identity(cloud, &identity);
         cloud.inventory_connection = connection_epoch;
-        cloud.partial_inventory = partial_inventory;
-        cloud.paired_catalogues = paired_catalogues;
-        cloud.stock_recovery_dir = partial_inventory.then(|| state_path.with_file_name(format!("stock-recovery-{identity}")));
-        #[cfg(target_os = "linux")]
-        let stock = stock.map(|(peer, observations)| {
-            cloud.stock_recovery_held = Some(peer.recovery_held.clone());
-            cloud.stock_observations = Some(observations);
-            peer
-        });
         load_asset_install_intents(&state_path, &state.store, &mut cloud);
         load_page_install_intents(&state_path, &state.store, &mut cloud);
-        #[cfg(target_os = "linux")]
-        let mut stock_page_stamps = HashMap::new();
-        // The worker lease survives in the child. Once it has stopped, check
-        // the generation before either a relay pull or another stock batch.
-        macro_rules! stock_projection {
-            ($name:ident, $failed:expr) => {
-                #[cfg(target_os = "linux")]
-                let $name = if let Some(peer) = stock.as_ref() {
-                    let mut guard = match peer.project().await {
-                        Ok(guard) => guard,
-                        Err(_) => $failed,
-                    };
-                    if stock_install_pending(&cloud) {
-                        if !guard.admission.current()
-                            || !finish_stock_install(&state, &mut cloud, &state_path).await
-                        {
-                            $failed
-                        }
-                        peer.request();
-                    }
-                    if guard.needs_capture() {
-                        let admission = guard.admission.clone();
-                        cloud.observation_replay = Some(admission.clone());
-                        let captured = tokio::select! {
-                            biased;
-                            _ = admission.revoked() => false,
-                            captured = capture_stock_generation(
-                                &state, &client, &config, &mut cloud, &state_path,
-                                &online_since, &mut stock_page_stamps,
-                            ) => captured,
-                        };
-                        cloud.observation_replay = None;
-                        if !captured || !admission.current() {
-                            $failed
-                        }
-                        guard.captured();
-                        peer.request();
-                    }
-                    // Genuine stock needs a previous index to distinguish a
-                    // relay edit from an unrelated local file on first run.
-                    if !guard.has_baseline() {
-                        drop(guard);
-                        $failed
-                    }
-                    Some(guard)
-                } else {
-                    None
-                };
-            };
-        }
-        #[cfg(target_os = "linux")]
-        let initial_projection = if let Some(peer) = stock.as_ref() {
-            loop {
-                peer.wait_for_editor().await;
-                stock_projection!(guard, {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
-                });
-                break guard;
-            }
-        } else {
-            None
-        };
         if retry_asset_reloads(&state, &mut cloud).await {
             save(&state_path, &mut cloud);
         }
@@ -775,10 +574,7 @@ fn spawn_replica(
         // Allow one early follow-up for transient upload failures, not a new
         // permanent/battery-consuming retry loop (successful uploads dedup).
         let mut startup_sweeps_left = 2u8;
-        // The stock checkpoint has already published inventory and captured
-        // incoming pages. Leave its housekeeping sweep to the regular loop so
-        // the first vendor batch can start as soon as we release the guard.
-        if !partial_inventory && push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
+        if push_documents(&state, &client, &config, &mut cloud, &state_path, exclusions.as_ref()).await {
             sync_window::refresh(&state.store, &client, &config, &mut cloud.sync_window, &online_since).await;
             if let Some(exclusions) = exclusions.as_ref() {
                 sync_window::process(&state, &client, &config, &mut cloud, exclusions, &online_since).await;
@@ -799,11 +595,6 @@ fn spawn_replica(
         let mut ticks: u64 = 0;
         let mut page_pull_pending = false;
         let mut next_page_pull = tokio::time::Instant::now();
-        #[cfg(target_os = "linux")]
-        drop(initial_projection);
-        if partial_inventory {
-            tick.reset_after(Duration::from_secs(pull_secs));
-        }
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -812,7 +603,6 @@ fn spawn_replica(
                         // 403 them anyway. Folder-excluded docs still fall through
                         // to the server's 403 backstop.
                         if !cloud.exclusions.iter().any(|e| e == &doc) {
-                            stock_projection!(_projection, continue);
                             push_page(&state, &client, &config, &mut cloud, &doc, &page).await;
                             save(&state_path, &mut cloud);
                         }
@@ -826,13 +616,11 @@ fn spawn_replica(
                 }
                 _ = tokio::time::sleep_until(next_page_pull), if page_pull_pending => {
                     page_pull_pending = false;
-                    stock_projection!(_projection, continue);
                     pull_changes(&state, &client, &config, &mut cloud, &state_path).await;
                     save(&state_path, &mut cloud);
                     next_page_pull = tokio::time::Instant::now() + Duration::from_millis(700);
                 }
                 _ = wake.assets.notified() => {
-                    stock_projection!(_projection, continue);
                     // Assets can change without an .rm revision. Sweep their
                     // lightweight validators, never hash every local image.
                     reconcile_current_pulls(&state, &client, &config, &mut cloud, &mut sweep_etag).await;
@@ -841,7 +629,6 @@ fn spawn_replica(
                 // Remote doc-list change (rename/move/template/open): apply it to
                 // xochitl immediately instead of on the fallback tick.
                 _ = wake.docs.notified() => {
-                    stock_projection!(_projection, continue);
                     if pull_documents(&state, &client, &config, &mut cloud, &state_path).await {
                         sweep_etag = None;
                         wake.assets.notify_one();
@@ -852,7 +639,6 @@ fn spawn_replica(
                     if let Some(dir) = &cloud.stock_recovery_dir {
                         retry_stock_recovery(&client, &config, dir, &mut cloud.stock_recovery_after).await;
                     }
-                    stock_projection!(_projection, continue);
                     retry_pending_stock_pages(&state, &client, &config, &mut cloud).await;
                     ticks += 1;
                     retry_document_reloads(&state).await;

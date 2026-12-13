@@ -1,12 +1,9 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -28,76 +25,28 @@ const PATH: &str = "/Synchronizer";
 const INTERFACE: &str = "no.remarkable.sync.Synchronizer";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn read_private_config(path: &Path) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+fn private_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
+    let (file, bytes) = crate::encrypted::read_config(path)?;
     let info = file.metadata()?;
-    if path.canonicalize()? != path
-        || !info.is_file()
-        || info.uid() != 0
-        || info.mode() & 0o077 != 0
-        || info.nlink() != 1
-    {
-        return Err(io::Error::other(
-            "paired sync requires a private root-owned configuration file",
-        ));
+    if path.canonicalize()? != path || info.uid() != 0 || info.mode() & 0o077 != 0 || info.nlink() != 1 {
+        return Err(io::Error::other("paired sync requires a private root-owned configuration file"));
     }
-    let mut bytes = Vec::new();
-    let mut input = file.take(16 * 1024 + 1);
-    input.read_to_end(&mut bytes)?;
-    if input.limit() == 0 {
-        return Err(io::Error::other("paired configuration is too large"));
-    }
-    Ok(bytes)
+    Ok((file, bytes))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Profile {
-    pub working_library: PathBuf,
-    pub state_dir: PathBuf,
-    pub replica_token: String,
+struct Profile {
+    version: u8,
+    working_library: PathBuf,
     account_sha256: String,
     stock_binary_sha256: String,
-    editor_config_sha256: Option<String>,
-    stock_library_identity: Option<(u64, u64)>,
-    seed: Option<crate::native_capture::migration::StockSeed>,
+    editor_config_sha256: String,
+    stock_library_identity: (u64, u64),
+    seed: crate::native_capture::migration::StockSeed,
 }
 
 impl Profile {
-    pub(crate) fn load(path: &Path) -> Result<Self, Error> {
-        let profile: Self = crate::cloud::config_object(&read_private_config(path)?)
-            .map_err(|_| io::Error::other("invalid paired profile"))?;
-        if !crate::cloud::ordinary_token(&profile.replica_token)
-            || !crate::recovery::is_digest(&profile.account_sha256)
-            || !crate::recovery::is_digest(&profile.stock_binary_sha256)
-            || profile
-                .editor_config_sha256
-                .as_deref()
-                .is_some_and(|hash| !crate::recovery::is_digest(hash))
-        {
-            return Err(io::Error::other(
-                "paired profile is missing its account or firmware binding",
-            )
-            .into());
-        }
-        Ok(profile)
-    }
-
-    pub(crate) fn editor_config(&self, path: &Path) -> io::Result<crate::cloud::CloudConfig> {
-        let bytes = read_private_config(path)?;
-        if self
-            .editor_config_sha256
-            .as_ref()
-            .is_some_and(|hash| *hash != crate::store::sha256_hex(&bytes))
-        {
-            return Err(io::Error::other("editor pairing does not match the paired profile"));
-        }
-        crate::cloud::parse_config(path, &bytes)
-    }
-
     fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {
         let binary = File::open("/usr/bin/rm-sync")?;
         let info = binary.metadata()?;
@@ -111,97 +60,20 @@ impl Profile {
             return Err(io::Error::other("stock binary does not match paired profile"));
         }
         let library = Library::open(&self.working_library, live)?;
-        if let Some(identity) = self.stock_library_identity {
-            if library.recovery_identity()? != identity {
-                return Err(io::Error::other("stock library does not match the paired profile"));
-            }
+        if library.recovery_identity()? != self.stock_library_identity {
+            return Err(io::Error::other("stock library does not match the paired profile"));
         }
         Ok((library, binary))
-    }
-
-    pub(crate) async fn check(
-        &self,
-        live: &Path,
-        config_path: &Path,
-        require_seed: bool,
-    ) -> Result<(), Error> {
-        let config = self.editor_config(config_path)?;
-        let (library, _) = self.open_hardware(live)?;
-        let editor_state = config_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .ok_or_else(|| io::Error::other("editor pairing requires an absolute state directory"))?;
-        library.verify_replica_separation(live, &self.working_library, editor_state, &self.state_dir)?;
-        if require_seed {
-            if self.editor_config_sha256.is_none() || self.stock_library_identity.is_none() {
-                return Err(io::Error::other(
-                    "first activation requires the editor pairing digest and stock library identity",
-                )
-                .into());
-            }
-            self.seed
-                .as_ref()
-                .ok_or_else(|| io::Error::other("first activation requires a verified stock seed"))?
-                .verify(&self.working_library, live)?;
-        }
-        let replica = crate::cloud::CloudConfig {
-            url: config.url.clone(),
-            token: self.replica_token.clone(),
-        };
-        crate::cloud::check_paired_observations(
-            &self.state_dir,
-            &library,
-            &self.account_sha256,
-            &replica,
-        )?;
-        crate::cloud::verify_paired_credentials(&config, &self.replica_token).await
-    }
-
-    pub(crate) async fn attach(
-        self,
-        peer: Arc<Peer>,
-        editor: crate::server::AppState,
-        config: crate::cloud::CloudConfig,
-        state_path: PathBuf,
-    ) -> Result<notify::RecommendedWatcher, Error> {
-        let front = editor
-            .dbus
-            .as_ref()
-            .ok_or_else(|| io::Error::other("editor bus is missing"))?
-            .connection()
-            .clone();
-        let stock = crate::server::AppState {
-            store: crate::store::Store::new(self.working_library),
-            dbus: None,
-            events: tokio::sync::broadcast::channel(256).0,
-            firmware: editor.firmware.clone(),
-            model: editor.model.clone(),
-            templates_dir: editor.templates_dir.clone(),
-        };
-        let watcher = crate::watch::start(stock.clone())?;
-        let replica = crate::cloud::CloudConfig {
-            url: config.url.clone(),
-            token: self.replica_token,
-        };
-        crate::cloud::spawn_paired(
-            (editor, config, state_path),
-            (stock, replica, self.state_dir.join("cloud-state.json")),
-            peer.clone(),
-        )
-        .await?;
-        peer.run(front);
-        Ok(watcher)
     }
 }
 
 pub(crate) struct Peer {
-    pub library: Library,
-    pub(crate) account: String,
+    library: Library,
+    account: String,
     binary: File,
     lease: Lease,
     session: Mutex<Session>,
     editor: Arc<watch::Sender<EditorState>>,
-    pub(crate) recovery_held: Arc<AtomicBool>,
     worker_controls: Arc<watch::Sender<Option<WorkerControls>>>,
     requested: Notify,
 }
@@ -274,14 +146,6 @@ impl ObservationAdmission {
         self.current()
             .then_some(())
             .ok_or_else(|| io::Error::other("editor handoff changed"))
-    }
-
-    pub(crate) async fn revoked(&self) {
-        let _ = self
-            .editor
-            .subscribe()
-            .wait_for(|state| !self.matches(state))
-            .await;
     }
 }
 
@@ -390,6 +254,7 @@ struct Session {
     active: Option<Active>,
     failed: bool,
     captured: Option<ObservationAdmission>,
+    requested: bool,
     baseline: Option<ObservationAdmission>,
 }
 
@@ -399,17 +264,14 @@ pub(crate) struct Projection<'a> {
 }
 
 impl Projection<'_> {
-    pub(crate) fn needs_capture(&self) -> bool {
-        !self.session.has_capture()
-    }
-
     // A failed or cancelled installation must revoke the previous scan.
     pub(crate) fn begin_capture(&mut self) {
         self.session.captured = None;
     }
 
-    pub(crate) fn captured(&mut self) {
+    pub(crate) fn captured(&mut self) -> bool {
         self.session.captured = self.admission.current().then(|| self.admission.clone());
+        self.session.captured.is_some() && std::mem::take(&mut self.session.requested)
     }
 
     pub(crate) fn has_baseline(&self) -> bool {
@@ -507,20 +369,80 @@ impl Drop for Active {
     }
 }
 
+pub(crate) enum Activation {
+    Install,
+    Check,
+    Start,
+}
+
 impl Peer {
-    pub(crate) fn open(profile: &Profile, live: &Path) -> io::Result<Self> {
+    pub(crate) async fn open(
+        path: &Path,
+        config: &Path,
+        live: &Path,
+        activation: Activation,
+    ) -> io::Result<crate::encrypted::EnrollmentSet> {
+        let (_, opt_in) = private_config(path)?;
+        let profile: Profile = crate::cloud::config_object(&opt_in)?;
+        let (file, bytes) = private_config(config)?;
+        if profile.version != 2
+            || !crate::recovery::is_digest(&profile.account_sha256)
+            || profile.editor_config_sha256 != crate::store::sha256_hex(&bytes)
+        {
+            return Err(io::Error::other("paired profile does not match the encrypted library"));
+        }
+        let directory = crate::cloud::config_object(&bytes)?;
+        if !matches!(directory, crate::encrypted::Profile::Directory { .. }) {
+            return Err(io::Error::other("paired sync requires an encrypted directory"));
+        }
+        let lease = Lease::acquire()?;
         let (library, binary) = profile.open_hardware(live)?;
-        Ok(Self {
+        let home = config.parent().ok_or_else(|| io::Error::other("missing profile directory"))?;
+        if !path.starts_with(home) || config != Path::new("/home/root/weft/cloud.json") {
+            return Err(io::Error::other("paired profiles must stay with the installed encrypted library"));
+        }
+        crate::native_capture::check_replica_state_roots(home, &profile.working_library)?;
+        let mut books = crate::encrypted::open(config, live, &file, directory)?;
+        let (receipt, binding) = books.pairing_receipt(&opt_in)?;
+        let new = match private_config(&receipt) {
+            Ok((_, bytes)) if bytes == binding.as_bytes() => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(activation, Activation::Install) => {
+                profile.seed.verify(&profile.working_library, live)?;
+                true
+            }
+            _ => return Err(io::Error::other("paired sync requires a verified installation")),
+        };
+        if !matches!(activation, Activation::Start) {
+            books.verify_directory().await?;
+            if new {
+                crate::store::install_new_file(&receipt, binding.as_bytes(), 0o600, || library.check_roots())?;
+            }
+        }
+        books.peer = Some(Arc::new(Self {
             library,
-            account: profile.account_sha256.clone(),
+            account: profile.account_sha256,
             binary,
-            lease: Lease::acquire()?,
+            lease,
             session: Mutex::default(),
             editor: Arc::new(watch::Sender::new(EditorState::default())),
-            recovery_held: Arc::new(AtomicBool::new(false)),
             worker_controls: Arc::new(watch::Sender::new(None)),
             requested: Notify::new(),
-        })
+        }));
+        Ok(books)
+    }
+
+    pub(crate) fn attach(self: &Arc<Self>, editor: &crate::server::AppState) -> crate::server::AppState {
+        let front = editor.dbus.as_ref().expect("paired editor bus").connection();
+        let events = editor.events.clone();
+        self.clone().run(front.clone(), move || {
+            let _ = events.send((String::new(), None));
+        });
+        crate::server::AppState {
+            store: crate::store::Store::new(self.library.working.clone()).with_stock_index(),
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            ..editor.clone()
+        }
     }
 
     pub(crate) fn request(&self) {
@@ -601,34 +523,17 @@ impl Peer {
         }
     }
 
-    pub(crate) async fn wait_for_editor(&self) {
-        let _ = self
-            .editor
-            .subscribe()
-            .wait_for(|state| {
-                state.auth.is_some()
-                    && state.flag.is_some()
-                    && state.process.as_ref().is_some_and(Editor::is_running)
-            })
-            .await;
-    }
-
-    // A relay pass can transfer several pages and assets under one writer
-    // boundary. The stock worker resumes only after the pass releases it.
-    pub(crate) async fn project(&self) -> io::Result<Projection<'_>> {
-        let mut session = self.session.lock().await;
-        if session
-            .active
-            .as_ref()
-            .and_then(|active| active.status.as_ref())
-            .is_some_and(|status| !status.is_finished())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "stock sync is still running",
-            ));
+    // Starting or parking the stock worker may take longer than a tablet
+    // save. Leave that work on the broker task and let the editor continue.
+    pub(crate) fn project(&self) -> io::Result<Projection<'_>> {
+        let session = self.session.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if session.failed {
+            return Err(io::Error::other("stock worker did not stop cleanly"));
         }
-        session.stop(&self.library).await?;
+        if session.active.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.library.check_roots()?;
         let state = self.editor.borrow();
         let admission = state
             .process
@@ -646,7 +551,7 @@ impl Peer {
         Ok(Projection { session, admission })
     }
 
-    pub(crate) fn run(self: Arc<Self>, front: Connection) {
+    fn run(self: Arc<Self>, front: Connection, scan: impl Fn() + Send + Sync + 'static) {
         tokio::spawn(async move {
             let mut poll = tokio::time::interval(Duration::from_secs(30));
             poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -679,7 +584,26 @@ impl Peer {
                 }
             });
             loop {
+                // Only this task starts and stops workers. No scan may
+                // touch the private library until shutdown has completed.
+                let completion = async {
+                    let mut session = self.session.lock().await;
+                    if let Some(status) = session.active.as_mut().and_then(|a| a.status.as_mut()) {
+                        return status.await.unwrap_or(None);
+                    }
+                    drop(session);
+                    std::future::pending().await
+                };
                 tokio::select! {
+                    biased;
+                    ended = completion => {
+                        let stopped = self.session.lock().await.stop(&self.library, ended).await;
+                        if stopped.is_err() {
+                            return;
+                        }
+                        scan();
+                        continue;
+                    }
                     _ = poll.tick() => {
                         if self.editor.borrow().auth.is_none() {
                             let _ = front.emit_signal(None::<&str>, PATH, INTERFACE, "requestTokenRefresh", &()).await;
@@ -687,7 +611,7 @@ impl Peer {
                     }
                     _ = self.requested.notified() => (),
                 }
-                if self.sync(&front).await.is_err() {
+                if self.sync(&front, &scan).await.is_err() {
                     // Qt and transport errors can include token-bearing bodies.
                     eprintln!("paired sync: stock request failed");
                 }
@@ -695,16 +619,16 @@ impl Peer {
         });
     }
 
-    async fn sync(&self, front: &Connection) -> Result<(), Error> {
+    async fn sync(&self, front: &Connection, scan: &(impl Fn() + Sync)) -> Result<(), Error> {
         let mut session = self.session.lock().await;
-        if session.failed || self.recovery_held.load(Ordering::Acquire) {
+        if session.failed {
             return Ok(());
         }
         let state = self.editor.borrow().clone();
         let (Some(editor), Some(_), Some(flag)) =
             (state.process.clone(), state.auth.as_ref(), state.flag)
         else {
-            session.stop(&self.library).await?;
+            session.stop(&self.library, None).await?;
             return Ok(());
         };
         let owner = fdo::DBusProxy::new(front).await?;
@@ -719,7 +643,7 @@ impl Peer {
                 .as_ref()
                 .is_some_and(|active| active.editor != editor || !active.admission.current())
         {
-            session.stop(&self.library).await?;
+            session.stop(&self.library, None).await?;
             if !current_editor {
                 self.editor.send_if_modified(|state| {
                     if state.process.as_ref() != Some(&editor) {
@@ -740,22 +664,25 @@ impl Peer {
         // A successful reply and a timeout both leave a generation to inspect.
         // The first run also scans any generation left by a daemon restart.
         if let Some(active) = session.active.as_mut() {
-            if active
-                .status
-                .as_ref()
-                .is_some_and(|status| !status.is_finished())
-            {
+            if active.status.is_some() {
                 active.apply_environment(&state, &admission).await?;
+            } else {
+                session.stop(&self.library, None).await?;
             }
             return Ok(());
         }
         if !session.has_capture() {
+            // Remember the request that arrived before the scan. A failed
+            // batch also needs a scan, but must wait for the next request.
+            session.requested = true;
+            scan();
             return Ok(());
         }
         if !crate::stock_service_excluded() {
             return Err(io::Error::other("stock system unit is not held").into());
         }
         session.captured = None;
+        session.requested = false;
         let (worker, connection, owner) =
             Worker::start(&self.library, &self.lease, &self.binary).await?;
         let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
@@ -819,7 +746,7 @@ impl Peer {
         })
         .await;
         let Ok(Ok((mut statuses, acknowledged))) = request else {
-            session.stop(&self.library).await?;
+            session.stop(&self.library, None).await?;
             return Err(io::Error::other("stock did not accept the request").into());
         };
         active.status = Some(tokio::spawn(async move {
@@ -864,7 +791,7 @@ impl Session {
         self.baseline.as_ref().is_some_and(ObservationAdmission::current)
     }
 
-    async fn stop(&mut self, library: &Library) -> io::Result<()> {
+    async fn stop(&mut self, library: &Library, batch_ended: Option<i32>) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other(
                 "stock writer did not reach a verified checkpoint",
@@ -872,14 +799,6 @@ impl Session {
         }
         let has_baseline = self.has_baseline();
         if let Some(active) = self.active.as_mut() {
-            let batch_ended = match active.status.take() {
-                Some(status) if status.is_finished() => status.await.unwrap_or(None),
-                Some(status) => {
-                    status.abort();
-                    None
-                }
-                None => None,
-            };
             // A worker parked before dispatch has no accepted batch to
             // interrupt. Its private files still go through the next scan.
             if let Err(error) = active.worker.stop(!active.dispatched || batch_ended.is_some()).await {

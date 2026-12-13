@@ -32,7 +32,7 @@ fn inode(metadata: &fs::Metadata) -> Inode {
 }
 
 pub(crate) struct Library {
-    working: PathBuf,
+    pub(crate) working: PathBuf,
     live: PathBuf,
     source: File,
     target: File,
@@ -65,33 +65,17 @@ impl Library {
         self.source.sync_all()
     }
 
-    pub(crate) fn verify_replica_separation(
-        &self,
-        live: &Path,
-        working: &Path,
-        editor_state: &Path,
-        stock_state: &Path,
-    ) -> io::Result<()> {
-        if live != self.live
-            || working != self.working
-            || live != Path::new(crate::native_capture::LIVE_ROOT)
+    pub(super) fn check_roots(&self) -> io::Result<()> {
+        if inode(&self.working.symlink_metadata()?) != inode(&self.source.metadata()?)
+            || inode(&self.live.symlink_metadata()?) != inode(&self.target.metadata()?)
         {
-            return Err(io::Error::other(
-                "paired sync requires the pinned native libraries",
-            ));
+            return Err(io::Error::other("paired library changed"));
         }
-        let (source, target) = crate::native_capture::open_stock_library(working, live)?;
-        if inode(&source.metadata()?) != inode(&self.source.metadata()?)
-            || inode(&target.metadata()?) != inode(&self.target.metadata()?)
-        {
-            return Err(io::Error::other(
-                "paired sync library changed after validation",
-            ));
-        }
-        crate::native_capture::check_replica_state_roots(editor_state, stock_state, working)
+        Ok(())
     }
 
     fn mount(&self) -> io::Result<Mount> {
+        self.check_roots()?;
         Ok(Mount {
             source: CString::new(self.working.as_os_str().as_bytes())?,
             target: CString::new(self.live.as_os_str().as_bytes())?,

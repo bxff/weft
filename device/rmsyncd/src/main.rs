@@ -24,8 +24,6 @@ enum SyncMode {
     Offline,
     Ordinary(cloud::CloudConfig),
     Encrypted(encrypted::EnrollmentSet),
-    #[cfg(target_os = "linux")]
-    Paired(Box<paired::Profile>, std::sync::Arc<paired::Peer>, cloud::CloudConfig),
 }
 
 fn arg(name: &str) -> Option<String> {
@@ -219,12 +217,16 @@ async fn main() {
             {
                 return Err("paired sync requires the live tablet and current firmware interface".into());
             }
-            paired::Profile::load(Path::new(&profile))?
-                .check(live_root, Path::new(&config), flag("--require-paired-seed"))
-                .await
+            let activation = if flag("--require-paired-seed") {
+                paired::Activation::Install
+            } else {
+                paired::Activation::Check
+            };
+            paired::Peer::open(Path::new(&profile), Path::new(&config), live_root, activation).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         }.await;
         match check {
-            Ok(()) => println!("weft-paired-profile=v1"),
+            Ok(()) => println!("weft-paired-profile=v2"),
             Err(error) => {
                 eprintln!("paired sync preflight: {error}");
                 std::process::exit(78);
@@ -389,7 +391,7 @@ async fn main() {
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
-    let mode = (|| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+    let mode = async {
         #[cfg(not(target_os = "linux"))]
         if flag("--paired-profile") {
             return Err("paired sync requires a tablet".into());
@@ -399,10 +401,8 @@ async fn main() {
             let path = arg("--paired-profile")
                 .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
                 .ok_or("paired sync: a profile requires the live tablet service")?;
-            let profile = paired::Profile::load(Path::new(&path))?;
-            let config = profile.editor_config(&cloud_config_path)?;
-            let peer = paired::Peer::open(&profile, live_root)?;
-            return Ok(SyncMode::Paired(Box::new(profile), std::sync::Arc::new(peer), config));
+            let books = paired::Peer::open(Path::new(&path), &cloud_config_path, live_root, paired::Activation::Start).await?;
+            return Ok(SyncMode::Encrypted(books));
         }
         let (file, bytes) = match encrypted::read_config(&cloud_config_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMode::Offline),
@@ -411,8 +411,8 @@ async fn main() {
         if let Ok(profile) = cloud::config_object(&bytes) {
             return Ok(SyncMode::Encrypted(encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?));
         }
-        Ok(SyncMode::Ordinary(cloud::parse_config(&cloud_config_path, &bytes)?))
-    })().unwrap_or_else(|error| {
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(SyncMode::Ordinary(cloud::parse_config(&cloud_config_path, &bytes)?))
+    }.await.unwrap_or_else(|error| {
         eprintln!("rmsyncd: {error}");
         std::process::exit(78);
     });
@@ -434,7 +434,7 @@ async fn main() {
             std::process::exit(78);
         }
         #[cfg(target_os = "linux")]
-        let service = if let SyncMode::Paired(_, peer, _) = &mode {
+        let service = if let SyncMode::Encrypted(encrypted::EnrollmentSet { peer: Some(peer), .. }) = &mode {
             if profile != dbus::Profile::Current {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
@@ -494,8 +494,8 @@ async fn main() {
 
     // cloud sync (enabled by `weft link` writing cloud.json)
     let state_path = cloud_config_path.with_file_name("cloud-state.json");
-    let _stock_watcher: Option<notify::RecommendedWatcher> = match mode {
-        SyncMode::Offline => None,
+    match mode {
+        SyncMode::Offline => (),
         SyncMode::Encrypted(books) => {
             let tablet = state.clone();
             tokio::spawn(async move {
@@ -504,20 +504,9 @@ async fn main() {
                 }
                 encrypted::spawn(books, &tablet);
             });
-            None
         }
-        SyncMode::Ordinary(config) => {
-            cloud::spawn(state.clone(), config, state_path);
-            None
-        }
-        #[cfg(target_os = "linux")]
-        SyncMode::Paired(profile, peer, config) => {
-            Some(profile.attach(peer, state.clone(), config, state_path).await.unwrap_or_else(|error| {
-                eprintln!("paired sync: {error}");
-                std::process::exit(78);
-            }))
-        }
-    };
+        SyncMode::Ordinary(config) => cloud::spawn(state.clone(), config, state_path),
+    }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real
     // OTA). Injects weft's unit into a staged OTA's inactive slot before the

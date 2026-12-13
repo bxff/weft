@@ -14,7 +14,7 @@ impl Directory {
         sync: &relay::Connection,
         additions: &mut Vec<Entry>,
     ) -> io::Result<()> {
-        let mut guard = peer.project().await?;
+        let mut guard = peer.project()?;
         guard.begin_capture();
         let current = || guard.admission.current();
         let changed = self
@@ -27,8 +27,7 @@ impl Directory {
                 (sync, additions),
             )
             .await?;
-        guard.captured();
-        if changed {
+        if guard.captured() || changed {
             peer.request();
         }
         Ok(())

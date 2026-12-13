@@ -63,6 +63,8 @@ pub(crate) struct Enrollment {
 }
 
 pub struct EnrollmentSet {
+    #[cfg(target_os = "linux")]
+    pub(crate) peer: Option<Arc<crate::paired::Peer>>,
     directory: Option<Box<library::Directory>>,
     books: Vec<Notebook>,
     sync: Option<relay::Connection>,
@@ -257,6 +259,8 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
     let (encrypted, sync) = match profile {
         Profile::Directory { directory, sync } => {
             return Ok(EnrollmentSet {
+                #[cfg(target_os = "linux")]
+                peer: None,
                 directory: Some(Box::new(directory.open(&sync, parent, &live)?)),
                 books: vec![],
                 sync: Some(sync),
@@ -270,6 +274,8 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
         .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None))
         .collect::<io::Result<_>>()?;
     Ok(EnrollmentSet {
+        #[cfg(target_os = "linux")]
+        peer: None,
         directory: None,
         books,
         sync,
@@ -842,6 +848,13 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
     if let Some(connection) = enrolled.sync {
         let connection = Arc::new(connection);
         if let Some(directory) = enrolled.directory {
+            #[cfg(target_os = "linux")]
+            let mut directory = directory;
+            #[cfg(target_os = "linux")]
+            if let Some(peer) = enrolled.peer {
+                let stock = peer.attach(&state);
+                directory.paired = Some((peer, stock));
+            }
             directory.spawn(connection, state, registry.clone());
         } else {
             tokio::spawn(relay::poll(connection, registry.clone()));

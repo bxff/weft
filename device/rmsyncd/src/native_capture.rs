@@ -586,15 +586,13 @@ pub(crate) fn open_stock_library(path: &Path, live: &Path) -> io::Result<(File, 
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn check_replica_state_roots(editor: &Path, stock: &Path, working: &Path) -> io::Result<()> {
+pub(crate) fn check_replica_state_roots(editor: &Path, working: &Path) -> io::Result<()> {
     let editor_dir = CaptureDirectory::open(editor)?;
-    let stock_dir = CaptureDirectory::open(stock)?;
     let working = CaptureDirectory::open(working)?;
-    if editor_dir.path != editor || stock_dir.path != stock {
+    if editor_dir.path != editor {
         return Err(invalid("replica state directories require canonical paths"));
     }
-    require_private(&stock_dir.file, "stock replica state must be private")?;
-    check_roots(&[&editor_dir, &stock_dir, &working], Path::new(LIVE_ROOT))
+    check_roots(&[&editor_dir, &working], Path::new(LIVE_ROOT))
 }
 
 fn open_roots(input: &Path, spool: &Path, native_root: &Path) -> io::Result<CaptureRoots> {
