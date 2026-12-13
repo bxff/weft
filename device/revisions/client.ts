@@ -119,6 +119,8 @@ const pieceSize = 16 * 1024 * 1024
 type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
 type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy }
 const annotations = Symbol()
+const duplicate = Symbol()
+export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
 type NewBook = { entry: Entry; initial: Upload[]; parts: Uint8Array[] }
 const transfer = Symbol()
 
@@ -1164,6 +1166,18 @@ export class Library {
         }
         child.book[guard] = () => this.#guard(document)
         return child
+    }
+
+    // Tablet duplicates have new document and page IDs. Check an explicitly
+    // selected original locally before offering to copy its browser shapes.
+    async recoverShapes(source: string, target: string, approved?: ShapeMatch) {
+        if (source === target) throw Error('Choose a different notebook')
+        const original = await this.open(source)
+        try {
+            const copy = await this.open(target)
+            try { return await copy.book[duplicate](original.book, approved) }
+            finally { copy.book.close() }
+        } finally { original.book.close() }
     }
 
     async add(files: (string | Folder)[]) {
@@ -2567,6 +2581,64 @@ export class Notebook {
         // own work to its merge base, never to today's live page.
         const separate = held.filter(id => !this.index.same_page(this.mergeBase(id), id, page))
         return { parent, versions, sources, separate, pending, template, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+    }
+
+    async [duplicate](original: Notebook, approved?: ShapeMatch): Promise<ShapeMatch> {
+        const mismatch = Object.assign(Error('Each page must match once, without photos or existing shapes on the copy.'), { status: 422 })
+        const stale = Object.assign(Error('Sync both notebooks and check the pages again.'), { status: 409 })
+        const scan = async (book: Notebook) => {
+            const tip = book.head(book.library)!
+            const pages = await book.pages(tip)
+            if (!pages.length || pages.length > 32) throw mismatch
+            const templates = await book.read(tip, 'pagedata')
+            if (templates && new TextDecoder().decode(templates).split('\n').some(line => line.trim() && line.trim() !== 'Blank')) throw mismatch
+            const files = new Map<string, { id: string; overlay?: Uint8Array }>()
+            let size = 0
+            for (const id of pages) {
+                const ink = await book.read(tip, id + '/ink')
+                const overlay = await book.read(tip, id + '/overlay')
+                if (!ink) throw mismatch
+                size += ink.length + (overlay?.length ?? 0)
+                if (size > (16 << 20) ||
+                    (await book.pageInfo(tip, id)).template !== 'Blank' || book.assets(tip, id).length ||
+                    book.index.check_page('new', tip, id, ink, overlay).length) throw mismatch
+                const hash = Vault.id(ink)
+                if (files.has(hash)) throw mismatch
+                files.set(hash, { id, ...(overlay && { overlay }) })
+            }
+            return { tip, files }
+        }
+        const from = await scan(original), to = await scan(this)
+        if (from.files.size !== to.files.size) throw mismatch
+        const edits: [string, Uint8Array | undefined, Uint8Array][] = []
+        let shapes = 0
+        for (const [hash, { id, overlay }] of to.files) {
+            const source = from.files.get(hash)
+            const current = parseOverlay(overlay)
+            if (!source || current.shapes.length || current.tombstones) throw mismatch
+            if (!source.overlay) continue
+            const data = parseOverlay(source.overlay)
+            if (!data.shapes.length) continue
+            if (data.shapes.some(s => s.state !== 'live')) throw mismatch
+            shapes += data.shapes.length
+            edits.push([id + '/overlay', overlay, source.overlay])
+        }
+        if (!shapes) throw mismatch
+        const match = { source: from.tip, target: to.tip, shapes, pages: to.files.size }
+        if (approved && (approved.source !== from.tip || approved.target !== to.tip)) throw stale
+        if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Recovery requires Web Locks')
+        return this.withEditor(async () => {
+            for (const [book, tip] of [[original, from.tip], [this, to.tip]] as const) {
+                const writer = await book.checkEditor()
+                if (book.head(book.library) !== tip || book.editorUpdate() || writer && book.index.needs_merge(writer)) throw stale
+            }
+            if (approved) {
+                const changes = new Changes()
+                for (const edit of edits) changes.put(...edit)
+                await this.commitLive(to.tip, changes)
+            }
+            return match
+        })
     }
 
     async restorePage(page: string, parent: string, source: string) {

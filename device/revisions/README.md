@@ -251,6 +251,8 @@ To remove a page, leave its ID out of the list and pass `{ retire: uuid }`. Its 
 
 To set up a new tablet with several notebooks, call `Notebook.recover` for each one on the same relay. Pass the open sessions to `restoreTablet(deviceToken, sessions)` and save the returned profile on the new tablet. Use a fresh encrypted tablet token. Each notebook starts at its own verified revision.
 
+To [recover shapes on a tablet duplicate](../../apps/web/src/lib/docs/content/library.md#recover-shapes-on-a-duplicate), call `const match = await library.recoverShapes(originalId, copyId)`. Check `match.pages` and `match.shapes`, then pass `match` as the third argument to copy the shapes. If either notebook changes between calls, check the pages again.
+
 ### Named drafts
 
 A draft starts at a notebook revision and shares the files already there. Its name and changes are encrypted. Anyone with notebook access and its key can read a synced draft. Only the client with its local writer record can keep editing it. Use persistent storage if you’ll close the app before you’re done.

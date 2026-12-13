@@ -7,6 +7,14 @@ The cover in [My files](/library) comes from your tablet. If the tablet hasn’t
 
 Choose **Sort documents → Synced size** to find large files. Sizes include synced attachments and history. They’re available online for files synced to Weft.
 
+## Recover shapes on a duplicate
+
+Moving a notebook keeps its editable shapes. Duplicating it on the tablet gives the copy a new ID. Your shapes may look like ordinary ink there.
+
+Sync both notebooks before editing the copy. In the copy’s menu, choose **Recover shapes**, select the original and choose **Check pages**. If the pages match, choose **Copy editable shapes**.
+
+Each page needs an exact match in the original. This works with up to 32 blank-template pages and 16 MiB per notebook, without photos.
+
 ## Choose what syncs
 
 In [Settings](/settings), open **Storage & sync**. Uncheck a notebook or folder to pause it. It disappears from **My files** in Weft. Copies already saved on the relay stay there. Check it again to resume. A notebook you paused separately stays paused when you turn its folder back on.

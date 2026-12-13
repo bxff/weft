@@ -111,6 +111,28 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     expect(lines).toHaveLength(1)
 })
 
+test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Original')
+    await openNotebook(page, 'Original')
+    await addText(page, 'Keep me editable')
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
+    const download = page.waitForEvent('download')
+    await page.getByText('Download .rm (reMarkable)').click()
+    const buffer = await readFile(await (await download).path())
+    await button(page, 'Close').click()
+    await expect(page.getByLabel('Import files')).toBeEnabled()
+    await page.getByLabel('Import files').setInputFiles({ name: 'Copy.rm', mimeType: 'application/octet-stream', buffer })
+    await button(page, 'Actions for Copy').click()
+    await page.getByRole('menuitem', { name: 'Recover shapes' }).click()
+    await page.getByLabel('Original notebook').selectOption({ index: 1 })
+    await button(page, 'Check pages').click()
+    await button(page, 'Copy editable shapes').click()
+    await openNotebook(page, 'Copy')
+    await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Keep me editable')
+})
+
 test('sticky notes, styled strokes and highlights reopen as editable shapes', async ({ page, browser }) => {
     const key = await createLibrary(page)
     await createItem(page, 'Shapes')

@@ -3,7 +3,7 @@
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, SquareCheck, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
+    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -76,7 +76,8 @@
     })
     const cards = $derived([...entries.values()].map(card))
     const path = $derived(folderPath(folder, cards))
-    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise'; item: Item; file?: File }>()
+    type Match = Awaited<ReturnType<Library['recoverShapes']>> & { original: string }
+    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise' | 'recover'; item: Item; file?: File; match?: Match }>()
     let fileTarget = $state('')
     let grid = $state<ReturnType<typeof LibraryGrid>>()
     let identity = $state<string | null>(null)
@@ -517,6 +518,7 @@
         | { sync: string; enabled: boolean }
         | { page: string; name: string; previous: string | undefined } | { template: string }
         | { request: string } | { original: Item } | { move: Item[]; parent: string }
+        | { recover: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action, linkedPage?: string) {
@@ -550,6 +552,17 @@
                     imports = imports.slice(1)
                     if (issue) error += '“' + next.file.name + '” ' + issue + ' '
                 }
+            } else if (typeof action === 'object' && 'recover' in action) {
+                if (editing?.kind !== 'recover') return
+                const { item, match } = editing
+                const approved = match?.original === action.recover ? match : undefined
+                editing = { kind: 'recover', item }
+                const result = await library!.recoverShapes(action.recover, item.document, approved)
+                if (!current()) return
+                if (approved) {
+                    status = 'Copied editable shapes to “' + item.metadata.visibleName + '”.'
+                    dismiss()
+                } else editing = { ...editing, match: { ...result, original: action.recover } }
             } else if (typeof action === 'object' && 'sync' in action) {
                 syncError = ''
                 await library!.setSync(action.sync, action.enabled)
@@ -726,6 +739,11 @@
                     : (cause as { status?: number }).status === 409
                         ? 'The selection changed. Close this dialog and select the items again.'
                         : 'Couldn’t confirm the move. Check the folder before trying again.'
+                : typeof action === 'object' && 'recover' in action ? (cause as { status?: number })?.status === 409
+                    ? 'A notebook changed. Sync both notebooks and check the pages again.'
+                    : (cause as { status?: number })?.status === 422
+                        ? 'Use an unedited copy of a notebook with shapes. Each page must match once, with a blank background and no photos.'
+                        : 'Couldn’t confirm the copy. Sync both notebooks and try again.'
                 : typeof action === 'object' && 'original' in action ? 'Couldn’t download the original PDF.'
                 : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
                 : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
@@ -787,6 +805,11 @@
                     </DropdownMenu.Item>
                     <DropdownMenu.Item onSelect={() => void run({ original: item })}>
                         <Download size={16} /> Download original PDF
+                    </DropdownMenu.Item>
+                {/if}
+                {#if item.kind === 'notebook'}
+                    <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'recover', item } }}>
+                        <Shapes size={16} /> Recover shapes
                     </DropdownMenu.Item>
                 {/if}
                 <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={select}>
@@ -1154,7 +1177,9 @@
             <PdfRevision {library} {access} file={editing.file} original={card(editing.item)} close={() => { list(); dismiss() }} />
         {:else if editing && editing.kind !== 'revise'}
             {@const item = editing.item}
-            <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} {busy} {error}
+            <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} {busy} {error}
+                docs={editing.kind === 'recover' ? cards.filter(doc => !entries.get(doc.id)?.availability) : cards}
+                match={editing.match} recover={source => run({ recover: source })}
                 close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ move: [item], parent })} />
         {:else if error && !grid?.inDialog()}
             <p role="alert" class="mt-3 text-red">{error}</p>
