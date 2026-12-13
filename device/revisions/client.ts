@@ -1328,14 +1328,14 @@ export class Notebook {
     private async checkPages(parent: string, source: string) {
         const [catalogue, base, after] = this.index.check_pages(parent, source)
         await this.checkBindings(parent, source, this.index.changed_pages(parent, source))
-        if (!catalogue || !base) return
+        if (!catalogue) return
         const read = async (id: string, key: string) => {
             const bytes = await this.read(id, key)
             if (!bytes) throw 'Overlapping edits'
             return bytes
         }
-        const bytes = await read(catalogue, 'content'), prior = await read(base, 'content')
-        if (after) independent_move(await read(base, 'metadata'), await read(after, 'metadata'), prior, bytes)
+        const bytes = await read(catalogue, 'content'), prior = base ? await read(base, 'content') : undefined
+        if (after && base && prior) independent_move(await read(base, 'metadata'), await read(after, 'metadata'), prior, bytes)
         this.index.check_pages(parent, source, bytes, prior)
     }
 

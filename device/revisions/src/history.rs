@@ -1653,32 +1653,56 @@ impl History {
         let local = self.version(parent, "content");
         let incoming = self.version(source, "content");
         let prior = self.version(&base, "content");
-        // A first annotation can use an existing PDF or EPUB page. Hold
-        // an unlisted native file until the writer supplies its catalogue.
-        let mut fresh = BTreeSet::new();
-        if prior.is_some() && incoming.is_some() {
-            for (key, file) in self.latest_since(source, &base) {
-                if native_ink(key) && file.value.is_some() && self.version(parent, key).is_none() {
-                    fresh.insert(page(key));
-                }
-            }
-        }
-        let listed = |bytes: &[u8], mut fresh: BTreeSet<&str>| {
-            if !fresh.is_empty() {
+        // A retired page can still have bytes in history. Check all edits
+        // against the active list, including changes to existing files.
+        let changed = |tip: &str, other: &str| {
+            self.latest_since(tip, &base)
+                .into_iter()
+                .filter_map(|(key, file)| {
+                    let id = page(key);
+                    (crate::catalogue::uuid(id)
+                        && file.value != self.version(&base, key)
+                        && file.value != self.version(other, key))
+                    .then_some(id)
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let listed = |bytes: &[u8], mut required: BTreeSet<&str>| {
+            if !required.is_empty() {
                 for id in
                     crate::catalogue::document_pages(bytes).map_err(|_| "Overlapping edits")?
                 {
-                    fresh.remove(id.as_str());
+                    required.remove(id.as_str());
                 }
             }
-            fresh.is_empty().then_some(()).ok_or("Overlapping edits")
+            required.is_empty().then_some(()).ok_or("Overlapping edits")
         };
-        if local == incoming && fresh.is_empty() {
+        // Page-only histories may receive their first catalogue from either
+        // side. All changes must fit the sole list we can publish.
+        if local == incoming || prior.is_none() && (local.is_none() || incoming.is_none()) {
+            let Some(expected) = local.or(incoming) else {
+                return Ok(vec![]);
+            };
+            let mut required = changed(source, parent);
+            if prior.is_none() {
+                required.extend(changed(parent, source));
+            }
+            if required.is_empty() {
+                return Ok(vec![]);
+            }
+            let Some(bytes) = content else {
+                let id = if local.is_some() { parent } else { source };
+                return Ok(vec![id.to_owned()]);
+            };
+            if hash(Some(&bytes)) != Some(expected) {
+                return Err(STALE);
+            }
+            listed(&bytes, required)?;
             return Ok(vec![]);
         }
-        let (catalogue, edits) = if local != incoming && local == prior {
+        let (catalogue, edits) = if local == prior {
             (source, parent)
-        } else if local != incoming && incoming == prior {
+        } else if incoming == prior {
             (parent, source)
         } else {
             // A merge can acknowledge a second view of the same notebook.
@@ -1688,26 +1712,17 @@ impl History {
             };
             if hash(Some(&bytes)) != incoming
                 || hash(original.as_deref()) != local
-                || local != incoming
-                    && !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
+                || !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
             {
                 return Err("Overlapping edits");
             }
-            listed(&bytes, fresh)?;
+            listed(&bytes, changed(source, parent))?;
             return Ok(vec![]);
         };
-        let mut required = BTreeSet::new();
-        for (key, file) in self.latest_since(edits, &base) {
-            if crate::catalogue::uuid(page(key))
-                && file.value != self.version(&base, key)
-                && file.value != self.version(catalogue, key)
-            {
-                required.insert(page(key));
-            }
-        }
+        let required = changed(edits, catalogue);
         // The companion can install an added notebook page only if this
         // merge also introduces its native file. Never reuse an orphan.
-        let incoming_catalogue = catalogue == source && prior.is_some() && incoming.is_some();
+        let incoming_catalogue = catalogue == source && incoming.is_some();
         let Some(bytes) = content else {
             if self.version(edits, "metadata") != self.version(&base, "metadata")
                 && self.version(catalogue, "metadata") == self.version(&base, "metadata")
@@ -1731,11 +1746,16 @@ impl History {
                 .ok_or("Overlapping edits")?;
             for page in changes.added {
                 let key = format!("{page}/ink");
-                if !fresh.remove(page.as_str()) || self.version(&base, &key).is_some() {
+                if self.version(parent, &key).is_some()
+                    || self.version(&base, &key).is_some()
+                    || self.version(source, &key).is_none()
+                {
                     return Err("Overlapping edits");
                 }
             }
-            listed(&bytes, fresh)?;
+            let mut incoming_pages = changed(source, parent);
+            incoming_pages.retain(|page| !changes.retired.contains(*page));
+            listed(&bytes, incoming_pages)?;
         }
         if !required.is_empty() {
             self.check_background(

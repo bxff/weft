@@ -1267,7 +1267,14 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         incoming.put(added + '/ink', undefined, blank.serialize())
         clock.put('content', undefined, pages)
         incoming.put('content', pages, more)
-        const anchor = await book.stage(main, book.head(main)!, clock)
+        const firstListing = new Changes()
+        firstListing.put('content', undefined, pages)
+        firstListing.put(added + '/ink', undefined, blank.serialize())
+        const legacy = book.head(main)!
+        const hidden = await book.stage('0b'.repeat(16), legacy, firstListing, Action.Fork)
+        await book.publish(hidden)
+        await expect(book.stageMerge(main, legacy, hidden)).rejects.toBe('Overlapping edits')
+        const anchor = await book.stage(main, legacy, clock)
         await book.publish(anchor)
         // A partially written catalogue cannot publish a page without its native file.
         const partial = new Changes()

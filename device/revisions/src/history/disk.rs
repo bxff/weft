@@ -622,7 +622,9 @@ impl Journal {
             .changed_pages(parent, source)
             .map_err(io::Error::other)?;
         self.check_bindings(parent, source, &pages)?;
-        if let [id, base, edits @ ..] = inputs.as_slice() {
+        if let [id] = inputs.as_slice() {
+            check(Some(read(id, "content")?), None)?;
+        } else if let [id, base, edits @ ..] = inputs.as_slice() {
             let pages = read(id, "content")?;
             let prior = read(base, "content")?;
             if let [after] = edits {
@@ -1232,6 +1234,20 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         log.append(&Vault::id(&packet), &packet).unwrap();
         assert!(log.submission(&Vault::id(&packet), &packet).is_ok());
         assert!(log.check_pages(&parent, &source).is_err());
+
+        // Retired ink stays readable, but it is no longer a writable page.
+        let adopted = Vault::id(&packet);
+        let late = save(
+            &mut log,
+            &"03".repeat(16),
+            &adopted,
+            Action::Mirror,
+            (ink.as_str(), b"late"),
+        );
+        assert_eq!(
+            log.check_pages(&adopted, &late).unwrap_err().to_string(),
+            "Overlapping edits"
+        );
     }
 }
 
