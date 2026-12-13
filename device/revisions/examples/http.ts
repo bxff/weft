@@ -66,7 +66,8 @@ async function handle(req: Request, url: URL, library: Library) {
             const metadata = await book.read(at, 'metadata')
             if (!metadata) return missing()
             const { visibleName: name, parent, pinned = false } = JSON.parse(new TextDecoder().decode(metadata))
-            return json({ id, revision: at, doc: { ...item, name, parent, pinned, listingRevision: at, pages: order.map(id => ({ id })) } })
+            const names = await book.pageNames(at, order)
+            return json({ id, revision: at, doc: { ...item, name, parent, pinned, listingRevision: at, pages: order.map(id => ({ id, name: names[id] })) } })
         }
         if (pages !== 'pages' || !page) return missing()
         if (!file && resource === 'revert' && req.method === 'POST') {
@@ -75,6 +76,11 @@ async function handle(req: Request, url: URL, library: Library) {
             return json({ revision: await book.restorePage(page, target.revision, target.source) })
         }
         if (!order.includes(page)) return missing()
+        if (!file && resource === 'name' && req.method === 'PATCH') {
+            const draft = await body(req)
+            if (!revision(draft?.revision) || typeof draft.name !== 'string') return invalid()
+            return json({ revision: await book.updatePageName(draft.revision, page, draft.name) })
+        }
         if (!file && resource === 'text' && req.method === 'PUT') {
             const draft = await body(req)
             if (!revision(draft?.revision) || typeof draft.text !== 'string' || /[\ud800-\udfff]/u.test(draft.text)) return invalid()

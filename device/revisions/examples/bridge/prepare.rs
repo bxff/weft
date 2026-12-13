@@ -64,6 +64,8 @@ pub fn journal(relay: &str, file: &[u8], dir: &Path) -> Result<String, Box<dyn s
             let valid = match name.as_str() {
                 "content" | "metadata" => first,
                 "pagedata" | "origin/point" => true,
+                _ if catalogue::named_page(&name).is_some() => std::str::from_utf8(&bytes)
+                    .is_ok_and(|v| !v.is_empty() && v.encode_utf16().count() <= 256),
                 _ => name.split_once('/').is_some_and(|(page, item)| {
                     catalogue::uuid(page)
                         && match item {

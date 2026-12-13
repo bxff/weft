@@ -1770,7 +1770,7 @@ impl History {
             self.latest_since(tip, &base)
                 .into_iter()
                 .filter_map(|(key, file)| {
-                    let id = page(key);
+                    let id = crate::catalogue::named_page(key).unwrap_or_else(|| page(key));
                     (crate::catalogue::uuid(id)
                         && file.value != self.version(&base, key)
                         && file.value != self.version(other, key))
@@ -2227,6 +2227,14 @@ impl History {
         Ok(revisions)
     }
 
+    pub fn named_pages(&self, tip: &str) -> Vec<String> {
+        self.keys(tip)
+            .into_iter()
+            .filter_map(crate::catalogue::named_page)
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn assets(&self, tip: &str, group: &str) -> Vec<String> {
         self.keys(tip)
             .into_iter()
@@ -2408,6 +2416,21 @@ impl History {
             offset: 0,
             value: None,
         })
+    }
+
+    // A browser bookmark is local to this notebook and only valid while
+    // the tablet still reports the same last-opened page and clock.
+    pub fn seal_position(&self, hint: &str, page: &str) -> Result<Vec<u8>, &'static str> {
+        self.vault
+            .encrypt(Kind::Data, page.as_bytes(), &format!("position/{hint}"))
+    }
+
+    pub fn open_position(&self, hint: &str, sealed: &[u8]) -> Option<String> {
+        let page = self
+            .vault
+            .decrypt(Kind::Data, sealed, &format!("position/{hint}"))
+            .ok()?;
+        String::from_utf8(page).ok()
     }
 
     // A cache is disposable. Only an exact version on the replay path can

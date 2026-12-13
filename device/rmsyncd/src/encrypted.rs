@@ -672,8 +672,8 @@ fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     crate::store::read_stable(&file, MAX_PAGE_BYTES, Some(stamp))
 }
 
-// Browser shapes and script receipts stay in the encrypted journal. Verify their bytes before
-// adopting the revision, but only project native files into Xochitl.
+// Keep page names, browser shapes and script receipts in the encrypted journal.
+// Verify their bytes before adopting the revision. Project only native files.
 fn native_keys<'a>(
     log: &Journal,
     tip: &str,
@@ -682,6 +682,7 @@ fn native_keys<'a>(
     let mut native = BTreeSet::new();
     for key in keys {
         if matches!(key, "origin/point" | "api/text" | "api/pdf")
+            || weft_revisions::catalogue::named_page(key).is_some()
             || key.strip_suffix("/overlay").is_some_and(uuid)
         {
             log.read(tip, key)?;
@@ -1173,6 +1174,7 @@ mod tests {
                     format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#).into_bytes(),
                 ),
                 (&key, original.to_vec()),
+                (&format!("page-{page}/name"), b"Session".to_vec()),
             ]
             .map(|(k, v)| Ok((k.to_owned(), v))),
             || Ok(()),

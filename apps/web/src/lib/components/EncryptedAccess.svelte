@@ -2,7 +2,7 @@
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, SquareCheck, Pencil, Pin, PinOff, Upload, X } from '@lucide/svelte'
+    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, SquareCheck, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -11,6 +11,7 @@
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
+    import NotebookHeader from './NotebookHeader.svelte'
     import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
@@ -144,12 +145,15 @@
     const active = $derived(session && entries.get(session.document))
     const excluded = $derived(!!(library && session && !active))
     let pages = $state<string[]>([])
+    let names = $state.raw<Record<string, string>>({})
+    let title = $state('')
     let index = $state(0)
     let displayed = $state('')
     let preview = $state.raw<PageHistory>()
     let menuTarget = $state<HTMLSpanElement>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
+    let header = $state.raw<ReturnType<typeof NotebookHeader>>()
     let status = $state('')
     let notice = $state('')
     let pendingText = $state(false)
@@ -234,10 +238,11 @@
                 // or an unfinished text edit defers only the local handoff.
                 const page = pages[index]!
                 const order = await book.pages(target)
+                const labels = await book.pageNames(target, order)
                 const next = order.indexOf(page)
                 const data = next < 0 ? undefined : await book.page(target, page)
                 const idle = editor?.idleNotebook()
-                if (!current() || idle?.localRevision !== parent) return
+                if (!current() || header?.picking() || idle?.localRevision !== parent) return
                 busy = true
                 try {
                     const revision = await book.adoptEditor(parent, target)
@@ -247,6 +252,7 @@
                     else {
                         displayed = revision
                         pages = order
+                        names = labels
                         index = next
                         try {
                             idle.refreshJournal(parent, { revision, ...data })
@@ -297,13 +303,16 @@
         session = canvas = preview = undefined
         displayed = ''
         pages = []
+        names = {}
+        title = ''
         index = 0
     }
 
     async function readPage(requested?: number, history?: PageHistory, version?: string) {
         const book = session!.book
-        const order = await book.pages(history?.parent ?? book.editorTip())
-        const next = requested ?? Math.max(0, order.indexOf(pages[index]!))
+        const nav = await book.navigation(history?.parent ?? book.editorTip())
+        const order = nav.pages
+        const next = requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
         const page = order[next]
         if (!page) throw Error()
         const journal = await book.editorPage(page, version ?? history?.versions[0])
@@ -316,10 +325,16 @@
         displayed = journal.revision
         index = next
         pages = order
+        names = nav.names
+        title = nav.title
         const view: NotebookPage = {
             preview: !!history, paper,
             current: access.current,
-            ready: () => { if (canvas === view) viewed() },
+            ready: () => {
+                if (canvas !== view || !access.current()) return
+                if (!history && requested !== undefined) void nav.remember(page).catch(() => {})
+                viewed()
+            },
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => {
                 if (canvas !== view) return
@@ -404,6 +419,7 @@
 
     type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
         | { sync: string; enabled: boolean }
+        | { page: string; name: string; previous: string | undefined }
         | { request: string } | { original: Item } | { move: Item[]; parent: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
@@ -469,6 +485,19 @@
                     const name = action.original.metadata.visibleName
                     download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
                 } finally { book.close() }
+            } else if (typeof action === 'object' && 'page' in action) {
+                if (action.previous !== names[action.page]) throw Error('Page name changed')
+                const book = session!.book
+                const revision = await book.renamePage(displayed, action.page, action.name)
+                if (!current()) return
+                const idle = editor?.idleNotebook()
+                if (idle) {
+                    idle.refreshJournal(displayed, { revision, doc: idle.document, overlay: idle.currentOverlay })
+                    displayed = revision
+                    names = { ...names, [action.page]: action.name }
+                } else await readPage()
+                status = 'Saved in this browser.'
+                schedule(650)
             } else if (typeof action === 'object' && 'move' in action) {
                 if (!connected) {
                     error = 'Reconnect to move these items.'
@@ -586,6 +615,7 @@
                 : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
                     : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
                     : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
+                : typeof action === 'object' && 'page' in action ? 'Couldn’t save this page name. Check the page and try again.'
                 : typeof action === 'object' && 'move' in action ? (cause as { status?: number }).status === 413
                     ? action.move.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
                         : 'That selection is too large to move at once. Select fewer items.'
@@ -614,6 +644,10 @@
                 : 'Couldn’t open this page.'
         } finally {
             busy = saving = false
+            if (typeof action === 'object' && 'page' in action && current()) {
+                await tick()
+                editor?.resumeInput()
+            }
             if (action === 'import' && current()) list()
             if (library && !canvas) schedule(0)
         }
@@ -749,7 +783,7 @@
 
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
-        <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
+        <header class="wf-notebook-header max-sm:gap-0!" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} inert={excluded} class="wf-header-menu"></span>
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
@@ -783,21 +817,11 @@
                     {/if}
                 {/if}
             {:else}
-                <button class="wf-path-button compact" disabled={busy} onclick={() => run('close')} aria-label="Close">
-                    <X size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Close</span>
+                <button class="wf-editor-icon" disabled={busy} onclick={() => run('close')} aria-label="Close" data-tooltip="Back to Library">
+                    <ArrowLeft size={18} aria-hidden="true" />
                 </button>
-                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy || excluded} value={index}
-                    onchange={event => {
-                        const next = event.currentTarget.selectedIndex
-                        event.currentTarget.selectedIndex = index
-                        void run(next < pages.length ? next : next === pages.length ? 'add' : 'remove')
-                    }}>
-                    {#each pages as _, i}<option value={i}>Page {i + 1}</option>{/each}
-                    {#if !canvas.journal.source}
-                        <option value="add">Add page</option>
-                        <option value="remove" disabled={pages.length === 1}>Remove page…</option>
-                    {/if}
-                </select>
+                <NotebookHeader bind:this={header} {pages} {names} {index} {title} busy={busy || excluded} notebook={!canvas.journal.source}
+                    jump={run} rename={(page, name, previous) => run({ page, name, previous })} />
                 <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => run('history')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
                 </button>

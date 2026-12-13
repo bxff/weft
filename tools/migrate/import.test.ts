@@ -117,6 +117,8 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         const tablet = Object.fromEntries(JSON.parse((await readHistory())[0]!))
         expect(tablet[page + '/' + filename]).toBe(Buffer.from(image).toString('base64'))
 
+        expect(source.renameNotebookPage('owner', document, page, 'Introduction')).toBe(true)
+
         // The tablet photo can't fill a hole in a retained checkpoint.
         const alias = RmDocument.empty(authorUuid)
         alias.resolveAuthor(crypto.randomUUID())
@@ -140,6 +142,7 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         source.revertToSnapshot('owner', document, page, snapshots[0]!)
         const rows = (await readHistory()).map(row => Object.fromEntries(JSON.parse(row).map(
             ([name, data]: [string, string]) => [name, Buffer.from(data, 'base64')])))
+        expect(rows.shift()!['page-' + page + '/name'].toString()).toBe('Introduction')
         expect(rows.slice(0, 2).map(r => JSON.parse(r['origin/point']).point.snapSeq)).toEqual(snapshots)
         expect(rows[0]![page + '/' + filename]).toEqual(Buffer.from(image))
         expect(rows[0]![page + '/ink']).toEqual(Buffer.from(scene.serialize()))

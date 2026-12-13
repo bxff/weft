@@ -3,11 +3,12 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
 import { digest, history, Invalid, json, record, type PageReader } from './history'
+import { pageNameFile } from '../../device/revisions/client'
 import type { Item } from './library'
 
 type Entry = {
     id: string; name: string; parent: string; type: 'notebook' | 'pdf' | 'epub' | 'folder'
-    pages: { id: string; fileIndex?: number; template?: string }[]
+    pages: { id: string; name?: string; fileIndex?: number; template?: string }[]
     createdTime?: number; lastModified?: number; lastOpened?: number; deleted?: boolean
     lastOpenedPage?: string; coverPage?: string; pdfPageMapVerified?: boolean
     importedPdfPageCount?: number; importedPdfSha256?: string
@@ -191,6 +192,8 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
         const data = file(root, id + '.pagedata')
         function* saves(pages: Entry['pages']) {
             try {
+                const names = pages.flatMap(p => p.name === undefined ? [] : [pageNameFile(p.id, p.name)])
+                if (names.length) yield record(names)
                 if (data) yield record([['pagedata', readFileSync(data)]])
                 for (const { id: page } of pages) {
                     const path = file(root, join(id, page + '.rm'))

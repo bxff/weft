@@ -2644,3 +2644,70 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         reopened.close()
     } finally { cloud.stop() }
 })
+
+test('encrypted page names follow the page, independently of ink and native order', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const origin = 'http://127.0.0.1:' + relay.port
+    const { key } = relay.store.mintApiKey('owner', 'editor')
+    const token = async () => key
+    const source = newNotebookKey(origin), disk = new MemoryStorage()
+    const open = (cache = new MemoryStorage()) => Notebook.open(source, token, cache)
+    const page = crypto.randomUUID(), other = crypto.randomUUID()
+    const first = await open(disk), peer = await open()
+    try {
+        const root = await first.stage(source.library, 'new', blankNotebook(crypto.randomUUID(), 'Book', '', page))
+        await first.publish(root)
+        const before = await first.saveOrder(root, [page, other], { add: other })
+        expect(await first.syncEditor()).toEqual([])
+        await peer.pull()
+        const nav = await first.navigation(first.editorTip())
+        await nav.remember(other)
+        const [slot] = (await disk.keys('')).filter(k => k.endsWith('/cache/position'))
+        expect(new TextDecoder().decode((await disk.get(slot!))!)).not.toContain(other)
+        expect((await peer.navigation(peer.editorTip())).index).toBe(0)
+        const label = '注記 • ✓'
+        const at = first.editorTip()
+        const named = await first.renamePage(at, page, ' ' + label + ' ')
+        expect(await first.renamePage(named, page, label)).toBe(named)
+        await expect(first.renamePage(at, other, 'Stale')).rejects.toThrow('Page changed')
+        await expect(first.renamePage(named, other, '   ')).rejects.toThrow()
+        await expect(first.renamePage(named, other, '😃'.repeat(129))).rejects.toThrow()
+        await expect(first.renamePage(named, other, '\ud800')).rejects.toThrow()
+        expect(await first.read(named, 'content')).toEqual(await first.read(before, 'content'))
+        expect(await first.read(named, page + '/ink')).toEqual(await first.read(before, page + '/ink'))
+        first.close()
+        const local = await open(disk)
+        try {
+            expect(await local.navigation(local.editorTip())).toMatchObject({ names: { [page]: label }, index: 1 })
+            const written = await peer.saveText(peer.editorTip(), page, 'Ink')
+            await peer.renamePage(written, other, 'Second')
+            expect(await peer.syncEditor()).toEqual([])
+            expect(await local.syncEditor()).toEqual([])
+            const live = local.head(source.library)!
+            expect(await local.pageNames(live)).toEqual({ [page]: label, [other]: 'Second' })
+            expect(await local.text(live, page)).toBe('Ink')
+            await local.publish(await local.stageRestore(source.library, live, root, page))
+            await local.syncEditor()
+            const restored = local.editorTip()
+            expect(await local.text(restored, page)).toBe('')
+            expect(await local.pageNames(restored)).toEqual({ [page]: label, [other]: 'Second' })
+            const reordered = await local.saveOrder(restored, [other, page])
+            expect(await local.pageNames(reordered)).toEqual({ [page]: label, [other]: 'Second' })
+            const retired = await local.saveOrder(reordered, [other], { retire: page })
+            await expect(local.renamePage(retired, page, label)).rejects.toThrow('Page is no longer')
+            expect(await local.pageNames(retired)).toEqual({ [other]: 'Second' })
+            expect(await local.pageNames(root)).toEqual({})
+            // A newer native open supersedes this browser, even on the same native page.
+            const head = local.head(source.library)!
+            const content = await local.read(head, 'content')
+            const doc = JSON.parse(new TextDecoder().decode(content))
+            doc.cPages.lastOpened.timestamp = '1:9'
+            const edit = new Changes()
+            edit.put('content', content, encode(JSON.stringify(doc)))
+            const changed = await local.stage(source.library, head, edit)
+            await local.publish(changed)
+            expect((await local.navigation(changed)).index).toBe(0)
+            expect((await local.navigation(restored)).index).toBe(0)
+        } finally { local.close() }
+    } finally { first.close(); peer.close(); relay.stop() }
+})

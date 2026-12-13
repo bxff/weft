@@ -68,6 +68,10 @@
         return controller?.idleNotebook
     }
 
+    export function resumeInput() {
+        controller?.restoreNavigationFocus()
+    }
+
     export async function save() {
         controller?.completeNavigationGesture()
         controller?.blurForNavigation()

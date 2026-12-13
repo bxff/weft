@@ -46,6 +46,14 @@ pub fn uuid(value: &str) -> bool {
         })
 }
 
+// A page name belongs to the browser's catalogue. Give it a separate
+// journal group so restoring ink won't rewind it or block a concurrent rename.
+pub fn named_page(key: &str) -> Option<&str> {
+    key.strip_prefix("page-")?
+        .strip_suffix("/name")
+        .filter(|id| uuid(id))
+}
+
 pub fn position(page: &Value) -> Option<&str> {
     page.pointer("/idx/value")?.as_str().filter(|key| {
         (2..=64).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_lowercase())

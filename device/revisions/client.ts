@@ -260,6 +260,18 @@ function parseOverlay(data?: Uint8Array): OverlayDocument {
     return overlay
 }
 
+const pageNameKey = (page: string) => 'page-' + page + '/name'
+
+function checkPageName(name: string) {
+    checkText(name)
+    if (!name.trim() || name.length > 256) throw Error('Enter a name up to 256 characters')
+}
+
+export function pageNameFile(page: string, name: string): [string, Uint8Array] {
+    checkPageName(name)
+    return [pageNameKey(page), new TextEncoder().encode(name)]
+}
+
 function itemName(name: string) {
     checkText(name)
     // Match both ECMAScript trim and Rust's Unicode whitespace rule.
@@ -1622,6 +1634,10 @@ export class Notebook {
         enroll?: (revision: string) => Promise<Enrollment>) {
         const changes = new Changes()
         changes.put('directory', before, after)
+        return this.commitLive(parent, changes, initial, enroll)
+    }
+
+    private async commitLive(parent: string, changes: Changes, initial?: Upload[], enroll?: (revision: string) => Promise<Enrollment>) {
         const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
         const id = Vault.id(sealed)
         if (enroll) {
@@ -2598,6 +2614,43 @@ export class Notebook {
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }
 
+    async pageNames(tip: string, pages?: string[]) {
+        const active = new Set(pages ?? await this.pages(tip))
+        const names: Record<string, string> = {}
+        const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+        for (const page of this.index.named_pages(tip)) {
+            if (!active.has(page)) continue
+            const name = decoder.decode(await this.read(tip, pageNameKey(page)))
+            checkPageName(name)
+            names[page] = name
+        }
+        return names
+    }
+
+    private async pageRename(parent: string, page: string, name: string) {
+        if (!(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
+        const [key, after] = pageNameFile(page, name.trim())
+        const before = await this.read(parent, key)
+        if (before && sameBytes(before, after)) return
+        const changes = new Changes()
+        changes.put(key, before, after)
+        return changes
+    }
+
+    renamePage(parent: string, page: string, name: string) {
+        return this.edit(async () => {
+            this.requireParent(parent, true)
+            const changes = await this.pageRename(parent, page, name)
+            return changes ? this.recordEdit(parent, changes) : parent
+        })
+    }
+
+    async updatePageName(parent: string, page: string, name: string) {
+        if (parent !== this.head(this.library)) throw Object.assign(Error('Read the page again'), { status: 409 })
+        const changes = await this.pageRename(parent, page, name)
+        return changes ? this.commitLive(parent, changes) : parent
+    }
+
     saveOrder(parent: string, pages: string[], change?: { add: string } | { retire: string }) {
         return this.edit(() => this.editOrder(parent, pages, change))
     }
@@ -2622,7 +2675,8 @@ export class Notebook {
         if (tip !== this.head(this.library) || writer && this.index.needs_merge(writer) || (await this.pending()).length)
             throw Error('Sync the original PDF before copying its notes')
         const rows: [string, number | null, boolean][] = JSON.parse(this.index.pdf_pages(tip, (await this.read(tip, 'content'))!))
-        return rows.map(([id, fileIndex, marked]) => ({ id, fileIndex, marked }))
+        const names = await this.pageNames(tip)
+        return rows.map(([id, fileIndex, marked]) => ({ id, fileIndex, name: names[id], marked: marked || !!names[id] }))
     }
 
     // Only read the reviewed revision. Never transplant the old PDF's page
@@ -2634,15 +2688,50 @@ export class Notebook {
             new Set(chosen).size !== chosen.length) throw Error('Invalid PDF page mapping')
         for (const [i, target] of destinations.entries()) {
             if (target === null || !original[i]!.marked) continue
+            const label = original[i]!.name
+            if (label) yield pageNameFile(pages[target]!.id, label)
             for await (const [name, bytes] of this.pageFiles('new', tip, original[i]!.id))
                 yield [pages[target]!.id + '/' + name, bytes] as const
         }
     }
 
-    async pages(tip: string) {
+    private async catalogue(tip: string) {
         const content = await this.read(tip, 'content')
         if (!content) throw Error('Missing notebook catalogue')
-        return document_pages(content)
+        return content
+    }
+
+    async pages(tip: string) {
+        return document_pages(await this.catalogue(tip))
+    }
+
+    async navigation(tip: string) {
+        // A cached editor branch may still predate a newly pulled tablet open.
+        const live = this.head(this.library) ?? tip
+        const content = await this.catalogue(live)
+        const order = document_pages(content)
+        const pages = live === tip ? order : await this.pages(tip)
+        const names = await this.pageNames(tip, pages)
+        const metadata = await this.read(live, 'metadata')
+        const meta = metadata && decode(metadata)
+        const doc = decode(content)
+        const opened = doc.cPages?.lastOpened
+        const last = meta?.lastOpenedPage ?? doc.lastOpenedPage
+        const fallback = Number.isInteger(last) ? order[last] : last
+        const native = pages.includes(opened?.value) ? opened.value : fallback
+        const hint = JSON.stringify([opened?.timestamp, opened?.value, meta?.lastOpened, last])
+        const slot = this.prefix + 'cache/position'
+        const prior = await this.store.get(slot).catch(() => null)
+        const saved = prior && this.index.open_position(hint, prior)
+        const index = pages.indexOf(saved && pages.includes(saved) ? saved : native)
+        return {
+            pages, names, title: String(meta?.visibleName ?? ''), index: Math.max(0, index),
+            // Only a successful, explicit page turn should replace the bookmark.
+            // Never publish it or refresh it when adopting a tablet edit.
+            remember: async (page: string) => {
+                if (pages.includes(page)) await this.store.set(slot, this.index.seal_position(hint, page))
+            },
+        }
     }
 
     async read(tip: string, key: string) {
