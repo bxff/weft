@@ -572,7 +572,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (!match && !probe && !commit && !rotate) return json({ error: "not found" }, 404);
       if (rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
       const library = match?.[1]!, id = match?.[2];
-      const headers = { ...CORS, "cache-control": "private, no-store" };
+      const headers = { ...CORS, "cache-control": "private, no-store",
+        ...(!id && syncWindow.tracks(user) && {
+          "x-weft-window": "1", "access-control-expose-headers": "x-weft-window, retry-after",
+        }) };
       // Store-level conflicts must be readable by cross-origin clients, too.
       const failure = (response: Response) => {
         for (const [key, value] of Object.entries(headers)) response.headers.set(key, value);

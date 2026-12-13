@@ -3,14 +3,14 @@
  * tests/SSR, IdbStorage for the browser (no deps).
  */
 
-export type StorageEntry = readonly [key: string, value: Uint8Array]
+type Mutation = readonly [key: string, bytes: Uint8Array | null]
 export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 
 type SaveCommit = {
     strict?: boolean
     expected: StoragePair
-    checkpoint: readonly [StorageEntry, StorageEntry]
-    writes: readonly (readonly [key: string, bytes: Uint8Array | null])[]
+    checkpoint: readonly [Mutation, Mutation]
+    writes: readonly Mutation[]
     mayWrite: () => boolean
 }
 type SaveResult = 'committed' | 'conflict' | 'inactive'

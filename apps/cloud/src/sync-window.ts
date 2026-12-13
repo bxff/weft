@@ -38,6 +38,10 @@ export class SyncWindow {
     if (this.free.size && (!Number.isSafeInteger(this.cap) || this.cap <= 0)) throw Error("Invalid Free storage limit");
   }
 
+  tracks(user: string) {
+    return this.free.has(user) || !!this.db.query("SELECT 1 FROM sync_window WHERE user_id=?").get(user);
+  }
+
   limit(user: string, quota: number) {
     return this.free.has(user) ? Math.min(quota || this.cap, this.cap) : quota;
   }
@@ -146,7 +150,7 @@ export class SyncWindow {
     if (!id(head, 64) || [open, request, items, confirm].filter(x => x !== undefined).length > 1) throw invalid();
     if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 8192 || scopes.some(scope => !id(scope)))) throw invalid();
     const free = this.free.has(user);
-    if (!free && !this.db.query("SELECT 1 FROM sync_window WHERE user_id=?").get(user)) return {};
+    if (!this.tracks(user)) return {};
     for (const [nonce, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(nonce);
     return withFullDurability(this.db, () => this.db.transaction(() => {
       if (this.head(user, root) !== head || this.book(user, root) || this.db.query(

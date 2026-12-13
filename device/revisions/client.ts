@@ -255,6 +255,33 @@ function directory(entries: Entry[], library: string) {
     return { bytes, entries: decode(read_directory(bytes, library)) as Entry[] }
 }
 
+export type TabletStatus = 'tablet' | 'requested' | 'returning'
+export type SyncWindow = { free: boolean; limit: number; paused: boolean; capacity: boolean }
+type Availability = SyncWindow & { status: [string, TabletStatus][] }
+// A notebook can belong to two libraries, or be opened with its own key.
+// Share the last known holds by opaque scope across tabs and registrations.
+type Holds = { plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
+const windowKey = (relay: string) => 'availability/' + origin(relay)
+const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
+const visitKey = (key: NotebookKey) => 'visited/' + key.relay + '/' + key.library + '/'
+const windowControl = Symbol()
+
+function availability(value: unknown): Availability {
+    const { free, limit, paused, capacity, status } = value as Availability
+    if (typeof free !== 'boolean' || !Number.isSafeInteger(limit) || limit < 0 ||
+        typeof paused !== 'boolean' || typeof capacity !== 'boolean' ||
+        !Array.isArray(status) || status.length > 8192 || status.some(row =>
+            !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
+            !/^[0-9a-f]{32}$/.test(row[0]) || !['tablet','requested','returning'].includes(row[1])))
+        throw Error('Invalid notebook availability')
+    return { free, limit, paused, capacity, status }
+}
+
+export class TabletRequired extends Error {
+    readonly status = 423
+    constructor() { super('Open this item on your tablet to sync it') }
+}
+
 type Access = 'online' | 'local' | 'prefer-online'
 class RelayUnavailable extends Error {}
 
@@ -297,6 +324,90 @@ export class Library {
         }
     }
 
+    #availability: SyncWindow | undefined
+    #unavailable: Holds['status'] = {}
+    #check = 0
+
+    get syncWindow() { return this.#availability && { ...this.#availability } }
+
+    #apply(value: Holds) {
+        const plan = value.plans[this.#current.key.library]
+        const changed = JSON.stringify(plan) !== JSON.stringify(this.#availability) ||
+            JSON.stringify(value.status) !== JSON.stringify(this.#unavailable)
+        this.#availability = plan
+        this.#unavailable = value.status
+        return changed
+    }
+
+    async #checkWindow(action?: { request: string } | { open: string[] }, signal?: AbortSignal,
+        visit?: [string, Uint8Array]) {
+        const session = this.#current
+        const { root, key, store, tip, entries } = session
+        const path = windowKey(key.relay)
+        const guard = visit?.[0] ?? key.relay + '/api/encrypted/' + key.library + '/cursor'
+        const attempt = ++this.#check
+        const current = () => attempt === this.#check && session === this.#session && session.tip === tip &&
+            !signal?.aborted && !session.signal?.aborted
+        const [cached, pointer] = await store.getPair(path, guard)
+        if (visit && !sameBytes(visit[1], pointer)) return false
+        const scopes = entries.flatMap(entry => entry.book ? [entry.book.library] : [])
+        const result = await root[windowControl]({ head: tip, scopes, ...action }, !!action, signal)
+        if (!current()) return false
+        const next = holds(cached)
+        if (!result) return this.#apply(next)
+        const { status, ...plan } = result
+        next.plans[key.library] = plan
+        for (const scope of scopes) delete next.status[scope]
+        for (const [scope, state] of status) next.status[scope] = state
+        const bytes = encode(next)
+        // A delayed response cannot clear another tab's newer hold or visit.
+        if (visit || !sameBytes(bytes, cached)) {
+            const saved = await store.commitSave?.({
+                expected: [cached, pointer], checkpoint: [[path, bytes], [guard, visit ? null : pointer]],
+                writes: [], mayWrite: current,
+            })
+            if (!saved) throw Error('Missing atomic storage')
+            if (saved !== 'committed') return this.#readWindow()
+        }
+        return current() && this.#apply(next)
+    }
+
+    async #readWindow() {
+        const { store, key } = this.#current
+        const attempt = ++this.#check
+        const cached = await store.get(windowKey(key.relay))
+        return attempt === this.#check && this.#apply(holds(cached))
+    }
+
+    async requestSync(document: string, signal?: AbortSignal) {
+        const entry = this.#current.entries.find(item => item.document === document)
+        if (!entry?.book || !this.#unavailable[entry.book.library]) throw Error('Item already available')
+        await this.#checkWindow({ request: entry.book.library }, signal)
+    }
+
+    // An actual foreground open counts after the editable copy has synced.
+    // Previews, directory refreshes and key verification never call this.
+    async markOpened(document: string, book: Notebook, offline = false) {
+        const { key, store, entries } = this.#current
+        const entry = entries.find(item => item.document === document)?.book
+        if (!entry || !book.head(entry.library)) throw Error('Wrong notebook')
+        await book.viewed()
+        if (!this.#availability?.free || this.#current.key !== key || this.#unavailable[entry.library] || book.editorUpdate()) return
+        const marker = visitKey(key) + entry.library
+        await store.set(marker, encode(crypto.randomUUID()))
+        if (!offline) await this.#renew(entry, book)
+    }
+
+    async #renew(entry: NonNullable<Entry['book']>, book: Notebook, signal?: AbortSignal) {
+        const { key, store } = this.#current
+        const marker = visitKey(key) + entry.library
+        const viewed = await store.get(marker)
+        const tip = book.head(entry.library)
+        if (!viewed || !tip || this.#unavailable[entry.library] || book.editorUpdate() ||
+            (await book.pending()).length || await store.get('outbox/' + key.relay + '/api/encrypted/' + entry.library)) return
+        await this.#checkWindow({ open: [entry.library, entry.revision, tip] }, signal, [marker, viewed])
+    }
+
     // Run only on quota pressure. Verification and background sync can
     // populate a notebook without making it more recent than one you read.
     static async #makeRoom(store: IdbStorage, session: OpenLibrary, valid: () => boolean) {
@@ -332,7 +443,10 @@ export class Library {
         try {
             const empty = encode([])
             const tip = await root.commitDirectory('new', undefined, empty)
-            return new Library({ root, key, token, store, signal, tip, bytes: empty, entries: [] })
+            const library = new Library({ root, key, token, store, signal, tip, bytes: empty, entries: [] })
+            // The root is committed. A failed status read must not orphan its key.
+            await library.#checkWindow().catch(() => {})
+            return library
         } catch (error) {
             root.close()
             throw error
@@ -365,8 +479,15 @@ export class Library {
             }
             root = await Notebook.open(key, token, store, signal, mode)
             const snapshot = await Library.#read(root, library, revision, proof)
+            const opened = new Library({ root, key, token, store, signal, proof, ...snapshot })
+            try { await opened.#checkWindow() }
+            catch (error) {
+                const status = (error as { status?: number }).status
+                if (mode !== 'prefer-online' || !(error instanceof RelayUnavailable || status === 503 || status === 429)) throw error
+                await opened.#readWindow()
+            }
             if (!proof) parsed.free()
-            return new Library({ root, key, token, store, signal, proof, ...snapshot })
+            return opened
         } catch (error) {
             if (store instanceof IdbStorage) {
                 if (previous) store.makeRoom = previous
@@ -394,12 +515,13 @@ export class Library {
     async refresh(signal?: AbortSignal) {
         const { root, tip, key } = this.#current
         await root.pull(true, signal)
-        if (root.directoryHead(tip) === tip) return false
+        if (root.directoryHead(tip) === tip) return this.#checkWindow(undefined, signal)
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
         if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip)
             Object.assign(this.#current, snapshot)
+        await this.#checkWindow(undefined, signal)
         return true
     }
 
@@ -428,6 +550,7 @@ export class Library {
         }
         await this.refresh()
         if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
+        if (pins.some(([scope]) => this.#unavailable[scope])) throw new TabletRequired()
         pins.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
         const file = JSON.stringify({ version: 3, ...key, revision: tip, pins })
         readKey(file, key.relay)
@@ -469,6 +592,7 @@ export class Library {
         const items = this.#current.entries.map(({ document, metadata, book, indexed }) => ({
             document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
             listingRevision: indexed ?? book?.revision ?? this.#current.tip,
+            ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
         }))
         if (!visibleOnly) return items
         // Parents come first. Excluding a folder excludes its descendants.
@@ -637,21 +761,35 @@ export class Library {
         const { store, key } = this.#current
         const prefix = 'outbox/' + key.relay + '/api/encrypted/'
         const pending = new Set(await store.keys(prefix))
-        if (!pending.size) return 0
+        const visits = visitKey(key)
+        const viewed = new Set(this.#availability?.free ? await store.keys(visits) : [])
+        if (!pending.size && !viewed.size) return 0
         // A second tab may have created the document since the editor opened.
         if (active) await this.refresh(signal)
         let waiting = 0
         for (const { document, book } of this.#current.entries) {
-            if (!book || !pending.has(prefix + book.library)) continue
+            if (!book) continue
+            const writing = pending.has(prefix + book.library), reading = viewed.has(visits + book.library)
+            if (!writing && !reading) continue
             signal.throwIfAborted()
             try {
-                if (active?.document === document && sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip()))) continue
+                if (this.#unavailable[book.library]) {
+                    if (this.#unavailable[book.library] === 'tablet') await this.requestSync(document, signal)
+                    if (writing) waiting++
+                    continue
+                }
+                if (active?.document === document && (!writing || sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip())))) {
+                    if (reading) await this.#renew(book, active.book, signal)
+                    continue
+                }
                 const opened = await this.open(document, 'online', signal)
-                try { await opened.book.exchangeEditor(undefined, signal) }
-                finally { opened.book.close() }
+                try {
+                    if (writing) await opened.book.exchangeEditor(undefined, signal)
+                    if (reading) await this.#renew(book, opened.book, signal)
+                } finally { opened.book.close() }
             } catch {
                 signal.throwIfAborted()
-                waiting++
+                if (writing) waiting++
             }
         }
         return waiting
@@ -662,10 +800,18 @@ export class Library {
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
         const { key, library, revision } = entry.book
+        if (this.#unavailable[library]) throw new TabletRequired()
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const local = this.#children.signal
         const lifetime = AbortSignal.any([local, ...signal ? [signal] : [], ...stop ? [stop] : []])
-        const child = await Notebook.recover(file, relay, token, store, lifetime, mode)
+        const child = await Notebook.recover(file, relay, token, store, lifetime, mode).catch(async error => {
+            if (error instanceof TabletRequired && !lifetime.aborted) await this.#readWindow()
+            throw error
+        })
+        if (this.#unavailable[library]) {
+            child.book.close()
+            throw new TabletRequired()
+        }
         const current = this.#session?.entries.find(item => item.document === document)
         if (lifetime.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
             current.book.revision !== revision || !child.book.coversProof(this.#session?.proof) || !child.book.covers(revision, current.indexed ?? revision)) {
@@ -874,6 +1020,7 @@ export class Notebook {
     private readonly library: string
     private readonly url: string
     private readonly prefix: string
+    private windowEnabled?: boolean
     private release?: () => void
     private cursor: Uint8Array | null = null
     private editorId = crypto.randomUUID().replaceAll('-', '')
@@ -924,6 +1071,12 @@ export class Notebook {
             book.close()
             return Notebook[cached]({ ...key, key: prior }, token, store, signal)
         } catch (error) { book.close(); throw error }
+    }
+
+    async [windowControl](value: unknown, force: boolean, signal?: AbortSignal) {
+        if (!force && !this.windowEnabled) return
+        const response = await this.request('?window=1', signal, { body: encode(value) })
+        return availability(await response.json())
     }
 
     async viewed() {
@@ -1037,9 +1190,13 @@ export class Notebook {
             await book.resumeHistory()
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
+            const path = windowKey(credential.relay)
             if (mode !== 'local') {
-                try { await book.pull() }
-                catch (error) {
+                const prior = await store.get(path)
+                try {
+                    await book.pull()
+                    if (holds(prior).status[credential.library] && book.head(credential.library)) await book.hold(prior)
+                } catch (error) {
                     if (mode !== 'prefer-online' || !book.cursor || !(error instanceof RelayUnavailable)) throw error
                     book.checkOpen()
                 }
@@ -1056,6 +1213,7 @@ export class Notebook {
                 book.editorId = writer
                 await book.resumeDraft(writer, tip)
             }
+            if (holds(await store.get(path)).status[credential.library]) throw new TabletRequired()
             return book
         } catch (error) {
             book.close()
@@ -1193,6 +1351,27 @@ export class Notebook {
         return value
     }
 
+    // A direct key has no directory to refresh. Only a complete child feed
+    // can release the exact hold known when that download began.
+    private async hold(release?: Uint8Array | null) {
+        const path = windowKey(new URL(this.url).origin)
+        const cursor = this.prefix + 'cursor'
+        for (;;) {
+            const [cached, pointer] = await this.store.getPair(path, cursor)
+            const next = holds(cached)
+            if (release) {
+                if (!sameBytes(release, cached)) return
+                delete next.status[this.library]
+            } else if (next.status[this.library]) return
+            else next.status[this.library] = 'tablet'
+            const result = await this.store.commitSave?.({
+                expected: [cached, pointer], checkpoint: [[path, encode(next)], [cursor, pointer]],
+                writes: [], mayWrite: () => !this.closed,
+            })
+            if (result !== 'conflict') return
+        }
+    }
+
     private async request(path: string, signal?: AbortSignal, { body, parent }: {
         body?: Uint8Array; parent?: string | undefined
     } = {}) {
@@ -1218,10 +1397,15 @@ export class Notebook {
             signal?.throwIfAborted()
             response = await send()
         }
+        if (response.status === 423) {
+            if (path !== 'rotate' && path !== 'commit') await this.hold()
+            throw new TabletRequired()
+        }
         if (!response.ok) {
             const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
             throw Object.assign(Error('Notebook sync failed'), { status: response.status, capacity })
         }
+        if (!path.startsWith('/')) this.windowEnabled = response.headers.get('x-weft-window') === '1'
         return response
     }
 
