@@ -23,7 +23,7 @@
 </script>
 
 <header class="wf-topbar">
-    <a href="/" class="wf-wordmark select-none">weft</a>
+    <a href="/" class="wf-wordmark"><span class="sr-only">weft</span></a>
     <nav class="wf-topnav" aria-label={libraryAccount ? 'Library account' : undefined}>
         {#if libraryAccount}
             {@render libraryAccount()}

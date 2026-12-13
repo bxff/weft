@@ -81,8 +81,11 @@
                 </p>
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
-                    <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
-                    <p class="mb-5">The hosted beta is free. Weft+ is planned.</p>
+                    <h2 id="pricing-heading" class="mb-2 flex items-center gap-2.5 text-xl text-[var(--gray-f)]">
+                        <img src="/weft.svg" width="28" height="28" alt="" class="drop-shadow-sm" />
+                        Pricing
+                    </h2>
+                    <p class="mb-5">The hosted beta is free. <span class="whitespace-nowrap">Weft+ is planned.</span></p>
                     <div class="pricing-stack">
                         <article class="plan free">
                             <h3>Weft</h3>
