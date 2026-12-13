@@ -268,7 +268,9 @@ function run(argv: string[], input?: string, timeout = 120_000): { ok: boolean; 
     }
     const [cmd, ...rest] = argv
     const r = spawnSync(cmd!, rest, { encoding: 'utf-8', input, timeout })
-    return { ok: r.status === 0, out: (r.stdout ?? '') + (r.stderr ?? '') }
+    // A successful probe can still have SSH warnings on stderr.
+    const out = r.stdout ?? ''
+    return { ok: r.status === 0, out: r.status === 0 ? out : out + (r.stderr ?? '') }
 }
 
 function ssh(remote: string): { ok: boolean; out: string } {
@@ -660,6 +662,7 @@ async function setup(): Promise<void> {
         }
         if (flags['weft-only']) await switchPairedService()
         else await setupPaired(profile!)
+        checkHistory()
         return
     }
     if (flags.release !== undefined && AUTO_REINSTALL) {
@@ -726,6 +729,7 @@ async function setup(): Promise<void> {
     }
     step('unit parses cleanly', ssh('journalctl -u weft --no-pager | grep -c "Missing" | grep -q "^0$" || systemd-analyze verify /usr/lib/systemd/system/weft.service 2>&1 | head -n 2; echo ok'))
     if (DRY) return
+    checkHistory()
     console.log(config ? 'Weft is installed. Open My files to check sync.' : 'Weft is installed. Existing settings were kept.')
 }
 
@@ -905,12 +909,33 @@ function ownsSyncName(unit: 'weft' | 'rm-sync'): string {
     )`
 }
 
+const health = 'wget -q -T 2 -O- http://127.0.0.1:9000/api/health'
+
+// Activation holds the setup lock until the service is healthy. The
+// notebook writers start after that lock is released.
+function checkHistory() {
+    if (DRY) return
+    const result = ssh(health)
+    if (result.ok) showHistory(result.out)
+}
+
+function showHistory(result: string) {
+    let pending: number | null | undefined
+    try { pending = JSON.parse(result).historyPending }
+    catch { return }
+    if (pending === undefined || pending !== null && (!Number.isSafeInteger(pending) || pending < 0)) return
+    if (pending === 0) return console.log('Offline history is ready for registered notebooks.')
+    console.log(pending === null ? 'Checking the library.' :
+        `Offline history is pending for ${pending} ${pending === 1 ? 'notebook' : 'notebooks'}.`)
+    console.log('Stay connected and check again with weft doctor.')
+}
+
 function doctor(): void {
     console.log(`Doctor for ${HOST}\n`)
     const checks: [string, string][] = [
         ['ssh reachable', 'echo ok'],
         ['daemon running', 'pidof rmsyncd'],
-        ['daemon healthy', 'wget -q -O- http://127.0.0.1:9000/api/health'],
+        ['daemon healthy', health],
         ['weft owns sync bus name', ownsSyncName('weft')],
         ['xochitl active', 'systemctl is-active xochitl'],
         ['stock rm-sync masked', 'systemctl is-enabled rm-sync 2>&1 | grep -q masked && echo masked || systemctl is-enabled rm-sync'],
@@ -920,13 +945,15 @@ function doctor(): void {
         ['reMarkable sync executable installed', 'test -x /usr/bin/rm-sync'],
         ['no firmware mismatch flag', `[ ! -f ${INSTALL_DIR}/firmware-mismatch ] && echo clean || cat ${INSTALL_DIR}/firmware-mismatch`],
     ]
-    let failures = 0
+    let history = '', failures = 0
     for (const [label, remote] of checks) {
         const r = ssh(remote)
         console.log(`${r.ok ? '✓' : '✗'} ${label}${r.ok ? '' : `\n    ${r.out.trim().split('\n')[0] ?? ''}`}`)
         if (!r.ok) failures++
+        else if (remote === health) history = r.out
     }
-    console.log(failures === 0 ? '\nAll checks passed.' : `\n${failures} check(s) failed. Re-run: weft setup`)
+    console.log(failures === 0 ? '\nService checks passed.' : `\n${failures} check(s) failed. Re-run: weft setup`)
+    showHistory(history)
     process.exit(failures === 0 ? 0 : 1)
 }
 

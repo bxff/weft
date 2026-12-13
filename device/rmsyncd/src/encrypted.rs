@@ -71,6 +71,35 @@ pub struct EnrollmentSet {
     sync: Option<relay::Connection>,
 }
 
+// A running daemon can still be fetching the first notebook or
+// verifying a changed key. Only the editor's first capture proves that
+// future changes can be recorded locally without either service.
+type Writers = Vec<std::sync::Weak<relay::Signal>>;
+
+#[derive(Default, Clone)]
+pub(crate) struct OfflineHistory(Arc<Mutex<Option<Writers>>>);
+
+impl OfflineHistory {
+    pub(crate) fn pending(&self) -> Option<usize> {
+        self.0.lock().unwrap().as_ref().map(|writers| {
+            writers
+                .iter()
+                .filter(|writer| {
+                    !writer
+                        .upgrade()
+                        .is_some_and(|s| s.recording.load(std::sync::atomic::Ordering::Acquire))
+                })
+                .count()
+        })
+    }
+}
+
+impl EnrollmentSet {
+    pub(crate) fn offline_history(&self) -> Option<OfflineHistory> {
+        self.directory.as_ref().map(|d| d.offline.clone())
+    }
+}
+
 struct Pins {
     selected: String,
     first: Option<String>,
@@ -841,7 +870,12 @@ fn start(
                     }
                     book.update(copy).await.map(drop)
                 };
-                if let Err(e) = step.await {
+                let result = step.await;
+                signal.recording.store(
+                    pin.is_none() && result.is_ok(),
+                    std::sync::atomic::Ordering::Release,
+                );
+                if let Err(e) = result {
                     let operation = if pin.is_some() {
                         "enrollment"
                     } else {

@@ -15,6 +15,7 @@ pub(super) struct Signal {
     pub wake: Notify,
     pub received: Notify,
     ready: AtomicBool,
+    pub(super) recording: AtomicBool,
     tips: Mutex<Vec<String>>,
 }
 
@@ -24,6 +25,7 @@ impl Signal {
             wake: Notify::new(),
             received: Notify::new(),
             ready: AtomicBool::new(false),
+            recording: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
         })
     }

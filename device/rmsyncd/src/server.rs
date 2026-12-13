@@ -5,7 +5,7 @@ use axum::{extract::State, routing::get, Json, Router};
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use crate::store::{Store};
+use crate::{encrypted::OfflineHistory, store::Store};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,16 +19,24 @@ pub struct AppState {
 }
 
 /// The daemon's only HTTP route: a health probe for `weft doctor`.
-pub fn health_router(state: AppState) -> Router {
-    Router::new().route("/api/health", get(health)).with_state(state)
+pub fn health_router(state: AppState, offline: Option<OfflineHistory>) -> Router {
+    Router::new()
+        .route("/api/health", get(health))
+        .with_state((state, offline))
 }
 
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
+async fn health(
+    State((state, offline)): State<(AppState, Option<OfflineHistory>)>,
+) -> Json<serde_json::Value> {
+    let mut result = json!({
         "daemon": "rmsyncd",
         "version": env!("CARGO_PKG_VERSION"),
         "firmware": state.firmware,
         "model": state.model,
         "dbus": state.dbus.is_some(),
-    }))
+    });
+    if let Some(history) = offline {
+        result["historyPending"] = json!(history.pending());
+    }
+    Json(result)
 }

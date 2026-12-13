@@ -109,6 +109,7 @@ impl OpenBook {
 }
 
 pub(super) struct Directory {
+    pub(super) offline: OfflineHistory,
     path: PathBuf,
     home: File,
     library: String,
@@ -151,6 +152,7 @@ impl Key {
             None => folders::Enrollment::default(),
         };
         Ok(Directory {
+            offline: OfflineHistory::default(),
             path,
             home,
             library: self.library,
@@ -359,6 +361,7 @@ impl Directory {
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut books = vec![];
+        let mut writers = vec![];
         let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
         for entry in entries {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
@@ -372,6 +375,8 @@ impl Directory {
             // their actual parent in the native store before publishing.
             if entry.book.is_none() {
                 visible.insert(entry.document.clone());
+            } else {
+                writers.push(std::sync::Weak::new());
             }
             if self
                 .local
@@ -402,11 +407,17 @@ impl Directory {
             }
             if let Some(Some(book)) = self.opened.get(&entry.document) {
                 book.indexed.lock().unwrap().clone_from(&entry.indexed);
+                if let Some((scope, signal)) = registry.lock().unwrap().get(&entry.document) {
+                    if scope == &book.key.library {
+                        *writers.last_mut().ok_or_else(invalid)? = Arc::downgrade(signal);
+                    }
+                }
             }
             if update && entry.book.is_some() {
                 books.push(entry);
             }
         }
+        *self.offline.0.lock().unwrap() = Some(writers);
         for doc in unseen {
             if let Some(job) = self.renewing.remove(&doc) {
                 job.abort();

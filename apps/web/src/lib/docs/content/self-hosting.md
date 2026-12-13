@@ -100,4 +100,6 @@ Use the new key to open the library in each browser. Back up each tablet’s ori
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall
 ```
 
+Keep the tablet online until `weft doctor` reports that offline history is ready. You can keep writing while Weft checks the new key. Until that check finishes, the tablet saves your notebook but Weft may miss intermediate versions.
+
 The new key opens earlier versions too. The old key can still open earlier copies. If you lost a device, revoke its access in **Settings → Access**.

@@ -505,9 +505,11 @@ async fn main() {
 
     // cloud sync (enabled by `weft link` writing cloud.json)
     let state_path = cloud_config_path.with_file_name("cloud-state.json");
+    let mut offline = None;
     match mode {
         SyncMode::Offline => (),
         SyncMode::Encrypted(books) => {
+            offline = books.offline_history();
             let tablet = state.clone();
             tokio::spawn(async move {
                 while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
@@ -531,7 +533,7 @@ async fn main() {
     }
 
     // Loopback only: health endpoint for `weft doctor`.
-    let app = server::health_router(state);
+    let app = server::health_router(state, offline);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     eprintln!("rmsyncd health on http://{addr} (sync agent; no app/API server)");
     // The health endpoint must never kill the daemon: a bind failure (stale
