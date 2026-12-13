@@ -253,7 +253,10 @@ export class EncryptedRevisions {
     this.expireUploads();
     const until = Date.now() + 15 * 60_000;
     this.db.run("UPDATE temp.uploads SET expires=? WHERE user=? AND scope=?", [until, user, library]);
-    if (this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND id=?").get(user, library, id))
+    // A lost commit reply can send the same part through staging again.
+    // The commit still checks the original branch and parent.
+    if (this.position(user, this.key(library), id) ||
+        this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND id=?").get(user, library, id))
       return { id };
     const rejected = admit(bytes.length + REVISION_OVERHEAD);
     if (rejected) return rejected;

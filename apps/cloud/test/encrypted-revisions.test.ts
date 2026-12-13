@@ -182,6 +182,10 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect(await (await commit(group)).json()).toEqual([a, b, c]);
     const charged = usage();
     server.store.setUserQuota("group", charged);
+    // A retry may repeat the staging request after a committed response was lost.
+    expect((await stage("group")).status).toBe(200);
+    expect((await commit([[library, draft, "new", a, ""]])).status).toBe(409);
+    expect((await commit([[library, main, b, a, ""]])).status).toBe(409);
     expect(await (await commit(group)).json()).toEqual([a, b, c]);
     expect(usage()).toBe(charged);
     expect((await put(1, "new")).status).toBe(200);

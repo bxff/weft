@@ -85,6 +85,8 @@ For Clerk accounts, set `WEFT_ACCOUNT_EXPORT=1` in the relay environment with th
 
 ## Monitor the relay and storage
 
+The encrypted relay keeps the history of each notebook. The old `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` setting has no effect. Clients need the earlier revisions to open a library on a new device. At the storage limit, uploads pause and reads still work.
+
 - **Health.** Check `docker compose logs cloud` and monitor `http://cloud:8080/api/health` from the Compose network and `/api/health` on the public origin. The optional `uptime` service listens on `127.0.0.1:3001`.
 - **Capacity.** Set `WEFT_CAPACITY_BYTES` to the space available for all accounts. From 80% usage, new accounts can receive HTTP 503. Writes that would exceed 85% receive HTTP 507 with `reason: "capacity"`. Reads remain available. To expand storage, stop the relay, copy the full data directory, remount it and update the limit.
 - **Quota.** Each account gets 1 GiB by default. All revisions count, including PDFs, images and handwriting. Weft charges the encrypted packet size plus 512 bytes per revision. Set `WEFT_QUOTA_CREATED_BYTES` to change the default or `0` to remove the per-account limit.
