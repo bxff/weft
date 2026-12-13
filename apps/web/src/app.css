@@ -251,22 +251,9 @@
    ANSI-colored syntax tokens. Used by landing + docs + app chrome.
    ========================================================================= */
 @layer components {
-    .wf-wordmark {
-        width: 2.5rem;
-        height: 2.5rem;
-    }
-    .wf-wordmark::before {
-        content: '';
+    .wf-wordmark img {
         display: block;
-        height: 100%;
-        background: linear-gradient(174deg, #14161a, #34373b 28%, #525760 61%, #14161a 85%, #323439);
-        mask: url('/weft-wordmark.svg') center / contain no-repeat;
-    }
-    @media (forced-colors: active) {
-        .wf-wordmark::before {
-            forced-color-adjust: none;
-            background: LinkText;
-        }
+        filter: drop-shadow(0 1px 1px #0002) drop-shadow(0 2px 4px #0002);
     }
     /* body link — the one blue accent */
     .wf-link {
