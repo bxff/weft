@@ -143,7 +143,15 @@ impl Directory {
             let inactive = self.keep_trash(state, &mut files, current)?;
             let allowed =
                 |doc: &str| current() && files.get(doc).is_some_and(|f| f.metadata && !f.blocked);
-            self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
+            let captured = self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
+            for doc in captured {
+                if files
+                    .get(&doc)
+                    .is_some_and(|f| f.siblings.is_empty() && f.markers.is_empty())
+                {
+                    files.remove(&doc);
+                }
+            }
             Ok::<_, io::Error>((files, inactive))
         })?;
         let mut visible = BTreeSet::from([String::new()]);
@@ -470,30 +478,32 @@ fn scan_remote(dir: fs::DirEntry, mut pages: Option<&mut Files>) -> io::Result<(
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let live = tempfile::tempdir()?;
+#[cfg(test)]
+fn test_stock(tmp: &Path, live: &Path) -> io::Result<(Directory, relay::Connection, AppState)> {
     let sync = serde_json::from_value(serde_json::json!({
         "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
     }))?;
-    let mut directory = Key {
+    let directory = Key {
         library: "a".repeat(32),
         key: "b".repeat(64),
         from: "c".repeat(64),
     }
-    .open(
-        &sync,
-        &tmp.path().canonicalize()?,
-        &live.path().canonicalize()?,
-    )?;
+    .open(&sync, &tmp.canonicalize()?, &live.canonicalize()?)?;
     let stock = AppState {
-        store: crate::store::Store::new(live.path().canonicalize()?).with_stock_index(),
+        store: crate::store::Store::new(live.canonicalize()?).with_stock_index(),
         dbus: None,
         events: tokio::sync::broadcast::channel(1).0,
         firmware: String::new(),
         model: String::new(),
     };
+    Ok((directory, sync, stock))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
     let doc = "00000000-1111-2222-3333-444444444444";
     let entries = [Entry {
         document: doc.into(),
@@ -563,5 +573,77 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     fs::write(&file, original)?;
     fs::write(live.path().join(format!("{doc}.content")), b"page")?;
     assert!(pass(true, true).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    // Keep the worker offline until its receipts are replayed below.
+    let _pause = relay::TRANSFERS
+        .acquire_many(weft_revisions::relay::MAX_TRANSFERS as u32)
+        .await
+        .unwrap();
+    let reg = Registry::default();
+    let meta = live.path().join(format!("{doc}.metadata"));
+    let content = live.path().join(format!("{doc}.content"));
+    let marker = live.path().join(format!("{doc}.tombstone"));
+    let remote = live.path().join(format!("{doc}.metadata.remote"));
+    let pdf = live.path().join(format!("{doc}.pdf"));
+    let create = |page: &str| {
+        fs::write(&pdf, b"%PDF-1.7\n%%EOF")?;
+        fs::write(
+            &meta,
+            br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+        )?;
+        fs::write(
+            &content,
+            format!(r#"{{"fileType":"pdf","pages":["{page}"]}}"#),
+        )
+    };
+    let mut pass = async || {
+        let mut added = Vec::new();
+        directory
+            .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+            .await?;
+        assert!(added.is_empty());
+        Ok::<_, io::Error>(())
+    };
+    create("12345678-0000-4000-a000-000000000001")?;
+    pass().await?;
+    fs::write(&remote, fs::read(&meta)?)?;
+    assert!(pass().await.is_err());
+    fs::remove_file(remote)?;
+    fs::remove_file(&meta)?;
+    fs::remove_file(&content)?;
+    fs::remove_file(&pdf)?;
+    fs::write(&marker, b"")?;
+    pass().await?;
+    fs::remove_file(&marker)?;
+    create("12345678-0000-4000-a000-000000000002")?;
+    pass().await?;
+    // Receipts alone must not publish the older copy before the new one merges.
+    let log = directory.local.books[doc].log.as_ref().unwrap().clone();
+    {
+        let log = &mut *log.lock().unwrap();
+        for id in log.ids().cloned().collect::<Vec<_>>() {
+            let (branch, parent) = log.route(&id).unwrap();
+            log.receive(
+                &id,
+                &log.packet(&id)?,
+                &branch.to_owned(),
+                &parent.to_owned(),
+            )?;
+        }
+    }
+    let mut added = vec![];
+    directory
+        .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+        .await?;
+    directory.local.books.get_mut(doc).unwrap().stop().await;
+    assert!(added.is_empty());
     Ok(())
 }

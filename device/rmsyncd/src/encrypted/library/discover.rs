@@ -256,7 +256,7 @@ impl Pending {
         };
         // The original writer forks immediately after the first complete
         // capture. Do not wait for a quiet pen or use a multipart fragment.
-        let Some((_, first)) = log
+        let Some((writer, first)) = log
             .ids()
             .filter_map(|id| log.route(id))
             .find(|(branch, _)| *branch != self.library)
@@ -265,6 +265,14 @@ impl Pending {
         };
         let h = log.history();
         if !h.is_confirmed(first) || !h.live_contains(&self.library, first) {
+            return Ok(None);
+        }
+        // Stock can replace an entire notebook in the next batch. Never
+        // register its previous lifetime while the new copy is still held.
+        if self.stock
+            && h.needs_merge(&h.head(writer).ok_or_else(invalid)?)
+                .map_err(io::Error::other)?
+        {
             return Ok(None);
         }
         let tip = h.head(&self.library).ok_or_else(invalid)?;
@@ -365,7 +373,8 @@ impl Directory {
         registry: &Registry,
         stock: Option<&(dyn Fn(&str) -> bool + Sync)>,
         ready: &mut Vec<Entry>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<String>> {
+        let mut captured = Vec::new();
         if state.store.stock_owns_index != stock.is_some() {
             return Err(invalid());
         }
@@ -472,6 +481,11 @@ impl Directory {
             if registered.contains(&doc.to_ascii_lowercase()) {
                 continue;
             }
+            // Waiting for a directory write or a photo doesn't make the
+            // already recorded generation unsafe for the next stock pass.
+            if pending.stock && pending.target.is_none() {
+                captured.push(doc.clone());
+            }
             match pending.confirmed(doc) {
                 Ok(Some(entry)) => additions.push(entry),
                 Err(e) => eprintln!("Encrypted registration pending: {e}"),
@@ -479,7 +493,7 @@ impl Directory {
             }
         }
         if additions.is_empty() {
-            return Ok(());
+            return Ok(captured);
         }
         additions.retain(|entry| {
             let Ok(meta) = serde_json::from_str(&entry.metadata) else {
@@ -549,6 +563,6 @@ impl Directory {
             }
             ready.push(entry);
         }
-        Ok(())
+        Ok(captured)
     }
 }
