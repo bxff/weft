@@ -7,6 +7,8 @@ import { catalogue, checkAccount, directory, file, tabletOriginals, type Reader 
 import { digest, Invalid, json } from './history'
 import { prepare, save } from './library'
 
+const snapshotHint = 'Use a standalone SQLite snapshot. See VACUUM INTO in tools/migrate/README.md.'
+
 // Keep the original op bytes, retired pages and drafts available for offline
 // inspection. Never copy login, token, configuration or device state tables.
 const tables = [
@@ -91,7 +93,7 @@ async function main() {
     const snapshot = resolve(env('WEFT_SNAPSHOT')), user = env('WEFT_ACCOUNT')
     if (!lstatSync(snapshot).isFile() ||
         ['-journal', '-shm', '-wal'].some(ext => lstatSync(snapshot + ext, { throwIfNoEntry: false })))
-        throw new Invalid('Use a closed database snapshot')
+        throw new Invalid(snapshotHint)
     const wasm = new URL('../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
     await init({ module_or_path: await Bun.file(wasm).arrayBuffer() })
     const { CloudStore } = await load('store')
@@ -120,6 +122,7 @@ async function main() {
 }
 
 main().catch(e => {
-    console.error(e instanceof Invalid ? e.message : 'Conversion failed. Check the release, snapshot and output paths.')
+    console.error(e instanceof Invalid ? e.message : e?.code === 'SQLITE_CANTOPEN' ? snapshotHint
+        : 'Conversion failed. Check the release, snapshot and output paths.')
     process.exitCode = 1
 })

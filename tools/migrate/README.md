@@ -5,7 +5,17 @@ The importer reads one account from a local backup. It can’t see unsent edits.
 1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.
 2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks. If one is in Trash, restore it, let it sync, then put it back in Trash.
 3. Review **Settings → Storage & sync** on the old release. Leave private items unchecked. The importer carries each exclusion forward, including a folder’s effect on its contents. It converts the history already on the relay and skips the tablet files of excluded items.
-4. Stop the old clients and relay. Copy the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder to a private machine.
+4. Stop the old clients and relay. Make a standalone SQLite snapshot and copy the matching files. Keep both with the tablet backup on a private machine.
+
+For example, if the old database is `weft.db`, run these commands in its directory. SQLite includes any committed changes still in the write-ahead log.
+
+```sh
+mkdir -m 700 snapshot
+sqlite3 -readonly weft.db "VACUUM INTO 'snapshot/library.db';"
+cp -R weft.db-files snapshot/library.db-files
+```
+
+If the relay has no `weft.db-files` directory, skip the last command. Use `snapshot/library.db` as `WEFT_SNAPSHOT`.
 
 Start the new relay with a fresh database at a separate path. It refuses the old schema. Keep the old installation and backup until you verify the imported library.
 
