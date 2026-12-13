@@ -527,11 +527,33 @@ pub fn document_parent(value: &Value) -> Option<&str> {
     value["parent"].as_str().filter(|&p| p != "trash")
 }
 
+fn timestamp(raw: &Value) -> Option<u64> {
+    let s = raw.as_str()?;
+    s.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+    s.parse().ok()
+}
+
+// A reading location belongs to its open time. Firmware uses -1 for a
+// document without a selected page.
+fn reading(m: &Value) -> Option<(Option<u64>, Option<i64>)> {
+    // Older imports can be missing either field.
+    let time = match m.get("lastOpened") {
+        Some(t) => Some(timestamp(t)?),
+        None => None,
+    };
+    let page = match m.get("lastOpenedPage") {
+        Some(p) => Some(
+            p.as_i64()
+                .filter(|&i| (-1..=i32::MAX as i64).contains(&i))?,
+        ),
+        None => None,
+    };
+    Some((time, page))
+}
+
 fn stamps(m: &Value) -> Option<(u64, u64)> {
     let version = m.get("version").map_or(Some(1), Value::as_u64)?;
-    let modified = m
-        .get("lastModified")
-        .map_or(Some(0), |v| v.as_str()?.parse().ok())?;
+    let modified = m.get("lastModified").map_or(Some(0), timestamp)?;
     (version < u64::MAX).then_some((version, modified))
 }
 
@@ -545,11 +567,30 @@ fn update(base: &Value, after: &Value) -> Option<(u64, u64)> {
     let (old, time) = stamps(base)?;
     let (new, modified) = stamps(after)?;
     let changed = base["visibleName"] != after["visibleName"] || base["parent"] != after["parent"];
-    if new < old || (changed && new == old) || modified < time {
+    // Many native documents carry no version. Their authenticated parent
+    // identifies the edited revision. Do not invent a clock for them.
+    let versioned = base.get("version").is_some() || after.get("version").is_some();
+    reading(after)?;
+    if new < old
+        || (changed && versioned && new == old)
+        || modified < time
+        || ["pinned", "new"]
+            .iter()
+            .any(|k| after.get(k).is_some_and(|v| !v.is_boolean()))
+    {
         return None;
     }
     let mut value = base.clone();
-    for key in ["parent", "visibleName", "version", "lastModified"] {
+    for key in [
+        "parent",
+        "visibleName",
+        "version",
+        "lastModified",
+        "lastOpened",
+        "lastOpenedPage",
+        "pinned",
+        "new",
+    ] {
         if let Some(v) = after.get(key) {
             value[key] = v.clone();
         }
@@ -571,8 +612,12 @@ pub fn independent_move(
 }
 
 pub fn metadata_parent(prior: &[u8], next: &[u8]) -> Option<String> {
+    let before = serde_json::from_slice(prior).ok()?;
     let after = serde_json::from_slice(next).ok()?;
-    update(&serde_json::from_slice(prior).ok()?, &after)?;
+    update(&before, &after)?;
+    if reading(&after)?.0 < reading(&before)?.0 {
+        return None;
+    }
     Some(document_parent(&after)?.to_owned())
 }
 
@@ -582,7 +627,10 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
     let b: Value = serde_json::from_slice(live).ok()?;
     let (av, at) = update(&result, &a)?;
     let (bv, bt) = update(&result, &b)?;
-    for key in ["parent", "visibleName"] {
+    for key in ["parent", "visibleName", "pinned", "new"] {
+        if a.get(key).is_none() && b.get(key).is_none() {
+            continue;
+        }
         if a[key] != b[key] && a[key] != result[key] && b[key] != result[key] {
             return None;
         }
@@ -593,7 +641,20 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
         }
         .clone();
     }
-    result["version"] = av.max(bv).checked_add(1)?.into();
+    // Turning a page in an open notebook need not change the open time.
+    let prior = reading(&result)?;
+    let (opened, page) = [prior, reading(&a)?, reading(&b)?]
+        .into_iter()
+        .max_by_key(|&location| (location.0, location != prior, location.1))?;
+    if let Some(time) = opened {
+        result["lastOpened"] = time.to_string().into();
+    }
+    if a.get("lastOpenedPage").is_some() || b.get("lastOpenedPage").is_some() {
+        result["lastOpenedPage"] = page.unwrap_or(-1).into();
+    }
+    if a.get("version").is_some() || b.get("version").is_some() {
+        result["version"] = av.max(bv).checked_add(1)?.into();
+    }
     if a.get("lastModified").is_some() || b.get("lastModified").is_some() {
         result["lastModified"] = at.max(bt).to_string().into();
     }
@@ -630,6 +691,14 @@ fn metadata_stamps_cannot_hide_other_changes() {
         metadata_parent(start.to_string().as_bytes(), next.to_string().as_bytes()).is_some()
     };
     assert!(accepts(json!({"lastModified":"5"})));
+    assert!(accepts(
+        json!({"visibleName":"Renamed","lastOpened":"5","lastOpenedPage":-1})
+    ));
+    assert!(accepts(json!({"lastOpened":"6"})));
+    assert!(!accepts(json!({"lastOpened":"+5"})));
+    assert!(accepts(json!({"lastOpenedPage":2})));
+    assert!(!accepts(json!({"pinned":1})));
+    assert!(!accepts(json!({"lastOpened":"6","lastOpenedPage":-2})));
     assert!(accepts(json!({"version":2,"visibleName":"Renamed"})));
     assert!(!accepts(json!({"version":1,"parent":"folder"})));
     assert!(!accepts(json!({"version":2,"lastModified":"3"})));
@@ -660,6 +729,34 @@ fn renaming_and_moving_commute() {
         merge_metadata(&base, &moved, &metadata("B", "", u64::MAX - 1)),
         None
     );
+    let base = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"9","lastOpenedPage":8}"#;
+    let moved = br#"{"type":"DocumentType","parent":"folder","visibleName":"A","lastOpened":"10","lastOpenedPage":2}"#;
+    let named = br#"{"type":"DocumentType","parent":"","visibleName":"B","lastOpened":"9","lastOpenedPage":8,"pinned":true}"#;
+    let recent = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"11","lastOpenedPage":1}"#;
+    assert!(metadata_parent(recent, moved).is_none());
+    let older = merge_metadata(recent, moved, named).unwrap();
+    let result: Value = serde_json::from_slice(&older).unwrap();
+    assert_eq!(result["lastOpened"], "11");
+    assert_eq!(result["lastOpenedPage"], 1);
+    let turn = br#"{"type":"DocumentType","parent":"","visibleName":"A","lastOpened":"9","lastOpenedPage":1}"#;
+    let merged = merge_metadata(base, turn, named).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&merged).unwrap()["lastOpenedPage"],
+        1
+    );
+    for (a, b) in [
+        (moved.as_slice(), named.as_slice()),
+        (named.as_slice(), moved.as_slice()),
+    ] {
+        let merged = merge_metadata(base, a, b).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&merged).unwrap(),
+            json!({
+                "type":"DocumentType","parent":"folder","visibleName":"B",
+                "lastOpened":"10","lastOpenedPage":2,"pinned":true
+            })
+        );
+    }
 }
 
 #[test]
