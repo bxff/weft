@@ -306,6 +306,8 @@ pub mod ink;
 mod overlay;
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay;
+#[cfg(all(unix, feature = "relay"))]
+pub use history::disk::SiblingCapture;
 #[cfg(unix)]
 pub use history::disk::{Delivery, Journal};
 #[cfg(unix)]

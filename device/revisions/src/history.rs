@@ -997,6 +997,7 @@ impl History {
         }
         let replica = check && self.is_replica(&self.entries[source].header.branch);
         let mirror = self.observed(source);
+        let mut published = None;
         for (group, keys) in groups {
             if group == "archive" {
                 return Err("Archived history cannot replace a live page");
@@ -1108,6 +1109,27 @@ impl History {
                     overlaps.push(key.clone());
                     resolved = true;
                     continue;
+                }
+                // A stock sync can replace a photo without changing the ink.
+                // After adoption an exact pre-restore copy is still ambiguous.
+                if proposal
+                    && mirror
+                    && self.restored.values().any(|pages| pages.contains(group))
+                    && published
+                        .get_or_insert_with(|| self.published(parent))
+                        .iter()
+                        .rev()
+                        .copied()
+                        .skip_while(|id| !self.restored.get(*id).is_some_and(|p| p.contains(group)))
+                        .skip(1)
+                        .any(|id| {
+                            self.entries[id]
+                                .files
+                                .get(key)
+                                .is_some_and(|f| f.value == incoming)
+                        })
+                {
+                    return Err("Draft predates a page restore");
                 }
                 files.insert(
                     key.clone(),
@@ -1507,16 +1529,30 @@ impl History {
             return Vec::new();
         }
         let mut seen = BTreeSet::new();
-        let mut replaced = false;
-        self.path(parent)
-            .filter_map(|(id, entry)| {
-                let f = entry.files.get(key)?;
-                let check = replaced;
-                replaced = !f.appended;
-                let value = f.value?;
-                (check && seen.insert(value.digest)).then(|| id.to_owned())
-            })
-            .collect()
+        let mut replaced = BTreeSet::new();
+        let mut check = |id: &str, entry: &Entry| {
+            let f = entry.files.get(key)?;
+            let branch = &entry.header.branch;
+            let check = replaced.remove(branch);
+            if !f.appended {
+                replaced.insert(branch.clone());
+            }
+            let value = f.value?;
+            (check && seen.insert(value.digest)).then(|| id.to_owned())
+        };
+        // A restore also fences the intermediate saves an earlier merge
+        // published. A physical Undo can be wholly inside that suffix.
+        if self.restored.values().any(|p| p.contains(page(key))) {
+            self.published(parent)
+                .into_iter()
+                .rev()
+                .filter_map(|id| check(id, &self.entries[id]))
+                .collect()
+        } else {
+            self.path(parent)
+                .filter_map(|(id, entry)| check(id, entry))
+                .collect()
+        }
     }
 
     pub fn is_replica(&self, branch: &str) -> bool {

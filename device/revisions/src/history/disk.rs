@@ -12,6 +12,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "relay")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum SiblingCapture {
+    Pending,
+    WaitingForImage,
+    Merged(String),
+}
+
 pub struct Delivery {
     pub committed: bool,
     pub parent: String,
@@ -1243,4 +1251,52 @@ fn rotation_freezes_every_branch_and_keeps_history_readable() {
     }
     assert_eq!(log.read(&root, "ink").unwrap().unwrap(), b"x");
     assert_eq!(log.read(&tip, "ink").unwrap().unwrap(), b"xx");
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_stock_photo_cannot_undo_a_restore_after_adoption() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
+    let mut log = open();
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let page = "01234567-89ab-cdef-0123-456789abcdef";
+    let key = format!("{page}/image.png");
+    let first = save(&mut log, &live, ROOT, Action::Edit, (&key, b"red"));
+    let green = save(&mut log, &stock, &first, Action::Mirror, (&key, b"green"));
+    let orange = save(&mut log, &stock, &green, Action::Edit, (&key, b"orange"));
+    let merged = log
+        .history
+        .prepare(
+            live.clone(),
+            first.clone(),
+            Action::Merge,
+            orange,
+            Changes::new(),
+        )
+        .unwrap();
+    let last = Vault::id(&merged);
+    log.append(&last, &merged).unwrap();
+    let changes = log.history.page_restore(&last, &first, page).unwrap();
+    let packet = log
+        .history
+        .prepare(live, last, Action::Restore, first, changes)
+        .unwrap();
+    let restored = Vault::id(&packet);
+    log.append(&restored, &packet)?;
+    let d = log.delivery(&stock, false)?.unwrap();
+    log.stage_delivery(&d)?;
+    log.finish_delivery(&d, || Ok(()))?;
+    drop(log);
+    let mut log = open();
+    let prior = Vault::id(&d.sealed);
+    let late = save(&mut log, &stock, &prior, Action::Edit, (&key, b"green"));
+    assert_eq!(
+        log.history.merge_inputs(&restored, &late),
+        Err("Draft predates a page restore")
+    );
+    let fresh = save(&mut log, &stock, &late, Action::Edit, (&key, b"blue"));
+    let files = log.history.merge_inputs(&restored, &fresh).unwrap();
+    assert!(files.is_empty());
+    Ok(())
 }

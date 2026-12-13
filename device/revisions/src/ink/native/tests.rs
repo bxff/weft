@@ -495,3 +495,144 @@ fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
         assert!(merge(&registered, conflict, &first, false, &assets).is_none());
     }
 }
+
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Result<()> {
+    use crate::{relay::Relay, Journal, SiblingCapture::*, Vault};
+    let dir = tempfile::tempdir()?;
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let sibling = Relay::sibling_writer(&stock);
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let key = format!("{id}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{id}"]}}"#);
+    let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
+    let png = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
+    let confirm = |log: &mut Journal| {
+        for id in log.ids().cloned().collect::<Vec<_>>() {
+            if !log.history().is_confirmed(&id) {
+                log.received_locally(&id)?;
+            }
+        }
+        log.save_frontier()
+    };
+    let merge = |log: &mut Journal, writer: &str| {
+        confirm(log)?;
+        let tip = log.history().head(writer).unwrap();
+        let (_, bytes) = log.prepare_merge(&tip)?.unwrap();
+        log.append(&Vault::id(&bytes), &bytes)
+    };
+    let observe = |log: &mut Journal, body: Vec<u8>, image: &[u8]| {
+        log.capture_siblings(
+            &stock,
+            std::iter::once(key.as_str()),
+            |k| {
+                Ok(if k == key {
+                    body.clone()
+                } else {
+                    assert_eq!(k, asset);
+                    image.to_vec()
+                })
+            },
+            || Ok(()),
+        )
+    };
+    log.capture(
+        &live,
+        [
+            Ok(("content".into(), content.into_bytes())),
+            Ok((key.clone(), page(0).data)),
+        ],
+        || Ok(()),
+    )?;
+    log.fork_mirror(&stock, None)?;
+    assert_eq!(observe(&mut log, photo(), &[])?, Pending);
+    assert_eq!(log.ids().len(), 2);
+    confirm(&mut log)?;
+    assert_eq!(observe(&mut log, photo(), &[])?, Pending);
+    let incoming = log.history().head(&sibling).unwrap();
+    assert_eq!(observe(&mut log, photo(), &[])?, Pending);
+    confirm(&mut log)?;
+    drop(log);
+    let mut log = open()?;
+    assert_eq!(observe(&mut log, page(0).data, &[])?, Pending);
+    assert_eq!(observe(&mut log, photo(), &[])?, WaitingForImage);
+    log.capture(&stock, [Ok((asset.clone(), png.clone()))], || Ok(()))?;
+    merge(&mut log, &stock)?;
+    confirm(&mut log)?;
+    assert!(observe(&mut log, photo(), b"changed").is_err());
+    let mut edited = page(2);
+    edited.data = photo();
+    stroke(&mut edited, (2, 16), (2, 15), 0, false);
+    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
+    merge(&mut log, &sibling)?;
+    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
+    confirm(&mut log)?;
+    assert_eq!(log.read(&incoming, &key)?, Some(photo()));
+    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
+    merge(&mut log, &sibling)?;
+    confirm(&mut log)?;
+    let tip = log.history().head(&live).unwrap();
+    let rows = log.ids().len();
+    assert_eq!(observe(&mut log, edited.data, &png)?, Merged(tip.clone()));
+    assert_eq!(log.ids().len(), rows);
+    assert_eq!(log.read(&tip, &asset)?, Some(png));
+    let page = log.read(&tip, &key)?.unwrap();
+    assert_eq!(crate::ink::images(&page).unwrap().len(), 1);
+    assert_eq!(live_lines(&page).unwrap().len(), 1);
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "relay"))]
+#[test]
+fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<()> {
+    use crate::{Action, Journal, Vault};
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let key = format!("{id}/ink");
+    let save = |log: &mut Journal, writer: &str, ink: &Writer| {
+        log.capture(writer, [Ok((key.clone(), ink.data.clone()))], || Ok(()))
+    };
+    let merge = |log: &mut Journal| {
+        let source = log.history().head(&stock).unwrap();
+        let (_, bytes) = log.prepare_merge(&source)?.unwrap();
+        log.append(&Vault::id(&bytes), &bytes)
+    };
+    let mut base = page(2);
+    stroke(&mut base, (2, 14), END, 0, false);
+    save(&mut log, &live, &base)?;
+    let first = log.history().head(&live).unwrap();
+    log.fork_mirror(&stock, None)?;
+    let mut early = page(2);
+    stroke(&mut early, (2, 14), END, 0, false);
+    stroke(&mut early, (2, 15), (2, 14), 1, false);
+    save(&mut log, &stock, &early)?;
+    stroke(&mut base, (2, 16), (2, 14), 2, false);
+    save(&mut log, &stock, &base)?;
+    merge(&mut log)?;
+    let last = log.history().head(&live).unwrap();
+    let changes = log.history().page_restore(&last, &first, id).unwrap();
+    let bytes = log
+        .history()
+        .prepare(live.clone(), last, Action::Restore, first, changes)
+        .unwrap();
+    log.append(&Vault::id(&bytes), &bytes)?;
+    let d = log.delivery(&stock, false)?.unwrap();
+    log.stage_delivery(&d)?;
+    log.finish_delivery(&d, || Ok(()))?;
+    stroke(&mut early, (2, 17), (2, 15), 3, false);
+    save(&mut log, &stock, &early)?;
+    merge(&mut log)?;
+    let merged = log
+        .read(&log.history().head(&live).unwrap(), &key)?
+        .unwrap();
+    let lines = live_lines(&merged).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!(lines.contains_key(&([2; 16], 14)));
+    assert!(lines.contains_key(&([2; 16], 17)));
+    Ok(())
+}

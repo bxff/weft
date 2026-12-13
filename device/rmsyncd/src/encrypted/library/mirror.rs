@@ -276,7 +276,10 @@ impl Notebook {
                 writer,
                 files.keys().map(String::as_str),
                 |key| {
-                    let (path, stamp) = &files[key];
+                    let (path, stamp) = files
+                        .get(key)
+                        .or_else(|| self.stamps.get(key))
+                        .ok_or_else(invalid)?;
                     read_stamped(path, stamp)
                 },
                 || {
@@ -292,7 +295,12 @@ impl Notebook {
             }
             result
         })?;
-        let live = ready.ok_or_else(pending)?;
+        use weft_revisions::SiblingCapture;
+        let live = match ready {
+            SiblingCapture::Pending => return Err(pending()),
+            SiblingCapture::WaitingForImage => return Ok(changed),
+            SiblingCapture::Merged(live) => live,
+        };
         if !copy.deliver {
             return Ok(changed);
         }
