@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { closeSync, fsyncSync, lstatSync, openSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { ACCOUNT_PURGE_ORDER, accountNativeInkTables, accountReceiptTables, optionalAccountTables, planRelayAccountPurge } from "./account-purge-plan";
+import { accountTables, hasBlobStore, planRelayAccountPurge } from "./account-purge-plan";
 
 type BlobKey = { folder: "" | "snapshots" | "capsules"; name: string };
 
@@ -39,7 +39,7 @@ export function initAccountPurge(db: Database): void {
     db.run("CREATE INDEX IF NOT EXISTS account_manual_deletions_due ON account_manual_deletions(provider_tag, due_at) WHERE completed_at IS NULL");
     // Authoritative admission even for body reads that started before the
     // fence was written. Device tokens/configuration alone cannot recreate it.
-    for (const table of [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...optionalAccountTables(db)]) {
+    for (const table of accountTables(db)) {
       installAccountWriteFence(db, table);
     }
   }).immediate();
@@ -131,6 +131,12 @@ export function drainAccountPurge(db: Database, filesDir: string, userId: string
   if (db.inTransaction) throw new Error("Account purge requires its own writer transaction");
   return db.transaction(() => {
     if (!isAccountFenced(db, userId)) throw new Error("Account is not fenced");
+    if (!hasBlobStore(db)) {
+      if (db.query("SELECT 1 FROM account_purge_files WHERE user_id=?").get(userId)) {
+        throw new Error("Unexpected external files for encrypted account");
+      }
+      return { removed: 0, remaining: 0 };
+    }
     const capsules = db.query("SELECT 1 FROM pragma_table_info('document_retention') WHERE name='capsule_id'").get();
     // Restored rows can store a different absolute path for the same
     // digest. Filter shared refs before LIMIT so one stuck batch cannot

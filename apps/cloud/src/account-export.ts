@@ -57,6 +57,7 @@ interface ExportDocument {
 }
 
 function visibleLibrary(store: CloudStore, user: string): ExportDocument[] {
+  if (store.encrypted?.only) return [];
   const { documents } = JSON.parse(store.visibleDocuments(user)) as { documents: ExportDocument[] };
   const parents = new Map(documents.map(doc => [doc.id, doc]));
   const unavailable = store.retentionStates(user);
@@ -133,7 +134,8 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
         yield* tarEntry(path + "/assets/" + index, bytes, open);
       }
     }
-    for (const [i, doc] of store.residentSources(user).filter(id => documentIds.has(id)).entries()) {
+    const sources = store.encrypted?.only ? [] : store.residentSources(user).filter(id => documentIds.has(id));
+    for (const [i, doc] of sources.entries()) {
       open();
       const ref = store.getFileRef(user, doc);
       if (!ref) throw new Error("A source file changed during export");
@@ -141,7 +143,8 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
       yield* tarEntry(path + "/source.json", json({ doc, mime: ref.mime }), open);
       yield* tarEntry(path + "/content", Bun.file(ref.path), open, ref.etag.replace(/^"|"$/g, ""));
     }
-    for (const [i, template] of store.accountExportTemplates(user).entries()) {
+    const templates = store.encrypted?.only ? [] : store.accountExportTemplates(user);
+    for (const [i, template] of templates.entries()) {
       open();
       const bytes = store.getTemplate(user, template.name);
       if (!bytes) throw new Error("A template changed during export");

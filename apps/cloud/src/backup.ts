@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { hasBlobStore } from "./account-purge-plan";
 import { EncryptedRevisions } from "./encrypted-revisions";
 import { requireStorageHeadroom } from "./storage-headroom";
 
@@ -46,6 +47,7 @@ export function verifyAndSyncBlob(path: string, size: number, digest: string | n
 }
 
 export function* backupBlobReferences(db: Database) {
+  if (!hasBlobStore(db)) return;
   const blobs = db.query<
     { folder: "" | "snapshots"; path: string; size: number; digest: string | null }, []
   >(`SELECT '' AS folder, path, size, etag AS digest FROM files

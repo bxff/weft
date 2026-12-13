@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { EncryptedRevisions } from "../src/encrypted-revisions";
+import { EncryptedRevisions, REVISION_OVERHEAD } from "../src/encrypted-revisions";
 import { CloudStore } from "../src/store";
 import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -32,6 +32,36 @@ test("a preview relay can continue a branch written with text IDs", () => {
     expect(() => EncryptedRevisions.backupDigest(db)).toThrow("Invalid encrypted revision storage");
   } finally {
     db.close();
+  }
+});
+
+test("an encrypted database meters and fences revisions without a plaintext library", () => {
+  const dir = mkdtempSync(join(tmpdir(), "weft-sealed-"));
+  const file = join(dir, "live.db");
+  let store = new CloudStore(file, { encrypted: "only" });
+  try {
+    const bytes = packet(1);
+    const save = { library, branch: main, parent: "new", id: digest(bytes), bytes };
+    store.encrypted!.append("u", save, () => null);
+    const token = store.mintDeviceToken("u", "tablet", true);
+    store.close();
+    store = new CloudStore(file);
+    const db = store["db"];
+    expect(db.query("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('pages','documents','page_ops','files','page_snapshots','document_retention')").all()).toEqual([]);
+    expect(store.usageTotal("u")).toBe(bytes.length + REVISION_OVERHEAD);
+    expect(store.userForDeviceToken(token, true)).toBe("u");
+    db.run("CREATE TABLE extra(user_id)");
+    expect(() => store.stageAccountPurge("u")).toThrow("review account purge");
+    expect(store.encrypted!.read("u", library, save.id)?.bytes).toEqual(bytes);
+    db.run("DROP TABLE extra");
+    store.stageAccountPurge("u");
+    expect(store.drainAccountPurge("u")).toEqual({ removed: 0, remaining: 0 });
+    expect(store.usageTotal("u")).toBe(0);
+    expect(store.userForDeviceToken(token, true)).toBeNull();
+    expect(() => store.encrypted!.append("u", save, () => null)).toThrow("fenced");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -537,9 +537,10 @@ export class CloudStore {
       this.db.close();
       throw error;
     }
+    if (this.encrypted?.only) this.usageTables.length = 0;
     if (this.encrypted) this.usageTables.push(["encrypted_revisions", "bytes", "created"]);
     this.nativeTextConvergence = nativeTextConvergence;
-    this.opColumn = opStorageColumn(this.db);
+    this.opColumn = this.encrypted?.only ? "op" : opStorageColumn(this.db);
     // Large source files (PDF/EPUB->PDF, tens of MB) live on disk, not SQLite:
     // keeps the DB small and lets reads stream (HTTP Range) instead of buffering.
     // A :memory: DB (tests) gets a throwaway temp dir.
@@ -554,17 +555,6 @@ export class CloudStore {
       this.hasNativeInkMoves = !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='page_native_ink_reanchors'").get();
       return;
     }
-    this.hasDocumentImports = true;
-    this.hasAssetLineage = true;
-    this.hasRetention = true;
-    this.hasNativeInkMoves = true;
-    // Inspect both tables before the additive migrations erase their age.
-    // Guarded image publication was introduced with both receipt columns.
-    const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
-    const floorColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_floors)").all();
-    const predatesGuardedImages = snapshotColumns.length > 0 && floorColumns.length > 0 &&
-      !snapshotColumns.some(({ name }) => name === "publication") &&
-      !floorColumns.some(({ name }) => name === "publication_floor");
     mkdirSync(this.filesDir, { recursive: true });
     // Required for the usage counters: `files` is written INSERT OR REPLACE, and
     // SQLite fires a replaced row's AFTER DELETE trigger only with
@@ -580,6 +570,48 @@ export class CloudStore {
       this.db.run("PRAGMA cache_size = -64000");
       this.db.run("PRAGMA mmap_size = 268435456");
     }
+    this.db.run(`
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id TEXT PRIMARY KEY,
+                key TEXT NOT NULL UNIQUE,
+                user_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_used_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys(user_id);
+            -- Per-user per-class quota overrides (bytes; 0 = explicitly
+            -- unlimited; NULL = deployment default WEFT_QUOTA_*_BYTES). Set via
+            -- PUT /api/admin/quota.
+            CREATE TABLE IF NOT EXISTS user_quotas (
+                user_id TEXT NOT NULL PRIMARY KEY,
+                created_bytes INTEGER,
+                sources_bytes INTEGER
+            );
+        `);
+    const legacy = !this.encrypted?.only;
+    this.hasDocumentImports = legacy;
+    this.hasAssetLineage = legacy;
+    this.hasRetention = legacy;
+    this.hasNativeInkMoves = legacy;
+    if (legacy) this.initPageStorage(nativeTextConvergence);
+    this.initUsageTracking();
+    initAccountPurge(this.db);
+    if (legacy) this.reclaimOrphanBlobs();
+  }
+
+  private initPageStorage(nativeTextConvergence: boolean) {
+    // Inspect both tables before the additive migrations erase their age.
+    // Guarded image publication was introduced with both receipt columns.
+    const snapshotColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_snapshots)").all();
+    const floorColumns = this.db.query<{ name: string }, []>("PRAGMA table_info(page_floors)").all();
+    const predatesGuardedImages = snapshotColumns.length > 0 && floorColumns.length > 0 &&
+      !snapshotColumns.some(({ name }) => name === "publication") &&
+      !floorColumns.some(({ name }) => name === "publication_floor");
     this.db.run(`
             CREATE TABLE IF NOT EXISTS pages (
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
@@ -656,19 +688,6 @@ export class CloudStore {
                 last_used_at INTEGER,
                 inventory_revision TEXT NOT NULL DEFAULT '0'
             );
-            CREATE TABLE IF NOT EXISTS config (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS api_keys (
-                id TEXT PRIMARY KEY,
-                key TEXT NOT NULL UNIQUE,
-                user_id TEXT NOT NULL,
-                label TEXT NOT NULL,
-                created_at INTEGER NOT NULL,
-                last_used_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys(user_id);
             CREATE TABLE IF NOT EXISTS changes (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL, doc TEXT NOT NULL, page TEXT NOT NULL,
@@ -834,14 +853,6 @@ export class CloudStore {
                 page_catalogue TEXT, reported_metadata TEXT,
                 PRIMARY KEY (user_id, device, doc)
             );
-            -- Per-user per-class quota overrides (bytes; 0 = explicitly
-            -- unlimited; NULL = deployment default WEFT_QUOTA_*_BYTES). Set via
-            -- PUT /api/admin/quota.
-            CREATE TABLE IF NOT EXISTS user_quotas (
-                user_id TEXT NOT NULL PRIMARY KEY,
-                created_bytes INTEGER,
-                sources_bytes INTEGER
-            );
             -- "Last opened on the web" per doc: the daemon folds these into
             -- xochitl .metadata as a max-register so lastOpened means "last opened
             -- anywhere". One row per doc.
@@ -964,9 +975,6 @@ export class CloudStore {
         `);
       }
     }
-    this.initUsageTracking();
-    initAccountPurge(this.db);
-    this.reclaimOrphanBlobs();
   }
 
   isAccountFenced(userId: string): boolean {
@@ -1075,8 +1083,10 @@ export class CloudStore {
       );
       // Existing relays have size-only snapshot triggers. Replace them and
       // reconcile their counters in the same transaction.
-      for (const event of ["ai", "ad", "au"]) {
-        this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
+      if (!this.encrypted?.only) {
+        for (const event of ["ai", "ad", "au"]) {
+          this.db.run(`DROP TRIGGER IF EXISTS page_snapshots_usage_${event}`);
+        }
       }
       for (const [table, column, cls] of this.usageTables) {
         ensureUsageTriggers(this.db, table, cls,
@@ -7192,7 +7202,7 @@ export class CloudStore {
    * copy of the on-disk blob tree. Returns the created backup directory.
    */
   backup(destDir: string): string {
-    const capsules = this.capsuleDirectory();
+    const capsules = this.encrypted?.only ? null : this.capsuleDirectory();
     if (capsules) this.reclaimOrphanRetentionCapsules(capsules);
     return publishBackup(this.db, this.filesDir, destDir, capsules, this.storageReserve);
   }

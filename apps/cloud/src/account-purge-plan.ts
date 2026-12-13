@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { win32 } from "node:path";
+import { EncryptedRevisions } from "./encrypted-revisions";
 
 // Dependent delete triggers run before their derived metadata is cleared.
 // In particular asset/overlay/snapshot deletes recreate recovery_epochs.
@@ -75,8 +76,22 @@ export function accountNativeInkTables(db: Database): NativeInkTable[] {
   });
 }
 
+// Older encrypted previews also created the full page schema. Keep those
+// tables in the purge inventory until that database has been replaced.
+export function hasBlobStore(db: Database) {
+  return !EncryptedRevisions.isOnly(db) || !!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='files'").get();
+}
+
+const SEALED_TABLES = ["device_tokens", "api_keys", "encrypted_revisions", "user_quotas", "user_usage"] as const;
+const PURGE_TABLES = ["account_purge_fences", "account_purge_files", "account_manual_deletions"];
+
+export function accountTables(db: Database) {
+  if (!hasBlobStore(db)) return SEALED_TABLES;
+  return [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...optionalAccountTables(db)];
+}
+
 const REQUIRED_TABLES = [...ACCOUNT_PURGE_ORDER, "config"];
-const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, ...NATIVE_INK_TABLES, ...OPTIONAL_TABLES, "account_purge_fences", "account_purge_files", "account_manual_deletions"]);
+const TABLES = new Set<string>([...REQUIRED_TABLES, ...RECEIPT_NAMES, ...NATIVE_INK_TABLES, ...OPTIONAL_TABLES, ...PURGE_TABLES]);
 
 interface RelayAccountPurgePlan {
   rows: ReadonlyArray<{ table: typeof ACCOUNT_PURGE_ORDER[number] | ReceiptTable | NativeInkTable | typeof OPTIONAL_TABLES[number]; count: number }>;
@@ -94,18 +109,22 @@ export function planRelayAccountPurge(db: Database, userId: string): RelayAccoun
     ).all().map(({ name }) => name);
     // Require explicit ownership review for migrations, including tables
     // whose account keys do not happen to be named user_id.
-    if (REQUIRED_TABLES.some(name => !tables.includes(name)) || tables.some(name => !TABLES.has(name))) {
+    const legacy = hasBlobStore(db);
+    const required = legacy ? REQUIRED_TABLES : [...SEALED_TABLES, "config"];
+    const allowed = legacy ? TABLES : new Set([...required, ...PURGE_TABLES]);
+    if (required.some(name => !tables.includes(name)) || tables.some(name => !allowed.has(name))) {
       throw new Error("Relay schema changed; review account purge inventory");
     }
 
     // Run after parent page history so trigger-owned receipts go first, then
     // explicitly sweep orphan receipts whose page stream is already absent.
-    const rows = [...ACCOUNT_PURGE_ORDER, ...accountReceiptTables(db), ...accountNativeInkTables(db), ...optionalAccountTables(db)].map(table => ({
+    const rows = accountTables(db).map(table => ({
       table,
       count: db.query<{ count: number }, [string]>(
         `SELECT COUNT(*) AS count FROM ${table} WHERE user_id = ?`,
       ).get(userId)!.count,
     }));
+    if (!legacy) return { rows, blobs: [] };
     const blobs: { folder: "" | "snapshots" | "capsules"; name: string }[] = db.query<{ folder: "" | "snapshots"; path: string }, [string]>(
       `SELECT '' AS folder, path FROM files WHERE user_id = ?1
        UNION ALL SELECT 'snapshots', path FROM page_snapshots WHERE user_id = ?1`,

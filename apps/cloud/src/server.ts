@@ -341,7 +341,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       process.env.WEFT_RETENTION_CAPSULE_DIR) {
     store.setStorageHeadroom(HOSTED_STORAGE_RESERVE);
   }
-  const syncWindow = new HostedSyncWindow(store, process.env);
+  const syncWindow = new HostedSyncWindow(store, only ? {} : process.env);
   const writes = new Map<string, number>();
   const writingAccount = new WeakMap<Request, string>();
   // Drop pairing tokens unused for 30+ days (also pruned on device-list fetch)
@@ -376,7 +376,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
   const changesRetentionDays = envInt("WEFT_CHANGES_RETENTION_DAYS", 30);
   let changesPruneTimer: ReturnType<typeof setInterval> | null = null;
-  if (changesRetentionDays > 0) {
+  if (!only && changesRetentionDays > 0) {
     const pruneChanges = () => {
       try {
         const n = store.pruneChanges(changesRetentionDays * 24 * 60 * 60_000);
