@@ -520,7 +520,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       .map((s) => s.trim())
       .filter(Boolean),
   );
-  const isAdmin = (uid: string) => ADMIN_USERS.has(uid);
   const bootedAt = Date.now();
   // since-boot counters (in-memory, single-node)
   const counters = { requests: 0, rate429: 0, quota507: 0, capacity: 0 };
@@ -631,11 +630,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
     return true;
   };
-  const atCapacity = (uid: string, incoming = 0): Response | null => {
+  const atCapacity = (uid: string, incoming = 0, growth = 0): Response | null => {
     if (!store.hasDatabaseHeadroom(incoming)) return physicalCapacityPause();
     if (CAPACITY_BYTES <= 0) return null;
     const total = store.totalUsageBytes();
-    if (total >= CAPACITY_BYTES * 0.85) {
+    const ceiling = CAPACITY_BYTES * 0.85;
+    if (total < ceiling && newAccountWatermark(total) && store.usageTotal(uid) === 0) return newAccountPause();
+    if (total >= ceiling || total + growth > ceiling) {
       counters.capacity++;
       return json(
         {
@@ -646,7 +647,6 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         507,
       );
     }
-    if (newAccountWatermark(total) && store.usageTotal(uid) === 0) return newAccountPause();
     return null;
   };
   /** Guards for every storage-growing write, in order: selective-sync
@@ -666,8 +666,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     cls: StorageClass = "created",
     pending = incoming,
   ): Response | null =>
-    uploadGuard(uid, doc, pending) ??
-    (overQuota(uid, cls, incoming) ? quotaError(uid, cls) : null);
+    excludedUpload(uid, doc) ?? atCapacity(uid, pending, only ? incoming : 0) ??
+    // A rejected group rolls back its earlier rows, including their usage.
+    (overQuota(uid, cls, incoming) ? quotaError(uid, cls, store.usageBytes(uid, cls) - (pending - incoming)) : null);
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }
     catch (error) {
@@ -819,13 +820,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const deleteAccount = path === "/api/account" && req.method === "DELETE";
       const billingStatus = path === "/api/account/billing/status";
       const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+      const stats = req.method === "GET" && path === "/api/admin/stats";
+      const quota = req.method === "PUT" && path === "/api/admin/quota";
       const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
       if (only) {
         if (path === "/" || /^\/(?:install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
           return new Response(null, { status: 302, headers: { location: "/library" } });
         }
         if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
-            !deleteAccount && !billingPath &&
+            !deleteAccount && !billingPath && !stats && !quota &&
             !(req.method === "POST" && (exportPath || path === "/api/keys/encrypted" || path === "/api/pair/encrypted")) &&
             !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices")) &&
             !(req.method === "DELETE" && /^\/api\/(keys|devices)\/[a-zA-Z0-9-]+$/.test(path))) {
@@ -1034,6 +1037,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const retryMs = rateLimited(`u:${user}`, RATE_RPS, RATE_BURST);
       if (retryMs !== null) return rateError(retryMs);
 
+      const origin = req.headers.get("origin");
+      const owner = auth.via === "selfhost"
+        ? accountOrigin ? origin === accountOrigin : origin === url.origin || origin === `https://${url.host}`
+        : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
+          origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
       if (path.startsWith("/api/encrypted/")) {
         const revisions = store.encrypted;
         const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
@@ -1041,14 +1049,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const commit = path === "/api/encrypted/commit" && req.method === "POST";
         const rotate = path === "/api/encrypted/rotate" && req.method === "POST";
         if (!encrypted || !revisions || (!match && !probe && !commit && !rotate)) return json({ error: "not found" }, 404);
-        if (rotate) {
-          const origin = req.headers.get("origin");
-          const owner = auth.via === "selfhost"
-            ? accountOrigin ? origin === accountOrigin : origin === url.origin || origin === `https://${url.host}`
-            : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
-              origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
-          if (!owner) return json({ error: "Sign in to change keys" }, 403);
-        }
+        if (rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
         const library = match?.[1]!, id = match?.[2];
         const headers = { ...CORS, "cache-control": "private, no-store" };
         const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!, true) !== user) ||
@@ -1267,51 +1268,33 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ ticket }, 200, exportHeaders);
       }
 
-      // Admin quota control (STORAGE-PLAN §1): set/clear one user's per-class
-      // override without ssh+sqlite. Body: { userId, class, bytes } — bytes
-      // null clears back to the deployment default, 0 = unlimited. Same
-      // gating as stats: non-admins see a 404 identical to a missing route.
-      if (path === "/api/admin/quota" && req.method === "PUT") {
-        if (!isAdmin(user)) return json({ error: "not found" }, 404);
-        const body = (await req.json().catch(() => ({}))) as {
-          userId?: unknown;
-          class?: unknown;
-          bytes?: unknown;
-        };
-        const target = typeof body.userId === "string" ? body.userId : "";
-        if (witnessedAccountClosed(user)) return accountClosed();
-        const cls = body.class;
-        if (!target || (cls !== "created" && cls !== "sources")) {
-          return json(
-            { error: "userId and class ('created' | 'sources') required" },
-            400,
-          );
+      const adminHeaders = { "cache-control": "private, no-store" };
+      if ((stats || quota) && (!ADMIN_USERS.has(user) || (only && !owner))) {
+        return json({ error: "not found" }, 404, adminHeaders);
+      }
+      if (quota) {
+        const input = await readJson(req, 4096);
+        if ("error" in input) {
+          input.error.headers.set("cache-control", adminHeaders["cache-control"]);
+          return input.error;
         }
-        let bytes: number | null;
-        if (body.bytes === null || body.bytes === undefined) bytes = null;
-        else if (
-          typeof body.bytes === "number" &&
-          Number.isInteger(body.bytes) &&
-          body.bytes >= 0
-        )
-          bytes = body.bytes;
-        else return json({ error: "bytes must be a non-negative integer or null" }, 400);
+        const { userId: target, class: cls, bytes = only ? undefined : null } = JSON.parse(input.text) ?? {};
+        if (typeof target !== "string" || !target.trim() || (cls !== "created" && (only || cls !== "sources")) ||
+            (bytes !== null && (!Number.isSafeInteger(bytes) || bytes < 0))) {
+          return json({ error: "Invalid userId, class or byte limit" }, 400, adminHeaders);
+        }
+        if (only && (await authenticate(req, store, opts.testClerkJwtKey))?.userId !== user)
+          return json({ error: "unauthorized" }, 401, adminHeaders);
+        if (store.isAccountFenced(user) || store.isAccountFenced(target)) return accountClosed();
         store.setUserQuota(target, cls, bytes);
         return json({
           userId: target,
           class: cls,
           limit: quotaFor(target, cls),
           overridden: store.userQuotaOverride(target, cls) !== null,
-        });
+        }, 200, adminHeaders);
       }
-
-      // #59: owner-only ops stats. Requires WEFT_ADMIN_USERS to include the
-      // caller — everyone else sees a 404 identical to a route that doesn't
-      // exist.
-      if (path === "/api/admin/stats" && req.method === "GET") {
-        if (!isAdmin(user)) {
-          return json({ error: "not found" }, 404);
-        }
+      if (stats) {
         const total = store.totalUsageBytes();
         const users = store.usageAllUsers();
         return json({
@@ -1329,7 +1312,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               : null,
           topUsers: users.slice(0, 20),
           counters,
-        });
+        }, 200, adminHeaders);
       }
 
       // Tickets keep the issuing credential so revocation reaches both

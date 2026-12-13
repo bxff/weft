@@ -60,9 +60,10 @@ function nativePageWithImage() {
   return { withImage, imageFile };
 }
 
-function relayFixture(enabled: boolean, validConfig = true, encryptedSync: false | "only" = false) {
+function relayFixture(enabled: boolean, validConfig = true, encryptedSync: false | "only" = false, options: Record<string, string> = {}) {
   const root = mkdtempSync(join(tmpdir(), "weft-notebook-export-"));
   const env = {
+    ...options,
     HOST: "127.0.0.1",
     WEFT_PASSWORD: undefined,
     CLERK_SECRET_KEY: fixtureSecret,
@@ -102,6 +103,44 @@ test("hosted export is independently disabled and requires the configured provid
       close();
     }
   }
+});
+
+test("a signed-in operator can budget encrypted history without exposing the library", async () => {
+  const { base, cloud, close } = relayFixture(false, true, "only", { WEFT_ADMIN_USERS: owner, WEFT_CAPACITY_BYTES: "1360" });
+  try {
+    const headers = (sub: string) => ({ origin, authorization: "Bearer " + jwt(sub) });
+    const stats = (h = headers(owner)) => fetch(base + "/api/admin/stats", { headers: h });
+    const limit = (bytes: unknown, cls = "created") => fetch(base + "/api/admin/quota", {
+      method: "PUT", headers: headers(owner), body: JSON.stringify({ userId: peer, class: cls, bytes }),
+    });
+    expect((await stats(headers(peer))).status).toBe(404);
+    expect((await stats({ ...headers(owner), origin: issuer })).status).toBe(404);
+    const api = cloud.store.mintApiKey(owner, "client", true).key;
+    expect((await stats({ origin, authorization: "Bearer " + api })).status).toBe(401);
+    expect((await limit(1, "sources")).status).toBe(400);
+    expect((await limit(undefined)).status).toBe(400);
+    const rows = [1, 2, 3].map(n => {
+      const scope = ("0" + n).repeat(16), bytes = Buffer.alloc(66, 1);
+      bytes[65] = n;
+      return [scope, scope, "new", new Bun.CryptoHasher("sha256").update(bytes).digest("hex"), bytes.toString("base64")];
+    });
+    const commit = (n: number) => fetch(base + "/api/encrypted/commit", {
+      method: "POST", headers: headers(peer), body: JSON.stringify(rows.slice(0, n)),
+    });
+    expect(await (await limit(1155)).json()).toMatchObject({ limit: 1155, overridden: true });
+    expect(await (await commit(2)).json()).toMatchObject({ reason: "quota", usage: 0 });
+    expect(await (await limit(null)).json()).toMatchObject({ overridden: false });
+    expect(await (await commit(3)).json()).toMatchObject({ reason: "capacity" });
+    expect(cloud.store.usageTotal(peer)).toBe(0);
+    // Two saves of 66 bytes + 512 each fit exactly at 85%, even on retry.
+    expect((await commit(2)).status).toBe(200);
+    expect((await commit(2)).status).toBe(200);
+    const usage = await stats();
+    expect(usage.headers.get("cache-control")).toContain("no-store");
+    expect(await usage.json()).toMatchObject({ totalBytes: 1156, topUsers: [{ user: peer, bytes: 1156 }] });
+    cloud.store.stageAccountPurge(peer);
+    expect((await limit(0)).status).toBe(410);
+  } finally { close(); }
 });
 
 test("a hosted encrypted relay exports only the signed-in owner’s revisions", async () => {

@@ -83,10 +83,22 @@ If an old tablet and the relay have different images under the same filename, ke
 
 ## Monitor the relay and storage
 
-- **Health.** Check `docker compose logs cloud`. Monitor `http://cloud:8080/api/health` from the Compose network and your public HTTPS origin. The optional `uptime` service listens on `127.0.0.1:3001`. Opt-in sync reports are in `failure_reports`.
+- **Health.** Check `docker compose logs cloud`. Monitor `http://cloud:8080/api/health` from the Compose network and your public HTTPS origin. The optional `uptime` service listens on `127.0.0.1:3001`.
 - **Capacity.** Set `WEFT_CAPACITY_BYTES` to the usable space for user data. At 80%, new accounts receive HTTP 503. At 85%, writes that grow storage receive HTTP 507 with `reason: "capacity"`. Reads and writes that reuse stored data still work. To move to a larger volume, stop the relay, copy the full data directory, remount it, and update the capacity setting before restarting.
-- **Quotas.** `WEFT_QUOTA_CREATED_BYTES` defaults to 1 GiB and `WEFT_QUOTA_SOURCES_BYTES` to 3 GiB per account. Set either to `0` for unlimited in that class. Assign `WEFT_ADMIN_USERS` for `/api/admin/stats` and `PUT /api/admin/quota`. The quota payload uses `userId`, `class` (`created` or `sources`), and `bytes` (`null` resets the limit). [Storage limits](/docs/library#storage-limits)
-- **Rate limits.** `WEFT_RATE_RPS` defaults to 100 requests per second per account and `WEFT_RATE_BURST` to 500. Pass optional relay settings through the Compose override’s `cloud` environment. [Example environment](https://github.com/bxff/weft/blob/main/.env.example)
+- **Quota.** Each account gets 1 GiB by default. Set `WEFT_QUOTA_CREATED_BYTES` to change it or `0` to remove the limit. The encrypted relay counts each save’s size plus 512 bytes. PDFs and handwriting share the same quota.
+- **Rate limits.** Each account can send 100 requests per second with a burst of 500. Set `WEFT_RATE_RPS` and `WEFT_RATE_BURST` in your Compose override to change these limits.
+
+### Check usage and change a quota
+
+Set `WEFT_ADMIN_USERS` to a comma-separated list of Clerk user IDs. With a shared password, setting it to `self` gives everyone who knows the password access to these controls. Leave it unset to keep them off.
+
+Send a signed-in session token and the web app’s `Origin`. For Clerk, configure `WEFT_ACCOUNT_AUTHORIZED_ORIGIN` and `WEFT_ACCOUNT_PROVIDER_ISSUER` in [the environment file](https://github.com/bxff/weft/blob/main/.env.example).
+
+`GET /api/admin/stats` shows storage use. To give one account 2 GiB, send this body to `PUT /api/admin/quota`. Set `bytes` to `null` to restore the default.
+
+```json
+{"userId":"self","class":"created","bytes":2147483648}
+```
 
 ## Alternative deployments
 
