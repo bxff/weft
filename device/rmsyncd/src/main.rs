@@ -80,7 +80,8 @@ mod incompatible_unit_tests {
         let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
         lock.lock().unwrap();
         assert!(super::setup_pending(&path));
-        drop(lock);
+        // Another parallel test can still be between fork and exec.
+        lock.unlock().unwrap();
         assert!(!super::setup_pending(&path));
         std::fs::create_dir(path.with_extension("busy")).unwrap();
         assert!(super::setup_pending(&path));
