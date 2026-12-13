@@ -3,7 +3,6 @@ use crate::{
     native_capture::{
         directory, exchange_entries, hash_payload, remove_at, rename_new, MAX_ASSET_BYTES,
     },
-    server::AppState,
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
 use sha2::{Digest, Sha256};
@@ -213,48 +212,57 @@ impl Change<'_> {
 impl Notebook {
     // Resume the sealed receipt before scanning. Otherwise a restart between
     // rename and acknowledgement could turn our own install into a pen edit.
-    pub(super) async fn update(
-        &mut self,
-        state: &AppState,
-        writer: Option<&str>,
-        wake: &tokio::sync::Notify,
-    ) -> io::Result<()> {
-        if let Some(branch) = writer {
+    pub(super) async fn update(&mut self, local: Local<'_>) -> io::Result<()> {
+        local.verify()?;
+        if let Some(branch) = local.writer {
             let pending = self.journal.lock().unwrap().delivery(branch, true)?;
             if let Some(delivery) = pending {
-                self.install(state, delivery, true).await?;
-                wake.notify_one();
+                self.install(local, delivery, true).await?;
+                local.wake.notify_one();
             }
         }
-        // Hundreds of cold writers may need to hash large PDFs on restart.
-        // Network backoff never consumes one of these slots.
-        static SCANS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let slot = SCANS.acquire().await.unwrap();
-        if tokio::task::block_in_place(|| self.capture(&state.store, writer, None))? {
-            wake.notify_one();
+        let slot = relay::SCANS.acquire().await.unwrap();
+        if tokio::task::block_in_place(|| self.capture(local, None))? {
+            local.wake.notify_one();
         }
         drop(slot);
-        if let Some(branch) = writer {
-            let next = self.journal.lock().unwrap().delivery(branch, false)?;
+        if let Some(branch) = local.writer.filter(|_| local.deliver) {
+            let next = {
+                let log = self.journal.lock().unwrap();
+                let next = log.delivery(branch, false)?;
+                if local.stock.is_some()
+                    && next
+                        .as_ref()
+                        .is_some_and(|d| !log.history().is_confirmed(&d.source))
+                {
+                    return Err(io::Error::other("Waiting for a confirmed page"));
+                }
+                next
+            };
             if let Some(delivery) = next {
-                self.install(state, delivery, false).await?;
-                wake.notify_one();
+                self.install(local, delivery, false).await?;
+                local.wake.notify_one();
             }
         }
         Ok(())
     }
 
-    async fn install(&self, state: &AppState, delivery: Delivery, resume: bool) -> io::Result<()> {
+    async fn install(&self, local: Local<'_>, delivery: Delivery, resume: bool) -> io::Result<()> {
+        let state = local.state;
         let store = &state.store;
         let doc = &self.document;
         let (changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        local.verify()?;
         if delivery.committed {
-            return self.finish(&delivery, &changes);
+            return self.finish(local, &delivery, &changes);
         }
         let check = || self.check(store, &changes, &delivery, &pages);
         if resume && delivery.keys.len() == 1 {
             if let [change] = changes.as_slice() {
                 if change.installed().is_err() {
+                    if local.stock.is_some() {
+                        return Err(invalid());
+                    }
                     return self.resume_pen(store, change, &delivery, &pages).await;
                 }
             }
@@ -264,9 +272,11 @@ impl Notebook {
                 return Err(io::Error::other("Notebook changed before acknowledgement"));
             }
             let mut log = self.journal.lock().unwrap();
+            local.verify()?;
             if !resume {
                 log.stage_delivery(&delivery)?;
             }
+            local.verify()?;
             return log.finish_delivery(&delivery, || Ok(()));
         }
         let mut guards = Vec::new();
@@ -316,6 +326,7 @@ impl Notebook {
                     return Err(invalid());
                 }
             }
+            local.verify()?;
             if !resume {
                 self.journal.lock().unwrap().stage_delivery(&delivery)?;
             }
@@ -328,6 +339,7 @@ impl Notebook {
                     continue;
                 }
                 let verify = || {
+                    local.verify()?;
                     if matches!(c.target_file, Target::Catalogue) {
                         if check()? != catalogue {
                             return Err(invalid());
@@ -422,7 +434,7 @@ impl Notebook {
                 return Err(invalid());
             }
         }
-        self.finish(&delivery, &changes)
+        self.finish(local, &delivery, &changes)
     }
 
     // A pen save can land between installing a page and committing its
@@ -480,14 +492,16 @@ impl Notebook {
         }
     }
 
-    fn finish(&self, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
+    fn finish(&self, local: Local<'_>, delivery: &Delivery, changes: &[Change]) -> io::Result<()> {
         let mut displaced = Vec::new();
         for c in changes {
             if matches!(c.target_file, Target::Source) {
                 displaced.extend(c.verify_source(&delivery.source)?);
             }
         }
-        self.journal.lock().unwrap().finish_delivery(delivery, || {
+        let mut log = self.journal.lock().unwrap();
+        local.verify()?;
+        log.finish_delivery(delivery, || {
             for file in displaced {
                 fs::remove_file(&file)?;
                 sync_directory(file.parent().ok_or_else(invalid)?)?;

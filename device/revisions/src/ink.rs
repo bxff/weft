@@ -494,12 +494,25 @@ pub fn observe_ink(current: &[u8], incoming: &[u8]) -> Option<Observation> {
         a = tail;
         b = rest;
     }
-    let mut result = current[..current.len() - a.len()].to_vec();
     let mut local = [0; 256];
     for &slot in head.keys() {
         local[slot as usize] = slot;
     }
-    let remote = align(&mut result, head, &other)?;
+    // Keep a single writer's native layout when it extended the page.
+    // Repacking the author table alone would trigger another stock upload.
+    let mut result;
+    let remote =
+        if a.is_empty() && !b.is_empty() && head.iter().all(|(k, v)| other.get(k) == Some(v)) {
+            result = incoming[..incoming.len() - b.len()].to_vec();
+            let mut slots = local;
+            for &slot in other.keys() {
+                slots[slot as usize] = slot;
+            }
+            slots
+        } else {
+            result = current[..current.len() - a.len()].to_vec();
+            align(&mut result, head, &other)?
+        };
     let mut positions = HashMap::<Id, (usize, bool)>::new();
     let mut records = Vec::new();
     let mut order = Vec::<(u32, std::ops::Range<usize>)>::new();

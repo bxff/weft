@@ -1,10 +1,6 @@
 //! Install the pinned version before the new tablet starts its own branch.
 use super::*;
-use crate::{
-    native_capture::rename_new,
-    server::AppState,
-    store::{install_new_file, Store},
-};
+use crate::{native_capture::rename_new, server::AppState, store::install_new_file};
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
 
@@ -88,6 +84,7 @@ impl Notebook {
             marker_pin(&folder, &marker)?
         };
         if !h.live_contains(&self.library, &tip)
+            || h.head(writer).is_none() && !h.is_confirmed(&tip)
             || h.revisions_since(&tip, Some(registered.into())).is_err()
         {
             return Err(invalid());
@@ -106,10 +103,11 @@ impl Notebook {
 
     pub(super) fn restore_missing(
         &self,
-        store: &Store,
+        local: Local<'_>,
         pin: &str,
         writer: &str,
     ) -> io::Result<bool> {
+        let store = &local.state.store;
         let root = &store.xochitl_dir;
         let doc = &self.document;
         let meta = root.join(format!("{doc}.metadata"));
@@ -167,6 +165,7 @@ impl Notebook {
                 0o666,
                 || Ok(()),
             )?;
+            local.verify()?;
             rename_new(
                 &File::open(root)?,
                 stage.path().file_name().unwrap(),
@@ -195,6 +194,7 @@ impl Notebook {
                     return Err(invalid());
                 }
                 owned(&folder, &marker, pin)?;
+                local.verify()?;
                 staged.persist_noclobber(path).map_err(|err| err.error)?;
             }
             // Also covers a crash after the rename and before the sync.
@@ -206,7 +206,7 @@ impl Notebook {
         // durable first. A crash leaves either the staged name (resume
         // this exact install) or visible metadata (capture new edits).
         if absent(&root.join(&ready))? {
-            install_new_file(&root.join(&ready), &metadata, 0o666, || Ok(()))?;
+            install_new_file(&root.join(&ready), &metadata, 0o666, || local.verify())?;
         }
         let dir = File::open(root)?;
         dir.sync_all()?;
@@ -227,11 +227,12 @@ impl Notebook {
             }
             verify_capture(&log, vec![pin], capture_file(key, path, stamp)?)?;
         }
-        log.fork_writer(writer, Some(pin))?;
+        local.fork(&mut log, Some(pin))?;
         owned(&folder, &marker, pin)?;
         if !store.can_apply_parent(doc, parent) || files != inventory()? {
             return Err(invalid());
         }
+        local.verify()?;
         rename_new(&dir, ready.as_ref(), meta.file_name().ok_or_else(invalid)?)?;
         // finish_restore syncs this rename after join has pinned this writer.
         Ok(true)

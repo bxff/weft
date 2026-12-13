@@ -1,15 +1,20 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Notify, Semaphore};
 pub(super) use weft_revisions::relay::{Connection, Relay};
 
 // Bound simultaneous downloads on startup without blocking local saves.
 pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
 
+// Keep cold PDF scans independent of network backoff.
+pub(super) static SCANS: Semaphore = Semaphore::const_new(2);
+
 // Keep the last confirmed tips available during a long capture. A stale
 // report can schedule an extra pull, but can never skip a missing revision.
 pub(super) struct Signal {
     pub wake: Notify,
     pub received: Notify,
+    ready: AtomicBool,
     tips: Mutex<Vec<String>>,
 }
 
@@ -18,8 +23,13 @@ impl Signal {
         Arc::new(Self {
             wake: Notify::new(),
             received: Notify::new(),
+            ready: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
         })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     pub fn report(&self, log: &Journal) {
@@ -56,19 +66,38 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
 }
 
 pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: Arc<Signal>) {
-    let mut active = relay.pending(&journal.lock().unwrap(), &[]);
+    let mut active = {
+        let log = journal.lock().unwrap();
+        let ready = relay.ready(&log);
+        signal.ready.store(ready, Ordering::Release);
+        relay.pending(&log, &[]) || (!ready && relay.from.is_some())
+    };
     loop {
         if !active {
             signal.wake.notified().await;
         }
-        if !relay.ready(&journal.lock().unwrap()) {
-            active = false;
-            continue;
-        }
         let result = {
             let _slot = TRANSFERS.acquire().await.unwrap();
-            relay.exchange(&journal).await
+            let ready = relay.ready(&journal.lock().unwrap());
+            if ready {
+                relay.exchange(&journal).await
+            } else if let Some(pin) = relay.from.clone() {
+                let pulled = relay.bootstrap(&journal, &pin).await;
+                // A local fork can land during a second pull. Bootstrap
+                // requires a clean journal. Exchange can send that fork now.
+                if relay.ready(&journal.lock().unwrap()) {
+                    active = true;
+                    continue;
+                }
+                pulled.map(|()| Vec::new())
+            } else {
+                active = false;
+                continue;
+            }
         };
+        if result.is_ok() {
+            signal.ready.store(true, Ordering::Release);
+        }
         signal.report(&journal.lock().unwrap());
         // One writer may be held while another reached the live journal.
         signal.received.notify_one();
@@ -80,7 +109,8 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
                 relay.pending(&journal.lock().unwrap(), &held)
             }
             Err(e) => {
-                eprintln!("Encrypted sync pending: {e}");
+                let operation = if signal.ready() { "sync" } else { "enrollment" };
+                eprintln!("Encrypted {operation} pending: {e}");
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 true
             }

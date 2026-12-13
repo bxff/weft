@@ -833,6 +833,9 @@ test('two observed pages keep missing ink and apply explicit erases once', () =>
     copy.tombstone(stroke.itemId)
     draw(copy, 30)
     const a = page.serialize(), b = copy.serialize()
+    const appended = RmDocument.parse(a)
+    draw(appended, 40)
+    expect(combine_ink(a, appended.serialize())).toEqual(appended.serialize())
     for (const [local, incoming] of [[a, b], [b, a]] as const) {
         const merged = combine_ink(local, incoming)!
         const visible = [...RmDocument.parse(merged).tree().walk()]

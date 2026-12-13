@@ -73,6 +73,45 @@ struct Pins {
     first: Option<String>,
 }
 
+// The editor and the private cloud copy share the journal. Only the
+// latter needs a live account handoff and a stopped stock worker.
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    state: &'a crate::server::AppState,
+    writer: Option<&'a str>,
+    stock: Option<&'a (dyn Fn() -> bool + Sync)>,
+    wake: &'a tokio::sync::Notify,
+    deliver: bool,
+}
+
+impl Local<'_> {
+    fn verify(self) -> io::Result<()> {
+        if self.state.store.stock_owns_index != self.stock.is_some()
+            || self.stock.is_some_and(|current| {
+                self.state.dbus.is_some() || self.writer.is_none() || !current()
+            })
+        {
+            return Err(io::Error::other("Tablet account changed"));
+        }
+        Ok(())
+    }
+
+    fn fork(self, journal: &mut Journal, pin: Option<&str>) -> io::Result<()> {
+        self.verify()?;
+        let Some(id) = self.writer else { return Ok(()) };
+        let before = journal.ids().len();
+        if self.stock.is_some() {
+            journal.fork_mirror(id, pin)?;
+        } else {
+            journal.fork_writer(id, pin)?;
+        }
+        if before != journal.ids().len() {
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
 struct Notebook {
     document: String,
     library: String,
@@ -535,48 +574,62 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
 }
 
 impl Notebook {
-    async fn join(
-        &mut self,
-        relay: &mut relay::Relay,
-        state: &crate::server::AppState,
-    ) -> io::Result<()> {
-        let root = &state.store.xochitl_dir;
-        let Some(mut pin) = relay.from.clone() else {
-            return Ok(());
-        };
-        let joined = self.journal.lock().unwrap().history().head(&relay.writer);
-        if joined.is_none() || !restore::absent(&root.join(self.staged_metadata(&relay.writer)))? {
-            let _slot = relay::TRANSFERS.acquire().await.unwrap();
-            if joined.is_none() {
-                relay.bootstrap(&self.journal, &pin).await?;
+    // Local enrollment never waits for the network. While one copy is
+    // waiting for an editor reload the other can still exchange changes.
+    async fn join(&mut self, local: Local<'_>, pin: &str) -> io::Result<bool> {
+        local.verify()?;
+        let writer = local.writer.ok_or_else(invalid)?;
+        let root = &local.state.store.xochitl_dir;
+        let joined = {
+            let mut log = self.journal.lock().unwrap();
+            if log.history().head(writer).is_some() {
+                local.fork(&mut log, None)?;
+                true
+            } else if log.history().is_confirmed(pin) {
+                false
+            } else {
+                return Err(invalid());
             }
-            tokio::task::block_in_place(|| {
-                let mut pins = if self.kind.is_some() {
-                    self.restore_pins(root, &pin, &relay.writer)?
-                } else {
-                    Pins {
-                        selected: pin.clone(),
-                        first: None,
-                    }
-                };
-                if !self.restore_missing(&state.store, &pins.selected, &relay.writer)? {
-                    self.capture(&state.store, Some(&relay.writer), Some(&mut pins))?;
-                }
-                pin = pins.selected;
-                Ok::<_, io::Error>(())
-            })?;
-            // Reload may need to retry after we have already forked.
-            relay.from = Some(pin.clone());
+        };
+        let staged = !restore::absent(&root.join(self.staged_metadata(writer)))?;
+        let marker = root
+            .join(&self.document)
+            .join(format!(".weft-enroll-{writer}"));
+        if !joined
+            && !local.deliver
+            && restore::absent(&root.join(format!("{}.metadata", self.document)))?
+            && restore::absent(&marker)?
+        {
+            return Ok(false);
         }
-        self.finish_restore(state, &relay.writer, &pin).await
+        if joined && !staged && restore::absent(&marker)? {
+            return Ok(true);
+        }
+        let slot = relay::SCANS.acquire().await.unwrap();
+        let selected = tokio::task::block_in_place(|| {
+            let mut pins = if self.kind.is_some() {
+                self.restore_pins(root, pin, writer)?
+            } else {
+                Pins {
+                    selected: pin.to_owned(),
+                    first: None,
+                }
+            };
+            if (!joined || staged) && !self.restore_missing(local, &pins.selected, writer)? {
+                self.capture(local, Some(&mut pins))?;
+            }
+            Ok::<_, io::Error>(pins.selected)
+        })?;
+        drop(slot);
+        local.verify()?;
+        self.finish_restore(local.state, writer, &selected).await?;
+        Ok(true)
     }
 
-    fn capture(
-        &mut self,
-        store: &crate::store::Store,
-        writer: Option<&str>,
-        join: Option<&mut Pins>,
-    ) -> io::Result<bool> {
+    fn capture(&mut self, local: Local<'_>, join: Option<&mut Pins>) -> io::Result<bool> {
+        local.verify()?;
+        let store = &local.state.store;
+        let writer = local.writer;
         let root = &store.xochitl_dir;
         let enrolling = join.is_some();
         let files = inventory(root, &self.document)?;
@@ -585,6 +638,9 @@ impl Notebook {
         }
         let mut journal = self.journal.lock().unwrap();
         let start = journal.ids().len();
+        if !enrolling {
+            local.fork(&mut journal, None)?;
+        }
         if self.kind.is_some() {
             let (path, stamp) = files.get("content").ok_or_else(invalid)?;
             let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
@@ -597,7 +653,7 @@ impl Notebook {
             if inventory(root, &self.document)? != files {
                 return Err(io::Error::other("Notebook changed during capture"));
             }
-            Ok(())
+            local.verify()
         };
         let inputs = files
             .iter()
@@ -651,8 +707,8 @@ impl Notebook {
             journal.capture(branch, first.into_iter().chain(inputs), verify)?;
             None
         };
-        if let Some(writer) = writer {
-            journal.fork_writer(writer, pin)?;
+        if enrolling || start == 0 {
+            local.fork(&mut journal, pin)?;
         }
         let captured = journal.ids().len() != start;
         self.stamps = files;
@@ -677,13 +733,15 @@ fn start(
     let state = state.clone();
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
     tokio::spawn(async move {
-        let mut connection = book.relay.take();
-        if let Some(relay) = &mut connection {
-            while let Err(e) = book.join(relay, &state).await {
-                eprintln!("Encrypted enrollment pending: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
+        let connection = book.relay.take();
+        let mut pin = connection.as_ref().and_then(|r| r.from.clone());
+        let copy = Local {
+            state: &state,
+            writer: writer.as_deref(),
+            stock: None,
+            wake: &signal.wake,
+            deliver: true,
+        };
         // A registration handoff must stop both halves of this writer.
         let log = book.journal.clone();
         let exchange = async {
@@ -693,14 +751,29 @@ fn start(
         };
         let local = async {
             loop {
-                if let Err(e) = book.update(&state, writer.as_deref(), &signal.wake).await {
-                    eprintln!("Encrypted notebook pending: {e}");
+                let step = async {
+                    if let Some(id) = &pin {
+                        if !signal.ready() {
+                            return Ok(());
+                        }
+                        book.join(copy, id).await?;
+                        pin = None;
+                    }
+                    book.update(copy).await
+                };
+                if let Err(e) = step.await {
+                    let operation = if pin.is_some() {
+                        "enrollment"
+                    } else {
+                        "notebook"
+                    };
+                    eprintln!("Encrypted {operation} pending: {e}");
                 }
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
             }
         };
-        tokio::join!(exchange, local);
+        tokio::join!(biased; exchange, local);
     })
 }
 
@@ -743,4 +816,129 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{server::AppState, store::Store};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_copy_resumes_its_receipt_before_capturing_stock() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let history = tempfile::tempdir()?;
+        let state = AppState {
+            store: Store::new(root.path().into()).with_stock_index(),
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+            templates_dir: PathBuf::new(),
+        };
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "11111111-0000-1111-0000-111111111111";
+        let key = format!("{page}/ink");
+        let original = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        let edit = include_bytes!("../../../fixtures/ferrari-text-sizes-numbered.rm");
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let open = || Journal::open(history.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        let confirm = |log: &mut Journal, parent: &str| -> io::Result<_> {
+            let id = log.history().head(&main).unwrap();
+            log.receive(&id, &log.packet(&id)?, &main, parent)?;
+            Ok(id)
+        };
+        log.capture(
+            &main,
+            [
+                ("document", doc.as_bytes().to_vec()),
+                (
+                    "metadata",
+                    br#"{"type":"DocumentType","parent":"","visibleName":"test"}"#.to_vec(),
+                ),
+                (
+                    "content",
+                    format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#).into_bytes(),
+                ),
+                (&key, original.to_vec()),
+            ]
+            .map(|(k, v)| Ok((k.to_owned(), v))),
+            || Ok(()),
+        )?;
+        let pin = confirm(&mut log, "new")?;
+        log.capture(&main, [Ok(("api/text".into(), vec![0]))], || Ok(()))?;
+        let mut book = Notebook {
+            document: doc.into(),
+            library: main.clone(),
+            kind: Some("notebook".into()),
+            journal: Arc::new(Mutex::new(log)),
+            relay: None,
+            stamps: Files::new(),
+            indexed: None,
+        };
+        let capture = Local {
+            state: &state,
+            writer: Some(&writer),
+            stock: Some(&|| true),
+            wake: &tokio::sync::Notify::new(),
+            deliver: false,
+        };
+        let install = Local {
+            deliver: true,
+            ..capture
+        };
+        let page = state.store.page_path(doc, page);
+        let tree = root.path().join(".tree");
+        fs::write(&tree, b"stock")?;
+        assert!(book.join(install, &pin).await.is_err());
+        let current = confirm(&mut book.journal.lock().unwrap(), &pin)?;
+        assert!(!book.join(capture, &pin).await?);
+        assert!(!page.exists());
+        assert!(book.join(install, &pin).await?);
+        {
+            let mut log = book.journal.lock().unwrap();
+            log.capture(&main, [Ok((key.clone(), edit.to_vec()))], || Ok(()))?;
+        }
+        assert!(book.update(install).await.is_err());
+        assert_eq!(fs::read(&page)?, original);
+        confirm(&mut book.journal.lock().unwrap(), &current)?;
+        book.update(capture).await?;
+        assert_eq!(fs::read(&page)?, original);
+        let pending = {
+            let mut log = book.journal.lock().unwrap();
+            let next = log.delivery(&writer, false)?.unwrap();
+            log.stage_delivery(&next)?;
+            next
+        };
+        fs::write(&page, edit)?;
+        drop(book.journal);
+        book.journal = Arc::new(Mutex::new(open()?));
+        book.stamps.clear();
+        let revoked = Local {
+            stock: Some(&|| false),
+            ..install
+        };
+        assert!(book.update(revoked).await.is_err());
+        book.update(capture).await?;
+        {
+            let log = book.journal.lock().unwrap();
+            let id = log.history().head(&writer).unwrap();
+            assert!(log.history().observed(&id));
+            assert_eq!(
+                log.history().source(&id).as_deref(),
+                Some(pending.source.as_str())
+            );
+            assert!(log.delivery(&writer, true)?.is_none());
+        }
+        fs::write(&page, original)?;
+        assert!(book.update(revoked).await.is_err());
+        book.update(capture).await?;
+        let log = book.journal.lock().unwrap();
+        let id = log.history().head(&writer).unwrap();
+        assert!(log.history().needs_merge(&id).unwrap());
+        assert_eq!(log.read(&id, &key)?.unwrap(), original);
+        assert_eq!(fs::read(&tree)?, b"stock");
+        Ok(())
+    }
 }

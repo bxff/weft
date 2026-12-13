@@ -28,7 +28,7 @@ pub struct Store {
     /// .tree and the second clobbers the first's hash patch. Always taken AFTER
     /// the page lock (order page -> tree, no deadlock).
     tree_lock: Arc<Mutex<()>>,
-    stock_owns_index: bool,
+    pub(crate) stock_owns_index: bool,
     #[cfg(target_os = "linux")]
     editor_page_locks: bool,
     document_reloads: Option<document_reload::Queue>,
@@ -162,7 +162,7 @@ impl Store {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn with_stock_index(mut self) -> Self {
         self.stock_owns_index = true;
         self
