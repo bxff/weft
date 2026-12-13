@@ -748,7 +748,7 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
 impl Notebook {
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
-    async fn join(&mut self, local: Local<'_>, pin: &str) -> io::Result<bool> {
+    async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
         local.verify()?;
         let writer = local.writer.ok_or_else(invalid)?;
         let root = &local.state.store.xochitl_dir;
@@ -757,7 +757,9 @@ impl Notebook {
             if log.history().head(writer).is_some() {
                 local.fork(&mut log, None)?;
                 true
-            } else if log.history().is_confirmed(pin) {
+            } else if log.history().is_confirmed(pin) || deferred && local.stock.is_some() {
+                // The private copy may join this tablet's own sealed first save
+                // before the optional Free window admits it to Weft.
                 false
             } else {
                 return Err(invalid());
@@ -780,7 +782,7 @@ impl Notebook {
         let slot = relay::SCANS.acquire().await.unwrap();
         let selected = tokio::task::block_in_place(|| {
             let mut pins = if self.kind.is_some() {
-                self.restore_pins(root, pin, writer)?
+                self.restore_pins(root, pin, writer, deferred && local.stock.is_some())?
             } else {
                 Pins {
                     selected: pin.to_owned(),
@@ -911,8 +913,10 @@ fn start(
     mut book: Notebook,
     state: &crate::server::AppState,
     registry: &Registry,
+    paused: bool,
 ) -> tokio::task::JoinHandle<()> {
     let signal = relay::Signal::new(&book.journal.lock().unwrap());
+    signal.pause(paused);
     registry.lock().unwrap().insert(
         book.document.clone(),
         (book.library.clone(), signal.clone()),
@@ -947,7 +951,7 @@ fn start(
                         if !signal.ready() {
                             return Ok(());
                         }
-                        book.join(copy, id).await?;
+                        book.join(copy, id, false).await?;
                         pin = None;
                     }
                     book.update(copy).await.map(drop)
@@ -983,7 +987,7 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
         ..state
     };
     for book in enrolled.books {
-        start(book, &state, &registry);
+        start(book, &state, &registry, false);
     }
     if let Some(connection) = enrolled.sync {
         let connection = Arc::new(connection);
@@ -1160,11 +1164,11 @@ mod tests {
         let page = state.store.page_path(doc, page);
         let tree = root.path().join(".tree");
         fs::write(&tree, b"stock")?;
-        assert!(book.join(install, &pin).await.is_err());
+        assert!(book.join(install, &pin, false).await.is_err());
         let current = confirm(&mut book.journal.lock().unwrap(), &pin)?;
-        assert!(!book.join(capture, &pin).await?);
+        assert!(!book.join(capture, &pin, false).await?);
         assert!(!page.exists());
-        assert!(book.join(install, &pin).await?);
+        assert!(book.join(install, &pin, false).await?);
 
         // An existing copy can change again before its first poll.
         let other = "03".repeat(16);
@@ -1174,7 +1178,7 @@ mod tests {
         };
         fs::write(&page, edit)?;
         book.stamps.clear();
-        assert!(book.join(imported, &pin).await?);
+        assert!(book.join(imported, &pin, false).await?);
         drop(book.journal);
         fs::write(&page, original)?;
         let mut log = open()?;

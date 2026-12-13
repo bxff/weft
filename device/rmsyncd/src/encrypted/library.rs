@@ -5,6 +5,7 @@ mod folders;
 #[cfg(any(test, target_os = "linux"))]
 mod mirror;
 mod rotation;
+mod window;
 use super::*;
 use crate::server::AppState;
 use weft_revisions::directory::{decode, Book, Entry, Listing};
@@ -23,6 +24,8 @@ struct OpenBook {
     indexed: Arc<Mutex<Option<String>>>,
     checked: Option<(String, String)>,
     waiting: Option<String>,
+    last_open: Option<(String, u64)>,
+    stock_pending: bool,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
 }
@@ -35,6 +38,8 @@ impl OpenBook {
             indexed: Arc::default(),
             checked: None,
             waiting: None,
+            last_open: None,
+            stock_pending: false,
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
         }
@@ -118,6 +123,7 @@ pub(super) struct Directory {
     opened: BTreeMap<String, Option<OpenBook>>,
     local: folders::Enrollment,
     moves: folders::Moves,
+    window: window::Window,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
     #[cfg(any(test, target_os = "linux"))]
@@ -181,6 +187,7 @@ impl Key {
             journal: Mutex::new(journal),
             local,
             moves: folders::Moves::default(),
+            window: window::Window::default(),
             dirty: false,
             #[cfg(any(test, target_os = "linux"))]
             trash: BTreeMap::new(),
@@ -245,7 +252,10 @@ impl Directory {
             loop {
                 if pull {
                     match self.relay.bootstrap(&self.journal, &pin).await {
-                        Ok(()) => pull = false,
+                        Ok(()) => {
+                            pull = false;
+                            self.window.connected(self.relay.window_enabled());
+                        }
                         Err(e) => eprintln!("Encrypted library pull pending: {e}"),
                     }
                     signal.report(&self.journal.lock().unwrap());
@@ -253,7 +263,7 @@ impl Directory {
                 let batch = last_write.elapsed() < Duration::from_secs(1);
                 // Start offline writers before checking for an interrupted
                 // publication. A lost reply must be settled before retrying.
-                pull |= poll && self.local.waiting();
+                pull |= poll && (self.local.waiting() || !self.window.known());
                 let result = self
                     .refresh(&pin, &sync, &state, &registry, batch, pull)
                     .await;
@@ -275,6 +285,9 @@ impl Directory {
                 if poll {
                     tokio::spawn(relay::poll(sync.clone(), registry.clone()));
                     poll = false;
+                    if pull {
+                        signal.wake.notify_one();
+                    }
                 }
                 let delay = if pull || self.enrolling() == 0 && self.renewing.is_empty() {
                     5
@@ -326,6 +339,11 @@ impl Directory {
             self.persist_enrollment()?;
         }
         let changed = self.moves.apply(&mut entries) || changed;
+        if !offline {
+            // The proof must describe the directory the relay already has.
+            self.sync_window(&head, &entries, state, registry, &mut additions, !changed)
+                .await?;
+        }
         if offline || (!changed && additions.is_empty()) {
             return Ok(false);
         }
@@ -528,17 +546,24 @@ impl Directory {
             }
         }
         if let Some(book) = &entry.book {
+            let deferred = self.local.deferred.contains_key(&book.library);
             let enrollment = Enrollment {
                 document: doc.clone(),
                 library: book.library.clone(),
                 key: book.key.clone(),
-                from: Some(book.revision.clone()),
+                from: (!deferred).then(|| book.revision.clone()),
             };
             let (journal, relay) = tokio::task::block_in_place(|| {
                 enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
             })?;
+            if deferred && !journal.history().on_branch(&book.library, &book.revision) {
+                return Err(io::Error::other("Missing original tablet journal"));
+            }
             if journal.awaiting_key() && journal.history().on_branch(&book.library, &book.revision)
             {
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 self.renew_key(doc, book.clone(), journal, relay.ok_or_else(invalid)?);
                 return Err(io::ErrorKind::WouldBlock.into());
             }
@@ -551,6 +576,9 @@ impl Directory {
                 enrollment.finish(journal, relay, Some(book.kind.clone()), None)
             })?;
             if transfer {
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 let pending = self.local.books.get_mut(doc).ok_or_else(invalid)?;
                 let fresh = pending.joined.is_none();
                 pending
@@ -571,7 +599,7 @@ impl Directory {
             let open = OpenBook::new(book, &child.journal);
             open.indexed.lock().unwrap().clone_from(&entry.indexed);
             child.indexed = Some(open.indexed.clone());
-            start(child, state, registry);
+            start(child, state, registry, deferred || self.window.may_defer());
             return Ok(Some(open));
         }
 

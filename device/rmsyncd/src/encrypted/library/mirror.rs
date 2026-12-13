@@ -193,10 +193,13 @@ impl Directory {
                 let Some(Some(book)) = self.opened.get_mut(doc) else {
                     continue;
                 };
+                let deferred = self.local.deferred.contains_key(&key.library);
                 let client = registry.lock().unwrap().get(doc).cloned();
-                let Some((_, signal)) =
-                    client.filter(|(scope, s)| *scope == key.library && s.ready())
-                else {
+                let Some((_, signal)) = client.filter(|(scope, s)| {
+                    *scope == key.library
+                        && (s.ready()
+                            || deferred && s.recording.load(std::sync::atomic::Ordering::Acquire))
+                }) else {
                     continue;
                 };
                 let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, true);
@@ -207,7 +210,7 @@ impl Directory {
                     wake: &signal.wake,
                     deliver: baseline,
                 };
-                book.project(doc, copy, files).await
+                book.project(doc, copy, files, deferred).await
             } else {
                 visible.insert(doc.clone());
                 if !baseline && files.is_none_or(|f| !f.metadata) {
@@ -245,7 +248,9 @@ impl OpenBook {
         doc: &str,
         copy: Local<'_>,
         files: Option<&Native>,
+        deferred: bool,
     ) -> io::Result<bool> {
+        self.stock_pending = files.is_some_and(|f| !f.siblings.is_empty());
         let mut book = Notebook {
             document: doc.to_owned(),
             library: self.key.library.clone(),
@@ -256,7 +261,20 @@ impl OpenBook {
             indexed: Some(self.indexed.clone()),
         };
         let result = async {
-            if !book.join(copy, &self.key.revision).await? {
+            if deferred
+                && files.is_none()
+                && !self
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .history()
+                    .replica_tips()
+                    .map_err(io::Error::other)?
+                    .is_empty()
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if !book.join(copy, &self.key.revision, deferred).await? {
                 return if files.is_some() {
                     Err(io::Error::other("Stock notebook is incomplete"))
                 } else {

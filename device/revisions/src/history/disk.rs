@@ -404,6 +404,15 @@ impl Journal {
         })
     }
 
+    /// Compare a native file with the authenticated revision index. The
+    /// caller must separately check the retained packets are still on disk.
+    pub fn matches_entry(&self, tip: &str, key: &str, bytes: &[u8]) -> bool {
+        match self.history.version(tip, key) {
+            Some(expected) => hash(Some(bytes)) == Some(expected),
+            None => source::unused(key, bytes),
+        }
+    }
+
     pub fn verify_entry(&self, tip: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
         Ok(match self.read_entry(tip, key)? {
             Some(existing) => existing == bytes,
@@ -421,6 +430,9 @@ impl Journal {
 
     fn read_entry(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
         let mut reader = self.history.reader(tip, key).map_err(io::Error::other)?;
+        if reader.path.is_empty() {
+            return Ok(None);
+        }
         if let Some(batch) = &self.shared {
             let mut shared = batch.lock().unwrap();
             let single = match reader.path.as_slice() {

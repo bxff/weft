@@ -15,6 +15,7 @@ pub(super) struct Signal {
     pub wake: Notify,
     pub received: Notify,
     ready: AtomicBool,
+    paused: AtomicBool,
     pub(super) recording: AtomicBool,
     pub(super) held: AtomicBool,
     tips: Mutex<Vec<String>>,
@@ -26,10 +27,18 @@ impl Signal {
             wake: Notify::new(),
             received: Notify::new(),
             ready: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             held: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
         })
+    }
+
+    // Pause only network exchange. The local writer keeps recording changes.
+    pub fn pause(&self, value: bool) {
+        if self.paused.swap(value, Ordering::AcqRel) && !value {
+            self.wake.notify_one();
+        }
     }
 
     pub fn ready(&self) -> bool {
@@ -54,6 +63,7 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
         } else {
             let reports: Vec<_> = clients
                 .iter()
+                .filter(|(_, signal)| !signal.paused.load(Ordering::Acquire))
                 .map(|(id, signal)| (id.clone(), signal.tips.lock().unwrap().clone()))
                 .collect();
             match connection.changed(&reports).await {
@@ -87,11 +97,14 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
         relay.pending(&log, &[]) || (!ready && relay.from.is_some())
     };
     loop {
-        if !active {
+        if !active || signal.paused.load(Ordering::Acquire) {
             signal.wake.notified().await;
         }
         let result = {
             let _slot = TRANSFERS.acquire().await.unwrap();
+            if signal.paused.load(Ordering::Acquire) {
+                continue;
+            }
             let ready = relay.ready(&journal.lock().unwrap());
             if ready {
                 relay.exchange(&journal).await

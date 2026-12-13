@@ -2,13 +2,7 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 impl Journal {
-    // A rotation names every confirmed tip. Keep the unconfirmed suffix
-    // out of that comparison, including a delivery interrupted on disk.
-    pub(crate) fn stage_key(
-        &self,
-        scope: &str,
-        writers: &[&str],
-    ) -> io::Result<Option<(tempfile::TempDir, Self)>> {
+    pub(crate) fn check_pending(&self, scope: &str, writers: &[&str]) -> io::Result<bool> {
         self.check_root()?;
         let stale = || io::Error::other(STALE);
         let h = &self.history;
@@ -28,6 +22,19 @@ impl Journal {
                 interrupted = true;
             }
         }
+        Ok(interrupted)
+    }
+
+    // A rotation names every confirmed tip. Keep the unconfirmed suffix
+    // out of that comparison, including a delivery interrupted on disk.
+    pub(crate) fn stage_key(
+        &self,
+        scope: &str,
+        writers: &[&str],
+    ) -> io::Result<Option<(tempfile::TempDir, Self)>> {
+        let interrupted = self.check_pending(scope, writers)?;
+        let h = &self.history;
+        let stale = || io::Error::other(STALE);
         if h.fully_confirmed() && !interrupted {
             return Ok(None);
         }

@@ -587,7 +587,7 @@ impl History {
         hash.finalize().into()
     }
 
-    fn can_rotate(&self) -> bool {
+    pub(crate) fn can_rotate(&self) -> bool {
         self.current_key()
             && self.fully_confirmed()
             && self.parts.is_empty()

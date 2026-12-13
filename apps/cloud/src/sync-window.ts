@@ -24,6 +24,8 @@ type Proof = {
 export class SyncWindow {
   private readonly free: Set<string>;
   private readonly cap: number;
+  private readonly lastChecked = new Map<string, number>();
+  private turn = 0;
   private readonly proofs = new Map<string, Proof>();
   private readonly capacity = new Map<string, number>();
   private readonly pressure = new Map<string, { scope: string; growth: number; time: number; seq: number }>();
@@ -132,7 +134,7 @@ export class SyncWindow {
       // editable open can renew its 50 days, even after a successful return.
       const now = Date.now();
       this.db.run(`UPDATE sync_window SET state='online', returned=?, used=?, opened=?, replica=NULL, device=NULL, prefix=NULL
-        WHERE user_id=? AND library=?`, [now, grant.opened > book.opened ? now : used, grant.opened, user, key(scope)]);
+        WHERE user_id=? AND library=?`, [now, grant.opened > book.opened ? Math.max(used, grant.opened) : used, grant.opened, user, key(scope)]);
     } else {
       try {
         this.log.freeze(this.source!, user, scope, replica, device);
@@ -186,12 +188,20 @@ export class SyncWindow {
           seen.add(scope);
           visible.add(scope);
           const time = opened <= Date.now() + DAY ? opened : 0;
-          const book = this.member(user, root, scope, anchor, time, replica, action, parts);
+          // The first survey can describe a tablet's existing reading position.
+          const book = this.member(user, root, scope, anchor, time, replica, action === "open" ? "seen" : action, parts);
           if (!book) continue;
           const renewed = action === "open" && time > book.opened;
           if (renewed && book.state === "online" && this.anchored(user, scope, anchor)) {
-            this.db.run("UPDATE sync_window SET used=max(used+1,?), opened=? WHERE user_id=? AND library=?",
-              [Date.now(), time, user, key(scope)]);
+            this.db.run("UPDATE sync_window SET used=max(used,?), opened=? WHERE user_id=? AND library=?",
+              [time, time, user, key(scope)]);
+            continue;
+          }
+          // A different tablet can request the original holder's copy. It
+          // cannot replace that copy with its own, possibly older, journal.
+          if (book.state === "tablet" && book.charge && (action === "resume" || renewed) &&
+              (book.replica !== replica || book.root !== root || book.anchor !== anchor)) {
+            this.db.run("UPDATE sync_window SET state='requested' WHERE user_id=? AND library=?", [user, key(scope)]);
             continue;
           }
           if (book.root !== root || book.anchor !== anchor) continue;
@@ -215,10 +225,13 @@ export class SyncWindow {
         }
         const pending = new Map([...this.proofs].filter(([, p]) => p.device === device && p.root === root &&
           p.rootSeq === rootSeq).map(([nonce, p]) => [p.scope, { nonce, p }]));
-        // Give every eligible item a turn even when a few tablets cannot prove a match.
+        // Rotate checks across batches even when some books never finish a
+        // proof. This order is only a scheduling hint and may be forgotten.
         const need = this.waiting(user, limit);
+        const rank = (scope: string) => this.lastChecked.get(device + scope) ?? 0;
         for (const { scope, replica, book, opened } of candidates.sort((a, b) =>
-          Number(pending.has(a.scope)) - Number(pending.has(b.scope)) || a.book.used - b.book.used)) {
+          rank(a.scope) - rank(b.scope) || Number(b.book.state === "returning") - Number(a.book.state === "returning")
+            || a.book.used - b.book.used)) {
           if (book.state === "online" && (!free || !this.eligible(scope, book, limit, need))) continue;
           const seq = this.log.sequence(user, scope);
           if (!seq || this.staged(user, scope) || book.state === "online" && this.source?.log.sequence(user, scope) !== seq)
@@ -234,6 +247,10 @@ export class SyncWindow {
               state: book.state, seq, expires: Date.now() + 30_000 });
             checks.push([scope, nonce]);
           }
+          const slot = device + scope;
+          this.lastChecked.delete(slot);
+          this.lastChecked.set(slot, ++this.turn);
+          if (this.lastChecked.size > 32768) this.lastChecked.delete(this.lastChecked.keys().next().value!);
           if (checks.length === 8) break;
         }
       }

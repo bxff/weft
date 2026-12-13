@@ -13,7 +13,7 @@ pub(super) struct Pending {
     #[serde(skip)]
     stock_files: Files,
     #[serde(skip)]
-    incomplete: Option<String>,
+    pub incomplete: Option<String>,
     #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
     #[serde(skip)]
@@ -115,6 +115,24 @@ pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+pub(super) fn check_pages(log: &mut Journal, tip: &str) -> io::Result<()> {
+    let content = serde_json::from_slice(&log.read(tip, "content")?.ok_or_else(invalid)?)?;
+    let pages = weft_revisions::catalogue::document_order(&content).ok_or_else(invalid)?;
+    let keys = log.keys(tip);
+    weft_revisions::catalogue::complete(&content, None, |key| keys.contains(key))
+        .map_err(io::Error::other)?;
+    log.with_shared_reads(|log| {
+        for page in pages {
+            let ink = log.read(tip, &format!("{page}/ink"))?;
+            let shapes = log.read(tip, &format!("{page}/overlay"))?;
+            log.history()
+                .check_page(tip, tip, &page, ink, shapes)
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    })
 }
 
 impl Pending {
@@ -250,7 +268,7 @@ impl Pending {
         Ok(())
     }
 
-    fn confirmed(&mut self, doc: &str) -> io::Result<Option<Entry>> {
+    fn candidate(&mut self, doc: &str, deferred: bool) -> io::Result<Option<Entry>> {
         let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
             return Ok(None);
         };
@@ -264,7 +282,7 @@ impl Pending {
             return Ok(None);
         };
         let h = log.history();
-        if !h.is_confirmed(first) || !h.live_contains(&self.library, first) {
+        if !deferred && !h.is_confirmed(first) || !h.live_contains(&self.library, first) {
             return Ok(None);
         }
         // Stock can replace an entire notebook in the next batch. Never
@@ -276,29 +294,14 @@ impl Pending {
             return Ok(None);
         }
         let tip = h.head(&self.library).ok_or_else(invalid)?;
-        if !h.is_confirmed(&tip) || self.incomplete.as_ref() == Some(&tip) {
+        if !deferred && !h.is_confirmed(&tip) || self.incomplete.as_ref() == Some(&tip) {
             return Ok(None);
         }
         verify_member(&log, first, doc, Some(&self.kind))?;
         // The initial live capture didn't pass through a merge. Keep its
         // journal recording, but don't advertise a page without its images.
         let first = first.to_owned();
-        let content = serde_json::from_slice(&log.read(&tip, "content")?.ok_or_else(invalid)?)?;
-        let pages = weft_revisions::catalogue::document_order(&content).ok_or_else(invalid)?;
-        log.with_shared_reads(|log| {
-            for page in pages {
-                let ink = log.read(&tip, &format!("{page}/ink"))?;
-                log.history()
-                    .check_page(&tip, &tip, &page, ink, None)
-                    .map_err(|e| {
-                        // A later photo gets a new tip. Don't reread a held
-                        // notebook on every scan while other books enroll.
-                        self.incomplete = Some(tip.clone());
-                        io::Error::other(e)
-                    })?;
-            }
-            Ok::<_, io::Error>(())
-        })?;
+        check_pages(&mut log, &tip).inspect_err(|_| self.incomplete = Some(tip.clone()))?;
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         Ok(Some(Entry {
             document: doc.to_owned(),
@@ -357,6 +360,12 @@ impl Directory {
             }
             Some("DocumentType") => {
                 let pending = Pending::new(store, &doc)?;
+                // A stock-only import has no verified copy in the editor yet.
+                if !pending.stock && self.window.may_defer() {
+                    if let Some(opened) = window::old(&meta) {
+                        self.local.deferred.insert(pending.library.clone(), opened);
+                    }
+                }
                 self.local.books.insert(doc, pending);
                 self.dirty = true;
                 Ok(None)
@@ -464,7 +473,8 @@ impl Directory {
                 ) {
                     Ok(book) => {
                         pending.log = Some(book.journal.clone());
-                        pending.task = Some(start(book, state, registry));
+                        let paused = self.local.deferred.contains_key(&pending.library);
+                        pending.task = Some(start(book, state, registry, paused));
                     }
                     Err(e) => eprintln!("Encrypted capture pending: {e}"),
                 }
@@ -486,9 +496,12 @@ impl Directory {
             if pending.stock && pending.target.is_none() {
                 captured.push(doc.clone());
             }
-            match pending.confirmed(doc) {
+            let deferred = self.local.deferred.contains_key(&pending.library);
+            match pending.candidate(doc, deferred) {
                 Ok(Some(entry)) => additions.push(entry),
-                Err(e) => eprintln!("Encrypted registration pending: {e}"),
+                Err(e) => {
+                    eprintln!("Encrypted registration pending: {e}");
+                }
                 _ => (),
             }
         }

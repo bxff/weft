@@ -12,8 +12,9 @@ import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
+import { provisionLedger, RESTORE_LEDGER_KEY, restoreWithLedger } from '../../apps/cloud/src/offline-restore-ledger'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, readRecoveryFile, restoreTablet } from './client'
+import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, TabletRequired, init, newNotebookKey, readRecoveryFile, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -830,6 +831,96 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     moveId: null, thicknessScale: 2, startingLength: 0,
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
+
+test('the tablet defers old books and rotates verified history, then returns both after an offline request', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-window-')), live = join(root, 'tablet')
+    const db = join(root, 'relay.db'), config = join(root, 'profile'), ledger = join(root, 'ledger')
+    let cloud = startCloud({ port: 0, testLocal: true, db })
+    const { port } = cloud, { key } = cloud.store.mintApiKey('user', 'script')
+    const library = await Library.create('http://127.0.0.1:' + port, async () => key, new MemoryStorage())
+    const profile = library.tabletProfile(cloud.store.mintDeviceToken('user', 'tablet'))
+    const page = crypto.randomUUID(), ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+    const add = (days: number) => {
+        const id = crypto.randomUUID()
+        mkdirSync(join(live, id), { recursive: true })
+        writeFileSync(join(live, id, page + '.rm'), ink)
+        writeFileSync(join(live, id + '.content'), JSON.stringify({ fileType: 'notebook', formatVersion: 2,
+            cPages: { uuids: [], pages: [{ id: page, idx: { value: 'aa', timestamp: '0:1' } }] } }))
+        writeFileSync(join(live, id + '.metadata'), JSON.stringify({ type: 'DocumentType', visibleName: id,
+            parent: '', lastOpened: String(Date.now() - days * 86_400_000) }))
+        return id
+    }
+    const boot = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+    let child: ReturnType<typeof boot> | undefined
+    const stop = async () => { child?.kill(); await child?.exited; child = undefined }
+    const entry = (id: string) => library.list().find(x => x.document === id)
+    const until = async (ready: () => boolean) => {
+        for (let i = 0; i < 180 && child?.exitCode === null; i++) {
+            await library.refresh()
+            if (ready()) return
+            await Bun.sleep(200)
+        }
+        throw Error('Tablet sync stalled')
+    }
+    const deployment = crypto.randomUUID()
+    const env = { HOST: '127.0.0.1', WEFT_PASSWORD: '', CLERK_SECRET_KEY: 'sk_test_only', WEFT_DELETION_DEPLOYMENT: deployment,
+        WEFT_DELETION_LEDGER_PATH: ledger, WEFT_DELETION_MIN_GENERATION: '0', WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'user',
+        WEFT_SYNC_WINDOW_RESTORE: '' }
+    const before = Object.keys(env).map(k => [k, process.env[k]] as const)
+    try {
+        writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
+        const prior = add(51)
+        child = boot()
+        await until(() => !!entry(prior))
+        await stop()
+        const original = await library.open(prior)
+        original.book.close()
+        cloud.store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])
+        provisionLedger(ledger, deployment)
+        env.WEFT_SYNC_WINDOW_RESTORE = restoreWithLedger({ archive: cloud.store.backup(join(root, 'snapshots')),
+            ledger, deployment, minimumGeneration: 0, finalDir: join(root, 'restore') })
+        cloud.stop()
+        cloud.store.close()
+        Object.assign(process.env, env)
+        cloud = startCloud({ port, db })
+        const old = add(51), current = add(0)
+        child = boot()
+        await until(() => !!entry(current) && [old, prior].every(id => entry(id)?.availability === 'tablet'))
+        await stop()
+        const anchor = entry(old)!.listingRevision
+        expect(cloud.store.encrypted.read('user', original.library, original.tip)).toBeNull()
+        expect(cloud.store.encrypted.markers('user')).toHaveLength(1)
+        expect([...cloud.store.encrypted.export('user', cloud.store.recovery)].some(x => x.id === anchor)).toBe(false)
+        const sibling = await library.open(current)
+        sibling.book.close()
+        for (const id of [old, prior]) {
+            await library.requestSync(id)
+            expect(entry(id)?.availability).toBe('requested')
+            await expect(library.open(id)).rejects.toBeInstanceOf(TabletRequired)
+        }
+        child = boot()
+        await until(() => [old, prior].every(id => !entry(id)?.availability))
+        expect(library.list()).toHaveLength(3)
+        for (const id of [old, prior]) {
+            const { book, tip, library: scope } = await library.open(id)
+            expect(tip).toBe(id === old ? anchor : original.tip)
+            if (id === prior) expect(scope).toBe(original.library)
+            expect(await book.read(tip, page + '/ink')).toEqual(ink)
+            book.close()
+        }
+    } finally {
+        await stop()
+        library.close()
+        cloud.stop()
+        cloud.store.close()
+        for (const [key, value] of before) {
+            if (value === undefined) delete process.env[key]
+            else process.env[key] = value
+        }
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 90_000)
 
 test('tablet discovery registers the other notebook while a first page waits for its photo', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-discover-')), live = join(root, 'tablet')

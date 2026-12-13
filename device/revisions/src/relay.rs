@@ -14,6 +14,8 @@ fn disconnected(e: reqwest::Error) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, e)
 }
 
+pub mod window;
+
 pub const MAX_TRANSFERS: usize = 4;
 
 fn http_client() -> io::Result<Client> {
@@ -114,6 +116,7 @@ impl Connection {
         Ok(Relay {
             feed: Feed::new(&self.relay, library, auth, client)?,
             writer: self.replica.clone(),
+            window_enabled: false,
             stock: None,
             initial: from.is_none(),
             from,
@@ -124,6 +127,7 @@ impl Connection {
 
 pub struct Relay {
     feed: Feed,
+    window_enabled: bool,
     pub writer: String,
     stock: Option<[String; 2]>,
     pub from: Option<String>,
@@ -304,6 +308,10 @@ impl Feed {
     }
 
     async fn request(&self, request: RequestBuilder, limit: usize) -> io::Result<Vec<u8>> {
+        Ok(self.response(request, limit).await?.0)
+    }
+
+    async fn response(&self, request: RequestBuilder, limit: usize) -> io::Result<(Vec<u8>, bool)> {
         let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
             Auth::Api(key) => request.bearer_auth(key),
@@ -343,7 +351,11 @@ impl Feed {
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        let window = response
+            .headers()
+            .get("x-weft-window")
+            .is_some_and(|v| v == "1");
+        Ok((bytes, window))
     }
 
     async fn put(&self, id: &str, branch: &str, parent: &str, bytes: Vec<u8>) -> io::Result<()> {
@@ -360,7 +372,7 @@ impl Feed {
         Ok(())
     }
 
-    async fn pull(&self, mut disk: Storage<'_>, writers: &[&str]) -> io::Result<()> {
+    async fn pull(&self, mut disk: Storage<'_>, writers: &[&str]) -> io::Result<bool> {
         loop {
             let have = disk.with(|log| Ok(serde_json::to_vec(&log.history().frontier())?))?;
             let request = self
@@ -368,7 +380,8 @@ impl Feed {
                 .post(&self.url)
                 .query(&[("inline", "1"), ("batch", "1")])
                 .body(have);
-            let rows: Vec<Row> = serde_json::from_slice(&self.request(request, 768 << 10).await?)?;
+            let (body, window) = self.response(request, 768 << 10).await?;
+            let rows: Vec<Row> = serde_json::from_slice(&body)?;
             let count = rows.len();
             if count > 128 {
                 return Err(invalid());
@@ -380,7 +393,7 @@ impl Feed {
                 result?;
             }
             if count < 128 {
-                return Ok(());
+                return Ok(window);
             }
         }
     }
@@ -507,7 +520,7 @@ impl Relay {
             .any(|w| log.history().head(w).is_some())
     }
 
-    async fn pull(&self, disk: &Mutex<Journal>) -> io::Result<()> {
+    async fn pull(&self, disk: &Mutex<Journal>) -> io::Result<bool> {
         self.feed.pull(Storage::Tablet(disk), &self.writers()).await
     }
 
@@ -575,11 +588,12 @@ impl Relay {
     }
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
-        self.pull(disk).await?;
+        let window = self.pull(disk).await?;
         let log = disk.lock().unwrap();
         if !log.history().is_confirmed(pin) || !log.history().fully_confirmed() {
             return Err(invalid());
         }
+        self.window_enabled = window;
         Ok(())
     }
 

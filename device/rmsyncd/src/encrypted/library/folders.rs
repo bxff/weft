@@ -6,6 +6,9 @@ use super::*;
 pub(super) struct Enrollment {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folders: BTreeMap<String, [Option<Seen>; 2]>,
+    // Originating tablet only, until the first complete save is confirmed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deferred: BTreeMap<String, u64>,
     #[serde(flatten)]
     pub books: BTreeMap<String, discover::Pending>,
 }

@@ -62,6 +62,7 @@ impl Notebook {
         root: &Path,
         registered: &str,
         writer: &str,
+        deferred: bool,
     ) -> io::Result<Pins> {
         let log = self.journal.lock().unwrap();
         let h = log.history();
@@ -84,7 +85,7 @@ impl Notebook {
             marker_pin(&folder, &marker)?
         };
         if !h.live_contains(&self.library, &tip)
-            || h.head(writer).is_none() && !h.is_confirmed(&tip)
+            || h.head(writer).is_none() && !h.is_confirmed(&tip) && !(deferred && tip == registered)
             || h.revisions_since(&tip, Some(registered.into())).is_err()
         {
             return Err(invalid());
