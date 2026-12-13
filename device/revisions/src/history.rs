@@ -1098,6 +1098,17 @@ impl History {
                     {
                         return Err(INVALID);
                     }
+                    // A mirror may replay an old versionless title after adoption.
+                    // Accept a stale read position only when live stays unchanged.
+                    if observed
+                        && key == "metadata"
+                        && result.value != local
+                        && self
+                            .path(parent)
+                            .any(|(_, e)| e.files.get(key).is_some_and(|f| f.value == incoming))
+                    {
+                        return Err("Overlapping edits");
+                    }
                     // A byte-identical resolution can reuse the source's
                     // verified checkpoint rather than replaying both paths.
                     if observed && native_ink(key) && incoming == result.value {

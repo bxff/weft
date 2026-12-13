@@ -1426,3 +1426,41 @@ fn a_stock_photo_cannot_undo_a_restore_after_adoption() -> io::Result<()> {
     assert!(files.is_empty());
     Ok(())
 }
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_stock_file_cannot_replay_an_old_title_after_adoption() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let title = |name| {
+        serde_json::to_vec(&serde_json::json!({
+            "type": "DocumentType", "parent": "", "visibleName": name
+        }))
+        .unwrap()
+    };
+    let edit = |log: &mut Journal, branch: &str, parent: &str, name| {
+        save(
+            log,
+            branch,
+            parent,
+            Action::Edit,
+            ("metadata", &title(name)),
+        )
+    };
+    let first = edit(&mut log, &live, ROOT, "A");
+    log.fork_mirror(&stock, None)?;
+    let prior = edit(&mut log, &live, &first, "B");
+    edit(&mut log, &live, &prior, "C");
+    let d = log.delivery(&stock, false)?.unwrap();
+    log.stage_delivery(&d)?;
+    log.finish_delivery(&d, || Ok(()))?;
+    let late = edit(&mut log, &stock, &Vault::id(&d.sealed), "B");
+    assert_eq!(
+        log.prepare_merge(&late).unwrap_err().to_string(),
+        "Overlapping edits"
+    );
+    let fresh = edit(&mut log, &stock, &late, "D");
+    assert!(log.prepare_merge(&fresh)?.is_some());
+    Ok(())
+}

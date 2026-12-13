@@ -53,7 +53,7 @@ impl Directory {
         let mut inactive = BTreeSet::new();
         let mut captured = false;
         let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
-            if !native.metadata {
+            if !native.metadata && native.markers.is_empty() {
                 let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
                 if tagged && native.payload {
                     return Err(invalid());
@@ -115,6 +115,9 @@ impl Directory {
                 !native.blocked
             });
         }
+        self.archive_folders(store, &inactive, |doc| {
+            local.get(doc).is_none_or(|f| !f.metadata)
+        })?;
         self.trash.retain(|doc, _| inactive.contains(doc));
         for doc in &inactive {
             local.remove(doc);
@@ -208,6 +211,10 @@ impl Directory {
             }
         }
         result?;
+        // Persist changes to the folder agreements before stock can edit again.
+        if self.dirty {
+            self.persist_enrollment()?;
+        }
         if !local.is_empty() || !current() {
             return Err(io::Error::other("Uncaptured stock documents"));
         }
@@ -344,10 +351,22 @@ fn trash_files(
     doc: &str,
     native: &Native,
 ) -> io::Result<Option<Files>> {
-    if !native.metadata || native.blocked {
+    if native.blocked {
         return Err(invalid());
     }
     let root = &store.xochitl_dir;
+    let mut markers = Files::new();
+    for ext in &native.markers {
+        add(&mut markers, ext.clone(), root.join(format!("{doc}.{ext}")))?;
+    }
+    // Keep a stock marker privately even after the rest of the item
+    // disappeared. A partial backing file is still an uncaptured save.
+    if !native.metadata {
+        if native.markers.is_empty() || native.payload {
+            return Err(invalid());
+        }
+        return Ok(Some(markers));
+    }
     let path = root.join(format!("{doc}.metadata"));
     let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
     let deleted = meta
@@ -355,6 +374,7 @@ fn trash_files(
         .map_or(Some(false), serde_json::Value::as_bool)
         .ok_or_else(invalid)?;
     if !deleted
+        && native.markers.is_empty()
         && !store
             .parent_trashed(doc, meta["parent"].as_str().ok_or_else(invalid)?)
             .ok_or_else(invalid)?
@@ -380,6 +400,7 @@ fn trash_files(
     for (key, (path, _)) in &native.siblings {
         add(&mut files, format!("remote/{key}"), path.clone())?;
     }
+    files.extend(markers);
     Ok(Some(files))
 }
 
@@ -389,6 +410,7 @@ struct Native {
     payload: bool,
     blocked: bool,
     siblings: Files,
+    markers: BTreeSet<String>,
 }
 
 fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
@@ -401,6 +423,10 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             continue;
         }
         let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
+        if let Some((_, marker @ ("tombstone" | "cloudarchive"))) = name.split_once('.') {
+            files.markers.insert(marker.into());
+            continue;
+        }
         files.payload |=
             name.strip_suffix(".thumbnails") != Some(doc) || !entry.file_type()?.is_dir();
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
@@ -477,6 +503,7 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     let file = live.path().join(format!("{doc}.metadata"));
     let trash = "00000000-1111-2222-3333-444444444445";
     let broken = directory.path.join(format!("trash-{trash}"));
+    let marker = live.path().join(format!("{doc}.tombstone"));
     let mut pass = async |signed_in: bool, baseline: bool| {
         directory
             .mirror(
@@ -517,6 +544,20 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     fs::remove_file(&file)?;
     assert!(!pass(true, true).await?);
     assert!(!file.exists());
+    // Reappearing with an older name does not establish a new rename.
+    fs::write(
+        &file,
+        br#"{"type":"CollectionType","parent":"","visibleName":"Older"}"#,
+    )?;
+    assert!(pass(true, true).await?);
+    let restored: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(restored["visibleName"], "Work");
+    fs::write(&marker, b"")?;
+    assert!(!pass(true, true).await?);
+    fs::remove_file(&file)?;
+    assert!(!pass(true, true).await?);
+    assert!(!file.exists());
+    fs::remove_file(&marker)?;
     fs::write(&file, original)?;
     fs::write(live.path().join(format!("{doc}.content")), b"page")?;
     assert!(pass(true, true).await.is_err());

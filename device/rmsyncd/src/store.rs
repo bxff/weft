@@ -289,6 +289,15 @@ impl Store {
             if ancestor == doc || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
                 return None;
             }
+            if self.stock_owns_index {
+                for ext in ["tombstone", "cloudarchive"] {
+                    match std::fs::symlink_metadata(self.xochitl_dir.join(format!("{ancestor}.{ext}"))) {
+                        Ok(file) if file.is_file() => return Some(true),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        _ => return None,
+                    }
+                }
+            }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
             let metadata = read_inventory_metadata(&path).ok()?;
             if metadata["type"] != "CollectionType" {

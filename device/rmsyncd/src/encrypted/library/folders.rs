@@ -12,6 +12,8 @@ pub(super) struct Enrollment {
 
 #[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 struct Seen {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
     base: Listing,
     pending: Option<(Until, Listing)>,
 }
@@ -37,6 +39,7 @@ impl Enrollment {
             if let Some((Until::Confirmed(id), base)) = &mark.pending {
                 if journal.history().is_confirmed(id) {
                     mark.base.clone_from(base);
+                    mark.hidden = false;
                 }
                 mark.pending = None;
             }
@@ -98,6 +101,7 @@ impl Moves {
         let changed = !self.offers.is_empty();
         for (doc, slot, ack) in self.offers.drain(..) {
             let mark = local.folders.entry(doc).or_default()[slot].get_or_insert_with(|| Seen {
+                hidden: false,
                 base: ack.clone(),
                 pending: None,
             });
@@ -144,6 +148,7 @@ impl Directory {
         side: usize,
     ) -> io::Result<bool> {
         let Some(Seen {
+            hidden,
             base,
             pending: Some((Until::Replaced(swap), next)),
         }) = self
@@ -159,12 +164,52 @@ impl Directory {
             doc,
             side,
             Seen {
+                hidden: hidden && !installed,
                 base: if installed { next } else { base },
                 pending: None,
             },
         )?;
         store.remove_swap(&swap);
         Ok(installed)
+    }
+
+    // Stock may remove a whole subtree between scans. A missing child keeps
+    // its last parent as evidence for a later move out of Trash.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn archive_folders(
+        &mut self,
+        store: &crate::store::Store,
+        inactive: &BTreeSet<String>,
+        missing: impl Fn(&str) -> bool,
+    ) -> io::Result<()> {
+        if inactive.is_empty() {
+            return Ok(());
+        }
+        for doc in inactive {
+            self.finish_folder(store, doc, 1)?;
+        }
+        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (doc, copies) in &mut self.local.folders {
+            let Some(mark) = &mut copies[1] else { continue };
+            if inactive.contains(doc) {
+                self.dirty |= !mark.hidden;
+                mark.hidden = true;
+            } else if missing(doc) {
+                children
+                    .entry(&mark.base.parent)
+                    .or_default()
+                    .push((doc, &mut mark.hidden));
+            }
+        }
+        let mut stack: Vec<_> = inactive.iter().collect();
+        while let Some(parent) = stack.pop() {
+            for (doc, hidden) in children.remove(parent).unwrap_or_default() {
+                self.dirty |= !*hidden;
+                *hidden = true;
+                stack.push(doc);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn folder(
@@ -195,6 +240,7 @@ impl Directory {
             .get(doc)
             .and_then(|copies| copies[side].as_ref());
         let mark = Seen {
+            hidden: false,
             base: live.clone(),
             pending: None,
         };
@@ -206,6 +252,7 @@ impl Directory {
                 doc,
                 side,
                 Seen {
+                    hidden: false,
                     base: live.clone(),
                     pending: Some((Until::Created, live.clone())),
                 },
@@ -244,7 +291,34 @@ impl Directory {
             {
                 return Ok(installed);
             }
-            let base = known.map(|m| &m.base).unwrap_or(&local);
+            let mut first;
+            let base = match known {
+                Some(mark)
+                    if stock
+                        && local.parent != mark.base.parent
+                        && store.parent_trashed(doc, &mark.base.parent) == Some(true) =>
+                {
+                    // An independent move may also carry a new rename. Only suppress
+                    // the prior metadata when it matches apart from the move itself.
+                    let mut previous = meta.clone();
+                    previous["parent"] = mark.base.parent.clone().into();
+                    first = mark.base.clone();
+                    for id in log.ids() {
+                        let Some(data) = log.read(id, "metadata")? else {
+                            continue;
+                        };
+                        if serde_json::from_slice::<serde_json::Value>(&data)? == previous {
+                            first = local.clone();
+                            first.parent.clone_from(&mark.base.parent);
+                            break;
+                        }
+                    }
+                    &first
+                }
+                Some(mark) if mark.hidden => &local,
+                Some(mark) => &mark.base,
+                None => &local,
+            };
             let mut proposal = local.rebase(base, &live);
             match self
                 .moves
@@ -279,6 +353,7 @@ impl Directory {
                 doc,
                 side,
                 Seen {
+                    hidden: known.is_some_and(|m| m.hidden),
                     base: base.clone(),
                     pending: Some((Until::Replaced(swap.clone()), live.clone())),
                 },

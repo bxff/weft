@@ -609,7 +609,7 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
         return Ok(Box::new(source_files(key, file)?));
     }
     let bytes = read_stamped(path, stamp)?;
-    if bytes.is_empty() && key != "pagedata"
+    if bytes.is_empty() && !matches!(key, "pagedata" | "tombstone" | "cloudarchive")
         || matches!(key, "metadata" | "content")
             && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
     {
