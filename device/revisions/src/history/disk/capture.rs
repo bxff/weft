@@ -40,7 +40,7 @@ impl Journal {
         if self.uncertain
             || self.history.parts.contains_key(branch)
             || !identifier(branch, 32)
-            || !matches!(self.root.join(".pending-delivery").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            || !matches!(self.delivery_path(branch).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
         {
             return Err(io::Error::other(STALE));
         }

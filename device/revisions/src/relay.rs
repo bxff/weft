@@ -114,6 +114,7 @@ impl Connection {
         Ok(Relay {
             feed: Feed::new(&self.relay, library, auth, client)?,
             writer: self.replica.clone(),
+            stock: None,
             initial: from.is_none(),
             from,
             sent: 0,
@@ -124,6 +125,7 @@ impl Connection {
 pub struct Relay {
     feed: Feed,
     pub writer: String,
+    stock: Option<String>,
     pub from: Option<String>,
     sent: usize,
     initial: bool,
@@ -208,7 +210,7 @@ impl Feed {
         &self,
         mut disk: Storage<'_>,
         range: std::ops::Range<usize>,
-        writer: &str,
+        writers: &[&str],
         mut initial: bool,
     ) -> io::Result<bool> {
         let mut batch = true;
@@ -223,7 +225,7 @@ impl Feed {
                 if log.history().is_confirmed(id) {
                     return Ok(None);
                 }
-                if branch != writer && !initial {
+                if !writers.contains(&branch) && !initial {
                     return Err(invalid());
                 }
                 Ok(Some(Row {
@@ -357,7 +359,7 @@ impl Feed {
         Ok(())
     }
 
-    async fn pull(&self, mut disk: Storage<'_>, writer: Option<&str>) -> io::Result<()> {
+    async fn pull(&self, mut disk: Storage<'_>, writers: &[&str]) -> io::Result<()> {
         loop {
             let have = disk.with(|log| Ok(serde_json::to_vec(&log.history().frontier())?))?;
             let request = self
@@ -371,7 +373,7 @@ impl Feed {
                 return Err(invalid());
             }
             if count > 0 {
-                let result = self.receive(&mut disk, writer, rows).await;
+                let result = self.receive(&mut disk, writers, rows).await;
                 // Keep the verified prefix even if a later download failed.
                 let _ = disk.with(|log| log.save_frontier());
                 result?;
@@ -385,7 +387,7 @@ impl Feed {
     async fn receive(
         &self,
         disk: &mut Storage<'_>,
-        writer: Option<&str>,
+        writers: &[&str],
         rows: Vec<Row>,
     ) -> io::Result<()> {
         let mut rows = rows.as_slice();
@@ -398,7 +400,7 @@ impl Feed {
                     let mut data = [const { Vec::new() }; GROUP];
                     for (row, bytes) in group.iter().zip(&mut data) {
                         if log.history().contains(&row.id)
-                            || writer == Some(row.branch.as_str())
+                            || writers.contains(&row.branch.as_str())
                             || (row.parent == "new" && row.branch != self.live)
                         {
                             return Ok(false);
@@ -437,7 +439,7 @@ impl Feed {
                 entry => Ok(entry.is_some()),
             })?;
             if !known || packet.is_some() {
-                if !known && writer == Some(branch.as_str()) {
+                if !known && writers.contains(&branch.as_str()) {
                     return Err(invalid());
                 }
                 let bytes = match packet {
@@ -457,18 +459,42 @@ impl Feed {
 }
 
 impl Relay {
-    async fn pull(&mut self, disk: &Mutex<Journal>) -> io::Result<()> {
-        self.feed
-            .pull(Storage::Tablet(disk), Some(&self.writer))
-            .await
+    /// A tablet shares the encrypted journal between its editor and optional
+    /// reMarkable Cloud copy. Keep the existing editor ID on upgrade.
+    pub fn select_book(&mut self) {
+        if self.stock.is_none() {
+            self.stock = Some(Self::book_writer(&self.writer, &self.feed.live, true));
+            self.writer = Self::book_writer(&self.writer, &self.feed.live, false);
+        }
+    }
+
+    pub fn book_writer(replica: &str, library: &str, stock: bool) -> String {
+        let domain = if stock { "stock" } else { "writer" };
+        Vault::id(format!("{domain}/1/{replica}/{library}").as_bytes())[..32].into()
+    }
+
+    fn writers(&self) -> Vec<&str> {
+        std::iter::once(self.writer.as_str())
+            .chain(self.stock.as_deref())
+            .collect()
+    }
+
+    pub fn ready(&self, log: &Journal) -> bool {
+        self.writers()
+            .iter()
+            .any(|w| log.history().head(w).is_some())
+    }
+
+    async fn pull(&self, disk: &Mutex<Journal>) -> io::Result<()> {
+        self.feed.pull(Storage::Tablet(disk), &self.writers()).await
     }
 
     // A reply can disappear after commit. Pull the exact ID before retrying,
     // just as we do on success. A definite refusal still goes to the caller.
     async fn confirm<T>(
-        &mut self,
+        &self,
         disk: &Mutex<Journal>,
-        id: &str,
+        ids: &[String],
         result: io::Result<T>,
     ) -> io::Result<Option<T>> {
         if result
@@ -477,9 +503,13 @@ impl Relay {
         {
             return result.map(Some);
         }
-        if !disk.lock().unwrap().history().is_confirmed(id) {
+        let confirmed = || {
+            let log = disk.lock().unwrap();
+            ids.iter().all(|id| log.history().is_confirmed(id))
+        };
+        if !confirmed() {
             self.pull(disk).await?;
-            if !disk.lock().unwrap().history().is_confirmed(id) {
+            if !confirmed() {
                 return Err(result.err().unwrap_or_else(invalid));
             }
         }
@@ -502,18 +532,19 @@ impl Relay {
                 .then_some(None)
                 .ok_or_else(invalid);
         }
-        let mut staged = log.stage_key(&self.feed.live)?;
-        let (target, writer) = match &mut staged {
-            Some((_, next)) => (next, None),
-            None => (&mut *log, Some(self.writer.as_str())),
+        let writers = self.writers();
+        let mut staged = log.stage_key(&self.feed.live, &writers)?;
+        let (target, protected) = match &mut staged {
+            Some((_, next)) => (next, &[][..]),
+            None => (&mut *log, writers.as_slice()),
         };
-        self.feed.pull(Storage::Local(target), writer).await?;
+        self.feed.pull(Storage::Local(target), protected).await?;
         let h = target.history();
         if !h.live_contains(&self.feed.live, pin) || !h.fully_confirmed() {
             return Err(invalid());
         }
         if let Some((dir, mut next)) = staged {
-            next.resume_writer(log, &self.writer)?;
+            next.resume_writers(log, &writers)?;
             return Ok(Some(dir));
         }
         Ok(None)
@@ -557,7 +588,7 @@ impl Relay {
         })?;
         let id = Vault::id(&bytes);
         let result = self.feed.put(&id, branch, &parent, bytes).await;
-        self.confirm(disk, &id, result).await?;
+        self.confirm(disk, &[id], result).await?;
         if !disk.lock().unwrap().history().fully_confirmed() {
             return Err(invalid());
         }
@@ -568,48 +599,60 @@ impl Relay {
     /// that tip even though it was absent from the earlier merge list.
     pub fn pending(&self, log: &Journal, held: &[String]) -> bool {
         let h = log.history();
-        let Some(own) = h.head(&self.writer) else {
+        if !self.ready(log) {
             return false;
-        };
+        }
         !h.fully_confirmed()
             || h.replica_tips()
                 .map_or(true, |tips| tips.iter().any(|tip| !held.contains(tip)))
-            || (!h.is_replica(&self.writer)
-                && !held.contains(&own)
-                && h.needs_merge(&own).unwrap_or(true))
+            || self.writers().iter().any(|writer| {
+                !h.is_replica(writer)
+                    && h.head(writer)
+                        .is_some_and(|id| !held.contains(&id) && h.needs_merge(&id).unwrap_or(true))
+            })
     }
 
     /// Return edits that need another input before retrying the merge.
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
         self.pull(disk).await?;
-        let (end, source) = {
+        // Capture can continue during the upload. Freeze both inputs at
+        // the same journal boundary and confirm both before advancing sent.
+        let writers = self.writers();
+        let (end, sources) = {
             let log = disk.lock().unwrap();
+            let sources: Vec<_> = writers
+                .iter()
+                .filter_map(|w| log.history().head(w))
+                .collect();
+            if sources.is_empty() {
+                return Err(invalid());
+            }
             let end = log.ids().len();
-            (end, log.history().head(&self.writer).ok_or_else(invalid)?)
+            (end, sources)
         };
         let result = self
             .feed
             .push(
                 Storage::Tablet(disk),
                 self.sent..end,
-                &self.writer,
+                &writers,
                 self.initial,
             )
             .await;
-        if let Some(initial) = self.confirm(disk, &source, result).await? {
+        if let Some(initial) = self.confirm(disk, &sources, result).await? {
             self.sent = end;
             self.initial = initial;
         }
-        // Use the local tip frozen before upload, including on tablets
-        // enrolled before Replica. A peer can disconnect after publishing.
+        // A peer can disconnect after publishing. Finish its merge too.
         let peers = Storage::Tablet(disk).with(|log| {
             let h = log.history();
             let mut tips = h.replica_tips().map_err(io::Error::other)?;
-            tips.retain(|tip| !h.on_branch(&self.writer, tip));
+            let writers = self.writers();
+            tips.retain(|tip| !writers.iter().any(|w| h.on_branch(w, tip)));
             Ok(tips)
         })?;
         let mut held = Vec::new();
-        for tip in std::iter::once(source).chain(peers) {
+        for tip in sources.into_iter().chain(peers) {
             if !disk.lock().unwrap().history().is_confirmed(&tip) {
                 return Err(invalid());
             }
@@ -633,7 +676,7 @@ impl Relay {
             // Accept the proposal only when it appears on the live branch.
             let id = Vault::id(&bytes);
             let result = self.feed.put(&id, &self.feed.live, &parent, bytes).await;
-            self.confirm(disk, &id, result).await?;
+            self.confirm(disk, &[id], result).await?;
             held.clear(); // Reconsider earlier edits against this new parent.
         }
         Ok(held)
@@ -861,15 +904,15 @@ impl Notebook {
         }
         let dir = tempfile::tempdir()?;
         let mut copy = Journal::open(dir.path(), vault()?)?;
-        feed.pull(Storage::Local(&mut copy), None).await?;
+        feed.pull(Storage::Local(&mut copy), &[]).await?;
         let start = copy.ids().len();
         if !copy.ids().eq(log.ids().take(start)) {
             return Err(invalid());
         }
         if start < end {
-            feed.push(Storage::Local(&mut log), start..end, scope, false)
+            feed.push(Storage::Local(&mut log), start..end, &[scope], false)
                 .await?;
-            feed.pull(Storage::Local(&mut copy), None).await?;
+            feed.pull(Storage::Local(&mut copy), &[]).await?;
             if !copy.ids().eq(log.ids()) {
                 return Err(invalid());
             }
@@ -947,7 +990,7 @@ impl Notebook {
 
     /// Pull all published branches. A truncated feed cannot replace local history.
     pub async fn sync(&mut self) -> io::Result<()> {
-        self.feed.pull(Storage::Local(&mut self.log), None).await?;
+        self.feed.pull(Storage::Local(&mut self.log), &[]).await?;
         if !self.history().fully_confirmed() || self.history().live_head(self.library()).is_none() {
             return Err(invalid());
         }

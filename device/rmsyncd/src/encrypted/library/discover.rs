@@ -96,7 +96,7 @@ impl Pending {
             }));
             return Err(io::Error::other("Fetching registered notebook"));
         }
-        let old = book_writer(replica, &self.library);
+        let old = relay::Relay::book_writer(replica, &self.library, false);
         let (count, tip) = tokio::task::block_in_place(|| {
             let prior = source.lock().unwrap();
             let mut target = child.journal.lock().unwrap();

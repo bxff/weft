@@ -61,13 +61,7 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
         if !active {
             signal.wake.notified().await;
         }
-        if journal
-            .lock()
-            .unwrap()
-            .history()
-            .head(&relay.writer)
-            .is_none()
-        {
+        if !relay.ready(&journal.lock().unwrap()) {
             active = false;
             continue;
         }

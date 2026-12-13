@@ -17,6 +17,7 @@ pub struct Delivery {
     pub parent: String,
     pub source: String,
     pub keys: Vec<String>,
+    writer: String,
     sealed: Vec<u8>,
 }
 
@@ -120,6 +121,24 @@ impl Journal {
         log.check_root()?;
         for slot in leftovers {
             log.remove_original(slot)?;
+        }
+        // Older builds kept one unnamed receipt. It belongs to the writer
+        // authenticated inside the packet, even if another writer opens first.
+        let old = log.root.join(".pending-delivery");
+        if old.try_exists()? {
+            let bytes = read_packet(&old)?;
+            let packet =
+                decode(&log.history.vault, &Vault::id(&bytes), &bytes).map_err(io::Error::other)?;
+            let writer = &packet.header.branch;
+            let path = log.delivery_path(writer);
+            if packet.header.action != Action::Adopt
+                || log.history.tip(writer).is_none()
+                || path.try_exists()?
+            {
+                return Err(io::Error::other(INVALID));
+            }
+            fs::rename(old, path)?;
+            log.lock.sync_all()?;
         }
         log.compact()?;
         #[cfg(feature = "relay")]
@@ -445,6 +464,10 @@ impl Journal {
         Ok(())
     }
 
+    fn delivery_path(&self, writer: &str) -> PathBuf {
+        self.root.join(format!(".pending-delivery-{writer}"))
+    }
+
     /// An interrupted installation must finish before another capture can
     /// claim those bytes as a new local edit.
     pub fn delivery(&self, writer: &str, resume: bool) -> io::Result<Option<Delivery>> {
@@ -453,7 +476,7 @@ impl Journal {
             return Ok(None);
         };
         let (source, sealed, files) = if resume {
-            let path = self.root.join(".pending-delivery");
+            let path = self.delivery_path(writer);
             if !path.try_exists()? {
                 return Ok(None);
             }
@@ -467,6 +490,7 @@ impl Journal {
                 // The new writer head is durable. Only local cleanup remains.
                 return Ok(Some(Delivery {
                     committed: true,
+                    writer: writer.into(),
                     parent: packet.header.parent,
                     source: packet.header.source,
                     keys: source::keys(&receipt.files),
@@ -493,6 +517,7 @@ impl Journal {
         };
         Ok(Some(Delivery {
             committed: false,
+            writer: writer.into(),
             parent,
             source,
             keys: source::keys(&files),
@@ -501,7 +526,7 @@ impl Journal {
     }
 
     pub fn stage_delivery(&mut self, delivery: &Delivery) -> io::Result<()> {
-        self.persist(&self.root.join(".pending-delivery"), &delivery.sealed)
+        self.persist(&self.delivery_path(&delivery.writer), &delivery.sealed)
     }
 
     /// Only extend ink across the exact staged edit. A restore, an overlay
@@ -533,7 +558,8 @@ impl Journal {
 
     fn verify_delivery(&self, delivery: &Delivery) -> io::Result<()> {
         self.check_root()?;
-        if self.uncertain || read_packet(&self.root.join(".pending-delivery"))? != delivery.sealed {
+        if self.uncertain || read_packet(&self.delivery_path(&delivery.writer))? != delivery.sealed
+        {
             return Err(io::Error::other(STALE));
         }
         Ok(())
@@ -545,7 +571,7 @@ impl Journal {
         if self.history.contains(&Vault::id(&delivery.sealed)) {
             return Err(io::Error::other(STALE));
         }
-        fs::remove_file(self.root.join(".pending-delivery"))?;
+        fs::remove_file(self.delivery_path(&delivery.writer))?;
         self.lock.sync_all()
     }
 
@@ -558,7 +584,7 @@ impl Journal {
         self.append(&Vault::id(&delivery.sealed), &delivery.sealed)?;
         cleanup()?;
         self.check_root()?;
-        fs::remove_file(self.root.join(".pending-delivery"))?;
+        fs::remove_file(self.delivery_path(&delivery.writer))?;
         self.lock.sync_all()
     }
 

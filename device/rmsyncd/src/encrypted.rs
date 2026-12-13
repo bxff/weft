@@ -262,10 +262,6 @@ impl Home<'_> {
     }
 }
 
-fn book_writer(replica: &str, library: &str) -> String {
-    Vault::id(format!("writer/1/{replica}/{library}").as_bytes())[..32].into()
-}
-
 impl Enrollment {
     fn connect(
         &self,
@@ -302,7 +298,7 @@ impl Enrollment {
         let library = &self.library;
         let nested = matches!(home, Home::Library(_));
         if let Some(r) = relay.as_mut().filter(|_| nested) {
-            r.writer = book_writer(&r.writer, library);
+            r.select_book();
         }
         let joining = relay.as_mut().filter(|r| r.from.is_some());
         let dir = root.join(match &joining {
