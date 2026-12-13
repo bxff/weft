@@ -200,8 +200,15 @@ impl Directory {
                 continue;
             }
             let Some(key) = &entry.book else { continue };
+            let seen = Item {
+                scope: &key.library,
+                anchor: &key.revision,
+                opened: 0,
+                action: Action::Seen,
+                parts: &[],
+            };
             let Some(Some(book)) = self.opened.get_mut(&entry.document) else {
-                missing.push(key.library.clone());
+                missing.push(seen);
                 continue;
             };
             let recording =
@@ -214,7 +221,7 @@ impl Directory {
                             && s.recording.load(std::sync::atomic::Ordering::Acquire)
                     });
             let Some(log) = book.journal.try_lock().ok().filter(|_| recording) else {
-                missing.push(key.library.clone());
+                missing.push(seen);
                 continue;
             };
             let h = log.history();
@@ -222,7 +229,7 @@ impl Directory {
                 .live_head(&key.library)
                 .filter(|_| h.live_contains(&key.library, &key.revision))
             else {
-                missing.push(key.library.clone());
+                missing.push(seen);
                 continue;
             };
             if h.is_confirmed(&key.revision) && self.local.deferred.remove(&key.library).is_some() {
@@ -254,17 +261,27 @@ impl Directory {
             };
             books.insert(key.library.as_str(), entry);
             survey.push(Item {
-                scope: &key.library,
-                anchor: &key.revision,
                 action,
                 opened: time,
-                parts: &[],
+                ..seen
             });
         }
         if !missing.is_empty() {
-            let reply = self.relay.window(head, Query::Status(&missing)).await?;
-            self.window
-                .record(missing.iter().map(String::as_str), reply);
+            let scopes: Vec<_> = missing.iter().map(|i| i.scope.to_owned()).collect();
+            let reply = self.relay.window(head, Query::Status(&scopes)).await?;
+            let free = reply.free;
+            self.window.record(scopes.iter().map(String::as_str), reply);
+            // The relay can restore a retired tablet's archive onto an empty
+            // replacement. Only a complete local journal can prove the return.
+            survey.extend(
+                missing
+                    .into_iter()
+                    .filter(|i| match self.window.status.get(i.scope) {
+                        Some(Some(State::Tablet)) => !free,
+                        Some(Some(State::Requested | State::Returning)) => true,
+                        _ => false,
+                    }),
+            );
         }
         for items in survey.chunks(512) {
             let mut reply = self.relay.window(head, Query::Survey(items)).await?;
@@ -276,7 +293,9 @@ impl Directory {
             }
             for check in checks {
                 let scope = check.0.clone();
-                let entry = books[scope.as_str()];
+                let Some(&entry) = books.get(scope.as_str()) else {
+                    continue;
+                };
                 let book = self.opened[&entry.document].as_ref().unwrap();
                 let Ok(slot) = relay::SCANS.try_acquire() else {
                     break;

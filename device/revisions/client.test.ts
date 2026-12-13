@@ -850,8 +850,8 @@ test('the tablet defers old books and rotates verified history, then returns bot
             parent: '', lastOpened: String(Date.now() - days * 86_400_000) }))
         return id
     }
-    const boot = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
-        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+    const boot = (folder = live) => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', folder, '--cloud-config', config])
     let child: ReturnType<typeof boot> | undefined
     const stop = async () => { child?.kill(); await child?.exited; child = undefined }
     const entry = (id: string) => library.list().find(x => x.document === id)
@@ -899,6 +899,18 @@ test('the tablet defers old books and rotates verified history, then returns bot
             expect(entry(id)?.availability).toBe('requested')
             await expect(library.open(id)).rejects.toBeInstanceOf(TabletRequired)
         }
+        // Only the archived book can return on an empty replacement.
+        cloud.store.revokeDeviceToken('user', cloud.store.deviceId(profile.sync.token)!)
+        const pair = async () => cloud.store.mintDeviceToken('user', 'tablet')
+        const fresh = join(root, 'replacement')
+        mkdirSync(fresh)
+        writeFileSync(config, JSON.stringify(await library.pairTablet(pair)))
+        child = boot(fresh)
+        await until(() => !entry(prior)?.availability)
+        expect(entry(old)?.availability).toBe('requested')
+        expect(await Bun.file(join(fresh, prior, page + '.rm')).bytes()).toEqual(ink)
+        await stop()
+        writeFileSync(config, JSON.stringify(await library.reconnectTablet(JSON.stringify(profile), pair)))
         child = boot()
         await until(() => [old, prior].every(id => !entry(id)?.availability))
         expect(library.list()).toHaveLength(3)
