@@ -276,15 +276,34 @@ test('ink follows a moved group without restoring its deleted parent', () => {
     const base = moved.serialize()
     const peer = RmDocument.parse(base)
     peer.appendLine(line(30), { authorUuid: tablet, parentId: inner })
+    moved.setLayerVisible(outer.nodeId!, false, { authorUuid: owner })
     const id = crdtId(link.itemId.part1, 999)
     moved.blocks.push({ ...link, itemId: id, parentId: outer.parentId, leftId: outer.itemId })
     for (const item of [outer, link]) {
         item.deletedLength = 1
         item.nodeId = null
     }
-    for (const doc of [merge(base, moved, peer), merge(base, peer, moved)]) {
+    const hidden = RmDocument.parse(moved.serialize())
+    hidden.createLayer('Detached', { authorUuid: owner })
+    const unreachable = hidden.blocks.findLast(b => b.type === 'sceneGroupItem')!
+    unreachable.parentId = link.parentId
+    unreachable.leftId = link.itemId
+    for (const observed of [false, true]) for (const [draft, head] of [[moved, peer], [peer, moved]] as const) {
+        expect(resolve(base, draft === moved ? hidden : peer, head === moved ? hidden : peer, observed)).toBeUndefined()
+        const result = resolve(base, draft, head, observed)!
+        const doc = RmDocument.parse(result)
         expect(doc.layers().map(l => l.nodeId)).toEqual([inner])
         expect([...doc.tree().walk()].map(([, item]) => item.kind)).toEqual(['group', 'line'])
+        expect(merge_scene(base, draft.serialize(), result, observed, [])).toEqual(result)
+        const later = doc.blocks.findLast(b => b.type === 'sceneGroupItem')!
+        later.deletedLength = 1
+        later.nodeId = null
+        expect(RmDocument.parse(merge_scene(result, doc.serialize(), result, observed, [])!).layers()).toHaveLength(0)
+        for (const detached of [link.parentId, crdtId(1, 998)]) {
+            const selected = RmDocument.parse(moved.serialize())
+            selected.blocks.find(b => b.type === 'sceneInfo')!.currentLayer = lww(crdtId(1, 1000), detached)
+            expect(resolve(base, draft === moved ? selected : peer, head === moved ? selected : peer, observed)).toBeUndefined()
+        }
     }
 })
 

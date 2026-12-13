@@ -30,9 +30,22 @@ pub(super) fn merge<'a>(
     let mut result = live.clone();
     let mut touched = HashSet::new();
     result.structure(&base, &local, table, observed, &mut touched)?;
-    let new = result.merge_items(&base, &local, &live, origin)?;
+    let mut new = result.merge_items(&base, &local, &live, origin)?;
     result.images(&base, &local, &live, &new, verified, observed)?;
     result.keep_edited_layers(&base, &local, &live, &mut touched)?;
+    // A changed selection or group link must be reachable, whichever
+    // input supplied it. Unchanged, deliberately retired layers can stay.
+    let selected = |page: &Page| page.info.as_ref().and_then(|i| i.target(0x1c));
+    if let Some(node) = selected(&result) {
+        if node != END
+            && (selected(&base) != Some(node) || base.layers.get(&node) != result.layers.get(&node))
+        {
+            touched.insert(node);
+        }
+    }
+    new.extend(live.items.iter().filter_map(|(&id, item)| {
+        (matches!(item.value, Value::Group(_)) && !base.items.contains_key(&id)).then_some(id)
+    }));
     result.verify(&new, touched)?;
     result.distinct(ranges(&result.items)?)?;
     Some(result)
@@ -104,10 +117,7 @@ impl<'a> Page<'a> {
                 added.push(Record::Info);
                 node.clone()
             };
-            let layer = next.target(0x1c)?;
-            if layer != END && self.info.as_ref().and_then(|n| n.target(0x1c)) != Some(layer) {
-                touched.insert(layer);
-            }
+            next.target(0x1c)?;
             self.info = Some(next);
         }
         if !observed {
@@ -442,6 +452,10 @@ impl<'a> Page<'a> {
                 continue;
             }
             require(base.layers.get(&node) == live.layers.get(&node))?;
+            // A move can hide and detach its old parent in the same save.
+            if erased.contains_key(&node) {
+                touched.remove(&node);
+            }
             for &item in children.get(&node).into_iter().flatten() {
                 let key = item.links.id;
                 if let Value::Group(child) = item.value {
