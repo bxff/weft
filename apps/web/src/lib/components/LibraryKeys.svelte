@@ -13,15 +13,31 @@
     let change = $state.raw<Awaited<ReturnType<Library['prepareRotation']>>>()
     let busy = $state(false)
     let downloaded = $state(false)
+    let unchecked = $state(false)
     let uncertain = $state(false)
     let rotated = $state(false)
     let error = $state('')
     let profile = $state('')
     let picker: HTMLInputElement
 
+    async function save() {
+        if (busy) return
+        busy = true
+        unchecked = false
+        error = ''
+        try {
+            const file = await library.verifiedKeyFile()
+            if (current()) download('library.weft-key', file)
+        } catch {
+            unchecked = true
+            error = 'Couldn’t check every notebook. You can save your existing key now and try again after syncing.'
+        } finally { busy = false }
+    }
+
     async function prepare() {
         if (busy) return
         busy = true
+        unchecked = false
         error = ''
         try {
             change = await library.prepareRotation()
@@ -32,6 +48,7 @@
 
     async function choose(file: File) {
         busy = true
+        unchecked = false
         error = ''
         try {
             // File.text() silently drops a UTF-8 byte order mark.
@@ -100,7 +117,10 @@
             <button class="wf-link" onclick={() => download('updated-tablet.json', profile)}>Save updated profile</button>
             <button class="wf-link" onclick={() => profile = ''}>Update another tablet</button>
         {:else}
-            <button class="wf-link" onclick={() => download('library.weft-key', library.keyFile)}>Save recovery key</button>
+            <button class="wf-link" onclick={save}>Save recovery key</button>
+            {#if unchecked}
+                <button class="wf-link" onclick={() => download('existing-library.weft-key', library.keyFile)}>Save existing key</button>
+            {/if}
             {#if !rotated && navigator.locks}
                 <button class="wf-link" onclick={prepare}>Change recovery key</button>
             {/if}

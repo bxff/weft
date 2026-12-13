@@ -2088,6 +2088,23 @@ impl History {
         )
     }
 
+    // A receipt authenticates all earlier revisions in that branch, including
+    // drafts that have since been retired. Local pending packets don't count.
+    pub fn covers_key(&self, key: &crate::RecoveryKey) -> bool {
+        key.pins.as_ref().is_none_or(|pins| {
+            let scope = hex::encode(self.vault.scope);
+            let Ok(i) = pins.binary_search_by(|(id, _)| id.cmp(&scope)) else {
+                return true; // The notebook was added after this recovery file.
+            };
+            let mut branches = BTreeSet::new();
+            pins[i]
+                .1
+                .iter()
+                .all(|id| self.is_confirmed(id) && branches.insert(&self.entries[id].header.branch))
+                && branches.contains(&self.live)
+        })
+    }
+
     pub fn frontier(&self) -> Vec<String> {
         self.confirmed
             .values()

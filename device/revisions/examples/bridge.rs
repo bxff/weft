@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .read_until(b'\n', &mut file)?;
     } else {
         fs::File::open(key_file)?
-            .take(4097)
+            .take(weft_revisions::RECOVERY_LIMIT as u64 + 1)
             .read_to_end(&mut file)?;
     }
     if args.peek().is_some_and(|arg| arg == "--recover-export") {

@@ -13,7 +13,7 @@ import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
+import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, readRecoveryFile, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -493,6 +493,7 @@ test('the companion captures offline undo and image replacements, then reconcile
                 pinned.replace('{', '{"version":1,'),
                 keyFile.replace(',"revision":null', ''),
                 pinned.padEnd(4097),
+                await readRecoveryFile(new Blob(['\uFEFF', pinned.padEnd(4096)])),
             ]) await expect(recover(file)).rejects.toThrow('Invalid notebook key file')
             await expect(Notebook.recover(keyFile, endpoint, async () => { throw Error('Unexpected token request') },
                 new MemoryStorage())).rejects.toThrow('Invalid notebook key file')
@@ -1336,6 +1337,64 @@ async function withBridge(origin: string, script: string, keyFile: string, test:
         rmSync(cache, { recursive: true, force: true })
     }
 }
+
+test('saved library key rejects a missing notebook edit or draft, even when the directory is current', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-proof-'))
+    const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const script = relay.store.mintApiKey('u', 'sdk').key
+    const token = async () => script
+    const library = await Library.create(url, token, new MemoryStorage())
+    try {
+        const id = await library.createItem('notebook', 'Notes')
+        const old = library.keyFile
+        const snapshot = async (file: string) => {
+            const cache = new MemoryStorage()
+            const peer = await Library.recover(file, url, token, cache)
+            ;(await peer.open(id)).book.close()
+            peer.close()
+            return cache
+        }
+        const stale = async (file: string, cache: MemoryStorage) => {
+            const peer = await Library.recover(file, url, token, cache, undefined, 'local')
+            try { await expect(peer.open(id, 'local')).rejects.toThrow('Incomplete notebook history') }
+            finally { peer.close() }
+        }
+        const before = await snapshot(old)
+        const { book, tip, library: scope } = await library.open(id)
+        await book.saveText(tip, (await book.pages(tip))[0]!, 'Later')
+        await book.syncEditor()
+        const live = await library.verifiedKeyFile()
+        await stale(live, before)
+        const current = await snapshot(live)
+        const tar = join(root, 'export.tar')
+        writeFileSync(tar, new Uint8Array(await new Response(streamNotebookExport(relay.store, 'u', () => {})).arrayBuffer()))
+        const latest = book.head(scope)!
+        const draft = await book.createDraft('Keep', latest)
+        await expect(library.verifiedKeyFile()).rejects.toThrow('pending edits')
+        await book.flushDraft(draft.branch)
+        const saved = await library.verifiedKeyFile()
+        await stale(saved, current)
+        await withBridge(url, '', live, async bridge => { await bridge('--recover-export', tar) })
+        await withBridge(url, '', saved, async bridge => {
+            await expect(bridge('--recover-export', tar)).rejects.toThrow()
+        })
+        await book.retireDraft(draft.branch, draft.revision)
+        await book.flushDraft(draft.branch)
+        book.close()
+        await library.createItem('notebook', 'New')
+        await snapshot(saved)
+        await snapshot(old)
+        const key = JSON.parse(saved)
+        for (const pins of [null, [], [...key.pins, ...key.pins], [[scope, []]],
+            [[scope, [draft.revision]]], [[scope, [tip, latest].sort()]]])
+            await expect(snapshot(JSON.stringify({ ...key, pins }))).rejects.toBeTruthy()
+    } finally {
+        library.close()
+        relay.stop()
+        rmSync(root, { recursive: true, force: true })
+    }
+})
 
 test('one library key follows new books and their independent saves', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))

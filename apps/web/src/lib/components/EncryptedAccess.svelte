@@ -282,10 +282,9 @@
             await background?.task
             if (!current()) return
             if (action instanceof File || action === 'create') {
-                if (action instanceof File && action.size > 4096) throw Error()
-                const file = action instanceof File
-                    ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await action.arrayBuffer()) : undefined
-                const opened = await (await load()).openBrowser(file, scope.relay, token, signal, scope.key, mode())
+                const client = await load()
+                const file = action instanceof File ? await client.readRecoveryFile(action) : undefined
+                const opened = await client.openBrowser(file, scope.relay, token, signal, scope.key, mode())
                 if ('book' in opened) {
                     if (!current()) return opened.book.close()
                     session = opened

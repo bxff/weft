@@ -258,7 +258,9 @@ class RelayUnavailable extends Error {}
 
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
+type Proof = { file: string; key: ReturnType<typeof parse_recovery_key> }
 type OpenLibrary = {
+    proof?: Proof | undefined
     root: Notebook; key: NotebookKey; token: Token; store: KeyValueStorage; signal: AbortSignal | undefined
     tip: string; bytes: Uint8Array; entries: Entry[]
 }
@@ -306,32 +308,43 @@ export class Library {
     }
 
     static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
-        const { document, revision, ...key } = readKey(file, relay)
-        if (document || !revision) throw Error('Expected a library key')
-        const root = await Notebook.open(key, token, store, signal, mode)
+        relay = origin(relay)
+        const parsed = parseKey(file, relay)
+        let root
         try {
-            const snapshot = await Library.#read(root, key.library, revision)
-            return new Library({ root, key, token, store, signal, ...snapshot })
+            const { document, revision, library } = parsed
+            if (document || !revision) throw Error('Expected a library key')
+            const key = { relay, library, key: parsed.key }
+            const proof = parsed.pinned() ? { file, key: parsed } : undefined
+            root = await Notebook.open(key, token, store, signal, mode)
+            const snapshot = await Library.#read(root, library, revision, proof)
+            if (!proof) parsed.free()
+            return new Library({ root, key, token, store, signal, proof, ...snapshot })
         } catch (error) {
-            root.close()
+            parsed.free()
+            root?.close()
             throw error
         }
     }
 
-    static async #read(root: Notebook, library: string, pin: string) {
+    static async #read(root: Notebook, library: string, pin: string, proof?: Proof) {
         const tip = root.directoryHead(pin)
         if (!tip) throw Error('Incomplete library history')
-        const bytes = await root.read(tip, 'directory')
-        if (!bytes) throw Error('Missing directory')
-        const entries: Entry[] = decode(read_directory(bytes, library))
-        return { tip, bytes, entries }
+        const read = async (at: string) => {
+            const bytes = await root.read(at, 'directory')
+            if (!bytes) throw Error('Missing directory')
+            const entries: Entry[] = decode(proof ? proof.key.read_directory(bytes, at) : read_directory(bytes, library))
+            return { tip: at, bytes, entries }
+        }
+        if (proof && pin === proof.key.revision && tip !== pin) await read(pin)
+        return read(tip)
     }
 
     async refresh(signal?: AbortSignal) {
         const { root, tip, key } = this.#current
         await root.pull(true, signal)
         if (root.directoryHead(tip) === tip) return false
-        const snapshot = await Library.#read(root, key.library, tip)
+        const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
         if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip)
@@ -340,8 +353,34 @@ export class Library {
     }
 
     get keyFile() {
-        const { key, tip } = this.#current
-        return JSON.stringify({ version: 2, ...key, revision: tip })
+        const { key, tip, proof } = this.#current
+        return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
+    }
+
+    // No directory rewrite. Each child is read independently and closed before
+    // the next one opens. Failure never returns a partial or downgraded proof.
+    async verifiedKeyFile() {
+        await this.refresh()
+        const { key, root, entries, tip } = this.#current
+        const pins: [string, string[]][] = []
+        let size = 0
+        for (const entry of entries) {
+            if (!entry.book) continue
+            const { book, library } = await this.open(entry.document)
+            try {
+                if ((await book.pending()).length) throw Error('Sync pending edits before saving')
+                const pair: [string, string[]] = [library, book.confirmedTips()]
+                size += JSON.stringify(pair).length + 1
+                if (size > recoveryLimit) throw Error('Recovery key too large')
+                pins.push(pair)
+            } finally { book.close() }
+        }
+        await this.refresh()
+        if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
+        pins.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+        const file = JSON.stringify({ version: 3, ...key, revision: tip, pins })
+        readKey(file, key.relay)
+        return file
     }
 
     tabletProfile(token: string) {
@@ -578,7 +617,7 @@ export class Library {
         const child = await Notebook.recover(file, relay, token, store, lifetime, mode)
         const current = this.#session?.entries.find(item => item.document === document)
         if (lifetime.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
-            current.book.revision !== revision || !child.book.covers(revision, current.indexed ?? revision)) {
+            current.book.revision !== revision || !child.book.coversProof(this.#session?.proof) || !child.book.covers(revision, current.indexed ?? revision)) {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
@@ -615,7 +654,7 @@ export class Library {
                 known.delete(item.document)
                 const entry = saved[i]!, prior = entry.book
                 if (!prior || prior.library !== item.library || prior.kind !== kind ||
-                    !item.book.covers(prior.revision, entry.indexed ?? prior.revision) ||
+                    !item.book.coversProof(this.#current.proof) || !item.book.covers(prior.revision, entry.indexed ?? prior.revision) ||
                     key !== prior.key && !key.startsWith(prior.key + '.'))
                     throw Error('Key does not match the registered notebook')
                 if (key !== prior.key) entries[i] = { ...entry, book: { ...prior, key } }
@@ -750,16 +789,28 @@ export class Library {
         this.#children.abort()
         this.#imports = new WeakMap()
         this.#session?.root.close()
+        this.#session?.proof?.key.free()
         this.#session = undefined
     }
 }
 
-function readKey(file: string, relay: string) {
+const recoveryLimit = 4 * 1024 * 1024
+
+export async function readRecoveryFile(file: Blob) {
+    if (file.size > recoveryLimit) throw Error('Recovery key too large')
+    // Pass the exact bytes to the parser, including a leading byte order mark.
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer())
+}
+
+function parseKey(file: string, relay: string) {
     const invalid = Error('Invalid notebook key file')
-    if (file.length > 4096) throw invalid
+    if (file.length > recoveryLimit) throw invalid
+    try { return parse_recovery_key(new TextEncoder().encode(file), relay) } catch { throw invalid }
+}
+
+function readKey(file: string, relay: string) {
     relay = origin(relay)
-    let data
-    try { data = parse_recovery_key(new TextEncoder().encode(file), relay) } catch { throw invalid }
+    const data = parseKey(file, relay)
     const { library, key, document, revision } = data
     data.free()
     return { relay, library, key, document, revision }
@@ -975,6 +1026,8 @@ export class Notebook {
     forks() { return this.index.forks() }
     head(branch: string) { return this.index.head(branch) }
     hasRevision(id: string) { return this.index.is_confirmed(id) }
+    confirmedTips() { return this.index.frontier().sort() }
+    coversProof(proof?: Proof) { return !proof || this.index.covers_key(proof.key) }
     assets(tip: string, page: string) { return this.index.assets(tip, page) }
     versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
     mergeBase(source: string) { return this.index.merge_base(source) }

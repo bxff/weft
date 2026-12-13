@@ -1,5 +1,5 @@
 // A script uses ordinary HTTP locally. Only the SDK talks to the relay.
-import { init, Library, MemoryStorage } from '../client'
+import { init, Library, MemoryStorage, readRecoveryFile } from '../client'
 
 const headers = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers })
@@ -126,8 +126,7 @@ export function serve(relay: string, keyFile: string, port = 0) {
 if (import.meta.main) {
     const { WEFT_RELAY: relay, WEFT_KEY_FILE: path } = process.env
     if (!relay || !path) throw Error('Set WEFT_RELAY and WEFT_KEY_FILE')
-    const file = Bun.file(path)
-    if (file.size > 4096) throw Error('Expected a library recovery key')
+    const file = await readRecoveryFile(Bun.file(path))
     await init({ module_or_path: await Bun.file(import.meta.dir + '/../../target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
-    console.log('Listening on ' + serve(relay, await file.text(), Number(process.env.WEFT_HTTP_PORT ?? 8990)).url)
+    console.log('Listening on ' + serve(relay, file, Number(process.env.WEFT_HTTP_PORT ?? 8990)).url)
 }

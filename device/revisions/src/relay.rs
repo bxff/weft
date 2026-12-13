@@ -731,7 +731,7 @@ pub struct Notebook {
 pub struct Library {
     entries: Vec<crate::directory::Entry>,
     cache: std::path::PathBuf,
-    relay: String,
+    key: crate::RecoveryKey,
     api: String,
 }
 
@@ -745,7 +745,27 @@ impl crate::directory::Entry {
             library: book.library.clone(),
             key: book.key.clone(),
             revision: Some(book.revision.clone()),
+            pins: None,
         })
+    }
+}
+
+impl crate::RecoveryKey {
+    // Shared by online SDK opens and offline account export recovery.
+    pub fn directory(
+        &self,
+        head: &str,
+        read: impl Fn(&str) -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<Vec<crate::directory::Entry>> {
+        let pin = self.revision.as_deref().ok_or_else(invalid)?;
+        let decode = |at: &str| {
+            let bytes = read(at)?.ok_or_else(invalid)?;
+            self.checked_directory(&bytes, at).map_err(io::Error::other)
+        };
+        if self.pinned() && head != pin {
+            decode(pin)?;
+        }
+        decode(head)
     }
 }
 
@@ -757,7 +777,7 @@ impl Library {
         cache: &std::path::Path,
     ) -> io::Result<Self> {
         let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
-        if key.version != 2 {
+        if key.version == 1 {
             return Err(invalid());
         }
         let root = Notebook::load(relay, api, &journal_dir(cache, &key.library)?, &key).await?;
@@ -765,11 +785,11 @@ impl Library {
             .history()
             .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
-        let bytes = root.read(&head, "directory")?.ok_or_else(invalid)?;
+        let entries = key.directory(&head, |at| root.read(at, "directory"))?;
         Ok(Self {
-            entries: crate::directory::decode(&bytes, &key.library).map_err(io::Error::other)?,
+            entries,
             cache: cache.into(),
-            relay: key.relay,
+            key,
             api: api.into(),
         })
     }
@@ -788,19 +808,21 @@ impl Library {
             .find(|e| e.document == document)
             .ok_or_else(invalid)?;
         let book = entry.book.as_ref().ok_or_else(invalid)?;
-        let key = entry.notebook(&self.relay)?;
+        let key = entry.notebook(&self.key.relay)?;
         let child = Notebook::load(
-            &self.relay,
+            &self.key.relay,
             &self.api,
             &journal_dir(&self.cache, &book.library)?,
             &key,
         )
         .await?;
-        if entry.indexed.as_ref().is_some_and(|id| {
-            !child
-                .history()
-                .live_range(&book.library, &book.revision, id)
-        }) {
+        if !child.history().covers_key(&self.key)
+            || entry.indexed.as_ref().is_some_and(|id| {
+                !child
+                    .history()
+                    .live_range(&book.library, &book.revision, id)
+            })
+        {
             return Err(invalid());
         }
         Ok(child)
@@ -825,6 +847,9 @@ impl Notebook {
         let key = crate::parse_recovery_key(key_file, relay).map_err(|_| invalid())?;
         if key.version == 1 {
             return Self::upload_initial(key, api_key, directory, None).await;
+        }
+        if key.pinned() {
+            return Err(invalid());
         }
         // The first directory holds all the notebook keys. Open the sealed
         // revision offline so a partial upload never appears in My files.

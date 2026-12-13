@@ -79,7 +79,7 @@ If tablet access expires, open **My files → Manage keys → Reconnect tablet**
 
 ## Update or back up Weft
 
-The `cloud-data` volume holds the relay database. Back up the server and keep your library keys separately. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
+The `cloud-data` volume holds the relay database. Before each backup, sync your devices and choose **Manage keys → Save recovery key**. Store the matching key separately. When you open a notebook after a restore, Weft checks for the saves recorded in that key. It can’t tell you whether later edits are missing. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 
 ## Separate accounts with Clerk
 

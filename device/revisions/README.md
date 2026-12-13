@@ -217,6 +217,10 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
+While online, call `await library.verifiedKeyFile()` to save a new recovery file before exporting your data. Weft reads each notebook in turn and records its confirmed branch heads, including unmerged drafts. Resolve pending edits first. If a restored server or account export is missing a recorded save, opening that notebook fails. Later edits can still be missing, so keep the file that goes with each backup.
+
+The synchronous `library.keyFile` getter skips this check. It preserves a version 3 file you opened, or returns a version 2 directory key. Version 3 files can be up to 4 MiB. Older clients require an upgrade to read them. Tablet profiles use their own enrollment checks.
+
 If you register the same notebook in two libraries and change keys in one, open the notebook there and pass its new `keyFile` to `otherLibrary.add([keyFile])`. This updates the key and keeps the notebook in its folder. If the key changes again during the update, repeat with the latest file.
 
 Each item in `library.list(true)` includes a `listingRevision`. To move one, call `await library.updateItem(item.document, item.listingRevision, { parent: folderId })`. Include `name` or `pinned` to change them in the same save.

@@ -10,7 +10,7 @@ use std::{
 };
 use weft_revisions::{
     catalogue::{uuid, valid_asset_filename},
-    directory, parse_recovery_key, Journal, Vault,
+    parse_recovery_key, Journal, Vault,
 };
 
 fn invalid() -> io::Error {
@@ -170,14 +170,15 @@ pub fn recover(relay: &str, key: &[u8], cache: &Path, path: &str) -> io::Result<
             .history()
             .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
-        let data = root.read(&head, "directory")?.ok_or_else(invalid)?;
+        let entries = key.directory(&head, |at| root.read(at, "directory"))?;
         drop(root);
-        for entry in directory::decode(&data, &key.library).map_err(io::Error::other)? {
+        for entry in entries {
             if let Some(b) = entry.book {
                 let log = open(&b.library, &b.key, Some(&b.revision))?;
-                if entry
-                    .indexed
-                    .is_some_and(|id| !log.history().live_range(&b.library, &b.revision, &id))
+                if !log.history().covers_key(&key)
+                    || entry
+                        .indexed
+                        .is_some_and(|id| !log.history().live_range(&b.library, &b.revision, &id))
                 {
                     return Err(invalid());
                 }

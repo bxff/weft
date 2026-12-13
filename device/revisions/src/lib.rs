@@ -209,6 +209,9 @@ fn identifier(value: &str, length: usize) -> bool {
     value.len() == length && value.bytes().all(hex)
 }
 
+pub const RECOVERY_LIMIT: usize = 4 * 1024 * 1024;
+type Pins = Vec<(String, Vec<String>)>;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen(getter_with_clone))]
@@ -222,6 +225,48 @@ pub struct RecoveryKey {
     // Require the field even when the first tablet has yet to sync.
     #[serde(deserialize_with = "Option::deserialize")]
     pub revision: Option<String>,
+    #[serde(default, deserialize_with = "present_pins")]
+    pins: Option<Pins>,
+}
+
+// Sorted pairs avoid duplicate JSON object keys and keep lookups logarithmic.
+fn present_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Pins>, D::Error> {
+    Pins::deserialize(d).map(Some)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl RecoveryKey {
+    pub fn pinned(&self) -> bool {
+        self.pins.is_some()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn read_directory(&self, bytes: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
+        serde_json::to_vec(&self.checked_directory(bytes, at)?).map_err(|_| INVALID)
+    }
+}
+
+impl RecoveryKey {
+    // Check the complete set at the saved revision. Later additions need no pin.
+    pub fn checked_directory(
+        &self,
+        bytes: &[u8],
+        at: &str,
+    ) -> Result<Vec<directory::Entry>, &'static str> {
+        let entries = directory::decode(bytes, &self.library)?;
+        if let Some(pins) = &self.pins {
+            let scopes: std::collections::HashSet<_> = entries
+                .iter()
+                .filter_map(|e| Some(&e.book.as_ref()?.library))
+                .collect();
+            if self.revision.as_deref() == Some(at) && pins.len() != scopes.len()
+                || pins.iter().any(|(id, _)| !scopes.contains(id))
+            {
+                return Err(INVALID);
+            }
+        }
+        Ok(entries)
+    }
 }
 
 fn present_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -234,14 +279,27 @@ fn present_document<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D:
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'static str> {
-    if file.len() > 4096 || file.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+    if file.len() > RECOVERY_LIMIT || file.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{')
+    {
         return Err(INVALID);
     }
     let key: RecoveryKey = serde_json::from_slice(file).map_err(|_| INVALID)?;
     let pin = key.revision.as_deref();
-    let valid = match key.version {
-        1 => !key.document.is_empty(),
-        2 => key.document.is_empty() && pin.is_some(),
+    let valid = match (key.version, &key.pins) {
+        (1, None) => file.len() <= 4096 && !key.document.is_empty(),
+        (2, None) => file.len() <= 4096 && key.document.is_empty() && pin.is_some(),
+        (3, Some(pins)) => {
+            key.document.is_empty()
+                && pin.is_some()
+                && pins.windows(2).all(|w| w[0].0 < w[1].0)
+                && pins.iter().all(|(id, tips)| {
+                    id != &key.library
+                        && identifier(id, 32)
+                        && !tips.is_empty()
+                        && tips.iter().all(|t| identifier(t, 64))
+                        && tips.windows(2).all(|w| w[0] < w[1])
+                })
+        }
         _ => false,
     };
     if !valid
