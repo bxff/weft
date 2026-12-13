@@ -26,7 +26,8 @@
     let profile = $state('')
     let terms = $state<HTMLDialogElement>()
     let accepted = false
-    let requested: 'create' | 'pair' = 'create'
+    type Request = 'create' | 'pair' | { reconnect: File }
+    let requested: Request = 'create'
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let paused = $state(false)
@@ -255,18 +256,20 @@
         }
     }
 
-    type Action = 'keys' | 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | File | Item | number
+    type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | File | Item | number
         | { original: Item }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
         if (!access.current() || busy) return
-        if ((action === 'pair' || action === 'create') && !accepted &&
+        const reconnect = typeof action === 'object' && 'reconnect' in action
+        if ((action === 'pair' || action === 'create' || reconnect) && !accepted &&
             ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
             requested = action
             terms?.showModal()
             return
         }
+        requested = 'create'
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
@@ -304,6 +307,12 @@
                 }
             } else if (action === 'keys') {
                 managing = true
+            } else if (reconnect) {
+                const file = action.reconnect
+                if (!library || file.size > 8192) throw Error()
+                if (await library.refresh()) list()
+                const updated = await library.reconnectTablet(await file.text(), pair)
+                if (current()) profile = JSON.stringify(updated)
             } else if (action === 'pair') {
                 if (library) {
                     if (await library.refresh()) list()
@@ -404,6 +413,7 @@
                 : action === 'create' && (cause as { capacity?: boolean })?.capacity ? 'This Weft server is at capacity. Try again later.'
                 : action === 'create' && (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage to create a library.'
                 : action === 'create' ? 'Couldn’t create a library.'
+                : reconnect ? 'Couldn’t reconnect. Choose this tablet’s original profile and check your connection.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
                 : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
                     ? 'This item changed. Reopen the menu to try again.'
@@ -499,12 +509,18 @@
             <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
         </div>
         <LibraryKeys {library} {download} current={access.current}
+            reconnect={async file => {
+                managing = false
+                await tick()
+                await run({ reconnect: file })
+            }}
             changed={next => { library = next; list() }}
             done={() => { managing = false; list(); schedule(0) }} />
     </section>
 {:else if !canvas}
     <section class="wf-library text-sm">
-        <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title">
+        <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
+            onclose={() => { requested = 'create'; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
             <p class="my-4">
                 <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a> ·
@@ -512,9 +528,9 @@
             </p>
             <form onsubmit={event => {
                 event.preventDefault()
-                terms?.close()
                 accepted = true
                 void run(requested)
+                terms?.close()
             }}>
                 <label><input type="checkbox" required /> I agree to the Hosted Terms.</label>
                 <div class="wf-dialog-actions">

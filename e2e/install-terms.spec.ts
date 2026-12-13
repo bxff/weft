@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
 
@@ -25,6 +26,30 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await button('Add tablet').click()
         await expect(button('Save tablet profile')).toBeVisible()
         await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/install')
+        async function downloadProfile() {
+            const download = page.waitForEvent('download')
+            await button('Save tablet profile').click()
+            return JSON.parse(await readFile(await (await download).path(), 'utf8'))
+        }
+        const original = await downloadProfile()
+        await button('Done').click()
+        let issued = 0
+        page.on('request', request => { if (request.url().endsWith('/api/pair/encrypted')) issued++ })
+        const reconnect = async (profile: unknown) => {
+            await button('Manage keys').click()
+            await page.getByLabel('Reconnect tablet').setInputFiles({
+                name: 'tablet.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(profile)),
+            })
+        }
+        await reconnect({ ...original, sync: { ...original.sync, relay: 'https://elsewhere.example' } })
+        await expect(page.getByRole('alert')).toContainText('Couldn’t reconnect')
+        expect(issued).toBe(0)
+        await reconnect(original)
+        const updated = await downloadProfile()
+        expect(updated.directory).toEqual(original.directory)
+        expect(updated.sync.replica).toBe(original.sync.replica)
+        expect(updated.sync.token).not.toBe(original.sync.token)
+        expect(issued).toBe(1)
     } finally {
         await relay.stopAndWait()
     }

@@ -335,6 +335,13 @@ export class Library {
 
     get hasChangedKey() { return this.#current.key.key.includes('.') }
 
+    // Validate locally before issuing a credential. A different writer
+    // cannot reopen this tablet's journal or deliver its offline edits.
+    async reconnectTablet(file: string, pair: Token) {
+        const { directory, sync } = this.renewTablet(file)
+        return { directory, sync: tabletConnection(sync.relay, await pair(), sync.replica) }
+    }
+
     // Keep this tablet's original writer and enrollment point across key changes.
     renewTablet(file: string) {
         const { root, key: { library, key, relay }, tip } = this.#current
@@ -345,7 +352,7 @@ export class Library {
         const directory = prior?.directory, sync = prior?.sync
         if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(directory).length !== 3 ||
             Object.keys(sync).length !== 3 || directory.library !== library || sync.relay !== relay ||
-            typeof directory.key !== 'string' || !key.startsWith(directory.key + '.') ||
+            typeof directory.key !== 'string' || directory.key !== key && !key.startsWith(directory.key + '.') ||
             typeof directory.from !== 'string' || root.directoryHead(directory.from) !== tip ||
             typeof sync.replica !== 'string' || sync.replica === library || !/^[0-9a-f]{32}$/.test(sync.replica))
             throw invalid

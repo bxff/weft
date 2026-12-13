@@ -1,12 +1,13 @@
 <script lang="ts">
     import type { Library } from '../../../../../device/revisions/client'
 
-    let { library, download, current, changed, done }: {
+    let { library, download, current, changed, done, reconnect }: {
         library: Library
         download: (name: string, data: string) => void
         current: () => boolean
         changed: (library: Library) => void
         done: () => void
+        reconnect: (file: File) => void
     } = $props()
 
     let change = $state.raw<Awaited<ReturnType<Library['prepareRotation']>>>()
@@ -82,11 +83,7 @@
         {:else}
             <p>Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
         {/if}
-        {#if library.hasChangedKey}
-            <p class="mt-3">To reconnect a tablet, update its original <code>tablet.json</code> and install it over USB.</p>
-        {:else}
-            <p class="mt-3">You’ll need the original <code>tablet.json</code> for each tablet you want to reconnect.</p>
-        {/if}
+        <p class="mt-3">If tablet access expired, choose <strong>Reconnect tablet</strong> and select its original <code>tablet.json</code>. Install the new profile on that same tablet.</p>
     {/if}
     <div class="mt-5 flex flex-wrap items-center gap-5">
         {#if busy}
@@ -107,6 +104,13 @@
             {#if !rotated && navigator.locks}
                 <button class="wf-link" onclick={prepare}>Change recovery key</button>
             {/if}
+            <label class="wf-link cursor-pointer focus-within:underline">
+                Reconnect tablet
+                <input type="file" class="sr-only" accept=".json" onchange={e => {
+                    const file = e.currentTarget.files?.[0]
+                    if (file) reconnect(file)
+                }} />
+            </label>
             {#if library.hasChangedKey}
                 <button class="wf-link" onclick={() => picker.click()}>Update tablet profile</button>
             {/if}
