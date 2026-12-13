@@ -515,10 +515,13 @@ impl Directory {
             if !pending.stock {
                 use std::sync::atomic::Ordering::Acquire;
                 let clients = registry.lock().unwrap();
-                let signal = clients.get(doc).filter(|(scope, _)| *scope == pending.library);
+                let signal = clients
+                    .get(doc)
+                    .filter(|(scope, _)| *scope == pending.library);
                 if signal.is_none_or(|(_, s)| !s.recording.load(Acquire)) {
                     skipped += 1;
-                    oversized += usize::from(signal.is_some_and(|(_, s)| s.oversized.load(Acquire)));
+                    oversized +=
+                        usize::from(signal.is_some_and(|(_, s)| s.oversized.load(Acquire)));
                 }
             }
             // Waiting for a directory write or a photo doesn't make the

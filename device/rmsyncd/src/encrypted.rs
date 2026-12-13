@@ -993,7 +993,9 @@ fn start(
                 };
                 let result = step.await;
                 signal.oversized.store(
-                    result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
                     std::sync::atomic::Ordering::Release,
                 );
                 signal.recording.store(
