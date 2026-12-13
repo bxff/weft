@@ -68,7 +68,9 @@ impl Directory {
                 continue;
             }
             let files = local.get(doc);
-            if files.is_some_and(|f| f.blocked) {
+            if files.is_some_and(|f| {
+                f.blocked || !f.siblings.is_empty() && (entry.book.is_none() || !f.metadata)
+            }) {
                 continue;
             }
             let action = if let Some(key) = &entry.book {
@@ -127,17 +129,93 @@ impl OpenBook {
             stamps: std::mem::take(&mut self.stock),
             indexed: Some(self.indexed.clone()),
         };
-        let result = if book.join(copy, &self.key.revision).await? {
-            book.update(copy)
-                .await
-                .map(|installed| installed || files.is_none_or(|f| !f.metadata))
-        } else if files.is_some() {
-            Err(io::Error::other("Stock notebook is incomplete"))
-        } else {
-            Ok(false)
-        };
+        let result = async {
+            if !book.join(copy, &self.key.revision).await? {
+                return if files.is_some() {
+                    Err(io::Error::other("Stock notebook is incomplete"))
+                } else {
+                    Ok(false)
+                };
+            }
+            if let Some(f) = files.filter(|f| !f.siblings.is_empty()) {
+                return book.siblings(copy, &f.siblings).await;
+            }
+            Ok(book.update(copy).await? || files.is_none_or(|f| !f.metadata))
+        }
+        .await;
         self.stock = book.stamps;
         result
+    }
+}
+
+impl Notebook {
+    async fn siblings(&mut self, copy: Local<'_>, files: &Files) -> io::Result<bool> {
+        // Save the primary first. Keep both files in place while the network
+        // task publishes their independent observations and merges them.
+        let changed = self
+            .update(Local {
+                deliver: false,
+                ..copy
+            })
+            .await?;
+        let root = &copy.state.store.xochitl_dir;
+        let writer = copy.writer.ok_or_else(invalid)?;
+        let pending = || io::Error::new(io::ErrorKind::WouldBlock, "Waiting for stock pages");
+        let ready = tokio::task::block_in_place(|| {
+            if !files.keys().all(|k| self.stamps.contains_key(k)) {
+                return Err(invalid());
+            }
+            let mut log = self.journal.lock().unwrap();
+            let start = log.ids().len();
+            let result = log.capture_siblings(
+                writer,
+                files.keys().map(String::as_str),
+                |key| {
+                    let (path, stamp) = &files[key];
+                    read_stamped(path, stamp)
+                },
+                || {
+                    copy.verify()?;
+                    if inventory(root, &self.document)? != self.stamps {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                },
+            );
+            if log.ids().len() != start {
+                copy.wake.notify_one();
+            }
+            result
+        })?;
+        let live = ready.ok_or_else(pending)?;
+        if !copy.deliver {
+            return Ok(changed);
+        }
+        self.deliver(copy, Some(&live)).await?;
+        tokio::task::block_in_place(|| {
+            let log = self.journal.lock().unwrap();
+            if log.history().head(&self.library).as_ref() != Some(&live) {
+                return Err(pending());
+            }
+            let dir = crate::native_capture::directory(&root.join(&self.document))?;
+            // Check the entire set against the same catalogue before cleanup.
+            for (key, (path, _)) in files {
+                if !log.verify_entry(&live, key, &discover::read(&path.with_extension(""))?)? {
+                    return Err(pending());
+                }
+            }
+            for (path, stamp) in files.values() {
+                let name = path.file_name().ok_or_else(invalid)?;
+                let current = regular_file(&dir, name, MAX_PAGE_BYTES)?;
+                if FileStamp::from_metadata(&current.metadata()?).as_ref() != Some(stamp) {
+                    return Err(invalid());
+                }
+                copy.verify()?;
+                crate::native_capture::remove_at(&dir, name, 0)?;
+            }
+            dir.sync_all()?;
+            Ok(true)
+        })
     }
 }
 
@@ -145,6 +223,7 @@ impl OpenBook {
 struct Native {
     metadata: bool,
     blocked: bool,
+    siblings: Files,
 }
 
 fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
@@ -162,26 +241,34 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
         if name == doc {
             // An unreadable subtree holds this generation just like a
             // sidecar. Finish the other books before returning the error.
-            files.blocked |= has_remote(entry, true).unwrap_or(true);
+            files.blocked |= scan_remote(entry, Some(&mut files.siblings)).is_err();
         }
     }
     Ok(local)
 }
 
-fn has_remote(dir: fs::DirEntry, pages: bool) -> io::Result<bool> {
+fn scan_remote(dir: fs::DirEntry, mut pages: Option<&mut Files>) -> io::Result<()> {
     if !dir.file_type()?.is_dir() {
         return Err(invalid());
     }
     for file in fs::read_dir(dir.path())? {
         let file = file?;
-        let name = file.file_name();
-        if name.as_encoded_bytes().ends_with(b".remote")
-            || pages && name.to_str().is_some_and(uuid) && has_remote(file, false)?
-        {
-            return Ok(true);
+        let name = file.file_name().into_string().map_err(|_| invalid())?;
+        if name.ends_with(".remote") {
+            let page = name
+                .strip_suffix(".rm.remote")
+                .filter(|id| uuid(id))
+                .ok_or_else(invalid)?;
+            add(
+                pages.as_deref_mut().ok_or_else(invalid)?,
+                format!("{page}/ink"),
+                file.path(),
+            )?;
+        } else if pages.is_some() && uuid(&name) {
+            scan_remote(file, None)?;
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

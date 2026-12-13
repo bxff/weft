@@ -227,25 +227,35 @@ impl Notebook {
             local.wake.notify_one();
         }
         drop(slot);
+        Ok(self.deliver(local, None).await? || installed)
+    }
+
+    pub(super) async fn deliver(
+        &self,
+        local: Local<'_>,
+        expected: Option<&str>,
+    ) -> io::Result<bool> {
         if let Some(branch) = local.writer.filter(|_| local.deliver) {
             let next = {
                 let log = self.journal.lock().unwrap();
                 let next = log.delivery(branch, false)?;
                 if local.stock.is_some()
-                    && next
-                        .as_ref()
-                        .is_some_and(|d| !log.history().is_confirmed(&d.source))
+                    && next.as_ref().is_some_and(|d| {
+                        !log.history().is_confirmed(&d.source)
+                            || expected.is_some_and(|id| id != d.source)
+                    })
                 {
                     return Err(io::Error::other("Waiting for a confirmed page"));
                 }
                 next
             };
             if let Some(delivery) = next {
-                installed |= self.install(local, delivery, false).await?;
+                let installed = self.install(local, delivery, false).await?;
                 local.wake.notify_one();
+                return Ok(installed);
             }
         }
-        Ok(installed)
+        Ok(false)
     }
 
     async fn install(

@@ -125,7 +125,7 @@ impl Connection {
 pub struct Relay {
     feed: Feed,
     pub writer: String,
-    stock: Option<String>,
+    stock: Option<[String; 2]>,
     pub from: Option<String>,
     sent: usize,
     initial: bool,
@@ -463,7 +463,8 @@ impl Relay {
     /// reMarkable Cloud copy. Keep the existing editor ID on upgrade.
     pub fn select_book(&mut self) {
         if self.stock.is_none() {
-            self.stock = Some(Self::book_writer(&self.writer, &self.feed.live, true));
+            let stock = Self::book_writer(&self.writer, &self.feed.live, true);
+            self.stock = Some([stock.clone(), Self::sibling_writer(&stock)]);
             self.writer = Self::book_writer(&self.writer, &self.feed.live, false);
         }
     }
@@ -473,9 +474,15 @@ impl Relay {
         Vault::id(format!("{domain}/1/{replica}/{library}").as_bytes())[..32].into()
     }
 
+    // A stock conflict has two independent inputs, even when both arrive
+    // in a single batch. Reuse this branch for later conflicts in this book.
+    pub fn sibling_writer(stock: &str) -> String {
+        Vault::id(format!("sibling/1/{stock}").as_bytes())[..32].into()
+    }
+
     fn writers(&self) -> Vec<&str> {
         std::iter::once(self.writer.as_str())
-            .chain(self.stock.as_deref())
+            .chain(self.stock.iter().flatten().map(String::as_str))
             .collect()
     }
 
@@ -484,8 +491,9 @@ impl Relay {
         if !h.accepts_writer(&self.writer, false)
             || self
                 .stock
-                .as_ref()
-                .is_some_and(|s| !h.accepts_writer(s, true))
+                .iter()
+                .flatten()
+                .any(|s| !h.accepts_writer(s, true))
         {
             return Err(invalid());
         }
@@ -630,8 +638,8 @@ impl Relay {
     /// Return edits that need another input before retrying the merge.
     pub async fn exchange(&mut self, disk: &Mutex<Journal>) -> io::Result<Vec<String>> {
         self.pull(disk).await?;
-        // Capture can continue during the upload. Freeze both inputs at
-        // the same journal boundary and confirm both before advancing sent.
+        // Capture can continue during the upload. Freeze the inputs at
+        // one journal boundary and confirm all before advancing sent.
         let writers = self.writers();
         let (end, sources) = {
             let log = disk.lock().unwrap();

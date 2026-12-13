@@ -84,6 +84,69 @@ impl Journal {
                 .is_some_and(|b| crate::ink::framed(&b)))
     }
 
+    /// Keep the page left by stock sync as an independent observation.
+    /// The ordinary mirror still describes the actual files on disk.
+    /// Return the verified live revision once both observations have merged.
+    #[cfg(feature = "relay")]
+    pub fn capture_siblings<'a>(
+        &mut self,
+        stock: &str,
+        keys: impl Iterator<Item = &'a str> + Clone,
+        read: impl Fn(&str) -> io::Result<Vec<u8>>,
+        verify: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Option<String>> {
+        let stale = || io::Error::other(STALE);
+        let writer = crate::relay::Relay::sibling_writer(stock);
+        let h = &self.history;
+        let live = h.head(&h.live).ok_or_else(stale)?;
+        let primary = h.head(stock).ok_or_else(stale)?;
+        let previous = h.head(&writer);
+        if !h.accepts_writer(stock, true) || !h.accepts_writer(&writer, true) {
+            return Err(stale());
+        }
+        for id in std::iter::once(&primary).chain(&previous) {
+            if !h.is_confirmed(id) || h.needs_merge(id).map_err(io::Error::other)? {
+                return Ok(None);
+            }
+        }
+        if !h.is_confirmed(&live) {
+            return Ok(None);
+        }
+        let content = |id| self.read(id, "content")?.ok_or_else(stale);
+        let current = content(&primary)?;
+        let pages = crate::catalogue::document_pages(&current).map_err(io::Error::other)?;
+        if h.background(&primary) != h.background(&live)
+            || keys
+                .clone()
+                .any(|key| !native_ink(key) || !pages.iter().any(|p| p == page(key)))
+        {
+            return Err(stale());
+        }
+        crate::catalogue::same_background(&current, &content(&live)?, keys.clone().map(page))
+            .map_err(io::Error::other)?;
+        // A restart can leave just a subset of the already merged pages.
+        // Compare before adopting, or replay would upload them again.
+        let mut saved = true;
+        for key in keys.clone() {
+            let bytes = read(key)?;
+            if !self.independent_page(&live, key, &bytes)? {
+                return Err(stale());
+            }
+            saved &= self.verify_entry(previous.as_deref().unwrap_or(&live), key, &bytes)?;
+        }
+        if saved {
+            verify()?;
+            return Ok(Some(live));
+        }
+        self.fork_mirror(&writer, Some(&live))?;
+        if let Some(d) = self.delivery(&writer, false)? {
+            self.append(&Vault::id(&d.sealed), &d.sealed)?;
+        }
+        let inputs = keys.map(|key| Ok((key.to_owned(), read(key)?)));
+        self.capture(&writer, inputs, verify)?;
+        Ok(None)
+    }
+
     /// Two offline tablets can register the same book under different
     /// keys. Preserve the first independent ink and replay later saves.
     /// Check an interrupted import save by save before resuming it.
@@ -453,4 +516,73 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
     draw(&mut b, &writer, 7);
     draw(&mut a, &old, 9);
     assert!(b.enroll_from(&writer, &first, &a, &old).is_err());
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_stock_sibling_waits_for_its_own_merge_across_restart() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut log = open()?;
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let page = "00000000-1111-2222-3333-444444444444";
+    let key = format!("{page}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#);
+    let frame = |value| {
+        let mut bytes =
+            b"reMarkable .lines file, version=6          \x01\0\0\0\0\x01\x01\x01".to_vec();
+        bytes.push(value);
+        bytes
+    };
+    log.capture(
+        &live,
+        [
+            Ok(("content".into(), content.into_bytes())),
+            Ok((key.clone(), frame(1))),
+        ],
+        || Ok(()),
+    )?;
+    log.fork_mirror(&stock, None)?;
+    let capture = |log: &mut Journal| {
+        log.capture_siblings(
+            &stock,
+            std::iter::once(key.as_str()),
+            |_| Ok(frame(2)),
+            || Ok(()),
+        )
+    };
+    let confirm = |log: &mut Journal| -> io::Result<()> {
+        for id in log.ids().cloned().collect::<Vec<_>>() {
+            if !log.history.is_confirmed(&id) {
+                log.received_locally(&id)?;
+            }
+        }
+        log.save_frontier()
+    };
+    assert!(capture(&mut log)?.is_none());
+    assert_eq!(log.ids().len(), 2);
+    confirm(&mut log)?;
+    assert!(capture(&mut log)?.is_none());
+    let incoming = log
+        .history
+        .head(&crate::relay::Relay::sibling_writer(&stock))
+        .unwrap();
+    confirm(&mut log)?;
+    drop(log);
+    let mut log = open()?;
+    assert!(capture(&mut log)?.is_none());
+    let parent = log.history.head(&live).unwrap();
+    let mut changes = Changes::new();
+    changes.resolve(key.clone(), frame(1), frame(3)).unwrap();
+    let merge = log
+        .history
+        .prepare(live, parent, Action::Merge, incoming.clone(), changes)
+        .unwrap();
+    log.append(&Vault::id(&merge), &merge)?;
+    assert!(capture(&mut log)?.is_none());
+    confirm(&mut log)?;
+    assert_eq!(capture(&mut log)?, Some(Vault::id(&merge)));
+    assert_eq!(log.ids().len(), 5);
+    assert_eq!(log.read(&incoming, &key)?, Some(frame(2)));
+    Ok(())
 }
