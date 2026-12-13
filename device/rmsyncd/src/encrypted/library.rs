@@ -575,7 +575,7 @@ impl Directory {
             return Ok(Some(open));
         }
 
-        let installed = self.folder(entry, state, &|| true, true)?;
+        let installed = self.folder(entry, state, &|| true, true, None)?;
         if installed {
             self.opened.remove(doc);
         }

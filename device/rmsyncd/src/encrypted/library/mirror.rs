@@ -182,7 +182,10 @@ impl Directory {
                 }
             }
             if files.is_some_and(|f| {
-                f.blocked || !f.siblings.is_empty() && (entry.book.is_none() || !f.metadata)
+                f.blocked
+                    || !f.siblings.is_empty()
+                        && (!f.metadata
+                            || entry.book.is_none() && f.siblings.keys().any(|k| k != "metadata"))
             }) {
                 continue;
             }
@@ -210,7 +213,13 @@ impl Directory {
                 if !baseline && files.is_none_or(|f| !f.metadata) {
                     continue;
                 }
-                self.folder(entry, state, current, baseline)
+                self.folder(
+                    entry,
+                    state,
+                    current,
+                    baseline,
+                    files.and_then(|f| f.siblings.get("metadata")),
+                )
             };
             local.remove(doc);
             match action {
@@ -339,15 +348,7 @@ impl Notebook {
                 }
             }
             for (path, stamp) in files.values() {
-                let dir = crate::native_capture::directory(path.parent().ok_or_else(invalid)?)?;
-                let name = path.file_name().ok_or_else(invalid)?;
-                let current = regular_file(&dir, name, MAX_PAGE_BYTES)?;
-                if FileStamp::from_metadata(&current.metadata()?).as_ref() != Some(stamp) {
-                    return Err(invalid());
-                }
-                copy.verify()?;
-                crate::native_capture::remove_at(&dir, name, 0)?;
-                dir.sync_all()?;
+                super::folders::remove_sibling(path, stamp, || copy.verify())?;
             }
             Ok(true)
         })
@@ -554,6 +555,11 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     fs::write(&file, moved.to_string())?;
     assert!(pass(true, true).await?);
     let original = fs::read(&file)?;
+    let sibling = live.path().join(format!("{doc}.metadata.remote"));
+    fs::write(&sibling, &original)?;
+    assert!(pass(true, true).await?);
+    assert!(!sibling.exists());
+    assert_eq!(fs::read(&file)?, original);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&original)?["parent"],
         ""

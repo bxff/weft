@@ -19,6 +19,8 @@ struct Seen {
     parent_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offered: Option<String>,
     pending: Option<(Until, Listing)>,
 }
 
@@ -48,9 +50,13 @@ impl Enrollment {
     pub(super) fn settle(&mut self, journal: &Journal) {
         for mark in self.folders.values_mut().flatten().flatten() {
             if let Some((Until::Confirmed(id), base)) = &mark.pending {
+                let offered = mark.offered.take();
                 if journal.history().is_confirmed(id) {
                     if mark.base.parent != base.parent || mark.parent_at.is_none() {
                         mark.parent_at = Some(id.clone());
+                    }
+                    if let Some(id) = offered {
+                        mark.replaced = Some(id);
                     }
                     mark.base.clone_from(base);
                     mark.hidden = false;
@@ -65,7 +71,7 @@ impl Enrollment {
 pub(super) struct Moves {
     parents: BTreeMap<String, String>,
     edits: BTreeMap<String, String>,
-    offers: Vec<(String, usize, Listing)>,
+    offers: Vec<(String, usize, Listing, Option<String>)>,
 }
 
 impl Moves {
@@ -73,7 +79,7 @@ impl Moves {
         let value = serde_json::from_str(&entry.metadata)?;
         let base = Listing::read(&value).ok_or_else(invalid)?;
         self.offers
-            .push((entry.document.clone(), stock as usize, base));
+            .push((entry.document.clone(), stock as usize, base, None));
         Ok(())
     }
 
@@ -92,15 +98,17 @@ impl Moves {
 
     pub(super) fn stage(&mut self, local: &mut Enrollment, id: &str) -> bool {
         let changed = !self.offers.is_empty();
-        for (doc, slot, ack) in self.offers.drain(..) {
+        for (doc, slot, ack, offered) in self.offers.drain(..) {
             let mark = local.folders.entry(doc).or_default()[slot].get_or_insert_with(|| Seen {
                 hidden: false,
                 base: ack.clone(),
                 parent_at: None,
                 replaced: None,
+                offered: None,
                 pending: None,
             });
             mark.pending = Some((Until::Confirmed(id.into()), ack));
+            mark.offered = offered;
         }
         changed
     }
@@ -147,6 +155,7 @@ impl Directory {
             base,
             parent_at,
             replaced,
+            offered: _,
             pending:
                 Some((
                     Until::Replaced {
@@ -176,6 +185,7 @@ impl Directory {
                 } else {
                     parent_at
                 },
+                offered: None,
                 replaced: if installed {
                     captured.or(replaced)
                 } else {
@@ -233,6 +243,7 @@ impl Directory {
         state: &AppState,
         current: &(dyn Fn() -> bool + Sync),
         deliver: bool,
+        sibling: Option<&(PathBuf, FileStamp)>,
     ) -> io::Result<bool> {
         let doc = &entry.document;
         let store = &state.store;
@@ -258,6 +269,7 @@ impl Directory {
         let mark = Seen {
             parent_at: head.clone(),
             replaced: known.and_then(|m| m.replaced.clone()),
+            offered: None,
             hidden: false,
             base: live.clone(),
             pending: None,
@@ -288,7 +300,7 @@ impl Directory {
         let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
         let local = Listing::read(&meta).ok_or_else(invalid)?;
         use crate::store::Ancestor;
-        let cyclic = match store.ancestor(doc, &local.parent) {
+        let mut cyclic = match store.ancestor(doc, &local.parent) {
             Some(Ancestor::Live) => false,
             Some(Ancestor::Cycle) => true,
             _ => return Err(invalid()),
@@ -296,36 +308,55 @@ impl Directory {
         if meta["type"] != "CollectionType" {
             return Err(invalid());
         }
-        if local != live {
+        // The first matching stock file may later return as a stale sibling.
+        let agreement = stock && known.is_none_or(|m| m.replaced.is_none() || m.base != local);
+        if local != live || sibling.is_some() || agreement {
+            let remote = sibling.map(|(p, s)| read_stamped(p, s)).transpose()?;
+            let verify = || {
+                validate()?;
+                if discover::read(&path)? != bytes
+                    || sibling.map(|(p, s)| read_stamped(p, s)).transpose()? != remote
+                {
+                    return Err(invalid());
+                }
+                Ok(())
+            };
             let writer = relay::Relay::book_writer(&self.relay.writer, &self.library, stock);
             let (branch, mut log) = self
                 .local_history("folder", &writer, doc, true)?
                 .ok_or_else(invalid)?;
-            log.capture(&branch, [Ok(("metadata".into(), bytes.clone()))], || {
-                validate()?;
-                if discover::read(&path)? != bytes {
+            let files = std::iter::once(Ok(("metadata".into(), bytes.clone()))).chain(
+                remote
+                    .iter()
+                    .map(|data| Ok(("remote/metadata".into(), data.clone()))),
+            );
+            log.capture(&branch, files, verify)?;
+            let incoming = if let Some(data) = &remote {
+                let v: serde_json::Value = serde_json::from_slice(data)?;
+                if v["type"] != "CollectionType" {
                     return Err(invalid());
                 }
-                Ok(())
-            })?;
+                let listing = Listing::read(&v).ok_or_else(invalid)?;
+                Some((listing, data))
+            } else {
+                None
+            };
             if self.moves.edits.contains_key(doc)
                 || !deliver
                 || known.is_some_and(|m| matches!(m.pending, Some((Until::Confirmed(_), _))))
             {
                 return Ok(installed);
             }
+            let old = |id: &str, data: &[u8]| {
+                log.saw(id, "metadata", data)
+                    || stock
+                        && (log.saw(id, "remote/metadata", data) || log.saw(id, "installed", data))
+            };
             let mut first;
             let base = match known {
-                // Only the prefix covered by a completed swap is superseded.
+                // Only the prefix covered by a completed agreement is superseded.
                 // An interrupted offer still needs to be retried.
-                Some(mark)
-                    if mark
-                        .replaced
-                        .as_ref()
-                        .is_some_and(|id| log.saw(id, "metadata", &bytes)) =>
-                {
-                    &local
-                }
+                Some(mark) if mark.replaced.as_ref().is_some_and(|id| old(id, &bytes)) => &local,
                 Some(mark)
                     if stock
                         && local.parent != mark.base.parent
@@ -352,13 +383,32 @@ impl Directory {
                 Some(mark) => &mark.base,
                 None => &local,
             };
-            let mut proposal = local.rebase(base, &live);
+            let mut primary = local.rebase(base, &live);
+            let mut proposal = primary.clone();
+            // The primary wins ties. Either file may return in the other role
+            // after a stock retry. Only suppress a superseded observation.
+            if let (Some((other, data)), Some(mark)) = (incoming, known) {
+                // Registration alone doesn't establish the sibling's prior state.
+                if !mark.hidden && mark.replaced.as_ref().is_some_and(|id| !old(id, data)) {
+                    let mut next = other.rebase(&mark.base, &proposal);
+                    if next.parent != proposal.parent {
+                        match store.ancestor(doc, &next.parent) {
+                            Some(Ancestor::Cycle) => cyclic = true,
+                            Some(Ancestor::Live) => cyclic = false,
+                            Some(Ancestor::Trash) => next.parent.clone_from(&proposal.parent),
+                            None => return Ok(installed),
+                        }
+                    }
+                    proposal = next;
+                }
+            }
             if proposal.parent != live.parent
-                && (cyclic || self.parent_moved(doc, &live.parent, known)?)
+                && (cyclic && !stock || self.parent_moved(doc, &live.parent, known)?)
             {
                 proposal.parent.clone_from(&live.parent);
             }
-            match self.reachable(doc, &proposal.parent, side)? {
+            let cycle = (cyclic && stock).then_some(store.xochitl_dir.as_path());
+            match self.reachable(doc, &proposal.parent, side, cycle)? {
                 Some(true) => (),
                 Some(false) => proposal.parent.clone_from(&live.parent),
                 None => return Ok(installed),
@@ -373,9 +423,29 @@ impl Directory {
                 self.moves.edits.insert(doc.clone(), value);
                 // Only fields this file contributed can become its
                 // acknowledged base. Other fields still need delivery.
+                let captured = if stock {
+                    log.history().head(&branch)
+                } else {
+                    None
+                };
+                if primary.parent != proposal.parent {
+                    primary.parent.clone_from(&live.parent);
+                }
                 self.moves
                     .offers
-                    .push((doc.clone(), side, proposal.rebase(&live, base)));
+                    .push((doc.clone(), side, primary.rebase(&live, base), captured));
+                return Ok(installed);
+            }
+            if local == live {
+                let mut mark = mark;
+                mark.replaced = log.history().head(&branch);
+                if let Some((p, stamp)) = sibling {
+                    self.remember(doc, side, mark)?;
+                    remove_sibling(p, stamp, verify)?;
+                    return Ok(true);
+                }
+                self.local.folders.entry(doc.clone()).or_default()[side] = Some(mark);
+                self.dirty = true;
                 return Ok(installed);
             }
             let value = live
@@ -383,6 +453,14 @@ impl Directory {
                 .ok_or_else(invalid)?;
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
+            if stock {
+                // The installed file carries native-only fields absent from the directory.
+                log.capture(
+                    &branch,
+                    [Ok(("installed".into(), value.as_bytes().to_vec()))],
+                    verify,
+                )?;
+            }
             let swap = store.stage_swap(&bytes, value.as_bytes())?;
             let mut prior = known.cloned().unwrap_or(Seen {
                 base: local,
@@ -397,14 +475,14 @@ impl Directory {
                 live.clone(),
             ));
             self.remember(doc, side, prior)?;
-            validate()?;
             #[cfg(target_os = "linux")]
             if let Some(lock) = &locks {
                 lock.verify()?;
             }
-            if !store.can_apply_parent(doc, &live.parent) || discover::read(&path)? != bytes {
+            if !store.can_apply_parent(doc, &live.parent) {
                 return Err(invalid());
             }
+            verify()?;
             store.exchange(&swap, path.file_name().ok_or_else(invalid)?)?;
             return self.finish_folder(store, doc, side);
         }
@@ -420,16 +498,37 @@ impl Directory {
 
     // Reversing two edges can take two directory writes. Defer the parent
     // until the child moves out, unless that move already lost on the relay.
-    fn reachable(&self, doc: &str, parent: &str, side: usize) -> io::Result<Option<bool>> {
+    fn reachable(
+        &self,
+        doc: &str,
+        parent: &str,
+        side: usize,
+        stock_cycle: Option<&Path>,
+    ) -> io::Result<Option<bool>> {
+        let agreement = |child: &str| self.local.folders.get(child).and_then(|s| s[side].as_ref());
         let mut node = parent;
-        let mut path = Vec::new();
+        let mut path: Vec<(&str, &str)> = Vec::new();
         while path.len() <= self.moves.parents.len() {
             if node.is_empty() {
-                return Ok(Some(true));
+                // A confirmed move out may still await projection to the primary.
+                if stock_cycle.is_some()
+                    && path.iter().any(|&(child, next)| {
+                        agreement(child).is_some_and(|v| v.base.parent != next)
+                    })
+                {
+                    return Ok(None);
+                }
+                return Ok(Some(stock_cycle.is_none()));
             }
             if node == doc {
+                let mut waiting = stock_cycle.is_none();
                 for (child, next) in path {
-                    let known = self.local.folders.get(child).and_then(|s| s[side].as_ref());
+                    waiting |= self.moves.edits.contains_key(child);
+                    if let Some(root) = stock_cycle {
+                        waiting |=
+                            !restore::absent(&root.join(format!("{child}.metadata.remote")))?;
+                    }
+                    let known = agreement(child);
                     if !self.moves.edits.contains_key(child)
                         && (known.is_none_or(|v| v.base.parent != next)
                             || self.parent_moved(child, next, known)?)
@@ -437,7 +536,7 @@ impl Directory {
                         return Ok(Some(false));
                     }
                 }
-                return Ok(None);
+                return Ok(if waiting { None } else { Some(false) });
             }
             let Some(next) = self.moves.parents.get(node) else {
                 return Ok(None);
@@ -500,4 +599,20 @@ impl Directory {
         }
         Ok(Some((branch, Journal::open(&slot, vault)?)))
     }
+}
+
+pub(super) fn remove_sibling(
+    path: &Path,
+    stamp: &FileStamp,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = crate::native_capture::directory(path.parent().ok_or_else(invalid)?)?;
+    let name = path.file_name().ok_or_else(invalid)?;
+    let current = regular_file(&dir, name, MAX_PAGE_BYTES)?;
+    if FileStamp::from_metadata(&current.metadata()?).as_ref() != Some(stamp) {
+        return Err(invalid());
+    }
+    verify()?;
+    crate::native_capture::remove_at(&dir, name, 0)?;
+    dir.sync_all()
 }
