@@ -841,13 +841,13 @@ fn update(base: &Value, after: &Value) -> Option<(u64, u64)> {
     let (old, time) = stamps(base)?;
     let (new, modified) = stamps(after)?;
     let changed = base["visibleName"] != after["visibleName"] || base["parent"] != after["parent"];
-    // Many native documents carry no version. Their authenticated parent
-    // identifies the edited revision. Do not invent a clock for them.
+    // A native rename or move can advance just lastModified. If a version
+    // is present, require one clock to advance and neither to go back.
     let versioned = base.get("version").is_some() || after.get("version").is_some();
     reading(after)?;
     if new < old
-        || (changed && versioned && new == old)
         || modified < time
+        || (changed && versioned && new == old && modified == time)
         || ["pinned", "new"]
             .iter()
             .any(|k| after.get(k).is_some_and(|v| !v.is_boolean()))
@@ -1065,6 +1065,17 @@ fn metadata_stamps_cannot_hide_other_changes() {
     assert!(!accepts(json!({"version":2,"deleted":true})));
     assert!(!accepts(json!({"version":2,"other":true})));
     assert!(!accepts(json!({"version":u64::MAX})));
+
+    // The desktop app advances lastModified but can leave version unchanged.
+    let old =
+        br#"{"type":"DocumentType","parent":"","visibleName":"A","version":2,"lastModified":"4"}"#;
+    let named =
+        br#"{"type":"DocumentType","parent":"","visibleName":"B","version":2,"lastModified":"5"}"#;
+    assert_eq!(
+        merge_metadata(old, named, old, 0).as_deref(),
+        Some(named.as_slice())
+    );
+    assert!(metadata_parent(named, old).is_none());
 }
 
 #[test]
