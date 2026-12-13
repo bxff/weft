@@ -2461,11 +2461,12 @@ export class Notebook {
 
     // Pin the live head a reader saw. A preview never follows the writer
     // when another tab saves a newer version.
-    async editorHistory(page: string) {
+    async editorHistory(page: string, held: readonly string[] = []) {
         const parent = this.head(this.library)
         if (!parent || !(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
         const writer = await this.checkEditor()
-        if (parent !== this.head(this.library) || this.editorUpdate() || writer && this.index.needs_merge(writer)) {
+        const pending = writer && this.index.needs_merge(writer)
+        if (parent !== this.head(this.library) || this.editorUpdate() || pending && !held.includes(writer)) {
             throw Error('Sync your changes before restoring this page')
         }
         const versions = this.index.page_saves(parent, page)
@@ -2475,7 +2476,10 @@ export class Notebook {
             versions.unshift(parent)
         }
         const sources = versions.map(id => this.index.restored_from(id))
-        return { parent, versions, sources, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+        // A separate writer can be behind on unrelated pages. Compare its
+        // own work to its merge base, never to today's live page.
+        const separate = held.filter(id => !this.index.same_page(this.mergeBase(id), id, page))
+        return { parent, versions, sources, separate, pending, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
     }
 
     async restorePage(page: string, parent: string, source: string) {

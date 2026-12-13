@@ -651,7 +651,7 @@
             } else if (action === 'back') {
                 await readPage()
             } else if (preview && typeof action === 'number') {
-                await readPage(index, preview, preview.versions[action])
+                await readPage(index, preview, preview.versions[action] ?? preview.separate[action - preview.versions.length])
             } else if (action === 'sync' || action === 'history' || action === 'restore') {
                 const { book } = session!
                 const page = pages[index]!
@@ -659,7 +659,7 @@
                 const held = mode() === 'local' && action === 'history' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
                 if (!current()) return
                 if (action === 'history') {
-                    const history = await book.editorHistory(page)
+                    const history = await book.editorHistory(page, held ?? [])
                     await readPage(undefined, history)
                 } else if (canvas) await readPage()
                 if (held) status = syncStatus(held)
@@ -886,9 +886,14 @@
                             {i === 0 ? 'Current version' : 'Version ' + (preview.versions.length - i)}{source ? ' · Restored' : ''}{from < 0 ? '' : ' from version ' + (preview.versions.length - from)}
                         </option>
                     {/each}
+                    {#each preview.separate as id, i}
+                        <option value={id}>Saved separately{preview.separate.length > 1 ? ' ' + (i + 1) : ''}</option>
+                    {/each}
                 </select>
                 {#if excluded}
                     <span class="text-xs">Sync is off in Settings.</span>
+                {:else if preview.pending || preview.separate.includes(displayed)}
+                    <span class="text-xs">Read only</span>
                 {:else if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
                     {#if !preview.matchesPaper(canvas.journal.source)}
                         <span class="text-xs">This version uses a different page background.</span>

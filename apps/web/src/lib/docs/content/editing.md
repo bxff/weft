@@ -27,7 +27,9 @@ The tablet and browser can combine changes to handwriting, text, layers, images 
 
 Retrying a save won’t duplicate your strokes. If two tablets give different strokes the same ID, Weft checks the ink and its position in the layer. When it can distinguish the two strokes, you can erase either one independently.
 
-If a version is **still saved separately**, the current page stays open. For example, an offline tablet may send back a page you’ve since restored. Weft keeps the earlier edit in its history instead of undoing the restore. The [SDK](/docs/api#sdk) can read the separate version. [How paired sync handles conflicts](/docs/paired-sync#when-edits-conflict).
+An offline tablet might send back an edit to a page you’ve since restored. If Weft can’t apply that edit without undoing the restore, it keeps the version separately. Open **History** and choose **Saved separately** to read it. You can still edit the current page.
+
+[How paired sync handles conflicts](/docs/paired-sync#when-edits-conflict)
 
 ## Restore a page
 
