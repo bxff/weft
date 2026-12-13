@@ -719,7 +719,7 @@ impl Relay {
             let base = h.merge_base(&source).map_err(io::Error::other)?;
             let live = read(&parent)?;
             if key == "content" {
-                changes.resolve(key.clone(), live.clone(), live)
+                changes.resolve_catalogue(&read(&base)?, &read(&source)?, &live)
             } else if key == "metadata" {
                 changes.resolve_metadata(&read(&base)?, &read(&source)?, live)
             } else {

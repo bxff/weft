@@ -1027,7 +1027,7 @@ export class Notebook {
                 const [prior, incoming, current] = await triple(key)
                 if (!prior || !incoming || !current) throw Error('Incomplete revision')
                 if (key === 'content') {
-                    changes.resolve(key, current, current)
+                    changes.resolve_catalogue(prior, incoming, current)
                     continue
                 }
                 if (key === 'metadata') {

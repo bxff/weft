@@ -449,7 +449,7 @@ fn pen_setting(key: &str) -> bool {
 // Author numbers are local to a catalogue. Compare structural registers by
 // author UUID and clock. A scroll position or pen preset can change without
 // changing any page. Keep the original bytes in the writer's history.
-fn structure(mut doc: Value) -> Option<Value> {
+fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
     let order = document_order(&doc)?;
     if let Some(cover) = doc.get("coverPageNumber") {
         if !(-1..order.len() as i64).contains(&cover.as_i64()?) {
@@ -475,7 +475,7 @@ fn structure(mut doc: Value) -> Option<Value> {
         }
     }
     if doc["formatVersion"] != 2 {
-        return Some(doc);
+        return Some((doc, HashSet::new()));
     }
     let group = doc.get_mut("cPages")?.as_object_mut()?;
     let registry = group.remove("uuids")?;
@@ -493,9 +493,7 @@ fn structure(mut doc: Value) -> Option<Value> {
         return None;
     }
     let (authors, ids) = authors(rows)?;
-    let mut names = authors.keys().collect::<Vec<_>>();
-    names.sort_unstable();
-    group.insert("uuids".into(), json!(names));
+    let names = authors.keys().cloned().collect();
     let slots: HashMap<_, _> = authors
         .into_iter()
         .map(|(uuid, slot)| (slot, uuid))
@@ -560,17 +558,29 @@ fn structure(mut doc: Value) -> Option<Value> {
         }
     }
     pages.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Some(doc)
+    Some((doc, names))
 }
 
-pub(crate) fn same_catalogue(a: &[u8], b: &[u8]) -> bool {
+// Unused slots can refer to earlier versions of the document. Keep the
+// whole author table. No new slot assignment is needed for a subset.
+pub(crate) fn views(left: &[u8], right: &[u8]) -> Result<Option<std::cmp::Ordering>, &'static str> {
     let parse = |v| serde_json::from_slice(v).ok().and_then(structure);
-    parse(a).zip(parse(b)).is_some_and(|(a, b)| a == b)
+    let Some(((a, authors), (b, other))) = parse(left).zip(parse(right)) else {
+        return Ok(None);
+    };
+    if !authors.is_subset(&other) && !(a == b && other.is_subset(&authors)) {
+        return Err("Overlapping edits");
+    }
+    Ok((a == b).then(|| authors.len().cmp(&other.len())))
+}
+
+pub(crate) fn same_catalogue(left: &[u8], right: &[u8]) -> bool {
+    matches!(views(left, right), Ok(Some(_)))
 }
 
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
-    if same_catalogue(prior, next) {
+    if views(prior, next).ok()?.is_some_and(|order| !order.is_gt()) {
         return Some(PageChanges::default());
     }
     let mut old: Value = serde_json::from_slice(prior).ok()?;
@@ -1016,7 +1026,11 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
         .unwrap()
         .push(json!({"first":initial["cPages"]["pages"][0]["id"],"second":65535}));
     assert!(check_catalogue(&original, extra.to_string().as_bytes()).is_none());
-    assert!(!same_catalogue(&swapped, extra.to_string().as_bytes()));
+    let wider = extra.to_string();
+    assert!(check_catalogue(&swapped, wider.as_bytes()).is_some());
+    assert!(check_catalogue(wider.as_bytes(), &swapped).is_none());
+    extra["cPages"]["uuids"][1]["first"] = json!(initial["cPages"]["pages"][1]["id"]);
+    assert!(views(wider.as_bytes(), extra.to_string().as_bytes()).is_err());
     for (path, value) in [
         ("/coverPageNumber", json!(0)),
         ("/cPages/uuids/0/second", json!(2)),

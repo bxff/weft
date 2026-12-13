@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import { serve } from './examples/http'
-import { History, Vault, combine_ink, merge_ink } from '../target/revisions/weft_revisions.js'
+import { History, Vault, combine_ink, merge_ink, revise_pages } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
@@ -1001,15 +1001,19 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         const clock = new Changes(), incoming = new Changes()
         clock.put('metadata', undefined, latest)
         incoming.put('metadata', latest, older)
-        const pages = encode(JSON.stringify({ fileType: 'notebook', pages: [page] }))
-        const layout = { fileType: 'notebook', pages: [page, crypto.randomUUID()] }
-        const more = encode(JSON.stringify(layout))
+        const pages = encode(JSON.stringify({ fileType: 'notebook', formatVersion: 2, coverPageNumber: -1,
+            cPages: { uuids: [], pages: [{ id: page, idx: { value: 'aa', timestamp: '0:1' } }] } }))
+        const added = crypto.randomUUID()
+        const more = revise_pages(pages, [page, added], crypto.randomUUID(), added)
+        const layout = JSON.parse(new TextDecoder().decode(more))
+        incoming.put(added + '/ink', undefined, blank.serialize())
         clock.put('content', undefined, pages)
         incoming.put('content', pages, more)
         const anchor = await book.stage(main, book.head(main)!, clock)
         await book.publish(anchor)
         const observed = await book.stage('07'.repeat(16), anchor, incoming, Action.Mirror)
         await book.publish(observed)
+        await expect(book.stage(main, anchor, new Changes(), Action.Merge, observed)).rejects.toBe('Overlapping edits')
         await book.sync(main)
         expect(book.mergeBase(observed)).toBe(observed)
         expect(await book.read(observed, 'metadata')).toEqual(older)

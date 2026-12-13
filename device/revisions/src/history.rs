@@ -193,7 +193,11 @@ fn adding_an_author_and_a_stroke_reuses_the_ink_between_them() {
 // One change set covers all files in a save, including images and page order.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 #[derive(Default, Serialize, Deserialize)]
-pub struct Changes(Vec<(String, Patch)>);
+#[serde(transparent)]
+pub struct Changes(
+    Vec<(String, Patch)>,
+    #[serde(skip)] Option<(Fingerprint, Fingerprint)>,
+);
 
 impl Changes {
     fn restored_pages(&self) -> Vec<String> {
@@ -244,6 +248,29 @@ impl Changes {
         merged: Vec<u8>,
     ) -> Result<(), &'static str> {
         self.patch(key, Some(&live), Some(&merged), true)
+    }
+
+    // Keep the original registration table if the other copy knows
+    // fewer authors. A one-sided change otherwise follows the normal path.
+    pub fn resolve_catalogue(
+        &mut self,
+        base: &[u8],
+        draft: &[u8],
+        live: &[u8],
+    ) -> Result<(), &'static str> {
+        let chosen = match crate::catalogue::views(live, draft)? {
+            Some(std::cmp::Ordering::Greater) => live,
+            Some(_) if live == base => draft,
+            Some(std::cmp::Ordering::Less) => draft,
+            Some(_) => live,
+            None if live == base && crate::catalogue::check_catalogue(live, draft).is_some() => {
+                draft
+            }
+            None => return Err("Overlapping edits"),
+        };
+        self.patch("content".into(), Some(live), Some(chosen), true)?;
+        self.1 = hash(Some(base)).zip(hash(Some(draft)));
+        Ok(())
     }
 
     pub fn resolve_metadata(
@@ -917,7 +944,7 @@ impl History {
             && files.get("content").is_some_and(|f| {
                 f.value.is_none()
                     || f.value != self.version(parent, "content")
-                    || f.value == self.version(&base, "content")
+                        && f.value != self.version(source, "content")
             })
         {
             return Err("A merge cannot replace the catalogue");
@@ -956,8 +983,8 @@ impl History {
                 }
                 // Reconcile a stock replacement even when Weft has not
                 // changed. The two versions may not have a common editor.
-                let observed = mirror
-                    && (native_ink(key) || proposal && key == "metadata")
+                let observed = (mirror && (native_ink(key) || proposal && key == "metadata")
+                    || proposal && key == "content")
                     && prior.is_some()
                     && prior != incoming
                     && incoming != local;
@@ -965,8 +992,12 @@ impl History {
                 drafted |= prior != incoming;
                 different |= local != incoming;
                 let diverged = prior != incoming && incoming != local;
+                if group.is_empty() {
+                    can_resolve = false;
+                }
                 if matches!(key.as_str(), "metadata" | "content") || key.ends_with("/ink") {
-                    can_resolve = (layout
+                    can_resolve = (key == "content"
+                        || layout
                         || !group.is_empty() && !excluded.contains(group)
                         || observed && key == "metadata" && prior == local)
                         && prior.is_some()
@@ -989,7 +1020,7 @@ impl History {
                 if !diverged {
                     continue;
                 }
-                if proposal && incoming.is_none() && native_ink(key) {
+                if proposal && incoming.is_none() && (native_ink(key) || key == "content") {
                     return Err("Overlapping edits");
                 }
                 if restored.contains(group) {
@@ -1608,6 +1639,16 @@ impl History {
     ) -> Result<Vec<u8>, &'static str> {
         if action == Action::Restore {
             return self.prepare_restore(branch, parent, source, changes, None, None);
+        }
+        // Only a decision computed on these exact inputs may override a
+        // catalogue. The check is local. It adds nothing to stored packets.
+        if action == Action::Merge && changes.index("content").is_ok() {
+            let expected = self
+                .version(&self.merge_base(&source)?, "content")
+                .zip(self.version(&source, "content"));
+            if expected.is_none() || changes.1 != expected {
+                return Err("A merge cannot replace the catalogue");
+            }
         }
         // A replica's first stroke can finish after a pull. validate() still
         // requires its parent to be an authenticated live revision.

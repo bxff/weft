@@ -955,8 +955,16 @@ fn confirmed_edits_still_need_a_merge_after_the_receipt_pull() {
 #[test]
 fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
     let page = "01234567-89ab-cdef-0123-456789abcdef";
-    let old = r#"{"fileType":"notebook","formatVersion":2,"cPages":{"pages":[{"id":"01234567-89ab-cdef-0123-456789abcdef","idx":{"value":"aa"}}]}}"#;
-    let new = old.replace(page, "11234567-89ab-cdef-0123-456789abcdef");
+    let old = r#"{"fileType":"notebook","formatVersion":2,"cPages":{"uuids":[],"pages":[{"id":"01234567-89ab-cdef-0123-456789abcdef","idx":{"timestamp":"0:1","value":"aa"}},{"id":"11234567-89ab-cdef-0123-456789abcdef","idx":{"timestamp":"0:2","value":"bb"}}]}}"#;
+    let remaining = "11234567-89ab-cdef-0123-456789abcdef";
+    let new = crate::catalogue::revise_pages(
+        old.as_bytes(),
+        vec![remaining.into()],
+        remaining,
+        None,
+        Some(page.into()),
+    )
+    .unwrap();
     for retirement_first in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();
@@ -970,7 +978,7 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         );
         let ink = format!("{page}/ink");
         let mut edits = [
-            ("content", new.as_bytes()),
+            ("content", new.as_slice()),
             (ink.as_str(), b"stroke".as_slice()),
         ];
         if !retirement_first {
@@ -978,6 +986,12 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
         }
         let source = save(&mut log, &"02".repeat(16), &root, Action::Fork, edits[1]);
         let parent = save(&mut log, &live, &root, Action::Edit, edits[0]);
+        let mut decision = Changes::new();
+        if !retirement_first {
+            decision
+                .resolve_catalogue(old.as_bytes(), &new, old.as_bytes())
+                .unwrap();
+        }
         let packet = log
             .history
             .prepare(
@@ -985,7 +999,7 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
                 parent.clone(),
                 Action::Merge,
                 source.clone(),
-                Changes::new(),
+                decision,
             )
             .unwrap();
         assert_eq!(
