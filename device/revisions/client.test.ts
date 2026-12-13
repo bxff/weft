@@ -1648,7 +1648,7 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
         const packet = vault.seal(Kind.Cover, image)
         vault.free()
         const endpoint = url + '/api/encrypted/' + library
-        expect((await fetch(endpoint + '/cover', { method: 'PUT', body: packet, headers: {
+        expect((await fetch(endpoint + '/cover', { method: 'PUT', body: new Uint8Array(packet), headers: {
             'x-device-token': relay.store.mintDeviceToken('u', 'tablet'), 'x-base-revision': tip,
             'x-weft-directory': root.library + '/' + root.revision,
         } })).status).toBe(204)
@@ -2752,7 +2752,7 @@ test('a shared template follows the notebook without replacing a peer’s ink', 
         const files = encode(JSON.stringify({ Grid: ['tablet', 'template', btoa('{"items":[]}')] }))
         const changes = new Changes()
         changes.put('templates', undefined, files)
-        await root.publish(await root.stage(root.library, root.head(root.library)!, changes))
+        await root.publish(await root.stage(library.id, root.head(library.id)!, changes))
         await library.refresh()
         expect(await library.templates()).toEqual(files)
         const { book, tip, keyFile } = await library.open(document)
