@@ -62,6 +62,93 @@ fn read(bytes: &[u8]) -> Page<'_> {
 }
 
 #[test]
+fn a_direct_translation_keeps_a_complete_browser_shape() {
+    use crate::overlay::reconcile_overlay;
+    let mut w = page(2);
+    stroke(&mut w, (1, 14), END, 0, false);
+    stroke(&mut w, (1, 15), (1, 14), 0, false);
+    let original = w.data;
+    let overlay = br#"{"shapes":[{"shapeId":"a","kind":"text","props":{"text":"abc"},"state":"live",
+        "x":1,"y":2,"rotation":0,"coordinateSpace":"page","renderRevision":"old","version":{"ts":1,"actor":"a"},
+        "rendered":[{"partKey":"a","contentHash":"old","items":[
+        {"authorUuid":"01010101-0101-0101-0101-010101010101","clock":14},
+        {"authorUuid":"01010101-0101-0101-0101-010101010101","clock":15}]}]}]}"#;
+    let table = authors(&original).unwrap();
+    let old = read(&original);
+    let Value::Line((data, _), ..) = old.items[&(1, 14)].value else {
+        unreachable!()
+    };
+    for case in [
+        "uniform",
+        "partial",
+        "style",
+        "deformed",
+        "ambiguous",
+        "missing erase",
+    ] {
+        let mut next = old.clone();
+        let mut pens = vec![data.to_vec(); 3];
+        for (i, pen) in pens.iter_mut().enumerate() {
+            let from = (1, 14 + (i % 2) as u64);
+            if i == 2 && case != "ambiguous" || i == 1 && case == "partial" {
+                continue;
+            }
+            if i == 1 && case == "style" {
+                pen[7] = 1;
+            }
+            let x = if i == 1 && case == "deformed" {
+                257f32
+            } else {
+                256f32
+            };
+            pen[30..34].copy_from_slice(&x.to_le_bytes());
+            let id = (2, 16 + i as u64);
+            let mut item = old.items[&from];
+            if case != "missing erase" {
+                next.items.insert(from, item.erase(item.header));
+            }
+            item.links.id = id;
+            item.links.left = if i == 0 { (1, 15) } else { (2, id.1 - 1) };
+            item.value = Value::Line((pen, None), id, Some(from));
+            next.items.insert(id, item);
+            next.order.push(Record::Item(id));
+        }
+        let bytes = next.write(&table, &table, 0).unwrap();
+        let result = reconcile_overlay(&original, &bytes, overlay).unwrap();
+        let shape: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        if case == "uniform" {
+            let s = &shape["shapes"][0];
+            assert_eq!(s["x"], 145.);
+            assert_eq!(s["y"], 2.);
+            assert_eq!(s["props"]["text"], "abc");
+            assert_eq!(s["rendered"][0]["items"][0]["clock"], 16);
+            assert_eq!(
+                s["rendered"][0]["items"][1]["authorUuid"],
+                "02020202-0202-0202-0202-020202020202"
+            );
+            assert_eq!(s["renderRevision"], "");
+            assert_eq!(reconcile_overlay(&bytes, &bytes, &result).unwrap(), result);
+            let mut linked: serde_json::Value = serde_json::from_slice(overlay).unwrap();
+            let mut arrow = linked["shapes"][0].clone();
+            arrow["shapeId"] = "b".into();
+            arrow["kind"] = "arrow".into();
+            arrow["props"] = serde_json::json!({"weftArrowLinks":[{"toId":"a"}]});
+            arrow["rendered"] = serde_json::json!([]);
+            linked["shapes"].as_array_mut().unwrap().push(arrow);
+            let bound = reconcile_overlay(&original, &bytes, &serde_json::to_vec(&linked).unwrap())
+                .unwrap();
+            let bound: serde_json::Value = serde_json::from_slice(&bound).unwrap();
+            assert_eq!(bound["shapes"].as_array().unwrap().len(), 1);
+            assert_eq!(bound["shapes"][0]["shapeId"], "b");
+        } else if case != "missing erase" {
+            assert_eq!(shape["shapes"].as_array().unwrap().len(), 0, "{case}");
+        } else {
+            assert_eq!(result, overlay);
+        }
+    }
+}
+
+#[test]
 fn trailing_pen_attribute_survives_merge_and_changes_the_projection() {
     let mut base = page(0);
     let id = (1, 14);

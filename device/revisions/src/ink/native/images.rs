@@ -191,17 +191,7 @@ fn verified_entry((header, extra, e): &Registration, verified: &HashSet<&str>) -
     )?;
     let (name, ext) = e.name.rsplit_once('.')?;
     require(matches!(ext, "png" | "jpg" | "jpeg") && verified.contains(e.name))?;
-    let raw = format!("{:032x}", u128::from_be_bytes(uuid(e.id)));
-    require(
-        name == format!(
-            "{}-{}-{}-{}-{}",
-            &raw[..8],
-            &raw[8..12],
-            &raw[12..16],
-            &raw[16..20],
-            &raw[20..]
-        ),
-    )
+    require(name == uuid_string(uuid(e.id)))
 }
 
 impl<'a> Page<'a> {

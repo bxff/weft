@@ -39,6 +39,18 @@ fn uuid(mut wire: Uuid) -> Uuid {
     wire
 }
 
+pub(crate) fn uuid_string(id: Uuid) -> String {
+    let raw = hex::encode(id);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &raw[..8],
+        &raw[8..12],
+        &raw[12..16],
+        &raw[16..20],
+        &raw[20..]
+    )
+}
+
 fn var(data: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..49).step_by(7) {
@@ -378,6 +390,74 @@ pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
             .get(name)
             .is_none_or(|slot| covering(&spans, (*slot, *time)).is_none())
     }))
+}
+
+pub(crate) type Moves = HashMap<Portable, (Portable, [f64; 2])>;
+
+// A move must be a new line naming a single, explicitly erased predecessor.
+// Align author slots and require identical origins on the tombstone. A
+// partial selection, a competing successor or a changed pen stays native.
+pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
+    let names = authors(after)?;
+    let old = Page::read(before, &Slots::new(&authors(before)?, &names)?)?;
+    let new = Page::read(after, &Slots::new(&names, &names)?)?;
+    let occupied = ranges(&old.items)?;
+    let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
+    let mut seen = HashSet::new();
+    let mut moves = Moves::new();
+    for (&id, line) in &new.items {
+        let Value::Line((b, attr), _, Some(from)) = line.value else {
+            continue;
+        };
+        if from.0 == 0 {
+            continue;
+        }
+        if !seen.insert(from) {
+            moves.remove(&portable(from));
+            continue;
+        }
+        let Some(prior) = old.items.get(&from) else {
+            continue;
+        };
+        let Value::Line((a, previous), ..) = prior.value else {
+            continue;
+        };
+        if id.0 == 0
+            || prior.header[2] != 2
+            || line.header != prior.header
+            || line.parent != prior.parent
+            || attr != previous
+            || covering(&occupied, id).is_some()
+            || new.items.get(&from) != Some(&prior.erase(prior.header))
+            || old.unbound.contains_key(&from)
+            || new.unbound.contains_key(&id)
+            || [&old, &new].iter().any(|page| {
+                page.layers
+                    .get(&line.parent)
+                    .is_some_and(|layer| layer.target(0x7c).is_some())
+            })
+        {
+            continue;
+        }
+        if let Some(delta) = translation(a, b) {
+            moves.insert(portable(from), (portable(id), delta));
+        }
+    }
+    Some(moves)
+}
+
+// Both inputs have passed pen_payload for v2. The first 30 bytes
+// include the style and point count. Only x and y may differ.
+fn translation(a: &[u8], b: &[u8]) -> Option<[f64; 2]> {
+    require(a.get(..30)? == b.get(..30)?)?;
+    let mut delta = None;
+    for (p, q) in a[30..].chunks_exact(14).zip(b[30..].chunks_exact(14)) {
+        require(p[8..] == q[8..])?;
+        let coord = |p: &[u8], i| f64::from(f32::from_le_bytes(p[i..i + 4].try_into().unwrap()));
+        let d = [0, 4].map(|i| coord(q, i) - coord(p, i));
+        require(*delta.get_or_insert(d) == d)?;
+    }
+    delta
 }
 
 type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);

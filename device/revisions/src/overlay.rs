@@ -135,6 +135,42 @@ impl Shape<'_> {
         self.props.get() == other.props.get() && content(&self.data).eq(content(&other.data))
     }
 
+    fn translate(
+        &mut self,
+        moves: &crate::ink::Moves,
+        live: impl Fn(crate::ink::Portable, crate::ink::Portable) -> bool,
+    ) -> Option<()> {
+        if self.data["coordinateSpace"] != "page" {
+            return None;
+        }
+        let mut shift = None;
+        let mut refs = Vec::new();
+        self.projections(|id| {
+            let Some(&(to, delta)) = moves.get(&id) else {
+                return false;
+            };
+            refs.push(to);
+            live(id, to) && *shift.get_or_insert(delta) == delta
+        })?;
+        // Match RM_SCALE in packages/rm-ink/src/pen.ts.
+        for (axis, delta) in ["x", "y"].into_iter().zip(shift?) {
+            let at = self.data[axis].as_f64()? + delta * (144. / 226.);
+            self.data[axis] = serde_json::Number::from_f64(at)?.into();
+        }
+        // A browser edit back to the original position must remint its ink.
+        self.data["renderRevision"] = "".into();
+        let mut refs = refs.into_iter();
+        for part in self.data["rendered"].as_array_mut()? {
+            part["contentHash"] = "".into();
+            for item in part["items"].as_array_mut()? {
+                let (author, clock) = refs.next()?;
+                item["authorUuid"] = crate::ink::uuid_string(author).into();
+                item["clock"] = clock.into();
+            }
+        }
+        Some(())
+    }
+
     fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
         for part in self.data["rendered"].as_array()? {
             part["partKey"].as_str()?;
@@ -199,7 +235,8 @@ fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -
 
 /// Only the resolved page proves an erase: stock may omit a stroke it
 /// hasn't received yet. Keep surviving ink editable as native lines when
-/// a tablet changes any part of a shape, without touching the ink itself.
+/// a tablet changes part of a shape. A uniform move can keep it editable
+/// when all successor lines are identified.
 pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
     let mut page = Overlay::read(Some(overlay))?;
     if page.shapes.iter().all(|shape| {
@@ -211,7 +248,20 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
     let before = crate::ink::live_lines(current_ink)?;
     let after = crate::ink::live_lines(merged_ink)?;
     let mut seen = HashSet::new();
-    let count = page.shapes.len();
+    // A bound arrow recomputes its endpoints from the target shape. Moving
+    // one without the other could put the browser and tablet out of step.
+    let mut bound = HashSet::new();
+    for arrow in page.shapes.iter().filter(|s| s.data["kind"] == "arrow") {
+        let props: Value = serde_json::from_str(arrow.props.get()).ok()?;
+        if let Some(links) = props["weftArrowLinks"].as_array() {
+            for link in links {
+                bound.insert(arrow.id.clone());
+                bound.insert(link["toId"].as_str()?.to_owned());
+            }
+        }
+    }
+    let mut moves = None;
+    let mut changed = false;
     for mut shape in std::mem::take(&mut page.shapes) {
         if shape.data["state"] != "live" {
             return None;
@@ -223,13 +273,28 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
                 .is_some_and(|line| after.get(&id) == Some(line));
             seen.insert(id)
         })?;
-        if intact {
+        changed |= !intact;
+        if intact
+            || !bound.contains(&shape.id)
+                && shape
+                    .translate(
+                        moves.get_or_insert_with(|| {
+                            crate::ink::moves(current_ink, merged_ink).unwrap_or_default()
+                        }),
+                        |from, id| {
+                            before.contains_key(&from)
+                                && after.contains_key(&id)
+                                && !before.contains_key(&id)
+                        },
+                    )
+                    .is_some()
+        {
             page.shapes.push(shape)
         } else {
             page.retire(shape.id, shape.data["version"].take())
         }
     }
-    if page.shapes.len() == count {
+    if !changed {
         Some(overlay.to_vec())
     } else {
         serde_json::to_vec(&page).ok()
