@@ -1238,6 +1238,21 @@ test('one library key follows new books and their independent saves', async () =
             book.close()
         } finally { fresh.close() }
 
+        const saved = stale.list().find(item => item.document === childId)!.listingRevision
+        const rename = (name: string) => stale.updateItem(childId, saved, { name })
+        await Promise.all([rename('Minutes'), library.updateItem(childId, saved, { parent: '', pinned: true })])
+        await rename('Minutes')
+        const listed = stale.list().find(item => item.document === childId)!
+        expect(listed.metadata).toMatchObject({ visibleName: 'Minutes', parent: '', pinned: true })
+        const updated = await stale.open(childId)
+        expect(updated.tip).toBe(listed.listingRevision)
+        expect([...updated.book.trace()]).toHaveLength(3)
+        updated.book.close()
+        await library.updateItem(childId, updated.tip, { name: 'Draft' })
+        await expect(rename('Minutes')).rejects.toMatchObject({ status: 409 })
+        const version = library.list().find(item => item.document === folder)!.listingRevision
+        await expect(library.updateItem(folder, version, { parent: nested })).rejects.toBe('Missing folder or folder cycle')
+
         const tar = join(root, 'export.tar')
         const bytes = new Uint8Array(await new Response(streamNotebookExport(relay.store, 'u', () => {})).arrayBuffer())
         writeFileSync(tar, bytes)

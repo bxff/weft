@@ -91,6 +91,31 @@ impl Listing {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn edit_listing(
+    raw: &str,
+    name: &str,
+    parent: &str,
+    pinned: bool,
+    now: u64,
+) -> Result<String, &'static str> {
+    let meta: serde_json::Value = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    let next = Listing {
+        name: name.into(),
+        parent: parent.into(),
+        pinned,
+    };
+    if next == Listing::read(&meta).ok_or(INVALID)? {
+        return Ok(raw.into());
+    }
+    let folder = meta["type"] == "CollectionType";
+    let after = next.apply(meta, now).ok_or(INVALID)?;
+    if !folder && crate::catalogue::metadata_parent(raw.as_bytes(), after.as_bytes()).is_none() {
+        return Err(INVALID);
+    }
+    Ok(after)
+}
+
 /// Parents before children, without relying on the depth of the folder tree.
 pub fn decode(bytes: &[u8], root: &str) -> Result<Vec<Entry>, &'static str> {
     if !identifier(root, 32) {

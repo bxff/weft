@@ -231,7 +231,7 @@ export class EncryptedRevisions {
           !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
       const bytes = Buffer.from(packet, "base64");
-      if (!validEnvelope(bytes) || bytes.length > (rotate ? 32 * 1024 * 1024 : 4096) || bytes.toString("base64") !== packet ||
+      if (!validEnvelope(bytes) || bytes.length > (rotate ? 32 * 1024 * 1024 : FRONTIER_BYTES) || bytes.toString("base64") !== packet ||
           new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) return invalid();
       if (rotate) {
         if (branch !== library || bytes[0] !== 2 || frontiers.has(library) ||

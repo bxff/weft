@@ -162,6 +162,7 @@ with urllib.request.urlopen(request) as response:
 Keep the revision you read. If the reply goes missing, retry the same text and revision. Other writers’ additions may appear in the result. On `409`, keep your draft and read the page again.
 
 - To create a notebook, POST `{"kind":"notebook","name":"Field notes"}` to `/api/documents/new`. Use `folder` to create a folder. Supply a stable UUID as `id` if you plan to retry.
+- To move or rename an item, PATCH `/api/documents/{id}` with the `listingRevision` you read and any of `name`, `parent` or `pinned`. Use a folder ID for `parent`, or `""` for **My files**. A move can follow a rename. If someone changed the same field, read the item again on `409`.
 - Under a page, read `/rm`, `/overlay`, `/assets` or `/assets/{filename}`. The source PDF is at `/api/documents/{id}/file`. A page with no native ink file returns `204` for `/rm`.
 - Get `/history` and append `?revision={id}` to a read to see an earlier save. To restore it, POST the current `revision` and the earlier ID as `source` to `/revert`. A restore adds a save. The other versions stay available.
 
@@ -211,9 +212,11 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
+Each item in `library.list(true)` includes a `listingRevision`. To move one, call `await library.updateItem(item.document, item.listingRevision, { parent: folderId })`. Include `name` or `pinned` to change them in the same save.
+
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
 
-A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
+A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save.
 
 A folder can move on one tablet while another renames or pins it. Each copy remembers the fields it last synced. If two devices change the same field, the first change the directory accepts stays visible. Weft keeps the other version on its tablet. A move that would put a folder inside itself or one of its children stays out of the directory.
 

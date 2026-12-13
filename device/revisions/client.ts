@@ -9,7 +9,7 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits, mergeNativePages } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink, observe_ink } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink, observe_ink } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -29,6 +29,8 @@ type Upload = [scope: string, branch: string, parent: string, id: string, cipher
 
 type Rotation = [...Upload, tips: string[]]
 const rotate = Symbol()
+const editListing = Symbol()
+type ListingPatch = { name?: string; parent?: string; pinned?: boolean }
 type Token = () => Promise<string>
 const INLINE_LIMIT = 4096
 
@@ -96,7 +98,6 @@ function base64(bytes: Uint8Array) {
 }
 
 function upload(scope: string, branch: string, parent: string, id: string, bytes: Uint8Array): Upload {
-    if (bytes.length > INLINE_LIMIT) throw Error('Save exceeds the group limit')
     return [scope, branch, parent, id, base64(bytes)]
 }
 
@@ -172,6 +173,14 @@ function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array,
         }
     }
     return result
+}
+
+function itemName(name: string) {
+    checkText(name)
+    // Match both ECMAScript trim and Rust's Unicode whitespace rule.
+    name = name.replace(/^[\s\u0085]+|[\s\u0085]+$/gu, '')
+    if (!name) throw Error('Invalid library entry')
+    return name
 }
 
 type Folder = { document: string; metadata: string }
@@ -297,8 +306,10 @@ export class Library {
     }
 
     list(visibleOnly = false) {
-        const items = this.#current.entries.map(({ document, metadata, book }) =>
-            ({ document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder' }))
+        const items = this.#current.entries.map(({ document, metadata, book, indexed }) => ({
+            document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
+            listingRevision: indexed ?? book?.revision ?? this.#current.tip,
+        }))
         if (!visibleOnly) return items
         // Parents come first. Excluding a folder excludes its descendants.
         const visible = new Set([''])
@@ -312,11 +323,9 @@ export class Library {
     // Keep the document ID across retries. The first page and its key
     // become reachable together, even when a reply is lost.
     async createItem(kind: 'notebook' | 'folder', name: string, parent = '', document: string = crypto.randomUUID()) {
-        // Match both ECMAScript trim and Rust's Unicode whitespace rule.
-        name = name.replace(/^[\s\u0085]+|[\s\u0085]+$/gu, '')
-        if (!name || !['notebook', 'folder'].includes(kind) || typeof document !== 'string' || !uuid.test(document))
+        name = itemName(name)
+        if (!['notebook', 'folder'].includes(kind) || typeof document !== 'string' || !uuid.test(document))
             throw Error('Invalid library entry')
-        checkText(name)
         for (let attempt = 0; ; attempt++) {
             await this.refresh()
             const visible = this.list(true)
@@ -354,6 +363,38 @@ export class Library {
         }
         if (kind === 'notebook') (await this.open(document)).book.close()
         return document
+    }
+
+    // The directory and notebook move together. A pen edit may change the
+    // notebook tip while a move is in flight, so retry from the new pair.
+    async updateItem(document: string, revision: string, patch: ListingPatch) {
+        if (typeof revision !== 'string' || !patch || typeof patch !== 'object' || !Object.keys(patch).length ||
+            Object.keys(patch).some(k => !['name', 'parent', 'pinned'].includes(k) || patch[k as keyof ListingPatch] === undefined) ||
+            patch.parent !== undefined && typeof patch.parent !== 'string' ||
+            patch.pinned !== undefined && typeof patch.pinned !== 'boolean')
+            throw Error('Invalid library change')
+        const request = { ...patch }
+        if (request.name !== undefined) request.name = itemName(request.name)
+        for (let attempt = 0; ; attempt++) {
+            await this.refresh()
+            const visible = this.list(true)
+            if (!visible.some(item => item.document === document)) throw Error('Missing document or folder')
+            const { root, entries, tip } = this.#current
+            const entry = entries.find(e => e.document === document)!
+            const child = entry.book && await this.open(document)
+            try {
+                const { metadata, row } = await (child?.book ?? root)[editListing](entry, child?.tip ?? tip, revision, request)
+                const parent = JSON.parse(metadata).parent
+                if (parent && !visible.some(item => item.document === parent && item.kind === 'folder')) throw Error('Missing folder')
+                if (metadata === entry.metadata && !row) return
+                const next = { ...entry, metadata }
+                if (child) next.indexed = row?.[3] ?? child.tip
+                await this.#save(tip, entries.map(e => e === entry ? next : e), row)
+                return
+            } catch (e) {
+                if (attempt >= 2 || (e as { status?: number })?.status !== 409) throw e
+            } finally { child?.book.close() }
+        }
     }
 
     async open(document: string, mode: Access = 'online') {
@@ -651,6 +692,42 @@ export class Notebook {
     covers(first: string, last: string) { return this.index.live_range(this.library, first, last) }
 
     directoryHead(pin: string) { return this.index.directory_head(pin) }
+
+    async [editListing](entry: Entry, tip: string, base: string, patch: ListingPatch) {
+        const key = entry.book ? 'metadata' : 'directory'
+        const stale = Object.assign(Error('Read the item again'), { status: 409 })
+        const raw = async (at: string) => {
+            const bytes = await this.read(at, key)
+            if (!bytes) throw stale
+            if (entry.book) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
+            const entries = decode(read_directory(bytes, this.library)) as Entry[]
+            const folder = entries.find(e => e.document === entry.document && !e.book)
+            if (!folder) throw stale
+            return folder.metadata
+        }
+        let versions
+        try { versions = this.index.file_versions(tip, base, key) }
+        catch { throw stale }
+        const before = entry.book ? await raw(tip) : entry.metadata
+        const current = JSON.parse(before)
+        const { name = current.visibleName, parent = current.parent, pinned = current.pinned ?? false } = patch
+        const metadata = edit_listing(before, name, parent, pinned, BigInt(Date.now()))
+        // A move can follow a rename. A rename cannot overwrite another
+        // rename, even if the original name came back in the meantime.
+        for (const id of versions.concat(base)) {
+            if (id === tip) continue
+            const old = JSON.parse(await raw(id))
+            if (old.deleted || old.type !== current.type ||
+                name !== current.visibleName && old.visibleName !== current.visibleName ||
+                parent !== current.parent && old.parent !== current.parent ||
+                pinned !== (current.pinned ?? false) && (old.pinned ?? false) !== (current.pinned ?? false)) throw stale
+        }
+        if (!entry.book || metadata === before) return { metadata }
+        const changes = new Changes(), encoder = new TextEncoder()
+        changes.put(key, encoder.encode(before), encoder.encode(metadata))
+        const sealed = this.index.prepare(this.library, tip, Action.Edit, '', changes)
+        return { metadata, row: upload(this.library, this.library, tip, Vault.id(sealed), sealed) }
+    }
 
     async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload) {
         const changes = new Changes()

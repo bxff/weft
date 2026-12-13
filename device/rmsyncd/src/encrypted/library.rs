@@ -7,7 +7,7 @@ mod mirror;
 mod rotation;
 use super::*;
 use crate::server::AppState;
-use weft_revisions::directory::{decode, Book, Entry};
+use weft_revisions::directory::{decode, Book, Entry, Listing};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,7 +66,7 @@ impl OpenBook {
                 }
             }
         }
-        let prior: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+        let prior = Listing::read(&serde_json::from_str(&entry.metadata)?);
         self.checked = None;
         self.waiting = None;
         // Two renames can cancel each other between polls. Pin the second
@@ -83,7 +83,7 @@ impl OpenBook {
         };
         for &id in revisions.iter().rev() {
             let (mut bytes, mut meta) = read(id)?;
-            if meta["parent"] == prior["parent"] && meta["visibleName"] == prior["visibleName"] {
+            if Listing::read(&meta) == prior {
                 continue;
             }
             if id != revisions[0] {
@@ -96,7 +96,7 @@ impl OpenBook {
                 self.waiting = Some(parent.to_owned());
                 break;
             }
-            if !meta["visibleName"].as_str().is_some_and(|s| !s.is_empty()) {
+            if Listing::read(&meta).is_none() {
                 break;
             }
             entry.metadata = String::from_utf8(bytes).map_err(|_| invalid())?;

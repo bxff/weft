@@ -17,8 +17,8 @@ async function body(req: Request) {
 }
 
 async function handle(req: Request, url: URL, library: Library) {
-    const list = () => library.list(true).map(({ document: id, kind: type, metadata }) =>
-        ({ id, type, name: metadata.visibleName, parent: metadata.parent }))
+    const list = () => library.list(true).map(({ document: id, kind: type, metadata, listingRevision }) =>
+        ({ id, type, name: metadata.visibleName, parent: metadata.parent, pinned: metadata.pinned ?? false, listingRevision }))
     const [, , , document, pages, page, resource, file, extra] = url.pathname.split('/')
     const get = req.method === 'GET'
     const selected = url.searchParams.get('revision')
@@ -36,6 +36,12 @@ async function handle(req: Request, url: URL, library: Library) {
     }
     const item = list().find(doc => doc.id === id)
     if (!id || !item || extra !== undefined) return missing()
+    if (req.method === 'PATCH' && pages === undefined) {
+        const { listingRevision, ...patch } = await body(req) ?? {}
+        if (!revision(listingRevision)) return invalid()
+        await library.updateItem(id, listingRevision, patch)
+        return json({ id, doc: list().find(doc => doc.id === id) })
+    }
     if (item.type === 'folder') return create || get && !pages && !selected ? json({ id, doc: item }) : missing()
     const { book, tip } = await library.open(id)
     try {
@@ -51,8 +57,8 @@ async function handle(req: Request, url: URL, library: Library) {
         if (create || get && !pages) {
             const metadata = await book.read(at, 'metadata')
             if (!metadata) return missing()
-            const { visibleName: name, parent } = JSON.parse(new TextDecoder().decode(metadata))
-            return json({ id, revision: at, doc: { ...item, name, parent, pages: order.map(id => ({ id })) } })
+            const { visibleName: name, parent, pinned = false } = JSON.parse(new TextDecoder().decode(metadata))
+            return json({ id, revision: at, doc: { ...item, name, parent, pinned, listingRevision: at, pages: order.map(id => ({ id })) } })
         }
         if (pages !== 'pages' || !page || !order.includes(page)) return missing()
         if (!file && resource === 'text' && req.method === 'PUT') {

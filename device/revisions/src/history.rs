@@ -1321,6 +1321,26 @@ impl History {
             && self.entries.get_index_of(first) <= self.entries.get_index_of(last)
     }
 
+    /// Only inspect saves that touched this file, even after a field
+    /// changed back to the value the caller originally read.
+    pub fn file_versions(
+        &self,
+        tip: &str,
+        stop: &str,
+        key: &str,
+    ) -> Result<Vec<String>, &'static str> {
+        if !self.live_range(&self.live, stop, tip)
+            || !self.is_confirmed(tip)
+            || !self.is_confirmed(stop)
+        {
+            return Err(STALE);
+        }
+        Ok(self
+            .file_saves_since(tip, stop, key)
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub fn on_branch(&self, branch: &str, id: &str) -> bool {
         self.revision(id).is_some_and(|e| e.header.branch == branch)
     }

@@ -1,7 +1,6 @@
 //! Folder names and moves share the directory's compare-and-swap. Each
 //! native copy needs its own last agreement to distinguish an edit from an echo.
 use super::*;
-use weft_revisions::directory::Listing;
 
 #[derive(Default, serde::Serialize, Deserialize)]
 pub(super) struct Enrollment {
