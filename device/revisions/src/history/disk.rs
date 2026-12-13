@@ -393,6 +393,17 @@ impl Journal {
         Ok(true)
     }
 
+    /// Was this exact file captured at or before a particular local save?
+    pub fn saw(&self, tip: &str, key: &str, bytes: &[u8]) -> bool {
+        let fingerprint = hash(Some(bytes));
+        self.history.path(tip).any(|(_, entry)| {
+            entry
+                .files
+                .get(key)
+                .is_some_and(|file| file.value == fingerprint)
+        })
+    }
+
     pub fn verify_entry(&self, tip: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
         Ok(match self.read_entry(tip, key)? {
             Some(existing) => existing == bytes,

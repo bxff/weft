@@ -14,6 +14,12 @@ mod page_catalogue;
 mod qt_lock;
 pub(crate) use page_catalogue::Swap;
 
+pub(crate) enum Ancestor {
+    Live,
+    Trash,
+    Cycle,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub xochitl_dir: PathBuf,
@@ -280,19 +286,30 @@ impl Store {
 
     // Missing or cyclic ancestry is incomplete evidence of a deletion.
     pub(crate) fn parent_trashed(&self, doc: &str, parent: &str) -> Option<bool> {
+        match self.ancestor(doc, parent)? {
+            Ancestor::Live => Some(false),
+            Ancestor::Trash => Some(true),
+            Ancestor::Cycle => None,
+        }
+    }
+
+    pub(crate) fn ancestor(&self, doc: &str, parent: &str) -> Option<Ancestor> {
         let mut ancestor = parent.to_owned();
         let mut visited = std::collections::HashSet::new();
         while !ancestor.is_empty() {
             if ancestor == "trash" {
-                return Some(true);
+                return Some(Ancestor::Trash);
             }
-            if ancestor == doc || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
+            if ancestor == doc {
+                return Some(Ancestor::Cycle);
+            }
+            if !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
                 return None;
             }
             if self.stock_owns_index {
                 for ext in ["tombstone", "cloudarchive"] {
                     match std::fs::symlink_metadata(self.xochitl_dir.join(format!("{ancestor}.{ext}"))) {
-                        Ok(file) if file.is_file() => return Some(true),
+                        Ok(file) if file.is_file() => return Some(Ancestor::Trash),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                         _ => return None,
                     }
@@ -304,11 +321,11 @@ impl Store {
                 return None;
             }
             if let Some(value) = metadata.get("deleted") {
-                if value.as_bool()? { return Some(true) }
+                if value.as_bool()? { return Some(Ancestor::Trash) }
             }
             ancestor = metadata["parent"].as_str()?.to_owned();
         }
-        Some(false)
+        Some(Ancestor::Live)
     }
 
     // Only patch an index that still refers to the page we replaced.

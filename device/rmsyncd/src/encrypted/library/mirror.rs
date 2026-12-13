@@ -381,13 +381,14 @@ fn trash_files(
         .get("deleted")
         .map_or(Some(false), serde_json::Value::as_bool)
         .ok_or_else(invalid)?;
-    if !deleted
-        && native.markers.is_empty()
-        && !store
-            .parent_trashed(doc, meta["parent"].as_str().ok_or_else(invalid)?)
-            .ok_or_else(invalid)?
-    {
-        return Ok(None);
+    if !deleted && native.markers.is_empty() {
+        use crate::store::Ancestor;
+        match store.ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?) {
+            Some(Ancestor::Trash) => (),
+            Some(Ancestor::Live) => return Ok(None),
+            Some(Ancestor::Cycle) if meta["type"] == "CollectionType" => return Ok(None),
+            _ => return Err(invalid()),
+        }
     }
     let mut files = match meta["type"].as_str() {
         Some("CollectionType") => {
@@ -547,7 +548,16 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     }
     fs::remove_file(&broken)?;
     assert!(!pass(true, true).await?);
+    // Reject the stock folder's move into itself and restore its parent.
+    let mut moved: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    moved["parent"] = doc.into();
+    fs::write(&file, moved.to_string())?;
+    assert!(pass(true, true).await?);
     let original = fs::read(&file)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&original)?["parent"],
+        ""
+    );
     fs::write(
         &file,
         br#"{"type":"CollectionType","parent":"trash","visibleName":"Work"}"#,

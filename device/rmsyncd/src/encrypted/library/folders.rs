@@ -15,13 +15,24 @@ struct Seen {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hidden: bool,
     base: Listing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaced: Option<String>,
     pending: Option<(Until, Listing)>,
 }
 
 #[derive(Clone, Deserialize, serde::Serialize, PartialEq)]
 enum Until {
     Confirmed(String),
-    Replaced(crate::store::Swap),
+    Replaced {
+        #[serde(flatten)]
+        swap: crate::store::Swap,
+        #[serde(default)]
+        head: Option<String>,
+        #[serde(default)]
+        captured: Option<String>,
+    },
     Created,
 }
 
@@ -38,6 +49,9 @@ impl Enrollment {
         for mark in self.folders.values_mut().flatten().flatten() {
             if let Some((Until::Confirmed(id), base)) = &mark.pending {
                 if journal.history().is_confirmed(id) {
+                    if mark.base.parent != base.parent || mark.parent_at.is_none() {
+                        mark.parent_at = Some(id.clone());
+                    }
                     mark.base.clone_from(base);
                     mark.hidden = false;
                 }
@@ -76,33 +90,14 @@ impl Moves {
         Ok(())
     }
 
-    // A parent-first scan may see a child that has moved out, but hasn't
-    // published its own move yet. Wait for that move before reversing an edge.
-    fn reachable(&self, doc: &str, parent: &str, side: usize, local: &Enrollment) -> Option<bool> {
-        let mut node = parent;
-        let mut concurrent = false;
-        for _ in 0..=self.parents.len() {
-            if node.is_empty() {
-                return Some(true);
-            }
-            if node == doc {
-                return concurrent.then_some(false);
-            }
-            let next = self.parents.get(node)?;
-            let known = local.folders.get(node).and_then(|s| s[side].as_ref());
-            concurrent |=
-                !self.edits.contains_key(node) && known.is_some_and(|v| v.base.parent != *next);
-            node = next;
-        }
-        None
-    }
-
     pub(super) fn stage(&mut self, local: &mut Enrollment, id: &str) -> bool {
         let changed = !self.offers.is_empty();
         for (doc, slot, ack) in self.offers.drain(..) {
             let mark = local.folders.entry(doc).or_default()[slot].get_or_insert_with(|| Seen {
                 hidden: false,
                 base: ack.clone(),
+                parent_at: None,
+                replaced: None,
                 pending: None,
             });
             mark.pending = Some((Until::Confirmed(id.into()), ack));
@@ -150,7 +145,17 @@ impl Directory {
         let Some(Seen {
             hidden,
             base,
-            pending: Some((Until::Replaced(swap), next)),
+            parent_at,
+            replaced,
+            pending:
+                Some((
+                    Until::Replaced {
+                        swap,
+                        head,
+                        captured,
+                    },
+                    next,
+                )),
         }) = self
             .local
             .folders
@@ -166,6 +171,16 @@ impl Directory {
             Seen {
                 hidden: hidden && !installed,
                 base: if installed { next } else { base },
+                parent_at: if installed {
+                    head.or(parent_at)
+                } else {
+                    parent_at
+                },
+                replaced: if installed {
+                    captured.or(replaced)
+                } else {
+                    replaced
+                },
                 pending: None,
             },
         )?;
@@ -239,7 +254,10 @@ impl Directory {
             .folders
             .get(doc)
             .and_then(|copies| copies[side].as_ref());
+        let head = self.journal.lock().unwrap().history().head(&self.library);
         let mark = Seen {
+            parent_at: head.clone(),
+            replaced: known.and_then(|m| m.replaced.clone()),
             hidden: false,
             base: live.clone(),
             pending: None,
@@ -252,9 +270,8 @@ impl Directory {
                 doc,
                 side,
                 Seen {
-                    hidden: false,
-                    base: live.clone(),
                     pending: Some((Until::Created, live.clone())),
+                    ..mark.clone()
                 },
             )?;
             store.publish_document_metadata(
@@ -270,7 +287,13 @@ impl Directory {
         let bytes = discover::read(&path)?;
         let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
         let local = Listing::read(&meta).ok_or_else(invalid)?;
-        if meta["type"] != "CollectionType" || !store.can_apply_parent(doc, &local.parent) {
+        use crate::store::Ancestor;
+        let cyclic = match store.ancestor(doc, &local.parent) {
+            Some(Ancestor::Live) => false,
+            Some(Ancestor::Cycle) => true,
+            _ => return Err(invalid()),
+        };
+        if meta["type"] != "CollectionType" {
             return Err(invalid());
         }
         if local != live {
@@ -293,6 +316,16 @@ impl Directory {
             }
             let mut first;
             let base = match known {
+                // Only the prefix covered by a completed swap is superseded.
+                // An interrupted offer still needs to be retried.
+                Some(mark)
+                    if mark
+                        .replaced
+                        .as_ref()
+                        .is_some_and(|id| log.saw(id, "metadata", &bytes)) =>
+                {
+                    &local
+                }
                 Some(mark)
                     if stock
                         && local.parent != mark.base.parent
@@ -320,10 +353,12 @@ impl Directory {
                 None => &local,
             };
             let mut proposal = local.rebase(base, &live);
-            match self
-                .moves
-                .reachable(doc, &proposal.parent, side, &self.local)
+            if proposal.parent != live.parent
+                && (cyclic || self.parent_moved(doc, &live.parent, known)?)
             {
+                proposal.parent.clone_from(&live.parent);
+            }
+            match self.reachable(doc, &proposal.parent, side)? {
                 Some(true) => (),
                 Some(false) => proposal.parent.clone_from(&live.parent),
                 None => return Ok(installed),
@@ -349,15 +384,19 @@ impl Directory {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
             let swap = store.stage_swap(&bytes, value.as_bytes())?;
-            self.remember(
-                doc,
-                side,
-                Seen {
-                    hidden: known.is_some_and(|m| m.hidden),
-                    base: base.clone(),
-                    pending: Some((Until::Replaced(swap.clone()), live.clone())),
+            let mut prior = known.cloned().unwrap_or(Seen {
+                base: local,
+                ..mark
+            });
+            prior.pending = Some((
+                Until::Replaced {
+                    swap: swap.clone(),
+                    head,
+                    captured: log.history().head(&branch),
                 },
-            )?;
+                live.clone(),
+            ));
+            self.remember(doc, side, prior)?;
             validate()?;
             #[cfg(target_os = "linux")]
             if let Some(lock) = &locks {
@@ -377,6 +416,70 @@ impl Directory {
             self.dirty = true;
         }
         Ok(installed)
+    }
+
+    // Reversing two edges can take two directory writes. Defer the parent
+    // until the child moves out, unless that move already lost on the relay.
+    fn reachable(&self, doc: &str, parent: &str, side: usize) -> io::Result<Option<bool>> {
+        let mut node = parent;
+        let mut path = Vec::new();
+        while path.len() <= self.moves.parents.len() {
+            if node.is_empty() {
+                return Ok(Some(true));
+            }
+            if node == doc {
+                for (child, next) in path {
+                    let known = self.local.folders.get(child).and_then(|s| s[side].as_ref());
+                    if !self.moves.edits.contains_key(child)
+                        && (known.is_none_or(|v| v.base.parent != next)
+                            || self.parent_moved(child, next, known)?)
+                    {
+                        return Ok(Some(false));
+                    }
+                }
+                return Ok(None);
+            }
+            let Some(next) = self.moves.parents.get(node) else {
+                return Ok(None);
+            };
+            path.push((node, next.as_str()));
+            node = next;
+        }
+        Ok(None)
+    }
+
+    // A different parent can come and go between scans. Inspect intervening
+    // directory edits only when a native move would otherwise be published.
+    fn parent_moved(&self, doc: &str, parent: &str, known: Option<&Seen>) -> io::Result<bool> {
+        let Some(base) = known.and_then(|m| m.parent_at.as_deref()) else {
+            return Ok(false);
+        };
+        let log = self.journal.lock().unwrap();
+        let h = log.history();
+        let head = h.head(&self.library).ok_or_else(invalid)?;
+        for id in h
+            .file_versions(&head, base, "directory")
+            .map_err(io::Error::other)?
+        {
+            if id == head {
+                continue;
+            }
+            let entries = decode(
+                &log.read(&id, "directory")?.ok_or_else(invalid)?,
+                &self.library,
+            )
+            .map_err(io::Error::other)?;
+            let Some(e) = entries
+                .iter()
+                .find(|e| e.document == doc && e.book.is_none())
+            else {
+                return Ok(true);
+            };
+            if serde_json::from_str::<serde_json::Value>(&e.metadata)?["parent"] != parent {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(super) fn local_history(
