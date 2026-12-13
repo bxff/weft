@@ -1,4 +1,4 @@
-import { clerkEnabled, getAuthToken, guardedBearer, guardedPageScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
+import { clerkEnabled, getAuthToken, guardedBearer, guardedPageScope, offlineLibraryScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
 
 export interface AccessEntry {
     id: string
@@ -10,7 +10,10 @@ export interface AccessEntry {
 
 export type Access = ReturnType<typeof accessFor>
 
-export function watchAccess(change: (next?: Access) => void) {
+export function watchAccess(change: (next?: Access) => void, { library = false } = {}) {
+    // Never change a key-only view into an authenticated editor mid-save.
+    let localOnly = library && !navigator.onLine && (clerkEnabled() || selfHostExpiry() <= Date.now())
+    let binding = localOnly ? offlineLibraryScope()?.key : undefined
     const lifetime = new AbortController()
     let expiry: ReturnType<typeof setTimeout> | undefined
     let selected: Access | undefined
@@ -18,38 +21,51 @@ export function watchAccess(change: (next?: Access) => void) {
     function select() {
         if (lifetime.signal.aborted) return
         clearTimeout(expiry)
-        let scope = guardedPageScope()
-        if (scope?.owner === 'self-hosted') {
+        let scope = localOnly ? offlineLibraryScope() : guardedPageScope()
+        if (localOnly && scope?.key !== binding) scope = null
+        if (!localOnly && scope?.owner === 'self-hosted') {
             const remaining = selfHostExpiry() - Date.now()
-            if (remaining <= 0) scope = null
-            else expiry = setTimeout(select, Math.min(remaining, 2_000_000_000))
+            if (remaining > 0) expiry = setTimeout(select, Math.min(remaining, 2_000_000_000))
+            else if (library && ready && selected && selected.scope.key === scope.key && offlineLibraryScope()?.key === scope.key) {
+                // Expiry revokes network access. Keep the current canvas and
+                // its pending input alive until the user closes it.
+                localOnly = true
+                binding = scope.key
+                selected = { ...selected, localOnly }
+                change(selected)
+                return
+            } else scope = null
         }
         if (ready && scope?.key === selected?.scope.key) return
         ready = true
         selected?.close()
         // Replacing the scope cancels blocked requests and discards the entire unlocked view.
-        selected = scope ? accessFor(scope, () => { ready = false; select() }) : undefined
+        selected = scope ? accessFor(scope, library, () => localOnly, () => { ready = false; select() }) : undefined
         change(selected)
     }
-    void getAuthToken().catch(() => null).then(() => {
+    const watch = () => {
         select()
         watchGuardedPageScope(() => {
             select()
             // Modal sign-in stays on this page. Select the account only once
             // the signed session has supplied its issuer and subject.
-            if (!selected && clerkEnabled()) void getAuthToken().catch(() => null)
-        }, lifetime.signal)
-    })
+            if (!localOnly && !selected && clerkEnabled()) void getAuthToken().catch(() => null)
+        }, lifetime.signal, localOnly)
+    }
+    if (localOnly) watch()
+    else void getAuthToken().catch(() => null).then(watch)
     return () => { lifetime.abort(); clearTimeout(expiry); selected?.close() }
 }
 
-function accessFor(scope: GuardedPageScope, lock: () => void) {
+function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => boolean, lock: () => void) {
     const lifetime = new AbortController()
-    const current = () => !lifetime.signal.aborted && guardedPageScope()?.key === scope.key &&
-        (scope.owner !== 'self-hosted' || selfHostExpiry() > Date.now())
+    const valid = () => scope.owner !== 'self-hosted' || selfHostExpiry() > Date.now()
+    const current = () => !lifetime.signal.aborted && (localOnly() ? offlineLibraryScope()?.key === scope.key :
+        guardedPageScope()?.key === scope.key && (library || valid()))
+    const signedIn = () => !localOnly() && valid() && current()
     async function token() {
-        const value = await guardedBearer(scope)
-        if (!value || !current()) throw Error('Sign in again to manage access.')
+        const value = signedIn() && await guardedBearer(scope)
+        if (!value || !signedIn()) throw Error('Sign in again to manage access.')
         return value
     }
 
@@ -60,11 +76,13 @@ function accessFor(scope: GuardedPageScope, lock: () => void) {
             ...(label !== undefined && { body: JSON.stringify({ label }) }),
         })
         if (!response.ok) throw Error(`Access request failed (${response.status})`)
-        return method === 'DELETE' ? undefined as T : response.json()
+        const result: T = method === 'DELETE' ? undefined as T : await response.json()
+        if (!signedIn()) throw Error('Sign in again to manage access.')
+        return result
     }
 
     return {
-        scope, token, current, lock, signal: lifetime.signal, close: () => lifetime.abort(),
+        scope, localOnly: localOnly(), token, current, signedIn, lock, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
         keys: () => request<{ keys: AccessEntry[] }>('keys'),
         create: (label: string) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label),

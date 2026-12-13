@@ -8,13 +8,15 @@
 
     let access = $state.raw<Access>()
     let ready = $state(false)
+    let reconnect = $state(false)
 
     onMount(registerNotebookWorker)
     onMount(() => watchAccess(next => {
+        if (!next && (!navigator.onLine || access?.localOnly)) reconnect = true
+        else if (!next && !clerkEnabled()) location.replace('/login')
         access = next
         ready = true
-        if (!next && !clerkEnabled()) location.replace('/login')
-    }))
+    }, { library: true }))
 </script>
 
 <div class="wf-library min-h-screen">
@@ -22,7 +24,10 @@
         <SiteHeader />
         <main>
             {#if access}
-                {#key access}<EncryptedAccess {access} />{/key}
+                {#key access.signal}<EncryptedAccess {access} />{/key}
+            {:else if ready && reconnect}
+                <p class="text-gray-7 mt-6">Sign in to open your library.</p>
+                <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
             {:else if ready && clerkEnabled()}
                 <h1 class="wf-page-title mt-6 mb-4">Sign in to see your notebooks</h1>
                 <button class="wf-link" onclick={() => void signIn('/library')}>Sign in</button>

@@ -334,7 +334,26 @@ export function selfHostExpiry() {
 /** No legacy or unattributed offline data is read into a guarded session. */
 export function guardedPageScope(): GuardedPageScope | null {
     const owner = localPreferenceOwner()
-    if (!owner) return null
+    return owner ? pageScope(owner) : null
+}
+
+// Select a local encrypted database after closing the last tab. A selection
+// never supplies a credential. The user still needs their recovery file.
+export function offlineLibraryScope(): GuardedPageScope | null {
+    const provider = clerkPublishableKey()
+    if (!provider) {
+        const claims = tokenClaims(selfHostJwt() ?? '')
+        return claims?.sub === 'self' && typeof claims.exp === 'number' ? pageScope('self-hosted') : null
+    }
+    const account = localStorage.getItem(clerkAccountKey(connection().cloudUrl, provider))
+    const subject = clerkSelectionSubject(account)
+    const clerk = activeClerk()
+    const saved = storedClerkToken()
+    if (!subject || clerk && clerk.user?.id !== subject || saved && clerkBearerAccount(saved.value) !== account) return null
+    return pageScope('clerk:' + subject)
+}
+
+function pageScope(owner: string): GuardedPageScope | null {
     const relay = connection().cloudUrl
     const provider = clerkPublishableKey()
     const account = provider ? localStorage.getItem(clerkAccountKey(relay, provider)) : null
@@ -345,7 +364,7 @@ export function guardedPageScope(): GuardedPageScope | null {
 
 /** React even to provider callbacks and writes in this document (storage events
  * only reach other documents). Subscription and abort lifetime belong to the view. */
-export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal): void {
+export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal, localOnly = false): void {
     if (signal.aborted) return
     watchRelayChange(onChange, signal)
     window.addEventListener('storage', onChange, { signal })
@@ -361,7 +380,7 @@ export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal)
     if (provider) {
         const clerk = activeClerk()
         if (clerk) listen(clerk)
-        else void ensureClerk().then(listen).catch(() => {})
+        else if (!localOnly) void ensureClerk().then(listen).catch(() => {})
     }
 }
 
@@ -392,7 +411,8 @@ function clerkSelectionSubject(selection: string | null): string | null {
     if (!selection) return null
     try {
         const parts: unknown = JSON.parse(selection)
-        return Array.isArray(parts) && parts[0] === 'clerk' && typeof parts[2] === 'string' ? parts[2] : null
+        return Array.isArray(parts) && parts.length === 3 && parts[0] === 'clerk' &&
+            typeof parts[1] === 'string' && parts[1] && typeof parts[2] === 'string' ? parts[2] : null
     } catch {
         return null
     }
@@ -444,7 +464,8 @@ export async function signOut(): Promise<void> {
         const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
         forgetClerkSignIn(key)
         const owner = activeClerk()?.user?.id
-        if (selectedClerkToken() || (owner && clerkSelectionSubject(localStorage.getItem(key)) === owner)) {
+        if (selectedClerkToken() || owner && clerkSelectionSubject(localStorage.getItem(key)) === owner ||
+            !activeClerk() && !storedClerkToken() && offlineLibraryScope()) {
             localStorage.setItem(key, '')
             notifyAccountSelection()
         }
