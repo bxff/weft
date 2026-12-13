@@ -288,72 +288,65 @@ test.describe('high-density notebook camera', () => {
         await expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
         const detail = page.locator('[data-weft-ink-ready] canvas[data-camera]')
         await expect(detail).toBeVisible()
-        const setView = (z: number, held: boolean) => page.evaluate(({z, held}) => {
-            const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
-            const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
-            const v = e.getViewportScreenBounds()
-            e.inputs.setIsPinching(held)
-            e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
-        }, {z, held})
-        await setView(2, false)
         const clip = { x:745, y:376, width:110, height:148 }
-        const sample = () => page.evaluate(() => {
-            const editor = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
-            return {
-                zoom: editor.getCamera().z,
-                pinching: editor.inputs.getIsPinching(),
-                dpr: devicePixelRatio,
-                surfaces: Array.from(document.querySelectorAll<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]'), c => ({
-                    scale: c.dataset.camera && JSON.parse(c.dataset.camera).scale,
-                    original: c.dataset.originalSurface === 'true',
-                    visible: c.checkVisibility(),
-                    ready: !!c.closest('[data-weft-ink-ready]'),
-                    retained: !!c.closest('[data-retained-page-ink]'),
-                })),
+        const atScale = (z: number) => expect.poll(() => detail.evaluate((c: HTMLCanvasElement) =>
+            c.dataset.camera ? JSON.parse(c.dataset.camera).scale : NaN
+        )).toBeCloseTo(z * RM_SCALE * 3, 8)
+        const setView = async (z: number, held: boolean) => {
+            const frame = await detail.evaluate(async (canvas: HTMLCanvasElement, {z, held}) => {
+                const e = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+                const {x, y} = e.getShapePageBounds(e.getCurrentPageShapes().find(s => s.type === 'draw')!)!.center
+                const v = e.getViewportScreenBounds()
+                const retained = !!canvas.closest('[data-retained-page-ink]')
+                e.inputs.setIsPinching(held)
+                const start = performance.now()
+                e.setCamera({ x:v.w / (2*z) - x, y:v.h / (2*z) - y, z }, {immediate:true})
+                if (!retained) return null
+                // Retained ink publishes in a microtask. Read it here: another
+                // browser round trip can queue behind compositing a 3x frame.
+                await Promise.resolve()
+                const ready = document.querySelectorAll('[data-weft-ink-ready] canvas[data-camera]')
+                return {
+                    ms: performance.now() - start,
+                    zoom: e.getCamera().z,
+                    held: e.inputs.getIsPinching(),
+                    scale: canvas.dataset.camera ? JSON.parse(canvas.dataset.camera).scale : NaN,
+                    visible: ready.length === 1 && ready[0] === canvas && canvas.checkVisibility(),
+                    original: canvas.dataset.originalSurface,
+                }
+            }, {z, held})
+            if (!frame) {
+                // The software renderer publishes asynchronously from a worker.
+                await atScale(z)
+                return
             }
-        })
-        const atScale = async (z: number) => {
-            const started = Date.now()
-            const expected = z * RM_SCALE * 3
-            let attempts = 0
-            try {
-                await expect.poll(async () => {
-                    attempts++
-                    const state = await sample()
-                    if (z > 7) console.log('Pinch sample', JSON.stringify({ z, expected, attempts, ms: Date.now() - started, ...state }))
-                    return state.surfaces[0]?.scale ?? NaN
-                }).toBeCloseTo(expected, 8)
-            } catch (error) {
-                console.log('Pinch timeout', JSON.stringify({ z, expected, attempts, ms: Date.now() - started }))
-                const state = await sample()
-                console.log('After timeout', JSON.stringify({ z, ms: Date.now() - started, ...state }))
-                throw error
-            }
+            expect(frame.ms).toBeLessThan(5000)
+            expect(frame.zoom).toBeCloseTo(z, 8)
+            expect(frame.held).toBe(held)
+            expect(frame.visible).toBe(true)
+            expect(frame.scale).toBeCloseTo(z * RM_SCALE * 3, 8)
+            return frame
         }
-        await atScale(2)
+        await setView(2, false)
         // Start well below the target and reverse without lifting the fingers.
         // Each publication must contain the pixels generated for that camera.
         for (const z of [0.4, 2.55, 2.4, 2.41]) {
             await setView(z, true)
-            await atScale(z)
         }
         const held = await page.screenshot({clip})
         await setView(0.6, false)
-        await atScale(0.6)
         expect(await page.screenshot({clip})).not.toEqual(held)
         await setView(2.41, false)
-        await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
         // Paint and camera placement stay on the same SDK surface throughout
         // the gesture, including after reversing at the maximum zoom.
         await detail.evaluate(c => { c.dataset.originalSurface = 'true' })
         for (const z of [8, 7.9, 7.97]) {
-            await setView(z, true)
-            await atScale(z)
-            await expect(detail).toHaveAttribute('data-original-surface', 'true')
+            const frame = await setView(z, true)
+            if (frame) expect(frame.original).toBe('true')
+            else await expect(detail).toHaveAttribute('data-original-surface', 'true')
         }
         await setView(2.41, false)
-        await atScale(2.41)
         expect(await page.screenshot({clip})).toEqual(held)
         const canvas = page.locator('canvas[data-original-surface]')
         const retained = await canvas.evaluate(c => !!c.closest('[data-retained-page-ink]'))
