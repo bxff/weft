@@ -203,18 +203,6 @@ pub struct Changes(
 );
 
 impl Changes {
-    // Retirement changes the catalogue. A page restore must keep its native file.
-    fn check_ink(&self) -> Result<(), &'static str> {
-        if self
-            .0
-            .iter()
-            .any(|(key, patch)| patch.after.is_none() && native_ink(key))
-        {
-            return Err("No saved page at this revision");
-        }
-        Ok(())
-    }
-
     fn apply(&self, key: &str, before: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, &'static str> {
         let i = self.index(key).map_err(|_| INVALID)?;
         self.0[i].1.apply(before)
@@ -433,6 +421,10 @@ struct Packet {
 }
 
 impl Header {
+    fn restore(&self) -> Option<(&str, &str)> {
+        (self.action == Action::Restore).then_some((&self.parent, &self.source))
+    }
+
     // Fork labels are encrypted with the header and never routed as revision IDs.
     fn dependency(&self) -> &str {
         if self.action == Action::Fork {
@@ -1277,6 +1269,40 @@ impl History {
         changes
     }
 
+    fn check_writes(
+        &self,
+        changes: &Changes,
+        restore: Option<(&str, &str)>,
+    ) -> Result<(), &'static str> {
+        if let Some((parent, source)) = restore {
+            // A page restore can't rewind a catalogue or an API receipt.
+            // Older, page-only journals have no catalogue or UUID prefix.
+            let notebook = self.version(parent, "content").is_some()
+                || self.version(source, "content").is_some();
+            if changes.0.iter().any(|(key, _)| {
+                if notebook {
+                    !crate::catalogue::uuid(page(key))
+                } else {
+                    key.starts_with("api/")
+                        || matches!(
+                            source::logical(key),
+                            "directory" | "metadata" | "pdf" | "epub" | "pagedata"
+                        )
+                }
+            }) {
+                return Err(STALE);
+            }
+        }
+        if changes
+            .0
+            .iter()
+            .any(|(key, patch)| patch.after.is_none() && native_ink(key))
+        {
+            return Err("No saved page at this revision");
+        }
+        Ok(())
+    }
+
     fn check_background<'a>(
         &self,
         prior: &str,
@@ -1390,7 +1416,7 @@ impl History {
             return Err(INVALID);
         }
         if proposal {
-            changes.check_ink()?;
+            self.check_writes(changes, h.restore())?;
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
@@ -1875,7 +1901,8 @@ impl History {
     ) -> Result<(), &'static str> {
         if !pages.is_empty()
             && (self.background(parent) != self.background(source)
-                || self.version(parent, "content") != self.version(source, "content")
+                || (self.version(parent, "content").is_some()
+                    || self.version(source, "content").is_some())
                     && self
                         .check_background(
                             source,
@@ -1971,7 +1998,8 @@ impl History {
             }
             // Indexed drafts have already advanced their branch past the parent.
             if self.contains(id) && packet.header.action != Action::Merge {
-                packet.changes.check_ink()?;
+                let h = &packet.header;
+                self.check_writes(&packet.changes, h.restore())?;
             } else {
                 // The seal covers both outputs and their parents. Rebuilding
                 // a staged proposal must not run a second merge.
@@ -2228,7 +2256,7 @@ impl History {
         if changes.is_empty() {
             return Err(STALE);
         }
-        changes.check_ink()?;
+        self.check_writes(&changes, Some((parent, source)))?;
         Ok(changes)
     }
 

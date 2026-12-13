@@ -196,7 +196,8 @@ pub(crate) fn same_background<'a>(
         let Some(index) = b.get(id) else {
             return Err("Concurrent page retirement");
         };
-        if old["fileType"] != new["fileType"]
+        if !a.contains_key(id)
+            || old["fileType"] != new["fileType"]
             || (new["fileType"] != "notebook" && a.get(id) != Some(index))
         {
             return Err(CONFLICT);

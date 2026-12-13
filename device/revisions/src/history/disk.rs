@@ -1237,6 +1237,18 @@ fn a_direct_merge_cannot_hide_an_edit_on_a_retired_page() {
 
         // Retired ink stays readable, but it is no longer a writable page.
         let adopted = Vault::id(&packet);
+        if retirement_first {
+            assert!(log
+                .history
+                .check_restore(
+                    &adopted,
+                    &parent,
+                    vec![page.into()],
+                    Some(new.clone()),
+                    Some(new.clone())
+                )
+                .is_err());
+        }
         let late = save(
             &mut log,
             &"03".repeat(16),
