@@ -112,18 +112,21 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
 
 // Source documents and v1 notebooks can be read without granting the
 // v2 notebook editor permission to rewrite their page lists.
-pub fn document_order(content: &Value) -> Option<Vec<String>> {
+fn layout(content: &Value) -> Option<Vec<(&str, i64)>> {
     if !matches!(content["fileType"].as_str()?, "notebook" | "pdf" | "epub") {
         return None;
     }
-    let valid = |v: &Value| v.as_i64().is_some_and(|n| n >= -1);
+    let valid = |v: &Value| {
+        v.as_i64()
+            .is_some_and(|n| (-1..=i32::MAX as i64).contains(&n))
+    };
     if content["formatVersion"] == 2 {
         return positioned(content)?
             .map(|(id, page)| {
                 if page.get("redir").is_some_and(|r| !valid(&r["value"])) {
                     return None;
                 }
-                Some(id.to_owned())
+                Some((id, page["redir"]["value"].as_i64().unwrap_or(-1)))
             })
             .collect();
     }
@@ -140,11 +143,66 @@ pub fn document_order(content: &Value) -> Option<Vec<String>> {
     let mut seen = HashSet::new();
     pages
         .iter()
-        .map(|page| {
+        .enumerate()
+        .map(|(n, page)| {
             let id = page.as_str()?;
-            (uuid(id) && seen.insert(id.to_ascii_lowercase())).then(|| id.to_owned())
+            (uuid(id) && seen.insert(id.to_ascii_lowercase()))
+                .then(|| (id, map[n].as_i64().unwrap_or(n as i64)))
         })
         .collect()
+}
+
+pub fn document_order(content: &Value) -> Option<Vec<String>> {
+    Some(
+        layout(content)?
+            .into_iter()
+            .map(|(id, _)| id.to_owned())
+            .collect(),
+    )
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn page_index(content: &[u8], page: &str) -> Result<i32, &'static str> {
+    let doc: Value = serde_json::from_slice(content).map_err(|_| crate::INVALID)?;
+    if doc["fileType"] == "notebook" && doc["formatVersion"] != 2 {
+        return Err("Unsupported notebook catalogue");
+    }
+    layout(&doc)
+        .ok_or("Unsupported document catalogue")?
+        .into_iter()
+        .find(|&(id, _)| id == page)
+        .map(|(_, index)| index as i32)
+        .ok_or("Page is no longer in this notebook")
+}
+
+pub(crate) fn same_background<'a>(
+    before: &[u8],
+    after: &[u8],
+    pages: impl Iterator<Item = &'a str>,
+) -> Result<(), &'static str> {
+    const CONFLICT: &str = "Overlapping edits";
+    let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).map_err(|_| CONFLICT);
+    let old = parse(before)?;
+    let new = parse(after)?;
+    let a = layout(&old)
+        .ok_or(CONFLICT)?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    let b = layout(&new)
+        .ok_or(CONFLICT)?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+    for id in pages {
+        let Some(index) = b.get(id) else {
+            return Err("Concurrent page retirement");
+        };
+        if old["fileType"] != new["fileType"]
+            || (new["fileType"] != "notebook" && a.get(id) != Some(index))
+        {
+            return Err(CONFLICT);
+        }
+    }
+    Ok(())
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]

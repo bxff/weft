@@ -9,11 +9,17 @@ import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
 import { RefResolver } from '../../packages/sync-engine/src/refs'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, notebook_pages, revise_pages, independent_move, valid_image, merge_ink } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
 export type NotebookKey = { relay: string; library: string; key: string }
+export type PageSource = {
+    docType: 'pdf' | 'epub'
+    fileIndex: number | null
+    pdfId: string | null
+    zoom: { centerX: number; pageWidth: number; pageHeight: number } | null
+}
 export type RevisionInfo = {
     revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
     action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate'
@@ -866,7 +872,8 @@ export class Notebook {
     }
 
     private async append(writer: string, parent: string, changes: Changes, action: Action, source: string) {
-        const sealed = this.index.prepare(writer, parent, action, source, changes)
+        const sealed = action === Action.Restore ? await this.prepareRestore(writer, parent, source, changes)
+            : this.index.prepare(writer, parent, action, source, changes)
         const id = Vault.id(sealed)
         const tip = this.tips.get(writer)
         const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
@@ -910,6 +917,15 @@ export class Notebook {
             throw Error('Wrong revision receipts')
     }
 
+    private async route(id: string, sealed: Uint8Array) {
+        const route = this.index.routing(id, sealed, true)
+        const [, parent, source, ...pages] = route
+        if (!parent || !source || !pages.length) return route
+        const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
+        this.index.check_restore(parent, source, pages, current, earlier)
+        return route.slice(0, 2)
+    }
+
     async flushDraft(writer: string, signal?: AbortSignal) {
         const rows: Upload[] = []
         let batch = true
@@ -934,7 +950,7 @@ export class Notebook {
                 if (this.unsent.has(id)) await this.publish(id, signal)
                 continue
             }
-            const [branch, parent, source] = this.index.routing(id, sealed, true)
+            const [branch, parent, source] = await this.route(id, sealed)
             if (branch !== writer || !parent || source || this.unsent.has(parent) && rows.at(-1)?.[3] !== parent)
                 throw Error('Invalid draft chain')
             rows.push(upload(this.library, branch, parent, id, sealed))
@@ -945,16 +961,15 @@ export class Notebook {
 
     private async checkPages(parent: string, source: string) {
         const [catalogue, base, after] = this.index.check_pages(parent, source)
-        if (!catalogue) return
+        if (!catalogue || !base) return
         const read = async (id: string, key: string) => {
             const bytes = await this.read(id, key)
             if (!bytes) throw 'Overlapping edits'
             return bytes
         }
-        const bytes = await read(catalogue, 'content')
-        if (base && after) independent_move(await read(base, 'metadata'), await read(after, 'metadata'),
-            await read(base, 'content'), bytes)
-        this.index.check_pages(parent, source, bytes)
+        const bytes = await read(catalogue, 'content'), prior = await read(base, 'content')
+        if (after) independent_move(await read(base, 'metadata'), await read(after, 'metadata'), prior, bytes)
+        this.index.check_pages(parent, source, bytes, prior)
     }
 
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
@@ -968,7 +983,8 @@ export class Notebook {
             throw Error('Reopen this draft')
         }
         if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
-        const sealed = this.index.prepare(branch, parent, action, source, changes)
+        const sealed = action === Action.Restore ? await this.prepareRestore(branch, parent, source, changes)
+            : this.index.prepare(branch, parent, action, source, changes)
         const id = Vault.id(sealed)
         if (this.cursor) await this.persist('pending/' + id, null, sealed)
         else {
@@ -976,6 +992,11 @@ export class Notebook {
             await this.store.setStrict(this.prefix + 'pending/' + id, sealed)
         }
         return id
+    }
+
+    private async prepareRestore(branch: string, parent: string, source: string, changes: Changes) {
+        const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
+        return this.index.prepare_restore(branch, parent, source, changes, current, earlier)
     }
 
     async stageRestore(branch: string, parent: string, source: string, page: string) {
@@ -1095,7 +1116,7 @@ export class Notebook {
             await this.confirm(id, signal)
         } else {
             const sealed = await this.required(local ? id : 'pending/' + id)
-            const route = this.index.routing(id, sealed, this.unsent.has(id) || !this.index.contains(id))
+            const route = await this.route(id, sealed)
             await this.send(id, sealed, route, signal)
         }
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
@@ -1178,13 +1199,28 @@ export class Notebook {
         }
     }
 
-    private async nativePage(tip: string, page: string) {
+    private async pageSource(tip: string, page: string): Promise<PageSource | undefined> {
         const content = await this.read(tip, 'content')
-        if (!content || !notebook_pages(content).includes(page)) throw Error('Page is no longer in this notebook')
+        if (!content) throw Error('Missing notebook catalogue')
+        const c = decode(content)
+        const mapped = page_index(content, page)
+        if (c.fileType === 'notebook') return
+        const pdfId = this.index.pdf_id(tip) ?? null
+        if (!pdfId && (c.fileType === 'pdf' || mapped >= 0)) throw Error('Missing PDF background')
+        const { customZoomCenterX: centerX, customZoomPageWidth: pageWidth, customZoomPageHeight: pageHeight } = c
+        const zoom = [centerX, pageWidth, pageHeight].every(Number.isFinite) && pageWidth > 0 && pageHeight > 0
+            ? { centerX, pageWidth, pageHeight } : null
+        return { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom }
+    }
+
+    private async nativePage(tip: string, page: string) {
+        const source = await this.pageSource(tip, page)
         const key = page + '/ink'
         const before = await this.read(tip, key)
-        if (!before) throw Error('Missing native page')
-        return { key, before, doc: parseTextPage(before) }
+        // Source pages are sparse until their first annotation. A missing
+        // file in a notebook or a previously saved page is never a blank.
+        if (!before && (!source || this.index.ever_saved(tip, key))) throw Error('Missing native page')
+        return { key, before, source, doc: before ? parseTextPage(before) : RmDocument.empty(page) }
     }
 
     async text(tip: string, page: string) {
@@ -1192,8 +1228,8 @@ export class Notebook {
     }
 
     async page(tip: string, page: string) {
-        const { doc } = await this.nativePage(tip, page)
-        return { doc, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
+        const { doc, source } = await this.nativePage(tip, page)
+        return { doc, source, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
     }
 
     async saveText(parent: string, page: string, draft: string) {
@@ -1231,8 +1267,14 @@ export class Notebook {
             throw Error('Sync your changes before restoring this page')
         }
         const versions = this.index.page_saves(parent, page)
+        const paper = await this.pageSource(parent, page)
+        const matchesPaper = (other?: PageSource) => paper?.docType === other?.docType &&
+            paper?.fileIndex === other?.fileIndex && paper?.pdfId === other?.pdfId
+        if (!versions[0] || paper && versions[0] !== parent && !matchesPaper(await this.pageSource(versions[0], page))) {
+            versions.unshift(parent)
+        }
         const sources = versions.map(id => this.index.restored_from(id))
-        return { parent, versions, sources, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+        return { parent, versions, sources, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
     }
 
     async restorePage(page: string, parent: string, source: string) {
@@ -1242,14 +1284,14 @@ export class Notebook {
             if (parent !== history.parent || history.versions.indexOf(source) <= 0) throw Error('Page history changed')
             if (history.matchesCurrent(source)) return parent
             const changes = this.index.page_restore(parent, source, page)
-            const sealed = this.index.prepare(this.library, parent, Action.Restore, source, changes)
+            const sealed = await this.prepareRestore(this.library, parent, source, changes)
             const id = Vault.id(sealed)
             await this.send(id, sealed, [this.library, parent], undefined, true)
             return id
         })
     }
 
-    async editorPage(page: string, preview?: string): Promise<PageJournal> {
+    async editorPage(page: string, preview?: string): Promise<PageJournal & { source: PageSource | undefined }> {
         const revision = preview ?? this.editorTip()
         if (!preview && !this.head(this.editorId)) this.displayed = revision
         return {
@@ -1275,7 +1317,8 @@ export class Notebook {
             if ((await this.pages(base)).includes(page)) throw Error('Page was retired')
         }
         this.requireParent(parent, fromCanvas)
-        if (!sameBytes(before, doc.serialize())) throw Error('Unsupported native page')
+        const originalPage = doc.serialize()
+        if (before && !sameBytes(before, originalPage)) throw Error('Unsupported native page')
         const authorUuid = this.editorAuthor
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
         let imageMoves: ApplyResult['imageMoves']
@@ -1307,7 +1350,7 @@ export class Notebook {
         if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
         if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
         let revision = parent
-        if (next || !sameBytes(before, after)) {
+        if (next || !sameBytes(originalPage, after)) {
             const changes = new Changes()
             changes.put(key, before, after)
             if (next) changes.put(shapes, prior, next)

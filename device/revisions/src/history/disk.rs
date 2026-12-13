@@ -381,28 +381,29 @@ impl Journal {
 
     #[cfg(feature = "relay")]
     pub(crate) fn check_pages(&self, parent: &str, source: &str) -> io::Result<()> {
-        let check = |bytes| {
+        let check = |bytes, prior| {
             self.history
-                .check_pages(parent, source, bytes)
+                .check_pages(parent, source, bytes, prior)
                 .map_err(io::Error::other)
         };
         let read = |id, key| {
             self.read(id, key)?
                 .ok_or_else(|| io::Error::other("Overlapping edits"))
         };
-        let inputs = check(None)?;
-        if let Some(id) = inputs.first() {
+        let inputs = check(None, None)?;
+        if let [id, base, edits @ ..] = inputs.as_slice() {
             let pages = read(id, "content")?;
-            if let [_, base, after] = inputs.as_slice() {
+            let prior = read(base, "content")?;
+            if let [after] = edits {
                 crate::catalogue::independent_move(
                     &read(base, "metadata")?,
                     &read(after, "metadata")?,
-                    &read(base, "content")?,
+                    &prior,
                     &pages,
                 )
                 .map_err(io::Error::other)?;
             }
-            check(Some(pages))?;
+            check(Some(pages), Some(prior))?;
         }
         Ok(())
     }
@@ -415,6 +416,16 @@ impl Journal {
             .map_err(io::Error::other)?;
         if let [_, parent, source] = route.as_slice() {
             self.check_pages(parent, source)?;
+        } else if let [_, parent, source, pages @ ..] = route.as_slice() {
+            self.history
+                .check_restore(
+                    parent,
+                    source,
+                    pages.to_vec(),
+                    self.read(parent, "content")?,
+                    self.read(source, "content")?,
+                )
+                .map_err(io::Error::other)?;
         }
         Ok(route)
     }

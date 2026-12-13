@@ -1322,6 +1322,57 @@ test('a new browser can restore a save from the middle of an offline edit sessio
     }
 })
 
+test('a PDF gains its first annotation without changing the source or following a replacement', async () => {
+    const relay = startCloud({ port: 0, encryptedSync: true })
+    const key = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const token = relay.store.mintApiKey('u', 'paper', true).key
+    const open = () => Notebook.open(key, async () => token, new MemoryStorage())
+    const a = await open(), b = await open()
+    try {
+        const page = crypto.randomUUID(), note = crypto.randomUUID(), live = key.library
+        const pdf = await Bun.file('fixtures/encrypted-blank-page.pdf').bytes()
+        const seed = new Changes()
+        seed.put('pdf', undefined, pdf)
+        seed.put(page + '/photo.png', undefined, await Bun.file('fixtures/test-photo.png').bytes())
+        seed.put('content', undefined, encode(JSON.stringify({ fileType: 'pdf', formatVersion: 2, cPages: { pages: [
+            { id: page, idx: { value: 'bb' }, redir: { value: 0 } }, { id: note, idx: { value: 'aa' } },
+        ] } })))
+        const root = await a.stage(live, 'new', seed)
+        await a.publish(root)
+        expect(await a.pages(root)).toEqual([note, page])
+        expect((await a.page(root, note)).source?.fileIndex).toBeNull()
+        const journal = await a.editorPage(page)
+        expect(journal.source).toMatchObject({ docType: 'pdf', fileIndex: 0, pdfId: Vault.id(pdf) })
+        expect((await a.editorHistory(page)).versions).toEqual([root])
+        expect((await journal.commit(root, [])).revision).toBe(root)
+        expect(await a.read(root, page + '/ink')).toBeUndefined()
+        const first = await a.saveText(root, page, 'First')
+        await a.saveText(first, page, 'Second')
+        expect(await a.syncEditor()).toEqual([])
+        await b.pull()
+        const tip = b.head(live)!
+        expect(await b.text(tip, page)).toBe('Second')
+        expect(await b.text(first, page)).toBe('First')
+        expect(await b.read(tip, 'pdf')).toEqual(pdf)
+        expect((await b.page(tip, page)).source).toEqual(journal.source)
+        const update = new Changes()
+        update.put('pdf', pdf, new Uint8Array([...pdf, 10]))
+        const replacement = await b.stage(live, tip, update)
+        await b.publish(replacement)
+        expect((await b.editorHistory(page)).versions[0]).toBe(replacement)
+        const stale = await a.saveText(a.editorTip(), page, 'Offline')
+        expect(await a.syncEditor()).toEqual([stale])
+        expect(await a.text(stale, page)).toBe('Offline')
+        expect(await a.text(replacement, page)).toBe('Second')
+        await expect(b.restorePage(page, replacement, first)).rejects.toBe('Page background changed')
+    } finally {
+        a.close()
+        b.close()
+        relay.stop()
+        relay.store.close()
+    }
+})
+
 test('offline text writers keep distinct authors and preserve the native ink', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)

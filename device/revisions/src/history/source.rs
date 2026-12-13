@@ -145,6 +145,12 @@ impl History {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl History {
+    /// Stable across annotations. The part record binds every chunk of a
+    /// large PDF, even if only its last chunk changes.
+    pub fn pdf_id(&self, tip: &str) -> Option<String> {
+        self.background(tip).map(|file| hex::encode(file.digest))
+    }
+
     pub fn source_parts(&self, tip: &str, key: &str) -> Vec<String> {
         if !matches!(key, "pdf" | "epub") {
             return Vec::new();
@@ -153,6 +159,14 @@ impl History {
             .version(tip, &format!("{key}.parts"))
             .map_or(0, |v| v.len as usize / RECORD);
         (1..n.min(PIECES)).map(|i| part(key, i)).collect()
+    }
+}
+
+impl History {
+    pub(super) fn background(&self, tip: &str) -> Option<Fingerprint> {
+        self.version(tip, "pdf.parts")
+            .filter(|record| record.len != 0)
+            .or_else(|| self.version(tip, "pdf").filter(|file| file.len != 0))
     }
 }
 
@@ -196,7 +210,13 @@ fn a_source_is_visible_only_as_a_complete_file() {
             .is_err());
     }
     assert_eq!(log.history().head(&live).as_ref(), Some(&big));
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() = 5;
+    let revised = capture(&mut log, &changed);
+    let first = log.history().pdf_id(&big).unwrap();
+    assert_ne!(log.history().pdf_id(&revised).unwrap(), first);
     let short = capture(&mut log, &bytes[..CHUNK]);
+    assert_ne!(log.history().pdf_id(&short).unwrap(), first);
     assert_eq!(log.history().changed_keys(&short).unwrap(), ["pdf"]);
     drop(log);
     let log = open();

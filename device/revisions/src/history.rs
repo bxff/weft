@@ -196,6 +196,17 @@ fn adding_an_author_and_a_stroke_reuses_the_ink_between_them() {
 pub struct Changes(Vec<(String, Patch)>);
 
 impl Changes {
+    fn restored_pages(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(key, _)| page(key))
+            .filter(|id| crate::catalogue::uuid(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     // Retirement changes the catalogue. A page restore must keep its native file.
     fn check_ink(&self) -> Result<(), &'static str> {
         if self
@@ -762,6 +773,21 @@ impl History {
         if base == source {
             return Err(STALE);
         }
+        // Keep an annotation made against an older PDF with that PDF. The
+        // source and the annotated page have different file keys.
+        if proposal && self.background(parent) != self.background(source) {
+            for (replacement, other) in [(parent, source), (source, parent)] {
+                if self.background(replacement) != self.background(&base)
+                    && self.latest_since(other, &base).iter().any(|(key, file)| {
+                        crate::catalogue::uuid(page(key))
+                            && file.value != self.version(&base, key)
+                            && file.value != self.version(replacement, key)
+                    })
+                {
+                    return Err("Overlapping edits");
+                }
+            }
+        }
         let (start, fork) = self.origin(source)?;
         let mut groups = BTreeMap::new();
         for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
@@ -965,6 +991,22 @@ impl History {
             }
         }
         changes
+    }
+
+    fn check_background<'a>(
+        &self,
+        prior: &str,
+        current: &str,
+        before: Option<Vec<u8>>,
+        after: Option<Vec<u8>>,
+        pages: impl Iterator<Item = &'a str>,
+    ) -> Result<(), &'static str> {
+        if hash(before.as_deref()) != self.version(prior, "content")
+            || hash(after.as_deref()) != self.version(current, "content")
+        {
+            return Err(INVALID);
+        }
+        crate::catalogue::same_background(&before.ok_or(INVALID)?, &after.ok_or(INVALID)?, pages)
     }
 
     fn validate(&self, packet: &Packet, proposal: bool) -> Result<Files, &'static str> {
@@ -1213,6 +1255,7 @@ impl History {
         parent: &str,
         source: &str,
         content: Option<Vec<u8>>,
+        original: Option<Vec<u8>>,
     ) -> Result<Vec<String>, &'static str> {
         if !self.on_branch(&self.live, parent) {
             return Err(STALE);
@@ -1249,19 +1292,23 @@ impl History {
             return Ok(if required.is_empty() {
                 vec![]
             } else {
-                vec![catalogue.to_owned()]
+                vec![catalogue.to_owned(), base]
             });
         };
-        if hash(Some(&bytes)) != self.version(catalogue, "content") {
-            return Err(INVALID);
-        }
-        for id in crate::catalogue::notebook_pages(&bytes)? {
-            required.remove(id.as_str());
-        }
         if !required.is_empty() {
-            return Err("Concurrent page retirement");
+            self.check_background(
+                &base,
+                catalogue,
+                original,
+                Some(bytes),
+                required.into_iter(),
+            )?;
         }
         Ok(vec![])
+    }
+
+    pub fn ever_saved(&self, tip: &str, key: &str) -> bool {
+        self.file_saves_since(tip, ROOT, key).next().is_some()
     }
 
     /// Files that need three-way reconciliation on the client.
@@ -1307,6 +1354,55 @@ impl History {
             .map(|p| p.0)
     }
 
+    // For an older page save, a matching PDF alone is insufficient. A
+    // catalogue edit can redirect the same page ID to a different sheet.
+    pub fn check_restore(
+        &self,
+        parent: &str,
+        source: &str,
+        pages: Vec<String>,
+        current: Option<Vec<u8>>,
+        earlier: Option<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        if !pages.is_empty()
+            && (self.background(parent) != self.background(source)
+                || self.version(parent, "content") != self.version(source, "content")
+                    && self
+                        .check_background(
+                            source,
+                            parent,
+                            earlier,
+                            current,
+                            pages.iter().map(String::as_str),
+                        )
+                        .is_err())
+        {
+            return Err("Page background changed");
+        }
+        Ok(())
+    }
+
+    pub fn prepare_restore(
+        &self,
+        branch: String,
+        parent: String,
+        source: String,
+        changes: Changes,
+        current: Option<Vec<u8>>,
+        earlier: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, &'static str> {
+        self.check_restore(&parent, &source, changes.restored_pages(), current, earlier)?;
+        self.seal(Packet {
+            header: Header {
+                branch,
+                parent,
+                source,
+                action: Action::Restore,
+            },
+            changes,
+        })
+    }
+
     pub fn prepare(
         &self,
         branch: String,
@@ -1315,6 +1411,9 @@ impl History {
         source: String,
         changes: Changes,
     ) -> Result<Vec<u8>, &'static str> {
+        if action == Action::Restore {
+            return self.prepare_restore(branch, parent, source, changes, None, None);
+        }
         // A replica's first stroke can finish after a pull. validate() still
         // requires its parent to be an authenticated live revision.
         let live = self.tip(&self.live);
@@ -1362,6 +1461,14 @@ impl History {
         let mut route = vec![h.branch, h.parent];
         if proposal && h.action == Action::Merge {
             route.push(h.source);
+        } else if proposal && h.action == Action::Restore {
+            // Pending packets may have been staged by an older editor. Recheck
+            // the paper locally at submission. Only branch and parent go out.
+            let pages = packet.changes.restored_pages();
+            if !pages.is_empty() {
+                route.push(h.source);
+                route.extend(pages);
+            }
         }
         Ok(route)
     }
