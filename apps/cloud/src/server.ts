@@ -672,6 +672,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             .map(([scope]) => scope), 200, headers);
         }
         if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
+        if (req.method === "POST" && url.searchParams.has("sizes")) {
+          if (!Array.isArray(have) || have.length > 8192 || have.some((scope, i) =>
+            typeof scope !== "string" || !/^[a-f0-9]{32}$/.test(scope) || i > 0 && scope <= have[i - 1]))
+            return json({ error: "Invalid notebook list" }, 400, headers);
+          return json(revisions.syncedSizes(user, have), 200, headers);
+        }
         if (!validTips(have)) {
           return json({ error: "Invalid revision list" }, 400, headers);
         }

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { formatBytes } from '$lib/utils'
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
@@ -98,7 +99,7 @@
             trigger?.focus({ preventScroll: true })
         })
     }
-    const sorts = { lastModified: 'Last modified', lastOpened: 'Last opened', created: 'Date created', name: 'Name' }
+    const sorts = { lastModified: 'Last modified', lastOpened: 'Last opened', created: 'Date created', name: 'Name', size: 'Synced size' }
     type Sort = keyof typeof sorts
     let sortMode = $state<Sort>('lastModified')
     onMount(() => {
@@ -122,7 +123,25 @@
     })
     const date = (item: Item) => sortMode === 'created' ? Number(item.metadata.createdTime) || 0 :
         Math.max(dates?.get(item.document) ?? 0, Number(sortMode === 'lastOpened' ? item.metadata.lastOpened : item.metadata.lastModified) || 0)
+    let sizes = $state.raw<Map<string, number>>()
+    const sizeList = $derived(sortMode === 'size' && [...entries.values()]
+        .filter(item => item.kind !== 'folder' && !item.availability).map(item => item.document).join())
+    $effect(() => {
+        sizes = undefined
+        if (!sizeList || !library || canvas || !connected || access.localOnly) return
+        const request = new AbortController()
+        void library.syncedSizes(request.signal).then(values => {
+            if (!request.signal.aborted) sizes = values
+        }).catch(() => {})
+        return () => request.abort()
+    })
+    const size = (item: Item) => item.availability ? 0 : sizes?.get(item.document) ?? 0
+    const order = (item: Item) => sortMode === 'name' ? 0 : sortMode === 'size' ? size(item) : date(item)
     function caption(item: Item) {
+        if (sortMode === 'size') {
+            const n = size(item)
+            return n ? formatBytes(n) : ''
+        }
         const time = date(item)
         return time > 0 ? new Date(time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
             : sortMode === 'lastOpened' ? 'Never opened' : ''
@@ -130,7 +149,7 @@
     const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder))
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
-        Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || (sortMode === 'name' ? 0 : date(b) - date(a)) || byName(a, b)))
+        Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
     const syncLabel = (item: Item) => item.availability === 'tablet' ? 'Not syncing'
         : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'
 

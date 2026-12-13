@@ -5,6 +5,8 @@ description: Organize notebooks, import pages and move notes onto a revised PDF.
 
 The cover in [My files](/library) comes from your tablet. If the tablet hasn’t sent a thumbnail, you’ll see a file icon.
 
+Choose **Sort documents → Synced size** to find large files. Sizes include synced attachments and history. They’re available online for files synced to Weft.
+
 ## Choose what syncs
 
 In [Settings](/settings), open **Storage & sync**. Uncheck a notebook or folder to pause it. It disappears from **My files** in Weft. Copies already saved on the relay stay there. Check it again to resume. A notebook you paused separately stays paused when you turn its folder back on.

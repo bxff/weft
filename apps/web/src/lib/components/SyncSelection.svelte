@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { formatBytes } from '$lib/utils'
     import { ChevronLeft, ChevronRight } from '@lucide/svelte'
     import type { Library } from '../../../../../device/revisions/client'
 
@@ -15,15 +16,10 @@
     const visible = $derived(items.filter(item => item.metadata.parent === (folder?.document ?? ''))
         .sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') ||
             a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
-
-    function size(n: number) {
-        const scale = n >= 2 ** 30 ? 3 : n >= 2 ** 20 ? 2 : n >= 1024 ? 1 : 0
-        return (n / 1024 ** scale).toLocaleString(undefined, { maximumFractionDigits: 1 }) + ' ' + ['bytes', 'KiB', 'MiB', 'GiB'][scale]
-    }
 </script>
 
 {#if usage}
-    <p class="my-3 font-medium">{size(usage.bytes)}{usage.limit ? ' of ' + size(usage.limit) : ''} used</p>
+    <p class="my-3 font-medium">{formatBytes(usage.bytes)}{usage.limit ? ' of ' + formatBytes(usage.limit) : ''} used</p>
 {/if}
 <p>Uncheck a file or folder to pause sync. Copies already in Weft stay saved.</p>
 {#if items.length}

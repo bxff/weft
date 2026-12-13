@@ -29,6 +29,7 @@ test("a marked encrypted preview continues a branch written with text IDs and em
     expect(log.append("u", next, () => null)).toEqual({ id: next.id, head: next.id });
     expect(log.since("u", library, [id])).toEqual([{ id: next.id, branch: main, parent: id }]);
     expect([...log.export("u")].map(row => row.id)).toEqual([id, next.id]);
+    expect(log.syncedSizes("u", [library])).toEqual([2 * (packet(1).length + REVISION_OVERHEAD)]);
     expect(EncryptedRevisions.backupDigest(db)?.required).toBe(false);
     db.run("UPDATE encrypted_revisions SET library=?", [Buffer.from(library, "hex")]);
     expect(() => EncryptedRevisions.backupDigest(db)).toThrow("Invalid encrypted revision storage");
@@ -181,6 +182,10 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     server.store.setUserQuota("group", null);
     expect(await (await commit(group)).json()).toEqual([a, b, c]);
     const charged = usage();
+    const sizes = [main, library, draft];
+    expect(await (await pull(sizes, "?sizes=1", "group")).json()).toEqual([null, 2 * charged / 3, charged / 3]);
+    expect(await (await pull(sizes, "?sizes=1", "other")).json()).toEqual([null, null, null]);
+    expect((await pull([draft, draft], "?sizes=1", "group")).status).toBe(400);
     server.store.setUserQuota("group", charged);
     // A retry may repeat the staging request after a committed response was lost.
     expect((await stage("group")).status).toBe(200);
@@ -419,6 +424,7 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,device)
       VALUES ('u',?,?,?,1,1,'returning',?)`, [Buffer.from(main, "hex"), library, b, store.deviceId(tablet["x-device-token"])!]);
     expect((await get(tablet)).status).toBe(423);
+    expect(log.syncedSizes("u", [main])).toEqual([null]);
     expect((await put(packet(4), c)).status).toBe(423);
     db.run("UPDATE sync_window SET state='online'");
     const marker = Buffer.alloc(64, 2), next = digest(marker);

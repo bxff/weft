@@ -339,6 +339,7 @@ const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
 const visitKey = (key: NotebookKey) => 'visited/' + key.relay + '/' + key.library + '/'
 const windowControl = Symbol()
+const usage = Symbol()
 
 function availability(value: unknown): Availability {
     const { free, limit, paused, capacity, status } = value as Availability
@@ -765,6 +766,22 @@ export class Library {
             if (!pins.length || pins.some(([scope]) => !scopes.has(scope))) throw invalid
         }
         return { directory: profileDirectory(library, key, relay, directory.from, pins), sync: tabletConnection(relay, sync.token, sync.replica) }
+    }
+
+    async syncedSizes(signal?: AbortSignal) {
+        const { entries, root, trash, excluded } = this.#current
+        const docs = new Map<string, string>()
+        for (const { book, document } of entries) {
+            if (book && !this.#unavailable[book.library] && !trash.has(document) && !excluded.has(document))
+                docs.set(book.library, document)
+        }
+        const scopes = [...docs.keys()].sort()
+        const bytes = scopes.length ? await root[usage](scopes, signal) : []
+        if (!Array.isArray(bytes) || bytes.length !== scopes.length ||
+            bytes.some(n => n !== null && (!Number.isSafeInteger(n) || n <= 0))) throw Error('Invalid usage')
+        const result = new Map<string, number>()
+        scopes.forEach((scope, i) => { if (bytes[i] !== null) result.set(docs.get(scope)!, bytes[i]) })
+        return result
     }
 
     // The browsing cache is local. Sorting must never count as opening a file.
@@ -1412,6 +1429,10 @@ export class Notebook {
             const response = await book.request('', signal, { body: encode(tips) })
             if (!Array.isArray(await response.json())) throw Error('Incomplete notebook history')
         } finally { book.close() }
+    }
+
+    async [usage](scopes: string[], signal?: AbortSignal) {
+        return (await this.request('?sizes=1', signal, { body: encode(scopes) })).json()
     }
 
     async [windowControl](value: unknown, force: boolean, signal?: AbortSignal) {

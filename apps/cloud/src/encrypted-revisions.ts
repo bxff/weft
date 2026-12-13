@@ -304,6 +304,16 @@ export class EncryptedRevisions {
       WHERE user_id=? AND library=? AND state!='online'`, [device, replica, Date.now(), user, scope]);
   }
 
+  syncedSizes(user: string, scopes: string[]) {
+    const scope = this.binary ? "unhex(q.value)" : "q.value";
+    return this.db.query<{ n: number | null }, string[]>(`
+      SELECT CASE WHEN w.state IS NULL OR w.state='online' THEN
+        (SELECT sum(length(bytes)+${REVISION_OVERHEAD}) FROM encrypted_revisions WHERE user_id=?1 AND library=${scope})
+      END n FROM json_each(?2) q LEFT JOIN sync_window w ON w.user_id=?1 AND w.library=${scope}
+      ORDER BY q.key
+    `).all(user, JSON.stringify(scopes)).map(row => row.n);
+  }
+
   sequence(user: string, scope: string) {
     return this.db.query<{ n: number }, Identifier[]>(
       "SELECT coalesce(max(seq),0) n FROM encrypted_revisions WHERE user_id=? AND library=?").get(user, this.key(scope))!.n;
