@@ -289,6 +289,35 @@ pub(super) struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
+    // A first pen save can split runs at existing insertions and write the
+    // previously implicit default width. Check the characters and origins.
+    pub(super) fn reflow_of(&self, old: &Self) -> bool {
+        let shell = &self.shell;
+        let prior = &old.shell;
+        if self.styles != old.styles
+            || shell != prior
+                && !(prior.clean
+                    && prior.stamp.is_none()
+                    && shell.clean
+                    && shell.header == prior.header
+                    && shell.id == prior.id
+                    && shell.before.starts_with(prior.before)
+                    && shell.stamp == Some(END)
+                    && shell.after == [0x24, 0, 0, 0, 0])
+        {
+            return false;
+        }
+        let id = |(links, value): (Links, Character)| (links.id, value);
+        self.runs.validate(&old.runs).is_some()
+            && self
+                .runs
+                .sorted()
+                .into_iter()
+                .flat_map(Run::chars)
+                .map(id)
+                .eq(old.runs.sorted().into_iter().flat_map(Run::chars).map(id))
+    }
+
     pub(super) fn records(&self) -> usize {
         self.runs.0.len() + self.styles.len()
     }
@@ -371,6 +400,14 @@ impl<'a> Text<'a> {
             self.check_styles(base)?;
             return Some(self.clone());
         };
+        if base == head && self.shell != current.shell {
+            if self.reflow_of(current) {
+                return Some(self.clone());
+            }
+            if current.reflow_of(self) {
+                return Some(current.clone());
+            }
+        }
         require(self.shell.id == current.shell.id && base.unwrap_or(current).shell == self.shell)?;
         let empty = Runs::default();
         let old = base.map_or(&empty, |t| &t.runs);

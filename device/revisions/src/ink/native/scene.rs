@@ -149,15 +149,15 @@ fn pen_tail(
     Some(start)
 }
 
-// A post-install save can append pen input to a page with typed text
-// or photos. Require the original record stream and slots, and validate
-// the new origins before using the install as the writer's predecessor.
+// Prove that a save after an interrupted delivery includes the installed ink.
 #[cfg(unix)]
 pub(crate) fn appended_to(parent: Option<&[u8]>, target: &[u8], after: &[u8]) -> Option<()> {
     let names = authors(after)?;
     let old = authors(target)?;
     let scene = Page::read(after, &Slots::new(&names, &names)?)?;
-    let start = pen_tail((target, &old), (&scene, after, &names))?;
+    let Some(start) = pen_tail((target, &old), (&scene, after, &names)) else {
+        return reanchored(parent?, target, &old, scene, &names);
+    };
     let occupied = if let Some(parent) = parent {
         let page = Page::read(parent, &Slots::new(&authors(parent)?, &names)?)?;
         Some(ranges(&page.items)?)
@@ -170,6 +170,65 @@ pub(crate) fn appended_to(parent: Option<&[u8]>, target: &[u8], after: &[u8]) ->
     }
     scene.distinct(ranges(&scene.items)?)?;
     scene.verify(&fresh, HashSet::new())
+}
+
+#[cfg(unix)]
+fn reanchored<'a>(
+    prior: &[u8],
+    target: &'a [u8],
+    old: &Table,
+    scene: Page<'a>,
+    names: &Table,
+) -> Option<()> {
+    // The first pen save can move strokes into new text anchors. Only
+    // accept this when the delivery added pens and each previous record
+    // is intact or has a unique, explicit successor in the saved page.
+    let installed = Page::read(target, &Slots::new(old, names)?)?;
+    pen_tail((prior, &authors(prior)?), (&installed, target, old))?;
+    let moves = scene.translations(&installed)?;
+    require(
+        !moves.is_empty()
+            && installed
+                .items
+                .iter()
+                .all(|(k, item)| scene.items.get(k) == Some(item) || moves.contains_key(k))
+            && installed
+                .layers
+                .iter()
+                .all(|(k, v)| scene.layers.get(k) == Some(v))
+            && installed
+                .trees
+                .iter()
+                .all(|(k, v)| scene.trees.get(k) == Some(v))
+            && (installed.info.is_none() || installed.info == scene.info)
+            && scene.same_unbound(&installed)
+            && scene.images == installed.images
+            && scene.opaque == installed.opaque
+            && scene.format == installed.format
+            && scene.text.as_ref()?.reflow_of(installed.text.as_ref()?),
+    )?;
+    let mut pen = false;
+    for (id, item) in &scene.items {
+        if installed.items.contains_key(id) {
+            continue;
+        }
+        match item.value {
+            Value::Line(_, _, None) if id.0 != 0 => pen = true,
+            Value::Line(_, _, Some(from)) if moves.get(&from)?.0 == *id => (),
+            Value::Group(layer) if !installed.layers.contains_key(&layer) => (),
+            _ => return None,
+        }
+    }
+    require(pen)?;
+    merge(
+        installed.clone(),
+        scene,
+        installed,
+        names,
+        Origin::Mirror,
+        &[],
+    )?;
+    Some(())
 }
 
 fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -190,13 +249,17 @@ pub(super) fn merge<'a>(
     verified: &[String],
 ) -> Option<Page<'a>> {
     let observed = matches!(origin, Origin::Mirror | Origin::Recheck);
-    if !observed
-        && [&base, &local, &live]
-            .iter()
-            .any(|page| page.layers.values().any(|n| n.target(0x7c).is_some()))
+    if [&base, &local, &live]
+        .iter()
+        .any(|page| page.layers.values().any(|n| n.target(0x7c).is_some()))
     {
-        let fixed = base.text == live.text && base.text == local.text;
-        let text = base.text.as_ref().filter(|_| fixed);
+        let text = base.text.as_ref().filter(|old| {
+            [&local, &live].iter().all(|p| {
+                p.text
+                    .as_ref()
+                    .is_some_and(|t| t == *old || t.reflow_of(old))
+            })
+        });
         local.anchors(&base, text)?;
         live.anchors(&base, text)?;
     }
@@ -209,6 +272,7 @@ pub(super) fn merge<'a>(
     let mut touched = HashSet::new();
     result.structure(&base, &local, table, observed, &mut touched)?;
     let mut new = result.merge_items(&base, &local, &live, origin)?;
+    result.follow_erases(&base, &local, &live, origin)?;
     result.images(&base, &local, &live, &new, verified, observed)?;
     result.keep_edited_layers(&base, &local, &live, &mut touched)?;
     // A changed selection or group link must be reachable, whichever
@@ -233,6 +297,65 @@ pub(super) fn merge<'a>(
 }
 
 impl<'a> Page<'a> {
+    // A move and a deletion both retire the old ID. When only one side
+    // kept the pen, apply the other side's explicit erase to its successor.
+    fn follow_erases(
+        &mut self,
+        base: &Self,
+        local: &Self,
+        live: &Self,
+        origin: Origin,
+    ) -> Option<()> {
+        let mut moved = None;
+        let mut erase = Vec::new();
+        for (&id, line) in &self.items {
+            let Value::Line(_, _, Some(from)) = line.value else {
+                continue;
+            };
+            let Some(old) = base.items.get(&from) else {
+                continue;
+            };
+            let Some((source, other)) = [(local, live), (live, local)]
+                .into_iter()
+                .find(|(_, p)| !p.items.contains_key(&id))
+            else {
+                continue;
+            };
+            let Some(mark) = other.items.get(&from) else {
+                continue;
+            };
+            if mark.value != Value::Empty {
+                continue;
+            }
+            match old.value {
+                Value::Line(..) if !base.items.contains_key(&id) => {
+                    let moves = moved.get_or_insert_with(|| self.translations(base));
+                    require(
+                        source.items.get(&from) == Some(&old.erase(old.header))
+                            && *mark == old.erase(mark.header)
+                            && moves.as_ref()?.get(&from)?.0 == id,
+                    )?;
+                }
+                // A later checkpoint can already contain either retirement.
+                // Only a match against a live predecessor can authorize it.
+                Value::Empty if origin == Origin::Recheck => {
+                    require(
+                        old == mark
+                            && source.items.get(&from) == Some(old)
+                            && base.items.get(&id).is_none_or(|i| i == line),
+                    )?;
+                }
+                _ => continue,
+            }
+            erase.push(id);
+        }
+        for id in erase {
+            let pen = self.items.get_mut(&id)?;
+            *pen = pen.erase(pen.header);
+        }
+        Some(())
+    }
+
     fn structure(
         &mut self,
         base: &Self,
@@ -271,11 +394,10 @@ impl<'a> Page<'a> {
                 require(
                     old.is_none()
                         && (node.target(0x7c).is_none()
-                            || (!observed
-                                && self
-                                    .trees
-                                    .get_index_of(&id)
-                                    .is_some_and(|index| index >= existing_trees))),
+                            || self
+                                .trees
+                                .get_index_of(&id)
+                                .is_some_and(|index| index >= existing_trees)),
                 )?;
                 added.push(Record::Layer(id));
                 node.clone()
@@ -294,7 +416,8 @@ impl<'a> Page<'a> {
             let next = if let Some(head) = &self.info {
                 node.combine(base.info.as_ref(), head, table, observed)?
             } else {
-                require(base.info.is_none() && node.extra.is_empty())?;
+                require(base.info.is_none())?;
+                node.check_layout()?;
                 added.push(Record::Info);
                 node.clone()
             };

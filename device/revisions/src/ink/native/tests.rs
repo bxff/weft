@@ -807,6 +807,45 @@ fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<
 
 #[cfg(unix)]
 #[test]
+fn first_pen_save_can_reanchor_delivered_ink_before_the_receipt() {
+    let prior = typed(2, Some("Plan"), false);
+    let mut page = Writer {
+        data: prior.clone(),
+        ..Writer::default()
+    };
+    let (from, to) = ((1, 36), (2, 37));
+    stroke(&mut page, from, END, 0, false);
+    let target = page.data;
+    let table = authors(&target).unwrap();
+    let mut next = read(&target);
+    let mut pen = next.items[&from];
+    next.items.insert(from, pen.erase(pen.header));
+    let erased = next.write(&table, &table, 0).unwrap();
+    pen.links.id = to;
+    pen.links.left = from;
+    let Value::Line(_, _, moved) = &mut pen.value else {
+        unreachable!()
+    };
+    *moved = Some(from);
+    next.items.insert(to, pen);
+    next.order.push(Record::Item(to));
+    let mut save = Writer {
+        data: next.write(&table, &table, 0).unwrap(),
+        ..Writer::default()
+    };
+    stroke(&mut save, (2, 38), to, 1, false);
+    assert!(appended_to(Some(&prior), &target, &save.data).is_some());
+    assert!(appended_to(Some(&prior), &target, &erased).is_none());
+    for (a, b) in [(&save.data, &erased), (&erased, &save.data)] {
+        let merged = merge(&target, a, b, true, &[]).unwrap();
+        let scene = read(&merged);
+        assert!(scene.items[&to].value == Value::Empty);
+        assert!(matches!(scene.items[&(2, 38)].value, Value::Line(..)));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
     use crate::{Journal, Vault};
     let dir = tempfile::tempdir()?;

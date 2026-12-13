@@ -404,7 +404,7 @@ pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
     }))
 }
 
-pub(crate) type Moves = HashMap<Portable, (Portable, [f64; 2])>;
+pub(crate) type Moves<T = Portable> = HashMap<T, (T, [f64; 2])>;
 
 // A move must be a new line naming a single, explicitly erased predecessor.
 // Align author slots and require identical origins on the tombstone. A
@@ -413,49 +413,69 @@ pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
     let names = authors(after)?;
     let old = Page::read(before, &Slots::new(&authors(before)?, &names)?)?;
     let new = Page::read(after, &Slots::new(&names, &names)?)?;
-    let occupied = ranges(&old.items)?;
     let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
-    let mut seen = HashSet::new();
     let mut moves = Moves::new();
-    for (&id, line) in &new.items {
-        let Value::Line((b, attr), _, Some(from)) = line.value else {
-            continue;
-        };
-        if from.0 == 0 {
-            continue;
-        }
-        if !seen.insert(from) {
-            moves.remove(&portable(from));
-            continue;
-        }
-        let Some(prior) = old.items.get(&from) else {
-            continue;
-        };
-        let Value::Line((a, previous), ..) = prior.value else {
-            continue;
-        };
-        if id.0 == 0
-            || prior.header[2] != 2
-            || line.header != prior.header
-            || line.parent != prior.parent
-            || attr != previous
-            || covering(&occupied, id).is_some()
-            || new.items.get(&from) != Some(&prior.erase(prior.header))
-            || old.unbound.contains_key(&from)
-            || new.unbound.contains_key(&id)
-            || [&old, &new].iter().any(|page| {
+    for (from, (id, delta)) in new.translations(&old)? {
+        let parent = old.items[&from].parent;
+        // An anchored pen uses the editor's text layout, not page coordinates.
+        if parent == new.items[&id].parent
+            && [&old, &new].iter().all(|page| {
                 page.layers
-                    .get(&line.parent)
-                    .is_some_and(|layer| layer.target(0x7c).is_some())
+                    .get(&parent)
+                    .is_none_or(|layer| layer.target(0x7c).is_none())
             })
         {
-            continue;
-        }
-        if let Some(delta) = translation(a, b) {
             moves.insert(portable(from), (portable(id), delta));
         }
     }
     Some(moves)
+}
+
+impl Page<'_> {
+    fn translations(&self, old: &Self) -> Option<Moves<Key>> {
+        let mut moves = Moves::new();
+        if !self
+            .items
+            .values()
+            .any(|i| matches!(i.value, Value::Line(_, _, Some(_))))
+        {
+            return Some(moves);
+        }
+        let occupied = ranges(&old.items)?;
+        let mut seen = HashSet::new();
+        for (&id, line) in &self.items {
+            let Value::Line((b, attr), time, Some(from)) = line.value else {
+                continue;
+            };
+            if !seen.insert(from) {
+                moves.remove(&from);
+                continue;
+            }
+            let Some(prior) = old.items.get(&from) else {
+                continue;
+            };
+            let Value::Line((a, previous), stamp, _) = prior.value else {
+                continue;
+            };
+            if from.0 == 0
+                || id.0 == 0
+                || prior.header[2] != 2
+                || line.header != prior.header
+                || attr != previous
+                || covering(&occupied, id).is_some()
+                || self.items.get(&from) != Some(&prior.erase(prior.header))
+                || old.unbound.contains_key(&from)
+                || self.unbound.contains_key(&id)
+                || time != stamp && (line.parent != prior.parent || time != id)
+            {
+                continue;
+            }
+            if let Some(delta) = translation(a, b) {
+                moves.insert(from, (id, delta));
+            }
+        }
+        Some(moves)
+    }
 }
 
 // Both inputs have passed pen_payload for v2. The first 30 bytes
@@ -611,6 +631,35 @@ struct Node<'a> {
 }
 
 impl<'a> Node<'a> {
+    // New scene info may include page bounds and orientation. Only copy
+    // these fields verbatim when their stamps need no author remapping.
+    fn check_layout(&self) -> Option<()> {
+        let mut b = self.extra;
+        for (code, size) in [(0x5c, 8), (0x6c, 32), (0x7c, 16), (0x8c, 16), (0x9c, 1)] {
+            if b.first() != Some(&(code as u8)) {
+                continue;
+            }
+            require(var(&mut b)? == code)?;
+            let mut data = field(&mut b)?;
+            if !matches!(code, 0x5c | 0x7c) {
+                tag(&mut data, 0x1f)?;
+                tag(&mut data, 0)?;
+                var(&mut data)?;
+                let value = sub(&mut data, 0x2c)?;
+                require(data.is_empty())?;
+                data = value;
+            }
+            require(
+                data.len() == size
+                    && (size <= 8
+                        || data
+                            .chunks_exact(8)
+                            .all(|v| f64::from_le_bytes(v.try_into().unwrap()).is_finite())),
+            )?;
+        }
+        require(b.is_empty())
+    }
+
     fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<Self> {
         let mut fields = BTreeMap::new();
         let mut read = |code: u8, kind: u8, optional: bool| -> Option<()> {
