@@ -589,6 +589,7 @@ export class Library {
         if (!files.length) throw Error('Expected at least one library entry')
         const { key: { relay }, tip, entries: saved } = this.#current
         const entries = saved.slice()
+        const known = new Map(saved.map((entry, i) => [entry.document, i]))
         for (const file of files) {
             if (typeof file !== 'string') {
                 entries.push({ document: file.document, metadata: file.metadata })
@@ -603,14 +604,26 @@ export class Library {
                 document_pages(content)
                 const metadata = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(meta)
                 const { key } = readKey(file, relay)
-                entries.push({ document: item.document, metadata, book: {
-                    library: item.library, key, revision: item.tip, kind: decode(content).fileType,
-                } })
+                const kind = decode(content).fileType
+                const i = known.get(item.document)
+                if (i === undefined) {
+                    entries.push({ document: item.document, metadata, book: { library: item.library, key, revision: item.tip, kind } })
+                    continue
+                }
+                // A registered notebook can rotate in another library. Keep
+                // the original registration and folder when updating its key.
+                known.delete(item.document)
+                const entry = saved[i]!, prior = entry.book
+                if (!prior || prior.library !== item.library || prior.kind !== kind ||
+                    !item.book.covers(prior.revision, entry.indexed ?? prior.revision) ||
+                    key !== prior.key && !key.startsWith(prior.key + '.'))
+                    throw Error('Key does not match the registered notebook')
+                if (key !== prior.key) entries[i] = { ...entry, book: { ...prior, key } }
             } finally {
                 item.book.close()
             }
         }
-        await this.#save(tip, entries)
+        if (entries.some((entry, i) => saved[i] !== entry)) await this.#save(tip, entries)
     }
 
     async #save(tip: string, entries: Entry[], initial?: Upload[]) {

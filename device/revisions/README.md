@@ -217,6 +217,8 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
+If you register the same notebook in two libraries and change keys in one, open the notebook there and pass its new `keyFile` to `otherLibrary.add([keyFile])`. This updates the key and keeps the notebook in its folder. If the key changes again during the update, repeat with the latest file.
+
 Each item in `library.list(true)` includes a `listingRevision`. To move one, call `await library.updateItem(item.document, item.listingRevision, { parent: folderId })`. Include `name` or `pinned` to change them in the same save.
 
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
