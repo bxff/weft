@@ -1953,3 +1953,68 @@ test('a saved replacement key opens the same history after a lost reply', async 
         rmSync(root, { recursive: true, force: true })
     }
 })
+
+test('offline tabs append independent canvas shapes to one durable editor', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const disk = new MemoryStorage(), page = crypto.randomUUID()
+    const open = (store = disk) => Notebook.open(profile, async () => key, store)
+    const a = await open()
+    const points = polylineToPoints([{ x: 10, y: 20 }, { x: 10, y: 40 }], { width: 40 })
+    const label = (shapeId: string, kind: 'text' | 'arrow' = 'text') => ({
+        type: 'upsert-shape' as const, parts: [{ partKey: 'glyph:0', strokes: [{ points, color: 'black' }] }],
+        shape: { shapeId, kind, props: { text: 'I' }, x: 10, y: 20, rotation: 0,
+            renderRevision: 'I', version: { ts: 1, actor: 'a' } },
+    })
+    try {
+        const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Tabs', '', page))
+        await a.publish(root)
+        const b = await open()
+        const first = await a.editorPage(page), second = await b.editorPage(page)
+        const x = await first.commit(root, [label('one')])
+        await expect(second.commit(root, [label('one')])).rejects.toThrow('Cannot advance draft')
+        await expect(second.commit(root, [label('arrow', 'arrow')])).rejects.toThrow('Cannot advance draft')
+        expect(b.editorTip()).toBe(root)
+        let patches = 0
+        const session = new OfflineSession(second, () => { patches++ })
+        await session.apply([label('two')])
+        expect(patches).toBe(1)
+        expect(session.currentOverlay.shapes.map(s => s.shapeId)).toEqual(['one', 'two'])
+        await expect(second.commit(root, [label('two')])).rejects.toThrow('Page changed')
+        await session.apply([label('three')])
+        const next = await first.commit(x.revision, [label('four')])
+        expect(b.editorAuthor).toBe(first.authorUuid)
+        expect(next.overlay.shapes.map(s => s.rendered[0]!.items[0]!.authorUuid)).toEqual([
+            first.authorUuid, second.authorUuid, second.authorUuid, first.authorUuid,
+        ])
+        await session.disposeAndDrainLocalWrites()
+        a.close()
+        b.close()
+        const reopened = await open()
+        expect(reopened.editorTip()).toBe(next.revision)
+        expect(await reopened.syncEditor()).toEqual([])
+        const fresh = await open(new MemoryStorage())
+        await fresh.pull()
+        expect((await fresh.page(fresh.editorTip(), page)).overlay.shapes.map(s => s.shapeId).sort())
+            .toEqual(['four', 'one', 'three', 'two'])
+        // Another client published an addition. The first tab adopts it and
+        // advances the local feed and editor pointer while this tab is offline.
+        const waiting = await open()
+        const journal = await waiting.editorPage(page)
+        await fresh.saveOps(fresh.editorTip(), page, [label('five')])
+        await fresh.syncEditor()
+        await reopened.syncEditor()
+        const sixth = await journal.commit(journal.revision, [label('six')])
+        expect(sixth.overlay.shapes.map(s => s.shapeId).sort()).toEqual(['five', 'four', 'one', 'six', 'three', 'two'])
+        await waiting.syncEditor()
+        await reopened.syncEditor()
+        const old = await waiting.editorPage(page)
+        await reopened.restorePage(page, reopened.head(profile.library)!, root)
+        await reopened.syncEditor()
+        await expect(old.commit(old.revision, [label('late')])).rejects.toThrow()
+        waiting.close()
+        fresh.close()
+        reopened.close()
+    } finally { cloud.stop() }
+})

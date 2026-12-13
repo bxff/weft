@@ -1,6 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
+import { bytesToUuidLE, RmDocument, writeBlocks, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
@@ -202,6 +202,7 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 }
 
 class NativeConflict extends Error {}
+class EditorConflict extends Error {}
 
 function samePaper(a?: PageSource, b?: PageSource) {
     return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId
@@ -211,6 +212,21 @@ function checkText(draft: string) {
     if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
         throw Error('Expected valid Unicode text up to 32,768 characters')
 }
+
+// A peer may add ink and register authors, but it cannot change the
+// existing projection, root text, background placement or layer graph.
+function onlyAppends(before: PageJournalBase, after: PageJournalBase) {
+    const authors = after.doc.authorTable()
+    for (const [slot, uuid] of before.doc.authorTable()) if (authors.get(slot) !== uuid) return false
+    const blocks = (doc: RmDocument) => doc.blocks.filter(b => b.type !== 'authorIds')
+    const old = blocks(before.doc), next = blocks(after.doc)
+    if (!sameBytes(writeBlocks(old), writeBlocks(next.slice(0, old.length))) ||
+        next.slice(old.length).some(b => b.type !== 'sceneLineItem' || b.deletedLength || !b.line)) return false
+    const shapes = new Map(after.overlay.shapes.map(s => [s.shapeId, s]))
+    return before.overlay.shapes.every(s => JSON.stringify(s) === JSON.stringify(shapes.get(s.shapeId))) &&
+        JSON.stringify(before.overlay.tombstones) === JSON.stringify(after.overlay.tombstones)
+}
+type PageJournalBase = Pick<PageJournal, 'doc' | 'overlay'>
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
     if (!data) return { shapes: [] }
@@ -777,30 +793,43 @@ export class Notebook {
         } finally { book.close() }
     }
 
+    private async resumeHistory() {
+        const cursor = await this.store.get(this.prefix + 'cursor')
+        if (sameBytes(cursor, this.cursor)) return
+        if (!cursor) throw Error('Missing local history')
+        this.installing = true
+        try {
+            const { count, last } = decode(cursor)
+            if (!Number.isSafeInteger(count) || count <= this.count) throw Error('Invalid history cursor')
+            // Read small windows of headers and authenticate each packet
+            // in journal order, including history from older clients.
+            let lastSeen
+            while (this.count < count) {
+                const rows: Header[] = []
+                const keys = Array.from({ length: Math.min(32, count - this.count) }, (_, i) => 'entry/' + (this.count + i))
+                await this.readBatch(keys, bytes => rows.push(decode(bytes)))
+                await this.readBatch(rows.map(r => r.id), (sealed, i) => {
+                    const { branch, parent, id } = rows[i]!
+                    this.checkOpen()
+                    this.history.receive(branch, parent, id, sealed)
+                    this.unsent.delete(id)
+                    this.count++
+                    lastSeen = id
+                })
+            }
+            if (last !== lastSeen) throw Error('Incomplete history')
+            this.cursor = cursor
+        } catch (error) {
+            this.close()
+            throw error
+        } finally { this.installing = false }
+    }
+
     static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'local') {
         const book = new Notebook(credential, token, store)
         if (signal) book.signal = signal
         try {
-            book.cursor = await store.get(book.prefix + 'cursor')
-            if (book.cursor) {
-                const { count, last } = decode(book.cursor)
-                if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
-                // Read small windows of headers and authenticate each packet
-                // in journal order, including history from older clients.
-                let lastSeen
-                while (book.count < count) {
-                    const rows: Header[] = []
-                    const keys = Array.from({ length: Math.min(32, count - book.count) }, (_, i) => 'entry/' + (book.count + i))
-                    await book.readBatch(keys, bytes => rows.push(decode(bytes)))
-                    await book.readBatch(rows.map(r => r.id), (sealed, i) => {
-                        const { branch, parent, id } = rows[i]!
-                        book.index.receive(branch, parent, id, sealed)
-                        book.count++
-                        lastSeen = id
-                    })
-                }
-                if (last !== lastSeen) throw Error('Incomplete history')
-            }
+            await book.resumeHistory()
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
             if (mode !== 'local') {
@@ -987,7 +1016,7 @@ export class Notebook {
 
     // One durable pointer per local writer. The authenticated parent links
     // already give us the queue in order, even after a lost upload receipt.
-    private async resumeDraft(writer: string, tip: string) {
+    private async resumeDraft(writer: string, tip: string, follow = false) {
         if (typeof tip !== 'string') throw Error('Invalid draft tip')
         const chain: [string, string][] = []
         for (let id = tip; !this.history.contains(id);) {
@@ -999,13 +1028,13 @@ export class Notebook {
         }
         const editor = writer === this.editorId
         const pointer = editor ? 'editor' : 'draft/' + writer
-        const replay = new DraftReplay()
+        const replay = follow ? undefined : new DraftReplay()
         const written: string[] = []
         let next = tip
         try {
             for (const [id, parent] of chain.reverse()) {
                 const sealed = await this.required(id)
-                const replacement = replay.reseal(this.index, id, sealed)
+                const replacement = replay?.reseal(this.index, id, sealed)
                 if (!replacement) {
                     this.history.ingest(writer, parent, id, sealed)
                     this.unsent.set(id, writer)
@@ -1020,6 +1049,7 @@ export class Notebook {
                 this.unsent.set(next, writer)
             }
             if (!this.history.on_branch(writer, next) || this.history.live_contains(writer, next)) throw Error('Invalid draft tip')
+            if (follow) return
             if (editor) {
                 const head = this.head(writer)
                 if (!head || !this.history.is_replica(writer)) throw Error('Invalid editor branch')
@@ -1037,7 +1067,7 @@ export class Notebook {
                     await this.store.delete(written[i]!, ...written.slice(i + 1, i + 256)).catch(() => {})
             }
             throw error
-        } finally { replay.free() }
+        } finally { replay?.free() }
     }
 
     private async savedEditor() {
@@ -1203,14 +1233,15 @@ export class Notebook {
         return this.index.prepare(writer, parent, action, source, changes)
     }
 
-    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string) {
+    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string, join = false) {
         const sealed = await this.prepare(writer, parent, changes, action, source)
         const id = Vault.id(sealed)
-        const tip = this.tips.get(writer)
-        const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
+        const tip = join ? parent : this.tips.get(writer)
+        const pointer = join || writer === this.editorId ? 'editor' : 'draft/' + writer
         await this.persist(pointer, tip ? encode(tip) : null, encode(id), [this.prefix + id, sealed])
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
+        if (join) this.editorId = writer
         this.tips.set(writer, id)
         this.unsent.set(id, writer)
         return id
@@ -1228,6 +1259,7 @@ export class Notebook {
                 writes, strict: true,
                 mayWrite: () => !this.closed && !this.signal?.aborted && !changing.has(this.store),
             })
+            if (outcome === 'conflict' && pointer === 'editor') throw new EditorConflict('Cannot advance draft')
             if (outcome !== 'committed') throw Error('Cannot advance draft')
         })
     }
@@ -1513,7 +1545,8 @@ export class Notebook {
     }
 
     private async receive(inline: boolean, signal?: AbortSignal) {
-        while (true) {
+        feedLoop: while (true) {
+            let expected = this.count
             const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
             const rows: (Header & { packet?: string })[] = await feed.json()
             if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
@@ -1530,6 +1563,8 @@ export class Notebook {
                 }
                 sealed ??= new Uint8Array(await (await this.request('/' + id, signal)).arrayBuffer())
                 await this.write(async () => {
+                    // A local canvas retry can install this exact receipt while the request is in flight.
+                    if (this.count !== expected) return
                     this.index.receive(branch, parent, id, sealed)
                     this.installing = true
                     const cursor = encode({ count: this.count + 1, last: id })
@@ -1555,7 +1590,9 @@ export class Notebook {
                     this.unsent.delete(id)
                     this.count++
                     this.cursor = cursor
+                    expected++
                 })
+                if (this.count !== expected) continue feedLoop
             }
             if (rows.length < 128) return
         }
@@ -1712,18 +1749,71 @@ export class Notebook {
 
     async editorPage(page: string, preview?: string): Promise<PageJournal & { source: PageSource | undefined }> {
         const revision = preview ?? this.editorTip()
+        const authorUuid = this.editorAuthor
+        let live = this.head(this.library)!, retry: string | undefined
         if (!preview && !this.head(this.editorId)) this.displayed = revision
         return {
-            revision, ...await this.page(revision, page), authorUuid: this.editorAuthor,
+            revision, ...await this.page(revision, page), authorUuid,
             commit: async (parent, ops, photo) => {
                 if (preview !== undefined) throw Error('Read-only page')
-                const view = await this.edit(() => this.savePage(parent, page, ops, photo, true))
-                return { ...view, overlay: view.overlay! }
+                return this.edit(async () => {
+                    if (retry !== parent) this.requireParent(parent, true)
+                    for (let attempt = 0; ; attempt++) {
+                        try {
+                            let peer
+                            if (retry === parent || this.head(this.editorId) !== this.tips.get(this.editorId)) {
+                                if (photo) throw Error('Cannot advance draft')
+                                peer = await this.followCanvas(parent, live, page, ops)
+                            }
+                            const view = await this.savePage(peer?.tip ?? parent, page, ops, photo, authorUuid, peer?.writer)
+                            live = this.head(this.library)!
+                            retry = undefined
+                            return { ...view, overlay: view.overlay!, ...(peer && { rebased: true }) }
+                        } catch (error) {
+                            // Only a failed compare-and-swap proves the gesture wasn't saved.
+                            if (!(error instanceof EditorConflict)) throw error
+                            retry = parent
+                            if (attempt) throw error
+                        }
+                    }
+                })
             },
         }
     }
 
-    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, fromCanvas = false) {
+    // A successful background sync can advance both the writer and live
+    // branch during a gesture. Only independent insertions may follow it.
+    private async followCanvas(parent: string, live: string, page: string, ops: LocalOp[]) {
+        const stale = Error('Cannot advance draft')
+        const ids = new Set<string>()
+        if (!ops.length) throw stale
+        for (const op of ops) {
+            if (op.type !== 'upsert-shape' || op.shape.kind === 'arrow' || ids.has(op.shape.shapeId)) throw stale
+            ids.add(op.shape.shapeId)
+        }
+        await this.resumeHistory()
+        const peer = await this.savedEditor()
+        if (!peer || (this.tips.has(this.editorId) ? this.editorId !== peer.writer : this.tips.has(peer.writer))) throw stale
+        await this.resumeDraft(peer.writer, peer.tip, true)
+        if (!this.index.is_replica(peer.writer) || this.head(peer.writer) !== peer.tip) throw stale
+        const advanced = this.head(this.library)!
+        for (const [from, to, branch] of [[parent, peer.tip, peer.writer], [live, advanced, this.library]] as const) {
+            for (const id of this.index.revisions_since(to, from)) {
+                if (!this.index.on_branch(branch, id) || this.index.restored_from(id) ||
+                    this.index.changed_keys(id).some(key => !key.endsWith('/ink') && !key.endsWith('/overlay'))) throw stale
+            }
+            if (branch === this.library && from === to) continue
+            const after = await this.page(to, page)
+            if (after.overlay.shapes.some(s => ids.has(s.shapeId)) ||
+                Object.keys(after.overlay.tombstones ?? {}).some(id => ids.has(id)) ||
+                from !== to && !onlyAppends(await this.page(from, page), after)) throw stale
+            if (branch === peer.writer && ops.some(op => op.type === 'upsert-shape' && op.layer && !hasLayer(after.doc, op.layer))) throw stale
+        }
+        return peer
+    }
+
+    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: string) {
+        const fromCanvas = author !== undefined
         const { key, before, doc } = await this.nativePage(parent, page)
         const shapes = page + '/overlay'
         const prior = await this.read(parent, shapes)
@@ -1735,10 +1825,10 @@ export class Notebook {
             const base = this.index.merge_base(parent)
             if ((await this.pages(base)).includes(page)) throw Error('Page was retired')
         }
-        this.requireParent(parent, fromCanvas)
+        if (!join) this.requireParent(parent, fromCanvas)
         const originalPage = doc.serialize()
         if (before && !sameBytes(before, originalPage)) throw Error('Unsupported native page')
-        const authorUuid = this.editorAuthor
+        const authorUuid = author ?? this.editorAuthor
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
         let imageMoves: ApplyResult['imageMoves']
         if (typeof edit === 'string') {
@@ -1778,7 +1868,8 @@ export class Notebook {
                 if (overlay) overlay = parseOverlay(projected)
             }
             if (asset) changes.put(asset, undefined, photo)
-            revision = await this.recordEdit(parent, changes)
+            revision = join ? await this.append(join, parent, changes, Action.Edit, '', true)
+                : await this.recordEdit(parent, changes)
         }
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }

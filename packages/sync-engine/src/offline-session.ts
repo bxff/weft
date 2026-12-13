@@ -6,7 +6,7 @@ type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
 export interface PageJournal extends PageView {
     authorUuid: string
-    commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & ApplyResult>
+    commit(parent: string, ops: LocalOp[], photo?: Uint8Array): Promise<PageView & ApplyResult & { rebased?: boolean }>
 }
 
 /** Serializes canvas edits against the displayed revision. Only the notebook
@@ -84,9 +84,11 @@ export class OfflineSession {
 
     private async commit(ops = this.pending, photo?: Uint8Array) {
         if (!ops.length) return
-        this.base = await this.journal.commit(this.localRevision, ops, photo)
+        const saved = await this.journal.commit(this.localRevision, ops, photo)
+        this.base = saved
         this.pending = []
         this.invalidate()
+        if (saved.rebased) this.onPatch()
     }
 
     insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {
