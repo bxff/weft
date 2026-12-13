@@ -215,7 +215,11 @@ A library profile syncs the tablet’s whole library. Save `library.tabletProfil
 
 A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
 
+A folder can move on one tablet while another renames or pins it. Each copy remembers the fields it last synced. If two devices change the same field, the first change the directory accepts stays visible. Weft keeps the other version on its tablet. A move that would put a folder inside itself or one of its children stays out of the directory.
+
 In the paired preview, items in reMarkable’s trash stay off the relay. The companion saves a local history under `trash-<document UUID>` in the tablet’s history directory. Emptying the trash leaves that history on the tablet.
+
+Folder edits stay in `folder-<document UUID>` under the same history directory. To read one, use `Relay::book_writer(replica, library, stock)` as the writer for `Vault::local_copy`. Set `stock` to `true` for the reMarkable copy.
 
 To read a local copy with the Rust SDK, call `Vault::local_copy` on the directory vault with the profile’s `replica` and the document UUID. Open the subdirectory named by the returned branch with `Journal::open` and the returned vault. Each revision’s `files` entry lists the files present at that save. For an earlier key, use the recovery key from that time.
 

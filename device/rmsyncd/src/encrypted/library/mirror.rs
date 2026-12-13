@@ -70,18 +70,12 @@ impl Directory {
             if !current() {
                 return Err(invalid());
             }
-            let path = self.path.join(format!("trash-{doc}"));
-            let parent = Home::Library(&self.home).prepare(&path)?;
-            let (branch, vault) = self
-                .journal
-                .lock()
-                .unwrap()
-                .local_copy(&self.relay.writer, doc)?;
-            let slot = path.join(&branch);
-            let existing = !restore::absent(&slot)?;
-            Home::Library(&parent).prepare(&slot)?;
-            if !existing || self.trash.get(doc) != Some(&files) {
-                let mut log = Journal::open(&slot, vault)?;
+            if let Some((branch, mut log)) = self.local_history(
+                "trash",
+                &self.relay.writer,
+                doc,
+                self.trash.get(doc) != Some(&files),
+            )? {
                 let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
                 let changes = std::iter::once(Ok(("files".into(), manifest)));
                 log.capture(
@@ -181,7 +175,7 @@ impl Directory {
                 if !baseline && files.is_none_or(|f| !f.metadata) {
                     continue;
                 }
-                Directory::folder(entry, parent, state, current)
+                self.folder(entry, state, current, baseline)
             };
             local.remove(doc);
             match action {

@@ -217,14 +217,18 @@ impl Pending {
 
 impl Directory {
     pub(super) fn enrolling(&self) -> usize {
-        self.pending.values().filter(|p| p.joined.is_none()).count()
+        self.local
+            .books
+            .values()
+            .filter(|p| p.joined.is_none())
+            .count()
     }
 
     pub(super) fn persist_enrollment(&mut self) -> io::Result<()> {
         self.journal
             .lock()
             .unwrap()
-            .save_enrollment(&self.relay.writer, &serde_json::to_vec(&self.pending)?)?;
+            .save_enrollment(&self.relay.writer, &serde_json::to_vec(&self.local)?)?;
         self.dirty = false;
         Ok(())
     }
@@ -244,6 +248,7 @@ impl Directory {
                 if store.stock_owns_index {
                     Self::validate_folder(&store.xochitl_dir, &doc)?;
                 }
+                weft_revisions::directory::Listing::read(&meta).ok_or_else(invalid)?;
                 Ok(Some(Entry {
                     document: doc,
                     metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
@@ -253,7 +258,7 @@ impl Directory {
             }
             Some("DocumentType") => {
                 let pending = Pending::new(store, &doc)?;
-                self.pending.insert(doc, pending);
+                self.local.books.insert(doc, pending);
                 self.dirty = true;
                 Ok(None)
             }
@@ -284,7 +289,7 @@ impl Directory {
             .iter()
             .filter_map(|entry| entry.book.as_ref().map(|book| &book.library))
             .collect();
-        for p in self.pending.values() {
+        for p in self.local.books.values() {
             known.insert(&p.library);
             if let Some(target) = &p.target {
                 known.insert(&target.library);
@@ -302,7 +307,7 @@ impl Directory {
             }
         }
         let mut seen = registered.clone();
-        seen.extend(self.pending.keys().map(|doc| doc.to_ascii_lowercase()));
+        seen.extend(self.local.books.keys().map(|doc| doc.to_ascii_lowercase()));
         seen.extend(
             ready
                 .iter()
@@ -331,7 +336,7 @@ impl Directory {
         if self.dirty {
             self.persist_enrollment()?;
         }
-        for (doc, pending) in &mut self.pending {
+        for (doc, pending) in &mut self.local.books {
             // A registered book may still be changing keys. Never start
             // a second writer with the credentials from its first upload.
             if pending.stock != stock.is_some()
@@ -451,11 +456,15 @@ impl Directory {
             }
             false
         });
-        ready.extend(
-            additions
-                .into_iter()
-                .filter(|e| stock.is_none_or(|f| f(&e.document))),
-        );
+        for entry in additions
+            .into_iter()
+            .filter(|e| stock.is_none_or(|f| f(&e.document)))
+        {
+            if entry.book.is_none() {
+                self.moves.register(&entry, stock.is_some())?;
+            }
+            ready.push(entry);
+        }
         Ok(())
     }
 }

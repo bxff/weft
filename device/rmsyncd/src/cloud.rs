@@ -3561,7 +3561,7 @@ async fn push_documents(
     let mut canceled = Vec::new();
     for doc in &docs {
         let Some(projection) = cloud.native_page_projections.get(&doc.id) else { continue };
-        match state.store.notebook_projection_installed(projection) {
+        match state.store.swap_installed(&projection.swap) {
             Some(true) => { projections.insert(doc.id.as_str(), serde_json::json!({
                 "before": projection.before, "after": projection.after,
             })); }
@@ -3653,7 +3653,7 @@ fn settle_notebook_projections<'a>(store: &Store, state_path: &PathBuf, cloud: &
         return false;
     }
     for (_, projection) in &finished {
-        store.remove_notebook_projection(projection);
+        store.remove_swap(&projection.swap);
     }
     true
 }

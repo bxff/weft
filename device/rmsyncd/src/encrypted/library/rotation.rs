@@ -77,7 +77,8 @@ impl Directory {
         // The transfer receipt may name a private save that had to be
         // re-encrypted. Keep both IDs until the new journal reopens.
         if let Some(local) = self
-            .pending
+            .local
+            .books
             .get_mut(&entry.document)
             .filter(|p| p.joined.is_some())
         {

@@ -16,7 +16,7 @@ mod document_reload;
 mod page_catalogue;
 #[cfg(target_os = "linux")]
 mod qt_lock;
-pub(crate) use page_catalogue::PageProjection;
+pub(crate) use page_catalogue::{PageProjection, Swap};
 
 #[derive(Clone)]
 pub struct Store {
@@ -142,7 +142,7 @@ pub use weft_revisions::catalogue::{
     safe_id, valid_asset_filename, Orientation, PageEntry, PdfCatalogue, ZoomInfo,
 };
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

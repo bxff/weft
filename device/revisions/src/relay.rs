@@ -584,31 +584,40 @@ impl Relay {
 
     /// The live directory is a compare-and-swap. Keep local enrollment
     /// records until a subsequent pull confirms the new membership.
-    pub async fn publish_directory(
-        &mut self,
+    pub fn prepare_directory(
+        &self,
         disk: &Mutex<Journal>,
-        parent: String,
+        parent: &str,
         entries: &[crate::directory::Entry],
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<u8>> {
         let branch = &self.feed.live;
-        let bytes = Storage::Tablet(disk).with(|log| {
-            if log.history().directory_head(&parent).as_ref() != Some(&parent) {
+        Storage::Tablet(disk).with(|log| {
+            if log.history().directory_head(parent).as_deref() != Some(parent) {
                 return Err(invalid());
             }
             let after = serde_json::to_vec(entries)?;
             crate::directory::decode(&after, branch).map_err(io::Error::other)?;
             let mut changes = Changes::new();
-            log.add_change(&mut changes, &parent, "directory".into(), Some(after))?;
+            log.add_change(&mut changes, parent, "directory".into(), Some(after))?;
             log.history()
                 .prepare(
                     branch.clone(),
-                    parent.clone(),
+                    parent.into(),
                     Action::Edit,
                     String::new(),
                     changes,
                 )
                 .map_err(io::Error::other)
-        })?;
+        })
+    }
+
+    pub async fn publish_directory(
+        &mut self,
+        disk: &Mutex<Journal>,
+        parent: String,
+        bytes: Vec<u8>,
+    ) -> io::Result<()> {
+        let branch = &self.feed.live;
         let id = Vault::id(&bytes);
         let result = self.feed.put(&id, branch, &parent, bytes).await;
         self.confirm(disk, &[id], result).await?;

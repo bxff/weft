@@ -1,6 +1,7 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
 mod discover;
+mod folders;
 #[cfg(any(test, target_os = "linux"))]
 mod mirror;
 mod rotation;
@@ -114,7 +115,8 @@ pub(super) struct Directory {
     journal: Mutex<Journal>,
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
-    pending: BTreeMap<String, discover::Pending>,
+    local: folders::Enrollment,
+    moves: folders::Moves,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
     #[cfg(any(test, target_os = "linux"))]
@@ -144,16 +146,17 @@ impl Key {
         let dir = path.join("directory");
         Home::Library(&home).prepare(&dir)?;
         let journal = Journal::open(&dir, vault)?;
-        let pending = match journal.enrollment(&relay.writer)? {
+        let local = match journal.enrollment(&relay.writer)? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
-            None => BTreeMap::new(),
+            None => folders::Enrollment::default(),
         };
         Ok(Directory {
             path,
             home,
             library: self.library,
             journal: Mutex::new(journal),
-            pending,
+            local,
+            moves: folders::Moves::default(),
             dirty: false,
             #[cfg(any(test, target_os = "linux"))]
             trash: BTreeMap::new(),
@@ -176,7 +179,13 @@ impl EnrollmentSet {
         let root = dir.home.metadata()?;
         let log = dir.path.join("directory").symlink_metadata()?;
         let profile = crate::store::sha256_hex(opt_in);
-        let binding = format!("{profile}:{}:{}:{}:{}", root.dev(), root.ino(), log.dev(), log.ino());
+        let binding = format!(
+            "{profile}:{}:{}:{}:{}",
+            root.dev(),
+            root.ino(),
+            log.dev(),
+            log.ino()
+        );
         Ok((dir.path.join("paired-v2"), binding))
     }
 
@@ -218,6 +227,9 @@ impl Directory {
                     signal.report(&self.journal.lock().unwrap());
                 }
                 let batch = last_write.elapsed() < Duration::from_secs(1);
+                // Start offline writers before checking for an interrupted
+                // publication. A lost reply must be settled before retrying.
+                pull |= poll && self.local.waiting();
                 let result = self
                     .refresh(&pin, &sync, &state, &registry, batch, pull)
                     .await;
@@ -264,6 +276,10 @@ impl Directory {
         offline: bool,
     ) -> io::Result<bool> {
         let (head, mut entries) = self.entries(pin)?;
+        if !offline && self.local.waiting() {
+            self.local.settle(&self.journal.lock().unwrap());
+            self.dirty = true;
+        }
         let changed = self
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
@@ -282,6 +298,10 @@ impl Directory {
                 }
             }
         }
+        if self.dirty {
+            self.persist_enrollment()?;
+        }
+        let changed = self.moves.apply(&mut entries) || changed;
         if offline || (!changed && additions.is_empty()) {
             return Ok(false);
         }
@@ -292,8 +312,15 @@ impl Directory {
         }
         entries.extend(additions);
         entries.sort_by(|a, b| a.document.cmp(&b.document));
+        let sealed = self
+            .relay
+            .prepare_directory(&self.journal, &head, &entries)?;
+        if self.moves.stage(&mut self.local, &Vault::id(&sealed)) {
+            self.dirty = true;
+            self.persist_enrollment()?;
+        }
         self.relay
-            .publish_directory(&self.journal, head, &entries)
+            .publish_directory(&self.journal, head, sealed)
             .await?;
         Ok(true)
     }
@@ -328,6 +355,7 @@ impl Directory {
         registry: &Registry,
         update: bool,
     ) -> io::Result<bool> {
+        self.moves.begin(entries)?;
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut books = vec![];
@@ -346,22 +374,24 @@ impl Directory {
                 visible.insert(entry.document.clone());
             }
             if self
-                .pending
+                .local
+                .books
                 .get(&entry.document)
                 .and_then(|p| p.download.as_ref())
                 .is_some_and(|t| !t.is_finished())
             {
                 continue;
             }
-            if !self.opened.contains_key(&entry.document) {
-                match self.enroll(entry, parent, sync, state, registry).await {
+            if entry.book.is_none() || !self.opened.contains_key(&entry.document) {
+                match self.enroll(entry, sync, state, registry).await {
                     Ok(open) => {
                         if self
-                            .pending
+                            .local
+                            .books
                             .get(&entry.document)
                             .is_some_and(|p| p.joined.is_none())
                         {
-                            self.pending.remove(&entry.document);
+                            self.local.books.remove(&entry.document);
                             self.dirty = true;
                         }
                         self.opened.insert(entry.document.clone(), open);
@@ -398,7 +428,6 @@ impl Directory {
     async fn enroll(
         &mut self,
         entry: &Entry,
-        parent: &str,
         sync: &relay::Connection,
         state: &AppState,
         registry: &Registry,
@@ -413,7 +442,7 @@ impl Directory {
             }
         }
         let mut transfer = false;
-        if let Some((id, local)) = self.pending.iter_mut().find(|(id, pending)| {
+        if let Some((id, local)) = self.local.books.iter_mut().find(|(id, pending)| {
             id.eq_ignore_ascii_case(doc)
                 || entry.book.as_ref().is_some_and(|b| {
                     b.library == pending.library
@@ -489,7 +518,7 @@ impl Directory {
                 enrollment.finish(journal, relay, Some(book.kind.clone()), None)
             })?;
             if transfer {
-                let pending = self.pending.get_mut(doc).ok_or_else(invalid)?;
+                let pending = self.local.books.get_mut(doc).ok_or_else(invalid)?;
                 let fresh = pending.joined.is_none();
                 pending
                     .handoff(
@@ -513,60 +542,19 @@ impl Directory {
             return Ok(Some(open));
         }
 
-        Self::folder(entry, parent, state, &|| true)?;
-        if let Some(bus) = &state.dbus {
+        let installed = self.folder(entry, state, &|| true, true)?;
+        if installed {
+            self.opened.remove(doc);
+        }
+        if let Some(bus) = state
+            .dbus
+            .as_ref()
+            .filter(|_| !self.opened.contains_key(doc))
+        {
             if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
                 return Err(io::Error::other("Editor reload pending"));
             }
         }
         Ok(None)
-    }
-
-    fn validate_folder(root: &Path, doc: &str) -> io::Result<()> {
-        for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
-            if !restore::absent(&root.join(format!("{doc}{suffix}")))? {
-                return Err(invalid());
-            }
-        }
-        Ok(())
-    }
-
-    fn folder(
-        entry: &Entry,
-        parent: &str,
-        state: &AppState,
-        current: &(dyn Fn() -> bool + Sync),
-    ) -> io::Result<bool> {
-        let doc = &entry.document;
-        let store = &state.store;
-        let path = store.xochitl_dir.join(format!("{doc}.metadata"));
-        let validate = || {
-            if !current() {
-                return Err(invalid());
-            }
-            Self::validate_folder(&store.xochitl_dir, doc)
-        };
-        if restore::absent(&path)? {
-            store.publish_document_metadata(
-                doc,
-                parent,
-                entry.metadata.as_bytes(),
-                0o666,
-                validate,
-            )?;
-            return Ok(true);
-        }
-        if store.stock_owns_index {
-            validate()?;
-        }
-        let current: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
-        if current["type"] != "CollectionType"
-            || current["parent"] != parent
-            || current["deleted"] == true
-            || !store.can_apply_parent(doc, parent)
-        {
-            return Err(invalid());
-        }
-        Ok(false)
     }
 }
