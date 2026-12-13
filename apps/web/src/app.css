@@ -883,6 +883,7 @@
     overflow-y: auto;
 }
 .wf-library-move-list .wf-library-folder { width: 100%; }
+.wf-library-move-list button:disabled { opacity: 0.5; cursor: not-allowed; }
 .wf-library-move-list .wf-library-folder:focus-visible { outline-offset: -3px; }
 .wf-library-move-empty { padding: 0.65rem 0.5rem; color: var(--library-muted); }
 .wf-library-card { position: relative; isolation: isolate; }

@@ -4,6 +4,7 @@
         ArrowDownUp, ArrowLeft, Check, ChevronDown, ChevronRight, Download, FilePenLine, FileText,
         FolderClosed, FolderInput, Notebook, Pencil, Shapes, SquareCheck, Upload,
     } from '@lucide/svelte'
+    import LibraryDialog, { folderPath, moveTargets, type CardAction } from '$lib/components/LibraryDialog.svelte'
     import LibraryCreate from '$lib/components/LibraryCreate.svelte'
     import { DropdownMenu } from 'bits-ui'
     import { navigating, page } from '$app/state'
@@ -346,11 +347,7 @@
     let draggedDocument = $state<{ id: string; parent: string; scope: string } | null>(null)
     const dragId = $derived(draggedDocument?.id ?? null)
     let dropTarget = $state<string | null>(null)
-    let cardDialog: HTMLDialogElement | undefined = $state()
-    let renameField: HTMLInputElement | undefined = $state()
-    let cardAction = $state<
-        { kind: 'rename' | 'move'; doc: DocumentInfo } | { kind: 'bulk-move'; ids: string[]; source: string } | null
-    >(null)
+    let cardAction = $state<CardAction | null>(null)
     let selecting = $state(false)
     let selected = $state<string[]>([])
     let selectionTrigger: string | null = null
@@ -432,31 +429,11 @@
         selectionTrigger = null
     }
 
-    function canMoveInto(parent: string, ids: readonly string[], library: DocumentInfo[]) {
-        const byId = new Map(library.map(doc => [doc.id, doc]))
-        const blocked = new Set(ids)
-        let at = parent
-        while (at) {
-            if (blocked.has(at)) return false
-            blocked.add(at)
-            const folder = byId.get(at)
-            if (folder?.type !== 'folder') return false
-            at = folder.parent
-        }
-        return true
-    }
-
-    async function openBulkMove() {
-        const scope = viewScope
+    function openBulkMove() {
         const ids = visibleSelected.map(doc => doc.id)
-        if (!scope || !ids.length || moveBusy) return
+        if (!viewScope || viewScope !== libraryViewScope() || !ids.length || moveBusy) return
         cardAction = { kind: 'bulk-move', ids, source: currentFolder }
         moveError = ''
-        moveFolder = folderPath(currentFolder).at(-1)?.id ?? ''
-        await tick()
-        if (cardAction?.kind !== 'bulk-move' || scope !== viewScope || scope !== libraryViewScope()) return
-        cardDialog?.showModal()
-        moveLocation?.focus()
     }
 
     async function submitMove(parent: string, drag?: NonNullable<typeof draggedDocument>) {
@@ -468,7 +445,7 @@
         const single = drag ?? (action?.kind === 'move' ? action.doc : null)
         const ids = bulk ? action.ids : single ? [single.id] : []
         const source = bulk ? action.source : single?.parent
-        if (!ids.length || source === undefined || source === parent || !canMoveInto(parent, ids, docs)) return
+        if (!ids.length || source === undefined || source === parent || !moveTargets(docs, ids)(parent)) return
         const session = moveSession = importSession(scope)
         moveBusy = true
         moveFeedback = null
@@ -532,58 +509,29 @@
             }
         }
     }
-    let renameValue = $state('')
     let renameError = $state('')
     let renameBusy = $state(false)
     let renameSession: ReturnType<typeof importSession> | undefined
-    let moveFolder = $state('')
-    let moveLocation: HTMLSpanElement | undefined = $state()
-    const movingIds = $derived(cardAction?.kind === 'bulk-move' ? cardAction.ids :
-        cardAction?.kind === 'move' ? [cardAction.doc.id] : [])
-    const canUseMoveFolder = $derived(canMoveInto(moveFolder, movingIds, docs))
-    const movePath = $derived([{ id: '', name: 'Library' }, ...folderPath(moveFolder)])
-    const moveFolders = $derived(docs.filter(doc => doc.type === 'folder' && (
-        doc.parent === moveFolder || (!moveFolder && !docs.some(parent => parent.id === doc.parent))
-    )).sort((a, b) => a.name.localeCompare(b.name)))
-
-    async function browseMoveFolder(id: string) {
-        if (moveBusy || !canMoveInto(id, movingIds, docs)) return
-        moveFolder = id
-        await tick()
-        moveLocation?.focus()
-    }
-
-    async function openCardDialog(kind: 'rename' | 'move', doc: DocumentInfo) {
-        if (moveBusy) return
-        const scope = viewScope
+    function openCardDialog(kind: 'rename' | 'move', doc: DocumentInfo) {
+        if (moveBusy || !viewScope || viewScope !== libraryViewScope()) return
         cardAction = { kind, doc }
-        renameValue = doc.name
-        renameError = ''
-        moveError = ''
-        moveFolder = folderPath(doc.parent).at(-1)?.id ?? ''
-        await tick()
-        if (!cardAction || scope !== viewScope || scope !== libraryViewScope()) return
-        cardDialog?.showModal()
-        if (kind === 'rename') {
-            renameField?.focus()
-            renameField?.select()
-        } else moveLocation?.focus()
+        renameError = moveError = ''
     }
 
     function closeCardDialog() {
         const action = cardAction
         renameSession?.abort()
         moveSession?.abort()
-        cardDialog?.close()
         cardAction = null
-        if (action?.kind === 'bulk-move') bulkMoveButton?.focus()
-        else if (action) document.getElementById(`library-card-actions-${action.doc.id}`)?.focus()
+        void tick().then(() => {
+            if (action?.kind === 'bulk-move') bulkMoveButton?.focus()
+            else if (action) document.getElementById(`library-card-actions-${action.doc.id}`)?.focus()
+        })
     }
 
-    async function renameDocument() {
+    async function renameDocument(name: string) {
         const scope = viewScope
         const action = cardAction
-        const name = renameValue.trim()
         if (!scope || action?.kind !== 'rename' || renameBusy || !name || name === action.doc.name) return
         const session = renameSession = importSession(scope)
         renameBusy = true
@@ -728,20 +676,7 @@
         // A remote move or deletion can remove the card while its review is open.
         if (revision && !notebooks.some(doc => doc.id === revision?.original.id && doc.pages.length)) revision = null
     })
-    function folderPath(id: string) {
-        const trail: { id: string; name: string }[] = []
-        const visited = new Set<string>()
-        let cursor = id
-        while (cursor && !visited.has(cursor)) {
-            const folder = docs.find((d) => d.type === 'folder' && d.id === cursor)
-            if (!folder) break
-            visited.add(cursor)
-            trail.unshift({ id: folder.id, name: folder.name })
-            cursor = folder.parent
-        }
-        return trail
-    }
-    const breadcrumb = $derived(folderPath(currentFolder))
+    const breadcrumb = $derived(folderPath(currentFolder, docs))
 
     // The caption shows the sort value when it adds to the page count.
     function sortCaption(doc: DocumentInfo): string {
@@ -1220,81 +1155,10 @@
             <DuplicateRecovery scope={viewScope} target={duplicateTarget} documents={docs} close={() => (duplicateTarget = null)} />
         {/key}
     {/if}
-    {#if viewScope}
-        <dialog bind:this={cardDialog} class="wf-dialog wf-library-dialog" aria-labelledby="library-action-title"
-            data-testid={cardAction && cardAction.kind !== 'rename' ? 'move-dialog' : undefined}
-            oncancel={event => {
-                event.preventDefault()
-                if (!renameBusy && !moveBusy) closeCardDialog()
-            }}
-            onpointerdown={event => {
-                if (renameBusy || moveBusy || event.target !== cardDialog) return
-                const bounds = cardDialog.getBoundingClientRect()
-                if (event.clientX < bounds.left || event.clientX > bounds.right ||
-                    event.clientY < bounds.top || event.clientY > bounds.bottom) closeCardDialog()
-            }}>
-            {#if cardAction?.kind === 'rename'}
-                <h3 id="library-action-title">Rename {cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
-                <form onsubmit={event => { event.preventDefault(); void renameDocument() }}>
-                    <label class="block">
-                        Name
-                        <input bind:this={renameField} bind:value={renameValue} class="wf-dialog-input"
-                            maxlength={256} readonly={renameBusy} required />
-                    </label>
-                    {#if renameError}<p class="mt-2" role="alert">{renameError}</p>{/if}
-                    <div class="wf-dialog-actions">
-                        <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={renameBusy}>Cancel</button>
-                        <button type="submit" class="wf-dialog-button wf-library-dialog-primary" disabled={renameBusy || !renameValue.trim() || renameValue.trim() === cardAction.doc.name}>
-                            {renameBusy ? 'Renaming…' : 'Rename'}
-                        </button>
-                    </div>
-                </form>
-            {:else if cardAction}
-                <h3 id="library-action-title">Move {cardAction.kind === 'bulk-move'
-                    ? `${cardAction.ids.length} ${cardAction.ids.length === 1 ? 'item' : 'items'}`
-                    : cardAction.doc.type === 'notebook' ? 'notebook' : 'file'}</h3>
-                {#if cardAction.kind === 'move'}
-                    <p class="wf-library-move-name" title={cardAction.doc.name}>{cardAction.doc.name}</p>
-                {/if}
-                <nav class="wf-library-move-path" aria-label="Destination path">
-                    {#each movePath as folder, index (folder.id)}
-                        {#if index > 0}<ChevronRight size={14} aria-hidden="true" />{/if}
-                        {#if index === movePath.length - 1}
-                            <span bind:this={moveLocation} tabindex="-1" aria-current="location" title={folder.name}>{folder.name}</span>
-                        {:else}
-                            <button type="button" disabled={moveBusy || !canMoveInto(folder.id, movingIds, docs)}
-                                onclick={() => void browseMoveFolder(folder.id)} title={folder.name}>{folder.name}</button>
-                        {/if}
-                    {/each}
-                </nav>
-                {#if moveFolders.length}
-                    <ul class="wf-library-move-list" aria-label="Folders">
-                        {#each moveFolders as folder (folder.id)}
-                            <li>
-                                <button type="button" class="wf-library-folder" title={folder.name}
-                                    disabled={moveBusy || !canMoveInto(folder.id, movingIds, docs)}
-                                    onclick={() => void browseMoveFolder(folder.id)}>
-                                    <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
-                                    <span class="wf-library-folder-name">{folder.name}</span>
-                                    <ChevronRight size={16} class="ml-auto shrink-0" aria-hidden="true" />
-                                </button>
-                            </li>
-                        {/each}
-                    </ul>
-                {:else}
-                    <p class="wf-library-move-empty">No subfolders</p>
-                {/if}
-                {#if moveError}<p class="mt-2" role="alert">{moveError}</p>{/if}
-                <div class="wf-dialog-actions">
-                    <button type="button" class="wf-dialog-button" onclick={closeCardDialog} disabled={moveBusy}>Cancel</button>
-                    <button type="button" class="wf-dialog-button wf-library-dialog-primary"
-                        disabled={moveBusy || !canUseMoveFolder || moveFolder === (cardAction.kind === 'bulk-move' ? cardAction.source : cardAction.doc.parent)}
-                        onclick={() => void submitMove(moveFolder)}>
-                        {moveBusy ? 'Moving…' : 'Move here'}
-                    </button>
-                </div>
-            {/if}
-        </dialog>
+    {#if viewScope && cardAction}
+        <LibraryDialog action={cardAction} {docs} busy={renameBusy || moveBusy}
+            error={cardAction.kind === 'rename' ? renameError : moveError}
+            close={closeCardDialog} rename={renameDocument} move={parent => submitMove(parent)} />
     {/if}
 </div>
 
@@ -1334,7 +1198,7 @@
         cursor: pointer;
     }
     .bulk-action:enabled:hover { background: var(--library-selection); }
-    .bulk-action:disabled, .wf-library-move-list button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .bulk-action:disabled { opacity: 0.5; cursor: not-allowed; }
     .bulk-primary { background: var(--library-control); }
     .bulk-feedback { margin-bottom: 1rem; font-size: 0.875rem; color: var(--library-muted); }
     .bulk-feedback[role='alert'] { color: #8c321e; }

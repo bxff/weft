@@ -1,12 +1,14 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
-    import { ChevronRight, FileText, FolderClosed, Notebook } from '@lucide/svelte'
+    import { ChevronDown, ChevronRight, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff } from '@lucide/svelte'
     import LibraryKeys from './LibraryKeys.svelte'
+    import { DropdownMenu } from 'bits-ui'
+    import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import Editor from '../Editor.svelte'
     import { NotebookPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
-    import { onDestroy } from 'svelte'
+    import { onDestroy, tick } from 'svelte'
 
     const load = () => import('../../../../../device/revisions/client')
     type Client = Awaited<ReturnType<typeof load>>
@@ -24,13 +26,25 @@
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let paused = $state(false)
-    const path = $derived.by(() => {
-        const result = []
-        for (let item = entries.get(folder); item; item = entries.get(item.metadata.parent)) result.push(item)
-        return result.reverse()
+    const card = (item: Item) => ({
+        id: item.document, parent: item.metadata.parent, name: item.metadata.visibleName, type: item.kind,
     })
+    const cards = $derived([...entries.values()].map(card))
+    const path = $derived(folderPath(folder, cards))
+    let editing = $state.raw<{ kind: 'move' | 'rename'; item: Item }>()
+    let lock: HTMLButtonElement | undefined = $state()
+    function dismiss() {
+        const id = editing?.item.document
+        editing = undefined
+        error = ''
+        void tick().then(() => {
+            const trigger = document.getElementById('library-card-actions-' + id)
+                ?? lock
+            trigger?.focus()
+        })
+    }
     const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder)
-        .sort((a, b) => Number(b.kind === 'folder') - Number(a.kind === 'folder') ||
+        .sort((a, b) => Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || Number(b.kind === 'folder') - Number(a.kind === 'folder') ||
             a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
 
     function list() {
@@ -198,6 +212,7 @@
 
     type Action = 'keys' | 'create' | 'sync' | 'open' | 'close' | 'pair' | 'add' | 'remove' | 'history' | 'back' | 'restore' | File | Item | number
         | { create: 'notebook' | 'folder'; name: string; document: string }
+        | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
         if (!access.current() || busy) return
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
@@ -236,14 +251,16 @@
                 if (!current()) return
                 profile = JSON.stringify((library ?? session!).tabletProfile(device))
                 await refresh?.()
-            } else if (typeof action === 'object' && 'create' in action) {
+            } else if (typeof action === 'object' && ('create' in action || 'patch' in action)) {
                 try {
-                    await library!.createItem(action.create, action.name, folder, action.document)
+                    if ('create' in action) await library!.createItem(action.create, action.name, folder, action.document)
+                    else await library!.updateItem(action.item.document, action.item.listingRevision, action.patch)
                 } finally {
                     // The directory may have advanced even if opening the page failed.
                     if (current()) list()
                 }
                 if (!current()) return
+                if (editing) dismiss()
                 status = ''
                 return true
             } else if (typeof action === 'object') {
@@ -312,6 +329,9 @@
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
                 : action === 'create' ? 'Couldn’t create a library.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
+                : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
+                    ? 'This item changed. Reopen the menu to try again.'
+                    : 'Couldn’t save this change. Check your connection and try again.'
                 : typeof action === 'object' && 'create' in action ? (cause as { status?: number })?.status === 507
                     ? 'There isn’t enough storage to create this ' + action.create + '.'
                     : 'Couldn’t confirm the new ' + action.create + '. Try again.'
@@ -413,9 +433,9 @@
                     {#each path as part, i}
                         <ChevronRight size={16} aria-hidden="true" />
                         {#if i < path.length - 1}
-                            <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = part.document}>{part.metadata.visibleName}</button>
+                            <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = part.id}>{part.name}</button>
                         {:else}
-                            <h1 class="wf-library-title">{part.metadata.visibleName}</h1>
+                            <h1 class="wf-library-title">{part.name}</h1>
                         {/if}
                     {/each}
                 {:else}
@@ -442,7 +462,7 @@
                         <button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
                         {#if library}<button class="wf-link" disabled={busy} onclick={() => run('keys')}>Manage keys</button>{/if}
                     {/if}
-                    <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
+                    <button bind:this={lock} class="wf-nav" onclick={() => access.lock()}>Lock</button>
                 </div>
             {/if}
         </div>
@@ -470,16 +490,40 @@
             {#if library}
                 {#if paused}<p class="mb-3 text-gray-7" role="status">Can’t refresh the library. Retrying…</p>{/if}
                 {#if visible.length}
-                    <div class="wf-library-grid wf-library-folders">
+                    <span hidden id="library-pinned">Pinned</span>
+                    <div class="wf-library-grid wf-library-folders library-items">
                         {#each visible as item (item.document)}
                             {@const folderItem = item.kind === 'folder'}
-                            <button class="wf-library-folder" title={item.metadata.visibleName} disabled={busy}
-                                onclick={() => { if (folderItem) folder = item.document; else void run(item) }}>
-                                {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
-                                {:else if item.kind === 'notebook'}<Notebook size={18} class="shrink-0" aria-hidden="true" />
-                                {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
-                                <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
-                            </button>
+                            <div class="wf-library-folder library-item">
+                                <button class="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left cursor-pointer"
+                                    title={item.metadata.visibleName} aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined} disabled={busy}
+                                    onclick={() => { if (folderItem) folder = item.document; else void run(item) }}>
+                                    {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
+                                    {:else if item.kind === 'notebook'}<Notebook size={18} class="shrink-0" aria-hidden="true" />
+                                    {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
+                                    <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
+                                    {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
+                                </button>
+                                <DropdownMenu.Root>
+                                    <DropdownMenu.Trigger class="wf-library-card-menu-button" disabled={busy}
+                                        id={`library-card-actions-${item.document}`} aria-label={`Actions for ${item.metadata.visibleName}`}>
+                                        <ChevronDown size={16} aria-hidden="true" />
+                                    </DropdownMenu.Trigger>
+                                    <DropdownMenu.Portal>
+                                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
+                                            <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'rename', item } }}>
+                                                <Pencil size={16} /> Rename
+                                            </DropdownMenu.Item>
+                                            <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
+                                                <FolderInput size={16} /> Move
+                                            </DropdownMenu.Item>
+                                            <DropdownMenu.Item onSelect={() => void run({ item, patch: { pinned: !item.metadata.pinned } })}>
+                                                {#if item.metadata.pinned}<PinOff size={16} /> Unpin{:else}<Pin size={16} /> Pin{/if}
+                                            </DropdownMenu.Item>
+                                        </DropdownMenu.Content>
+                                    </DropdownMenu.Portal>
+                                </DropdownMenu.Root>
+                            </div>
                         {/each}
                     </div>
                 {:else if saved}
@@ -494,6 +538,22 @@
                 </div>
             {/if}
         {/if}
-        {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
+        {#if editing}
+            {@const item = editing.item}
+            <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} root="My files" {busy} {error}
+                close={dismiss} lock={access.lock} rename={name => run({ item, patch: { name } })} move={parent => run({ item, patch: { parent } })} />
+        {:else if error}
+            <p role="alert" class="mt-3 text-red">{error}</p>
+        {/if}
     </section>
 {/if}
+
+<style>
+    .library-item { gap: 0; padding: 0 4px 0 0; }
+    @media (max-width: 479px) {
+        .wf-library-ancestor { font-size: 14px; }
+        .wf-library-heading:has(.wf-library-ancestor) { row-gap: 4px; }
+        .wf-library-title { width: 100%; }
+        .library-items { grid-template-columns: minmax(0, 1fr); }
+    }
+</style>
