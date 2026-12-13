@@ -19,7 +19,7 @@ export type PageSource = {
 }
 export type RevisionInfo = {
     revision: string; branch: string; parent: string | null; source: string | null; confirmed: boolean
-    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror' | 'Import'
+    action: 'Edit' | 'Fork' | 'Merge' | 'Restore' | 'Adopt' | 'Replica' | 'Part' | 'Rotate' | 'Mirror' | 'Import' | 'Retire'
 }
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
@@ -1160,6 +1160,30 @@ export class Notebook {
         return held
     }
 
+    drafts() {
+        return this.forks().flatMap(branch => {
+            const name = this.index.draft_name(branch)
+            return name ? [{ branch, name, revision: this.head(branch)! }] : []
+        })
+    }
+
+    async createDraft(name: string, parent: string) {
+        if (parent !== this.head(this.library)) throw Error('Review the current notebook before branching')
+        name = itemName(name)
+        const branch = crypto.randomUUID().replaceAll('-', '')
+        const revision = await this.write(() => this.append(branch, parent, new Changes(), Action.Fork, name))
+        return { branch, name, revision }
+    }
+
+    retireDraft(branch: string, parent: string) {
+        return this.write(async () => {
+            if (this.tips.get(branch) !== parent || this.head(branch) !== parent ||
+                !this.index.draft_name(branch) || !this.index.is_confirmed(parent))
+                throw Error('Sync and review your own draft before retiring it')
+            return this.append(branch, parent, new Changes(), Action.Retire, '')
+        })
+    }
+
     async saveDraft(writer: string, parent: string, changes: Changes) {
         if (writer === this.editorId || (!this.tips.has(writer) && (await this.savedEditor())?.writer === writer)) {
             throw Error('Reserved editor branch')
@@ -1284,6 +1308,9 @@ export class Notebook {
     }
 
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
+        if (!Number.isInteger(action) || action < 0 || action >= Action.Retire ||
+            (action === Action.Fork && source !== '') || this.index.draft_name(branch))
+            throw Error('Use the draft methods for named branches')
         if (action === Action.Merge) await this.checkPages(parent, source)
         if (this.tips.has(branch)) {
             const append = () => this.append(branch, parent, changes, action, source)

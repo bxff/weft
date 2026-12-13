@@ -227,6 +227,9 @@ impl Journal {
             return Ok(());
         }
         if let Some(branch) = self.history.heads.get(writer) {
+            if branch.name.is_some() {
+                return Err(io::Error::other(STALE));
+            }
             return if branch.kind == action
                 || action == Action::Replica && matches!(branch.kind, Action::Fork | Action::Import)
             {

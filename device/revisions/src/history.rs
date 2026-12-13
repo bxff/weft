@@ -399,6 +399,8 @@ pub enum Action {
     // An existing editor copy first joined with independent ink. Only
     // the first adoption establishes the editor's common starting page.
     Import,
+    // A named draft is closed, but its branch remains in the authenticated frontier.
+    Retire,
 }
 
 impl Action {
@@ -423,6 +425,17 @@ struct Header {
 struct Packet {
     header: Header,
     changes: Changes,
+}
+
+impl Header {
+    // Fork labels are encrypted with the header and never routed as revision IDs.
+    fn dependency(&self) -> &str {
+        if self.action == Action::Fork {
+            ""
+        } else {
+            &self.source
+        }
+    }
 }
 
 /// Carry a single writer's unconfirmed suffix across a key change. Only
@@ -475,11 +488,11 @@ impl DraftReplay {
             // The last piece of a large file is also its publication source.
             if h.action == Action::Edit && h.source == *prior {
                 h.source.clone_from(replacement);
-            } else if !h.source.is_empty() && !known(&h.source) {
+            } else if !h.dependency().is_empty() && !known(h.dependency()) {
                 return Err(STALE);
             }
             h.parent.clone_from(replacement);
-        } else if !known(&h.parent) || !h.source.is_empty() && !known(&h.source) {
+        } else if !known(&h.parent) || !h.dependency().is_empty() && !known(h.dependency()) {
             return Err(STALE);
         }
         let next = history.seal(packet)?;
@@ -514,6 +527,7 @@ fn native_ink(key: &str) -> bool {
 
 #[derive(Clone)]
 struct Branch {
+    name: Option<String>,
     kind: Action,
     tip: String,
 }
@@ -536,9 +550,14 @@ pub struct History {
 impl History {
     #[cfg(all(unix, feature = "relay"))]
     pub(crate) fn accepts_writer(&self, writer: &str, mirror: bool) -> bool {
-        self.heads
-            .get(writer)
-            .is_none_or(|b| b.kind.fork() && (b.kind == Action::Mirror) == mirror)
+        self.heads.get(writer).is_none_or(|b| {
+            b.name.is_none() && b.kind.fork() && (b.kind == Action::Mirror) == mirror
+        })
+    }
+
+    fn retirement(&self, branch: &str) -> Option<&String> {
+        self.tip(branch)
+            .filter(|id| self.entries[*id].header.action == Action::Retire)
     }
 
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
@@ -656,7 +675,7 @@ impl History {
                 && !self.entries.keys().take(slot).all(|k| self.is_confirmed(k))
             || self.is_confirmed(id)
             || (header.parent != ROOT && !self.is_confirmed(&header.parent))
-            || (!header.source.is_empty() && !self.is_confirmed(&header.source))
+            || (!header.dependency().is_empty() && !self.is_confirmed(header.dependency()))
         {
             return Err(STALE);
         }
@@ -690,6 +709,8 @@ impl History {
                 .entry(header.branch.clone())
                 .and_modify(|b| id.clone_into(&mut b.tip))
                 .or_insert_with(|| Branch {
+                    name: (header.action == Action::Fork && !header.source.is_empty())
+                        .then(|| header.source.clone()),
                     kind: header.action,
                     tip: id.into(),
                 });
@@ -1277,6 +1298,19 @@ impl History {
             return Err(INVALID);
         }
         let live = h.branch == self.live;
+        // A previously accepted merge and retirement can arrive in either order.
+        if self.retirement(&h.branch).is_some()
+            || matches!(h.action, Action::Restore | Action::Adopt)
+                && self.heads.get(&h.branch).is_some_and(|b| b.name.is_some())
+            || proposal
+                && h.action == Action::Merge
+                && self
+                    .entries
+                    .get(&h.source)
+                    .is_some_and(|e| self.retirement(&e.header.branch).is_some())
+        {
+            return Err(STALE);
+        }
         let pending = self.parts.get(&h.branch);
         let follows = pending.or_else(|| self.tip(&h.branch)) == Some(&h.parent);
         if pending.is_some() && h.action != Action::Part {
@@ -1306,7 +1340,12 @@ impl History {
                     && (follows || (self.entries.is_empty() && h.parent == ROOT))
             }
             Action::Fork | Action::Replica | Action::Mirror | Action::Import => {
-                h.source.is_empty()
+                (h.source.is_empty()
+                    || h.action == Action::Fork
+                        && changes.is_empty()
+                        && h.source.trim() == h.source
+                        && h.source.len() <= 256
+                        && !h.source.chars().any(char::is_control))
                     && !self.heads.contains_key(&h.branch)
                     && self.on_branch(&self.live, &h.parent)
             }
@@ -1318,6 +1357,12 @@ impl History {
                             && changes.0[0].0 == "directory"
                             && changes.0[0].1.before.is_some()
                             && changes.0[0].1.after.is_some())
+            }
+            Action::Retire => {
+                follows
+                    && h.source.is_empty()
+                    && changes.is_empty()
+                    && self.draft_name(&h.branch).is_some()
             }
             Action::Merge => live && follows,
             Action::Adopt => {
@@ -1494,7 +1539,8 @@ impl History {
 
     pub fn needs_merge(&self, source: &str) -> Result<bool, &'static str> {
         let tip = self.entries.get(source).ok_or(STALE)?;
-        Ok(!(tip.header.action.fork() && tip.files.is_empty())
+        Ok(self.retirement(&tip.header.branch).is_none()
+            && !(tip.header.action.fork() && tip.files.is_empty())
             && self.merge_base(source)? != source)
     }
 
@@ -1502,10 +1548,20 @@ impl History {
         self.adoption(writer).map(|(h, _)| h.source)
     }
 
+    pub fn draft_name(&self, branch: &str) -> Option<String> {
+        self.heads.get(branch)?.name.clone()
+    }
+
     pub fn forks(&self) -> Vec<String> {
         self.heads
             .iter()
-            .filter(|(_, b)| b.kind == Action::Fork)
+            // Keep a queued retirement discoverable until its receipt arrives.
+            .filter(|(id, b)| {
+                b.kind == Action::Fork
+                    && self
+                        .retirement(id)
+                        .is_none_or(|tip| !self.is_confirmed(tip))
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -2105,7 +2161,9 @@ impl History {
     }
 
     pub fn source(&self, id: &str) -> Option<String> {
-        self.entries.get(id).map(|e| e.header.source.clone())
+        self.entries
+            .get(id)
+            .map(|e| e.header.dependency().to_owned())
     }
 
     pub fn replay(&self, id: &str, key: &str) -> Result<Vec<String>, &'static str> {
@@ -2288,4 +2346,66 @@ fn decode(vault: &Vault, id: &str, sealed: &[u8]) -> Result<Packet, &'static str
         return Err(INVALID);
     }
     Ok(packet)
+}
+
+#[test]
+fn retiring_a_draft_keeps_its_merge_and_encrypted_history() {
+    let live = "01".repeat(16);
+    let draft = "02".repeat(16);
+    let vault = || Vault::new(&[1; 16], &[2; 32]).unwrap();
+    let mut h = History::new(vault());
+    let mut packets = Vec::new();
+    let edit = |before: Option<u8>, after: u8| {
+        let mut c = Changes::new();
+        c.put("x/text".into(), before.map(|i| vec![i]), Some(vec![after]))
+            .unwrap();
+        c
+    };
+    let mut save = |h: &mut History, b: &str, p: &str, a: Action, s: &str, c: Changes| {
+        let sealed = h.prepare(b.into(), p.into(), a, s.into(), c).unwrap();
+        let id = Vault::id(&sealed);
+        assert_eq!(h.routing(&id, &sealed, true).unwrap()[..2], [b, p]);
+        h.receive(b, p, &id, &sealed).unwrap();
+        packets.push((b.to_string(), p.to_string(), id.clone(), sealed));
+        id
+    };
+    let base = save(&mut h, &live, "new", Action::Edit, "", edit(None, 1));
+    let label = "Projet α";
+    let name = save(&mut h, &draft, &base, Action::Fork, label, Changes::new());
+    assert_eq!(h.source(&name).as_deref(), Some(""));
+    assert!(!h.needs_merge(&name).unwrap());
+    assert_eq!(h.draft_name(&draft).as_deref(), Some(label));
+    let ink = save(&mut h, &draft, &name, Action::Edit, "", edit(Some(1), 2));
+    let merged = save(&mut h, &live, &base, Action::Merge, &ink, Changes::new());
+    let retired = save(&mut h, &draft, &ink, Action::Retire, "", Changes::new());
+    assert_eq!(
+        h.routing(&name, &packets[1].3, false).unwrap(),
+        [draft.clone(), base.clone()]
+    );
+    assert_eq!(
+        h.routing(&name, &packets[1].3, true).unwrap(),
+        [draft.clone(), base.clone()]
+    );
+    assert!(h.forks().is_empty());
+    assert!(h.frontier().contains(&retired));
+    assert_eq!(h.merge_base(&ink).unwrap(), ink);
+    assert_eq!(h.head(&live).unwrap(), merged);
+    assert!(h
+        .prepare(
+            draft.clone(),
+            retired.clone(),
+            Action::Edit,
+            String::new(),
+            edit(Some(2), 3)
+        )
+        .is_err());
+    assert!(h.next_key(&"02".repeat(32)).is_ok());
+    let mut peer = History::new(vault());
+    packets.swap(3, 4);
+    for (b, p, id, s) in packets {
+        peer.receive(&b, &p, &id, &s).unwrap();
+    }
+    assert!(peer.forks().is_empty());
+    assert_eq!(peer.merge_base(&ink).unwrap(), ink);
+    assert_eq!(peer.head(&live).unwrap(), merged);
 }
