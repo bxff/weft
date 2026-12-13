@@ -675,6 +675,17 @@ impl History {
         files
     }
 
+    fn keys(&self, tip: &str) -> BTreeSet<&str> {
+        if self.revision(tip).is_none() {
+            return BTreeSet::new();
+        }
+        self.latest_since(tip, ROOT)
+            .into_iter()
+            .filter(|(key, _)| source::logical(key) == *key)
+            .filter_map(|(key, file)| file.value.map(|_| key))
+            .collect()
+    }
+
     fn revision(&self, id: &str) -> Option<&Entry> {
         self.entries
             .get(id)
@@ -1643,6 +1654,17 @@ impl History {
         }
         revisions.reverse();
         Ok(revisions)
+    }
+
+    pub fn assets(&self, tip: &str, group: &str) -> Vec<String> {
+        self.keys(tip)
+            .into_iter()
+            .filter_map(|key| {
+                let (id, name) = key.split_once('/')?;
+                (id == group && crate::catalogue::valid_asset_filename(name))
+                    .then(|| name.to_owned())
+            })
+            .collect()
     }
 
     pub fn changed_keys(&self, revision: &str) -> Result<Vec<String>, &'static str> {

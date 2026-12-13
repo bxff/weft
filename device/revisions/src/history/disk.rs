@@ -183,15 +183,7 @@ impl Journal {
     /// Compare the entire inventory at enrollment, including files absent
     /// from this tablet. Later captures intentionally ignore missing paths.
     pub fn keys<'a>(&'a self, tip: &'a str) -> BTreeSet<&'a str> {
-        if self.history.revision(tip).is_none() {
-            return BTreeSet::new();
-        }
-        self.history
-            .latest_since(tip, ROOT)
-            .into_iter()
-            .filter(|(key, _)| source::logical(key) == *key)
-            .filter_map(|(key, file)| file.value.map(|_| key))
-            .collect()
+        self.history.keys(tip)
     }
 
     fn remove_original(&self, slot: usize) -> io::Result<()> {

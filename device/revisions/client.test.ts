@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
+import { serve } from './examples/http'
 import { History, Vault, merge_ink } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
@@ -1378,12 +1379,23 @@ test('two scripts can save from one revision and retry after a restore', async (
     const key = newNotebookKey('http://127.0.0.1:' + relay.port)
     const token = relay.store.mintApiKey('u', 'script', true).key
     const open = () => Notebook.open(key, async () => token, new MemoryStorage())
-    const a = await open(), b = await open(), reader = await open()
+    const a = await open(), reader = await open()
+    const library = await Library.create(key.relay, async () => token, new MemoryStorage())
+    let api: ReturnType<typeof serve> | undefined
     try {
         const id = crypto.randomUUID(), page = crypto.randomUUID()
         const root = await a.stage(key.library, 'new', blankNotebook(id, 'Trip', '', page))
         await a.publish(root)
-        await Promise.all([a.updateText(root, page, 'A'), b.updateText(root, page, 'B')])
+        await library.add([JSON.stringify({ ...key, version: 1, document: id, revision: root })])
+        api = serve(key.relay, library.keyFile)
+        const url = api.url.origin + '/api/documents/' + id + '/pages/' + page + '/text'
+        const save = (revision: string, text: string) => fetch(url, {
+            method: 'PUT', headers: { 'x-api-key': token, 'content-type': 'application/json' },
+            body: JSON.stringify({ revision, text }),
+        })
+        expect((await fetch(url)).status).toBe(401)
+        const [, saved] = await Promise.all([a.updateText(root, page, 'A'), save(root, 'B')])
+        expect(saved.ok).toBe(true)
         const merged = await reader.updateText(root, page, 'B')
         expect([...merged.text].sort()).toEqual(['A', 'B'])
         const fork = await reader.stage(draft, merged.revision, new Changes(), Action.Replica)
@@ -1393,20 +1405,21 @@ test('two scripts can save from one revision and retry after a restore', async (
         expect(await reader.sync(key.library)).toEqual([])
         const restored = reader.head(key.library)!
         expect(await a.updateText(root, page, 'A')).toEqual({ revision: restored, text: '' })
-        await expect(b.updateText(root, page, 'C')).rejects.toMatchObject({ status: 409 })
+        expect((await save(root, 'C')).status).toBe(409)
         // The same offline writer can continue from its own restore.
         const next = new Changes()
         const ink = page + '/ink'
         next.put(ink, await reader.read(reset, ink), await reader.read(merged.revision, ink))
         await reader.publish(await reader.stage(draft, reset, next))
         expect(await reader.sync(key.library)).toEqual([])
-        const fresh = await b.updateText(reader.head(key.library)!, page, 'C')
+        const fresh = await (await save(reader.head(key.library)!, 'C')).json()
         expect(fresh.text).toBe('C')
         expect(await a.updateText(fresh.revision, page, 'C')).toEqual(fresh)
         expect(a.versions(fresh.revision, page)).toHaveLength(6)
     } finally {
+        api?.stop(true)
+        library.close()
         a.close()
-        b.close()
         reader.close()
         relay.stop()
         relay.store.close()

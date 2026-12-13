@@ -115,7 +115,7 @@ jobs:
       - name: Build and test the encrypted notebook client
         run: |
           sh device/revisions/build.sh
-          bunx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/client.ts tools/migrate/*.ts
+          bunx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/client.ts device/revisions/examples/http.ts tools/migrate/*.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
           bun test device/revisions/client.test.ts
       - uses: actions/checkout@v4

@@ -671,6 +671,8 @@ export class Notebook {
 
     forks() { return this.index.forks() }
     head(branch: string) { return this.index.head(branch) }
+    hasRevision(id: string) { return this.index.is_confirmed(id) }
+    assets(tip: string, page: string) { return this.index.assets(tip, page) }
     versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
     mergeBase(source: string) { return this.index.merge_base(source) }
 

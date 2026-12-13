@@ -102,6 +102,48 @@ In **Settings → Access**, choose **Encrypted notebooks** and create an API key
 
 Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to the new key and `WEFT_KEY_FILE` to the recovery file path. Only the API key goes to the relay.
 
+### Local HTTP
+
+Run the adapter on the computer that holds your **library** key. Update any tablets on this preview first. Older companions can’t read script receipts.
+
+Set `WEFT_RELAY` and `WEFT_KEY_FILE` and start the adapter from the repository root.
+
+```sh
+sh device/revisions/build.sh
+bun device/revisions/examples/http.ts
+```
+
+Your script sends its API key to `127.0.0.1`. The adapter reads and edits the page locally. Only the encrypted changes and your authorization go to the relay.
+
+```sh
+DOCS=http://127.0.0.1:8990/api/documents
+curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS"
+curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS/$DOC_ID"
+```
+
+Use the document’s `doc.pages` to choose a page. This example appends a line to the typed text.
+
+```python
+import json
+import os
+import urllib.request
+
+page = f"http://127.0.0.1:8990/api/documents/{os.environ['DOC_ID']}/pages/{os.environ['PAGE_ID']}"
+headers = {"x-api-key": os.environ["WEFT_API_KEY"], "Content-Type": "application/json"}
+with urllib.request.urlopen(urllib.request.Request(page + "/text", headers=headers)) as response:
+    draft = json.load(response)
+draft["text"] += "\nCheck the south plot."
+request = urllib.request.Request(page + "/text", json.dumps(draft).encode(), headers, method="PUT")
+with urllib.request.urlopen(request) as response:
+    print(json.load(response)["text"])
+```
+
+Keep the revision you read. If the reply goes missing, retry the same text and revision. Other writers’ additions may appear in the result. On `409`, keep your draft and read the page again.
+
+- To create a notebook, POST `{"kind":"notebook","name":"Field notes"}` to `/api/documents/new`. Use `folder` to create a folder. Supply a stable UUID as `id` if you plan to retry.
+- Under a page, read `/rm`, `/overlay`, `/assets` or `/assets/{filename}`. The source PDF is at `/api/documents/{id}/file`. A page with no native ink file returns `204` for `/rm`.
+- Get `/history` and append `?revision={id}` to a read to see an earlier save. To restore it, POST the current `revision` and the earlier ID as `source` to `/revert`. A restore adds a save. The other versions stay available.
+
 ### Rust
 
 On macOS or Linux, run the bridge from a checkout. It prints one JSON line per revision on the live branch. Each line lists the files that changed, including removals.
