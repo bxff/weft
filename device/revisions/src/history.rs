@@ -1652,13 +1652,33 @@ impl History {
         let base = self.base_at(source, parent)?;
         let local = self.version(parent, "content");
         let incoming = self.version(source, "content");
-        if local == incoming {
+        let prior = self.version(&base, "content");
+        // A first annotation can use an existing PDF or EPUB page. Hold
+        // an unlisted native file until the writer supplies its catalogue.
+        let mut fresh = BTreeSet::new();
+        if prior.is_some() && incoming.is_some() {
+            for (key, file) in self.latest_since(source, &base) {
+                if native_ink(key) && file.value.is_some() && self.version(parent, key).is_none() {
+                    fresh.insert(page(key));
+                }
+            }
+        }
+        let listed = |bytes: &[u8], mut fresh: BTreeSet<&str>| {
+            if !fresh.is_empty() {
+                for id in
+                    crate::catalogue::document_pages(bytes).map_err(|_| "Overlapping edits")?
+                {
+                    fresh.remove(id.as_str());
+                }
+            }
+            fresh.is_empty().then_some(()).ok_or("Overlapping edits")
+        };
+        if local == incoming && fresh.is_empty() {
             return Ok(vec![]);
         }
-        let prior = self.version(&base, "content");
-        let (catalogue, edits) = if local == prior {
+        let (catalogue, edits) = if local != incoming && local == prior {
             (source, parent)
-        } else if incoming == prior {
+        } else if local != incoming && incoming == prior {
             (parent, source)
         } else {
             // A merge can acknowledge a second view of the same notebook.
@@ -1668,10 +1688,12 @@ impl History {
             };
             if hash(Some(&bytes)) != incoming
                 || hash(original.as_deref()) != local
-                || !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
+                || local != incoming
+                    && !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
             {
                 return Err("Overlapping edits");
             }
+            listed(&bytes, fresh)?;
             return Ok(vec![]);
         };
         let mut required = BTreeSet::new();
@@ -1683,18 +1705,38 @@ impl History {
                 required.insert(page(key));
             }
         }
+        // The companion can install an added notebook page only if this
+        // merge also introduces its native file. Never reuse an orphan.
+        let incoming_catalogue = catalogue == source && prior.is_some() && incoming.is_some();
         let Some(bytes) = content else {
             if self.version(edits, "metadata") != self.version(&base, "metadata")
                 && self.version(catalogue, "metadata") == self.version(&base, "metadata")
             {
                 return Ok(vec![catalogue.to_owned(), base, edits.to_owned()]);
             }
-            return Ok(if required.is_empty() {
+            return Ok(if required.is_empty() && !incoming_catalogue {
                 vec![]
             } else {
                 vec![catalogue.to_owned(), base]
             });
         };
+        if incoming_catalogue {
+            let old = original.as_deref().ok_or(STALE)?;
+            if hash(Some(old)) != prior || hash(Some(&bytes)) != incoming {
+                return Err(STALE);
+            }
+            // A view with fewer author slots keeps the live catalogue.
+            let changes = crate::catalogue::check_catalogue(old, &bytes)
+                .or_else(|| crate::catalogue::same_catalogue(old, &bytes).then(Default::default))
+                .ok_or("Overlapping edits")?;
+            for page in changes.added {
+                let key = format!("{page}/ink");
+                if !fresh.remove(page.as_str()) || self.version(&base, &key).is_some() {
+                    return Err("Overlapping edits");
+                }
+            }
+            listed(&bytes, fresh)?;
+        }
         if !required.is_empty() {
             self.check_background(
                 &base,

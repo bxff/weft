@@ -85,6 +85,16 @@ impl History {
         }
         let bytes = page.as_deref().unwrap_or_default();
         // A new page can arrive without ever passing through page_merge.
+        if page.is_some()
+            && self.version(parent, &format!("{group}/ink")).is_none()
+            && !ink::framed(bytes)
+            && self.base_at(source, parent).is_ok_and(|base| {
+                let prior = self.version(&base, "content");
+                prior.is_some() && prior != self.version(source, "content")
+            })
+        {
+            return Err(OVERLAP);
+        }
         if let Some(shapes) = shapes {
             let valid = if self.raw_projection(source, group) {
                 // An old tablet can leave a browser object referring to erased
