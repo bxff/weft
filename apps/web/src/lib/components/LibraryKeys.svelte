@@ -1,15 +1,19 @@
 <script lang="ts">
+    import { type LibraryAccess, codeKey, newCode } from '$lib/library-access'
     import type { Library } from '../../../../../device/revisions/client'
 
-    let { library, download, current, changed, done, reconnect }: {
+    let { library, account, download, current, changed, done, reconnect, recover }: {
         library: Library
+        account: LibraryAccess
         download: (name: string, data: string) => void
         current: () => boolean
         changed: (library: Library) => void
         done: () => void
         reconnect: (file: File) => void
+        recover: () => void
     } = $props()
 
+    let code = $state('')
     let change = $state.raw<Awaited<ReturnType<Library['prepareRotation']>>>()
     let busy = $state(false)
     let downloaded = $state(false)
@@ -41,7 +45,9 @@
         unchecked = false
         error = ''
         try {
-            change = await library.prepareRotation()
+            code = newCode()
+            const key = await codeKey(code)
+            change = await library.prepareRotation(file => account.prepare(file, 'recovery', key))
         } catch (cause) {
             error = (cause as { status?: number })?.status === 423 ? 'Sync the items marked Not syncing before changing your key.'
                 : 'Couldn’t prepare a new key. Sync your changes and try again.'
@@ -66,7 +72,7 @@
                 error = 'Choose the new key you just saved.'
                 return
             }
-            const next = await change.activate(text)
+            const next = await change.activate(text, saved => account.confirm(saved))
             if (!current()) return next.close()
             changed(next)
             change = undefined
@@ -93,12 +99,13 @@
         if (file && !busy) void choose(file)
     }} />
     {#if change}
-        <p>Save the new key, then choose that file to switch. Keep your current key until the change is confirmed.</p>
+        <p>Changing the library key disconnects other browsers and replaces your passkey and recovery code. Save this new code and the key file before you switch.</p>
+        <code class="wf-icode my-3 block select-all break-all">{code}</code>
     {:else if profile}
         <p>Keep this file private. <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile" target="_blank" rel="noopener">Install it over USB</a> on the same tablet.</p>
     {:else}
         {#if rotated}
-            <p role="status">Key changed. Open the new file on your other devices.</p>
+            <p role="status">Key changed. Use the new recovery code on your other devices.</p>
         {:else}
             <p>Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
         {/if}
@@ -120,11 +127,12 @@
             <button class="wf-link" onclick={() => profile = ''}>Update another tablet</button>
         {:else}
             <button class="wf-link" onclick={save}>Save recovery key</button>
+            <button class="wf-link" onclick={recover}>Recover from a file</button>
             {#if unchecked}
                 <button class="wf-link" onclick={() => download('existing-library.weft-key', library.keyFile)}>Save existing key</button>
             {/if}
             {#if !rotated && navigator.locks}
-                <button class="wf-link" onclick={prepare}>Change recovery key</button>
+                <button class="wf-link" onclick={prepare}>Change library key</button>
             {/if}
             <label class="wf-link cursor-pointer focus-within:underline">
                 Reconnect tablet

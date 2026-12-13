@@ -1,3 +1,4 @@
+import { browserTab } from './trusted-browser'
 import { clerkEnabled, getAuthToken, guardedBearer, guardedPageScope, offlineLibraryScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
 
 export interface AccessEntry {
@@ -40,7 +41,7 @@ export function watchAccess(change: (next?: Access) => void, { library = false }
         ready = true
         selected?.close()
         // Replacing the scope cancels blocked requests and discards the entire unlocked view.
-        selected = scope ? accessFor(scope, library, () => localOnly, () => { ready = false; select() }) : undefined
+        selected = scope ? accessFor(scope, library, () => localOnly) : undefined
         change(selected)
     }
     const watch = () => {
@@ -52,12 +53,21 @@ export function watchAccess(change: (next?: Access) => void, { library = false }
             if (!localOnly && !selected && clerkEnabled()) void getAuthToken().catch(() => null)
         }, lifetime.signal, localOnly)
     }
+    if (typeof BroadcastChannel !== 'undefined') {
+        const tabs = new BroadcastChannel('weft-forget')
+        tabs.onmessage = event => {
+            if (event.data?.sender === browserTab || !selected || selected.scope.key !== event.data?.account) return
+            selected.close()
+            change(undefined)
+        }
+        lifetime.signal.addEventListener('abort', () => tabs.close(), { once: true })
+    }
     if (localOnly) watch()
     else void getAuthToken().catch(() => null).then(watch)
     return () => { lifetime.abort(); clearTimeout(expiry); selected?.close() }
 }
 
-function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => boolean, lock: () => void) {
+function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => boolean) {
     const lifetime = new AbortController()
     const valid = () => scope.owner !== 'self-hosted' || selfHostExpiry() > Date.now()
     const current = () => !lifetime.signal.aborted && (localOnly() ? offlineLibraryScope()?.key === scope.key :
@@ -82,7 +92,7 @@ function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => b
     }
 
     return {
-        scope, localOnly: localOnly(), token, current, signedIn, lock, signal: lifetime.signal, close: () => lifetime.abort(),
+        scope, localOnly: localOnly(), token, current, signedIn, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
         keys: () => request<{ keys: AccessEntry[] }>('keys'),
         create: (label: string) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label),

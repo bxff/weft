@@ -1,9 +1,9 @@
 import { randomFillSync } from 'node:crypto'
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
 import { onePagePdf } from './pdf-fixture'
-import { addText, button, createItem, createLibrary, login, openNotebook, unlock } from './notebook'
+import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
-test('a saved edit survives an offline reload and reaches another browser from My files', async ({ browser, context, page }) => {
+test('a saved edit survives an offline reload and reaches another browser from the library', async ({ browser, context, page }) => {
     await page.addInitScript(() => {
         navigator.storage.persist = async () => { sessionStorage.setItem('requested-storage', 'yes'); return false }
     })
@@ -17,7 +17,7 @@ test('a saved edit survives an offline reload and reaches another browser from M
     await addText(page, 'Written offline')
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
     await page.reload()
-    await unlock(page, key)
+    await expect(button(page, 'Sort documents')).toBeVisible()
     await openNotebook(page, 'Offline notebook')
     await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Written offline')
     await button(page, 'Close').click()
@@ -47,7 +47,7 @@ for (const otherBook of ['Open', 'Other']) {
         await openNotebook(page, 'Open')
         const second = await context.newPage()
         await second.goto('/library')
-        await unlock(second, key)
+        await expect(button(second, 'Sort documents')).toBeVisible()
         if (otherBook === 'Other') await createItem(second, otherBook)
         await openNotebook(second, otherBook)
         await context.setOffline(true)
@@ -106,8 +106,8 @@ test.describe('storage', () => {
     })
 })
 
-test('a cold offline tab can edit with a key after sign-in expires', async ({ context, page }) => {
-    const key = await createLibrary(page)
+test('a cold offline tab can edit on a remembered browser after sign-in expires', async ({ context, page }) => {
+    await createLibrary(page)
     await createItem(page, 'Train')
     await openNotebook(page, 'Train')
     await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
@@ -118,7 +118,7 @@ test('a cold offline tab can edit with a key after sign-in expires', async ({ co
     const calls: string[] = []
     offline.on('request', request => { if (request.url().includes('/api/')) calls.push(request.url()) })
     await offline.goto('/library')
-    await offline.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+    await expect(button(offline, 'Use a recovery code')).toHaveCount(0)
     await openNotebook(offline, 'Train')
     await addText(offline, 'From the train')
     await expect(offline.getByText('Saved in this browser.', { exact: true })).toBeVisible()
@@ -132,9 +132,8 @@ test('a cold offline tab can edit with a key after sign-in expires', async ({ co
     await offline.clock.setSystemTime(new Date())
     await offline.close()
     const online = await context.newPage()
-    await login(online)
     const upload = online.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
-    await unlock(online, key)
+    await login(online)
     await upload
     await openNotebook(online, 'Train')
     await expect(online.locator('.tl-shape[data-shape-type=text]')).toContainText('From the train')

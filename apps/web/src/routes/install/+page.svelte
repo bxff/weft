@@ -65,8 +65,8 @@
             from the same checkout you’ll use for setup.
         </p>
         <p class="my-4">
-            Open <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
-            Create a library and save your recovery key, or open an existing library with its key.
+            Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
+            The first time, save a passkey or recovery code.
             Choose <strong>Settings → Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
             Anyone with this file can read and change your notes.
         </p>

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { clearBrowserAccess } from '$lib/trusted-browser'
     import { onMount } from 'svelte'
     import { connection, watchRelayChange } from '$lib/settings'
     import { guardedAccountEmail, guardedBearer, guardedPageScope, hostedAccountRequest, type GuardedPageScope } from '$lib/auth'
@@ -50,6 +51,7 @@
                 headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
                 body: JSON.stringify({ confirm: 'DELETE' }),
             })
+            if (response.status === 202 || response.status === 204) await clearBrowserAccess(scope.key, true)
             if (!current()) return
             if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
             else if (response.status === 204) deletionMessage = 'Your hosted account has been deleted.'
@@ -109,7 +111,7 @@
                 form.append(grant)
                 document.body.append(form)
                 try { form.submit() } finally { form.remove() }
-                status = 'Export started. Keep your recovery key separate from the archive.'
+                status = 'Export started. You’ll need your .weft-key file to open the archive.'
             } else if (response.status === 409) {
                 error = 'The relay is busy with another export. Try again shortly.'
             } else {

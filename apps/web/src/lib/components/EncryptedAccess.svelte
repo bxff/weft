@@ -4,6 +4,9 @@
     import { currentUserLabel, signOut } from '$lib/auth'
     import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff, Upload, X } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
+    import { type LibraryAccess } from '$lib/library-access'
+    import LibrarySignIn from './LibrarySignIn.svelte'
+    import LibrarySettings from './LibrarySettings.svelte'
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
@@ -14,25 +17,22 @@
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy, onMount, tick } from 'svelte'
 
-    const load = () => import('../../../../../device/revisions/client')
-    type Client = Awaited<ReturnType<typeof load>>
+    type Client = typeof import('../../../../../device/revisions/client')
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
     type Session = Awaited<ReturnType<Client['Notebook']['recover']>>
     type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
     type Item = ReturnType<Library['list']>[number]
 
-    let { access }: { access: Access } = $props()
-    let picker = $state<HTMLInputElement>()
+    let { access, settings }: { access: Access; settings: boolean } = $props()
+    let account = $state.raw<LibraryAccess>()
     let library = $state.raw<Library>()
     let managing = $state(false)
-    // A download can be canceled. Only activate the library after reading the file back.
-    let pending = $state.raw<Library>()
-    let downloaded = $state(false)
+    let recovering = $state(false)
     let profile = $state('')
     let terms = $state<HTMLDialogElement>()
     let accepted = false
-    type Request = 'create' | 'pair' | { reconnect: File }
-    let requested: Request = 'create'
+    type Request = 'pair' | { reconnect: File }
+    let requested: Request = 'pair'
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let policy = $state.raw<Library['syncWindow']>()
@@ -76,7 +76,7 @@
         }).catch(() => {})
     })
     function leave() {
-        access.lock()
+        access.close()
         void signOut().finally(() => location.reload())
     }
     function dismiss() {
@@ -170,7 +170,6 @@
         background?.stop.abort()
         pdf.close()
         session?.book.close()
-        pending?.close()
         library?.close()
     })
 
@@ -354,9 +353,9 @@
     }
 
     function drop(event: DragEvent) {
-        if (access.localOnly || canvas || (!library && !pending) || !event.dataTransfer?.types.includes('Files')) return
+        if (settings || access.localOnly || canvas || !library || !event.dataTransfer?.types.includes('Files')) return
         event.preventDefault()
-        if (!library || profile || editing || managing || syncDialog?.open || busy) return
+        if (editing || syncDialog?.open || busy) return
         const id = event.target instanceof Element && event.target.closest<HTMLElement>('[data-pdf]')?.dataset.pdf
         const item = id && entries.get(id)
         if (event.type === 'dragover') {
@@ -397,24 +396,24 @@
         }
     }
 
-    type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | File | Item | number
+    type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
         | { request: string } | { original: Item }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
         if (!access.current() || busy) return
         const reconnect = typeof action === 'object' && 'reconnect' in action
-        if ((action === 'pair' || action === 'create' || reconnect) && !accepted &&
+        if ((action === 'pair' || reconnect) && !accepted &&
             ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
             requested = action
             terms?.showModal()
             return
         }
-        requested = 'create'
+        requested = 'pair'
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
-        const { scope, token, pair, current, signal } = access
+        const { pair, current, signal } = access
         saving = !!canvas && !preview
         try {
             background?.stop.abort()
@@ -422,26 +421,7 @@
             saving = false
             await background?.task
             if (!current()) return
-            if (action instanceof File || action === 'create') {
-                const client = await load()
-                const file = action instanceof File ? await client.readRecoveryFile(action) : undefined
-                if (!current()) return
-                if (pending && file !== pending.keyFile) throw Error()
-                const opened = pending ?? await client.openBrowser(file, scope.relay, token, signal, scope.key, mode())
-                if ('book' in opened) {
-                    if (!current()) return opened.book.close()
-                    session = opened
-                    if ((await opened.book.pending()).length) status = 'Saved in this browser.'
-                } else {
-                    if (!current()) return opened.close()
-                    if (action === 'create') pending = opened
-                    else {
-                        pending = undefined
-                        library = opened
-                        list()
-                    }
-                }
-            } else if (action === 'import') {
+            if (action === 'import') {
                 status = ''
                 while (imports.length && current()) {
                     const next = imports[0]!
@@ -558,8 +538,7 @@
                 if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
                     return void showSync(action)
             }
-            error = pending ? 'Choose the recovery key you just saved for this library.'
-                : (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
+            error = (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
                 : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
@@ -570,16 +549,12 @@
                 : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
                 : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
-                : mode() === 'local' && (action instanceof File || typeof action === 'object') ? 'Reconnect to open notes that aren’t on this device.'
-                : action instanceof File ? 'Couldn’t verify this key with the current account.'
+                : mode() === 'local' && typeof action === 'object' ? 'Reconnect to open notes that aren’t on this device.'
                 : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
                 : action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
                 : action === 'back' ? 'Couldn’t reopen this page.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
-                : action === 'create' && (cause as { capacity?: boolean })?.capacity ? 'This Weft server is at capacity. Try again later.'
-                : action === 'create' && (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage to create a library.'
-                : action === 'create' ? 'Couldn’t create a library.'
                 : reconnect ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
                 : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
@@ -655,28 +630,10 @@
             {#if identity && !access.localOnly}
                 <span class="wf-library-account-label hidden truncate sm:inline" title={identity}>{identity}</span>
             {/if}
-            {#if (library || session) && !access.localOnly}
-                <DropdownMenu.Root>
-                    <DropdownMenu.Trigger class="wf-nav cursor-pointer" id="library-settings">Settings</DropdownMenu.Trigger>
-                    <DropdownMenu.Portal>
-                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
-                            {#if !access.localOnly}
-                                <DropdownMenu.Item onSelect={() => window.open('/settings/keys', '_blank', 'noopener')}>Account &amp; access</DropdownMenu.Item>
-                                {#if !managing && !profile}
-                                    {#if policy?.free}
-                                        <DropdownMenu.Item disabled={busy} onSelect={() => void showSync()}>Storage &amp; sync</DropdownMenu.Item>
-                                    {/if}
-                                    <DropdownMenu.Item disabled={busy} onSelect={() => void run('pair')}>Add tablet</DropdownMenu.Item>
-                                    {#if library}
-                                        <DropdownMenu.Item disabled={busy} onSelect={() => void run('keys')}>Manage keys</DropdownMenu.Item>
-                                    {/if}
-                                {/if}
-                            {/if}
-                        </DropdownMenu.Content>
-                    </DropdownMenu.Portal>
-                </DropdownMenu.Root>
+            {#if settings}
+                <a href="/library" class="wf-nav">Library</a>
             {:else if !access.localOnly}
-                <a href="/settings" class="wf-nav">Settings</a>
+                <a href="/settings" id="library-settings" class="wf-nav">Settings</a>
             {/if}
             {#if !access.localOnly}<button class="wf-nav cursor-pointer" onclick={leave}>Sign out</button>{/if}
         {/snippet}
@@ -823,19 +780,25 @@
         <div class="wf-library-toolbar">
             <h1 class="wf-library-heading">Recovery key</h1>
         </div>
-        <LibraryKeys {library} {download} current={access.signedIn}
+        <LibraryKeys {library} account={account!} {download} current={access.signedIn}
             reconnect={async file => {
                 managing = false
                 await tick()
                 await run({ reconnect: file })
             }}
+            recover={() => {
+                managing = false
+                recovering = true
+                library?.close()
+                library = undefined
+            }}
             changed={next => { library = next; list() }}
             done={() => { managing = false; list(); schedule(0) }} />
     </section>
 {:else if !canvas}
-    <section class="wf-library text-sm">
+    <section class="wf-library text-sm" class:wf-content-column={settings && !session}>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
-            onclose={() => { requested = 'create'; schedule() }}>
+            onclose={() => { requested = 'pair'; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
             <p class="my-4">
                 <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a> ·
@@ -856,7 +819,7 @@
         </dialog>
         <div class="wf-library-toolbar">
             <nav class="wf-library-heading" aria-label="Folder path">
-                {#if library}
+                {#if library && !settings}
                     {#if path.length}
                         <button class={path.length === 1 ? 'wf-library-tool' : 'wf-library-ancestor'} aria-label="Back to Library"
                             disabled={busy} onclick={() => folder = ''}>
@@ -873,11 +836,11 @@
                         </a>
                     {/if}
                 {/if}
-                <h1 class="wf-library-title">{library ? path.at(-1)?.name ?? 'Library' : session ? 'Notebook' : 'Encrypted library'}</h1>
+                <h1 class="wf-library-title">{settings && !session ? 'Settings' : session ? 'Notebook' : path.at(-1)?.name ?? 'Library'}</h1>
             </nav>
-            {#if library || session || pending}
+            {#if library || session}
                 <div class="flex flex-wrap items-center gap-4">
-                    {#if library && !profile && !access.localOnly}
+                    {#if library && !settings && !access.localOnly}
                         {#key folder}
                             <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })}>
                                 {#snippet upload()}
@@ -917,8 +880,6 @@
                     {#if profile}
                         <button class="wf-link" onclick={() => download('tablet.json', profile)}>Save tablet profile</button>
                         <button class="wf-nav" onclick={() => profile = ''}>Done</button>
-                    {:else if pending}
-                        <button class="wf-nav" onclick={() => access.lock()}>Cancel</button>
                     {/if}
                 </div>
             {/if}
@@ -934,36 +895,28 @@
             </p>
         {/if}
         {#if !library && !session}
-            <input hidden type="file" accept=".weft-key" bind:this={picker} onchange={e => {
-                const file = e.currentTarget.files?.[0]
-                e.currentTarget.value = ''
-                if (file) void run(file)
+            <LibrarySignIn {access} {identity} {settings} {recovering} ready={(result, state) => {
+                recovering = false
+                account = state
+                if ('book' in result) session = result
+                else {
+                    library = result
+                    list()
+                    schedule(0)
+                }
             }} />
-            {#if pending}
-                <p class="max-w-md text-gray-7">Save your recovery key, then select the downloaded file to open your library. Keep a private copy. Weft can’t replace a lost key.</p>
-                <div class="mt-5 flex flex-wrap items-center gap-5">
-                    <button class={downloaded ? 'wf-link' : 'wf-library-action wf-library-action--primary cursor-pointer'} disabled={busy} onclick={() => {
-                        download('library.weft-key', pending!.keyFile)
-                        downloaded = true
-                    }}>Save recovery key</button>
-                    {#if downloaded}
-                        <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={busy} onclick={() => picker?.click()}>Choose saved key</button>
-                    {/if}
-                </div>
-            {:else}
-                <p class="max-w-md text-gray-7">Choose a recovery key file to open your notes. Weft reads the key on this device.</p>
-                <div class="mt-5 flex flex-wrap items-center gap-5">
-                    <button class="wf-library-action wf-library-action--primary cursor-pointer" disabled={busy} onclick={() => picker?.click()}>Open with key</button>
-                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => run('create')}>Create library</button>{/if}
-                </div>
+            {#if settings}
+                <a class="wf-link mt-6 inline-block" href="/settings/keys">Account and devices</a>
             {/if}
+        {:else if profile}
+            <p class="mb-4 text-gray-7">
+                Keep <code>tablet.json</code> private. It contains your key and a tablet access token.
+                <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
+            </p>
+        {:else if settings && library && account && !access.localOnly}
+            <LibrarySettings {account} {access} {identity} {busy}
+                pair={() => run('pair')} manage={() => run('keys')} storage={policy?.free ? () => showSync() : undefined} />
         {:else}
-            {#if profile}
-                <p class="mb-4 text-gray-7">
-                    Keep <code>tablet.json</code> private. It contains your key and a tablet access token.
-                    <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
-                </p>
-            {/if}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
             {#if library}
                 {#if imports[0]}
@@ -1033,13 +986,13 @@
                         {/each}
                     </div>
                 {:else}
-                    <p class="text-gray-7">{folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.' : profile
-                        ? 'Use this profile with the Weft companion. Your notebooks will appear here as they sync.'
-                        : 'Create a notebook or add a tablet to sync your notes.'}</p>
+                    <p class="text-gray-7">{folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
+                        : 'Create a notebook or add your tablet in Settings.'}</p>
                 {/if}
             {:else}
                 <div class="flex flex-wrap gap-4">
                     <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
+                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>{/if}
                     {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>{/if}
                 </div>
             {/if}

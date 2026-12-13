@@ -1,9 +1,9 @@
 ---
 title: Self-hosting
-description: Run the encrypted Weft editor and relay on one server, save your recovery key and connect a tablet.
+description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Docker Compose serves the editor and relay at one address. A shared password gives everyone access to the same account. Each library has its own recovery key. You need both the account and the key to open a library from the relay.
+Docker Compose serves the editor and relay at one address. Everyone with the shared password uses the same account. A new browser also needs a passkey, recovery code or [a link from another browser](/docs#open-your-notes-on-another-device).
 
 **Moving from an older installation?** If your relay stored readable notebooks, finish syncing every browser and tablet with the previous release. Follow the [offline migration guide](https://github.com/bxff/weft/tree/main/tools/migrate) before switching. Use a separate checkout, a new Compose project name and fresh storage for the encrypted relay. The relay refuses a v1 database. Keep the old backup and tablet files until you verify the import.
 
@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. On your own domain, open `/login` and sign in. In **Library**, choose **Create library** and **Save recovery key**. Select the downloaded file with **Choose saved key**. Store a private copy away from the server. A password reset cannot replace this key.
+1. On your domain, open `/login` and sign in. Save a passkey or a recovery code. If you imported an existing library, go to **Settings → Recover from a file** and choose its `.weft-key` file.
 2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
 3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
 4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
@@ -73,13 +73,13 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 ## Reconnect a tablet
 
-If tablet access expires, open **Settings → Manage keys → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
+If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
 
 **Add tablet** starts a new device history. Use it for a different tablet.
 
 ## Update or back up Weft
 
-The `cloud-data` volume holds the relay database. Before each backup, sync your devices and choose **Settings → Manage keys → Save recovery key**. Store the matching key separately. When you open a notebook after a restore, Weft checks for the saves recorded in that key. It can’t tell you whether later edits are missing. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
+The `cloud-data` volume holds the relay database. Before each backup, sync your devices and choose **Settings → Advanced recovery → Save recovery key**. Store the matching key separately. After a restore, use that file to check for the saves it records. It can’t tell you whether later edits are missing. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 
 ## Separate accounts with Clerk
 
@@ -93,9 +93,9 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
-Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Manage keys → Change recovery key**. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
+Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
-Use the new key in each browser. For each tablet, choose **Settings → Manage keys → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
+Use the new recovery code in your other browsers. Save a new passkey in Settings if you use one. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall

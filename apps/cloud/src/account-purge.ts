@@ -35,6 +35,9 @@ export function initAccountPurge(db: Database): void {
         (charge>0 AND checksum IS NOT NULL AND state IN ('tablet','requested'))),
       PRIMARY KEY(user_id, library)
     ) WITHOUT ROWID`);
+    db.run(`CREATE TABLE IF NOT EXISTS library_access (
+      user_id TEXT PRIMARY KEY, root TEXT NOT NULL, tag TEXT NOT NULL, envelope TEXT NOT NULL
+    ) WITHOUT ROWID`);
     // Authoritative admission even for body reads that started before the
     // fence was written. Device tokens/configuration alone cannot recreate it.
     for (const table of accountTables) {

@@ -24,12 +24,12 @@ test("the library serves its prerendered shell, with a fallback for generic buil
       expect(await response.text()).toBe("encrypted library");
     }
     expect((await get("/index.html")).headers.get("cache-control")).toBe("no-store");
-    for (const path of ["/", "/join", "/app/book/page", "/settings"]) {
+    for (const path of ["/", "/join", "/app/book/page"]) {
       const response = await get(path);
       expect(response.status).toBe(302);
-      expect(response.headers.get("location")).toBe(path === "/settings" ? "/settings/keys" : "/library");
+      expect(response.headers.get("location")).toBe("/library");
     }
-    for (const path of ["/login", "/install", "/settings/keys"]) {
+    for (const path of ["/login", "/install", "/settings", "/settings/keys"]) {
       expect(await (await get(path)).text()).toBe("generic shell");
     }
     mkdirSync(join(dir, "docs"));

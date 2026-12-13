@@ -349,9 +349,9 @@ test('the companion captures offline undo and image replacements, then reconcile
         process.env.WEFT_PASSWORD = crypto.randomUUID()
         const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), testLocal: true })
         const endpoint = 'http://127.0.0.1:' + cloud.port
-        for (const path of ['/', '/join', '/settings', '/app/test/page']) {
+        for (const path of ['/', '/join', '/app/test/page']) {
             const landing = await fetch(endpoint + path, { redirect: 'manual' })
-            expect(landing.headers.get('location')).toBe(path === '/settings' ? '/settings/keys' : '/library')
+            expect(landing.headers.get('location')).toBe('/library')
         }
         const token = cloud.store.mintDeviceToken('user', 'tablet')
         const { id, key: script } = cloud.store.mintApiKey('user', 'script')
@@ -1442,9 +1442,11 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         const snapshot = async (file: string) => {
             const cache = new MemoryStorage()
             const peer = await Library.recover(file, url, token, cache)
-            ;(await peer.open(id)).book.close()
-            peer.close()
-            return cache
+            try {
+                await peer.verifyPins()
+                ;(await peer.open(id)).book.close()
+                return cache
+            } finally { peer.close() }
         }
         const stale = async (file: string, cache: MemoryStorage) => {
             const peer = await Library.recover(file, url, token, cache, undefined, 'local')
@@ -1473,8 +1475,10 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         await book.retireDraft(draft.branch, draft.revision)
         await book.flushDraft(draft.branch)
         book.close()
-        await library.createItem('notebook', 'New')
-        await snapshot(saved)
+        const added = await library.open(await library.createItem('notebook', 'New'))
+        const cache = await snapshot(saved)
+        expect(await cache.keys(url + '/api/encrypted/' + added.library + '/')).toHaveLength(0)
+        added.book.close()
         await snapshot(old)
         const key = JSON.parse(saved)
         for (const pins of [null, [], [...key.pins, ...key.pins], [[scope, []]],
@@ -2233,7 +2237,9 @@ test('a saved replacement key opens the same history after a lost reply', async 
         const change = await library.prepareRotation()
         await expect(change.activate(old)).rejects.toThrow('Choose the new')
         expect(writes).toBe(0)
-        const current = await change.activate(change.keyFile)
+        await expect(change.activate(change.keyFile, async () => { throw Error('Lost confirmation') }))
+            .rejects.toThrow('Lost confirmation')
+        const current = await change.activate(change.keyFile, async saved => { expect(saved).toBe(change.keyFile) })
         expect(writes).toBe(1)
         expect(current.keyFile).toBe(change.keyFile)
         const renewed = current.renewTablet(JSON.stringify(tablet))

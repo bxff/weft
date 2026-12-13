@@ -7,11 +7,16 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 ## Open your first notebook
 
-1. Sign in to [Library](/library) and choose **Create library**.
-2. Choose **Save recovery key**, then **Choose saved key** and select the downloaded file. Keep the `.weft-key` file somewhere private, separate from your backups. You’ll need it to open your library again.
-3. Choose **New notebook**, [import a file](/docs/library#import-a-file) or [copy notes onto a revised PDF](/docs/library#revise-a-pdf).
+1. Sign in to [Library](/library). The first time, save a passkey or keep a recovery code in your password manager.
+2. Choose **New notebook** or [import a file](/docs/library#import-a-file).
 
-To reopen your notes, choose **Open with key** and select your file.
+Next time, sign in on the same browser and your library opens.
+
+## Open your notes on another device
+
+Sign in with the same account. If your passkey is on this device, choose **Use passkey**. You can also enter your recovery code.
+
+If you have neither, open [Settings](/settings) in a browser that still has your notes. Choose **Link another browser**. On the new device, choose **Link this browser** and enter the code within ten minutes. It works once.
 
 ## Connect your tablet
 
@@ -39,11 +44,13 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 ### What if I lose a key or a device?
 
-If your library is still open, choose **Settings → Manage keys → Save recovery key**. Weft can’t replace a lost key. For a missing tablet, revoke its access in [Access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key) to protect future edits. This won’t erase files already on the device.
+If you can still see your notes, save a new passkey or recovery code in [Settings](/settings). If you saved a `.weft-key` file, choose **Recover from a file** there. Signing in alone can’t recover your notes on a new device.
+
+For a missing tablet, [revoke its access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key). This protects future edits. Copies already on the tablet stay there.
 
 ### Can I download my notes or delete my account?
 
-Save your recovery key before you [export your notes](/docs/editing#download-your-notes) in [Access](/settings/keys). **Delete account** removes the hosted copy. Your tablet keeps its files. If either option is missing, [contact me](/privacy#your-choices-and-rights).
+[Save the key file and download an export](/docs/editing#download-your-notes) before you [delete your account](/settings/keys). Deletion removes the hosted copy. Your tablet keeps its files. If either option is missing, [contact me](/privacy#your-choices-and-rights).
 
 ### Can I keep writing after a firmware update?
 

@@ -182,6 +182,14 @@ export class EncryptedRevisions {
     }
     if (only && !charge) throw Error("Missing notebook");
     if (!only) {
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE name='library_access'").get()) {
+        for (const { user, root, tag, envelope } of db.query<{ user: string; root: string; tag: string; envelope: string }, []>(
+          "SELECT user_id user,root,tag,envelope FROM library_access ORDER BY user_id").iterate()) {
+          if (new Bun.CryptoHasher("sha256").update(envelope).digest("hex") !== tag || !this.sequence(user, root))
+            throw new Error("Invalid library access record");
+          digest.update(JSON.stringify(["access", user, root, tag]));
+        }
+      }
       if (db.query("SELECT 1 FROM sqlite_schema WHERE name='sync_window'").get()) {
         for (const marker of this.markers()) this.validate(marker);
         for (const row of db.query(`SELECT user_id, hex(library), root, anchor, used, opened, returned, state,
@@ -394,7 +402,57 @@ export class EncryptedRevisions {
     return { id };
   }
 
-  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string) {
+  // The authenticated browser wraps its library key for trusted devices.
+  // The relay compares opaque versions. It never gets a key to open them.
+  access(user: string): { existing: boolean; root?: string; tag?: string; envelope?: string } {
+    const row = this.db.query<{ root: string; tag: string; envelope: string }, [string]>(
+      "SELECT root, tag, envelope FROM library_access WHERE user_id=?").get(user);
+    if (row) return { ...row, existing: true };
+    return { existing: !!this.db.query("SELECT 1 FROM encrypted_revisions WHERE user_id=? LIMIT 1").get(user) };
+  }
+
+  private changeAccess(user: string, input: unknown, records?: Stored[], rotate = false) {
+    const { root, before, envelope, anchor } = (input ?? {}) as Record<string, unknown>;
+    const invalid = () => Response.json({ error: "Invalid library access" }, { status: 400 });
+    if (typeof root !== "string" || !/^[a-f0-9]{32}$/.test(root) || typeof anchor !== "string" || !/^[a-f0-9]{64}$/.test(anchor) ||
+        typeof envelope !== "string" || envelope.length > 6 << 20 || !envelope.startsWith('["')) throw invalid();
+    let parsed;
+    try { parsed = JSON.parse(envelope); } catch { throw invalid(); }
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
+        parsed[0].length < 128 || !/^[A-Za-z0-9+/]+={0,2}$/.test(parsed[0]) ||
+        !parsed[1] || typeof parsed[1] !== "object" || Array.isArray(parsed[1]) ||
+        Object.keys(parsed[1]).length > 128 || !(parsed[1].passkey || parsed[1].recovery) ||
+        Object.entries(parsed[1]).some(([id, value]) => typeof value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(value) ||
+          (id === "credential" ? !parsed[1].passkey || value.length > 2048 :
+            !/^(passkey|recovery|link|[a-f0-9-]{36})$/.test(id) || value.length !== (id === "link" ? 92 : 80))))
+      throw invalid();
+    const previous = this.access(user);
+    const tag = new Bun.CryptoHasher("sha256").update(envelope).digest("hex");
+    const directory = records?.at(-1);
+    const saved = this.position(user, this.key(root), anchor);
+    const conflict = () => Response.json({ error: "Library access changed" }, { status: 409 });
+    if (previous.root && previous.root !== root) throw conflict();
+    if (directory && (directory.library !== root || directory.branch !== root || directory.id !== anchor ||
+        !rotate && (records!.length !== 1 || directory.parent !== "new"))) throw conflict();
+    // A verified file can become obsolete while its owner saves a recovery
+    // code. New edits are fine, but the previous key cannot follow a rotation.
+    if (saved && this.db.query(`SELECT 1 FROM encrypted_revisions
+      WHERE user_id=? AND library=? AND rotation IS NOT NULL AND seq>? LIMIT 1`)
+      .get(user, this.key(root), saved.seq)) throw conflict();
+    if (previous.tag === tag && saved && hex(saved.branch) === root) return;
+    if (before !== (previous.tag ?? null) || previous.tag === tag ||
+        directory && !rotate && previous.existing || !directory && (!saved || hex(saved.branch) !== root)) throw conflict();
+    this.db.run("INSERT OR REPLACE INTO library_access VALUES (?,?,?,?)", [user, root, tag, envelope]);
+  }
+
+  enroll(user: string, input: unknown) {
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      this.changeAccess(user, input);
+      return this.access(user);
+    }).immediate(), "at-least-FULL");
+  }
+
+  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
     const records: Stored[] = [];
@@ -438,6 +496,11 @@ export class EncryptedRevisions {
                 AND seq<? AND rotation=? LIMIT 1`).get(user, scope, before, bytes.subarray(0, 17))) throw conflict();
         }
         if (known && known !== records.length) throw conflict();
+      }
+      if (access !== undefined) this.changeAccess(user, access, records, rotate);
+      else if (rotate) {
+        const enrolled = this.access(user);
+        if (enrolled.root && records.some(row => row.library === enrolled.root)) throw conflict();
       }
       return records.map(record => {
         if (!record.bytes.length) {

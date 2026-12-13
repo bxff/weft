@@ -1,8 +1,8 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
-import { addText, button, canvas, createItem, createLibrary, login, openNotebook, unlock } from './notebook'
+import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
 test('import pages in a folder and recover the original PDF', async ({ page, context }) => {
     await createLibrary(page)
@@ -143,7 +143,7 @@ test('sticky notes, styled strokes and highlights reopen as editable shapes', as
 })
 
 test('restore creates a new revision and keeps the later edit in history', async ({ page }) => {
-    const key = await createLibrary(page)
+    await createLibrary(page)
     await createItem(page, 'Versions')
     await openNotebook(page, 'Versions')
     await addText(page, 'An edit to undo')
@@ -161,7 +161,7 @@ test('restore creates a new revision and keeps the later edit in history', async
     await button(page, 'Close').click()
     await expect(button(page, 'Versions')).toBeVisible()
     await page.reload()
-    await unlock(page, key)
+    await expect(button(page, 'Sort documents')).toBeVisible()
     await openNotebook(page, 'Versions')
     await expect(text).toContainText('After restore')
     await button(page, 'History').click()

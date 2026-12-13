@@ -28,9 +28,9 @@ Use a new database for `--db`. The relay remembers to accept only encrypted revi
 
 If you serve the web app separately, set `PUBLIC_CLOUD_URL` to the relay before building. For hosted sign-in use `PUBLIC_CLERK_PUBLISHABLE_KEY` in the web build and `CLERK_SECRET_KEY` in place of `WEFT_PASSWORD` on the relay. Account exports contain encrypted revisions. Keep the recovery key separately.
 
-[Sign in](http://127.0.0.1:8080/login) with that password. Choose **Create library**, then **Save recovery key**. Select the downloaded file with **Choose saved key**. Keep a private copy to reopen your notes.
+[Sign in](http://127.0.0.1:8080/login) with that password. Choose **Use a recovery code**, save it in a password manager and create your library. On a domain with a compatible browser you can use a passkey instead.
 
-Choose **Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery key and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.
+Choose **Settings → Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery code and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.
 
 ### Install on a test tablet
 
@@ -79,7 +79,7 @@ Each save records the bytes that changed. For instance, adding your first stroke
 
 The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
-A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Manage keys → Reconnect tablet** and select the last profile installed on that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
+A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Settings → Advanced recovery → Reconnect tablet** and select the last profile installed on that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
 
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
@@ -88,9 +88,9 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. If two tablets start from the same notebook offline, Weft keeps both sets of pen edits when they reconnect. The newest reading position follows the notebook.
+Open [Library](http://127.0.0.1:8080/library). This browser remembers your library after sign-in. For another browser, sign in and use your passkey or recovery code, or choose **Settings → Link another browser** here. To open a standalone notebook key, choose **Settings → Advanced recovery → Recover from a file**.
 
-Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen a cached notebook offline, use the same browser and key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together.
+Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen a cached notebook offline, use the same signed-in browser. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together.
 
 **Undo** and **Redo** follow your edits on the open page. **History** shows saved versions, including the ones you made offline. A single save can contain several strokes. **Restore** brings back the selected page and its photos. Later edits stay in history.
 
@@ -108,7 +108,7 @@ If sync stalls, check the companion’s terminal. `Encrypted enrollment pending`
 
 ## Open an account export offline
 
-If your hosted account offers **Export**, download the archive from **Access**. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
+Before downloading an export, choose **Settings → Advanced recovery → Save recovery key**. The offline reader needs this file. A sign-in recovery code only works with the relay. On macOS or Linux, set `WEFT_RELAY` to the relay address in your key file. Run this once per library key.
 
 ```sh
 export WEFT_RELAY=https://your-relay.example

@@ -81,7 +81,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     const req = route.request()
                     const url = new URL(req.url())
                     if (req.method() === 'GET' && url.origin === origin) return route.continue()
-                    if (url.origin !== hosted || !(url.href === pairUrl || url.pathname.startsWith('/api/encrypted/'))) {
+                    if (url.origin !== hosted || !(url.href === pairUrl || url.pathname === '/api/account/library' || url.pathname.startsWith('/api/encrypted/'))) {
                         unexpected++
                         return route.abort()
                     }
@@ -92,14 +92,15 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
 
                 await page.goto('/library')
                 const button = (name: string) => page.getByRole('button', { name, exact: true })
-                await button('Create library').click()
-                await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
-                await button('Continue').click()
-                await expect(page.getByRole('dialog')).toBeVisible()
+                await button('Use a recovery code').click()
+                await expect(page.getByRole('link', { name: 'Hosted Terms' })).toHaveAttribute('href', '/terms')
+                const code = await page.getByTestId('recovery-code').innerText()
+                await page.getByLabel('I’ve saved my recovery code').check()
+                await expect(button('Create library')).toBeDisabled()
                 expect(await devices(bearer(keys[user]))).toEqual([])
-                const first = page.waitForResponse(r => r.request().method() === 'PUT')
                 await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
-                await button('Continue').click()
+                const first = page.waitForResponse(r => r.url().endsWith('/api/encrypted/commit'))
+                await button('Create library').click()
                 expect((await first).status()).toBe(expected)
                 expect(calls).toBe(0)
                 if (expected === 503) {
@@ -108,16 +109,13 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     expect(await devices(bearer(keys[user]))).toEqual([])
                     return
                 }
-                const recovery = page.waitForEvent('download')
-                await button('Save recovery key').click()
-                // Closing the new library before confirmation must leave a usable copy.
-                await expect(button('Choose saved key')).toBeVisible()
+                expect((await first).request().postData()).not.toContain(code.replaceAll('-', '').toLowerCase())
+                await expect(button('New notebook')).toBeVisible()
+                await page.reload()
+                await expect(button('New notebook')).toBeVisible()
                 await expect(button('Add tablet')).toHaveCount(0)
-                await button('Cancel').click()
-                await expect(button('Open with key')).toBeVisible()
-                await page.locator('input[type=file]').setInputFiles(await (await recovery).path())
-                await button('Settings').click()
-                await page.getByRole('menuitem', { name: 'Add tablet' }).click()
+                await page.getByRole('link', { name: 'Settings' }).click()
+                await button('Add tablet').click()
                 await expect(page.getByRole('dialog')).toBeVisible()
                 expect(calls).toBe(0)
                 await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()

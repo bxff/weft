@@ -1,0 +1,131 @@
+<script lang="ts">
+    import type { Access } from '$lib/keys'
+    import { signOut } from '$lib/auth'
+    import RecoveryCode from './RecoveryCode.svelte'
+    import { type LibraryAccess, newCode, passkey, supportsPasskeys } from '$lib/library-access'
+
+    let { account, access, identity, busy, pair, manage, storage }: {
+        account: LibraryAccess
+        access: Access
+        identity: string | null
+        busy: boolean
+        pair: () => void
+        manage: () => void
+        storage: (() => void) | undefined
+    } = $props()
+    type Choice = 'passkey' | 'recovery' | 'link' | 'forget'
+    let working = $state(false)
+    let message = $state('')
+    let code = $state('')
+    let saving = $state(false)
+    const supported = $derived(supportsPasskeys())
+    let hasPasskey = $derived(account.passkey)
+    let hasRecovery = $derived(account.recovery)
+    const disabled = $derived(working || busy)
+
+    async function update(choice: Choice) {
+        if (disabled) return
+        if (choice === 'recovery' && !saving) {
+            code = newCode()
+            saving = true
+            message = 'Save this code in your password manager. When you confirm, it replaces any previous recovery code.'
+            return
+        }
+        if (choice === 'passkey' && hasPasskey && !confirm('Replace your Weft passkey? You’ll need the new passkey on other devices.')) return
+        if (choice === 'forget' && !confirm('Sign out and forget this browser? You’ll need a passkey or code next time.')) return
+        working = true
+        const session = access
+        if (!saving) message = code = ''
+        try {
+            if (choice === 'forget') {
+                try { await account.forget() }
+                finally {
+                    if (session.current()) {
+                        await signOut()
+                        location.replace('/library')
+                    }
+                }
+                return
+            }
+            if (choice === 'passkey') {
+                await account.add(choice, await passkey(access, identity || 'Weft'))
+                hasPasskey = true
+                message = 'Passkey saved.'
+            } else {
+                const value = saving ? code : newCode()
+                await account.add(choice, value)
+                if (!session.signedIn()) return
+                if (choice === 'link') {
+                    code = value
+                    message = 'On the new device, sign in and choose Link this browser. Enter this code within 10 minutes.'
+                } else {
+                    hasRecovery = true
+                    saving = false
+                    code = ''
+                    message = 'Recovery code saved.'
+                }
+            }
+        } catch (cause) {
+            if ((cause as { status?: number })?.status === 409) {
+                message = 'Sign-in settings changed on another device. Reload Settings and try again.'
+                saving = false
+                code = ''
+                return
+            }
+            message = choice === 'passkey' ? 'Couldn’t save this passkey. Try another passkey provider.'
+                : 'Couldn’t confirm the change. Check your connection and try again.'
+        } finally { working = false }
+    }
+</script>
+
+<div class="text-gray-7">
+    <section>
+        <h2>Account</h2>
+        {#if identity}<p>{identity}</p>{/if}
+        <a class="wf-link" href="/settings/keys">Devices and API keys</a>
+        {#if storage}<button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>{/if}
+    </section>
+    <section>
+        <h2>Your tablet</h2>
+        <p>Connect your reMarkable to sync notebooks with Weft.</p>
+        <button class="wf-link" {disabled} onclick={pair}>Add tablet</button>
+        <a class="wf-link ml-4" href="/install">Setup guide</a>
+    </section>
+    <section>
+        <h2>Sign-in and recovery</h2>
+        {#if !code}
+            <p>{supported ? 'A passkey opens your notes on a new device. Save a recovery code as a backup.' : 'Keep a recovery code so you can open your notes on a new device.'}</p>
+            <div class="flex flex-wrap gap-x-5 gap-y-3">
+                {#if supported}
+                    <button class="wf-link" {disabled} onclick={() => update('passkey')}>{hasPasskey ? 'Replace passkey' : 'Save passkey'}</button>
+                {/if}
+                <button class="wf-link" {disabled} onclick={() => update('recovery')}>{hasRecovery ? 'Replace recovery code' : 'Get recovery code'}</button>
+                <button class="wf-link" {disabled} onclick={() => update('link')}>Link another browser</button>
+            </div>
+        {/if}
+        {#if message}
+            <p class="mt-4 max-w-md" role="status">{message}</p>
+            {#if code}
+                <RecoveryCode {code} />
+                {#if saving}
+                    <button class="wf-link mr-4" {disabled} onclick={() => update('recovery')}>I’ve saved my recovery code</button>
+                {/if}
+                <button class="wf-nav" {disabled} onclick={() => { code = message = ''; saving = false }}>{saving ? 'Cancel' : 'Done'}</button>
+            {/if}
+        {/if}
+    </section>
+    <section>
+        <h2>This browser</h2>
+        <p>Your recent notes are available offline while you’re signed in. Sign out on shared computers.</p>
+        <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
+        <button class="wf-link ml-4" {disabled} onclick={manage}>Advanced recovery</button>
+    </section>
+</div>
+
+<style>
+    section { padding-block: 1.5rem; }
+    section:first-child { padding-top: 0; }
+    section + section { border-top: 1px solid var(--gray-2); }
+    h2 { color: var(--gray-f); font-size: 1.35rem; }
+    p { margin-block: .5rem .85rem; line-height: 1.55; }
+</style>

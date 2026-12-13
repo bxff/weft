@@ -1,8 +1,8 @@
-import { test, expect } from '@playwright/test'
-import { button, login } from './notebook'
+import { expect } from '@playwright/test'
+import { button, createItem, createLibrary, test } from './notebook'
 
 test('only shows an API key at creation, revokes it and signs out across tabs', async ({ page, context }) => {
-    await login(page)
+    await createLibrary(page)
     const other = await context.newPage()
     await other.goto('/settings/keys')
     await other.getByTestId('key-label').fill('Notes export')
@@ -98,4 +98,47 @@ test('hosted account deletion confirms the selected account email', async ({ pag
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)
+})
+
+test('sign-in remembers this browser and its passkey opens the library on a clean browser', async ({ page, context, baseURL }) => {
+    const origin = baseURL!.replace('127.0.0.1', 'localhost')
+    const session = await context.newCDPSession(page)
+    await session.send('WebAuthn.enable')
+    await session.send('WebAuthn.addVirtualAuthenticator', {
+        options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true,
+            hasUserVerification: true, isUserVerified: true, hasPrf: true },
+    })
+    const signIn = async () => {
+        await page.goto(origin + '/login')
+        await page.getByTestId('selfhost-password').fill('browser-fixture')
+        await page.getByTestId('selfhost-login').click()
+    }
+    await signIn()
+    await button(page, 'Save passkey').click()
+    await createItem(page, 'Travel notes')
+    await button(page, 'Sign out').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
+    const offline = await page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+        const db = indexedDB.open('weft-browsers')
+        db.onerror = () => reject(db.error)
+        db.onsuccess = () => {
+            const rows = db.result.transaction('devices').objectStore('devices').getAll()
+            db.result.close()
+            rows.onerror = () => reject(rows.error)
+            rows.onsuccess = () => resolve(rows.result.length === 1 && !rows.result[0].cache && !rows.result[0].key.extractable)
+        }
+    }))
+    expect(offline).toBe(true)
+    await signIn()
+    await expect(button(page, 'Travel notes')).toBeVisible()
+    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    page.once('dialog', dialog => dialog.accept())
+    await button(page, 'Replace passkey').click()
+    await expect(page.getByText('Passkey saved.')).toBeVisible()
+    await page.goto('about:blank')
+    await session.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+    await signIn()
+    await expect(button(page, 'Travel notes')).toHaveCount(0)
+    await button(page, 'Use passkey').click()
+    await expect(button(page, 'Travel notes')).toBeVisible()
 })

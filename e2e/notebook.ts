@@ -1,6 +1,14 @@
-import { expect, type Page } from '@playwright/test'
-import { readFile } from 'node:fs/promises'
+import { expect, test as base, type Page } from '@playwright/test'
+import { startTestRelay } from './test-relay'
 
+// Each self-hosted instance has a single account and one library.
+export const test = base.extend({
+    baseURL: async ({}, use, info) => {
+        const relay = await startTestRelay({ WEFT_PASSWORD: 'browser-fixture' },
+            { db: info.outputPath('library.db'), staticDir: 'apps/web/build' })
+        try { await use(relay.origin) } finally { await relay.stopAndWait() }
+    },
+})
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 export const canvas = (page: Page) => page.locator('.tl-canvas')
 
@@ -8,29 +16,23 @@ export async function login(page: Page) {
     await page.goto('/login')
     await page.getByTestId('selfhost-password').fill('browser-fixture')
     await page.getByTestId('selfhost-login').click()
-    await expect(button(page, 'Create library')).toBeVisible()
+    await page.waitForURL('**/library')
 }
 
 export async function createLibrary(page: Page) {
     await login(page)
+    await button(page, 'Use a recovery code').click()
+    const code = await page.getByTestId('recovery-code').innerText()
+    await page.getByLabel('I’ve saved my recovery code').check()
     await button(page, 'Create library').click()
-    const saved = page.waitForEvent('download')
-    await button(page, 'Save recovery key').click()
-    const key = await readFile(await (await saved).path())
-    await chooseSavedKey(page, key)
     await expect(button(page, 'Sort documents')).toBeVisible()
-    return key
+    return code
 }
 
-export async function chooseSavedKey(page: Page, key: Buffer) {
-    const picker = page.waitForEvent('filechooser')
-    await button(page, 'Choose saved key').click()
-    await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
-}
-
-export async function unlock(page: Page, key: Buffer) {
-    await expect(button(page, 'Open with key')).toBeVisible()
-    await page.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+export async function unlock(page: Page, code: string) {
+    await button(page, 'Use a recovery code').click()
+    await page.getByLabel('Recovery code', { exact: true }).fill(code)
+    await button(page, 'Open library').click()
     await expect(button(page, 'Sort documents')).toBeVisible()
 }
 

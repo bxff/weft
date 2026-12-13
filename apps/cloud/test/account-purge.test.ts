@@ -15,7 +15,9 @@ test("purge is atomic, survives reopen and fences only the exact owner", () => {
   let store = new CloudStore(path);
   try {
     for (const user of [target, peer]) {
-      seedRevision(store, user, 1);
+      const first = seedRevision(store, user, 1);
+      store.encrypted.enroll(user, { root: libraryId, anchor: first.id, before: null,
+        envelope: JSON.stringify(["a".repeat(160), { recovery: "b".repeat(80) }]) });
       store["db"].run("INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state) VALUES (?,?,?, ?,0,0,'tablet')",
         [user, Buffer.alloc(16, 1), "23".repeat(16), "22".repeat(32)]);
       store.mintApiKey(user, "script");

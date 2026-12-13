@@ -4,6 +4,7 @@
  *  - Self-host (key unset): shared WEFT_PASSWORD exchanged at /api/login for a
  *    cached HS256 session JWT sent as the bearer.
  */
+import { clearBrowserAccess } from './trusted-browser'
 import { clerkPublishableKey, connection, watchRelayChange } from './settings'
 
 const LEGACY_SELFHOST_JWT_KEY = 'weft-selfhost-jwt'
@@ -338,7 +339,7 @@ export function guardedPageScope(): GuardedPageScope | null {
 }
 
 // Select a local encrypted database after closing the last tab. A selection
-// never supplies a credential. The user still needs their recovery file.
+// never supplies a credential. Only a remembered browser can open it offline.
 export function offlineLibraryScope(): GuardedPageScope | null {
     const provider = clerkPublishableKey()
     if (!provider) {
@@ -457,6 +458,8 @@ export async function signIn(returnPath?: string): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
+    const scope = guardedPageScope() ?? offlineLibraryScope()
+    const drop = scope && typeof indexedDB !== 'undefined' ? clearBrowserAccess(scope.key) : undefined
     pendingSelfHostLogin?.abort()
     const selfHostSession = selfHostSessionKey(connection().cloudUrl)
     clerkSignOutGeneration++
@@ -486,10 +489,11 @@ export async function signOut(): Promise<void> {
             tokenRefresher = null
         }
         const clerk = await ensureClerk()
-        await clerk?.signOut()
+        try { await drop } finally { await clerk?.signOut() }
     } else {
         localStorage.removeItem(selfHostSession)
         localStorage.removeItem(LEGACY_SELFHOST_JWT_KEY)
-        notifyAccountSelection()
+        // The listener can navigate to /login immediately, interrupting IndexedDB.
+        try { await drop } finally { notifyAccountSelection() }
     }
 }

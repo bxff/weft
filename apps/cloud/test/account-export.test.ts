@@ -127,13 +127,16 @@ test("a signed-in operator can budget encrypted history without exposing the lib
 });
 
 test("a hosted encrypted relay exports only the signed-in owner’s revisions", async () => {
-  const { base, close } = relayFixture(true);
+  const { base, cloud, close } = relayFixture(true);
   try {
     expect(await (await fetch(base + "/api/health")).json()).toMatchObject({
       authMode: "clerk", accountExport: true, encryptedOnly: true,
     });
     const scope = "01".repeat(16);
     const headers = (sub: string) => ({ origin, authorization: "Bearer " + jwt(sub) });
+    const access = (credentials: Record<string, string>, body = "null") =>
+      fetch(base + "/api/account/library", { method: "POST", headers: { origin, ...credentials }, body });
+    const envelope = JSON.stringify(["x".repeat(160), { recovery: "a".repeat(80) }]);
     const packet = Buffer.alloc(41, 1);
     for (const sub of [owner, peer]) {
       const body = sub === owner ? packet : Buffer.concat([packet, Buffer.of(2)]);
@@ -142,7 +145,14 @@ test("a hosted encrypted relay exports only the signed-in owner’s revisions", 
         method: "PUT", headers: { ...headers(sub), "x-base-revision": "new" }, body,
       });
       expect(put.status).toBe(200);
+      if (sub === owner) expect((await access(headers(sub), JSON.stringify({
+        root: scope, anchor: id, before: null, envelope,
+      }))).status).toBe(200);
     }
+    expect((await (await access(headers(owner))).json()).envelope).toBe(envelope);
+    expect((await (await access(headers(peer))).json()).envelope).toBeUndefined();
+    expect((await access({ "x-api-key": cloud.store.mintApiKey(owner, "app").key })).status).toBe(401);
+    expect((await access({ "x-device-token": cloud.store.mintDeviceToken(owner, "tablet") })).status).toBe(401);
     expect((await fetch(base + "/api/documents", { headers: headers(owner) })).status).toBe(404);
     const grant = await fetch(base + "/api/account/export", { method: "POST", headers: headers(owner) });
     expect(grant.status).toBe(200);
@@ -151,6 +161,7 @@ test("a hosted encrypted relay exports only the signed-in owner’s revisions", 
     });
     const files = tarEntries(await download.bytes());
     expect(files.get("encrypted/0/content")).toEqual(packet);
+    expect([...files.values()].some(bytes => bytes.includes(envelope))).toBe(false);
     expect(files.has("encrypted/1/content")).toBe(false);
     expect(files.has("complete.json")).toBe(true);
   } finally {

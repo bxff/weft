@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
-import { chooseSavedKey } from './notebook'
 
 test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }, testInfo) => {
     const password = 'setup-test-password'
@@ -15,28 +14,22 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await page.getByLabel('Password').fill(password)
         await page.getByTestId('selfhost-login').click()
         const button = (name: string) => page.getByRole('button', { name, exact: true })
+        await button('Use a recovery code').click()
+        await expect(button('Create library')).toBeDisabled()
+        await page.getByLabel('I’ve saved my recovery code').check()
         const quota = page.waitForResponse('**/api/encrypted/**')
         await button('Create library').click()
         expect((await quota).status()).toBe(507)
         await expect(page.getByRole('alert')).toContainText('There isn’t enough storage to create a library.')
         await button('Create library').click()
         await expect(page.getByText('I agree to the Hosted Terms.')).not.toBeVisible()
-        const download = page.waitForEvent('download')
-        await button('Save recovery key').click()
-        const key = await readFile(await (await download).path())
-        await expect(button('New notebook')).toHaveCount(0)
-        await expect(button('Add tablet')).toHaveCount(0)
-        await chooseSavedKey(page, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), key]))
-        await expect(page.getByRole('alert')).toContainText('Choose the recovery key')
-        await expect(button('Add tablet')).toHaveCount(0)
-        await chooseSavedKey(page, key)
+        await expect(button('New notebook')).toBeVisible()
+        await page.getByRole('link', { name: 'Settings' }).click()
         await page.route('**/api/pair/encrypted', route => route.fulfill({ json: {} }), { times: 1 })
-        await button('Settings').click()
-        await page.getByRole('menuitem', { name: 'Add tablet' }).click()
+        await button('Add tablet').click()
         await expect(page.getByRole('alert')).toContainText('Couldn’t create the tablet profile.')
         await expect(button('Save tablet profile')).toHaveCount(0)
-        await button('Settings').click()
-        await page.getByRole('menuitem', { name: 'Add tablet' }).click()
+        await button('Add tablet').click()
         await expect(button('Save tablet profile')).toBeVisible()
         await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/install')
         async function downloadProfile() {
@@ -49,8 +42,7 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         let issued = 0
         page.on('request', request => { if (request.url().endsWith('/api/pair/encrypted')) issued++ })
         const reconnect = async (profile: unknown) => {
-            await button('Settings').click()
-            await page.getByRole('menuitem', { name: 'Manage keys' }).click()
+            await button('Advanced recovery').click()
             await page.getByLabel('Reconnect tablet').setInputFiles({
                 name: 'tablet.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(profile)),
             })

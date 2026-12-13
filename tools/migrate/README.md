@@ -48,7 +48,7 @@ Sign in to the new relay as the destination owner. Create an API key in **Access
 device/target/release/examples/bridge --publish-initial
 ```
 
-The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. Open the library with the new key file on a second client and check a few pages and their history.
+The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Select the new library key file and save a passkey or recovery code. Check a few pages and their history on a second client.
 
 ## Switch an existing tablet
 

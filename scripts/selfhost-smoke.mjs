@@ -80,16 +80,28 @@ try {
         await file.delete()
         return bytes
     }
-    await button('Create library').click()
-    const key = await save('Save recovery key')
-    const choose = button('Choose saved key')
-    // The upgrade smoke starts on an older build that may enable enrollment immediately.
-    if (process.env.WEFT_UPGRADE_CHECKOUT) await expect(choose.or(button('Add tablet'))).toBeVisible()
-    if (!process.env.WEFT_UPGRADE_CHECKOUT || await choose.isVisible()) {
-        await expect(button('Add tablet')).toHaveCount(0)
-        const picker = page.waitForEvent('filechooser')
-        await choose.click()
-        await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+    // A pinned build before browser enrollment used a key file once per tab.
+    const recovery = button('Use a recovery code')
+    await expect(recovery.or(button('Create library'))).toBeVisible()
+    let key, code
+    if (await recovery.isVisible()) {
+        await recovery.click()
+        code = await page.getByTestId('recovery-code').innerText()
+        await page.getByLabel('I’ve saved my recovery code').check()
+        await button('Create library').click()
+        await expect(button('New notebook')).toBeVisible()
+        await page.getByRole('link', { name: 'Settings' }).click()
+    } else {
+        assert.ok(process.env.WEFT_UPGRADE_CHECKOUT)
+        await button('Create library').click()
+        key = await save('Save recovery key')
+        const choose = button('Choose saved key')
+        await expect(choose.or(button('Add tablet'))).toBeVisible()
+        if (await choose.isVisible()) {
+            const picker = page.waitForEvent('filechooser')
+            await choose.click()
+            await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+        }
     }
     const pairing = page.waitForRequest(r => r.url() === origin + '/api/pair/encrypted' && r.method() === 'POST')
     await expect(button('Settings').or(button('Add tablet'))).toBeVisible()
@@ -101,6 +113,7 @@ try {
     assert.ok(session.authorization)
     const profile = JSON.parse(await save('Save tablet profile'))
     await button('Done').click()
+    if (code) await page.getByRole('link', { name: 'Library', exact: true }).click()
     const headers = { 'x-device-token': profile.sync.token }
     const feed = origin + '/api/encrypted/' + profile.directory.library
     const name = 'Self-host smoke notebook'
@@ -159,7 +172,21 @@ try {
     await fresh.goto(origin + '/login')
     await fresh.getByTestId('selfhost-password').fill(password)
     await fresh.getByTestId('selfhost-login').click()
-    await fresh.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+    await fresh.waitForURL(origin + '/library')
+    if (key) {
+        await fresh.getByRole('link', { name: 'Settings', exact: true }).first().click()
+        await expect(fresh.locator('input[type=file]')).toBeVisible()
+        await fresh.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+        await fresh.getByRole('button', { name: 'Use a recovery code' }).click()
+        await fresh.getByLabel('I’ve saved my recovery code').check()
+        await fresh.getByRole('button', { name: 'Open library' }).click()
+        await expect(fresh.getByRole('button', { name: 'Add tablet' })).toBeVisible()
+        await fresh.getByRole('link', { name: 'Library', exact: true }).click()
+    } else {
+        await fresh.getByRole('button', { name: 'Use a recovery code' }).click()
+        await fresh.getByLabel('Recovery code', { exact: true }).fill(code)
+        await fresh.getByRole('button', { name: 'Open library' }).click()
+    }
     await fresh.getByRole('button', { name, exact: true }).click()
     await expect(label(fresh)).toContainText(pending, { timeout: 15_000 })
     await fresh.close()

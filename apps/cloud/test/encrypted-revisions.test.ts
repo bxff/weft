@@ -294,6 +294,9 @@ test("a key change includes dormant branches and switches every notebook togethe
     update[1]![5] = [root, fork];
     expect(rotate()).toEqual([digest(marker), digest(marker)]);
     expect(rotate()).toEqual([digest(marker), digest(marker)]);
+    const stale = { root: library, anchor: root, before: null,
+      envelope: JSON.stringify(["x".repeat(160), { recovery: "a".repeat(80) }]) };
+    expect(() => log.enroll("u", stale)).toThrow();
     expect(log.commit("u", [late], accept)).toEqual([fork]);
     for (const branch of [draft, library]) {
       expect(() => log.commit("u", [row(main, branch, branch === draft ? fork : root, packet(3))], accept)).toThrow();
@@ -311,4 +314,32 @@ test("a key change includes dormant branches and switches every notebook togethe
   } finally {
     db.close();
   }
+});
+
+test("a library and its encrypted sign-in methods commit, restore and disappear together", () => {
+  const store = new CloudStore();
+  const log = store.encrypted;
+  const root = digest(packet(1));
+  const row = [library, library, "new", root, packet(1).toString("base64")];
+  const box = (c: string) => JSON.stringify([c.repeat(160), { recovery: "a".repeat(80) }]);
+  const first = { root: library, anchor: root, before: null, envelope: box("x") };
+  const commit = (access: typeof first, full = false) => log.commit("u", [row],
+    () => full ? new Response(null, { status: 507 }) : null, false, undefined, access);
+  try {
+    expect(() => commit(first, true)).toThrow();
+    expect(log.access("u")).toEqual({ existing: false });
+    expect(commit(first)).toEqual([root]);
+    expect(commit(first)).toEqual([root]);
+    const before = log.access("u").tag;
+    const checksum = log.digest().checksum;
+    expect(() => commit({ ...first, envelope: box("y") })).toThrow();
+    log.enroll("u", { ...first, before, envelope: box("z") });
+    expect(log.digest().checksum).not.toBe(checksum);
+    expect(() => log.enroll("u", { ...first, before })).toThrow();
+    expect(log.access("u").envelope).toBe(box("z"));
+    expect(log.access("other").existing).toBe(false);
+    store.stageAccountPurge("u");
+    expect(log.access("u").existing).toBe(false);
+    expect(() => commit(first)).toThrow();
+  } finally { store.close(); }
 });

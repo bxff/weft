@@ -77,7 +77,9 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline \
 
 Ledger recovery checks the archive and replays subsequent deletions before publishing `relay.db` and `relay.db-files/`. Point `CLOUD_DB` at the restored `relay.db` and retain the external ledger settings at startup.
 
-Check `/api/health` and open a notebook in a fresh browser using its recovery key. Verify a known page, image and earlier save before reopening public access.
+Check `/api/health`, then sign in from a fresh browser. Choose **Settings → Recover from a file** and select the `.weft-key` file saved with this backup. Weft checks the revisions listed in the file. When it offers to set up sign-in again, choose **Cancel** to keep your current sign-in methods.
+
+Use your passkey or recovery code to open the library. Check a known page, image and earlier save before reopening public access.
 
 ### Account exports
 

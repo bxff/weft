@@ -21,7 +21,9 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 
-- **Keys and local files.** Your browser reads your recovery key locally. The tablet profile contains a copy of the key and a device token. The relay receives the token during sync. It doesn’t receive the recovery key. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
+- **Library access.** The relay stores your library key in encrypted form, random browser identifiers and which sign-in methods you’ve set up. If you save a passkey, Weft stores its public credential ID. Your browser uses a local key, a passkey or a code to decrypt it. The relay doesn’t receive your recovery code, link code or passkey secret.
+
+- **Tablet files.** The tablet profile contains the library key and a device token. The relay receives the token during sync. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
 
 - **Service and support information.** Running the service can involve processing your IP address and request details. If you contact me, I receive your contact details and what you choose to send. Please keep recovery keys, tablet profiles and API keys private.
 
@@ -31,7 +33,7 @@ We use account and device information to sign you in and pair your tablet. We st
 
 Where data protection law requires a lawful basis, I use account and sync information as necessary to provide the service you request under our agreement. Where appropriate, I rely on legitimate interests to manage beta access, keep the service secure and reliable, and respond to requests. I process information to comply with legal obligations when required. Weft does not use notebook contents for advertising or to train AI models.
 
-**The relay can’t decrypt your encrypted library.** When you use the hosted editor, you trust the code Weft sends to your browser to handle your key and notes locally. Keep an independent backup and store your recovery key separately. Weft can’t replace a lost key. Do not use hosted Weft to store clinical records or regulated third-party files.
+**The relay can’t decrypt your encrypted library.** When you use the hosted editor, you trust the code Weft sends to your browser to handle your key and notes locally. Keep an independent backup and store its key file separately. Do not use hosted Weft to store clinical records or regulated third-party files.
 
 ## Information about other people
 
@@ -51,7 +53,7 @@ Nürnberg is the location of the primary notebook relay. Service administration,
 
 ## Browser storage
 
-Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser keeps recent encrypted files and their last viewing times for offline use. It may keep those copies and pending edits after you sign out. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
+Weft and its sign-in provider use browser storage to keep you signed in and support offline editing. Your browser keeps recent encrypted files and their last viewing times for offline use. Signing out removes offline access. Encrypted files, pending edits and a browser key can remain on the device. The key lets this browser reopen your library after sign-in. **Settings → Forget this browser** removes that key. Sync edits before clearing site data. Clearing site data leaves downloaded keys and exports on your computer.
 
 ## How long information stays
 
@@ -67,7 +69,7 @@ I keep support messages and service records as needed to handle requests, diagno
 
 ## Your choices and rights
 
-Look in [Access](/settings/keys) for **Export** and **Delete account**. You’ll need each library’s recovery key to [open an encrypted export](/docs/editing#download-your-notes). For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
+Look in [Access](/settings/keys) for **Export** and **Delete account**. Save the [key file for your export](/docs/editing#download-your-notes) before deleting your account. For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
 
 Deleting your Google account or clearing your browser does not delete data on the relay. Deleting hosted data does not erase your original tablet files, local browser copies on other devices, or files you exported.
 

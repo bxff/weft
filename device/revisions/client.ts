@@ -24,6 +24,10 @@ export type RevisionInfo = {
 type Header = { id: string; parent: string; branch: string }
 type Upload = [scope: string, branch: string, parent: string, id: string, ciphertext: string]
 
+// A browser can enroll a sealed credential in the same transaction as
+// the directory it opens. Other clients keep their existing key handling.
+export type Enrollment = { root: string; anchor: string; before: string | null; envelope: string }
+type Enroll = (profile: string) => Promise<Enrollment>
 type Rotation = [...Upload, tips: string[]]
 const evict = Symbol()
 const cached = Symbol()
@@ -437,12 +441,13 @@ export class Library {
         return this.#session
     }
 
-    static async create(relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal) {
+    static async create(relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, enroll?: Enroll) {
         const key = newNotebookKey(relay)
         const root = await Notebook.open(key, token, store, signal)
         try {
             const empty = encode([])
-            const tip = await root.commitDirectory('new', undefined, empty)
+            const tip = await root.commitDirectory('new', undefined, empty, undefined, enroll &&
+                (revision => enroll(JSON.stringify({ version: 2, ...key, revision }))))
             const library = new Library({ root, key, token, store, signal, tip, bytes: empty, entries: [] })
             // The root is committed. A failed status read must not orphan its key.
             await library.#checkWindow().catch(() => {})
@@ -528,6 +533,17 @@ export class Library {
     get keyFile() {
         const { key, tip, proof } = this.#current
         return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
+    }
+
+    // During file recovery, verify the exact saved branches before replacing
+    // sign-in methods. A later addition can still be on the tablet.
+    async verifyPins() {
+        const { proof, entries } = this.#current
+        if (!proof) return
+        const saved = new Set(JSON.parse(proof.file).pins.map(([id]: [string]) => id))
+        for (const { document, book } of entries) {
+            if (book && saved.has(book.library)) (await this.open(document)).book.close()
+        }
     }
 
     // No directory rewrite. Each child is read independently and closed before
@@ -895,7 +911,7 @@ export class Library {
 
     // Save the replacement file before the first write. The relay accepts
     // the directory and all its books together or leaves the old keys in use.
-    async prepareRotation() {
+    async prepareRotation(enroll?: Enroll) {
         await this.refresh()
         const { root, tip, key, token, store, signal, entries, bytes } = this.#current
         const next: Entry[] = []
@@ -928,6 +944,7 @@ export class Library {
         add(marker.row)
         const keyFile = JSON.stringify({ version: 2, ...key, key: marker.key, revision: marker.row[3] })
         readKey(keyFile, key.relay)
+        const access = await enroll?.(keyFile)
         let sent = false, busy = false
         const submit = async () => {
             // If the last attempt never reached the relay, an old
@@ -944,7 +961,7 @@ export class Library {
             check()
             const retry = sent
             sent = true
-            try { await marker.commit(markers) } catch (error) {
+            try { await marker.commit(markers, access) } catch (error) {
                 const status = (error as { status?: number })?.status
                 if (status && (status < 500 || status === 507)) {
                     sent = retry
@@ -952,7 +969,7 @@ export class Library {
                 }
             }
         }
-        const activate = async (saved: string) => {
+        const activate = async (saved: string, confirm?: (saved: string) => Promise<void>) => {
             if (saved !== keyFile) throw Error('Choose the new recovery key')
             if (busy || !sent && this.#children.signal.aborted) throw Error('Change already in progress')
             check()
@@ -978,6 +995,9 @@ export class Library {
                         if (!book.covers(id, id)) throw Error('Missing key change')
                     } finally { book.close() }
                 }
+                // Keep the old handle alive until the browser has verified its
+                // enrollment. A lost confirmation can retry the committed change.
+                await confirm?.(saved)
                 this.#current
                 this.close()
                 return updated
@@ -1324,12 +1344,17 @@ export class Notebook {
         return { metadata, row: upload(this.library, this.library, tip, Vault.id(sealed), sealed) }
     }
 
-    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload[]) {
+    async commitDirectory(parent: string, before: Uint8Array | undefined, after: Uint8Array, initial?: Upload[],
+        enroll?: (revision: string) => Promise<Enrollment>) {
         const changes = new Changes()
         changes.put('directory', before, after)
         const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
         const id = Vault.id(sealed)
-        await this.send(id, sealed, [this.library, parent], undefined, true, initial)
+        if (enroll) {
+            const access = await enroll(id)
+            await this.commit([upload(this.library, this.library, parent, id, sealed)], undefined, 'commit', access)
+            await this.confirm(id, undefined, true)
+        } else await this.send(id, sealed, [this.library, parent], undefined, true, initial)
         return id
     }
 
@@ -1684,11 +1709,11 @@ export class Notebook {
         const sealed = this.index.prepare_rotation(key, changes)
         const row: Rotation = [this.library, this.library, this.head(this.library)!, Vault.id(sealed),
             base64(sealed), this.index.frontier()]
-        return { key, row, commit: (rows: Rotation[]) => this.commit(rows, undefined, 'rotate') }
+        return { key, row, commit: (rows: Rotation[], access?: Enrollment) => this.commit(rows, undefined, 'rotate', access) }
     }
 
-    private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit') {
-        const response = await this.request(path, signal, { body: encode(rows) })
+    private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit', access?: Enrollment) {
+        const response = await this.request(path, signal, { body: encode(access ? { rows, access } : rows) })
         const ids = await response.json()
         if (!Array.isArray(ids) || ids.length !== rows.length || rows.some((row, i) => row[3] !== ids[i]))
             throw Error('Wrong revision receipts')
@@ -2402,11 +2427,11 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
-export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online') {
+export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll) {
     await init()
     signal.throwIfAborted()
     const store = new IdbStorage('weft-encrypted/' + account)
-    if (file === undefined) return Library.create(relay, token, store, signal)
+    if (file === undefined) return Library.create(relay, token, store, signal, enroll)
     return readKey(file, relay).document
         ? Notebook.recover(file, relay, token, store, signal, mode)
         : Library.recover(file, relay, token, store, signal, mode)

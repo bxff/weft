@@ -17,7 +17,7 @@ We’re planning [Weft+](/docs#is-weft-free-what-s-weft) for larger libraries. I
 
 ## Offline in the browser
 
-Open your library with your recovery key in the same browser. Weft keeps recent files as space allows. When it needs room, it removes older local copies that you can download again. If a file is missing here, reconnect to open it. Sync your edits before clearing site data.
+Stay signed in and open [Library](/library) in the same browser. Weft keeps recent files as space allows. When it needs room, it removes older local copies that you can download again. If a file is missing here, reconnect to open it. Sync your edits before clearing site data.
 
 ## Move items
 

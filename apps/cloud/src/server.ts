@@ -45,7 +45,7 @@ function acceptedEncodings(req: Request, available?: string[], preferred?: strin
   return negotiator.encodings(available, { preferred });
 }
 
-const clientPage = /^\/(?:install|library|login|settings\/keys)\/?$/;
+const clientPage = /^\/(?:install|library|login|settings(?:\/keys)?)\/?$/;
 const prerenderedPage = /^\/(?:docs(?:\/[a-zA-Z0-9_-]+)*|privacy|terms)\/?$/;
 const acceptsHtml = /^(?:[^,]*,)*\s*text\/html\s*(?=[;,]|$)(?![^,]*;\s*q\s*=\s*0(?:\.0*)?\s*(?:[;,]|$))[^,]*(?:,.*)?$/i;
 
@@ -330,8 +330,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
     return null;
   };
-  const storageGuard = (uid: string, scope: string, incoming: number, pending = incoming): Response | null => {
-    const full = atCapacity(uid, pending, incoming);
+  const storageGuard = (uid: string, scope: string, incoming: number, pending = incoming, accessBytes = 0): Response | null => {
+    const full = atCapacity(uid, pending + accessBytes, incoming);
     if (full) {
       syncWindow.full(uid);
       return full;
@@ -474,14 +474,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (path === "/" || /^\/join\/?$/.test(path) || path.startsWith("/app/")) {
       return new Response(null, { status: 302, headers: { location: "/library" } });
     }
-    if (/^\/settings\/?$/.test(path)) {
-      return new Response(null, { status: 302, headers: { location: "/settings/keys" } });
-    }
+    const access = req.method === "POST" && path === "/api/account/library";
     const issueDevice = req.method === "POST" && path === "/api/pair/encrypted";
     const issueKey = req.method === "POST" && path === "/api/keys/encrypted";
     const revoke = req.method === "DELETE" && /^\/api\/(keys|devices)\/([a-zA-Z0-9-]+)$/.exec(path);
     if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
-        !deleteAccount && !billingPath && !stats && !quota && !issueDevice && !issueKey && !revoke &&
+        !deleteAccount && !billingPath && !stats && !quota && !access && !issueDevice && !issueKey && !revoke &&
         !(req.method === "POST" && exportPath) &&
         !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices"))) {
       return json({ error: "not found" }, 404);
@@ -562,6 +560,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       ? accountOrigin ? origin === accountOrigin : origin === url.origin || origin === `https://${url.host}`
       : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
         origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
+    const canEnroll = (auth.via === "selfhost" || auth.via === "clerk" && auth.clerkOwner) && (!accountOrigin || owner);
+    if (access) {
+      const headers = { "cache-control": "private, no-store" };
+      if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, headers);
+      const input = await readJson(req, 6 << 20);
+      if ("error" in input) return input.error;
+      if ((await authenticate(req, store, credentials))?.userId !== user) return json({ error: "unauthorized" }, 401);
+      if (store.isAccountFenced(user)) return accountClosed();
+      if (input.value === null) return json(store.encrypted.access(user), 200, headers);
+      if (!store.hasDatabaseHeadroom(JSON.stringify(input.value).length)) return physicalCapacityPause();
+      const result = respondToAdmission(() => store.encrypted.enroll(user, input.value));
+      return result instanceof Response ? json({ error: "Could not update access" }, result.status, headers) : json(result, 200, headers);
+    }
     if (path.startsWith("/api/encrypted/")) {
       const revisions = store.encrypted;
       const device = auth.via === "device" ? store.deviceId(req.headers.get("x-device-token")!) : undefined;
@@ -596,14 +607,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (commit || rotate) {
-          if (rotate && (await authenticate(req, store, credentials))?.userId !== user)
+          const batch = have as { access?: unknown; rows?: unknown } | null;
+          const enrollment = batch?.access;
+          if (enrollment !== undefined && !canEnroll)
+            return json({ error: "Sign in to set up your library" }, 403, headers);
+          if ((rotate || enrollment !== undefined) && (await authenticate(req, store, credentials))?.userId !== user)
             return json({ error: "unauthorized" }, 401);
           if (store.isAccountFenced(user)) return accountClosed();
           // SQLite usage triggers see each insert. Free disk space may
           // still include all pages buffered by this transaction.
           let pending = 0;
-          const result = respondToAdmission(() => revisions.commit(user, have,
-            (n, scope) => storageGuard(user, scope, n, pending += n), rotate, device));
+          const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
+          const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
+            (n, scope) => storageGuard(user, scope, n, pending += n, accessBytes), rotate, device, enrollment));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {
