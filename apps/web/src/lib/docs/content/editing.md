@@ -15,18 +15,20 @@ Open a notebook to draw, type or edit layers. Drop or paste a PNG or JPEG up to 
 
 If you circle a word offline and underline it on your tablet, both marks can appear when the devices reconnect. The browser waits until you finish drawing or typing to show incoming changes.
 
-Both devices use the same rules to combine compatible changes to ink, erasures, typed text, layers, images and browser shapes. Each revision records the version it started from. A merge links both saves.
+The tablet and browser can combine changes to handwriting, text, layers, images and shapes. Each save records where it started. You can still open earlier versions after a merge.
+
+Retrying a save won’t duplicate your strokes. If two tablets give different strokes the same ID, Weft checks the ink and its position in the layer. When it can distinguish the two strokes, you can erase either one independently.
 
 If a version is **still saved separately**, the current page stays open. For example, an offline tablet may send back a page you’ve since restored. Weft keeps the earlier edit in its history instead of undoing the restore. The [SDK](/docs/api#sdk) can read the separate version. [How paired sync handles conflicts](/docs/paired-sync#when-edits-conflict).
 
 ## Restore a page
 
-**Undo** and **Redo** follow your edits on the open page. **History** shows saved page versions, including local saves. One save can include several strokes.
+**Undo** and **Redo** follow your edits on the open page. **History** syncs first, so reconnect to see saves you made offline. A single save can include several strokes.
 
-Select a version to preview it. Choose **Back** to return or **Restore** to bring back that page and its images. A restore creates a new revision. Later edits remain in history.
+Select a version to preview it. Choose **Back** to return or **Restore** to bring back that page and its images. Later edits stay in history. Restore requires a matching page background and a browser with Web Locks.
 
 ## Download your notes
 
-Sync your devices, then choose **Export** in [Access](/settings/keys) if available. The archive contains encrypted revisions that reached the relay. If `complete.json` is missing, download it again.
+Sync your devices and save a recovery key for each library. In [Access](/settings/keys), choose **Export** if available. The archive contains encrypted revisions that reached the relay. If `complete.json` is missing, download it again.
 
-Keep the archive and each library’s recovery key separately. [Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. A [USB backup](/install#backup) saves the tablet’s native files. Keep the export for browser shapes and history.
+Store those keys separately from the archive. A key saved later may be too new to open it. [Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. A [USB backup](/install#backup) saves the tablet’s native files. Keep the export for browser shapes and history.

@@ -62,18 +62,18 @@ For reMarkable 1 or 2, substitute `armv7-unknown-linux-musleabihf` in both comma
 
 ## Install an encrypted profile
 
-Connect over USB and use the path to the profile for this tablet. For a v1 migration, use the [migration setup command](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) instead.
+If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB. For a v1 migration, use the [migration setup command](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) instead.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor
 ```
 
-Keep the tablet online until `doctor` reports that offline history is ready. Open a synced notebook in a second browser with **Open with key** and check a page. To update the companion, rebuild it and rerun `setup` without `--profile` to keep its keys and history.
+Keep the tablet online until `doctor` reports that offline history is ready. You can then resume paired sync. To update the companion, rebuild it and rerun `setup` without `--profile` to keep its keys and history.
 
 ## Reconnect a tablet
 
-If tablet access expires, open **My files → Manage keys → Reconnect tablet**. Choose the profile you saved for that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
+If tablet access expires, open **My files → Manage keys → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
 
 **Add tablet** starts a new device history. Use it for a different tablet.
 
@@ -93,13 +93,13 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
-Finish syncing each device and keep each tablet’s original profile. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **My files**, choose **Manage keys → Change recovery key**. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
+Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **My files**, choose **Manage keys → Change recovery key**. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
-Use the new key in each browser. For each tablet, choose **Manage keys → Update tablet profile**, select its original profile and save the updated copy. Install it on the same tablet.
+Use the new key in each browser. For each tablet, choose **Manage keys → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor
 ```
 
-Keep the tablet online until offline history is ready. The new key opens earlier versions too. The old key can still open earlier copies. If you lose a device, revoke its token in [Access](/settings/keys).
+Keep the tablet online until offline history is ready. The new key opens earlier versions in the current library. Keep the matching key for each older backup or export you still need. If you lose a device, revoke its token in [Access](/settings/keys).

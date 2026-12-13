@@ -75,9 +75,9 @@ These paths follow `$PAGE`.
 | `GET /overlay` | Browser shapes, or `204` if absent |
 | `GET /assets` | Filenames in `files`. Fetch one with `GET /assets/{filename}` |
 | `GET /history` | Current `revision` and earlier saves in `versions`, including their IDs |
-| `POST /revert` | A new revision restoring the selected page |
+| `POST /revert` | The restore revision, or the current revision if the page already matches |
 
-To preview an earlier save, append `?revision={id}` to a read such as `GET /text`. To restore it, send the current `revision` and the chosen version’s ID as `source` to `/revert`. A `409` means you need to check history again.
+To preview an earlier save, append `?revision={id}` to a read such as `GET /text`. To restore it, send the current `revision` and the chosen version’s ID as `source` to `/revert`. Retry the same request if the reply is lost. It returns the original result even if someone has edited the page since. If you get a `409`, read the history again.
 
 Download the source PDF with `GET /api/documents/{id}/file`.
 

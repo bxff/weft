@@ -31,6 +31,10 @@ Update the companion over USB using a
 [verified release](https://weft.page/docs/tools#install-a-verified-tablet-release)
 or a [local build](https://weft.page/docs/self-hosting#build-the-tablet-companion).
 
-`weft uninstall` removes the service and editor overrides and attempts to
-restore stock sync. It leaves the files under `/home/root/weft` in place.
+On a standard installation, `weft uninstall` removes the service and editor overrides
+and attempts to restore stock sync. It leaves the files under `/home/root/weft` in place.
 Check the tablet after uninstalling to confirm stock sync resumed.
+
+If you set up paired sync, uninstall stops to protect the separate libraries.
+[Switching to Weft alone](https://weft.page/docs/paired-sync#return-to-weft-alone)
+keeps both copies and leaves that check in place.

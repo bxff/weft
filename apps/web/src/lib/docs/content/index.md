@@ -29,7 +29,7 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper 
 
 ### Can I still sync to reMarkable Cloud?
 
-Yes, with [paired sync on Paper Pro](/docs/paired-sync). You can keep your Connect subscription. The standard installation pauses reMarkable Cloud, so new edits won’t appear in reMarkable’s apps unless you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+You can keep your Connect subscription. Paper Pro users can try [experimental paired sync](/docs/paired-sync). The standard installation pauses reMarkable Cloud, so new edits won’t appear in reMarkable’s apps unless you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
 ### Who can read my notes?
 
@@ -43,7 +43,7 @@ If your library is still unlocked, choose **Manage keys → Save recovery key**.
 
 ### Can I download my notes or delete my account?
 
-In [Access](/settings/keys), choose **Export**. Keep your recovery key so you can [open the archive](/docs/editing#download-your-notes). **Delete account** removes the hosted copy. Your tablet keeps its files. If either option is missing, [contact me](/privacy#your-choices-and-rights).
+Save your recovery key before you [export your notes](/docs/editing#download-your-notes) in [Access](/settings/keys). **Delete account** removes the hosted copy. Your tablet keeps its files. If either option is missing, [contact me](/privacy#your-choices-and-rights).
 
 ### Can I keep writing after a firmware update?
 

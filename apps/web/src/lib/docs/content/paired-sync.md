@@ -3,7 +3,7 @@ title: Paired sync
 description: Use Weft and reMarkable Cloud together on Paper Pro.
 ---
 
-The standard installation pauses reMarkable Cloud. Paired sync lets you edit the same notebooks in Weft and reMarkable’s apps. It’s optional and applies to the whole paired library.
+The standard installation pauses reMarkable Cloud. On Paper Pro, you can try syncing your whole library with both Weft and reMarkable’s apps. **Paired sync is experimental.** The encrypted build still needs a full round trip through a signed-in reMarkable account.
 
 ## Why there are two copies on the tablet
 
@@ -15,7 +15,7 @@ If you add a note in the reMarkable app, its sync service downloads it to the se
 
 ## Existing tablets
 
-Start with [Weft installed](/install) and a working encrypted library. Back up both tablet libraries. Leave room for the backups and the second copy.
+Start with [Weft installed](/install) and a working encrypted library. Back up both tablet libraries and leave room for the second copy. After pairing, you can [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone), but the standard uninstall command will stop while the separate library is configured.
 
 Follow the [Paper Pro setup instructions](https://github.com/bxff/weft/blob/main/device/revisions/README.md#try-paired-sync-on-paper-pro) to prepare both copies. Keep `paired.json` for future updates. Check a notebook in the official app to confirm it reached reMarkable Cloud.
 
@@ -25,7 +25,7 @@ Say you underline a sentence in the browser while someone circles a word in the 
 
 An older copy can arrive without the underline. That alone doesn’t tell Weft whether someone erased it or never saw it. Weft checks earlier saves before removing ink. When the evidence is missing, it keeps the competing version in [history](/docs/editing#when-edits-overlap).
 
-If a page arrives before its photos, the companion keeps the page and waits for the files. It checks that the photos match before installing the page.
+A new notebook appears in Weft once its pages and linked photos arrive. Other notebooks can sync while a photo downloads. If Weft can’t identify a conflicting file, it keeps the file on the tablet and pauses paired sync.
 
 ## Return to Weft alone
 

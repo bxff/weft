@@ -65,7 +65,7 @@ Keep `paired.json` on your computer for upgrades. From the checkout, run `bun ap
 
 The editor keeps its usual files. reMarkable sync uses the working copy. The companion records edits from each in the same encrypted history. It waits for reMarkable sync to finish a pass before updating that copy.
 
-Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the tablet’s encryption key. Once the update finishes, reuse the original `paired.json` to resume paired sync.
+Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the companion, reconnecting a tablet or changing its key. Once the update finishes, reuse the original `paired.json` to resume paired sync.
 
 ### Run on a local copy
 
@@ -77,7 +77,7 @@ Each save records the bytes that changed. For instance, adding your first stroke
 
 The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
-A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Manage keys → Reconnect tablet** and select the original profile for that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
+A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Manage keys → Reconnect tablet** and select the last profile installed on that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
 
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
@@ -166,7 +166,7 @@ Keep the revision you read. If the reply goes missing, retry the same text and r
 - To create a notebook, POST `{"kind":"notebook","name":"Field notes"}` to `/api/documents/new`. Use `folder` to create a folder. Supply a stable UUID as `id` if you plan to retry.
 - To move or rename an item, PATCH `/api/documents/{id}` with the `listingRevision` you read and any of `name`, `parent` or `pinned`. Use a folder ID for `parent`, or `""` for **My files**. A move can follow a rename. If someone changed the same field, read the item again on `409`.
 - Under a page, read `/rm`, `/overlay`, `/assets` or `/assets/{filename}`. The source PDF is at `/api/documents/{id}/file`. A page with no native ink file returns `204` for `/rm`.
-- Get `/history` and append `?revision={id}` to a read to see an earlier save. To restore it, POST the current `revision` and the earlier ID as `source` to `/revert`. A restore adds a save. The other versions stay available.
+- Get `/history` and append `?revision={id}` to a read to see an earlier save. To restore it, POST the current `revision` and the earlier ID as `source` to `/revert`. An unchanged page keeps its revision. A retry returns the original result. Read `/history` again for the latest version.
 
 ### Rust
 

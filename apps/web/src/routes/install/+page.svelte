@@ -214,9 +214,9 @@
 
         <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
-            After an update, check that a notebook syncs. If the firmware is incompatible, Weft pauses sync.
-            You can keep writing on the tablet. Connect over USB and run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
-            to check what happened.
+            A firmware update can pause Weft or restart reMarkable Cloud sync. Check the tablet’s sync settings
+            before editing. Connect over USB and run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
+            to check the companion.
         </p>
     </main>
 

@@ -109,9 +109,7 @@
                 form.append(grant)
                 document.body.append(form)
                 try { form.submit() } finally { form.remove() }
-                status = 'Export started. If you cannot open the archive or it does not contain complete.json, try again.'
-            } else if (response.status === 409 && result.error === 'export-missing-images') {
-                error = 'Some images are missing from synced notebooks. Sync those notebooks again, then retry.'
+                status = 'Export started. Keep your recovery key separate from the archive.'
             } else if (response.status === 409) {
                 error = 'The relay is busy with another export. Try again shortly.'
             } else {

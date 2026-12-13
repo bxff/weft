@@ -413,7 +413,7 @@
                 : action === 'create' && (cause as { capacity?: boolean })?.capacity ? 'This Weft server is at capacity. Try again later.'
                 : action === 'create' && (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage to create a library.'
                 : action === 'create' ? 'Couldn’t create a library.'
-                : reconnect ? 'Couldn’t reconnect. Choose this tablet’s original profile and check your connection.'
+                : reconnect ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
                 : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
                     ? 'This item changed. Reopen the menu to try again.'
