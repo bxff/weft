@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import { serve } from './examples/http'
-import { History, Vault, merge_ink } from '../target/revisions/weft_revisions.js'
+import { History, Vault, combine_ink, merge_ink } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
@@ -824,6 +824,22 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     moveId: null, thicknessScale: 2, startingLength: 0,
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
+
+test('two observed pages keep missing ink and apply explicit erases once', () => {
+    const page = RmDocument.empty(crypto.randomUUID())
+    const stroke = draw(page, 10)
+    const copy = RmDocument.parse(page.serialize())
+    draw(page, 20)
+    copy.tombstone(stroke.itemId)
+    draw(copy, 30)
+    const a = page.serialize(), b = copy.serialize()
+    for (const [local, incoming] of [[a, b], [b, a]] as const) {
+        const merged = combine_ink(local, incoming)!
+        const visible = [...RmDocument.parse(merged).tree().walk()]
+        expect(visible.flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : []).sort()).toEqual([20, 30])
+        expect(combine_ink(merged, incoming)).toEqual(merged)
+    }
+})
 
 test('an erased layer keeps concurrent ink and honours the stroke erased with it', () => {
     const original = RmDocument.empty(crypto.randomUUID())

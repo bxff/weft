@@ -100,14 +100,47 @@ fn id(data: &mut &[u8], tag: u8) -> Option<Id> {
 struct Frontier {
     left: Id,
     clock: u32,
+    moved: Option<Id>,
+}
+
+struct Origins {
+    ranges: std::collections::BTreeMap<Id, u32>,
+    clocks: [u32; 256],
+}
+
+impl Origins {
+    fn new() -> Self {
+        Self {
+            ranges: [(END, 0)].into(),
+            clocks: [13; 256],
+        }
+    }
+
+    fn record(&mut self, end: Frontier, (slot, first): Id, left: Id) -> Option<()> {
+        let clock = &mut self.clocks[slot as usize];
+        require(self.ranges.contains_key(&left) && first > (*clock).max(left.1))?;
+        if let Some(origin) = end.moved {
+            let (&(author, _), &start) = self.ranges.range(origin..).next()?;
+            require(author == slot && start <= origin.1)?;
+        }
+        *clock = end.left.1;
+        self.ranges.insert(end.left, first);
+        Some(())
+    }
 }
 
 impl Frontier {
+    const EMPTY: Self = Self {
+        left: END,
+        clock: 13,
+        moved: None,
+    };
+
     fn line(
         &mut self,
         data: &mut &[u8],
         base: bool,
-        output: Option<(&mut Vec<u8>, u8)>,
+        output: Option<(&mut Vec<u8>, &[u8; 256])>,
     ) -> Option<(Id, Id, usize)> {
         let start = *data;
         let mut body = body(data, 5, 2)?;
@@ -126,6 +159,8 @@ impl Frontier {
         let mark = record.len() - body.len();
         tag(&mut body, 0x54)?;
         let deleted = number(&mut body)?;
+        self.moved = None;
+        let mut stamped = None;
         if !(base && deleted > 0 && body.is_empty()) {
             tag(&mut body, 0x6c)?;
             require(deleted == 0 && number(&mut body)? as usize == body.len())?;
@@ -135,23 +170,26 @@ impl Frontier {
             // A move already in the common prefix refers back to older ink.
             if base && !body.is_empty() {
                 let moved = id(&mut body, 0x7f)?;
-                if moved.0 != item.0 || moved.1 >= item.1 {
+                self.moved = Some(moved);
+                if output.is_some() || moved.0 != item.0 || moved.1 >= item.1 {
                     return None;
                 }
             }
             if !body.is_empty() || (stamp != item && stamp != (0, 1)) {
                 return None;
             }
-            if let Some((out, slot)) = output {
-                let pos = out.len();
-                out.extend_from_slice(record);
-                out[pos + item_at] = slot;
-                if left.0 == item.0 {
-                    out[pos + left_at] = slot;
-                }
-                if stamp == item {
-                    out[pos + stamp_at] = slot;
-                }
+            if stamp == item {
+                stamped = Some(stamp_at);
+            }
+        }
+        if let Some((out, slots)) = output {
+            let pos = out.len();
+            out.extend_from_slice(record);
+            let author = slots[item.0 as usize];
+            out[pos + item_at] = author;
+            out[pos + left_at] = slots[left.0 as usize];
+            if let Some(stamp) = stamped {
+                out[pos + stamp] = author;
             }
         }
         let last = item.1.checked_add(deleted.saturating_sub(1))?;
@@ -190,7 +228,7 @@ fn register<'a>(data: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
 }
 
 // Only the default visible layer, with an optional device view.
-fn layer<'a>(input: &'a [u8], authors: &Authors) -> Option<(&'a [u8], &'a [u8])> {
+fn layer<'a>(input: &'a [u8], authors: &Authors) -> Option<(&'a [u8], &'a [u8], u8)> {
     let mut data = input;
     let mut migration = body(&mut data, 0, 1)?;
     let (author, 1) = id(&mut migration, 0x1f)? else {
@@ -238,6 +276,7 @@ fn layer<'a>(input: &'a [u8], authors: &Authors) -> Option<(&'a [u8], &'a [u8])>
     Some((
         &input[..input.len() - start.len()],
         &start[..start.len() - data.len()],
+        author,
     ))
 }
 
@@ -281,7 +320,7 @@ pub(crate) fn continued(parent: &[u8], target: &[u8], after: &[u8]) -> Option<bo
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option<Vec<u8>> {
     let (old, scene_bytes) = scene(base)?;
-    let (prefix, group) = layer(scene_bytes, &old)?;
+    let (prefix, group, _) = layer(scene_bytes, &old)?;
     let mut data = &scene_bytes[prefix.len() + group.len()..];
     let branch = |bytes| {
         let (authors, body) = scene(bytes)?;
@@ -299,23 +338,13 @@ pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option
     result.extend(group);
     // A previous merge can leave siblings at the same origin. Check the
     // old references separately from the frontier for the next append.
-    let mut end = Frontier {
-        left: END,
-        clock: 13,
-    };
-    let mut seen = std::collections::HashSet::from([END]);
-    let mut clocks = [13; 256];
+    let mut end = Frontier::EMPTY;
+    let mut origins = Origins::new();
     while !data.is_empty() {
         let start = data;
         let ((slot, first), left, mark) = end.line(&mut data, true, None)?;
-        if !old.contains_key(&slot)
-            || !seen.contains(&left)
-            || first <= clocks[slot as usize].max(left.1)
-        {
-            return None;
-        }
-        clocks[slot as usize] = end.left.1;
-        seen.insert(end.left);
+        require(old.contains_key(&slot))?;
+        origins.record(end, (slot, first), left)?;
         let record = &start[..start.len() - data.len()];
         // Native Undo may drop the last line blocks altogether. Preserve
         // each ID as an erase so the other writer can still append after it.
@@ -367,19 +396,139 @@ pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option
     };
     let uuid = local[&slot];
     require(peer != Some(uuid))?;
-    let slot = if let Some((&slot, _)) = head.iter().find(|(_, v)| **v == uuid) {
-        slot
-    } else {
-        let slot = (1..=u8::MAX).find(|s| !head.contains_key(s))?;
-        // One v6 AuthorIds block, prepended before any reference to this slot.
-        let mut author = vec![25, 0, 0, 0, 0, 0, 1, 9, 1, 0x0c, 19, 0, 0, 0, 16];
-        author.extend(uuid);
-        author.extend([slot, 0]);
-        result.splice(HEADER.len()..HEADER.len(), author);
-        slot
-    };
+    let slots = align(&mut result, head, &local)?;
     while !incoming.is_empty() {
-        end.line(&mut incoming, false, Some((&mut result, slot)))?;
+        end.line(&mut incoming, false, Some((&mut result, &slots)))?;
+    }
+    Some(result)
+}
+
+// IDs use a one-byte slot in the file, but the author UUID is the identity.
+fn align<'a>(out: &mut Vec<u8>, mut head: Authors<'a>, other: &Authors<'a>) -> Option<[u8; 256]> {
+    let mut slots = [0; 256];
+    let mut extra = Vec::new();
+    for (&id, &uuid) in other {
+        let slot = if let Some((&slot, _)) = head.iter().find(|(_, v)| **v == uuid) {
+            slot
+        } else {
+            let slot = (1..=u8::MAX).find(|s| !head.contains_key(s))?;
+            head.insert(slot, uuid);
+            extra.extend([25, 0, 0, 0, 0, 0, 1, 9, 1, 0x0c, 19, 0, 0, 0, 16]);
+            extra.extend(uuid);
+            extra.extend([slot, 0]);
+            slot
+        };
+        slots[id as usize] = slot;
+    }
+    out.splice(HEADER.len()..HEADER.len(), extra);
+    Some(slots)
+}
+
+/// Neither file proves what the other editor saw. Retain missing strokes.
+/// Only an explicit erasure of the same item can replace it.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn combine_ink(current: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
+    use std::collections::HashMap;
+    const LIMIT: usize = 32 << 20;
+    require(current.len().max(incoming.len()) <= LIMIT)?;
+    let (head, a) = scene(current)?;
+    let (other, b) = scene(incoming)?;
+    let (prefix, group, author) = layer(a, &head)?;
+    let mut a = &a[prefix.len() + group.len()..];
+    let (right, link, migrated) = layer(b, &other)?;
+    // Migration ID is the first field after the block header and tag.
+    require(
+        head.get(&author) == other.get(&migrated)
+            && group == link
+            && prefix[..9] == right[..9]
+            && prefix[10..] == right[10..],
+    )?;
+    let mut b = &b[right.len() + link.len()..];
+    // An unchanged run can include moves and range tombstones. Keep its
+    // bytes in place and index only the origins a later stroke can use.
+    let mut common = Origins::new();
+    let mut cursor = Frontier::EMPTY;
+    while !a.is_empty() && !b.is_empty() {
+        let mut tail = a;
+        let ((slot, first), left, _) = cursor.line(&mut tail, true, None)?;
+        let Some(rest) = b.strip_prefix(&a[..a.len() - tail.len()]) else {
+            break;
+        };
+        if head.get(&slot) != other.get(&slot) {
+            break;
+        }
+        require(head.contains_key(&slot))?;
+        common.record(cursor, (slot, first), left)?;
+        a = tail;
+        b = rest;
+    }
+    let mut result = current[..current.len() - a.len()].to_vec();
+    let mut local = [0; 256];
+    for &slot in head.keys() {
+        local[slot as usize] = slot;
+    }
+    let remote = align(&mut result, head, &other)?;
+    let mut positions = HashMap::<Id, (usize, bool)>::new();
+    let mut records = Vec::new();
+    let mut order = Vec::<(u32, std::ops::Range<usize>)>::new();
+    let mut size = result.len();
+    let mut output = common.clocks;
+    let mut reorder = false;
+    for (mut data, slots, second) in [(a, local, false), (b, remote, true)] {
+        let mut cursor = Frontier::EMPTY;
+        let mut seen = common.clocks;
+        let mapped = |(slot, clock): Id| {
+            let author = slots[slot as usize];
+            (author != 0).then_some((author, clock))
+        };
+        while !data.is_empty() {
+            let start = records.len();
+            let (item, left, mark) = cursor.line(&mut data, true, Some((&mut records, &slots)))?;
+            let key = mapped(item)?;
+            let clock = &mut seen[key.0 as usize];
+            require(cursor.left == item && item.1 > left.1.max(*clock))?;
+            *clock = item.1;
+            if left != END && !common.ranges.contains_key(&mapped(left)?) {
+                require(positions.get(&mapped(left)?)?.1 == second)?;
+            }
+            let range = start..records.len();
+            if let Some((slot, seen)) = positions.get_mut(&key) {
+                require(*seen != second)?;
+                *seen = second;
+                let prior = &mut order[*slot].1;
+                let (old, new) = (&records[prior.clone()], &records[range.clone()]);
+                if old != new {
+                    let (line, mut erased) = if old.len() > new.len() {
+                        (old, new)
+                    } else {
+                        (new, old)
+                    };
+                    retained(&mut erased, line, mark)?;
+                    require(erased.is_empty())?;
+                    if old.len() > new.len() {
+                        size -= old.len() - new.len();
+                        *prior = range;
+                    }
+                }
+            } else {
+                let last = &mut output[key.0 as usize];
+                reorder |= key.1 < *last;
+                *last = key.1;
+                positions.insert(key, (order.len(), second));
+                size += range.len();
+                order.push((item.1, range));
+            }
+        }
+    }
+    require(size <= LIMIT)?;
+    result.reserve(size - result.len());
+    // Each accepted left origin has a strictly smaller clock. Preserve
+    // file order except when an earlier sibling of the same pen arrived late.
+    if reorder {
+        order.sort_by_key(|(clock, _)| *clock);
+    }
+    for (_, range) in order {
+        result.extend_from_slice(&records[range]);
     }
     Some(result)
 }
