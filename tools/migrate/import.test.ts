@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, truncateSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
@@ -82,19 +82,34 @@ test('offline history preserves checkpoint identity, reverted photos and page te
     const dir = mkdtempSync(join(tmpdir(), 'weft-history-'))
     const snapshot = join(dir, 'source')
     const source = new CloudStore(snapshot)
-    const readHistory = async () => {
-        for await (const { book } of catalogue(source, 'owner', snapshot)) {
+    const readHistory = async (user = 'owner') => {
+        for await (const { book } of catalogue(source, user, snapshot, dir)) {
             expect(JSON.parse(Buffer.from(book!.content).toString()).cPages.pages[0].template.value).toBe('Grid')
             return Array.from(book!.history)
         }
         throw Error('Missing notebook')
     }
     try {
+        const library = JSON.stringify({ documents: [
+            { id: document, type: 'notebook', name: 'Old book', pages: [{ id: page, template: 'Grid' }] },
+        ] })
+        source.putDocuments('owner', library)
+        source.putDocuments('earlier', library)
+        source.putAsset('earlier', document, page, filename, image)
+        mkdirSync(join(dir, document, page), { recursive: true })
+        writeFileSync(join(dir, document, page + '.rm'), scene.serialize())
+        await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
+        await expect(readHistory('earlier')).rejects.toThrow('Incomplete or damaged page history')
+        const photo = join(dir, document, page, filename)
+        writeFileSync(photo, Uint8Array.of(1))
+        await expect(readHistory('earlier')).rejects.toThrow('Incomplete or damaged page history')
+        writeFileSync(photo, image)
+        const tablet = Object.fromEntries(JSON.parse((await readHistory())[0]!))
+        expect(tablet[page + '/' + filename]).toBe(Buffer.from(image).toString('base64'))
+
+        // The tablet photo can't fill a hole in a retained checkpoint.
         const snapshots = [scene.serialize(), drawn].map(rm =>
             source.putSnapshot('owner', document, page, encodeSnapshot(rm, { shapes: [] })))
-        source.putDocuments('owner', JSON.stringify({ documents: [
-            { id: document, type: 'notebook', name: 'Old book', pages: [{ id: page, template: 'Grid' }] },
-        ] }))
         await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
         source.putAsset('owner', document, page, filename, image)
         source.revertToSnapshot('owner', document, page, snapshots[0]!)

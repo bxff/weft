@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { document_pages, new_catalogue } from '../../device/target/revisions/weft_revisions.js'
+import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
 import { digest, history, json, record, type PageReader } from './history'
 import type { Item } from './library'
 
@@ -149,7 +149,11 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
                 for (const { id: page } of pages) {
                     const path = file(root, join(id, page + '.rm'))
                     const fallback = path ? readFileSync(path) : type === 'notebook' ? undefined : 'sparse'
-                    yield* history(db, [user, id, page], fallback)
+                    yield* history(db, [user, id, page], fallback, name => {
+                        if (!valid_asset_filename(name)) throw Error('Invalid image name')
+                        const image = file(root, join(id, page, name))
+                        return image ? readFileSync(image) : undefined
+                    })
                 }
             } catch { throw new Invalid('Incomplete or damaged page history') }
         }

@@ -26,7 +26,8 @@ export function record(files: [string, Uint8Array][]) {
     return JSON.stringify(files.map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')])) + '\n'
 }
 
-export function* history(db: PageReader, address: Address, fallback?: Uint8Array | 'sparse') {
+export function* history(db: PageReader, address: Address, fallback?: Uint8Array | 'sparse',
+    tabletImage?: (name: string) => Uint8Array | undefined) {
     const [, document, page] = address
     const floor = db.truncationFloor(...address)
     const { files, digests } = db.assetCatalogue(...address)
@@ -39,10 +40,16 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
     }
 
     let previous: Page | undefined
-    function save(point: Point | null, state: Page) {
+    function save(point: Point | null, state: Page, fromTablet = false) {
         if (!isPageOverlay(state.overlay)) throw Error('Invalid overlay')
-        if (recoveryImageReferences(state.rm, true).some(name => !name || !photos.has(name)))
-            throw Error('Missing image in page history')
+        for (const name of new Set(recoveryImageReferences(state.rm, true))) {
+            if (!name) throw Error('Missing image name')
+            const saved = photos.get(name)
+            const bytes = fromTablet ? tabletImage?.(name) : saved
+            if (!bytes) throw Error('Missing image in page history')
+            if (fromTablet && saved && !sameBytes(bytes, saved)) throw Error('Tablet image differs from snapshot')
+            if (!saved) photos.set(name, bytes)
+        }
         const items: [string, Uint8Array][] = [
             ['origin/point', json({ document, page, floor, point })],
             [page + '/ink', state.rm], [page + '/overlay', json(state.overlay)],
@@ -72,5 +79,6 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
         !overlay.shapes.length && !overlay.tombstones) return
     if (!rm || rm === 'sparse' || head && digest(rm) !== head.nativeSha256) throw Error('Missing or damaged page')
     if (!previous || !sameBytes(previous.rm, rm) || !sameBytes(json(previous.overlay), json(overlay)))
-        yield save(null, { rm, overlay })
+        // A tablet photo can accompany its own page, never a historical save.
+        yield save(null, { rm, overlay }, !head && !previous)
 }
