@@ -5,7 +5,8 @@ mod library;
 mod relay;
 mod restore;
 use crate::native_capture::{
-    open_separate_capture_directory, regular_file, require_private, uuid, MAX_PAGE_BYTES,
+    migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
+    MAX_PAGE_BYTES,
 };
 use crate::store::{sync_directory, valid_asset_filename, FileStamp};
 use serde::Deserialize;
@@ -616,7 +617,16 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
                 let image = image?;
                 let file = image.file_name().into_string().map_err(|_| invalid())?;
                 if valid_asset_filename(&file) {
-                    add(&mut files, format!("{name}/{file}"), image.path())?;
+                    let key = format!("{name}/{file}");
+                    if image.file_type()?.is_symlink() {
+                        let (path, meta) = linked_image(root, &image.path())?;
+                        files.insert(
+                            key,
+                            (path, FileStamp::from_metadata(&meta).ok_or_else(invalid)?),
+                        );
+                    } else {
+                        add(&mut files, key, image.path())?;
+                    }
                 }
             }
         }

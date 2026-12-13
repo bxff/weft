@@ -277,7 +277,7 @@ impl Notebook {
         let check = || self.check(store, &changes, &delivery, &pages);
         if resume && delivery.keys.len() == 1 {
             if let [change] = changes.as_slice() {
-                if change.installed().is_err() {
+                if matches!(change.target_file, Target::Ink(_)) && change.installed().is_err() {
                     if local.stock.is_some() {
                         return Err(invalid());
                     }
@@ -312,7 +312,48 @@ impl Notebook {
         let catalogue = tokio::task::block_in_place(|| -> io::Result<Files> {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
+            let verify_session = || {
+                local.verify()?;
+                #[cfg(target_os = "linux")]
+                if let Some(lock) = &locks {
+                    lock.verify()?;
+                }
+                Ok::<_, io::Error>(())
+            };
             let mut catalogue = check()?;
+            // Two filenames can share an image. Give the link its own bytes
+            // before replacing or removing either name, even across a restart.
+            let images: BTreeSet<_> = changes
+                .iter()
+                .filter(|c| matches!(c.target_file, Target::Asset(..) | Target::RetireAsset(..)))
+                .map(|c| &c.path)
+                .collect();
+            let mut links = BTreeMap::new();
+            if !images.is_empty() {
+                let root = &store.xochitl_dir;
+                for (key, (path, stamp)) in inventory(root, doc)? {
+                    if !key
+                        .split_once('/')
+                        .is_some_and(|(_, name)| valid_asset_filename(name))
+                    {
+                        continue;
+                    }
+                    let link = root.join(doc).join(&key);
+                    if link == path || !(images.contains(&link) || images.contains(&path)) {
+                        continue;
+                    }
+                    let bytes = read_stamped(&path, &stamp)?;
+                    if !self
+                        .journal
+                        .lock()
+                        .unwrap()
+                        .verify_entry(&delivery.parent, &key, &bytes)?
+                    {
+                        return Err(invalid());
+                    }
+                    links.insert(link, (path, stamp));
+                }
+            }
             // A fresh blank notebook can have a catalogue but no page directory.
             if changes
                 .iter()
@@ -343,13 +384,23 @@ impl Notebook {
                         return Err(invalid());
                     }
                 }
-                if change.installed()? && !resume {
+                if !links.contains_key(&change.path) && change.installed()? && !resume {
                     return Err(invalid());
                 }
             }
-            local.verify()?;
+            verify_session()?;
             if !resume {
                 self.journal.lock().unwrap().stage_delivery(&delivery)?;
+            }
+            for (link, (path, stamp)) in links {
+                atomic_write_checked(&link, &read_stamped(&path, &stamp)?, true, |_| {
+                    verify_session()?;
+                    let (target, meta) = linked_image(&store.xochitl_dir, &link)?;
+                    if target != path || FileStamp::from_metadata(&meta) != Some(stamp) {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                })?;
             }
             // Replay a partially installed group in dependency order.
             for c in &changes {
@@ -360,7 +411,6 @@ impl Notebook {
                     continue;
                 }
                 let verify = || {
-                    local.verify()?;
                     if matches!(c.target_file, Target::Catalogue) {
                         if check()? != catalogue {
                             return Err(invalid());
@@ -374,10 +424,7 @@ impl Notebook {
                             }
                         }
                     }
-                    #[cfg(target_os = "linux")]
-                    if let Some(lock) = &locks {
-                        lock.verify()?;
-                    }
+                    verify_session()?;
                     c.check_destination(store, doc)?;
                     if document_files(&store.xochitl_dir, doc)? != catalogue || c.installed()? {
                         return Err(invalid());

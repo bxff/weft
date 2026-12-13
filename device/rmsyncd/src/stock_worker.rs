@@ -131,39 +131,8 @@ fn verify_members(root: PathBuf) -> io::Result<()> {
 }
 
 fn is_private_page_link(root: &Path, path: &Path, link: &fs::Metadata) -> io::Result<bool> {
-    use std::path::Component::Normal;
-    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
-    let components: Vec<_> = relative.components().collect();
-    let [Normal(doc), Normal(page), Normal(name)] = components.as_slice() else {
-        return Ok(false);
-    };
-    if !doc.to_str().is_some_and(crate::native_capture::uuid)
-        || !page.to_str().is_some_and(crate::native_capture::uuid)
-        || !name
-            .to_str()
-            .is_some_and(crate::store::valid_asset_filename)
-    {
-        return Ok(false);
-    }
-    let target = fs::read_link(path)?;
-    if !target
-        .components()
-        .all(|part| matches!(part, Normal(_) | std::path::Component::CurDir))
-    {
-        return Ok(false);
-    }
-    let parent = path
-        .parent()
-        .expect("validated linked asset path")
-        .canonicalize()?;
-    let target_path = parent.join(target);
-    let target = target_path.symlink_metadata()?;
-    Ok(target.is_file()
-        && target.dev() == link.dev()
-        && target.uid() == link.uid()
-        && target.nlink() == 1
-        && target.mode() & 0o022 == 0
-        && target_path == target_path.canonicalize()?)
+    let (_, target) = crate::native_capture::migration::linked_image(root, path)?;
+    Ok(target.dev() == link.dev() && target.uid() == link.uid() && target.mode() & 0o022 == 0)
 }
 
 struct Mount {
