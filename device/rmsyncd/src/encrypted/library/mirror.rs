@@ -237,9 +237,7 @@ impl Directory {
                 Ok(installed) => changed |= installed,
                 Err(e) => {
                     if e.kind() == io::ErrorKind::FileTooLarge {
-                        let mut progress = self.offline.0.lock().unwrap();
-                        progress.skipped[1] += 1;
-                        progress.oversized[1] += 1;
+                        self.offline.0.lock().unwrap().skipped[1].insert(doc.clone(), true);
                     }
                     result = Err(e);
                 }
@@ -675,6 +673,13 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
         );
         assert!(added.is_empty() && reg.lock().unwrap().is_empty());
     }
+    // The same incomplete book can also be in the editor's library.
+    let mut editor = stock.clone();
+    editor.store.stock_owns_index = false;
+    dir.scan(&[], &sync, &editor, &reg, None, &mut vec![])?;
+    let mut health = serde_json::json!({});
+    dir.offline.report(&mut health);
+    assert_eq!(health["historyPending"], 1);
     let (_, log) = dir
         .local_history("stock-partial", &dir.relay.writer, doc, true)?
         .unwrap();

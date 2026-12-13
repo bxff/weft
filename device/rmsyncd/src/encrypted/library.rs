@@ -525,7 +525,7 @@ impl Directory {
         store: &crate::store::Store,
         registry: &Registry,
     ) -> Writers {
-        let mut failed = Vec::new();
+        let mut failed = Writers::new();
         let mut docs = entries
             .iter()
             .map(|e| (e.document.clone(), e.book.is_none()))
@@ -539,7 +539,7 @@ impl Directory {
         for (doc, folder) in docs {
             let held = self.keep_editor(&doc, folder, store).unwrap_or_else(|e| {
                 eprintln!("Encrypted private capture pending: {e}");
-                failed.push(std::sync::Weak::new());
+                failed.insert(doc.clone(), std::sync::Weak::new());
                 true
             });
             if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
@@ -583,9 +583,10 @@ impl Directory {
                 continue;
             }
             unseen.remove(&entry.document);
-            if entry.book.is_some() {
-                writers.push(std::sync::Weak::new());
-            }
+            let writer = entry
+                .book
+                .as_ref()
+                .map(|_| writers.entry(entry.document.clone()).or_default());
             if self
                 .local
                 .books
@@ -617,7 +618,7 @@ impl Directory {
                 book.indexed.lock().unwrap().clone_from(&entry.indexed);
                 if let Some((scope, signal)) = registry.lock().unwrap().get(&entry.document) {
                     if scope == &book.key.library {
-                        *writers.last_mut().ok_or_else(invalid)? = Arc::downgrade(signal);
+                        *writer.ok_or_else(invalid)? = Arc::downgrade(signal);
                     }
                 }
             }

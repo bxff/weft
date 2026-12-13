@@ -428,8 +428,7 @@ impl Directory {
         ready: &mut Vec<Entry>,
     ) -> io::Result<Vec<String>> {
         let mut captured = Vec::new();
-        let mut skipped = 0;
-        let mut oversized = 0;
+        let mut skipped = BTreeMap::new();
         if state.store.stock_owns_index != stock.is_some() {
             return Err(invalid());
         }
@@ -480,8 +479,7 @@ impl Directory {
             match self.discover(doc.clone(), &state.store) {
                 Ok(Some(folder)) => additions.push(folder),
                 Err(e) => {
-                    skipped += 1;
-                    oversized += usize::from(e.kind() == io::ErrorKind::FileTooLarge);
+                    skipped.insert(doc.clone(), e.kind() == io::ErrorKind::FileTooLarge);
                     if self.keep_partial(&doc, &state.store).is_ok() {
                         partial.insert(doc.clone());
                         if stock.is_some_and(|active| active(&doc)) {
@@ -544,8 +542,7 @@ impl Directory {
                 if let Err(e) =
                     pending.capture_stock(doc, &writer, state, registry, &|| active(doc))
                 {
-                    skipped += 1;
-                    oversized += usize::from(e.kind() == io::ErrorKind::FileTooLarge);
+                    skipped.insert(doc.clone(), e.kind() == io::ErrorKind::FileTooLarge);
                     eprintln!("Encrypted paired registration pending: {e}");
                     continue;
                 }
@@ -563,9 +560,10 @@ impl Directory {
                     .get(doc)
                     .filter(|(scope, _)| *scope == pending.library);
                 if signal.is_none_or(|(_, s)| !s.recording.load(Acquire)) {
-                    skipped += 1;
-                    oversized +=
-                        usize::from(signal.is_some_and(|(_, s)| s.oversized.load(Acquire)));
+                    skipped.insert(
+                        doc.clone(),
+                        signal.is_some_and(|(_, s)| s.oversized.load(Acquire)),
+                    );
                 }
             }
             // Waiting for a directory write or a photo doesn't make the
@@ -586,7 +584,6 @@ impl Directory {
             let mut progress = self.offline.0.lock().unwrap();
             progress.scanned = true;
             progress.skipped[side] = skipped;
-            progress.oversized[side] = oversized;
         }
         if additions.is_empty() {
             return Ok(captured);

@@ -74,7 +74,7 @@ pub struct EnrollmentSet {
 // A running daemon can still be fetching the first notebook or
 // verifying a changed key. Only the editor's first capture proves that
 // future changes can be recorded locally without either service.
-type Writers = Vec<std::sync::Weak<relay::Signal>>;
+type Writers = BTreeMap<String, std::sync::Weak<relay::Signal>>;
 
 #[derive(Default)]
 struct Progress {
@@ -82,8 +82,9 @@ struct Progress {
     scanned: bool,
     stock_pending: bool,
     // The editor and stopped stock copy are scanned independently.
-    skipped: [usize; 2],
-    oversized: [usize; 2],
+    // Key by document so one missing file counts once. A true value means
+    // that the source exceeded the tablet's file limit.
+    skipped: [BTreeMap<String, bool>; 2],
 }
 
 #[derive(Default, Clone)]
@@ -94,19 +95,22 @@ impl OfflineHistory {
         use std::sync::atomic::Ordering::Acquire;
         let progress = self.0.lock().unwrap();
         let mut waiting = 0usize;
-        let mut oversized = progress.oversized.iter().sum::<usize>();
-        health["historyPending"] = serde_json::json!(progress.scanned.then(|| {
-            let mut pending = progress.writers.len() + progress.skipped.iter().sum::<usize>();
-            for signal in progress.writers.iter().filter_map(std::sync::Weak::upgrade) {
-                if signal.recording.load(Acquire) {
-                    pending -= 1;
-                } else {
-                    oversized += usize::from(signal.oversized.load(Acquire));
-                }
-                waiting += usize::from(signal.held.load(Acquire));
+        let mut pending = BTreeMap::new();
+        for (doc, oversized) in progress.skipped.iter().flatten() {
+            *pending.entry(doc).or_default() |= oversized;
+        }
+        for (doc, writer) in &progress.writers {
+            let Some(signal) = writer.upgrade() else {
+                pending.entry(doc).or_default();
+                continue;
+            };
+            if !signal.recording.load(Acquire) {
+                *pending.entry(doc).or_default() |= signal.oversized.load(Acquire);
             }
-            pending
-        }));
+            waiting += usize::from(signal.held.load(Acquire));
+        }
+        health["historyPending"] = progress.scanned.then_some(pending.len()).into();
+        let oversized = pending.values().filter(|&&large| large).count();
         if oversized > 0 {
             health["sourceOversized"] = oversized.into();
         }
