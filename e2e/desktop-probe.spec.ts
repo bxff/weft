@@ -297,10 +297,39 @@ test.describe('high-density notebook camera', () => {
         }, {z, held})
         await setView(2, false)
         const clip = { x:745, y:376, width:110, height:148 }
-        const atScale = (z: number) => expect.poll(() => page.evaluate(() => {
-            const current = document.querySelector<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]')
-            return current?.dataset.camera ? JSON.parse(current.dataset.camera).scale : NaN
-        })).toBeCloseTo(z * RM_SCALE * 3, 8)
+        const sample = () => page.evaluate(() => {
+            const editor = (window as unknown as { __weftEditor: import('tldraw').Editor }).__weftEditor
+            return {
+                zoom: editor.getCamera().z,
+                pinching: editor.inputs.getIsPinching(),
+                dpr: devicePixelRatio,
+                surfaces: Array.from(document.querySelectorAll<HTMLCanvasElement>('canvas[data-weft-paper-pro-ink]'), c => ({
+                    scale: c.dataset.camera && JSON.parse(c.dataset.camera).scale,
+                    original: c.dataset.originalSurface === 'true',
+                    visible: c.checkVisibility(),
+                    ready: !!c.closest('[data-weft-ink-ready]'),
+                    retained: !!c.closest('[data-retained-page-ink]'),
+                })),
+            }
+        })
+        const atScale = async (z: number) => {
+            const started = Date.now()
+            const expected = z * RM_SCALE * 3
+            let attempts = 0
+            try {
+                await expect.poll(async () => {
+                    attempts++
+                    const state = await sample()
+                    if (z > 7) console.log('Pinch sample', JSON.stringify({ z, expected, attempts, ms: Date.now() - started, ...state }))
+                    return state.surfaces[0]?.scale ?? NaN
+                }).toBeCloseTo(expected, 8)
+            } catch (error) {
+                console.log('Pinch timeout', JSON.stringify({ z, expected, attempts, ms: Date.now() - started }))
+                const state = await sample()
+                console.log('After timeout', JSON.stringify({ z, ms: Date.now() - started, ...state }))
+                throw error
+            }
+        }
         await atScale(2)
         // Start well below the target and reverse without lifting the fingers.
         // Each publication must contain the pixels generated for that camera.
