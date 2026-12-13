@@ -8,7 +8,7 @@ import { RmDocument, crdtId, lww, uuidToBytesLE } from '@weft/rm-format'
 import { startCloud } from '../src/server'
 
 const ROOT = join(import.meta.dir, '../../..')
-const DAEMON = process.env.WEFT_RMSYNCD ?? join(ROOT, 'device/target/release/rmsyncd')
+const DAEMON = join(ROOT, 'device/target/v1/release/rmsyncd')
 const hasDaemon = existsSync(DAEMON)
 if (!hasDaemon) console.warn(`tablet-late-assets: SKIPPED — rmsyncd not built (${DAEMON})`)
 

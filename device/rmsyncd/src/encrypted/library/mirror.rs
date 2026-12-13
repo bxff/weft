@@ -433,7 +433,6 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
         events: tokio::sync::broadcast::channel(1).0,
         firmware: String::new(),
         model: String::new(),
-        templates_dir: PathBuf::new(),
     };
     let doc = "00000000-1111-2222-3333-444444444444";
     let entries = [Entry {

@@ -12,14 +12,6 @@ use serde::{Deserialize, Serialize};
 const MAX_CATALOGUE: u64 = 32 << 20;
 const STAGED_PREFIX: &str = ".weft-catalogue-";
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct PageProjection {
-    pub before: Vec<String>,
-    pub after: Vec<String>,
-    #[serde(flatten)]
-    pub swap: Swap,
-}
-
 #[derive(PartialEq, Clone, Deserialize, Serialize)]
 pub(crate) struct Swap {
     staged: String,

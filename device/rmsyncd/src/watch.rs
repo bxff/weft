@@ -80,8 +80,7 @@ fn emit_change(state: &AppState, root: &Path, path: &Path) -> bool {
     let Some((doc, page)) = doc_page_of(root, path) else {
         return true;
     };
-    // existence probe only: the consumer (cloud.rs push loop) re-hashes the
-    // file itself, so don't hash here.
+    // The encrypted writer reads and verifies the complete save.
     match std::fs::metadata(path) {
         Ok(_) => {}
         // page deleted: nothing to emit

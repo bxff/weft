@@ -15,7 +15,6 @@ pub struct AppState {
     pub events: broadcast::Sender<(String, Option<String>)>,
     pub firmware: String,
     pub model: String,
-    pub templates_dir: std::path::PathBuf,
 }
 
 /// The daemon's only HTTP route: a health probe for `weft doctor`.

@@ -2,6 +2,8 @@
 
 Use a private machine and a copy of a closed relay database. Keep the matching `-files` directory beside it. The importer reads one account at a time. Run it after every device has finished syncing. It can’t see unsent edits.
 
+If the old installation runs paired sync, use that release’s `weft setup --weft-only` before freezing the library. Keep both tablet directories.
+
 Keep the original backup until you’ve checked the import on another device. A backup from before an account deletion must go through Weft’s [restore procedure](../../docs/account-deletion-recovery.md) first.
 
 ## Prepare the reader
@@ -52,3 +54,11 @@ bun apps/cli/src/cli.ts doctor
 Setup checks the revision, names, folders and document types against the tablet before stopping sync. If the check fails, keep the original installation and compare the frozen copies. Stay online until `doctor` reports that offline history is ready. Keep this tablet’s profile for future upgrades.
 
 The old relay and its backups still contain readable data. Keep the old writers stopped during the switch.
+
+## Run the legacy relay tests
+
+The relay and browser tests that still use the old protocol seed a local database with the pinned tablet build. With the reader checkout above, run
+
+```sh
+cargo build --locked --release --no-default-features --manifest-path "$WEFT_LEGACY_ROOT/device/Cargo.toml" --target-dir device/target/v1
+```

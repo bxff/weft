@@ -28,7 +28,7 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'restore', 'verify-native-capture']) {
+    for (const subcommand of ['doctor', 'uninstall', 'restore-notebook', 'restore-duplicate', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
     assert.throws(
@@ -47,11 +47,8 @@ try {
     assert.match(setup, /stage cloud config/)
     assert.ok(!setup.includes(secret) && !setup.includes(token))
 
-    const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
-        'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
-    ], consumer)
-    assert.match(dryRelink, /Dry run: would update the link/)
-    assert.ok(!dryRelink.includes('test-token'))
+    assert.throws(() => run(bin, ['link', '--cloud', 'https://relay.example', '--token', 'test-token'], consumer),
+        error => error.status === 1 && /setup --profile/.test(error.stderr) && !error.stderr.includes('test-token'))
 
     const captureId = '11111111-1111-4111-a111-111111111111'
     const doc = '22222222-2222-4222-a222-222222222222'

@@ -1,9 +1,8 @@
 # CI gates — the same suites the repo runs locally. Notes:
 #  - apps/web/.env is gitignored: the e2e build gets its PUBLIC_* env inline
 #    (e2e drives server/keys via localStorage overrides, so empties are fine).
-#  - daemon-cloud.test.ts (real rmsyncd <-> cloud) self-skips when the binary
-#    is missing; the daemon job builds release and runs it explicitly so the
-#    cross-stack gate still runs in CI.
+#  - The old relay tests use a pinned tablet fixture. Encrypted SDK, native
+#    archive and installer tests run the companion from this checkout.
 name: ci
 on:
   push:
@@ -125,6 +124,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             apps
+            device
             packages
             patches
       - name: Import a frozen pre-encryption database
@@ -135,17 +135,20 @@ jobs:
           cargo build --manifest-path device/Cargo.toml --locked --release -p weft-revisions --example bridge
           bun --no-env-file test tools/migrate/import.test.ts
       - run: bun test tools/weft-tablet/notebook.test.ts
-      - run: bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts apps/cli/test/native-capture.test.ts
+      - run: bun test apps/cli/test/native-capture.test.ts apps/cli/test/manual-rollback.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
       - name: Verify sealed native generation retention
         run: bun --no-env-file test tools/weft-tablet/retain-native-generation.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
-      - name: Verify shared ink with two offline tablet daemons
-        run: bun test apps/cloud/test/tablet-shared-ink.test.ts
-        env:
-          WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
+      - name: Build the pre-encryption tablet fixture
+        run: cargo build --locked --release --no-default-features --manifest-path .migration-reader/device/Cargo.toml --target-dir device/target/v1
+      - name: Check the previous tablet against the legacy relay
+        run: |
+          test -x device/target/v1/release/rmsyncd
+          bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts
+          bun test apps/cloud/test/tablet-shared-ink.test.ts
 
   prepare-e2e:
     needs: browser-scope
@@ -161,8 +164,14 @@ jobs:
         with:
           workspaces: device
           shared-key: device-release
-      - run: cargo build --release
-        working-directory: device
+      - uses: actions/checkout@v4
+        with:
+          ref: 7c2d9ea9f4714e1befe1afede3132214aac8bebc
+          path: .migration-reader
+          persist-credentials: false
+          sparse-checkout: device
+      - name: Build the pre-encryption tablet fixture
+        run: cargo build --locked --release --no-default-features --manifest-path .migration-reader/device/Cargo.toml --target-dir device/target/v1
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -179,7 +188,7 @@ jobs:
       # Browser loading checks also read the client asset manifest.
       - run: |
           tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build \
-            apps/web/.svelte-kit/output/client/.vite/manifest.json device/target/release/rmsyncd
+            apps/web/.svelte-kit/output/client/.vite/manifest.json device/target/v1/release/rmsyncd
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs

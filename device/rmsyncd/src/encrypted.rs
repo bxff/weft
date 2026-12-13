@@ -160,9 +160,47 @@ fn invalid() -> io::Error {
     io::Error::other("Invalid encrypted notebook")
 }
 
-// A relink can replace cloud.json. The journals beside it survive the
-// replacement and must never be followed by an ordinary library upload.
-pub fn require_legacy(path: &Path) -> io::Result<()> {
+// Reject positional arrays even though Serde can decode them as structs.
+pub(crate) fn config_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid());
+    }
+    serde_json::from_slice(bytes).map_err(|_| invalid())
+}
+
+// Only the explicit migration check reads a previous pairing. Never send
+// these credentials or restart the old writer alongside this one.
+fn verify_previous(path: &Path) -> io::Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy {
+        url: String,
+        token: String,
+    }
+    #[derive(Deserialize)]
+    struct Previous {
+        cloud_identity: String,
+    }
+    let (_, old) = read_config(path)?;
+    let Legacy { url, token } = config_object(&old)?;
+    let relay = url::Url::parse(&url).map_err(|_| invalid())?;
+    if !matches!(relay.scheme(), "http" | "https")
+        || !relay.username().is_empty()
+        || relay.password().is_some()
+        || relay.query().is_some()
+        || relay.fragment().is_some()
+        || !token
+            .strip_prefix("chd_")
+            .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid());
+    }
+    let (_, state) = read_private_path(&path.with_file_name("cloud-state.json"), 64 << 20)?;
+    let digest = crate::store::sha256_hex(format!("{url}|{token}").as_bytes());
+    if config_object::<Previous>(&state)?.cloud_identity != digest {
+        return Err(invalid());
+    }
+
     let config = std::path::absolute(path)?;
     let parent = config.parent().ok_or_else(invalid)?;
     let installed = Path::new("/home/root/weft");
@@ -219,7 +257,7 @@ fn read_private_path(path: &Path, limit: u64) -> io::Result<(File, Vec<u8>)> {
 fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
     let (file, bytes) = read_config(Path::new(path))?;
     require_private(&file, "Private notebook configuration required")?;
-    match crate::cloud::config_object(&bytes)? {
+    match config_object(&bytes)? {
         Profile::Directory { directory, sync } => {
             directory.connect(&sync)?;
         }
@@ -278,30 +316,10 @@ pub async fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
                 && from == "--from-v1"
                 && root == "--xochitl-dir" =>
         {
-            let path = Path::new(previous);
-            let (_, old) = read_config(path)?;
-            let legacy = crate::cloud::parse_config(path, &old)?;
-            if !legacy
-                .token
-                .strip_prefix("chd_")
-                .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-            {
-                return Err(invalid());
-            }
-            #[derive(Deserialize)]
-            struct Previous {
-                cloud_identity: String,
-            }
-            let (_, state) = read_private_path(&path.with_file_name("cloud-state.json"), 64 << 20)?;
-            if crate::cloud::config_object::<Previous>(&state)?.cloud_identity
-                != crate::cloud::cloud_identity(&legacy)
-            {
-                return Err(invalid());
-            }
+            verify_previous(Path::new(previous))?;
             let (file, bytes) = read_config(Path::new(staged))?;
             require_private(&file, "Private notebook configuration required")?;
-            let Profile::Directory { directory, sync } = crate::cloud::config_object(&bytes)?
-            else {
+            let Profile::Directory { directory, sync } = config_object(&bytes)? else {
                 return Err(invalid());
             };
             directory
@@ -993,7 +1011,6 @@ mod tests {
             events: tokio::sync::broadcast::channel(1).0,
             firmware: String::new(),
             model: String::new(),
-            templates_dir: PathBuf::new(),
         };
         let doc = "00000000-1111-2222-3333-444444444444";
         let page = "11111111-0000-1111-0000-111111111111";

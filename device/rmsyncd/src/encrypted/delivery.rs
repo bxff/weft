@@ -393,7 +393,7 @@ impl Notebook {
                 self.journal.lock().unwrap().stage_delivery(&delivery)?;
             }
             for (link, (path, stamp)) in links {
-                atomic_write_checked(&link, &read_stamped(&path, &stamp)?, true, |_| {
+                atomic_write_checked(&link, &read_stamped(&path, &stamp)?, || {
                     verify_session()?;
                     let (target, meta) = linked_image(&store.xochitl_dir, &link)?;
                     if target != path || FileStamp::from_metadata(&meta) != Some(stamp) {
@@ -453,9 +453,9 @@ impl Notebook {
                 if matches!(c.target_file, Target::Ink(_)) && c.prior.is_none() {
                     install_new_file(&c.path, &bytes, 0o666, verify)?;
                 } else if let Target::Asset(page, file) = c.target_file {
-                    store.write_asset_if(doc, page, file, &bytes, true, || verify().is_ok())?;
+                    store.write_asset_if(doc, page, file, &bytes, verify)?;
                 } else {
-                    atomic_write_checked(&c.path, &bytes, true, |_| verify())?;
+                    atomic_write_checked(&c.path, &bytes, verify)?;
                     if matches!(c.target_file, Target::Catalogue | Target::Metadata(_)) {
                         add(&mut catalogue, c.key.into(), c.path.clone())?;
                     }

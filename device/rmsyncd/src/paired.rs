@@ -70,8 +70,8 @@ impl Profile {
         let live = Path::new(crate::native_capture::LIVE_ROOT);
         let library = Library::open(&working_library, live)?;
         let (_, bytes) = private_config(Path::new("/home/root/weft/cloud.json"))?;
-        if !crate::recovery::is_digest(&account_sha256)
-            || !matches!(crate::cloud::config_object(&bytes)?, crate::encrypted::Profile::Directory { .. })
+        if !crate::native_capture::is_digest(&account_sha256)
+            || !matches!(crate::encrypted::config_object(&bytes)?, crate::encrypted::Profile::Directory { .. })
         {
             return Err(io::Error::other("expected an encrypted directory and a reMarkable account digest"));
         }
@@ -415,15 +415,15 @@ impl Peer {
         activation: Activation,
     ) -> io::Result<crate::encrypted::EnrollmentSet> {
         let (_, opt_in) = private_config(path)?;
-        let profile: Profile = crate::cloud::config_object(&opt_in)?;
+        let profile: Profile = crate::encrypted::config_object(&opt_in)?;
         let (file, bytes) = private_config(config)?;
         if profile.version != 2
-            || !crate::recovery::is_digest(&profile.account_sha256)
+            || !crate::native_capture::is_digest(&profile.account_sha256)
             || profile.editor_config_sha256 != crate::encrypted::pairing_digest(&bytes)?
         {
             return Err(io::Error::other("paired profile does not match the encrypted library"));
         }
-        let directory = crate::cloud::config_object(&bytes)?;
+        let directory = crate::encrypted::config_object(&bytes)?;
         if !matches!(directory, crate::encrypted::Profile::Directory { .. }) {
             return Err(io::Error::other("paired sync requires an encrypted directory"));
         }

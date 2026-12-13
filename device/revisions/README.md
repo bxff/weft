@@ -1,6 +1,6 @@
 # Encrypted notebook preview
 
-Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there.
+Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The companion in this checkout requires an encrypted profile. To keep earlier uploads, [import your library](../../tools/migrate/README.md).
 
 Update the companion, browser client and any scripts together. Older clients can miss branch saves, read only part of a large file or stop at the first import of an independently edited page. Current clients can read earlier revisions.
 

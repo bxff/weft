@@ -1,19 +1,18 @@
 # Tablet installer
 
-The host-side `weft` CLI uses SSH to install, check, link, and uninstall the tablet daemon.
+Save the profile from **Add tablet**. It contains the library key. Follow the
+[build instructions](../revisions/README.md#install-on-a-test-tablet), then connect the tablet over USB.
 
 ```sh
-weft setup --host root@10.11.99.1
-weft doctor --host root@10.11.99.1
-weft uninstall --host root@10.11.99.1
+weft setup --profile tablet.json
+weft doctor
 ```
 
-Use the web setup page for the install command when you also want to link
-the tablet to a relay. `weft setup` installs under `/home/root/weft`, checks
-firmware compatibility, and sets up the service to take over tablet sync.
-Weft checks the sync interface before starting. If the check fails, an
-[encrypted installation](../revisions/README.md#install-on-a-test-tablet)
-pauses. A conventional installation tries to start reMarkable sync.
+Run `weft setup` without a profile to update an encrypted installation.
+To switch from a previous release, [import the library](../../tools/migrate/README.md#switch-an-existing-tablet) first.
+
+The companion lives in `/home/root/weft`. It checks the firmware before
+starting. If the sync interface has changed, Weft pauses sync.
 
 After a firmware update, check which service is running. Automatic repair
 tries to restore Weft’s service files. Use `--no-auto-reinstall` to turn it off.

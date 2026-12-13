@@ -98,7 +98,7 @@ async function main(): Promise<void> {
     // 4. daemon as sync agent: pushes the store, then is killed once seeded
     //    (else it would pull/re-push the app's own cloud writes mid-test).
     const daemon = spawn(
-        'device/target/release/rmsyncd',
+        'device/target/v1/release/rmsyncd',
         [
             '--no-dbus',
             '--xochitl-dir',

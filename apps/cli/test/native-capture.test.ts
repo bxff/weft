@@ -247,6 +247,12 @@ test('refuses a self-consistent archive that differs from the expected receipt',
     expect(() => verifyNativeCapture(archive, expected)).toThrow('does not match the staged capture receipt')
 }))
 
+test.skipIf(!binary)('the retired staging command exits before attempting sync', () => {
+    const child = Bun.spawnSync([binary!, '--publish-native-branch', 'capture.json'])
+    expect(child.exitCode).toBe(2)
+    expect(child.stderr.toString()).toContain('retired')
+})
+
 test.skipIf(!binary)('verifies staged archives, including an absent page or missing image bytes', async () => {
     for (const mode of ['complete', 'missing image', 'absent page']) {
         await scratch(async root => {

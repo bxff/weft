@@ -8,7 +8,7 @@ import { polylineToPoints } from '@weft/rm-ink/pure'
 import { startCloud } from '../src/server'
 import { CloudStore } from '../src/store'
 
-const DAEMON = process.env.WEFT_RMSYNCD ?? join(import.meta.dir, '../../../device/target/release/rmsyncd')
+const DAEMON = join(import.meta.dir, '../../../device/target/v1/release/rmsyncd')
 const daemonTest = existsSync(DAEMON) ? test : test.skip
 const DOC = 'a1111111-1111-4111-a111-111111111111'
 const PAGE = 'a2222222-2222-4222-a222-222222222222'

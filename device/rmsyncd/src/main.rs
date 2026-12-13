@@ -1,15 +1,12 @@
-//! rmsyncd — the Weft tablet daemon. A pure sync agent (D-Bus rm-sync shim,
-//! file watching, mirroring to the hosted store in cloud.rs); not an app/API
-//! server. The only HTTP surface is a loopback health endpoint for `weft doctor`.
+//! The tablet companion records encrypted history, watches native files and
+//! answers the editor on D-Bus. Only the local health check uses HTTP here.
 
 mod ab_survival;
-mod cloud;
 mod dbus;
 mod encrypted;
 mod native_capture;
 #[cfg(target_os = "linux")]
 mod paired;
-mod recovery;
 mod server;
 #[cfg(target_os = "linux")]
 mod stock_worker;
@@ -19,12 +16,6 @@ mod watch;
 use futures_util::TryStreamExt;
 use std::path::{Path, PathBuf};
 use tokio::sync::broadcast;
-
-enum SyncMode {
-    Offline,
-    Ordinary(cloud::CloudConfig),
-    Encrypted(encrypted::EnrollmentSet),
-}
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
@@ -65,49 +56,6 @@ fn stock_service_excluded() -> bool {
         })
 }
 
-/// Older installed service units may still lack the boot condition.
-fn restore_stock_for_old_unit() {
-    if std::env::var_os("INVOCATION_ID").is_none()
-        || !std::env::current_exe().is_ok_and(|path| path == Path::new("/home/root/weft/rmsyncd"))
-    {
-        return;
-    }
-    let own_pid = std::process::id().to_string();
-    let owner = std::process::Command::new("/usr/bin/systemctl")
-        .args(["show", "--property=MainPID", "--value", "weft.service"])
-        .output();
-    if !owner.is_ok_and(|result| {
-        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == own_pid
-    }) {
-        return;
-    }
-    restore_stock_and_stop_weft(|args| {
-        std::process::Command::new("/usr/bin/systemctl")
-            .args(args)
-            .status()
-            .is_ok_and(|status| status.success())
-    });
-}
-
-fn restore_stock_and_stop_weft(mut systemctl: impl FnMut(&[&str]) -> bool) {
-    if !systemctl(&["is-active", "--quiet", "rm-sync.service"]) {
-        for args in [
-            &["unmask", "rm-sync.service"][..],
-            &["unmask", "--runtime", "rm-sync.service"],
-            &["start", "--no-block", "rm-sync.service"],
-        ] {
-            if !systemctl(args) {
-                eprintln!("dbus: stock service recovery failed at {}", args.join(" "));
-            }
-        }
-    }
-    // Queue this last. systemd can terminate this process as soon as it accepts
-    // the stop. An explicit stop also suppresses the old unit's Restart=always.
-    if !systemctl(&["stop", "--no-block", "weft.service"]) {
-        eprintln!("dbus: could not stop the incompatible Weft service");
-    }
-}
-
 // Setup holds this lock until the service, bus owner and editor pass
 // their checks. A failed installation must not start exchanging notes.
 fn setup_pending(path: &Path) -> bool {
@@ -122,7 +70,7 @@ fn setup_pending(path: &Path) -> bool {
 
 #[cfg(test)]
 mod incompatible_unit_tests {
-    use super::{restore_stock_and_stop_weft, stock_writer_excluded};
+    use super::stock_writer_excluded;
 
     #[test]
     fn encrypted_sync_waits_for_setup_to_finish() {
@@ -155,33 +103,11 @@ mod incompatible_unit_tests {
         }
     }
 
-    #[test]
-    fn fallback_leaves_stock_running_and_stops_the_old_restart_loop() {
-        for stock_active in [true, false] {
-            let mut calls = Vec::new();
-            restore_stock_and_stop_weft(|args| {
-                calls.push(args.join(" "));
-                args[0] != "is-active" || stock_active
-            });
-            let mut expected = vec!["is-active --quiet rm-sync.service"];
-            if !stock_active {
-                expected.extend([
-                    "unmask rm-sync.service",
-                    "unmask --runtime rm-sync.service",
-                    "start --no-block rm-sync.service",
-                ]);
-            }
-            expected.push("stop --no-block weft.service");
-            assert_eq!(calls, expected);
-        }
-    }
 }
 
 #[tokio::main]
 async fn main() {
-    // A panicked tokio task must never leave a half-alive daemon (e.g. WS
-    // keepalive alive while the sync loop is dead = silently stops syncing).
-    // Fail fast: log, exit, systemd relaunches, startup reconcile self-heals.
+    // A failed worker must not leave a healthy-looking daemon.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_panic(info);
@@ -236,7 +162,7 @@ async fn main() {
     }
     if flag("--paired-account-sha256") && (!cfg!(target_os = "linux")
         || !flag("--prepare-paired-migration") || !flag("--stock-working") || xochitl_dir != live_root
-        || !arg("--paired-account-sha256").as_deref().is_some_and(recovery::is_digest))
+        || !arg("--paired-account-sha256").as_deref().is_some_and(native_capture::is_digest))
     {
         eprintln!("The account digest requires a paired migration on the tablet.");
         std::process::exit(2);
@@ -402,7 +328,7 @@ async fn main() {
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
-    let mode = async {
+    let enrollment = async {
         #[cfg(not(target_os = "linux"))]
         if flag("--paired-profile") {
             return Err("paired sync requires a tablet".into());
@@ -413,16 +339,15 @@ async fn main() {
                 .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
                 .ok_or("paired sync: a profile requires the live tablet service")?;
             let books = paired::Peer::open(Path::new(&path), &cloud_config_path, live_root, paired::Activation::Start).await?;
-            return Ok(SyncMode::Encrypted(books));
+            return Ok(Some(books));
         }
         let (file, bytes) = match encrypted::read_config(&cloud_config_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SyncMode::Offline),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !on_tablet => return Ok(None),
             other => other?,
         };
-        if let Ok(profile) = cloud::config_object(&bytes) {
-            return Ok(SyncMode::Encrypted(encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?));
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(SyncMode::Ordinary(cloud::parse_config(&cloud_config_path, &bytes)?))
+        let profile = encrypted::config_object(&bytes)?;
+        let books = encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(books))
     }.await.unwrap_or_else(|error| {
         eprintln!("rmsyncd: {error}");
         std::process::exit(78);
@@ -434,9 +359,6 @@ async fn main() {
             Ok(profile) => profile,
             Err(error) => {
                 eprintln!("FIRMWARE MISMATCH: {error}");
-                if stock_override.is_none() && !matches!(mode, SyncMode::Encrypted(_)) {
-                    restore_stock_for_old_unit();
-                }
                 std::process::exit(78);
             }
         };
@@ -445,7 +367,7 @@ async fn main() {
             std::process::exit(78);
         }
         #[cfg(target_os = "linux")]
-        let service = if let SyncMode::Encrypted(encrypted::EnrollmentSet { peer: Some(peer), .. }) = &mode {
+        let service = if let Some(encrypted::EnrollmentSet { peer: Some(peer), .. }) = &enrollment {
             if profile != dbus::Profile::Current {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
@@ -481,10 +403,6 @@ async fn main() {
         });
     }
 
-    let templates_dir = PathBuf::from(
-        arg("--templates-dir").unwrap_or_else(|| "/usr/share/remarkable/templates".to_string()),
-    );
-
     let (events, _) = broadcast::channel(256);
     let state = server::AppState {
         store: store::Store::new(xochitl_dir),
@@ -492,7 +410,6 @@ async fn main() {
         events,
         firmware,
         model,
-        templates_dir,
     };
 
     let _watcher = match watch::start(state.clone()) {
@@ -503,22 +420,15 @@ async fn main() {
         }
     };
 
-    // cloud sync (enabled by `weft link` writing cloud.json)
-    let state_path = cloud_config_path.with_file_name("cloud-state.json");
-    let mut offline = None;
-    match mode {
-        SyncMode::Offline => (),
-        SyncMode::Encrypted(books) => {
-            offline = books.offline_history();
-            let tablet = state.clone();
-            tokio::spawn(async move {
-                while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                encrypted::spawn(books, &tablet);
-            });
-        }
-        SyncMode::Ordinary(config) => cloud::spawn(state.clone(), config, state_path),
+    let offline = enrollment.as_ref().and_then(encrypted::EnrollmentSet::offline_history);
+    if let Some(books) = enrollment {
+        let tablet = state.clone();
+        tokio::spawn(async move {
+            while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            encrypted::spawn(books, &tablet);
+        });
     }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real

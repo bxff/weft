@@ -1,15 +1,7 @@
 /**
- * Full hosted chain, locally: real rmsyncd (a SYNC AGENT, no app/API server)
- * <-> real cloud server. The daemon mirrors a local xochitl store up to the
- * cloud and pulls cloud changes back down. Since the daemon no longer exposes
- * a browser API (#34), we drive and observe the device side via the
- * FILESYSTEM (exactly what xochitl does) and the browser side via the cloud.
- *
- * Push is verified via the daemon's startup reconcile (its robust catch-all
- * mirror), not the live inotify watcher: macOS hosts use FSEvents, which does
- * not reliably report writes here. On-device (Linux/inotify) the watcher
- * pushes incremental edits live; here we restart the daemon to exercise the
- * same push path deterministically.
+ * The last pre-encryption companion still needs to work with the legacy
+ * relay while an operator drains writes and freezes the library. Restart
+ * the companion for file changes that macOS may coalesce.
  */
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
@@ -26,10 +18,8 @@ import { colorPagesPdf } from '../../../e2e/pdf-fixture'
 import { prepareNotebookRestore, requestDuplicateRecovery } from '../../cli/src/recovery'
 
 const ROOT = join(import.meta.dir, '../../..')
-// WEFT_RMSYNCD overrides for CI (the daemon job builds + points here); a
-// plain `bun test` on a checkout with no cargo build SKIPS this file loudly
-// instead of failing on a missing binary.
-const DAEMON = process.env.WEFT_RMSYNCD ?? join(ROOT, 'device/target/release/rmsyncd')
+// Exercise the legacy relay with the tablet build that shipped with it.
+const DAEMON = join(ROOT, 'device/target/v1/release/rmsyncd')
 const DAEMON_MISSING = !existsSync(DAEMON)
 if (DAEMON_MISSING) console.warn(`daemon-cloud: SKIPPED — rmsyncd not built (${DAEMON})`)
 const itDaemon = DAEMON_MISSING ? test.skip : test
@@ -1093,12 +1083,6 @@ itDaemon('tablet Duplicate preserves native bytes and recovers only the explicit
         rmSync(root, { recursive: true, force: true })
     }
 }, 30_000)
-
-itDaemon('the retired staging command exits before attempting sync', async () => {
-    const child = spawn([DAEMON, '--publish-native-branch', 'capture.json'], { stderr: 'pipe' })
-    expect(await child.exited).toBe(2)
-    expect(await new Response(child.stderr).text()).toContain('retired')
-})
 
 itDaemon('PDF revisions carry an editable native stroke through a tablet restart', async () => {
     const request = (path: string, init: RequestInit = {}) =>

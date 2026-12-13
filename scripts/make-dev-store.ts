@@ -453,6 +453,6 @@ writeFileSync(
 console.log(`dev store written to ${OUT}`)
 console.log(
     `the e2e harness (scripts/e2e-serve.ts) runs rmsyncd as a sync agent against this store;\n` +
-        `to seed a cloud manually: device/target/release/rmsyncd --no-dbus \\\n` +
+        `to seed a cloud manually: device/target/v1/release/rmsyncd --no-dbus \\\n` +
         `  --xochitl-dir ${STORE} --templates-dir ${TEMPLATES} --cloud-config <cloud.json>`,
 )

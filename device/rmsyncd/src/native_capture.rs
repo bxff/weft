@@ -1,6 +1,5 @@
 //! Retain two isolated native page versions without assigning them ancestry.
 
-use crate::recovery::is_digest;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +20,12 @@ pub(crate) const LIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const MANIFEST_NAME: &str = "capture.json";
 const READY_MANIFEST: &str = "ready.json";
 const INBOX_RESCAN: Duration = Duration::from_secs(5);
+pub(crate) fn is_digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_PAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) use weft_revisions::catalogue::MAX_ASSET_BYTES;
