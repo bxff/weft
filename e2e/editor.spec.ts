@@ -18,8 +18,11 @@ test('import pages in a folder and recover the original PDF', async ({ page, con
     await context.setOffline(false)
     await button(page, 'Retry import').click()
     await expect(button(page, 'Loose')).toBeEnabled()
-    await button(page, 'My files').click()
+    await expect(page.locator('.wf-library-card')).toHaveCount(2)
+    await button(page, 'Back to Library').click()
     await expect(button(page, 'Colors')).toHaveCount(0)
+    await expect(page.locator('.wf-library-folder')).toHaveCount(1)
+    await expect(page.locator('.wf-library-card')).toHaveCount(0)
     await button(page, 'Inbox').click()
     await openNotebook(page, 'Colors')
     const paper = page.getByTestId('pdf-underlay')
@@ -45,9 +48,15 @@ test('revise a PDF and carry annotated pages onto unique and manually chosen bac
     await expect(page.getByLabel('Page', { exact: true })).toHaveValue('1')
     await addText(page, 'Review this')
     await button(page, 'Close').click()
-    await button(page, 'Actions for Old').click()
-    await page.getByRole('menuitem', { name: 'Revise PDF' }).click()
-    await page.getByLabel('New PDF', { exact: true }).setInputFiles(pdf('Revised.pdf', ['0 1 0', '1 0 0']))
+    await expect(button(page, 'Old')).toBeEnabled()
+    const revised = pdf('Revised.pdf', ['0 1 0', '1 0 0'])
+    const dataTransfer = await page.evaluateHandle(({ name, bytes }) => {
+        const data = new DataTransfer()
+        data.items.add(new File([new Uint8Array(bytes)], name, { type: 'application/pdf' }))
+        return data
+    }, { name: revised.name, bytes: [...revised.buffer] })
+    await button(page, 'Old').dispatchEvent('drop', { dataTransfer })
+    await dataTransfer.dispose()
     const destination = page.getByRole('combobox', { name: 'New page', exact: true })
     await expect(destination).toHaveValue('1')
     await page.getByRole('combobox', { name: 'Original page', exact: true }).selectOption({ index: 1 })
@@ -224,4 +233,39 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await other.getByTestId('tools.device-text').click()
     await expect(other.locator('[data-shape-type="device-text"] .ProseMirror ul ul p')).toHaveText('Child')
     await other.close()
+})
+
+test('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
+    let book = '', held = '', requested = 0, uploaded = false, renewed = false
+    await page.route('**/api/encrypted/**', async route => {
+        const req = route.request(), url = new URL(req.url())
+        if (url.searchParams.has('window')) {
+            const { scopes, request, open } = req.postDataJSON()
+            if (open && uploaded) renewed = true
+            book = scopes[0] ?? book
+            if (request) held = 'requested'
+            // The tablet returns the file on the second status check after a request.
+            if (held === 'requested' && ++requested === 3) held = ''
+            return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
+                status: held ? [[book, held]] : [] }, headers: { 'x-weft-window': '1' } })
+        }
+        if (book && url.pathname.split('/')[3] === book) {
+            if (held) return route.fulfill({ status: 423 })
+            if (requested && req.method() === 'PUT') uploaded = true
+        }
+        const response = await route.fetch()
+        await route.fulfill({ response, headers: { ...response.headers(), 'x-weft-window': '1' } })
+    })
+    const poll = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+    await createLibrary(page)
+    await createItem(page, 'Journal')
+    await openNotebook(page, 'Journal')
+    await expect.poll(() => book).toBeTruthy()
+    held = 'tablet'
+    await poll()
+    await expect(button(page, 'Not syncing')).toBeVisible()
+    await addText(page, 'Pending')
+    await expect(page.getByText('Saved in this browser.')).toBeVisible()
+    await expect.poll(async () => { await poll(); return renewed }).toBe(true)
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
 })

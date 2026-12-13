@@ -1,6 +1,9 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
-    import { ChevronDown, ChevronRight, Download, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
+    import SiteHeader from './SiteHeader.svelte'
+    import { currentUserLabel, signOut } from '$lib/auth'
+    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderClosed, FolderInput, Notebook, Pencil, Pin, PinOff, Upload, X } from '@lucide/svelte'
+    import syncPaused from './sync-paused.svg?inline'
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
@@ -9,7 +12,7 @@
     import Editor from '../Editor.svelte'
     import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
-    import { onDestroy, tick } from 'svelte'
+    import { onDestroy, onMount, tick } from 'svelte'
 
     const load = () => import('../../../../../device/revisions/client')
     type Client = Awaited<ReturnType<typeof load>>
@@ -64,25 +67,68 @@
     })
     const cards = $derived([...entries.values()].map(card))
     const path = $derived(folderPath(folder, cards))
-    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise'; item: Item }>()
-    let lock: HTMLButtonElement | undefined = $state()
+    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise'; item: Item; file?: File }>()
+    let fileTarget = $state('')
+    let identity = $state<string | null>(null)
+    onMount(() => {
+        if (access.signedIn()) void currentUserLabel().then(label => {
+            if (access.signedIn()) identity = label
+        }).catch(() => {})
+    })
+    function leave() {
+        access.lock()
+        void signOut().finally(() => location.reload())
+    }
     function dismiss() {
         const id = editing?.item.document
         editing = undefined
         error = ''
         void tick().then(() => {
             const trigger = document.getElementById('library-card-actions-' + id)
-                ?? lock
+                ?? document.getElementById('library-settings')
             trigger?.focus()
         })
     }
-    const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder)
-        .sort((a, b) => Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || Number(b.kind === 'folder') - Number(a.kind === 'folder') ||
-            a.metadata.visibleName.localeCompare(b.metadata.visibleName)))
+    const sorts = { lastModified: 'Last modified', lastOpened: 'Last opened', created: 'Date created', name: 'Name' }
+    type Sort = keyof typeof sorts
+    let sortMode = $state<Sort>('lastModified')
+    onMount(() => {
+        try {
+            const saved = localStorage.getItem('weft-library-sort')
+            if (saved && Object.hasOwn(sorts, saved)) sortMode = saved as Sort
+        } catch { /* Optional preference. */ }
+    })
+    function changeSort(mode: string) {
+        sortMode = mode as Sort
+        try { localStorage.setItem('weft-library-sort', mode) } catch { /* Keep it for this tab. */ }
+    }
+    const byName = (a: Item, b: Item) => a.metadata.visibleName.localeCompare(b.metadata.visibleName)
+    let dates = $state.raw<Map<string, number>>()
+    $effect(() => {
+        dates = undefined
+        if (!library || canvas || (sortMode !== 'lastOpened' && sortMode !== 'lastModified')) return
+        let active = true
+        void library.browserDates(sortMode).then(times => { if (active) dates = times }).catch(() => {})
+        return () => { active = false }
+    })
+    const date = (item: Item) => sortMode === 'created' ? Number(item.metadata.createdTime) || 0 :
+        Math.max(dates?.get(item.document) ?? 0, Number(sortMode === 'lastOpened' ? item.metadata.lastOpened : item.metadata.lastModified) || 0)
+    function caption(item: Item) {
+        const time = date(item)
+        return time > 0 ? new Date(time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+            : sortMode === 'lastOpened' ? 'Never opened' : ''
+    }
+    const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder))
+    const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
+    const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
+        Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || (sortMode === 'name' ? 0 : date(b) - date(a)) || byName(a, b)))
+    const syncLabel = (item: Item) => item.availability === 'tablet' ? 'Not syncing'
+        : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'
 
     function list() {
         policy = library!.syncWindow
         entries = new Map(library!.list(true).map(item => [item.document, item]))
+        if (active?.availability) visited = false
         if (!entries.has(folder)) folder = ''
     }
     let busy = $state(false)
@@ -90,6 +136,7 @@
     let error = $state('')
 
     let session = $state.raw<Session>()
+    const active = $derived(session && entries.get(session.document))
     let pages = $state<string[]>([])
     let index = $state(0)
     let displayed = $state('')
@@ -98,6 +145,7 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
+    let notice = $state('')
     let pendingText = $state(false)
 
     const pdf = new NotebookPdf()
@@ -128,17 +176,20 @@
 
     async function poll(signal: AbortSignal) {
         const open = library
-        if (canvas && session) await exchange(session, canvas, displayed, signal)
+        const held = active?.availability
+        const unavailable = !held && canvas && session && await exchange(session, canvas, displayed, signal)
         if (!open || signal.aborted || !access.current() || open !== library) return
         try {
-            const changed = !session && await open.refresh(signal)
+            const refresh = !!(!session || held || unavailable)
+            const changed = refresh && await open.refresh(signal)
             if (signal.aborted || !access.current() || open !== library) return
-            if (changed) list()
+            const retrying = (await open.resumeEdits(signal, session, refresh)) > 0
+            if (signal.aborted || !access.current() || open !== library) return
+            // Resuming a queued edit can request a return or release a hold
+            // even if the directory revision itself stayed the same.
+            if (changed || held || unavailable || policy && (session || [...entries.values()].some(i => i.availability))) list()
+            if (held && !active?.availability && canvas && session) await exchange(session, canvas, displayed, signal)
             paused = false
-            const retrying = (await open.resumeEdits(signal, session)) > 0
-            if (signal.aborted || !access.current() || open !== library) return
-            // An offline open can request a return even without pending edits.
-            if (!session && policy && [...entries.values()].some(item => item.availability === 'tablet')) list()
             waiting = retrying
         } catch {
             if (!signal.aborted && access.current() && open === library) paused = true
@@ -213,10 +264,14 @@
                 }
             }
             status = syncStatus(held)
+            if (!visited && !held.length && !book.editorUpdate()) viewed()
         } catch (cause) {
-            if (current() && editor?.idleNotebook()) status = (cause as { status?: number })?.status === 423
-                ? 'Open this file on your tablet to resume sync.'
-                : 'Sync paused. Weft will retry.'
+            if (!current()) return
+            if ((cause as { status?: number })?.status === 423) {
+                if (status === 'Synced with Weft.') status = ''
+                return true
+            }
+            if (editor?.idleNotebook()) status = 'Sync paused. Weft will retry.'
         }
     }
 
@@ -224,7 +279,7 @@
     // Count one foreground visit once the user can edit the notebook.
     let visited = false
     function viewed() {
-        if (!canvas || preview || !session || document.hidden || !access.current()) return
+        if (!canvas || preview || !session || active?.availability || document.hidden || !access.current()) return
         if (!library || visited) return void session.book.viewed()
         visited = true
         void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
@@ -261,7 +316,13 @@
             current: access.current,
             ready: () => { if (canvas === view) viewed() },
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
-            status: message => { if (canvas === view) status = message },
+            status: message => {
+                if (canvas !== view) return
+                if (message === 'Saved in this browser.') {
+                    notice = ''
+                    status = message
+                } else notice = message
+            },
             pendingText: pending => { if (canvas === view) pendingText = pending },
             journal: {
                 ...journal,
@@ -269,6 +330,7 @@
                     const saved = await journal.commit(parent, ops, photo)
                     if (canvas === view && saved.revision !== parent) {
                         displayed = saved.revision
+                        if (notice !== 'Saving…') notice = ''
                         status = 'Saved in this browser.'
                         schedule(650)
                     }
@@ -276,6 +338,7 @@
                 },
             },
         }
+        notice = ''
         pendingText = false
         canvas = view
         schedule(650)
@@ -293,8 +356,24 @@
     function drop(event: DragEvent) {
         if (access.localOnly || canvas || (!library && !pending) || !event.dataTransfer?.types.includes('Files')) return
         event.preventDefault()
-        if (event.type === 'drop' && library && !profile && !editing && !managing && !syncDialog?.open)
-            importFiles(event.dataTransfer.files)
+        if (!library || profile || editing || managing || syncDialog?.open || busy) return
+        const id = event.target instanceof Element && event.target.closest<HTMLElement>('[data-pdf]')?.dataset.pdf
+        const item = id && entries.get(id)
+        if (event.type === 'dragover') {
+            fileTarget = id || ''
+            return
+        }
+        fileTarget = ''
+        const files = event.dataTransfer.files
+        if (item && Array.from(files).some(file => /\.pdf$/i.test(file.name))) {
+            if (files.length !== 1) {
+                error = 'Choose one revised PDF, or drop the files outside the original to import them.'
+                return
+            }
+            if (item.availability) return void showSync(item)
+            background?.stop.abort()
+            editing = { kind: 'revise', item, file: files[0]! }
+        } else importFiles(files)
     }
 
     async function importOne({ file, document, parent }: typeof imports[number]) {
@@ -454,7 +533,7 @@
                 const { book } = session!
                 const page = pages[index]!
                 if (action === 'restore') await book.restorePage(page, preview!.parent, displayed)
-                const held = mode() === 'local' && action === 'history' ? null : await book.syncEditor()
+                const held = mode() === 'local' && action === 'history' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
                 if (!current()) return
                 if (action === 'history') {
                     const history = await book.editorHistory(page)
@@ -472,7 +551,10 @@
                 return
             }
             if ((cause as { status?: number })?.status === 423 && library && current() && !editing) {
+                await library.refresh(signal).catch(() => {})
+                if (!current()) return
                 list()
+                if (active?.availability) return void showSync(active)
                 if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
                     return void showSync(action)
             }
@@ -481,7 +563,7 @@
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
                 : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
-                : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab unlocked to retry.'
+                : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
                     : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
                     : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
                 : typeof action === 'object' && 'original' in action ? 'Couldn’t download the original PDF.'
@@ -525,19 +607,141 @@
     }
 </script>
 
-<svelte:window ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} />
+{#snippet actions(item: Item)}
+    <DropdownMenu.Root>
+        {#if !access.localOnly && !item.availability}
+            <DropdownMenu.Trigger class="wf-library-card-menu-button" disabled={busy}
+                id={`library-card-actions-${item.document}`} aria-label={`Actions for ${item.metadata.visibleName}`}>
+                <ChevronDown size={16} aria-hidden="true" />
+            </DropdownMenu.Trigger>
+        {/if}
+        <DropdownMenu.Portal>
+            <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
+                {#if item.kind === 'pdf'}
+                    <DropdownMenu.Item onSelect={() => {
+                        background?.stop.abort()
+                        editing = { kind: 'revise', item }
+                    }}>
+                        <FileText size={16} /> Revise PDF
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item onSelect={() => void run({ original: item })}>
+                        <Download size={16} /> Download original PDF
+                    </DropdownMenu.Item>
+                {/if}
+                <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'rename', item } }}>
+                    <Pencil size={16} /> Rename
+                </DropdownMenu.Item>
+                <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
+                    <FolderInput size={16} /> Move
+                </DropdownMenu.Item>
+                <DropdownMenu.Item onSelect={() => void run({ item, patch: { pinned: !item.metadata.pinned } })}>
+                    {#if item.metadata.pinned}<PinOff size={16} /> Unpin{:else}<Pin size={16} /> Pin{/if}
+                </DropdownMenu.Item>
+            </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+{/snippet}
+
+<svelte:window ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={() => {
     if (document.hidden) return
     if (editor?.idleNotebook()) viewed()
     schedule(0)
 }} />
 
+{#if !canvas}
+    <SiteHeader>
+        {#snippet libraryAccount()}
+            {#if identity && !access.localOnly}
+                <span class="wf-library-account-label hidden truncate sm:inline" title={identity}>{identity}</span>
+            {/if}
+            {#if (library || session) && !access.localOnly}
+                <DropdownMenu.Root>
+                    <DropdownMenu.Trigger class="wf-nav cursor-pointer" id="library-settings">Settings</DropdownMenu.Trigger>
+                    <DropdownMenu.Portal>
+                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
+                            {#if !access.localOnly}
+                                <DropdownMenu.Item onSelect={() => window.open('/settings/keys', '_blank', 'noopener')}>Account &amp; access</DropdownMenu.Item>
+                                {#if !managing && !profile}
+                                    {#if policy?.free}
+                                        <DropdownMenu.Item disabled={busy} onSelect={() => void showSync()}>Storage &amp; sync</DropdownMenu.Item>
+                                    {/if}
+                                    <DropdownMenu.Item disabled={busy} onSelect={() => void run('pair')}>Add tablet</DropdownMenu.Item>
+                                    {#if library}
+                                        <DropdownMenu.Item disabled={busy} onSelect={() => void run('keys')}>Manage keys</DropdownMenu.Item>
+                                    {/if}
+                                {/if}
+                            {/if}
+                        </DropdownMenu.Content>
+                    </DropdownMenu.Portal>
+                </DropdownMenu.Root>
+            {:else if !access.localOnly}
+                <a href="/settings" class="wf-nav">Settings</a>
+            {/if}
+            {#if !access.localOnly}<button class="wf-nav cursor-pointer" onclick={leave}>Sign out</button>{/if}
+        {/snippet}
+    </SiteHeader>
+{/if}
+
+<dialog bind:this={syncDialog} class="wf-library wf-dialog wf-library-dialog text-sm" aria-labelledby="sync-title"
+    onclose={() => { subject = undefined; syncError = '' }}>
+    {#if selected?.availability === 'tablet'}
+        <img class="mx-auto mb-4 mt-1" width="184" height="78" src={syncPaused} alt="" />
+    {/if}
+    <h3 id="sync-title" class="wrap-anywhere">{subject ? selected?.metadata.visibleName ?? subject.metadata.visibleName : 'Weft Free'}</h3>
+    <div role="status">
+        {#if !subject}
+            <p>Open a file marked <strong>Not syncing</strong> on your tablet, or select it here and choose <strong>Request sync</strong>.</p>
+        {:else if !selected}
+            <p>This item is no longer in your library.</p>
+        {:else if !selected.availability}
+            <p>{canvas ? 'Sync has resumed.' : 'Ready to open.'}</p>
+        {:else if !connected || access.localOnly}
+            <p>Open this {kind} on your tablet while it’s online. To request it here, reconnect to Weft.</p>
+        {:else if selected.availability === 'requested'}
+            <p>Sync will start when your tablet comes online. Keep it awake until this {kind} is ready.</p>
+        {:else if selected.availability === 'returning'}
+            <p>Syncing this {kind}. Keep your tablet awake and connected.</p>
+        {:else}
+            <p>Open this {kind} on your tablet or request it here. Keep your tablet awake and online while it syncs.</p>
+        {/if}
+        {#if policy?.free && !subject}
+            <p class="mt-2 text-(--library-muted)">Weft Free syncs files for 50 days after you last open them. Older files can stop syncing sooner if you reach {allowance}.</p>
+        {:else if policy?.free && selected && !canvas}
+            <p class="mt-2 text-(--library-muted)">Once it’s ready, open it within five minutes to start another 50 days of sync.</p>
+        {/if}
+        {#if limited && connected && !access.localOnly && (!selected || selected.availability)}<p class="mt-3">{limited}</p>{/if}
+    </div>
+    {#if syncError && selected?.availability === 'tablet' && connected && !access.localOnly}
+        <p class="mt-2" role="alert">{syncError}</p>
+    {/if}
+    <div class="wf-dialog-actions items-center">
+        {#if policy?.free && (!selected || selected.availability)}
+            <a class="wf-link mr-auto max-[440px]:mb-1 max-[440px]:w-full" href="/docs/library#free-sync" target="_blank" rel="noopener">How Free sync works</a>
+        {/if}
+        <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
+        {#if !canvas && selected && !selected.availability}
+            <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
+                onclick={() => { syncDialog?.close(); void run(selected!) }}>Open</button>
+        {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
+            <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
+                onclick={() => void run({ request: selected!.document })}>{busy ? 'Requesting…' : 'Request sync'}</button>
+        {/if}
+    </div>
+    {#if policy?.free && (!subject || selected?.availability === 'tablet')}
+        <a class="plus-plan" href="/#pricing" target="_blank" rel="noopener">
+            <span class="flex items-center gap-1 font-semibold">Weft+ <ArrowUpRight size={15} aria-hidden="true" /></span>
+            <span>Sync your whole library with more space and no 50-day limit.</span>
+            <span class="text-xs text-(--library-muted)">Coming soon · US$3.99/month or US$39.99/year</span>
+        </a>
+    {/if}
+</dialog>
+
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
         <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
             <span bind:this={menuTarget} class="wf-header-menu"></span>
             {#if busy && !saving}
-                <button class="wf-path-button" onclick={() => access.lock()}>Lock</button>
                 <span class="text-xs text-gray-7" role="status">Working…</span>
             {:else if preview}
                 <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
@@ -567,7 +771,9 @@
                     {/if}
                 {/if}
             {:else}
-                <button class="wf-path-button" disabled={busy} onclick={() => run('close')}>Close</button>
+                <button class="wf-path-button compact" disabled={busy} onclick={() => run('close')} aria-label="Close">
+                    <X size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Close</span>
+                </button>
                 <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
@@ -580,13 +786,27 @@
                         <option value="remove" disabled={pages.length === 1}>Remove page…</option>
                     {/if}
                 </select>
-                <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
-                {#if !access.localOnly}
-                    <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
+                <button class="wf-path-button compact" disabled={busy} onclick={() => run('history')} aria-label="History">
+                    <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
+                </button>
+                {#if active?.availability}
+                    <button class="wf-path-button compact gap-1" disabled={busy} onclick={() => showSync(active)} aria-label={syncLabel(active)}>
+                        {#if active.availability === 'tablet'}<CloudOff size={18} aria-hidden="true" />
+                        {:else}<Cloud size={18} aria-hidden="true" />{/if}
+                        <span class="max-sm:sr-only">{syncLabel(active)}</span>
+                    </button>
+                {:else if !access.localOnly}
+                    <button class="wf-path-button compact" disabled={busy} onclick={() => run('sync')} aria-label="Sync">
+                        <Cloud size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Sync</span>
+                    </button>
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
                     {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
-                        : access.localOnly && status !== 'Saved in this browser.' ? 'Editing offline.' : status}
+                        : notice || (access.localOnly && status !== 'Saved in this browser.' ? 'Editing offline.'
+                            : active?.availability && status === 'Synced with Weft.' ? '' : status)}
+                    {#if active?.availability && !pendingText && !error && !notice}
+                        <span class="sm:hidden bg-gray-0">{syncLabel(active)}</span>
+                    {/if}
                 </span>
             {/if}
         </header>
@@ -602,7 +822,6 @@
     <section class="wf-library text-sm">
         <div class="wf-library-toolbar">
             <h1 class="wf-library-heading">Recovery key</h1>
-            <button class="wf-nav" onclick={() => access.lock()}>Lock</button>
         </div>
         <LibraryKeys {library} {download} current={access.signedIn}
             reconnect={async file => {
@@ -615,45 +834,6 @@
     </section>
 {:else if !canvas}
     <section class="wf-library text-sm">
-        <dialog bind:this={syncDialog} class="wf-dialog wf-library-dialog" aria-labelledby="sync-title"
-            onclose={() => { subject = undefined; syncError = '' }}>
-            <h3 id="sync-title" class="wrap-anywhere">{subject ? selected?.metadata.visibleName ?? subject.metadata.visibleName : 'Weft Free'}</h3>
-            <div role="status">
-                {#if !subject}
-                    <p>Weft syncs notebooks, PDFs and books for 50 days after you last open them. Older files can stop syncing sooner if you reach {allowance}.</p>
-                    <p class="mt-3">Select a file marked <strong>On tablet</strong> to bring it back. Back up your tablet before resetting it.</p>
-                {:else if !selected}
-                    <p>This item is no longer in your library.</p>
-                {:else if !selected.availability}
-                    <p>Ready to open.</p>
-                {:else if !connected || access.localOnly}
-                    <p>Open this {kind} on your tablet while it’s online. To request it here, reconnect to Weft.</p>
-                {:else if selected.availability === 'requested'}
-                    <p>Waiting for your tablet to come online. You can close this window.</p>
-                {:else if selected.availability === 'returning'}
-                    <p>Syncing this {kind} from your tablet. You can close this window.</p>
-                {:else}
-                    <p>Open this {kind} on your tablet, or request it here. It will sync when your tablet is online.</p>
-                {/if}
-                {#if limited && connected && !access.localOnly && (!selected || selected.availability)}<p class="mt-3">{limited}</p>{/if}
-            </div>
-            {#if syncError && selected?.availability === 'tablet' && connected && !access.localOnly}
-                <p class="mt-2" role="alert">{syncError}</p>
-            {/if}
-            <div class="wf-dialog-actions items-center">
-                {#if policy?.free && (!selected || selected.availability)}
-                    <a class="wf-link mr-auto max-[440px]:mb-1 max-[440px]:w-full" href="/docs/library#free-sync" target="_blank" rel="noopener">How Free sync works</a>
-                {/if}
-                <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
-                {#if selected && !selected.availability}
-                    <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                        onclick={() => { syncDialog?.close(); void run(selected!) }}>Open</button>
-                {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
-                    <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                        onclick={() => void run({ request: selected!.document })}>{busy ? 'Requesting…' : 'Request sync'}</button>
-                {/if}
-            </div>
-        </dialog>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = 'create'; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
@@ -676,22 +856,24 @@
         </dialog>
         <div class="wf-library-toolbar">
             <nav class="wf-library-heading" aria-label="Folder path">
-                {#if path.length}
-                    <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = ''}>My files</button>
-                    {#each path as part, i}
-                        <ChevronRight size={16} aria-hidden="true" />
-                        {#if i < path.length - 1}
+                {#if library}
+                    {#if path.length}
+                        <button class={path.length === 1 ? 'wf-library-tool' : 'wf-library-ancestor'} aria-label="Back to Library"
+                            disabled={busy} onclick={() => folder = ''}>
+                            {#if path.length === 1}<ArrowLeft size={18} aria-hidden="true" />{:else}Library{/if}
+                        </button>
+                        {#each path.slice(0, -1) as part}
+                            <ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />
                             <button class="wf-library-ancestor" disabled={busy} onclick={() => folder = part.id}>{part.name}</button>
-                        {:else}
-                            <h1 class="wf-library-title">{part.name}</h1>
-                        {/if}
-                    {/each}
-                {:else}
-                    <h1>{library ? 'My files' : session ? 'Notebook' : 'Encrypted library'}</h1>
+                        {/each}
+                        {#if path.length > 1}<ChevronRight size={17} strokeWidth={1.6} aria-hidden="true" />{/if}
+                    {:else}
+                        <a href="/" class="wf-library-tool" aria-label="Back to Home" data-tooltip="Back to Home">
+                            <ArrowLeft size={18} aria-hidden="true" />
+                        </a>
+                    {/if}
                 {/if}
-                {#if library && !profile && policy?.free}
-                    <button class="wf-nav ml-2 shrink-0 text-sm font-normal cursor-pointer" disabled={busy} onclick={() => showSync()}>Free sync</button>
-                {/if}
+                <h1 class="wf-library-title">{library ? path.at(-1)?.name ?? 'Library' : session ? 'Notebook' : 'Encrypted library'}</h1>
             </nav>
             {#if library || session || pending}
                 <div class="flex flex-wrap items-center gap-4">
@@ -706,6 +888,26 @@
                                             onchange={e => { importFiles(e.currentTarget.files); e.currentTarget.value = '' }} />
                                     </label>
                                 {/snippet}
+                                {#snippet sort()}
+                                    <DropdownMenu.Root>
+                                        <DropdownMenu.Trigger class="wf-library-tool wf-library-tool--end" id="library-sort-trigger" data-testid="library-sort"
+                                            aria-label="Sort documents" data-tooltip="Sort documents">
+                                            <ArrowDownUp size={16} aria-hidden="true" />
+                                        </DropdownMenu.Trigger>
+                                        <DropdownMenu.Portal>
+                                            <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={6}>
+                                                <DropdownMenu.RadioGroup value={sortMode} onValueChange={changeSort}>
+                                                    {#each Object.entries(sorts) as [mode, label]}
+                                                        <DropdownMenu.RadioItem value={mode}>
+                                                            <span class="wf-library-sort-check" aria-hidden="true">{#if sortMode === mode}<Check size={14} />{/if}</span>
+                                                            {label}
+                                                        </DropdownMenu.RadioItem>
+                                                    {/each}
+                                                </DropdownMenu.RadioGroup>
+                                            </DropdownMenu.Content>
+                                        </DropdownMenu.Portal>
+                                    </DropdownMenu.Root>
+                                {/snippet}
                             </LibraryCreate>
                         {/key}
                     {/if}
@@ -715,11 +917,9 @@
                     {#if profile}
                         <button class="wf-link" onclick={() => download('tablet.json', profile)}>Save tablet profile</button>
                         <button class="wf-nav" onclick={() => profile = ''}>Done</button>
-                    {:else if !pending && !access.localOnly}
-                        <button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>
-                        {#if library}<button class="wf-link" disabled={busy} onclick={() => run('keys')}>Manage keys</button>{/if}
+                    {:else if pending}
+                        <button class="wf-nav" onclick={() => access.lock()}>Cancel</button>
                     {/if}
-                    <button bind:this={lock} class="wf-nav" onclick={() => access.lock()}>Lock</button>
                 </div>
             {/if}
         </div>
@@ -784,58 +984,51 @@
                 {/if}
                 {#if visible.length}
                     <span hidden id="library-pinned">Pinned</span>
-                    <div class="wf-library-grid wf-library-folders library-items">
-                        {#each visible as item (item.document)}
-                            {@const folderItem = item.kind === 'folder'}
-                            <div class="wf-library-folder library-item">
-                                <button class="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left cursor-pointer"
-                                    title={item.metadata.visibleName} aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined} disabled={busy}
-                                    onclick={() => { if (folderItem) folder = item.document; else if (item.availability) void showSync(item); else void run(item) }}>
-                                    {#if folderItem}<FolderClosed size={18} class="shrink-0" aria-hidden="true" />
-                                    {:else if item.kind === 'notebook'}<Notebook size={18} class="shrink-0" aria-hidden="true" />
-                                    {:else}<FileText size={18} class="shrink-0" aria-hidden="true" />{/if}
-                                    <span class="min-w-0">
+                    {#if folders.length}
+                        <div class="wf-library-grid wf-library-folders">
+                            {#each folders as item (item.document)}
+                                <div class="wf-library-folder library-item">
+                                    <button class="flex min-w-0 flex-1 items-center gap-2 self-stretch pl-3 text-left cursor-pointer"
+                                        title={item.metadata.visibleName} aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
+                                        disabled={busy} onclick={() => folder = item.document}>
+                                        <FolderClosed size={18} class="shrink-0" aria-hidden="true" />
                                         <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
-                                        {#if item.availability}
-                                            <span class="block text-xs font-normal text-(--library-muted)">
-                                                {item.availability === 'tablet' ? 'On tablet' : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'}
-                                            </span>
-                                        {/if}
+                                        {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
+                                    </button>
+                                    {@render actions(item)}
+                                </div>
+                            {/each}
+                        </div>
+                    {/if}
+                    <div class="wf-library-grid">
+                        {#each notebooks as item (item.document)}
+                            <div class="wf-library-card" data-pdf={item.kind === 'pdf' ? item.document : undefined}
+                                data-drop-target={fileTarget === item.document}>
+                                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy}
+                                    aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
+                                    onclick={() => item.availability ? showSync(item) : run(item)}>
+                                    <span class="wf-library-cover relative block aspect-[3/4] overflow-hidden">
+                                        <span class="wf-library-cover-placeholder" aria-hidden="true">
+                                            {#if item.availability}<CloudOff size={28} strokeWidth={1.5} />
+                                            {:else if item.kind === 'notebook'}<Notebook size={28} strokeWidth={1.5} />
+                                            {:else}<FileText size={28} strokeWidth={1.5} />{/if}
+                                        </span>
                                     </span>
-                                    {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
+                                    <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
+                                    {#if item.availability}<span class="sr-only">{syncLabel(item)}</span>{/if}
                                 </button>
-                                <DropdownMenu.Root>
-                                    {#if !access.localOnly && !item.availability}
-                                        <DropdownMenu.Trigger class="wf-library-card-menu-button" disabled={busy}
-                                            id={`library-card-actions-${item.document}`} aria-label={`Actions for ${item.metadata.visibleName}`}>
-                                            <ChevronDown size={16} aria-hidden="true" />
-                                        </DropdownMenu.Trigger>
-                                    {/if}
-                                    <DropdownMenu.Portal>
-                                        <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
-                                            {#if item.kind === 'pdf'}
-                                                <DropdownMenu.Item onSelect={() => {
-                                                    background?.stop.abort()
-                                                    editing = { kind: 'revise', item }
-                                                }}>
-                                                    <FileText size={16} /> Revise PDF
-                                                </DropdownMenu.Item>
-                                                <DropdownMenu.Item onSelect={() => void run({ original: item })}>
-                                                    <Download size={16} /> Download original PDF
-                                                </DropdownMenu.Item>
-                                            {/if}
-                                            <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'rename', item } }}>
-                                                <Pencil size={16} /> Rename
-                                            </DropdownMenu.Item>
-                                            <DropdownMenu.Item onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
-                                                <FolderInput size={16} /> Move
-                                            </DropdownMenu.Item>
-                                            <DropdownMenu.Item onSelect={() => void run({ item, patch: { pinned: !item.metadata.pinned } })}>
-                                                {#if item.metadata.pinned}<PinOff size={16} /> Unpin{:else}<Pin size={16} /> Pin{/if}
-                                            </DropdownMenu.Item>
-                                        </DropdownMenu.Content>
-                                    </DropdownMenu.Portal>
-                                </DropdownMenu.Root>
+                                <div class="wf-library-card-detail min-h-8">
+                                    <div class="wf-library-card-meta">
+                                        {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
+                                        {#if item.availability}
+                                            <button class="cursor-pointer hover:underline" disabled={busy} onclick={() => showSync(item)}>{syncLabel(item)}</button>
+                                        {:else}
+                                            <span>{item.kind === 'pdf' ? 'PDF' : item.kind === 'epub' ? 'EPUB' : 'Notebook'}</span>
+                                            {#if caption(item)}<span class="wf-library-card-caption">{caption(item)}</span>{/if}
+                                        {/if}
+                                    </div>
+                                    {@render actions(item)}
+                                </div>
                             </div>
                         {/each}
                     </div>
@@ -852,11 +1045,11 @@
             {/if}
         {/if}
         {#if editing?.kind === 'revise' && library}
-            <PdfRevision {library} {access} original={card(editing.item)} close={() => { list(); dismiss() }} />
+            <PdfRevision {library} {access} file={editing.file} original={card(editing.item)} close={() => { list(); dismiss() }} />
         {:else if editing && editing.kind !== 'revise'}
             {@const item = editing.item}
-            <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} root="My files" {busy} {error}
-                close={dismiss} lock={access.lock} rename={name => run({ item, patch: { name } })} move={parent => run({ item, patch: { parent } })} />
+            <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} {busy} {error}
+                close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ item, patch: { parent } })} />
         {:else if error}
             <p role="alert" class="mt-3 text-red">{error}</p>
         {/if}
@@ -864,11 +1057,21 @@
 {/if}
 
 <style>
+    .plus-plan {
+        display: grid;
+        gap: 4px;
+        margin: 1rem -1rem -1rem;
+        padding: 0.875rem 1rem;
+        color: #30342e;
+        background: #f5f6f3;
+    }
+    .plus-plan:hover { background: var(--library-control); }
+    .plus-plan:focus-visible { outline-offset: -3px; }
+    .compact { display: inline-flex; align-items: center; flex: none; }
     .library-item { gap: 0; padding: 0 4px 0 0; }
     @media (max-width: 479px) {
         .wf-library-ancestor { font-size: 14px; }
         .wf-library-heading:has(.wf-library-ancestor) { row-gap: 4px; }
         .wf-library-title { width: 100%; }
-        .library-items { grid-template-columns: minmax(0, 1fr); }
     }
 </style>

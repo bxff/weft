@@ -21,7 +21,7 @@
 
 <div class="wf-library min-h-screen">
     <div class="mx-auto max-w-[1280px] p-4">
-        <SiteHeader />
+        {#if !access}<SiteHeader />{/if}
         <main>
             {#if access}
                 {#key access.signal}<EncryptedAccess {access} />{/key}

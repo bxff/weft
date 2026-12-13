@@ -92,7 +92,11 @@ try {
         await (await picker).setFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
     }
     const pairing = page.waitForRequest(r => r.url() === origin + '/api/pair/encrypted' && r.method() === 'POST')
-    await button('Add tablet').click()
+    await expect(button('Settings').or(button('Add tablet'))).toBeVisible()
+    if (await button('Settings').isVisible()) {
+        await button('Settings').click()
+        await page.getByRole('menuitem', { name: 'Add tablet' }).click()
+    } else await button('Add tablet').click()
     const session = { authorization: await (await pairing).headerValue('authorization') }
     assert.ok(session.authorization)
     const profile = JSON.parse(await save('Save tablet profile'))

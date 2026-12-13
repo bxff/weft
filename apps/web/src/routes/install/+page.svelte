@@ -65,9 +65,9 @@
             from the same checkout you’ll use for setup.
         </p>
         <p class="my-4">
-            Open <a href="/library" class="wf-link" target="_blank" rel="noopener">My files</a>.
+            Open <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
             Create a library and save your recovery key, or open an existing library with its key.
-            Choose <strong>Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
+            Choose <strong>Settings → Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
             Anyone with this file can read and change your notes.
         </p>
         <p class="my-4">
@@ -207,7 +207,7 @@
 
         <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            Keep the tablet awake and online. Open a notebook in <a href="/library" class="wf-link">My files</a>
+            Keep the tablet awake and online. Open a notebook in <a href="/library" class="wf-link">Library</a>
             and check that you can see the latest page. Run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
             to check whether the tablet can save history offline.
         </p>

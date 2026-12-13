@@ -7,17 +7,17 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 ## Open your first notebook
 
-1. Sign in to [My files](/library) and choose **Create library**.
+1. Sign in to [Library](/library) and choose **Create library**.
 2. Choose **Save recovery key**, then **Choose saved key** and select the downloaded file. Keep the `.weft-key` file somewhere private, separate from your backups. You’ll need it to open your library again.
 3. Choose **New notebook**, [import a file](/docs/library#import-a-file) or [copy notes onto a revised PDF](/docs/library#revise-a-pdf).
 
-Choose **Lock** when you’re done. To return, choose **Open with key** and select your file.
+To reopen your notes, choose **Open with key** and select your file.
 
 ## Connect your tablet
 
 **Back up your Paper Pro first.** [Enabling Developer Mode](https://support.remarkable.com/s/article/Developer-mode) erases the tablet. Check your [USB backup](/install#backup) before you start.
 
-Choose **Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
+Choose **Settings → Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
 
 Leave the tablet awake and online for the first sync. A notebook appears in the browser after its first complete save. Weft skips Trash. [Check a save or restore a page](/docs/editing).
 
@@ -39,7 +39,7 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 ### What if I lose a key or a device?
 
-If your library is still unlocked, choose **Manage keys → Save recovery key**. Weft can’t replace a lost key. For a missing tablet, revoke its access in [Access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key) to protect future edits. This won’t erase files already on the device.
+If your library is still open, choose **Settings → Manage keys → Save recovery key**. Weft can’t replace a lost key. For a missing tablet, revoke its access in [Access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key) to protect future edits. This won’t erase files already on the device.
 
 ### Can I download my notes or delete my account?
 
@@ -51,7 +51,7 @@ Weft leaves the tablet’s editor and sync programs in place. A firmware change 
 
 ### What happens after 50 days?
 
-If you see **Free sync** in [My files](/library), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in the list. Open it on your connected tablet or choose **Request sync** in Weft. [What stays available](/docs/library#free-sync).
+If you see **Settings → Storage & sync** in [Library](/library), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in the list. Open it on your connected tablet or choose **Request sync** in Weft. [What stays available](/docs/library#free-sync).
 
 [reMarkable Cloud has its own 50-day rule without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 

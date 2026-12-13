@@ -31,10 +31,12 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await expect(button('Add tablet')).toHaveCount(0)
         await chooseSavedKey(page, key)
         await page.route('**/api/pair/encrypted', route => route.fulfill({ json: {} }), { times: 1 })
-        await button('Add tablet').click()
+        await button('Settings').click()
+        await page.getByRole('menuitem', { name: 'Add tablet' }).click()
         await expect(page.getByRole('alert')).toContainText('Couldn’t create the tablet profile.')
         await expect(button('Save tablet profile')).toHaveCount(0)
-        await button('Add tablet').click()
+        await button('Settings').click()
+        await page.getByRole('menuitem', { name: 'Add tablet' }).click()
         await expect(button('Save tablet profile')).toBeVisible()
         await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/install')
         async function downloadProfile() {
@@ -47,7 +49,8 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         let issued = 0
         page.on('request', request => { if (request.url().endsWith('/api/pair/encrypted')) issued++ })
         const reconnect = async (profile: unknown) => {
-            await button('Manage keys').click()
+            await button('Settings').click()
+            await page.getByRole('menuitem', { name: 'Manage keys' }).click()
             await page.getByLabel('Reconnect tablet').setInputFiles({
                 name: 'tablet.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(profile)),
             })

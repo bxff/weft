@@ -93,7 +93,7 @@
                             <h3>Weft+</h3>
                             <p class="price">US$3.99 <span>/ month</span></p>
                             <p class="plan-note">or US$39.99 per year</p>
-                            <p>Planned for larger libraries.</p>
+                            <p>Keep your whole library in sync with more storage and no 50-day limit.</p>
                         </article>
                         <article class="plan organizations">
                             <h3>Organizations</h3>

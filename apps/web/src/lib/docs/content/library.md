@@ -5,11 +5,13 @@ description: Organize notebooks, import pages and move notes onto a revised PDF.
 
 ## Free sync
 
-If your account uses the 50-day window, choose **Free sync** in [My files](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
+If your account uses the 50-day window, choose **Settings → Storage & sync** in [Library](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
 
-**On tablet** means you need your tablet to open the file in Weft. Its pages, attachments and history are unavailable in the browser. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. You can close the window while you wait. The file returns to the same place.
+**Not syncing** means the file is on your tablet. Weft still lists its name and folder, but your browser can’t fetch its pages, attachments or history. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. If your tablet is offline, the request waits. Keep the tablet awake and online until the file returns to the same place.
 
-Opening the synced file starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. If nothing can make room, new uploads wait.
+Once the file returns, you have at least five minutes to open it. Opening it starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. If nothing can make room, new uploads wait.
+
+We’re planning [Weft+](/docs#is-weft-free-what-s-weft) for larger libraries. It will keep your whole library in sync within a higher storage limit, even if you haven’t opened a file in months.
 
 **Before resetting your tablet**, [back up your notes](/docs/editing#download-your-notes). A file or edit that never synced may exist only on the tablet. [reMarkable Cloud](/docs/paired-sync) has its own sync status.
 
@@ -19,7 +21,7 @@ Open your library with your recovery key in the same browser. Weft keeps recent 
 
 ## Move items
 
-Open the menu beside a notebook or folder in [My files](/library). Choose **Move**, open the destination and select **Move here**. A folder moves with its contents. The same menu lets you rename, pin or unpin an item.
+Open the menu beside a notebook or folder in [Library](/library). Choose **Move**, open the destination and select **Move here**. A folder moves with its contents. The same menu lets you rename, pin or unpin an item.
 
 A move can sync alongside a rename. If two devices move the same item to different folders, the first move the library accepts stays visible. Check the destination before trying again.
 
@@ -30,7 +32,7 @@ Open the destination folder and choose **Import PDF or .rm** while online.
 - **PDF** — up to 128 MiB and 650 pages, without a password.
 - **Native page** — one standalone reMarkable v6 `.rm` file up to 32 MiB, with no linked images.
 
-If an import pauses, keep the tab unlocked, reconnect and choose **Retry import**.
+If an import pauses, keep the tab open, reconnect and choose **Retry import**.
 
 ## Download the original PDF
 
@@ -42,7 +44,7 @@ If the PDF background is missing, open the document on your tablet and let it sy
 
 Use **Revise PDF** when a new draft changes the page order or adds pages. Weft keeps the original and its history.
 
-1. Finish syncing your notes. Open the original PDF’s menu in **My files** and choose **Revise PDF**.
+1. Finish syncing your notes. Open the original PDF’s menu in **Library** and choose **Revise PDF**.
 2. Choose the new file. For each page with notes, check the suggested match or choose a destination. Choose **Skip** to leave those notes on the original.
 3. Choose **Save new PDF**. Your handwriting, text and images stay at the same positions on the pages you picked.
 

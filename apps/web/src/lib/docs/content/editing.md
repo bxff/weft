@@ -7,7 +7,7 @@ Open a notebook to draw, type or edit layers. Drop or paste a PNG or JPEG up to 
 
 ## Did my edit sync?
 
-- **Saved in this browser** means your edit is on this device. You can keep working offline. Reconnect with the library unlocked and choose **Sync** before clearing browser data.
+- **Saved in this browser** means your edit is on this device. You can keep working offline. Reconnect with the library open and choose **Sync** before clearing browser data.
 - **Synced with Weft** means the browser has synced with the relay. Open the page on the tablet to check that it arrived there.
 - If a local save fails, keep the tab open and retry before leaving.
 
@@ -31,7 +31,7 @@ Select a version to preview it. Choose **Back** to return or **Restore** to brin
 
 Back up your tablet over [USB](/install#backup). This saves its native files. To include editable browser shapes and Weft history, also export your library.
 
-Sync your devices. Check for [files marked On tablet](/docs/library#free-sync) and bring them back if you can. In **My files**, choose **Manage keys → Save recovery key** for each library. Weft checks each notebook in turn and writes the IDs of the latest saves to the key file. Keep it for this export. A newer key can require edits that the export doesn’t contain.
+Sync your devices. Check for [files marked Not syncing](/docs/library#free-sync) and bring them back if you can. In **Library**, choose **Settings → Manage keys → Save recovery key** for each library. Weft checks each notebook in turn and writes the IDs of the latest saves to the key file. Keep it for this export. A newer key can require edits that the export doesn’t contain.
 
 In [Access](/settings/keys), choose **Export** if available. The archive contains the encrypted revisions that reached Weft, including archived copies. It can’t include files or edits that never synced. If `complete.json` is missing, download it again.
 

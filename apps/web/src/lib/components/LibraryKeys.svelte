@@ -43,7 +43,7 @@
         try {
             change = await library.prepareRotation()
         } catch (cause) {
-            error = (cause as { status?: number })?.status === 423 ? 'Sync the items marked On tablet before changing your key.'
+            error = (cause as { status?: number })?.status === 423 ? 'Sync the items marked Not syncing before changing your key.'
                 : 'Couldn’t prepare a new key. Sync your changes and try again.'
         } finally { busy = false }
     }

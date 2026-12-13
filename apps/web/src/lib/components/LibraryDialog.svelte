@@ -37,13 +37,12 @@
     import { onMount, tick } from 'svelte'
     import { ChevronRight, FolderClosed } from '@lucide/svelte'
 
-    let { action, docs, busy, error, close, lock, rename, move, root = 'Library' }: {
+    let { action, docs, busy, error, close, rename, move, root = 'Library' }: {
         action: CardAction
         docs: Card[]
         busy: boolean
         error: string
         close: () => void
-        lock?: () => void
         rename: (name: string) => void
         move: (parent: string) => void
         root?: string
@@ -87,7 +86,6 @@
 </script>
 
 {#snippet cancel()}
-    {#if busy && lock}<button type="button" class="wf-dialog-button" onclick={lock}>Lock</button>{/if}
     <button type="button" class="wf-dialog-button" onclick={close} disabled={busy}>Cancel</button>
 {/snippet}
 

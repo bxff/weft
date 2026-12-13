@@ -55,7 +55,7 @@ Weft and its sign-in provider use browser storage to keep you signed in and supp
 
 ## How long information stays
 
-Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts. On Free sync, a previously synced item marked **On tablet** can still have an encrypted copy in the recovery archive. It remains part of your account export.
+Disconnecting a tablet leaves the encrypted library on the relay. The beta does not automatically delete inactive accounts. On Free sync, a previously synced item marked **Not syncing** can still have an encrypted copy in the recovery archive. It remains part of your account export.
 
 When you import a large file, the relay holds encrypted pieces until it receives the complete upload. Unfinished uploads expire after 15 minutes of inactivity.
 

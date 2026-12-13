@@ -18,7 +18,7 @@ export async function createLibrary(page: Page) {
     await button(page, 'Save recovery key').click()
     const key = await readFile(await (await saved).path())
     await chooseSavedKey(page, key)
-    await expect(button(page, 'Add tablet')).toBeVisible()
+    await expect(button(page, 'Sort documents')).toBeVisible()
     return key
 }
 
@@ -31,7 +31,7 @@ export async function chooseSavedKey(page: Page, key: Buffer) {
 export async function unlock(page: Page, key: Buffer) {
     await expect(button(page, 'Open with key')).toBeVisible()
     await page.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
-    await expect(button(page, 'Add tablet')).toBeVisible()
+    await expect(button(page, 'Sort documents')).toBeVisible()
 }
 
 export async function createItem(page: Page, name: string, kind: 'notebook' | 'folder' = 'notebook') {

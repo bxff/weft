@@ -113,10 +113,11 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 // Closing the new library before confirmation must leave a usable copy.
                 await expect(button('Choose saved key')).toBeVisible()
                 await expect(button('Add tablet')).toHaveCount(0)
-                await button('Lock').click()
+                await button('Cancel').click()
                 await expect(button('Open with key')).toBeVisible()
                 await page.locator('input[type=file]').setInputFiles(await (await recovery).path())
-                await button('Add tablet').click()
+                await button('Settings').click()
+                await page.getByRole('menuitem', { name: 'Add tablet' }).click()
                 await expect(page.getByRole('dialog')).toBeVisible()
                 expect(calls).toBe(0)
                 await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()

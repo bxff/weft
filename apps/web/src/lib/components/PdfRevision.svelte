@@ -4,8 +4,8 @@
     import type { Access } from '../keys'
     import { inspectPdf, paintPage } from '../pdf-render'
 
-    let { library, access, original, close }: {
-        library: Library; access: Access; original: { id: string; name: string; parent: string }; close: () => void
+    let { library, access, original, file, close }: {
+        library: Library; access: Access; file?: File | undefined; original: { id: string; name: string; parent: string }; close: () => void
     } = $props()
     type Pdf = NonNullable<Awaited<ReturnType<typeof inspectPdf>>>
     const stop = new AbortController()
@@ -27,6 +27,7 @@
         access.signal.addEventListener('abort', () => stop.abort(), { signal })
         const mounted = dialog
         mounted.showModal()
+        if (file) void choose(file)
         return () => { stop.abort(); mounted.close() }
     })
 
@@ -151,7 +152,6 @@
     {/if}
     {#if error}<p class="mt-2 text-red" role="alert">{error}</p>{/if}
     <div class="wf-dialog-actions">
-        <button class="wf-dialog-button" onclick={access.lock}>Lock</button>
         <button class="wf-dialog-button" disabled={saving} onclick={close}>Cancel</button>
         {#if review}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={saving || duplicate || !!missing || !name.trim()} onclick={save}>

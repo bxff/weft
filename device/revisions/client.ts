@@ -588,6 +588,21 @@ export class Library {
         return { directory: { library, key, from: directory.from as string }, sync: tabletConnection(relay, sync.token, sync.replica) }
     }
 
+    // The browsing cache is local. Sorting must never count as opening a file.
+    async browserDates(mode: 'lastOpened' | 'lastModified') {
+        const { key, entries, store } = this.#current
+        const times = new Map<string, number>()
+        if (store instanceof IdbStorage) {
+            const books = entries.filter(entry => entry.book)
+            const suffix = mode === 'lastOpened' ? '/view' : '/cache/modified'
+            await store.readBatch(books.map(entry => key.relay + '/api/encrypted/' + entry.book!.library + suffix), (bytes, index) => {
+                const time = bytes && Number(new TextDecoder().decode(bytes))
+                if (time && Number.isFinite(time)) times.set(books[index]!.document, time)
+            })
+        }
+        return times
+    }
+
     list(visibleOnly = false) {
         const items = this.#current.entries.map(({ document, metadata, book, indexed }) => ({
             document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
@@ -757,7 +772,7 @@ export class Library {
 
     // The marker commits with the local edit. Another tab can finish the upload
     // even after the editor closes, without opening every notebook on the relay.
-    async resumeEdits(signal: AbortSignal, active?: { document: string, book: Notebook }) {
+    async resumeEdits(signal: AbortSignal, active?: { document: string, book: Notebook }, refreshed = false) {
         const { store, key } = this.#current
         const prefix = 'outbox/' + key.relay + '/api/encrypted/'
         const pending = new Set(await store.keys(prefix))
@@ -765,7 +780,7 @@ export class Library {
         const viewed = new Set(this.#availability?.free ? await store.keys(visits) : [])
         if (!pending.size && !viewed.size) return 0
         // A second tab may have created the document since the editor opened.
-        if (active) await this.refresh(signal)
+        if (active && !refreshed) await this.refresh(signal)
         let waiting = 0
         for (const { document, book } of this.#current.entries) {
             if (!book) continue
@@ -1575,12 +1590,12 @@ export class Notebook {
         }), true)
     }
 
-    async syncEditor(live = this.library) {
-        const held = await this.exchangeEditor(live)
+    async syncEditor(live = this.library, signal?: AbortSignal) {
+        const held = await this.exchangeEditor(live, signal)
         const target = this.editorUpdate()
         if (target) {
             await this.adoptEditor(this.editorTip(), target)
-            await this.flushDraft(this.editorId)
+            await this.flushDraft(this.editorId, signal)
         }
         return held
     }
@@ -1633,7 +1648,10 @@ export class Notebook {
         const id = Vault.id(sealed)
         const tip = join ? parent : this.tips.get(writer)
         const pointer = join || writer === this.editorId ? 'editor' : 'draft/' + writer
-        await this.persist(pointer, tip ? encode(tip) : null, encode(id), [this.prefix + id, sealed])
+        const writes: [string, Uint8Array][] = [[this.prefix + id, sealed]]
+        if (pointer === 'editor' && action !== Action.Adopt && this.store instanceof IdbStorage)
+            writes.push([this.prefix + 'cache/modified', encode(Date.now())])
+        await this.persist(pointer, tip ? encode(tip) : null, encode(id), writes)
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
         if (join) this.editorId = writer
@@ -1642,10 +1660,9 @@ export class Notebook {
         return id
     }
 
-    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, packet?: [string, Uint8Array]) {
+    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, writes: [string, Uint8Array][] = []) {
         const cursor = this.cursor
         if (!cursor) throw Error('Missing draft base')
-        const writes = packet ? [packet] : []
         if (pointer === 'editor') writes.push(['outbox/' + this.url, value])
         return keyLock(this.store, false, async () => {
             const outcome = await this.store.commitSave?.({
