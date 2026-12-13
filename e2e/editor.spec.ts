@@ -236,11 +236,12 @@ test('a list and an image survive reopening on another device', async ({ page, b
 })
 
 test('a notebook held while editing sends its pending changes when the tablet returns it', async ({ page }) => {
-    let book = '', held = '', requested = 0, uploaded = false, renewed = false
+    let book = '', held = '', requested = 0, uploaded = false, renewed = false, opened = false
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request(), url = new URL(req.url())
         if (url.searchParams.has('window')) {
             const { scopes, request, open } = req.postDataJSON()
+            if (open) opened = true
             if (open && uploaded) renewed = true
             book = scopes[0] ?? book
             if (request) held = 'requested'
@@ -260,7 +261,10 @@ test('a notebook held while editing sends its pending changes when the tablet re
     await createLibrary(page)
     await createItem(page, 'Journal')
     await openNotebook(page, 'Journal')
-    await expect.poll(() => book).toBeTruthy()
+    // A freeze before the first open is acknowledged triggers an immediate
+    // return request for that visit. Here we want the later edit to trigger it.
+    await expect.poll(() => opened).toBe(true)
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
     held = 'tablet'
     await poll()
     await expect(button(page, 'Not syncing')).toBeVisible()
