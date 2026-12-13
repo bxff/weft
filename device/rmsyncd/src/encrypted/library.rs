@@ -239,10 +239,16 @@ impl Directory {
         let changed = self
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
-        let additions = tokio::task::block_in_place(|| self.scan(&entries, sync, state, registry))?;
+        let mut additions = Vec::new();
+        tokio::task::block_in_place(|| {
+            self.scan(&entries, sync, state, registry, None, &mut additions)
+        })?;
         #[cfg(target_os = "linux")]
         if let Some((peer, stock)) = self.paired.clone() {
-            if let Err(e) = self.project(&entries, registry, &peer, &stock).await {
+            if let Err(e) = self
+                .project(&entries, registry, &peer, &stock, sync, &mut additions)
+                .await
+            {
                 if e.kind() != io::ErrorKind::WouldBlock {
                     eprintln!("Encrypted paired sync pending: {e}");
                 }
@@ -418,13 +424,15 @@ impl Directory {
                     self.persist_enrollment()?;
                 }
             } else {
-                if local.key != book.key
-                    && (!extends_key(&book.key, &local.key) || local.log.is_some())
-                    || local.target.is_some()
-                {
+                let rotated = local.key != book.key;
+                if rotated && !extends_key(&book.key, &local.key) || local.target.is_some() {
                     return Err(invalid());
                 }
-                if let Some(log) = &local.log {
+                if local.stock || rotated {
+                    // Reopen once for the registered key. A lost directory
+                    // reply can coincide with another client's key change.
+                    local.stop().await;
+                } else if let Some(log) = &local.log {
                     return Ok(Some(OpenBook::new(book, log)));
                 }
             }
@@ -450,7 +458,7 @@ impl Directory {
                 if book.key.contains('.') {
                     self.home.sync_all()?;
                 }
-                enrollment.finish(journal, relay, Some(book.kind.clone()))
+                enrollment.finish(journal, relay, Some(book.kind.clone()), None)
             })?;
             if transfer {
                 let pending = self.pending.get_mut(doc).ok_or_else(invalid)?;
@@ -486,6 +494,15 @@ impl Directory {
         Ok(None)
     }
 
+    fn validate_folder(root: &Path, doc: &str) -> io::Result<()> {
+        for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
+            if !restore::absent(&root.join(format!("{doc}{suffix}")))? {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     fn folder(
         entry: &Entry,
         parent: &str,
@@ -499,12 +516,7 @@ impl Directory {
             if !current() {
                 return Err(invalid());
             }
-            for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
-                if !restore::absent(&store.xochitl_dir.join(format!("{doc}{suffix}")))? {
-                    return Err(invalid());
-                }
-            }
-            Ok(())
+            Self::validate_folder(&store.xochitl_dir, doc)
         };
         if restore::absent(&path)? {
             store.publish_document_metadata(

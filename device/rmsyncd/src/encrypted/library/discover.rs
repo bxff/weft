@@ -8,6 +8,10 @@ pub(super) struct Pending {
     pub library: String,
     pub key: String,
     pub kind: String,
+    #[serde(default)]
+    pub stock: bool,
+    #[serde(skip)]
+    stock_files: Files,
     #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
     #[serde(skip)]
@@ -40,7 +44,8 @@ fn parent(meta: &serde_json::Value) -> Option<&str> {
 }
 
 impl Pending {
-    fn new(root: &Path, doc: &str) -> io::Result<Self> {
+    fn new(store: &Store, doc: &str) -> io::Result<Self> {
+        let root = &store.xochitl_dir;
         let files = inventory(root, doc)?;
         let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
         weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
@@ -51,6 +56,8 @@ impl Pending {
             library: hex::encode(&random()?[..16]),
             key: hex::encode(random()?),
             kind: kind.into(),
+            stock: store.stock_owns_index,
+            stock_files: Files::new(),
             log: None,
             task: None,
             target: None,
@@ -60,6 +67,15 @@ impl Pending {
         })
     }
 
+    pub(super) async fn stop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        self.log = None;
+        self.stock_files.clear();
+    }
+
     pub(super) async fn handoff(
         &mut self,
         child: &mut Notebook,
@@ -67,14 +83,14 @@ impl Pending {
         replica: &str,
         indexed: Option<&str>,
     ) -> io::Result<()> {
-        let relay = child.relay.as_ref().ok_or_else(invalid)?;
+        let writer = relay::Relay::book_writer(replica, &key.library, self.stock);
         if let Some(tip) = &self.joined {
             if !child
                 .journal
                 .lock()
                 .unwrap()
                 .history()
-                .on_branch(&relay.writer, tip)
+                .on_branch(&writer, tip)
             {
                 return Err(io::Error::other("Incomplete transferred notebook"));
             }
@@ -96,7 +112,7 @@ impl Pending {
             }));
             return Err(io::Error::other("Fetching registered notebook"));
         }
-        let old = relay::Relay::book_writer(replica, &self.library, false);
+        let old = relay::Relay::book_writer(replica, &self.library, self.stock);
         let (count, tip) = tokio::task::block_in_place(|| {
             let prior = source.lock().unwrap();
             let mut target = child.journal.lock().unwrap();
@@ -107,23 +123,58 @@ impl Pending {
                 return Err(invalid());
             }
             verify_member(&target, &key.revision, &child.document, Some(&key.kind))?;
-            target.enroll_from(&relay.writer, &key.revision, &prior, &old)?;
+            target.enroll_from(&writer, &key.revision, &prior, &old)?;
             let task = self.task.as_ref().ok_or_else(invalid)?;
             task.abort();
             let count = prior.ids().len();
-            Ok::<_, io::Error>((
-                count,
-                target.history().head(&relay.writer).ok_or_else(invalid)?,
-            ))
+            Ok::<_, io::Error>((count, target.history().head(&writer).ok_or_else(invalid)?))
         })?;
         // A capture already executing on the blocking pool can finish after
         // cancellation. Let the next pass include that save before switching.
-        let task = self.task.take().unwrap();
-        let _ = task.await;
-        if self.log.take().unwrap().lock().unwrap().ids().len() != count {
+        let log = source.clone();
+        self.stop().await;
+        if log.lock().unwrap().ids().len() != count {
             return Err(io::Error::other("Notebook changed during registration"));
         }
         self.joined = Some(tip);
+        Ok(())
+    }
+
+    fn capture_stock(
+        &mut self,
+        doc: &str,
+        writer: &str,
+        state: &AppState,
+        registry: &Registry,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<()> {
+        let (_, signal) = registry
+            .lock()
+            .unwrap()
+            .get(doc)
+            .filter(|(scope, _)| *scope == self.library)
+            .cloned()
+            .ok_or_else(invalid)?;
+        let mut book = Notebook {
+            document: doc.into(),
+            library: self.library.clone(),
+            kind: Some(self.kind.clone()),
+            journal: self.log.clone().ok_or_else(invalid)?,
+            relay: None,
+            stamps: std::mem::take(&mut self.stock_files),
+            indexed: None,
+        };
+        let copy = Local {
+            state,
+            writer: Some(writer),
+            stock: Some(current),
+            wake: &signal.wake,
+            deliver: false,
+        };
+        if book.capture(copy, None)? {
+            signal.wake.notify_one();
+        }
+        self.stock_files = book.stamps;
         Ok(())
     }
 
@@ -189,14 +240,19 @@ impl Directory {
             return Ok(None);
         }
         match meta["type"].as_str() {
-            Some("CollectionType") => Ok(Some(Entry {
-                document: doc,
-                metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
-                book: None,
-                indexed: None,
-            })),
+            Some("CollectionType") => {
+                if store.stock_owns_index {
+                    Self::validate_folder(&store.xochitl_dir, &doc)?;
+                }
+                Ok(Some(Entry {
+                    document: doc,
+                    metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
+                    book: None,
+                    indexed: None,
+                }))
+            }
             Some("DocumentType") => {
-                let pending = Pending::new(&store.xochitl_dir, &doc)?;
+                let pending = Pending::new(store, &doc)?;
                 self.pending.insert(doc, pending);
                 self.dirty = true;
                 Ok(None)
@@ -211,7 +267,13 @@ impl Directory {
         sync: &relay::Connection,
         state: &AppState,
         registry: &Registry,
-    ) -> io::Result<Vec<Entry>> {
+        stock: Option<&(dyn Fn(&str) -> bool + Sync)>,
+        ready: &mut Vec<Entry>,
+    ) -> io::Result<()> {
+        if state.store.stock_owns_index != stock.is_some() {
+            return Err(invalid());
+        }
+        let mut additions = Vec::new();
         let registered = entries
             .iter()
             .map(|e| e.document.to_ascii_lowercase())
@@ -241,7 +303,11 @@ impl Directory {
         }
         let mut seen = registered.clone();
         seen.extend(self.pending.keys().map(|doc| doc.to_ascii_lowercase()));
-        let mut additions = Vec::new();
+        seen.extend(
+            ready
+                .iter()
+                .map(|entry| entry.document.to_ascii_lowercase()),
+        );
         for file in fs::read_dir(&state.store.xochitl_dir)? {
             let name = file?.file_name();
             let Some(doc) = name
@@ -251,7 +317,7 @@ impl Directory {
             else {
                 continue;
             };
-            if !seen.insert(doc.to_ascii_lowercase()) {
+            if !seen.insert(doc.to_ascii_lowercase()) || stock.is_some_and(|f| !f(doc)) {
                 continue;
             }
             // Xochitl can publish metadata before a book's backing files.
@@ -268,7 +334,9 @@ impl Directory {
         for (doc, pending) in &mut self.pending {
             // A registered book may still be changing keys. Never start
             // a second writer with the credentials from its first upload.
-            if pending.joined.is_some()
+            if pending.stock != stock.is_some()
+                || pending.joined.is_some()
+                || stock.is_some_and(|f| !f(doc))
                 || entries.iter().any(|e| {
                     e.document == *doc
                         && e.book.as_ref().is_some_and(|b| {
@@ -280,6 +348,8 @@ impl Directory {
             {
                 continue;
             }
+            let writer = stock
+                .map(|_| relay::Relay::book_writer(&self.relay.writer, &pending.library, true));
             if pending.log.is_none() {
                 let enrollment = Enrollment {
                     document: doc.clone(),
@@ -292,12 +362,21 @@ impl Directory {
                     Home::Library(&self.home),
                     Some(sync),
                     Some(pending.kind.clone()),
+                    writer.as_deref(),
                 ) {
                     Ok(book) => {
                         pending.log = Some(book.journal.clone());
                         pending.task = Some(start(book, state, registry));
                     }
                     Err(e) => eprintln!("Encrypted capture pending: {e}"),
+                }
+            }
+            if let (Some(writer), Some(active)) = (writer, stock) {
+                if let Err(e) =
+                    pending.capture_stock(doc, &writer, state, registry, &|| active(doc))
+                {
+                    eprintln!("Encrypted paired registration pending: {e}");
+                    continue;
                 }
             }
             // Follow a competing registration only after a verified handoff.
@@ -311,7 +390,7 @@ impl Directory {
             }
         }
         if additions.is_empty() {
-            return Ok(additions);
+            return Ok(());
         }
         additions.retain(|entry| {
             let Ok(meta) = serde_json::from_str(&entry.metadata) else {
@@ -345,6 +424,7 @@ impl Directory {
         let mut folders = BTreeMap::new();
         for e in entries
             .iter()
+            .chain(&*ready)
             .chain(&additions)
             .filter(|e| e.book.is_none())
         {
@@ -371,6 +451,11 @@ impl Directory {
             }
             false
         });
-        Ok(additions)
+        ready.extend(
+            additions
+                .into_iter()
+                .filter(|e| stock.is_none_or(|f| f(&e.document))),
+        );
+        Ok(())
     }
 }

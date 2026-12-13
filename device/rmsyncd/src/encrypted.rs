@@ -267,7 +267,7 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
     check_books(&encrypted, sync.as_ref())?;
     let books = encrypted
         .into_iter()
-        .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None))
+        .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None))
         .collect::<io::Result<_>>()?;
     Ok(EnrollmentSet {
         directory: None,
@@ -322,9 +322,10 @@ impl Enrollment {
         home: Home<'_>,
         sync: Option<&relay::Connection>,
         kind: Option<String>,
+        stock: Option<&str>,
     ) -> io::Result<Notebook> {
         let (journal, relay) = self.journal(root, home, sync)?;
-        self.finish(journal, relay, kind)
+        self.finish(journal, relay, kind, stock)
     }
 
     fn journal(
@@ -354,6 +355,7 @@ impl Enrollment {
         mut journal: Journal,
         mut relay: Option<relay::Relay>,
         kind: Option<String>,
+        stock: Option<&str>,
     ) -> io::Result<Notebook> {
         let Self {
             document, library, ..
@@ -397,11 +399,13 @@ impl Enrollment {
         } else {
             // The originating tablet forked before importing any other writers.
             if let Some((branch, _)) = routes().find(|(b, _)| *b != library) {
-                if relay.as_ref().map(|r| r.writer.as_str()) != Some(branch) {
+                if stock.or_else(|| relay.as_ref().map(|r| r.writer.as_str())) != Some(branch) {
                     return Err(invalid());
                 }
             }
-            if let Some(r) = &relay {
+            if let Some(id) = stock {
+                journal.fork_mirror(id, None)?;
+            } else if let Some(r) = &relay {
                 journal.fork_writer(&r.writer, None)?;
             }
         }
@@ -730,6 +734,10 @@ fn start(
         book.document.clone(),
         (book.library.clone(), signal.clone()),
     );
+    if state.store.stock_owns_index {
+        // Only the stopped stock generation can access its physical files.
+        return tokio::spawn(relay::run(book.relay.unwrap(), book.journal, signal));
+    }
     let state = state.clone();
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
     tokio::spawn(async move {

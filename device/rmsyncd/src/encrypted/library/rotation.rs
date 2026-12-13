@@ -81,6 +81,7 @@ impl Directory {
             .get_mut(&entry.document)
             .filter(|p| p.joined.is_some())
         {
+            let writer = relay::Relay::book_writer(&self.relay.writer, &book.library, local.stock);
             let pin = local
                 .joined
                 .iter()

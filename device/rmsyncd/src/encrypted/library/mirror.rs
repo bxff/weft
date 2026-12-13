@@ -11,16 +11,20 @@ impl Directory {
         registry: &Registry,
         peer: &crate::paired::Peer,
         stock: &AppState,
+        sync: &relay::Connection,
+        additions: &mut Vec<Entry>,
     ) -> io::Result<()> {
         let mut guard = peer.project().await?;
         guard.begin_capture();
+        let current = || guard.admission.current();
         let changed = self
             .mirror(
                 entries,
                 registry,
                 stock,
-                &|| guard.admission.current(),
+                &current,
                 guard.has_baseline(),
+                (sync, additions),
             )
             .await?;
         guard.captured();
@@ -37,12 +41,19 @@ impl Directory {
         state: &AppState,
         current: &(dyn Fn() -> bool + Sync),
         baseline: bool,
+        (sync, additions): (&relay::Connection, &mut Vec<Entry>),
     ) -> io::Result<bool> {
         if !current() || !state.store.stock_owns_index || state.dbus.is_some() {
             return Err(invalid());
         }
         let root = &state.store.xochitl_dir;
-        let mut local = documents(root)?;
+        let mut local = tokio::task::block_in_place(|| {
+            let files = documents(root)?;
+            let allowed =
+                |doc: &str| current() && files.get(doc).is_some_and(|f| f.metadata && !f.blocked);
+            self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
+            Ok::<_, io::Error>(files)
+        })?;
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut result = Ok(());
@@ -207,37 +218,27 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     }];
     let reg = Registry::default();
     let file = live.path().join(format!("{doc}.metadata"));
-    assert!(
-        !directory
-            .mirror(&entries, &reg, &stock, &|| true, false)
-            .await?
-    );
-    assert!(directory
-        .mirror(&entries, &reg, &stock, &|| false, true)
-        .await
-        .is_err());
-    let other = live.path().join(format!("{doc}.thumbnails"));
-    fs::create_dir(other)?;
-    assert!(directory
-        .mirror(&entries, &reg, &stock, &|| true, false)
-        .await
-        .is_err());
-    assert!(!file.exists());
-    assert!(
+    let mut pass = async |signed_in: bool, baseline: bool| {
         directory
-            .mirror(&entries, &reg, &stock, &|| true, true)
-            .await?
-    );
+            .mirror(
+                &entries,
+                &reg,
+                &stock,
+                &|| signed_in,
+                baseline,
+                (&sync, &mut vec![]),
+            )
+            .await
+    };
+    assert!(!pass(true, false).await?);
+    assert!(pass(false, true).await.is_err());
+    fs::create_dir(live.path().join(format!("{doc}.thumbnails")))?;
+    assert!(pass(true, false).await.is_err());
+    assert!(!file.exists());
+    assert!(pass(true, true).await?);
     assert_eq!(fs::read(file)?, entries[0].metadata.as_bytes());
-    assert!(
-        !directory
-            .mirror(&entries, &reg, &stock, &|| true, true)
-            .await?
-    );
+    assert!(!pass(true, true).await?);
     fs::write(live.path().join(format!("{doc}.content")), b"page")?;
-    assert!(directory
-        .mirror(&entries, &reg, &stock, &|| true, true)
-        .await
-        .is_err());
+    assert!(pass(true, true).await.is_err());
     Ok(())
 }
