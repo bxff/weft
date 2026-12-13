@@ -6,7 +6,7 @@ mod relay;
 mod restore;
 use crate::native_capture::{
     migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
-    MAX_PAGE_BYTES,
+    MAX_ASSET_BYTES, MAX_PAGE_BYTES,
 };
 use crate::store::{sync_directory, valid_asset_filename, FileStamp};
 use serde::Deserialize;
@@ -555,7 +555,10 @@ fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::
 
 fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
-    if !meta.is_file() {
+    // A standalone capture must also fit a fresh tablet's asset limit.
+    if !meta.is_file()
+        || meta.len() > MAX_ASSET_BYTES && key.rsplit('/').next().is_some_and(valid_asset_filename)
+    {
         return Err(invalid());
     }
     files.insert(
@@ -1018,6 +1021,21 @@ mod tests {
             firmware: String::new(),
             model: String::new(),
         }
+    }
+
+    #[test]
+    fn standalone_inventory_observes_the_restore_asset_limit() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let page = "00000000-1111-2222-3333-444444444444";
+        let dir = root.path().join("doc").join(page);
+        fs::create_dir_all(&dir)?;
+        let photo = File::create(dir.join(format!("{page}.png")))?;
+        photo.set_len(MAX_ASSET_BYTES)?;
+        let scan = || scan_pages(Files::new(), root.path(), "doc");
+        assert_eq!(scan()?.len(), 1);
+        photo.set_len(MAX_ASSET_BYTES + 1)?;
+        assert!(scan().is_err());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
