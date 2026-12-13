@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
@@ -16,6 +17,8 @@ export interface Reader extends PageReader {
     getDocuments(user: string): string
     isAccountFenced(user: string): boolean
     getSyncExclusions(user: string): string[]
+    catalogueExclusions(docs: Entry[], roots: Set<string>): Set<string>
+    webOpens(user: string): { doc: string; page: string; at: number }[]
     retentionStates(user: string): Record<string, string>
     residentSources(user: string): string[]
     availableSources(user: string): string[]
@@ -53,7 +56,7 @@ function check(doc: Entry, content: Uint8Array, count?: number) {
     const data = JSON.parse(text.decode(content))
     if (data.fileType !== doc.type || ids.length !== doc.pages.length ||
         doc.pages.some((page, i) => ids[i] !== page.id)) throw new Invalid('Page order differs from the snapshot')
-    if (doc.type === 'notebook') return
+    if (doc.type === 'notebook') return data
     if (count !== undefined && (!Number.isSafeInteger(count) || count < 1)) throw new Invalid('Invalid page count')
     if (doc.type === 'pdf' && data.originalPageCount > 0 && data.originalPageCount !== count)
         throw new Invalid('Original PDF page count differs from the catalogue')
@@ -65,6 +68,7 @@ function check(doc: Entry, content: Uint8Array, count?: number) {
             (doc.pdfPageMapVerified || page.fileIndex !== undefined) && position !== (page.fileIndex ?? -1))
             throw new Invalid('PDF page map changed')
     }
+    return data
 }
 
 export async function* catalogue(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
@@ -74,14 +78,38 @@ export async function* catalogue(db: Reader, user: string, snapshot: string, tab
 
 export function checkAccount(db: Reader, user: string) {
     if (!user || db.isAccountFenced(user)) throw new Invalid('Account closed')
-    if (db.getSyncExclusions(user).length) throw new Invalid('Resolve sync exclusions before switching libraries')
     if (Object.keys(db.retentionStates(user)).length) throw new Invalid('Restore offline notebooks before switching libraries')
+}
+
+const incomplete = 'An excluded item is incomplete. Keep the backups and review Settings → Storage & sync on the old release before freezing again.'
+
+// v1 could drop an excluded row or remember only its presence on a tablet.
+// Every rule needs a real entry. Never silently promote an omitted child.
+function selection(db: Reader, user: string, snapshot: string, docs: Entry[]) {
+    const direct = new Set(db.getSyncExclusions(user))
+    const held = db.catalogueExclusions(docs, new Set(direct))
+    if (direct.size) {
+        const known = new Map(docs.map(doc => [doc.id, doc.type]))
+        if ([...direct].some(id => !known.has(id)) ||
+            docs.some(({ parent }) => parent && parent !== 'trash' && known.get(parent) !== 'folder'))
+            throw new Invalid(incomplete)
+        const source = new Database(snapshot, { readonly: true })
+        try {
+            for (const { doc } of source.query<{ doc: string }, [string]>(
+                'SELECT DISTINCT doc FROM device_excluded_present WHERE user_id=?').iterate(user)) {
+                if (!held.has(doc)) throw new Invalid(incomplete)
+            }
+        } finally { source.close() }
+    }
+    return { direct, held }
 }
 
 async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
     checkAccount(db, user)
-    const root = tablet && directory(tablet)
+    const frozen = tablet && directory(tablet)
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
+    const { direct, held } = selection(db, user, snapshot, docs)
+    const opens = new Map(db.webOpens(user).map(row => [row.doc, row]))
     const resident = new Set(db.residentSources(user))
     const files = resident.size ? directory(snapshot + '-files') : undefined
     let available: Set<string> | undefined
@@ -91,22 +119,38 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             !name || typeof name !== 'string' || !Array.isArray(pages) || pages.some(p => typeof p.id !== 'string' || !uuid.test(p.id)))
             throw new Invalid('Invalid document')
         const folder = type === 'folder', nativeType = folder ? 'CollectionType' : 'DocumentType'
+        // Preserve earlier relay history, never a newer private tablet edit.
+        const excluded = held.has(id)
+        const root = excluded ? undefined : frozen
+        const item = { document: id, ...(direct.has(id) && { excluded: true as const }) }
         const meta = file(root, id + '.metadata')
         let metadata = meta && text.decode(readFileSync(meta))
+        const current = metadata === undefined ? undefined : JSON.parse(metadata)
         if (metadata !== undefined) {
-            const current = JSON.parse(metadata)
             if (current.type !== nativeType || current.visibleName !== name || current.parent !== parent ||
                 !!current.deleted !== !!doc.deleted) throw new Invalid('Tablet metadata differs from the snapshot')
         }
         const index = (page?: string) => pages.findIndex(p => p.id === page)
-        const last = index(doc.lastOpenedPage)
+        // Like the v1 tablet, only advance the register on a strictly newer
+        // web open. A retired page must not replace the current page pointer.
+        const open = opens.get(id)
+        const newer = open && Number.isSafeInteger(open.at) &&
+            open.at > Math.max(doc.lastOpened ?? 0, Number(current?.lastOpened ?? 0)) ? open : undefined
+        const webPage = index(newer?.page)
+        const last = webPage >= 0 ? webPage : index(doc.lastOpenedPage)
+        const opened = newer?.at ?? doc.lastOpened
+        if (newer && current) {
+            current.lastOpened = String(newer.at)
+            if (webPage >= 0) current.lastOpenedPage = webPage
+            metadata = JSON.stringify(current)
+        }
         const fields = { visibleName: name, type: nativeType, parent, deleted: doc.deleted,
             createdTime: String(createdTime), lastModified: String(doc.lastModified ?? createdTime),
-            ...(doc.lastOpened !== undefined && { lastOpened: String(doc.lastOpened) }),
+            ...(opened !== undefined && { lastOpened: String(opened) }),
             ...(last >= 0 && { lastOpenedPage: last }) }
         if (folder) {
             if (pages.length) throw new Invalid('Invalid folder')
-            yield { document: id, metadata: metadata ?? JSON.stringify(fields) }
+            yield { ...item, metadata: metadata ?? JSON.stringify(fields) }
             continue
         }
 
@@ -125,21 +169,25 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
         if (pdf && expected && pdf !== src?.path && digest(readFileSync(pdf)) !== expected)
             throw new Invalid('Tablet PDF differs from the snapshot')
         const source = type === 'epub' ? file(root, id + '.epub') : pdf
-        if (type !== 'notebook' && !source) throw new Invalid('Original source required')
+        if (type !== 'notebook' && !source) throw new Invalid(excluded ? incomplete : 'Original source required')
         const pdfPages = pdf ? (doc.importedPdfSha256 && doc.importedPdfPageCount || await pageCount(pdf)) : undefined
         const native = file(root, id + '.content')
         let content: Uint8Array
         if (native) {
             content = readFileSync(native)
         } else {
-            if (type === 'epub' || type === 'pdf' && !doc.pdfPageMapVerified) throw new Invalid('Original catalogue required')
+            if (type === 'epub' || type === 'pdf' && !doc.pdfPageMapVerified) throw new Invalid(excluded ? incomplete : 'Original catalogue required')
             const [base, body] = JSON.parse(text.decode(new_catalogue(json({ ...doc, parent, createdTime, pdfPages }))))
-            if (last >= 0) body.cPages.lastOpened.value = doc.lastOpenedPage
+            if (last >= 0) body.cPages.lastOpened.value = pages[last]!.id
             body.coverPageNumber = index(doc.coverPage)
             metadata ??= JSON.stringify({ ...base, ...fields })
             content = json(body)
         }
-        check(doc, content, pdfPages)
+        const catalogue = check(doc, content, pdfPages)
+        if (native && webPage >= 0 && catalogue.cPages) {
+            catalogue.cPages.lastOpened = { ...catalogue.cPages.lastOpened, value: pages[webPage]!.id }
+            content = json(catalogue)
+        }
         const data = file(root, id + '.pagedata')
         function* saves(pages: Entry['pages']) {
             try {
@@ -154,11 +202,12 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
                     })
                 }
             } catch (error) {
+                if (excluded) throw new Invalid(incomplete)
                 if (error instanceof Invalid) throw error
                 throw new Invalid('Incomplete or damaged page history')
             }
         }
-        yield { document: id, metadata: metadata ?? JSON.stringify(fields), book: {
+        yield { ...item, metadata: metadata ?? JSON.stringify(fields), book: {
             content, history: saves(pages), ...(source && { source }), ...(type === 'epub' && pdf && { rendered: pdf }),
         } }
     }

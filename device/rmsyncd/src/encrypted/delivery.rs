@@ -274,7 +274,12 @@ impl Notebook {
                 .finish(local, &delivery, &changes)
                 .map(|_| !changes.is_empty());
         }
-        let check = || self.check(store, &changes, &delivery, &pages);
+        let check = || {
+            if self.kind.is_some() && store.hidden(doc)? {
+                return Err(invalid());
+            }
+            self.check(store, &changes, &delivery, &pages)
+        };
         if resume {
             if let [change] = changes.as_slice() {
                 if matches!(change.target_file, Target::Ink(_)) && change.installed().is_err() {

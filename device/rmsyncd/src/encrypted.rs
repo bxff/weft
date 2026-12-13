@@ -824,7 +824,9 @@ impl Notebook {
             .map_err(io::Error::other)?;
         }
         let verify = || {
-            if inventory(root, &self.document)? != files {
+            if inventory(root, &self.document)? != files
+                || self.kind.is_some() && store.hidden(&self.document)?
+            {
                 return Err(io::Error::other("Notebook changed during capture"));
             }
             local.verify()
@@ -838,7 +840,7 @@ impl Notebook {
                     let meta = serde_json::from_slice(&bytes)?;
                     let parent =
                         weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
-                    if enrolling && !store.can_apply_parent(&self.document, parent) {
+                    if !store.can_apply_parent(&self.document, parent) {
                         return Err(invalid());
                     }
                 }
@@ -921,9 +923,28 @@ fn start(
         book.document.clone(),
         (book.library.clone(), signal.clone()),
     );
+    let root = registry.lock().unwrap().get("").map(|(_, s)| s.clone());
+    if book.kind.is_some() {
+        let directory = root.clone();
+        let state = state.store.clone();
+        let doc = book.document.clone();
+        let active = signal.clone();
+        book.relay.as_mut().unwrap().guard_writes(move || {
+            let signal = directory.as_ref().ok_or_else(invalid)?;
+            let directory = signal.directory.lock().unwrap().clone();
+            if active.hidden()
+                || state.excluded(&doc)
+                || !state.stock_owns_index && state.hidden(&doc)?
+            {
+                active.hide(true);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(directory)
+        });
+    }
     if state.store.stock_owns_index {
         // Only the stopped stock generation can access its physical files.
-        return tokio::spawn(relay::run(book.relay.unwrap(), book.journal, signal));
+        return tokio::spawn(relay::run(book.relay.unwrap(), book.journal, signal, root));
     }
     let state = state.clone();
     let writer = book.relay.as_ref().map(|r| r.writer.clone());
@@ -941,12 +962,15 @@ fn start(
         let log = book.journal.clone();
         let exchange = async {
             if let Some(relay) = connection {
-                relay::run(relay, log, signal.clone()).await;
+                relay::run(relay, log, signal.clone(), root).await;
             }
         };
         let local = async {
             loop {
                 let step = async {
+                    if signal.hidden() {
+                        return Ok(());
+                    }
                     if let Some(id) = &pin {
                         if !signal.ready() {
                             return Ok(());
@@ -958,7 +982,7 @@ fn start(
                 };
                 let result = step.await;
                 signal.recording.store(
-                    pin.is_none() && result.is_ok(),
+                    pin.is_none() && result.is_ok() && !signal.hidden(),
                     std::sync::atomic::Ordering::Release,
                 );
                 if let Err(e) = result {

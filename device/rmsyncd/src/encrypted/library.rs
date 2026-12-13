@@ -126,8 +126,8 @@ pub(super) struct Directory {
     window: window::Window,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
-    #[cfg(any(test, target_os = "linux"))]
-    trash: BTreeMap<String, Files>,
+    trash: [BTreeMap<String, Files>; 2],
+    hidden: BTreeSet<String>,
     #[cfg(target_os = "linux")]
     pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
 }
@@ -189,8 +189,8 @@ impl Key {
             moves: folders::Moves::default(),
             window: window::Window::default(),
             dirty: false,
-            #[cfg(any(test, target_os = "linux"))]
-            trash: BTreeMap::new(),
+            trash: Default::default(),
+            hidden: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             paired: None,
             relay,
@@ -313,6 +313,33 @@ impl Directory {
         offline: bool,
     ) -> io::Result<bool> {
         let (head, mut entries) = self.entries(pin)?;
+        let excluded = weft_revisions::directory::exclusions(&entries).map_err(io::Error::other)?;
+        #[cfg(target_os = "linux")]
+        if let Some((_, stock)) = &self.paired {
+            stock.store.selection(excluded.clone());
+        }
+        state.store.selection(excluded);
+        // The head becomes usable only after decoding the verified directory.
+        {
+            let clients = registry.lock().unwrap();
+            if let Some((_, root)) = clients.get("") {
+                let mut listed = root.directory.lock().unwrap();
+                let next = format!("{}/{head}", self.library);
+                if *listed != next {
+                    // An unlisted stock child can inherit an exclusion from its
+                    // native parent. Wait for a stopped scan under the new head.
+                    for (doc, p) in self.local.books.iter().filter(|(_, p)| p.stock) {
+                        if let Some((scope, signal)) = clients.get(doc) {
+                            if *scope == p.library {
+                                signal.hide(true);
+                            }
+                        }
+                    }
+                    *listed = next;
+                    root.received.notify_waiters();
+                }
+            }
+        }
         if !offline && self.local.waiting() {
             self.local.settle(&self.journal.lock().unwrap());
             self.dirty = true;
@@ -389,6 +416,101 @@ impl Directory {
         Ok((head, entries))
     }
 
+    // The two native stores must never write each other's private archives.
+    fn archive(
+        &mut self,
+        doc: &str,
+        stock: bool,
+        files: Files,
+        verify: impl Fn(&Files) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let kind = if stock { "trash" } else { "editor-trash" };
+        let changed = self.trash[stock as usize].get(doc) != Some(&files);
+        let editor = relay::Relay::book_writer(&self.relay.writer, &self.library, false);
+        let writer = if stock { &self.relay.writer } else { &editor };
+        let Some((branch, mut log)) = self.local_history(kind, writer, doc, changed)? else {
+            return Ok(false);
+        };
+        let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
+        let changes = std::iter::once(Ok(("files".into(), manifest)));
+        log.capture(
+            &branch,
+            changes.chain(changed_files(&files, &Files::new())),
+            || verify(&files),
+        )?;
+        self.trash[stock as usize].insert(doc.to_owned(), files);
+        Ok(true)
+    }
+
+    // An editor item can enter Trash without touching the files of any of
+    // its children. Keep those saves private, even across an offline restart.
+    fn keep_editor(
+        &mut self,
+        doc: &str,
+        folder: bool,
+        store: &crate::store::Store,
+    ) -> io::Result<bool> {
+        let root = &store.xochitl_dir;
+        let path = root.join(format!("{doc}.metadata"));
+        if restore::absent(&path)? {
+            return Ok(store.excluded(doc)
+                || !restore::absent(&self.path.join(format!("editor-trash-{doc}")))?);
+        }
+        if !store.hidden(doc)? {
+            return Ok(false);
+        }
+        let scan = || {
+            if !folder {
+                return inventory(root, doc);
+            }
+            Self::validate_folder(root, doc)?;
+            let mut files = Files::new();
+            add(&mut files, "metadata".into(), path.clone())?;
+            Ok(files)
+        };
+        self.archive(doc, false, scan()?, |files| {
+            if scan()? != *files || !store.hidden(doc)? {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    fn keep_private(
+        &mut self,
+        entries: &[Entry],
+        store: &crate::store::Store,
+        registry: &Registry,
+    ) -> Writers {
+        let mut failed = Vec::new();
+        let mut docs = entries
+            .iter()
+            .map(|e| (e.document.clone(), e.book.is_none()))
+            .collect::<BTreeMap<_, _>>();
+        for (doc, pending) in &self.local.books {
+            if !pending.stock {
+                docs.entry(doc.clone()).or_insert(false);
+            }
+        }
+        self.hidden.clear();
+        for (doc, folder) in docs {
+            let held = self.keep_editor(&doc, folder, store).unwrap_or_else(|e| {
+                eprintln!("Encrypted private capture pending: {e}");
+                failed.push(std::sync::Weak::new());
+                true
+            });
+            if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
+                signal.hide(held);
+            }
+            if held {
+                self.hidden.insert(doc);
+            }
+        }
+        self.trash[0].retain(|doc, _| self.hidden.contains(doc));
+        failed
+    }
+
     async fn follow(
         &mut self,
         entries: &mut [Entry],
@@ -401,7 +523,8 @@ impl Directory {
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut books = vec![];
-        let mut writers = vec![];
+        let mut writers =
+            tokio::task::block_in_place(|| self.keep_private(entries, &state.store, registry));
         let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
         for entry in entries {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
@@ -409,13 +532,16 @@ impl Directory {
             if meta["deleted"] == true || !visible.contains(parent) {
                 continue;
             }
-            unseen.remove(&entry.document);
-            // A local folder move or a failed editor reload must not prevent
-            // existing writers from restarting offline. New restores check
-            // their actual parent in the native store before publishing.
+            // A child may already have moved out of a locally hidden folder.
+            // Restores still check their actual parent before publishing.
             if entry.book.is_none() {
                 visible.insert(entry.document.clone());
-            } else {
+            }
+            if self.hidden.contains(&entry.document) {
+                continue;
+            }
+            unseen.remove(&entry.document);
+            if entry.book.is_some() {
                 writers.push(std::sync::Weak::new());
             }
             if self

@@ -6,6 +6,7 @@
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
+    import SyncSelection from './SyncSelection.svelte'
     import LibrarySettings from './LibrarySettings.svelte'
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
@@ -36,6 +37,7 @@
     let requested: Request = 'pair'
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
+    let selection = $state.raw<Item[]>([])
     let policy = $state.raw<Library['syncWindow']>()
     let syncDialog = $state<HTMLDialogElement>()
     let subject = $state.raw<Item>()
@@ -129,6 +131,7 @@
 
     function list() {
         policy = library!.syncWindow
+        if (settings) selection = library!.list().filter(item => !item.trashed)
         entries = new Map(library!.list(true).map(item => [item.document, item]))
         if (active?.availability) visited = false
         if (!entries.has(folder)) folder = ''
@@ -139,6 +142,7 @@
 
     let session = $state.raw<Session>()
     const active = $derived(session && entries.get(session.document))
+    const excluded = $derived(!!(library && session && !active))
     let pages = $state<string[]>([])
     let index = $state(0)
     let displayed = $state('')
@@ -177,29 +181,29 @@
 
     async function poll(signal: AbortSignal) {
         const open = library
-        const held = active?.availability
-        const unavailable = !held && canvas && session && await exchange(session, canvas, displayed, signal)
-        if (!open || signal.aborted || !access.current() || open !== library) return
+        const current = () => !signal.aborted && access.current() && open === library
         try {
-            const refresh = !!(!session || held || unavailable)
-            const changed = refresh && await open.refresh(signal)
-            if (signal.aborted || !access.current() || open !== library) return
-            const retrying = (await open.resumeEdits(signal, session, refresh)) > 0
-            if (signal.aborted || !access.current() || open !== library) return
-            // Resuming a queued edit can request a return or release a hold
-            // even if the directory revision itself stayed the same.
-            if (changed || held || unavailable || policy && (session || [...entries.values()].some(i => i.availability))) list()
-            if (held && !active?.availability && canvas && session) await exchange(session, canvas, displayed, signal)
+            // A different browser can pause sync while this page is open.
+            if (open && await open.refresh(signal) && current()) list()
+            if (!current() || preview) return
+            const denied = !excluded && !active?.availability && canvas && session &&
+                await exchange(session, canvas, displayed, signal)
+            if (!open || !current()) return
+            if (denied && await open.refresh(signal) && current()) list()
+            if (!current()) return
+            const retrying = (await open.resumeEdits(signal, session, true)) > 0
+            if (!current()) return
+            if (policy && (session || [...entries.values()].some(i => i.availability))) list()
             paused = false
             waiting = retrying
         } catch {
-            if (!signal.aborted && access.current() && open === library) paused = true
+            if (current()) paused = true
         }
     }
 
     function schedule(delay = 5000) {
         clearTimeout(timer)
-        if (access.localOnly || (!canvas && !library) || preview || managing || !access.current()) return
+        if (access.localOnly || (!canvas && !library) || managing || !access.current()) return
         timer = setTimeout(() => {
             timer = undefined
             if (background || busy || editing?.kind === 'revise' || !access.current() || document.hidden || !navigator.onLine) return schedule()
@@ -268,7 +272,7 @@
             if (!visited && !held.length && !book.editorUpdate()) viewed()
         } catch (cause) {
             if (!current()) return
-            if ((cause as { status?: number })?.status === 423) {
+            if ([409, 423].includes((cause as { status?: number })?.status ?? 0)) {
                 if (status === 'Synced with Weft.') status = ''
                 return true
             }
@@ -280,7 +284,7 @@
     // Count one foreground visit once the user can edit the notebook.
     let visited = false
     function viewed() {
-        if (!canvas || preview || !session || active?.availability || document.hidden || !access.current()) return
+        if (!canvas || preview || !session || excluded || active?.availability || document.hidden || !access.current()) return
         if (!library || visited) return void session.book.viewed()
         visited = true
         void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
@@ -399,12 +403,14 @@
     }
 
     type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
+        | { sync: string; enabled: boolean }
         | { request: string } | { original: Item } | { move: Item[]; parent: string }
         | { create: 'notebook' | 'folder'; name: string; document: string }
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
         if (!access.current() || busy) return
         const reconnect = typeof action === 'object' && 'reconnect' in action
+        if (excluded && action !== 'close' && action !== 'back') return
         if ((action === 'pair' || reconnect) && !accepted &&
             ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
             requested = action
@@ -432,6 +438,10 @@
                     imports = imports.slice(1)
                     if (issue) error += '“' + next.file.name + '” ' + issue + ' '
                 }
+            } else if (typeof action === 'object' && 'sync' in action) {
+                syncError = ''
+                await library!.setSync(action.sync, action.enabled)
+                if (current()) list()
             } else if (action === 'keys') {
                 managing = true
             } else if (reconnect) {
@@ -517,7 +527,8 @@
                     status = ''
                     const { book } = session!
                     try {
-                        if (mode() === 'local') waiting = (await book.pending()).length > 0
+                        if (excluded) status = 'Sync is off for this notebook.'
+                        else if (mode() === 'local') waiting = (await book.pending()).length > 0
                         else if ((await book.pending()).length) {
                             const held = await book.exchangeEditor(undefined, AbortSignal.timeout(4000))
                             if (held.length) status = syncStatus(held)
@@ -549,6 +560,14 @@
         } catch (cause) {
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
+            if (typeof action === 'object' && 'sync' in action) {
+                await library?.refresh(signal).catch(() => {})
+                if (current() && library) {
+                    list()
+                    syncError = 'Couldn’t confirm the change. Check the selection and try again.'
+                }
+                return
+            }
             if (typeof action === 'object' && 'request' in action) {
                 if (current() && syncDialog?.open) syncError = 'Couldn’t confirm the request. Try again.'
                 return
@@ -677,10 +696,13 @@
     {#if selected?.availability === 'tablet'}
         <img class="mx-auto mb-4 mt-1" width="184" height="78" src={syncPaused} alt="" />
     {/if}
-    <h3 id="sync-title" class="wrap-anywhere">{subject ? selected?.metadata.visibleName ?? subject.metadata.visibleName : 'Weft Free'}</h3>
+    <h3 id="sync-title" class="wrap-anywhere">{subject ? selected?.metadata.visibleName ?? subject.metadata.visibleName : 'Storage & sync'}</h3>
     <div role="status">
         {#if !subject}
-            <p>Open a file marked <strong>Not syncing</strong> on your tablet, or select it here and choose <strong>Request sync</strong>.</p>
+            {#if settings && account}
+                <SyncSelection items={selection} usage={account.usage} disabled={busy || !connected}
+                    set={(sync, enabled) => run({ sync, enabled })} />
+            {/if}
         {:else if !selected}
             <p>This item is no longer in your library.</p>
         {:else if !selected.availability}
@@ -701,7 +723,7 @@
         {/if}
         {#if limited && connected && !access.localOnly && (!selected || selected.availability)}<p class="mt-3">{limited}</p>{/if}
     </div>
-    {#if syncError && selected?.availability === 'tablet' && connected && !access.localOnly}
+    {#if syncError && (!subject || selected?.availability === 'tablet') && connected && !access.localOnly}
         <p class="mt-2" role="alert">{syncError}</p>
     {/if}
     <div class="wf-dialog-actions items-center">
@@ -729,12 +751,12 @@
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
         <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
-            <span bind:this={menuTarget} class="wf-header-menu"></span>
+            <span bind:this={menuTarget} inert={excluded} class="wf-header-menu"></span>
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
             {:else if preview}
                 <button class="wf-path-button" disabled={busy} onclick={() => run('back')}>Back</button>
-                <select class="bg-transparent" aria-label="Page version" disabled={busy} value={displayed}
+                <select class="bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         event.currentTarget.value = displayed
@@ -748,7 +770,9 @@
                         </option>
                     {/each}
                 </select>
-                {#if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
+                {#if excluded}
+                    <span class="text-xs">Sync is off in Settings.</span>
+                {:else if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
                     {#if !preview.matchesPaper(canvas.journal.source)}
                         <span class="text-xs">This version uses a different page background.</span>
                     {:else if access.localOnly || !connected}
@@ -763,7 +787,7 @@
                 <button class="wf-path-button compact" disabled={busy} onclick={() => run('close')} aria-label="Close">
                     <X size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Close</span>
                 </button>
-                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy} value={index}
+                <select class="w-20 bg-transparent" aria-label="Page" disabled={busy || excluded} value={index}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         event.currentTarget.selectedIndex = index
@@ -775,7 +799,7 @@
                         <option value="remove" disabled={pages.length === 1}>Remove page…</option>
                     {/if}
                 </select>
-                <button class="wf-path-button compact" disabled={busy} onclick={() => run('history')} aria-label="History">
+                <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => run('history')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
                 </button>
                 {#if active?.availability}
@@ -784,13 +808,14 @@
                         {:else}<Cloud size={18} aria-hidden="true" />{/if}
                         <span class="max-sm:sr-only">{syncLabel(active)}</span>
                     </button>
-                {:else if !access.localOnly}
+                {:else if !access.localOnly && !excluded}
                     <button class="wf-path-button compact" disabled={busy} onclick={() => run('sync')} aria-label="Sync">
                         <Cloud size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Sync</span>
                     </button>
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
                     {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
+                        : excluded ? 'Sync is off. Edits stay in this browser.'
                         : notice || (access.localOnly && status !== 'Saved in this browser.' ? 'Editing offline.'
                             : active?.availability && status === 'Synced with Weft.' ? '' : status)}
                     {#if active?.availability && !pendingText && !error && !notice}
@@ -799,7 +824,7 @@
                 </span>
             {/if}
         </header>
-        <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
+        <div inert={busy || excluded} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
             {#key canvas}
                 <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} {menuTarget} />
             {/key}
@@ -947,7 +972,7 @@
             </p>
         {:else if settings && library && account && !access.localOnly}
             <LibrarySettings {account} {access} {identity} {busy}
-                pair={() => run('pair')} manage={() => run('keys')} storage={policy?.free ? () => showSync() : undefined} />
+                pair={() => run('pair')} manage={() => run('keys')} storage={() => showSync()} />
         {:else}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
             {#if library}

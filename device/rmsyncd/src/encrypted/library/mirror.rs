@@ -51,6 +51,7 @@ impl Directory {
         let store = &state.store;
         let root = &store.xochitl_dir;
         let mut inactive = BTreeSet::new();
+        let mut trashed = BTreeSet::new();
         let mut captured = false;
         let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
             if !native.metadata && native.markers.is_empty() {
@@ -60,32 +61,26 @@ impl Directory {
                 }
                 return Ok(tagged);
             }
-            let Some(files) = trash_files(store, doc, native)? else {
+            let hidden = self.hidden.contains(doc);
+            let Some((files, trash)) = trash_files(store, doc, native, hidden)? else {
                 return Ok(false);
             };
             if !current() {
                 return Err(invalid());
             }
-            if let Some((branch, mut log)) = self.local_history(
-                "trash",
-                &self.relay.writer,
-                doc,
-                self.trash.get(doc) != Some(&files),
-            )? {
-                let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
-                let changes = std::iter::once(Ok(("files".into(), manifest)));
-                log.capture(
-                    &branch,
-                    changes.chain(changed_files(&files, &Files::new())),
-                    || {
-                        if !current() || trash_files(store, doc, native)?.as_ref() != Some(&files) {
-                            return Err(invalid());
-                        }
-                        Ok(())
-                    },
-                )?;
-                self.trash.insert(doc.to_owned(), files);
-                captured = true;
+            captured |= self.archive(doc, true, files, |files| {
+                if !current()
+                    || trash_files(store, doc, native, hidden)?
+                        .as_ref()
+                        .map(|(f, _)| f)
+                        != Some(files)
+                {
+                    return Err(invalid());
+                }
+                Ok(())
+            })?;
+            if trash {
+                trashed.insert(doc.to_owned());
             }
             Ok(true)
         };
@@ -115,10 +110,13 @@ impl Directory {
                 !native.blocked
             });
         }
-        self.archive_folders(store, &inactive, |doc| {
+        // An exclusion pauses sync. Only real stock Trash can invalidate an
+        // agreement and make a returning folder an old copy.
+        trashed.retain(|doc| inactive.contains(doc));
+        self.archive_folders(store, &trashed, |doc| {
             local.get(doc).is_none_or(|f| !f.metadata)
         })?;
-        self.trash.retain(|doc, _| inactive.contains(doc));
+        self.trash[1].retain(|doc, _| inactive.contains(doc));
         for doc in &inactive {
             local.remove(doc);
         }
@@ -143,6 +141,15 @@ impl Directory {
             let inactive = self.keep_trash(state, &mut files, current)?;
             let allowed =
                 |doc: &str| current() && files.get(doc).is_some_and(|f| f.metadata && !f.blocked);
+            // An unlisted stock book has no editor writer checking its ancestry.
+            // Only this stopped generation may release the pending upload.
+            for (doc, p) in self.local.books.iter().filter(|(_, p)| p.stock) {
+                if let Some((scope, signal)) = registry.lock().unwrap().get(doc) {
+                    if *scope == p.library {
+                        signal.hide(!allowed(doc) || self.hidden.contains(doc));
+                    }
+                }
+            }
             let captured = self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
             for doc in captured {
                 if files
@@ -168,6 +175,7 @@ impl Directory {
             if meta["deleted"] == true
                 || !visible.contains(parent) && !files.is_some_and(|f| f.metadata)
                 || inactive.contains(doc)
+                || self.hidden.contains(doc)
             {
                 continue;
             }
@@ -377,7 +385,8 @@ fn trash_files(
     store: &crate::store::Store,
     doc: &str,
     native: &Native,
-) -> io::Result<Option<Files>> {
+    hidden: bool,
+) -> io::Result<Option<(Files, bool)>> {
     if native.blocked {
         return Err(invalid());
     }
@@ -392,7 +401,7 @@ fn trash_files(
         if native.markers.is_empty() || native.payload {
             return Err(invalid());
         }
-        return Ok(Some(markers));
+        return Ok(Some((markers, true)));
     }
     let path = root.join(format!("{doc}.metadata"));
     let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
@@ -400,12 +409,26 @@ fn trash_files(
         .get("deleted")
         .map_or(Some(false), serde_json::Value::as_bool)
         .ok_or_else(invalid)?;
-    if !deleted && native.markers.is_empty() {
+    let mut trash = deleted || !native.markers.is_empty();
+    if !hidden && !trash {
         use crate::store::Ancestor;
         match store.ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?) {
-            Some(Ancestor::Trash) => (),
-            Some(Ancestor::Live) => return Ok(None),
-            Some(Ancestor::Cycle) if meta["type"] == "CollectionType" => return Ok(None),
+            Some(Ancestor::Trash) => trash = true,
+            Some(Ancestor::Excluded) => (),
+            Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => return Err(invalid()),
+            Some(Ancestor::Live | Ancestor::Cycle) => {
+                // A move into a held folder can arrive on the stock sidecar
+                // first. Keep the complete set together until it can merge.
+                let Some((path, stamp)) = native.siblings.get("metadata") else {
+                    return Ok(None);
+                };
+                let other: serde_json::Value = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+                let parent = other["parent"].as_str().ok_or_else(invalid)?;
+                match store.ancestor(doc, parent).ok_or_else(invalid)? {
+                    Ancestor::Excluded | Ancestor::Trash => (),
+                    _ => return Ok(None),
+                }
+            }
             _ => return Err(invalid()),
         }
     }
@@ -429,7 +452,7 @@ fn trash_files(
         add(&mut files, format!("remote/{key}"), path.clone())?;
     }
     files.extend(markers);
-    Ok(Some(files))
+    Ok(Some((files, trash)))
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -526,6 +549,7 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
     let doc = "00000000-1111-2222-3333-444444444444";
     let entries = [Entry {
+        excluded: false,
         document: doc.into(),
         book: None,
         indexed: None,
@@ -656,9 +680,11 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     fs::remove_file(&pdf)?;
     fs::write(&marker, b"")?;
     pass().await?;
+    assert!(reg.lock().unwrap()[doc].1.hidden());
     fs::remove_file(&marker)?;
     create("12345678-0000-4000-a000-000000000002")?;
     pass().await?;
+    assert!(!reg.lock().unwrap()[doc].1.hidden());
     // Receipts alone must not publish the older copy before the new one merges.
     let log = directory.local.books[doc].log.as_ref().unwrap().clone();
     {
@@ -679,5 +705,135 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
         .await?;
     directory.local.books.get_mut(doc).unwrap().stop().await;
     assert!(added.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, _, _) = test_stock(tmp.path(), live.path())?;
+    let store = crate::store::Store::new(live.path().canonicalize()?);
+    let folder = "10000000-1111-2222-3333-444444444444";
+    let doc = "20000000-1111-2222-3333-444444444444";
+    let metadata = |kind, parent| {
+        serde_json::json!({
+            "type":kind, "visibleName":"Book", "parent":parent,
+        })
+        .to_string()
+    };
+    let folder_file = live.path().join(format!("{folder}.metadata"));
+    let file = live.path().join(format!("{doc}.metadata"));
+    fs::write(
+        live.path().join(format!("{doc}.content")),
+        br#"{"fileType":"notebook","pages":["12345678-0000-4000-a000-000000000001"]}"#,
+    )?;
+    let content = live.path().join(format!("{doc}.pagedata"));
+    fs::write(&file, metadata("DocumentType", folder))?;
+    fs::write(&content, b"first")?;
+    let scope = "34".repeat(16);
+    let mut entries = vec![
+        Entry {
+            document: folder.into(),
+            metadata: metadata("CollectionType", ""),
+            excluded: false,
+            book: None,
+            indexed: None,
+        },
+        Entry {
+            document: doc.into(),
+            metadata: metadata("DocumentType", folder),
+            excluded: false,
+            book: Some(Book {
+                library: scope.clone(),
+                key: "10".repeat(32),
+                revision: "12".repeat(32),
+                kind: "notebook".into(),
+            }),
+            indexed: None,
+        },
+    ];
+    let reg = Registry::default();
+    let signal = relay::Signal::new(&directory.journal.lock().unwrap());
+    reg.lock()
+        .unwrap()
+        .insert(doc.into(), (scope, signal.clone()));
+    let mut scan = |entries: &[Entry]| {
+        store.selection(weft_revisions::directory::exclusions(entries).unwrap());
+        assert!(directory.keep_private(entries, &store, &reg).is_empty());
+        signal.pause(false);
+        signal.hidden()
+    };
+    fs::write(&folder_file, metadata("CollectionType", "trash"))?;
+    assert!(scan(&entries));
+    fs::write(&folder_file, metadata("CollectionType", ""))?;
+    fs::write(&file, metadata("DocumentType", "trash"))?;
+    fs::write(&content, b"second")?;
+    assert!(scan(&entries));
+    fs::write(&file, &entries[1].metadata)?;
+    entries[0].excluded = true;
+    assert!(scan(&entries));
+    entries[1].excluded = true;
+    entries[0].excluded = false;
+    assert!(scan(&entries));
+    entries[1].excluded = false;
+    assert!(!scan(&entries));
+    let writer = relay::Relay::book_writer(&directory.relay.writer, &directory.library, false);
+    let (_, log) = directory
+        .local_history("editor-trash", &writer, doc, true)?
+        .unwrap();
+    assert!(log
+        .ids()
+        .any(|id| log.matches_entry(id, "pagedata", b"first")));
+    assert!(log
+        .ids()
+        .any(|id| log.matches_entry(id, "pagedata", b"second")));
+    assert!(Arc::ptr_eq(&reg.lock().unwrap()[doc].1, &signal));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_private_stock_rename() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let mut entries = [Entry {
+        excluded: false,
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    let reg = Registry::default();
+    let file = live.path().join(format!("{doc}.metadata"));
+    fs::write(&file, &entries[0].metadata)?;
+    let pass = async |dir: &mut Directory, entries: &[Entry]| {
+        dir.moves.begin(entries)?;
+        let excluded = weft_revisions::directory::exclusions(entries).unwrap();
+        stock.store.selection(excluded.clone());
+        dir.hidden = excluded;
+        dir.mirror(entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+            .await
+    };
+    pass(&mut directory, &entries).await?;
+    entries[0].excluded = true;
+    pass(&mut directory, &entries).await?;
+    fs::write(&file, entries[0].metadata.replace("Work", "Renamed"))?;
+    pass(&mut directory, &entries).await?;
+    let name = || -> io::Result<_> {
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file)?)?["visibleName"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    assert_eq!(name()?, "Renamed");
+    entries[0].excluded = false;
+    pass(&mut directory, &entries).await?;
+    let proposed = directory.moves.apply(&mut entries);
+    assert_eq!(name()?, "Renamed");
+    assert!(proposed);
     Ok(())
 }

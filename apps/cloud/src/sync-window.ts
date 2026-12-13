@@ -76,11 +76,6 @@ export class SyncWindow {
       .get(user, key(scope));
   }
 
-  private head(user: string, scope: string) {
-    return this.db.query<{ id: string }, [string, Uint8Array]>(`SELECT lower(hex(id)) id FROM encrypted_revisions
-      WHERE user_id=? AND library=? AND branch=library ORDER BY seq DESC LIMIT 1`).get(user, key(scope))?.id;
-  }
-
   private anchored(user: string, scope: string, anchor: string) {
     return this.db.query(`SELECT 1 FROM encrypted_revisions
       WHERE user_id=? AND library=? AND branch=library AND id=?`).get(user, key(scope), key(anchor));
@@ -94,7 +89,7 @@ export class SyncWindow {
     if (prior) return prior;
     if (!this.free.has(user) || this.staged(user, scope)) return;
     const exists = this.anchored(user, scope, anchor);
-    if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || this.head(user, scope))) return;
+    if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || this.log.head(user, scope))) return;
     // A library is never eligible as a child, including through another registration.
     if (scope === root || this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND root=?").get(user, scope))
       throw invalid();
@@ -158,9 +153,7 @@ export class SyncWindow {
     if (!this.tracks(user)) return {};
     for (const [nonce, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(nonce);
     return withFullDurability(this.db, () => this.db.transaction(() => {
-      if (this.head(user, root) !== head || this.book(user, root) || this.db.query(
-        "SELECT 1 FROM encrypted_revisions WHERE user_id=? AND library=? AND branch!=library LIMIT 1"
-      ).get(user, key(root))) throw retry();
+      if (!this.log.currentDirectory(user, root, head)) throw retry();
       const checks: [string, string][] = [];
       const visible = new Set(scopes ?? []);
       if (confirm !== undefined) {
@@ -169,7 +162,7 @@ export class SyncWindow {
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
         const [scope, anchor, tip] = open;
-        if (this.head(user, scope) !== tip || !this.anchored(user, scope, anchor) ||
+        if (this.log.head(user, scope) !== tip || !this.anchored(user, scope, anchor) ||
             this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
           throw retry();
         this.db.run("UPDATE sync_window SET used=max(used+1,?) WHERE user_id=? AND library=?", [Date.now(), user, key(scope)]);

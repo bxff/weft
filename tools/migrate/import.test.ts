@@ -6,7 +6,7 @@ import { RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { importApiKey, init } from '../../device/revisions/client'
-import { new_catalogue } from '../../device/target/revisions/weft_revisions.js'
+import { History, Vault, new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { startCloud } from '../../apps/cloud/src/server'
 import { json, record } from './history'
 import { prepare } from './library'
@@ -159,6 +159,45 @@ test('offline history preserves checkpoint identity, reverted photos and page te
     }
 })
 
+test('private tablet files never fill a gap in a direct or inherited exclusion', async () => {
+    const { CloudStore } = await reader()
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-held-')), snapshot = join(dir, 'old')
+    const db = new CloudStore(snapshot)
+    const folder = crypto.randomUUID(), doc = crypto.randomUUID(), page = crypto.randomUUID()
+    const read = () => Array.fromAsync(catalogue(db, 'owner', snapshot, dir))
+    try {
+        db.putDocuments('owner', JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Saved', pages: [{ id: page }], parent: folder, lastOpened: 1 },
+            { id: folder, type: 'folder', name: 'Private' },
+        ] }))
+        db.recordWebOpen('owner', doc, page)
+        db.setSyncExclusions('owner', [folder])
+        db.setSyncExclusions('other', [crypto.randomUUID()])
+        mkdirSync(join(dir, doc))
+        writeFileSync(join(dir, doc + '.metadata'), 'private')
+        writeFileSync(join(dir, doc, page + '.rm'), RmDocument.empty(crypto.randomUUID()).serialize())
+        const [child, parent] = await read()
+        expect(child!.excluded).toBeUndefined()
+        expect(parent!.excluded).toBe(true)
+        expect(() => Array.from(child!.book!.history)).toThrow('excluded item')
+        const saved = RmDocument.empty(crypto.randomUUID()).serialize()
+        db.putPage('owner', doc, page, '', saved, 'tablet')
+        db.setSyncExclusions('owner', [folder, doc])
+        const direct = (await read())[0]!
+        expect(direct.excluded).toBe(true)
+        expect(JSON.parse(direct.metadata).lastOpened).toBe(String(db.webOpens('owner')[0].at))
+        expect(JSON.parse(Buffer.from(direct.book!.content).toString()).cPages.lastOpened.value).toBe(page)
+        const first = Object.fromEntries(JSON.parse(Array.from(direct.book!.history)[0]!))
+        expect(first[page + '/ink']).toBe(Buffer.from(saved).toString('base64'))
+        db.setSyncExclusions('owner', [crypto.randomUUID()])
+        await expect(read()).rejects.toThrow('excluded item')
+        db.setSyncExclusions('owner', [folder])
+        db.db.run("INSERT INTO device_excluded_present(user_id,device,doc) VALUES ('owner','a',?)", [crypto.randomUUID()])
+        await expect(read()).rejects.toThrow('excluded item')
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('the same prepared library resumes with a replacement Settings key', async () => {
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
     const dir = mkdtempSync(join(tmpdir(), 'weft-import-'))
@@ -180,7 +219,7 @@ test('the same prepared library resumes with a replacement Settings key', async 
             name: 'Survey', parent: '', createdTime: Date.now(), orientation: 'portrait', pages: [{ id: page }],
         }))).toString())
         const ink = RmDocument.empty(crypto.randomUUID()).serialize()
-        const revision = await prepare(relay, cache, key, [{ document: crypto.randomUUID(),
+        const revision = await prepare(relay, cache, key, [{ document: crypto.randomUUID(), excluded: true,
             metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }])
         const pack = await importApiKey(Bun.file(key), relay)
         const issue = () => cloud.store.mintApiKey('owner', 'migration')
@@ -198,6 +237,12 @@ test('the same prepared library resumes with a replacement Settings key', async 
         const next = issue()
         expect(await publish(next.key)).toBe(0)
         expect(await publish(next.key)).toBe(0)
-        expect(cloud.store.encrypted.read('owner', library, revision)).not.toBeNull()
+        const packet = cloud.store.encrypted.read('owner', library, revision)!.bytes
+        const log = new History(Vault.from_hex(library, (await Bun.file(key).json()).key))
+        try {
+            log.receive(library, 'new', revision, packet)
+            const entries = JSON.parse(Buffer.from(log.apply(revision, packet, 'directory')!).toString())
+            expect(entries[0].excluded).toBe(true)
+        } finally { log.free() }
     } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
 })

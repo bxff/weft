@@ -77,6 +77,9 @@ impl Directory {
         let mut waiting = BTreeSet::new();
         let mut rows = Vec::new();
         for (doc, pending) in &self.local.books {
+            if self.hidden.contains(doc) {
+                continue;
+            }
             let scope = &pending.library;
             let Some(&time) = self.local.deferred.get(scope) else {
                 continue;
@@ -189,6 +192,9 @@ impl Directory {
         let mut survey = vec![];
         let mut books = BTreeMap::new();
         for entry in entries {
+            if self.hidden.contains(&entry.document) {
+                continue;
+            }
             let Some(key) = &entry.book else { continue };
             let Some(Some(book)) = self.opened.get_mut(&entry.document) else {
                 missing.push(key.library.clone());
@@ -304,7 +310,8 @@ impl Directory {
             .filter(|(scope, _)| *scope == key.library)
             .map(|(_, s)| s.clone())
             .ok_or_else(invalid)?;
-        if book.stock_pending
+        if signal.hidden()
+            || book.stock_pending
             || !signal.recording.load(Acquire)
             || signal.held.load(Acquire)
             || self.local.waiting()

@@ -18,12 +18,31 @@ pub struct Book {
 pub struct Entry {
     pub document: String,
     pub metadata: String,
+    /// Direct choice only. Inheritance follows the verified directory tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub excluded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<Book>,
     /// Last live save that changed the listing. Enrollment still uses the
     /// original anchor when resuming an interrupted installation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexed: Option<String>,
+}
+
+/// Entries returned by decode are in parent-first order. Preserve an explicit
+/// child choice when a parent is later included again.
+pub fn exclusions(entries: &[Entry]) -> Result<std::collections::BTreeSet<String>, &'static str> {
+    let mut hidden = std::collections::BTreeSet::new();
+    if entries.iter().any(|e| e.excluded) {
+        for entry in entries {
+            let meta: serde_json::Value =
+                serde_json::from_str(&entry.metadata).map_err(|_| INVALID)?;
+            if entry.excluded || hidden.contains(meta["parent"].as_str().ok_or(INVALID)?) {
+                hidden.insert(entry.document.clone());
+            }
+        }
+    }
+    Ok(hidden)
 }
 
 /// Only these fields are shared between the two native folder files.

@@ -8,14 +8,16 @@ import { json, record } from './history'
 
 export type Item = {
     document: string
+    excluded?: true
     metadata: string
     book?: { content: Uint8Array; source?: string; rendered?: string; history: Iterable<string> }
 }
 
 const bridge = resolve(import.meta.dir, '../../device/target/release/examples/bridge')
 
-async function convert(relay: string, cache: string, { document, metadata, book }: Item) {
-    if (!book) return { document, metadata }
+async function convert(relay: string, cache: string, { book, ...entry }: Item) {
+    const { document, metadata } = entry
+    if (!book) return entry
     const key = newNotebookKey(relay)
     let kind: string
     try { kind = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(book.content)).fileType }
@@ -38,7 +40,7 @@ async function convert(relay: string, cache: string, { document, metadata, book 
         await proc.stdin.end()
         const revision = (await new Response(proc.stdout).text()).trim()
         if (await proc.exited !== 0 || !/^[a-f0-9]{64}$/.test(revision)) throw Error('Notebook conversion failed')
-        return { document, metadata, book: { library: key.library, key: key.key, kind, revision } }
+        return { ...entry, book: { library: key.library, key: key.key, kind, revision } }
     } finally {
         if (proc.exitCode === null) proc.kill()
         await proc.exited

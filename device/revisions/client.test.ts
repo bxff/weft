@@ -1531,6 +1531,37 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
     }
 })
 
+test('pausing a folder stops stale uploads and keeps the pending save and child choices', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const key = relay.store.mintApiKey('u', 'test').key, token = async () => key
+    const owner = await Library.create(url, token, new MemoryStorage())
+    try {
+        const folder = await owner.createItem('folder', 'Private')
+        const doc = await owner.createItem('notebook', 'Notes', folder)
+        const peer = await Library.recover(owner.keyFile, url, token, new MemoryStorage())
+        const { book, tip } = await peer.open(doc)
+        const page = (await book.pages(tip))[0]!
+        await book.saveText(tip, page, 'Waiting')
+        await owner.setSync(doc, false)
+        await owner.setSync(folder, false)
+        await expect(book.exchangeEditor()).rejects.toMatchObject({ status: 409 })
+        await peer.refresh()
+        expect(peer.list(true)).toHaveLength(0)
+        await expect(peer.open(doc)).rejects.toMatchObject({ status: 423 })
+        await owner.setSync(folder, true)
+        expect(owner.list(true).map(item => item.document)).toEqual([folder])
+        await owner.setSync(doc, true)
+        await peer.refresh()
+        await peer.resumeEdits(new AbortController().signal)
+        const copy = await owner.open(doc)
+        expect(await copy.book.text(copy.tip, page)).toBe('Waiting')
+        copy.book.close()
+        book.close()
+        peer.close()
+    } finally { owner.close(); relay.stop() }
+})
+
 test('one encrypted move guards every notebook, folder and destination across retries', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let before: ((rows: string[][]) => Promise<void>) | undefined

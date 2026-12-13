@@ -398,7 +398,9 @@ impl Directory {
                         match store.ancestor(doc, &next.parent) {
                             Some(Ancestor::Cycle) => cyclic = true,
                             Some(Ancestor::Live) => cyclic = false,
-                            Some(Ancestor::Trash) => next.parent.clone_from(&proposal.parent),
+                            Some(Ancestor::Trash | Ancestor::Excluded) => {
+                                next.parent.clone_from(&proposal.parent)
+                            }
                             None => return Ok(installed),
                         }
                     }

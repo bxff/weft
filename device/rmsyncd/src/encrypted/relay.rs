@@ -13,9 +13,11 @@ pub(super) static SCANS: Semaphore = Semaphore::const_new(2);
 // report can schedule an extra pull, but can never skip a missing revision.
 pub(super) struct Signal {
     pub wake: Notify,
+    pub directory: Mutex<String>,
     pub received: Notify,
     ready: AtomicBool,
     paused: AtomicBool,
+    hidden: AtomicBool,
     pub(super) recording: AtomicBool,
     pub(super) held: AtomicBool,
     tips: Mutex<Vec<String>>,
@@ -25,9 +27,11 @@ impl Signal {
     pub fn new(log: &Journal) -> Arc<Self> {
         Arc::new(Self {
             wake: Notify::new(),
+            directory: Mutex::default(),
             received: Notify::new(),
             ready: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             held: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
@@ -39,6 +43,22 @@ impl Signal {
         if self.paused.swap(value, Ordering::AcqRel) && !value {
             self.wake.notify_one();
         }
+    }
+
+    // A change to Free availability must never release a private notebook.
+    pub fn hide(&self, hidden: bool) {
+        if self.hidden.swap(hidden, Ordering::AcqRel) && !hidden {
+            self.wake.notify_one();
+            self.received.notify_one();
+        }
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden.load(Ordering::Acquire)
+    }
+
+    fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire) || self.hidden()
     }
 
     pub fn ready(&self) -> bool {
@@ -63,7 +83,7 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
         } else {
             let reports: Vec<_> = clients
                 .iter()
-                .filter(|(_, signal)| !signal.paused.load(Ordering::Acquire))
+                .filter(|(_, signal)| !signal.paused())
                 .map(|(id, signal)| (id.clone(), signal.tips.lock().unwrap().clone()))
                 .collect();
             match connection.changed(&reports).await {
@@ -89,7 +109,12 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
     }
 }
 
-pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: Arc<Signal>) {
+pub(super) async fn run(
+    mut relay: Relay,
+    journal: Arc<Mutex<Journal>>,
+    signal: Arc<Signal>,
+    root: Option<Arc<Signal>>,
+) {
     let mut active = {
         let log = journal.lock().unwrap();
         let ready = relay.ready(&log);
@@ -97,12 +122,13 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
         relay.pending(&log, &[]) || (!ready && relay.from.is_some())
     };
     loop {
-        if !active || signal.paused.load(Ordering::Acquire) {
+        if !active || signal.paused() {
             signal.wake.notified().await;
         }
+        let revised = root.as_ref().map(|s| s.received.notified());
         let result = {
             let _slot = TRANSFERS.acquire().await.unwrap();
-            if signal.paused.load(Ordering::Acquire) {
+            if signal.paused() {
                 continue;
             }
             let ready = relay.ready(&journal.lock().unwrap());
@@ -136,7 +162,16 @@ pub(super) async fn run(mut relay: Relay, journal: Arc<Mutex<Journal>>, signal: 
                 }
                 relay.pending(&journal.lock().unwrap(), &held)
             }
+            Err(_) if signal.hidden() => false,
             Err(e) => {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    if let (Some(root), Some(revised)) = (&root, revised) {
+                        root.wake.notify_one();
+                        let _ = tokio::time::timeout(Duration::from_secs(5), revised).await;
+                        active = true;
+                        continue;
+                    }
+                }
                 let operation = if signal.ready() { "sync" } else { "enrollment" };
                 eprintln!("Encrypted {operation} pending: {e}");
                 tokio::time::sleep(Duration::from_secs(5)).await;

@@ -211,7 +211,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
   const CORS = {
     "access-control-allow-origin": "*",
-    "access-control-allow-headers": "authorization, content-type, x-base-revision, x-device-token, x-api-key",
+    "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-device-token, x-api-key",
     "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
     "access-control-expose-headers": "retry-after",
   };
@@ -568,10 +568,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if ("error" in input) return input.error;
       if ((await authenticate(req, store, credentials))?.userId !== user) return json({ error: "unauthorized" }, 401);
       if (store.isAccountFenced(user)) return accountClosed();
-      if (input.value === null) return json(store.encrypted.access(user), 200, headers);
+      const usage = { bytes: store.usageTotal(user), limit: quotaFor(user) };
+      if (input.value === null) return json({ ...store.encrypted.access(user), usage }, 200, headers);
       if (!store.hasDatabaseHeadroom(JSON.stringify(input.value).length)) return physicalCapacityPause();
       const result = respondToAdmission(() => store.encrypted.enroll(user, input.value));
-      return result instanceof Response ? json({ error: "Could not update access" }, result.status, headers) : json(result, 200, headers);
+      return result instanceof Response ? json({ error: "Could not update access" }, result.status, headers) : json({ ...result, usage }, 200, headers);
     }
     if (path.startsWith("/api/encrypted/")) {
       const revisions = store.encrypted;
@@ -583,6 +584,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (!match && !probe && !commit && !rotate) return json({ error: "not found" }, 404);
       if (rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
       const library = match?.[1]!, id = match?.[2];
+      const directory = req.headers.get("x-weft-directory");
       const headers = { ...CORS, "cache-control": "private, no-store",
         ...(!id && syncWindow.tracks(user) && {
           "x-weft-window": "1", "access-control-expose-headers": "x-weft-window, retry-after",
@@ -619,7 +621,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           let pending = 0;
           const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
           const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
-            (n, scope) => storageGuard(user, scope, n, pending += n, accessBytes), rotate, device, enrollment));
+            (n, scope) => storageGuard(user, scope, n, pending += n, accessBytes), rotate, device, enrollment, directory));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {
@@ -683,8 +685,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ error: "unauthorized" }, 401);
       }
       const result = staging
-        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, library, n), device)
-        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, library, n), device);
+        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, library, n), device, directory)
+        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, library, n), device, directory);
       if (result instanceof Response) return failure(result);
       return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
     }

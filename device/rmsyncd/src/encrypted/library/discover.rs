@@ -68,6 +68,12 @@ fn documents(root: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>
 
 pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
     let store = Store::new(root);
+    let excluded = weft_revisions::directory::exclusions(entries).map_err(io::Error::other)?;
+    // With no public entries, compare the whole frozen inventory. This
+    // temporary store only verifies the match and never starts a writer.
+    if excluded.len() != entries.len() {
+        store.selection(excluded);
+    }
     let root = &store.xochitl_dir;
     let generation = || FileStamp::from_metadata(&root.metadata()?).ok_or_else(invalid);
     let before = generation()?;
@@ -75,7 +81,9 @@ pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
     let mut expected = BTreeMap::new();
     for entry in entries {
         let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
-        if meta["deleted"] != true && visible.contains(meta["parent"].as_str().ok_or_else(invalid)?)
+        if !store.excluded(&entry.document)
+            && meta["deleted"] != true
+            && visible.contains(meta["parent"].as_str().ok_or_else(invalid)?)
         {
             let item = Listing::read(&meta).ok_or_else(invalid)?;
             if entry.book.is_none() {
@@ -305,6 +313,7 @@ impl Pending {
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         Ok(Some(Entry {
             document: doc.to_owned(),
+            excluded: false,
             metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
             indexed: (tip != first).then_some(tip),
             book: Some(Book {
@@ -321,8 +330,8 @@ impl Directory {
     pub(super) fn enrolling(&self) -> usize {
         self.local
             .books
-            .values()
-            .filter(|p| p.joined.is_none())
+            .iter()
+            .filter(|(doc, p)| !self.hidden.contains(*doc) && p.joined.is_none())
             .count()
     }
 
@@ -353,6 +362,7 @@ impl Directory {
                 weft_revisions::directory::Listing::read(&meta).ok_or_else(invalid)?;
                 Ok(Some(Entry {
                     document: doc,
+                    excluded: false,
                     metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
                     book: None,
                     indexed: None,
@@ -441,7 +451,8 @@ impl Directory {
         for (doc, pending) in &mut self.local.books {
             // A registered book may still be changing keys. Never start
             // a second writer with the credentials from its first upload.
-            if pending.stock != stock.is_some()
+            if self.hidden.contains(doc)
+                || pending.stock != stock.is_some()
                 || pending.joined.is_some()
                 || stock.is_some_and(|f| !f(doc))
                 || entries.iter().any(|e| {
@@ -578,4 +589,35 @@ impl Directory {
         }
         Ok(captured)
     }
+}
+
+#[test]
+fn an_entirely_excluded_import_still_needs_a_matching_tablet() -> io::Result<()> {
+    let live = tempfile::tempdir()?;
+    let check = |entries: &[Entry]| check_import(live.path().to_owned(), entries);
+    let mut entries = vec![];
+    assert!(check(&entries).is_err());
+    for n in 1..=2 {
+        let document = format!("00000000-1111-2222-3333-{n:012}");
+        let parent = entries.first().map_or("", |e| e.document.as_str());
+        let metadata = serde_json::json!({
+            "type":"CollectionType", "visibleName":"Folder", "parent":parent
+        })
+        .to_string();
+        let file = live.path().join(format!("{document}.metadata"));
+        entries.push(Entry {
+            document,
+            metadata: metadata.clone(),
+            excluded: n == 1,
+            book: None,
+            indexed: None,
+        });
+        assert!(check(&entries).is_err());
+        fs::write(&file, metadata.replace("Folder", "Another"))?;
+        assert!(check(&entries).is_err());
+        fs::write(file, metadata)?;
+        check(&entries)?;
+    }
+    assert!(check(&entries[..1]).is_err());
+    Ok(())
 }

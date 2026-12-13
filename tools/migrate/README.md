@@ -4,7 +4,8 @@ The importer reads one account from a local backup. It can’t see unsent edits.
 
 1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.
 2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks. If one is in Trash, restore it, let it sync, then put it back in Trash.
-3. Stop the old clients and relay. Copy the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder to a private machine.
+3. Review **Settings → Storage & sync** on the old release. Leave private items unchecked. The importer carries each exclusion forward, including a folder’s effect on its contents. It converts the history already on the relay and skips the tablet files of excluded items.
+4. Stop the old clients and relay. Copy the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder to a private machine.
 
 Start the new relay with a fresh database at a separate path. It refuses the old schema. Keep the old installation and backup until you verify the imported library.
 
@@ -25,7 +26,9 @@ git archive 7c2d9ea9f4714e1befe1afede3132214aac8bebc | tar -x -C "$WEFT_LEGACY_R
 
 Set `WEFT_SNAPSHOT` to the database file, `WEFT_ACCOUNT` to the owner’s account ID and `WEFT_RELAY` to the destination origin. Set `WEFT_CACHE` to a new directory and `WEFT_KEY_FILE` to a new file outside it. Pick private paths for both.
 
-If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. Resolve any sync exclusions before converting.
+If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. A later web open advances the reading position only if the page still exists.
+
+If an excluded item is missing from the catalogue or needs a page or source from the tablet, conversion stops. Keep both backups. To allow that item to sync, check it and its parent folders on the old release, let the upload finish and take a fresh snapshot. This shares the item with the old relay. If you want it kept private, leave it unchecked and keep the old installation until you have a complete backup.
 
 ```sh
 unset WEFT_API_KEY WEFT_API_KEY_FILE
@@ -62,7 +65,7 @@ bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --from-v1 "$REVI
 bun apps/cli/src/cli.ts doctor
 ```
 
-Setup checks the revision, names, folders and document types against the tablet before stopping sync. If the check fails, keep the original installation and compare the frozen copies. Stay online until `doctor` reports that offline history is ready. Keep this tablet’s profile for future upgrades.
+Setup checks the revision, names, folders and document types against the tablet before stopping sync. If every item is excluded, the frozen tablet inventory must match the imported library. If the check fails, keep the original installation and compare the frozen copies. Stay online until `doctor` reports that offline history is ready. Keep this tablet’s profile for future upgrades.
 
 The old relay and its backups still contain readable data. Keep the old writers stopped during the switch.
 

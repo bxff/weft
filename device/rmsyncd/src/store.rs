@@ -17,12 +17,14 @@ pub(crate) use page_catalogue::Swap;
 pub(crate) enum Ancestor {
     Live,
     Trash,
+    Excluded,
     Cycle,
 }
 
 #[derive(Clone)]
 pub struct Store {
     pub xochitl_dir: PathBuf,
+    excluded: Arc<std::sync::RwLock<std::collections::BTreeSet<String>>>,
     /// Per-page write locks keyed by "doc/page".
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// All pages share one editor index. Lock it after the page lock.
@@ -96,6 +98,7 @@ impl Store {
     pub fn new(xochitl_dir: PathBuf) -> Self {
         Self {
             xochitl_dir,
+            excluded: Arc::default(),
             locks: Arc::new(Mutex::new(HashMap::new())),
             tree_lock: Arc::new(Mutex::new(())),
             stock_owns_index: false,
@@ -279,6 +282,36 @@ impl Store {
         })
     }
 
+    pub(crate) fn selection(&self, ids: std::collections::BTreeSet<String>) {
+        *self.excluded.write().unwrap() = ids.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    }
+
+    pub(crate) fn excluded(&self, doc: &str) -> bool {
+        let ids = self.excluded.read().unwrap();
+        !ids.is_empty() && ids.contains(&doc.to_ascii_lowercase())
+    }
+
+    // A missing metadata file may be a fresh download. Invalid or incomplete
+    // parent chains cannot authorize a capture or an upload.
+    pub(crate) fn hidden(&self, doc: &str) -> io::Result<bool> {
+        if self.excluded(doc) { return Ok(true); }
+        let invalid = || io::Error::other("Incomplete native ancestry");
+        let meta = match read_inventory_metadata(&self.xochitl_dir.join(format!("{doc}.metadata"))) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let Some(v) = meta.get("deleted") {
+            if v.as_bool().ok_or_else(invalid)? { return Ok(true) }
+        }
+        match self.ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?) {
+            Some(Ancestor::Live) => Ok(false),
+            Some(Ancestor::Trash | Ancestor::Excluded) => Ok(true),
+            Some(Ancestor::Cycle) if meta["type"] == "CollectionType" => Ok(false),
+            _ => Err(invalid()),
+        }
+    }
+
     // A valid relay move can still form a cycle with an offline native move.
     pub(crate) fn can_apply_parent(&self, doc: &str, parent: &str) -> bool {
         self.parent_trashed(doc, parent) == Some(false)
@@ -288,15 +321,17 @@ impl Store {
     pub(crate) fn parent_trashed(&self, doc: &str, parent: &str) -> Option<bool> {
         match self.ancestor(doc, parent)? {
             Ancestor::Live => Some(false),
-            Ancestor::Trash => Some(true),
+            Ancestor::Trash | Ancestor::Excluded => Some(true),
             Ancestor::Cycle => None,
         }
     }
 
     pub(crate) fn ancestor(&self, doc: &str, parent: &str) -> Option<Ancestor> {
+        if self.excluded(doc) { return Some(Ancestor::Excluded); }
         let mut ancestor = parent.to_owned();
         let mut visited = std::collections::HashSet::new();
         while !ancestor.is_empty() {
+            if self.excluded(&ancestor) { return Some(Ancestor::Excluded); }
             if ancestor == "trash" {
                 return Some(Ancestor::Trash);
             }

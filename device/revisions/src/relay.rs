@@ -145,6 +145,7 @@ struct Feed {
     url: String,
     auth: Auth,
     live: String,
+    directory: Option<Box<dyn Fn() -> io::Result<String> + Send + Sync>>,
 }
 
 // The companion shares its journal with the file watcher. SDK callers
@@ -274,7 +275,7 @@ impl Feed {
                 .collect();
             let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
             let request = self.client.post(url).body(serde_json::to_vec(&body)?);
-            match self.request(request, 16 << 10).await {
+            match self.write(request, 16 << 10).await {
                 Ok(bytes) => {
                     let ids: Vec<String> = serde_json::from_slice(&bytes)?;
                     if !ids.iter().eq(rows.iter().map(|r| &r.id)) {
@@ -304,7 +305,15 @@ impl Feed {
             url: format!("{origin}/api/encrypted/{library}"),
             auth,
             live: library.into(),
+            directory: None,
         })
+    }
+
+    async fn write(&self, mut request: RequestBuilder, limit: usize) -> io::Result<Vec<u8>> {
+        if let Some(directory) = &self.directory {
+            request = request.header("x-weft-directory", directory()?);
+        }
+        self.request(request, limit).await
     }
 
     async fn request(&self, request: RequestBuilder, limit: usize) -> io::Result<Vec<u8>> {
@@ -330,6 +339,9 @@ impl Feed {
             if let Some(seconds @ 1..=3) = delay {
                 drop(response);
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
+                if let Some(check) = &self.directory {
+                    check()?;
+                }
                 response = request.send().await.map_err(disconnected)?;
             }
         }
@@ -364,8 +376,7 @@ impl Feed {
             .put(format!("{}/{id}?branch={branch}", self.url))
             .header("x-base-revision", parent)
             .body(bytes);
-        let receipt: serde_json::Value =
-            serde_json::from_slice(&self.request(request, 1024).await?)?;
+        let receipt: serde_json::Value = serde_json::from_slice(&self.write(request, 1024).await?)?;
         if receipt["id"] != id {
             return Err(invalid());
         }
@@ -473,6 +484,15 @@ impl Feed {
 }
 
 impl Relay {
+    /// Bind child commits to the directory snapshot that admitted them.
+    /// Reads, directory writes and standalone notebooks have no precondition.
+    pub fn guard_writes(
+        &mut self,
+        directory: impl Fn() -> io::Result<String> + Send + Sync + 'static,
+    ) {
+        self.feed.directory = Some(Box::new(directory));
+    }
+
     /// A tablet shares the encrypted journal between its editor and optional
     /// reMarkable Cloud copy. Keep the existing editor ID on upgrade.
     pub fn select_book(&mut self) {
@@ -744,6 +764,7 @@ pub struct Notebook {
 /// A verified directory snapshot. Each book opens its own journal lazily.
 pub struct Library {
     entries: Vec<crate::directory::Entry>,
+    directory: String,
     cache: std::path::PathBuf,
     key: crate::RecoveryKey,
     api: String,
@@ -810,8 +831,11 @@ impl Library {
             .history()
             .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
-        let entries = key.directory(&head, |at| root.read(at, "directory"))?;
+        let mut entries = key.directory(&head, |at| root.read(at, "directory"))?;
+        let excluded = crate::directory::exclusions(&entries).map_err(io::Error::other)?;
+        entries.retain(|entry| !excluded.contains(&entry.document));
         Ok(Self {
+            directory: format!("{}/{head}", key.library),
             entries,
             cache: cache.into(),
             key,
@@ -834,7 +858,7 @@ impl Library {
             .ok_or_else(invalid)?;
         let book = entry.book.as_ref().ok_or_else(invalid)?;
         let key = entry.notebook(&self.key.relay)?;
-        let child = Notebook::load(
+        let mut child = Notebook::load(
             &self.key.relay,
             &self.api,
             &journal_dir(&self.cache, &book.library)?,
@@ -850,6 +874,8 @@ impl Library {
         {
             return Err(invalid());
         }
+        let directory = self.directory.clone();
+        child.feed.directory = Some(Box::new(move || Ok(directory.clone())));
         Ok(child)
     }
 }

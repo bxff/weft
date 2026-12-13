@@ -343,3 +343,33 @@ test("a library and its encrypted sign-in methods commit, restore and disappear 
     expect(() => commit(first)).toThrow();
   } finally { store.close(); }
 });
+
+test("child writes require the supplied directory to stay current through staging and commit", async () => {
+  const server = startCloud({ port: 0, testLocal: true });
+  try {
+    const log = server.store.encrypted, token = server.store.mintDeviceToken("u", "tablet");
+    const send = (path: string, body: Uint8Array | string, directory: string) =>
+      server.fetch(new Request("http://localhost/api/encrypted/" + path, {
+        method: path === "commit" ? "POST" : "PUT", body,
+        headers: { "x-device-token": token, "x-base-revision": "new", "x-weft-directory": directory },
+      }));
+    const a = digest(packet(1)), b = digest(packet(2)), id = digest(packet(3));
+    const old = library + "/" + a, fresh = library + "/" + b;
+    const put = (directory: string, stage = false) =>
+      send(main + "/" + id + (stage ? "?stage" : "?branch=" + main), packet(3), directory);
+    const commit = (directory: string) => send("commit", JSON.stringify([[main, main, "new", id, ""]]), directory);
+    log.append("u", { library, branch: library, parent: "new", id: a, bytes: packet(1) }, () => null);
+    for (const guard of ["", library, old + "/extra", draft + "/" + a, fresh]) expect((await put(guard)).status).toBe(409);
+    expect((await put(old, true)).status).toBe(200);
+    log.append("u", { library, branch: library, parent: a, id: b, bytes: packet(2) }, () => null);
+    expect((await put(old, true)).status).toBe(409);
+    expect((await put(old)).status).toBe(409);
+    expect((await commit(old)).status).toBe(409);
+    expect(log.sequence("u", main)).toBe(0);
+    expect((await commit(fresh)).status).toBe(200);
+    expect((await put(fresh)).status).toBe(200);
+    log.append("u", { library, branch: draft, parent: b, id, bytes: packet(3) }, () => null);
+    expect((await commit(fresh)).status).toBe(409);
+    expect(log.sequence("u", main)).toBe(1);
+  } finally { server.stop(); }
+});

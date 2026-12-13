@@ -10,7 +10,7 @@ import { prepare, save } from './library'
 // Keep the original op bytes, retired pages and drafts available for offline
 // inspection. Never copy login, token, configuration or device state tables.
 const tables = [
-    'documents', 'templates', 'files', 'pages', 'overlays', 'assets', 'thumbnails',
+    'documents', 'sync_exclusions', 'web_opens', 'templates', 'files', 'pages', 'overlays', 'assets', 'thumbnails',
     'page_ops', 'page_snapshots', 'page_floors', 'page_legacy_snapshot_recovery',
     'page_asset_lineage', 'page_native_ink_reanchors', 'document_imports', 'duplicate_recoveries',
 ]

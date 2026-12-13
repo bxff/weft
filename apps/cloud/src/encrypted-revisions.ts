@@ -301,6 +301,28 @@ export class EncryptedRevisions {
       "SELECT coalesce(max(seq),0) n FROM encrypted_revisions WHERE user_id=? AND library=?").get(user, this.key(scope))!.n;
   }
 
+  head(user: string, library: string, branch = library) {
+    const last = this.db.query<{ id: Identifier }, Identifier[]>(`
+      SELECT id FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? ORDER BY seq DESC LIMIT 1
+    `).get(user, this.key(library), this.key(branch));
+    return last ? hex(last.id) : undefined;
+  }
+
+  // Only an unbranched, current directory can attest a child write. Check
+  // after the request body, inside the transaction publishing the packet.
+  currentDirectory(user: string, root: string, tip: string) {
+    return this.head(user, root) === tip &&
+      !this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND library=?").get(user, this.key(root)) &&
+      this.since(user, root, [tip], 0, "probe") !== null;
+  }
+
+  private guard(user: string, directory?: string | null) {
+    if (directory == null) return null;
+    const pair = /^([a-f0-9]{32})\/([a-f0-9]{64})$/.exec(directory);
+    if (pair && this.currentDirectory(user, pair[1]!, pair[2]!)) return null;
+    return Response.json({ error: "Directory changed" }, { status: 409 });
+  }
+
   private position(user: string, library: Identifier, id: string) {
     return this.db.query<{ seq: number; branch: Identifier }, Identifier[]>(
       "SELECT seq, branch FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
@@ -379,7 +401,12 @@ export class EncryptedRevisions {
     this.db.run("DELETE FROM temp.uploads WHERE expires <= ? OR user = ?", [Date.now(), user ?? null]);
   }
 
-  stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string) {
+  stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string, directory?: string | null) {
+    return this.db.transaction(() => this.guard(user, directory) ??
+      this.stagePart(user, library, id, bytes, admit, device)).immediate();
+  }
+
+  private stagePart(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string) {
     if (this.blocked(user, library, device)) return this.unavailable();
     this.expireUploads();
     const until = Date.now() + 15 * 60_000;
@@ -453,7 +480,7 @@ export class EncryptedRevisions {
     }).immediate(), "at-least-FULL");
   }
 
-  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown) {
+  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown, directory?: string | null) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
     const records: Stored[] = [];
@@ -481,6 +508,8 @@ export class EncryptedRevisions {
       records.push({ library, branch, parent, id, bytes });
     }
     return withFullDurability(this.db, () => this.db.transaction(() => {
+      const changed = this.guard(user, directory);
+      if (changed) throw changed;
       if (records.some(row => this.blocked(user, row.library, device))) throw this.unavailable();
       const conflict = () => Response.json({ error: "Branch changed" }, { status: 409 });
       if (rotate) {
@@ -528,19 +557,16 @@ export class EncryptedRevisions {
     }).immediate(), "at-least-FULL");
   }
 
-  append(user: string, record: Stored, admit: Admission, device?: string) {
+  append(user: string, record: Stored, admit: Admission, device?: string, directory?: string | null) {
     return withFullDurability(this.db, () =>
-      this.db.transaction(() => this.blocked(user, record.library, device) ? this.unavailable()
-        : this.insert(user, record, admit, false, device)).immediate(), "at-least-FULL");
+      this.db.transaction(() => this.guard(user, directory) ?? (this.blocked(user, record.library, device) ? this.unavailable()
+        : this.insert(user, record, admit, false, device))).immediate(), "at-least-FULL");
   }
 
   private insert(user: string, record: Stored, admit: Admission, rotate = false, device?: string) {
     const { library, branch, parent, id, bytes } = record;
     const scope = this.key(library), writer = this.key(branch);
-    const last = this.db.query<{ id: Identifier }, Identifier[]>(`
-      SELECT id FROM encrypted_revisions WHERE user_id=? AND library=? AND branch=? ORDER BY seq DESC LIMIT 1
-    `).get(user, scope, writer);
-    const head = last ? hex(last.id) : undefined;
+    const head = this.head(user, library, branch);
     const prior = this.read(user, library, id);
     if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
 

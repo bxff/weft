@@ -77,7 +77,7 @@ export async function passkey(access: Access, name?: string, credentialId?: stri
 
 type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>>
 type Device = Awaited<ReturnType<typeof browserDevice>>
-type Account = { existing: boolean; root?: string; tag?: string; envelope?: string }
+type Account = { usage?: { bytes: number; limit: number }; existing: boolean; root?: string; tag?: string; envelope?: string }
 type Slots = Record<string, string>
 type Method = 'passkey' | 'recovery' | 'link'
 
@@ -123,6 +123,7 @@ export class LibraryAccess {
         return new LibraryAccess(session, device, record)
     }
 
+    get usage() { return this.record.usage }
     get existing() { return this.record.existing }
     get enrolled() { return !!this.record.envelope }
     get passkey() { return !!this.slots.passkey }

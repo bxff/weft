@@ -11,7 +11,7 @@
         busy: boolean
         pair: () => void
         manage: () => void
-        storage: (() => void) | undefined
+        storage: () => void
     } = $props()
     type Choice = 'passkey' | 'recovery' | 'link' | 'forget'
     let working = $state(false)
@@ -83,7 +83,7 @@
         <h2>Account</h2>
         {#if identity}<p>{identity}</p>{/if}
         <a class="wf-link" href="/settings/keys">Devices and API keys</a>
-        {#if storage}<button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>{/if}
+        <button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>
     </section>
     <section>
         <h2>Your tablet</h2>

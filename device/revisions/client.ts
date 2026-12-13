@@ -252,11 +252,25 @@ function itemName(name: string) {
 }
 
 type Folder = { document: string; metadata: string }
-type Entry = Folder & { indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+type Entry = Folder & { excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+const guard = Symbol()
+
+// Rust validates the tree and returns parents first. Keep each direct
+// exclusion even while the whole folder is paused.
+function listing(entries: Entry[]) {
+    const excluded = new Set<string>(), trash = new Set(['trash'])
+    for (const entry of entries) {
+        const { parent, deleted } = JSON.parse(entry.metadata)
+        if (deleted || trash.has(parent)) trash.add(entry.document)
+        if (entry.excluded || excluded.has(parent)) excluded.add(entry.document)
+    }
+    return { entries, excluded, trash }
+}
+
 function directory(entries: Entry[], library: string) {
     entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
     const bytes = encode(entries)
-    return { bytes, entries: decode(read_directory(bytes, library)) as Entry[] }
+    return { bytes, ...listing(decode(read_directory(bytes, library))) }
 }
 
 export type TabletStatus = 'tablet' | 'requested' | 'returning'
@@ -292,10 +306,10 @@ class RelayUnavailable extends Error {}
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
 type Proof = { file: string; key: ReturnType<typeof parse_recovery_key> }
-type OpenLibrary = {
+type OpenLibrary = ReturnType<typeof listing> & {
     proof?: Proof | undefined
     root: Notebook; key: NotebookKey; token: Token; store: KeyValueStorage; signal: AbortSignal | undefined
-    tip: string; bytes: Uint8Array; entries: Entry[]
+    tip: string; bytes: Uint8Array
 }
 
 // A tab saving a draft and another activating a new key cannot both
@@ -416,6 +430,7 @@ export class Library {
     }
 
     async requestSync(document: string, signal?: AbortSignal) {
+        this.#guard(document)
         const entry = this.#current.entries.find(item => item.document === document)
         if (!entry?.book || !this.#unavailable[entry.book.library]) throw Error('Item already available')
         await this.#checkWindow({ request: entry.book.library }, signal)
@@ -427,6 +442,7 @@ export class Library {
         const { key, store, entries } = this.#current
         const entry = entries.find(item => item.document === document)?.book
         if (!entry || !book.head(entry.library)) throw Error('Wrong notebook')
+        this.#guard(document)
         await book.viewed()
         if (!this.#availability?.free || this.#current.key !== key || this.#unavailable[entry.library] || book.editorUpdate()) return
         const marker = visitKey(key) + entry.library
@@ -480,7 +496,7 @@ export class Library {
             const empty = encode([])
             const tip = await root.commitDirectory('new', undefined, empty, undefined, enroll &&
                 (revision => enroll(JSON.stringify({ version: 2, ...key, revision }))))
-            const library = new Library({ root, key, token, store, signal, tip, bytes: empty, entries: [] })
+            const library = new Library({ root, key, token, store, signal, tip, bytes: empty, ...listing([]) })
             // The root is committed. A failed status read must not orphan its key.
             await library.#checkWindow().catch(() => {})
             return library
@@ -543,7 +559,7 @@ export class Library {
             const bytes = await root.read(at, 'directory')
             if (!bytes) throw Error('Missing directory')
             const entries: Entry[] = decode(proof ? proof.key.read_directory(bytes, at) : read_directory(bytes, library))
-            return { tip: at, bytes, entries }
+            return { tip: at, bytes, ...listing(entries) }
         }
         if (proof && pin === proof.key.revision && tip !== pin) await read(pin)
         return read(tip)
@@ -574,7 +590,7 @@ export class Library {
         if (!proof) return
         const saved = new Set(JSON.parse(proof.file).pins.map(([id]: [string]) => id))
         for (const { document, book } of entries) {
-            if (book && saved.has(book.library)) (await this.open(document)).book.close()
+            if (book && saved.has(book.library)) (await this.#open(document)).book.close()
         }
     }
 
@@ -587,7 +603,7 @@ export class Library {
         let size = 0
         for (const entry of entries) {
             if (!entry.book) continue
-            const { book, library } = await this.open(entry.document)
+            const { book, library } = await this.#open(entry.document)
             try {
                 if ((await book.pending()).length) throw Error('Sync pending edits before saving')
                 const pair: [string, string[]] = [library, book.confirmedTips()]
@@ -652,19 +668,34 @@ export class Library {
     }
 
     list(visibleOnly = false) {
-        const items = this.#current.entries.map(({ document, metadata, book, indexed }) => ({
-            document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
-            listingRevision: indexed ?? book?.revision ?? this.#current.tip,
-            ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
-        }))
-        if (!visibleOnly) return items
-        // Parents come first. Excluding a folder excludes its descendants.
-        const visible = new Set([''])
-        return items.filter(({ document, metadata }) => {
-            if (metadata.deleted || !visible.has(metadata.parent)) return false
-            visible.add(document)
-            return true
-        })
+        const { entries, tip, excluded, trash } = this.#current
+        return entries.filter(({ document }) => !visibleOnly || !trash.has(document) && !excluded.has(document))
+            .map(({ document, metadata, book, indexed, excluded: direct }) => ({
+                document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
+                listingRevision: indexed ?? book?.revision ?? tip,
+                ...(trash.has(document) && { trashed: true }),
+                ...(excluded.has(document) && { excluded: direct ? 'item' as const : 'folder' as const }),
+                ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
+            }))
+    }
+
+    async setSync(document: string, enabled: boolean) {
+        const { tip, entries, excluded, trash } = this.#current
+        const entry = entries.find(item => item.document === document)
+        if (typeof enabled !== 'boolean' || !entry || trash.has(document) || excluded.has(JSON.parse(entry.metadata).parent))
+            throw Error('Check the parent folder first')
+        if (!!entry.excluded === !enabled) return
+        const updated = { ...entry }
+        if (enabled) delete updated.excluded
+        else updated.excluded = true
+        await this.#save(tip, entries.map(item => item === entry ? updated : item))
+    }
+
+    #guard(document: string) {
+        const { key, tip, trash, excluded } = this.#current
+        if (excluded.has(document) || trash.has(document))
+            throw Object.assign(Error('Sync is off for this item'), { status: 423 })
+        return key.library + '/' + tip
     }
 
     // Keep the document ID across retries. The first page and its key
@@ -750,7 +781,7 @@ export class Library {
                         : await prepareBook(this, newNotebookKey(relay), document, name, parent, lifetime, media)
                     if (media) {
                         this.#imports.set(media.file, { identity, prepared })
-                        await Notebook[transfer](prepared, relay, token, lifetime)
+                        await Notebook[transfer](prepared, relay, token, lifetime, this.#current.key.library + '/' + tip)
                     }
                 }
                 // A retry may reuse the encrypted parts, never its earlier
@@ -878,8 +909,9 @@ export class Library {
         // A second tab may have created the document since the editor opened.
         if (active && !refreshed) await this.refresh(signal)
         let waiting = 0
-        for (const { document, book } of this.#current.entries) {
-            if (!book) continue
+        const { entries, trash, excluded } = this.#current
+        for (const { document, book } of entries) {
+            if (!book || trash.has(document) || excluded.has(document)) continue
             const writing = pending.has(prefix + book.library), reading = viewed.has(visits + book.library)
             if (!writing && !reading) continue
             signal.throwIfAborted()
@@ -907,6 +939,16 @@ export class Library {
     }
 
     async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
+        this.#guard(document)
+        const item = await this.#open(document, mode, stop)
+        try { this.#guard(document) }
+        catch (error) { item.book.close(); throw error }
+        return item
+    }
+
+    // Key checks and rotation must include previously synced history even
+    // for excluded notebooks. Writes still require the current selection.
+    async #open(document: string, mode: Access = 'online', stop?: AbortSignal) {
         const { key: { relay }, entries, token, store, signal } = this.#current
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
@@ -929,6 +971,7 @@ export class Library {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
         }
+        child.book[guard] = () => this.#guard(document)
         return child
     }
 
@@ -1006,7 +1049,7 @@ export class Library {
         for (const entry of entries) {
             if (!entry.book) { next.push(entry); continue }
             if (markers.length >= 4095) throw Error('Library too large to change keys')
-            const { book } = await this.open(entry.document)
+            const { book } = await this.#open(entry.document)
             try {
                 const marker = await book[rotate](entry.book.key)
                 add(marker.row)
@@ -1131,6 +1174,7 @@ function readKey(file: string, relay: string) {
 const busyEditors = new WeakSet<KeyValueStorage>()
 
 export class Notebook {
+    [guard]?: () => string
     private readonly history: History
     private readonly library: string
     private readonly url: string
@@ -1158,9 +1202,10 @@ export class Notebook {
         this.history = new History(vaultFor(credential))
     }
 
-    static async [transfer]({ entry, parts, initial }: NewBook, relay: string, token: Token, signal: AbortSignal) {
+    static async [transfer]({ entry, parts, initial }: NewBook, relay: string, token: Token, signal: AbortSignal, directory: string) {
         const { key, library } = entry.book!
         const book = new Notebook({ relay, library, key }, token, new MemoryStorage())
+        book[guard] = () => directory
         try {
             for (const [i, body] of parts.entries()) {
                 const [, , , id, inline] = initial[i]!
@@ -1511,7 +1556,8 @@ export class Notebook {
         const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
         const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
-            headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
+            headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }),
+                ...((parent || path === 'commit') && this[guard] && { 'x-weft-directory': this[guard]() }) },
             ...(body && { body: new Uint8Array(body) }),
         }).catch(error => {
             if (signal?.aborted || !(error instanceof TypeError)) throw error

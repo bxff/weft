@@ -3,6 +3,10 @@ title: Library and PDFs
 description: Organize notebooks, import pages and move notes onto a revised PDF.
 ---
 
+## Choose what syncs
+
+In [Settings](/settings), open **Storage & sync**. Uncheck a notebook or folder to pause it. It disappears from **My files** in Weft. Copies already saved on the relay stay there. Check it again to resume. A notebook you paused separately stays paused when you turn its folder back on.
+
 ## Free sync
 
 If your account uses the 50-day window, choose **Settings → Storage & sync** in [Library](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
