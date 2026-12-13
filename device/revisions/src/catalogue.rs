@@ -686,7 +686,15 @@ pub fn complete(
     let (pdf, epub) = (has("pdf"), has("epub"));
     let actual = content["fileType"].as_str().ok_or(crate::INVALID)?;
     let ready = match actual {
-        "notebook" => !pdf && !epub && pages.iter().all(|id| has(&format!("{id}/ink"))),
+        "notebook" => {
+            // The counter may lag an insertion. Check every listed file,
+            // and wait if the tablet says more pages are still to come.
+            !pdf && !epub
+                && content
+                    .get("pageCount")
+                    .is_none_or(|n| n.as_u64().is_some_and(|n| n <= pages.len() as u64))
+                && pages.iter().all(|id| has(&format!("{id}/ink")))
+        }
         "pdf" => pdf && !epub,
         "epub" => epub,
         _ => false,
@@ -879,16 +887,41 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
 }
 
 #[test]
+fn a_partial_notebook_is_not_a_complete_inventory() {
+    let id = "40000000-0000-0000-0000-000000000000";
+    let retired = "50000000-0000-0000-0000-000000000000";
+    let ink = format!("{id}/ink");
+    for mut doc in [
+        json!({"fileType":"notebook","formatVersion":1,"pages":[id]}),
+        json!({"fileType":"notebook","formatVersion":2,"coverPageNumber":-1,
+            "cPages":{"pages":[{"id":retired,"deleted":{"value":1}},{"id":id,"idx":{"value":"aa"}}]}}),
+    ] {
+        let ready = |v: &Value| complete(v, None, |k| k == ink).is_ok();
+        assert!(ready(&doc));
+        doc["pageCount"] = json!(1);
+        assert!(ready(&doc));
+        doc["pageCount"] = json!(2);
+        assert!(!ready(&doc));
+    }
+    let inserted = json!({"fileType":"notebook", "pageCount":1, "formatVersion":2,
+        "cPages":{"pages":[{"id":id,"idx":{"value":"aa"}},{"id":retired,"idx":{"value":"ab"}}]}});
+    assert!(complete(&inserted, None, |k| k.ends_with("/ink")).is_ok());
+    assert!(complete(&inserted, None, |k| k == ink).is_err());
+}
+
+#[test]
 fn reading_a_source_does_not_enable_notebook_reordering() {
     let id = "40000000-0000-0000-0000-000000000000";
     let mut legacy = json!({"fileType":"epub","pages":[id],"redirectionPageMap":[0]});
     assert_eq!(document_order(&legacy).unwrap(), [id]);
+    assert!(complete(&legacy, None, |k| k == "epub").is_ok());
     assert!(live_order(&legacy).is_none());
     legacy["redirectionPageMap"] = json!([-2]);
     assert!(document_order(&legacy).is_none());
     let mut pdf = json!({"fileType":"pdf","formatVersion":2,
         "cPages":{"pages":[{"id":id,"idx":{"value":"aa"},"redir":{"value":0}}]}});
     assert_eq!(document_order(&pdf).unwrap(), [id]);
+    assert!(complete(&pdf, None, |k| k == "pdf").is_ok());
     assert!(live_order(&pdf).is_none());
     pdf["cPages"]["pages"][0]["id"] = json!("../other");
     assert!(document_order(&pdf).is_none());
