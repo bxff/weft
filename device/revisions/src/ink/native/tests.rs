@@ -642,6 +642,11 @@ fn a_restore_covers_the_middle_of_an_offline_writer_suffix() -> std::io::Result<
     save(&mut log, &stock, &base)?;
     merge(&mut log)?;
     let last = log.history().head(&live).unwrap();
+    let incoming = log.history().head(&stock).unwrap();
+    assert_eq!(
+        log.history().replay(&last, &key).unwrap(),
+        log.history().replay(&incoming, &key).unwrap()
+    );
     let changes = log.history().page_restore(&last, &first, id).unwrap();
     let bytes = log
         .history()

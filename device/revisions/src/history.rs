@@ -1097,7 +1097,7 @@ impl History {
                         && (prior != local || observed)
                         && diverged;
                 }
-                if let Some(result) = files.get(key) {
+                if let Some(result) = files.get_mut(key) {
                     if check && !diverged {
                         return Err(INVALID);
                     }
@@ -1105,6 +1105,11 @@ impl History {
                         && (!can_resolve || prior == local && !observed || result.value.is_none())
                     {
                         return Err(INVALID);
+                    }
+                    // A byte-identical resolution can reuse the source's
+                    // verified checkpoint rather than replaying both paths.
+                    if observed && native_ink(key) && incoming == result.value {
+                        result.from_source = true;
                     }
                     continue;
                 }
