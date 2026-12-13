@@ -223,6 +223,10 @@ The synchronous `library.keyFile` getter skips this check. It preserves a versio
 
 If you register the same notebook in two libraries and change keys in one, open the notebook there and pass its new `keyFile` to `otherLibrary.add([keyFile])`. This updates the key and keeps the notebook in its folder. If the key changes again during the update, repeat with the latest file.
 
+On [Free sync](https://weft.page/docs/library#free-sync), an item’s `availability` can be `tablet`, `requested` or `returning`. The local HTTP adapter returns the same values. A read of one of these items fails with `423`. Use `await library.requestSync(item.document)` or `POST /api/documents/{id}/sync` to request a return. After a refresh, an absent `availability` means you can try to open it.
+
+For an interactive editor, call `await library.markOpened(item.document, book)` once the current page is editable. Pass `true` as the third argument when offline. Call `library.resumeEdits(signal)` after reconnecting. Background reads and sync requests leave the 50-day window unchanged.
+
 Each item in `library.list(true)` includes a `listingRevision`. To move one, call `await library.updateItem(item.document, item.listingRevision, { parent: folderId })`. Include `name` or `pinned` to change them in the same save.
 
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.

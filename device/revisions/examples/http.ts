@@ -17,8 +17,8 @@ async function body(req: Request) {
 }
 
 async function handle(req: Request, url: URL, library: Library) {
-    const list = () => library.list(true).map(({ document: id, kind: type, metadata, listingRevision }) =>
-        ({ id, type, name: metadata.visibleName, parent: metadata.parent, pinned: metadata.pinned ?? false, listingRevision }))
+    const list = () => library.list(true).map(({ document: id, kind: type, metadata, listingRevision, availability }) =>
+        ({ id, type, name: metadata.visibleName, parent: metadata.parent, pinned: metadata.pinned ?? false, listingRevision, availability }))
     const [, , , document, pages, page, resource, file, extra] = url.pathname.split('/')
     const get = req.method === 'GET'
     const selected = url.searchParams.get('revision')
@@ -43,6 +43,12 @@ async function handle(req: Request, url: URL, library: Library) {
         return json({ id, doc: list().find(doc => doc.id === id) })
     }
     if (item.type === 'folder') return create || get && !pages && !selected ? json({ id, doc: item }) : missing()
+    if (pages === 'sync') {
+        if (req.method !== 'POST' || page !== undefined) return missing()
+        if (item.availability === 'tablet') await library.requestSync(id, req.signal)
+        const doc = list().find(entry => entry.id === id)
+        return json({ id, doc }, doc?.availability ? 202 : 200)
+    }
     const { book, tip } = await library.open(id)
     try {
         const bytes = async (at: string, key: string) => {
@@ -112,6 +118,7 @@ export function serve(relay: string, keyFile: string, port = 0) {
                 finally { library.close() }
             } catch (error) {
                 const status = (error as { status?: number })?.status
+                if (status === 423) return json({ error: 'Open this item on your tablet to sync it' }, status)
                 if (status && status >= 400 && status <= 599) return json({ error: 'Request failed' }, status)
                 if (error instanceof Error && ['Document ID already in use', 'Editor is busy', 'Page history changed'].includes(error.message))
                     return json({ error: error.message }, 409)

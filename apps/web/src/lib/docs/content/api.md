@@ -29,6 +29,8 @@ curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS"
 curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS/$DOC_ID"
 ```
 
+If a document needs a tablet, the list includes `availability` and reads return `423`. Send `POST /api/documents/{id}/sync` to request it. A `202` means it’s queued or syncing. Check the list again. Once `availability` disappears, use the same document ID.
+
 ## Create or move an item
 
 Send JSON with `Content-Type: application/json` and the same `x-api-key` header.
