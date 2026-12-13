@@ -1,4 +1,6 @@
-# weft
+<p align="center">
+  <a href="https://weft.page/"><img src="./apps/web/static/weft.svg" alt="Weft" width="72" height="72"></a>
+</p>
 
 Weft syncs edits between your reMarkable tablet and [tldraw](https://tldraw.dev) in the browser
 using the tablet’s [native `.rm` format](https://weft.page/docs/tools#npm-packages).
@@ -14,5 +16,4 @@ bun run dev                      # http://localhost:5173
 bun run test
 ```
 
-Weft’s source is under the [MIT License](./LICENSE). A public web deployment needs a [tldraw license key](https://tldraw.dev/community/license) for its domain.
-Weft follows the tablet’s text layout and line breaks. The browser uses native font metrics when a font profile is available, with [Noto fonts](./apps/web/static/licenses/noto.txt) as the open-source fallback.
+Weft’s source is under the [MIT License](./LICENSE).

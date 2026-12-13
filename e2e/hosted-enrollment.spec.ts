@@ -95,6 +95,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         url.origin === origin &&
                         (
                             url.pathname === '/install' ||
+                            url.href === origin + '/weft.svg' ||
                             /^\/(?:_app|fonts)\//.test(url.pathname) ||
                             (req.resourceType() === 'image' && /^\/setup\/paper-pro-[\w-]+-scene-(?:mobile|medium|desktop)\.webp$/.test(url.pathname))
                         )

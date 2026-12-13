@@ -23,7 +23,9 @@
 </script>
 
 <header class="wf-topbar">
-    <a href="/" class="wf-wordmark select-none">weft</a>
+    <a href="/" class="wf-wordmark select-none">
+        <img src="/weft.svg" alt="weft" width="38" height="38" />
+    </a>
     <nav class="wf-topnav" aria-label={libraryAccount ? 'Library account' : undefined}>
         {#if libraryAccount}
             {@render libraryAccount()}
