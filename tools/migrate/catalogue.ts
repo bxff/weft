@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
-import { digest, history, json, record, type PageReader } from './history'
+import { digest, history, Invalid, json, record, type PageReader } from './history'
 import type { Item } from './library'
 
 type Entry = {
@@ -24,8 +24,6 @@ export interface Reader extends PageReader {
 
 const uuid = /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/i
 const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-// OS errors and malformed JSON can include tablet paths or notebook contents.
-export class Invalid extends Error {}
 export function directory(path: string) {
     path = resolve(path)
     if (!lstatSync(path).isDirectory()) throw new Invalid('Invalid backup directory')
@@ -155,7 +153,10 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
                         return image ? readFileSync(image) : undefined
                     })
                 }
-            } catch { throw new Invalid('Incomplete or damaged page history') }
+            } catch (error) {
+                if (error instanceof Invalid) throw error
+                throw new Invalid('Incomplete or damaged page history')
+            }
         }
         yield { document: id, metadata: metadata ?? JSON.stringify(fields), book: {
             content, history: saves(pages), ...(source && { source }), ...(type === 'epub' && pdf && { rendered: pdf }),

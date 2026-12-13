@@ -3,8 +3,8 @@ import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync 
 import { join, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { init } from '../../device/revisions/client'
-import { catalogue, checkAccount, directory, file, Invalid, type Reader } from './catalogue'
-import { digest, json } from './history'
+import { catalogue, checkAccount, directory, file, type Reader } from './catalogue'
+import { digest, Invalid, json } from './history'
 import { prepare, save } from './library'
 
 // Keep the original op bytes, retired pages and drafts available for offline
@@ -14,7 +14,8 @@ const tables = [
     'page_ops', 'page_snapshots', 'page_floors', 'page_legacy_snapshot_recovery',
     'page_asset_lineage', 'page_native_ink_reanchors', 'document_imports', 'duplicate_recoveries',
 ]
-function* originals(snapshot: string, user: string) {
+type ReadOp = (row: { op: Uint8Array; rawLength: number | null }) => Uint8Array
+function* originals(snapshot: string, user: string, readStoredOp: ReadOp) {
     const db = new Database(snapshot, { readonly: true })
     try {
         let root: string | undefined
@@ -22,6 +23,13 @@ function* originals(snapshot: string, user: string) {
             const rows = db.query<Record<string, unknown>, [string]>(`SELECT * FROM ${table} WHERE user_id = ?`)
             for (const row of rows.iterate(user)) {
                 delete row.user_id
+                // A retired page or a newer checkpoint can hide a damaged packed operation.
+                if (table === 'page_ops' && 'stored_op' in row) {
+                    if (!(row.stored_op instanceof Uint8Array)) throw new Invalid('Damaged backup data')
+                    row.op = readStoredOp({ op: row.stored_op, rawLength: row.op_raw_len as number | null })
+                    delete row.stored_op
+                    delete row.op_raw_len
+                }
                 if (table === 'files' || table === 'page_snapshots') {
                     root ??= directory(snapshot + '-files')
                     const name = win32.basename(String(row.path))
@@ -87,11 +95,12 @@ async function main() {
     const wasm = new URL('../../device/target/revisions/weft_revisions_bg.wasm', import.meta.url)
     await init({ module_or_path: await Bun.file(wasm).arrayBuffer() })
     const { CloudStore } = await load('store')
+    const { readStoredOp } = await load('op-storage')
     const db: Reader & { close(): void } = new CloudStore(snapshot, { readOnly: true })
     try {
         checkAccount(db, user)
         async function* library() {
-            const capsule = writeCapsule(...args, originals(snapshot, user))
+            const capsule = writeCapsule(...args, originals(snapshot, user, readStoredOp))
             verify(capsule)
             save(archive, json(capsule))
             yield* catalogue(db, user, snapshot, process.env.WEFT_TABLET)

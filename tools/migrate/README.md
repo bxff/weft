@@ -1,6 +1,10 @@
 # Import a library
 
-Finish syncing every browser and tablet with the previous release. If the old installation runs paired sync, use that release’s `weft setup --weft-only` and keep both tablet directories. Stop the old writers and relay, then back up the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder. The importer reads one account at a time from a copy of the closed database and files on a private machine. It can’t see unsent edits.
+The importer reads one account from a local backup. It can’t see unsent edits.
+
+1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.
+2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks. If one is in Trash, restore it, let it sync, then put it back in Trash.
+3. Stop the old clients and relay. Copy the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder to a private machine.
 
 Start the new relay with a fresh database at a separate path. It refuses the old schema. Keep the old installation and backup until you verify the imported library.
 
@@ -21,12 +25,14 @@ git archive 7c2d9ea9f4714e1befe1afede3132214aac8bebc | tar -x -C "$WEFT_LEGACY_R
 
 Set `WEFT_SNAPSHOT` to the database file, `WEFT_ACCOUNT` to the owner’s account ID and `WEFT_RELAY` to the destination origin. Set `WEFT_CACHE` to a new directory and `WEFT_KEY_FILE` to a new file outside it. Pick private paths for both.
 
-If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. Resolve sync exclusions and retrieve any tablet-only notebooks before converting.
+If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. Resolve any sync exclusions before converting.
 
 ```sh
 unset WEFT_API_KEY
 bun --no-env-file --no-install tools/migrate/index.ts --prepare
 ```
+
+If the old reader cannot replay a saved edit, conversion stops. Keep the original backup. Earlier recovery drafts stay in the local archive and never replace a live page.
 
 Some older browser shapes refer to strokes that have since been erased on the tablet. The importer keeps the original revision, then saves a copy of the browser shapes without those links. It leaves the tablet ink alone.
 

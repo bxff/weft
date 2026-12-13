@@ -9,11 +9,14 @@ type Point = { kind: 'op' | 'revert' | 'snapshot'; seq: number; snapSeq?: number
 type Page = { rm: Uint8Array; overlay: OverlayDocument }
 type Head = { nativeBase64: string | null; nativeSha256: string; overlay: OverlayDocument; missingAssets: string[] }
 
+// Only this error can reach the terminal. Parser errors can include notebook contents.
+export class Invalid extends Error {}
+
 export interface PageReader {
     historyPoints(...args: [...Address, number]): Point[]
     truncationFloor(...args: Address): number
     getSnapshotBytes(...args: [...Address, number, true]): Uint8Array | null
-    stateAt(...args: [...Address, number]): Page
+    stateWithErasesAt(...args: [...Address, number, true]): Page
     readRecoveryPage(...args: [...Address, null, null]): { body: Head | null } | null
     assetCatalogue(...args: Address): { files: string[]; digests: Record<string, string> }
     getAsset(...args: [...Address, string]): Uint8Array | null
@@ -92,7 +95,11 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
             if (!data) throw Error('Missing checkpoint')
             yield save(point, decodeSnapshot(data))
         } else {
-            yield save(point, db.stateAt(...address, point.seq))
+            // The old reader's default replay silently skips unknown operations.
+            let state: Page
+            try { state = db.stateWithErasesAt(...address, point.seq, true) }
+            catch { throw new Invalid('The pinned reader cannot replay a saved edit. Keep the original backup.') }
+            yield save(point, state)
         }
     }
     const head = db.readRecoveryPage(...address, null, null)?.body

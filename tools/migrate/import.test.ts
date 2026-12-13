@@ -31,6 +31,7 @@ test('the offline copy includes retired pages from just one owner', async () => 
         const source = new CloudStore(live)
         const ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
         const checkpoint = encodeSnapshot(ink, { shapes: [] })
+        const wire = Buffer.from(JSON.stringify({ op: 'earlier', data: 'a'.repeat(512) }))
         try {
             source.putDocuments('owner', JSON.stringify({ documents: [
                 { id: doc, name: 'V1', type: 'notebook', pages: [{ id: page }] },
@@ -38,10 +39,13 @@ test('the offline copy includes retired pages from just one owner', async () => 
             source.putPage('owner', doc, page, '', ink, 'tablet')
             source.putSnapshot('owner', doc, retired, checkpoint)
             source.putSnapshot('other', doc, retired, checkpoint)
+            source.appendOps('owner', doc, retired, [wire], 'browser')
             source.db.run('VACUUM INTO ?', [snapshot])
             source.db.run('UPDATE pages SET bytes = ?', [RmDocument.empty(crypto.randomUUID()).serialize()])
             source.db.run('VACUUM INTO ?', [snapshot + '.bad'])
         } finally { source.close() }
+        const { rewriteOpStorage } = await import(join(root, 'apps/cloud/src/op-storage.ts'))
+        expect(rewriteOpStorage(snapshot, 'pack').rows).toBe(1)
         cpSync(live + '-files', snapshot + '-files', { recursive: true })
         cpSync(live + '-files', snapshot + '.bad-files', { recursive: true })
         expect(await run('--prepare', snapshot + '.bad')).toBe(1)
@@ -51,8 +55,10 @@ test('the offline copy includes retired pages from just one owner', async () => 
         expect((await Bun.file(key).json()).revision).toMatch(/^[a-f0-9]{64}$/)
         expect(await run('--extract-originals')).toBe(0)
         const rows = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line).row)
-        expect(rows.filter(r => r.page === retired).map(r => r.bytes.base64))
-            .toEqual([Buffer.from(checkpoint).toString('base64')])
+        const older = rows.filter(r => r.page === retired)
+        expect(older.map(r => (r.bytes ?? r.op).base64).sort()).toEqual([
+            Buffer.from(checkpoint).toString('base64'), wire.toString('base64'),
+        ].sort())
         rmSync(output)
         truncateSync(join(cache, (await Bun.file(key + '.originals').json()).id), 30)
         expect(await run('--extract-originals')).toBe(1)
@@ -140,6 +146,9 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         expect(JSON.parse(rows.at(-1)![page + '/overlay'])).toEqual({ shapes: [{ ...label, rendered: [
             { partKey: 'mixed', contentHash: '', items: [{ authorUuid, clock }] },
         ] }] })
+
+        source.appendOps('owner', document, page, [Buffer.from('{"op":"future-page-change"}')], 'browser')
+        await expect(readHistory()).rejects.toThrow('cannot replay')
     } finally {
         source.close()
         rmSync(dir, { recursive: true, force: true })
