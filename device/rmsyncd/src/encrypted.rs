@@ -759,7 +759,7 @@ fn start(
                         book.join(copy, id).await?;
                         pin = None;
                     }
-                    book.update(copy).await
+                    book.update(copy).await.map(drop)
                 };
                 if let Err(e) = step.await {
                     let operation = if pin.is_some() {

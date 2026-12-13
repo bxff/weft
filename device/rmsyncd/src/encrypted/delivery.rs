@@ -212,12 +212,13 @@ impl Change<'_> {
 impl Notebook {
     // Resume the sealed receipt before scanning. Otherwise a restart between
     // rename and acknowledgement could turn our own install into a pen edit.
-    pub(super) async fn update(&mut self, local: Local<'_>) -> io::Result<()> {
+    pub(super) async fn update(&mut self, local: Local<'_>) -> io::Result<bool> {
+        let mut installed = false;
         local.verify()?;
         if let Some(branch) = local.writer {
             let pending = self.journal.lock().unwrap().delivery(branch, true)?;
             if let Some(delivery) = pending {
-                self.install(local, delivery, true).await?;
+                installed |= self.install(local, delivery, true).await?;
                 local.wake.notify_one();
             }
         }
@@ -240,21 +241,28 @@ impl Notebook {
                 next
             };
             if let Some(delivery) = next {
-                self.install(local, delivery, false).await?;
+                installed |= self.install(local, delivery, false).await?;
                 local.wake.notify_one();
             }
         }
-        Ok(())
+        Ok(installed)
     }
 
-    async fn install(&self, local: Local<'_>, delivery: Delivery, resume: bool) -> io::Result<()> {
+    async fn install(
+        &self,
+        local: Local<'_>,
+        delivery: Delivery,
+        resume: bool,
+    ) -> io::Result<bool> {
         let state = local.state;
         let store = &state.store;
         let doc = &self.document;
         let (changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
         local.verify()?;
         if delivery.committed {
-            return self.finish(local, &delivery, &changes);
+            return self
+                .finish(local, &delivery, &changes)
+                .map(|_| !changes.is_empty());
         }
         let check = || self.check(store, &changes, &delivery, &pages);
         if resume && delivery.keys.len() == 1 {
@@ -263,7 +271,10 @@ impl Notebook {
                     if local.stock.is_some() {
                         return Err(invalid());
                     }
-                    return self.resume_pen(store, change, &delivery, &pages).await;
+                    return self
+                        .resume_pen(store, change, &delivery, &pages)
+                        .await
+                        .map(|_| false);
                 }
             }
         }
@@ -277,7 +288,7 @@ impl Notebook {
                 log.stage_delivery(&delivery)?;
             }
             local.verify()?;
-            return log.finish_delivery(&delivery, || Ok(()));
+            return log.finish_delivery(&delivery, || Ok(())).map(|_| false);
         }
         let mut guards = Vec::new();
         for page in changes
@@ -434,7 +445,7 @@ impl Notebook {
                 return Err(invalid());
             }
         }
-        self.finish(local, &delivery, &changes)
+        self.finish(local, &delivery, &changes).map(|_| true)
     }
 
     // A pen save can land between installing a page and committing its

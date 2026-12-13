@@ -1,6 +1,8 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
 mod discover;
+#[cfg(any(test, target_os = "linux"))]
+mod mirror;
 mod rotation;
 use super::*;
 use crate::server::AppState;
@@ -20,6 +22,8 @@ struct OpenBook {
     indexed: Arc<Mutex<Option<String>>>,
     checked: Option<(String, String)>,
     waiting: Option<String>,
+    #[cfg(any(test, target_os = "linux"))]
+    stock: Files,
 }
 
 impl OpenBook {
@@ -30,6 +34,8 @@ impl OpenBook {
             indexed: Arc::default(),
             checked: None,
             waiting: None,
+            #[cfg(any(test, target_os = "linux"))]
+            stock: Files::new(),
         }
     }
 
@@ -111,6 +117,8 @@ pub(super) struct Directory {
     pending: BTreeMap<String, discover::Pending>,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
 }
 
 impl Key {
@@ -145,6 +153,8 @@ impl Key {
             journal: Mutex::new(journal),
             pending,
             dirty: false,
+            #[cfg(target_os = "linux")]
+            paired: None,
             relay,
             opened: BTreeMap::new(),
             renewing: BTreeMap::new(),
@@ -230,6 +240,14 @@ impl Directory {
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
         let additions = tokio::task::block_in_place(|| self.scan(&entries, sync, state, registry))?;
+        #[cfg(target_os = "linux")]
+        if let Some((peer, stock)) = self.paired.clone() {
+            if let Err(e) = self.project(&entries, registry, &peer, &stock).await {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    eprintln!("Encrypted paired sync pending: {e}");
+                }
+            }
+        }
         if offline || (!changed && additions.is_empty()) {
             return Ok(false);
         }
@@ -459,38 +477,56 @@ impl Directory {
             return Ok(Some(open));
         }
 
-        let store = &state.store;
-        let path = store.xochitl_dir.join(format!("{doc}.metadata"));
-        if restore::absent(&path)? {
-            store.publish_document_metadata(
-                doc,
-                parent,
-                entry.metadata.as_bytes(),
-                0o666,
-                || {
-                    for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
-                        if !restore::absent(&store.xochitl_dir.join(format!("{doc}{suffix}")))? {
-                            return Err(invalid());
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            let current: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
-            if current["type"] != "CollectionType"
-                || current["parent"] != parent
-                || current["deleted"] == true
-                || !store.can_apply_parent(doc, parent)
-            {
-                return Err(invalid());
-            }
-        }
+        Self::folder(entry, parent, state, &|| true)?;
         if let Some(bus) = &state.dbus {
             if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
                 return Err(io::Error::other("Editor reload pending"));
             }
         }
         Ok(None)
+    }
+
+    fn folder(
+        entry: &Entry,
+        parent: &str,
+        state: &AppState,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> io::Result<bool> {
+        let doc = &entry.document;
+        let store = &state.store;
+        let path = store.xochitl_dir.join(format!("{doc}.metadata"));
+        let validate = || {
+            if !current() {
+                return Err(invalid());
+            }
+            for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
+                if !restore::absent(&store.xochitl_dir.join(format!("{doc}{suffix}")))? {
+                    return Err(invalid());
+                }
+            }
+            Ok(())
+        };
+        if restore::absent(&path)? {
+            store.publish_document_metadata(
+                doc,
+                parent,
+                entry.metadata.as_bytes(),
+                0o666,
+                validate,
+            )?;
+            return Ok(true);
+        }
+        if store.stock_owns_index {
+            validate()?;
+        }
+        let current: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
+        if current["type"] != "CollectionType"
+            || current["parent"] != parent
+            || current["deleted"] == true
+            || !store.can_apply_parent(doc, parent)
+        {
+            return Err(invalid());
+        }
+        Ok(false)
     }
 }

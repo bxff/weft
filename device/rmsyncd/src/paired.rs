@@ -369,6 +369,8 @@ mod tests {
         assert!(!session.has_baseline());
         session.baseline = Some(admission.clone());
         assert!(session.has_baseline());
+        session.captured = Some(admission.clone());
+        assert!(session.has_capture());
 
         let mut changed_protocol = state.clone();
         assert!(changed_protocol.record_flag(6, 6));
@@ -379,6 +381,7 @@ mod tests {
         assert!(!admission.matches(&state));
         admission.editor.send_replace(state);
         assert!(!session.has_baseline());
+        assert!(!session.has_capture());
     }
 }
 
@@ -386,7 +389,7 @@ mod tests {
 struct Session {
     active: Option<Active>,
     failed: bool,
-    captured: bool,
+    captured: Option<ObservationAdmission>,
     baseline: Option<ObservationAdmission>,
 }
 
@@ -397,11 +400,16 @@ pub(crate) struct Projection<'a> {
 
 impl Projection<'_> {
     pub(crate) fn needs_capture(&self) -> bool {
-        !self.session.captured
+        !self.session.has_capture()
+    }
+
+    // A failed or cancelled installation must revoke the previous scan.
+    pub(crate) fn begin_capture(&mut self) {
+        self.session.captured = None;
     }
 
     pub(crate) fn captured(&mut self) {
-        self.session.captured = self.admission.current();
+        self.session.captured = self.admission.current().then(|| self.admission.clone());
     }
 
     pub(crate) fn has_baseline(&self) -> bool {
@@ -741,13 +749,13 @@ impl Peer {
             }
             return Ok(());
         }
-        if !session.captured {
+        if !session.has_capture() {
             return Ok(());
         }
         if !crate::stock_service_excluded() {
             return Err(io::Error::other("stock system unit is not held").into());
         }
-        session.captured = false;
+        session.captured = None;
         let (worker, connection, owner) =
             Worker::start(&self.library, &self.lease, &self.binary).await?;
         let proxy = Proxy::new(&connection, owner.as_str(), PATH, INTERFACE).await?;
@@ -848,6 +856,10 @@ impl Peer {
 }
 
 impl Session {
+    fn has_capture(&self) -> bool {
+        self.captured.as_ref().is_some_and(ObservationAdmission::current)
+    }
+
     fn has_baseline(&self) -> bool {
         self.baseline.as_ref().is_some_and(ObservationAdmission::current)
     }

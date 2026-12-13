@@ -1,0 +1,243 @@
+//! Only a stopped rm-sync generation may use the second writer. Everything
+//! after local capture, including retry and key changes, runs on the book's
+//! existing journal and connection.
+use super::*;
+
+impl Directory {
+    #[cfg(target_os = "linux")]
+    pub(super) async fn project(
+        &mut self,
+        entries: &[Entry],
+        registry: &Registry,
+        peer: &crate::paired::Peer,
+        stock: &AppState,
+    ) -> io::Result<()> {
+        let mut guard = peer.project().await?;
+        guard.begin_capture();
+        let changed = self
+            .mirror(
+                entries,
+                registry,
+                stock,
+                &|| guard.admission.current(),
+                guard.has_baseline(),
+            )
+            .await?;
+        guard.captured();
+        if changed {
+            peer.request();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn mirror(
+        &mut self,
+        entries: &[Entry],
+        registry: &Registry,
+        state: &AppState,
+        current: &(dyn Fn() -> bool + Sync),
+        baseline: bool,
+    ) -> io::Result<bool> {
+        if !current() || !state.store.stock_owns_index || state.dbus.is_some() {
+            return Err(invalid());
+        }
+        let root = &state.store.xochitl_dir;
+        let mut local = documents(root)?;
+        let mut visible = BTreeSet::from([String::new()]);
+        let mut changed = false;
+        let mut result = Ok(());
+        for entry in entries {
+            if !current() {
+                return Err(invalid());
+            }
+            let doc = &entry.document;
+            let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+            let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            if meta["deleted"] == true || !visible.contains(parent) {
+                continue;
+            }
+            let files = local.get(doc);
+            if files.is_some_and(|f| f.blocked) {
+                continue;
+            }
+            let action = if let Some(key) = &entry.book {
+                let Some(Some(book)) = self.opened.get_mut(doc) else {
+                    continue;
+                };
+                let client = registry.lock().unwrap().get(doc).cloned();
+                let Some((_, signal)) =
+                    client.filter(|(scope, s)| *scope == key.library && s.ready())
+                else {
+                    continue;
+                };
+                let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, true);
+                let copy = Local {
+                    state,
+                    stock: Some(current),
+                    writer: Some(&writer),
+                    wake: &signal.wake,
+                    deliver: baseline,
+                };
+                book.project(doc, copy, files).await
+            } else {
+                visible.insert(doc.clone());
+                if !baseline && files.is_none_or(|f| !f.metadata) {
+                    continue;
+                }
+                Directory::folder(entry, parent, state, current)
+            };
+            local.remove(doc);
+            match action {
+                Ok(installed) => changed |= installed,
+                Err(e) => result = Err(e),
+            }
+        }
+        result?;
+        if !local.is_empty() || !current() {
+            return Err(io::Error::other("Uncaptured stock documents"));
+        }
+        Ok(changed)
+    }
+}
+
+impl OpenBook {
+    async fn project(
+        &mut self,
+        doc: &str,
+        copy: Local<'_>,
+        files: Option<&Native>,
+    ) -> io::Result<bool> {
+        let mut book = Notebook {
+            document: doc.to_owned(),
+            library: self.key.library.clone(),
+            kind: Some(self.key.kind.clone()),
+            journal: self.journal.clone(),
+            relay: None,
+            stamps: std::mem::take(&mut self.stock),
+            indexed: Some(self.indexed.clone()),
+        };
+        let result = if book.join(copy, &self.key.revision).await? {
+            book.update(copy)
+                .await
+                .map(|installed| installed || files.is_none_or(|f| !f.metadata))
+        } else if files.is_some() {
+            Err(io::Error::other("Stock notebook is incomplete"))
+        } else {
+            Ok(false)
+        };
+        self.stock = book.stamps;
+        result
+    }
+}
+
+#[derive(Default)]
+struct Native {
+    metadata: bool,
+    blocked: bool,
+}
+
+fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
+    let mut local = BTreeMap::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        let doc = name.split('.').next().unwrap();
+        if !uuid(doc) {
+            continue;
+        }
+        let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
+        files.metadata |= name.strip_suffix(".metadata") == Some(doc);
+        files.blocked |= name.ends_with(".remote");
+        if name == doc {
+            // An unreadable subtree holds this generation just like a
+            // sidecar. Finish the other books before returning the error.
+            files.blocked |= has_remote(entry, true).unwrap_or(true);
+        }
+    }
+    Ok(local)
+}
+
+fn has_remote(dir: fs::DirEntry, pages: bool) -> io::Result<bool> {
+    if !dir.file_type()?.is_dir() {
+        return Err(invalid());
+    }
+    for file in fs::read_dir(dir.path())? {
+        let file = file?;
+        let name = file.file_name();
+        if name.as_encoded_bytes().ends_with(b".remote")
+            || pages && name.to_str().is_some_and(uuid) && has_remote(file, false)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let sync = serde_json::from_value(serde_json::json!({
+        "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+    }))?;
+    let mut directory = Key {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        from: "c".repeat(64),
+    }
+    .open(
+        &sync,
+        &tmp.path().canonicalize()?,
+        &live.path().canonicalize()?,
+    )?;
+    let stock = AppState {
+        store: crate::store::Store::new(live.path().canonicalize()?).with_stock_index(),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+        templates_dir: PathBuf::new(),
+    };
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let entries = [Entry {
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    let reg = Registry::default();
+    let file = live.path().join(format!("{doc}.metadata"));
+    assert!(
+        !directory
+            .mirror(&entries, &reg, &stock, &|| true, false)
+            .await?
+    );
+    assert!(directory
+        .mirror(&entries, &reg, &stock, &|| false, true)
+        .await
+        .is_err());
+    let other = live.path().join(format!("{doc}.thumbnails"));
+    fs::create_dir(other)?;
+    assert!(directory
+        .mirror(&entries, &reg, &stock, &|| true, false)
+        .await
+        .is_err());
+    assert!(!file.exists());
+    assert!(
+        directory
+            .mirror(&entries, &reg, &stock, &|| true, true)
+            .await?
+    );
+    assert_eq!(fs::read(file)?, entries[0].metadata.as_bytes());
+    assert!(
+        !directory
+            .mirror(&entries, &reg, &stock, &|| true, true)
+            .await?
+    );
+    fs::write(live.path().join(format!("{doc}.content")), b"page")?;
+    assert!(directory
+        .mirror(&entries, &reg, &stock, &|| true, true)
+        .await
+        .is_err());
+    Ok(())
+}
