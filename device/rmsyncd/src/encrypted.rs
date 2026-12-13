@@ -491,7 +491,7 @@ fn matching_snapshot<'a>(
         for i in (0..candidates.len()).rev() {
             let (pin, independent) = &mut candidates[i];
             if !log.verify_entry(pin, &key, &bytes)? {
-                if allow_independent && log.independent_page(pin, &key, &bytes)? {
+                if allow_independent && log.independent_file(pin, &key, &bytes)? {
                     independent.push(key.clone());
                 } else {
                     candidates.remove(i);
@@ -724,12 +724,12 @@ impl Notebook {
                     journal.fork_import(writer, selected)?;
                 }
                 // Keep the entire first save before releasing the book.
-                // Reopen only the differing pages, one at a time.
-                let pages = independent.into_iter().map(|key| {
+                // Reopen only the differing files, one at a time.
+                let inputs = independent.into_iter().map(|key| {
                     let (path, stamp) = &files[&key];
                     Ok((key, read_stamped(path, stamp)?))
                 });
-                journal.capture(writer, pages, verify)?;
+                journal.capture(writer, inputs, verify)?;
                 self.stamps = files;
                 local.wake.notify_one();
                 return Ok(true);

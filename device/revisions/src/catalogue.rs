@@ -621,12 +621,40 @@ pub fn metadata_parent(prior: &[u8], next: &[u8]) -> Option<String> {
     Some(document_parent(&after)?.to_owned())
 }
 
+// An enrollment or cloud sidecar carries a complete file. Only reading
+// clocks may differ without evidence of the original rename or move.
+fn same_document(left: &Value, right: &Value) -> Option<()> {
+    let identity = |m: &Value| {
+        update(m, m)?;
+        let mut identity = m.as_object()?.clone();
+        for k in ["lastOpened", "lastOpenedPage", "version", "lastModified"] {
+            identity.remove(k);
+        }
+        Some(identity)
+    };
+    (identity(left)? == identity(right)?).then_some(())
+}
+
+#[cfg(unix)]
+pub(crate) fn independent_metadata(prior: &[u8], incoming: &[u8]) -> bool {
+    let parse = |bytes| serde_json::from_slice(bytes).ok();
+    parse(prior)
+        .zip(parse(incoming))
+        .is_some_and(|(a, b)| same_document(&a, &b).is_some())
+}
+
 pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<Vec<u8>> {
     let mut result: Value = serde_json::from_slice(base).ok()?;
     let a: Value = serde_json::from_slice(draft).ok()?;
     let b: Value = serde_json::from_slice(live).ok()?;
-    let (av, at) = update(&result, &a)?;
-    let (bv, bt) = update(&result, &b)?;
+    if a != b && b == result && metadata_parent(base, draft).is_some() {
+        return Some(draft.to_vec());
+    }
+    let (version, modified) = stamps(&result)?;
+    let input =
+        |m| update(&result, m).or_else(|| same_document(&result, m).and_then(|_| stamps(m)));
+    let (av, at) = input(&a)?;
+    let (bv, bt) = input(&b)?;
     for key in ["parent", "visibleName", "pinned", "new"] {
         if a.get(key).is_none() && b.get(key).is_none() {
             continue;
@@ -652,15 +680,25 @@ pub(crate) fn merge_metadata(base: &[u8], draft: &[u8], live: &[u8]) -> Option<V
     if a.get("lastOpenedPage").is_some() || b.get("lastOpenedPage").is_some() {
         result["lastOpenedPage"] = page.unwrap_or(-1).into();
     }
-    if a.get("version").is_some() || b.get("version").is_some() {
-        result["version"] = av.max(bv).checked_add(1)?.into();
+    if a.get("version").is_some() || b.get("version").is_some() || result.get("version").is_some() {
+        let high = av.max(bv).max(version);
+        result["version"] = if same_document(&a, &b).is_some() {
+            high
+        } else {
+            high.checked_add(1)?
+        }
+        .into();
     }
     if a.get("lastModified").is_some() || b.get("lastModified").is_some() {
-        result["lastModified"] = at.max(bt).to_string().into();
+        result["lastModified"] = modified.max(at).max(bt).to_string().into();
     }
     update(&a, &result)?;
     update(&b, &result)?;
-    serde_json::to_vec(&result).ok()
+    if result == b {
+        Some(live.to_vec())
+    } else {
+        serde_json::to_vec(&result).ok()
+    }
 }
 
 #[test]

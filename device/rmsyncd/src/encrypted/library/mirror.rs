@@ -167,6 +167,16 @@ impl Notebook {
             }
             let mut log = self.journal.lock().unwrap();
             let start = log.ids().len();
+            if files.contains_key("metadata") {
+                let live = log.history().head(&self.library).ok_or_else(invalid)?;
+                let meta =
+                    serde_json::from_slice(&log.read(&live, "metadata")?.ok_or_else(invalid)?)?;
+                let parent =
+                    weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                if !copy.state.store.can_apply_parent(&self.document, parent) {
+                    return Err(invalid());
+                }
+            }
             let result = log.capture_siblings(
                 writer,
                 files.keys().map(String::as_str),
@@ -197,7 +207,6 @@ impl Notebook {
             if log.history().head(&self.library).as_ref() != Some(&live) {
                 return Err(pending());
             }
-            let dir = crate::native_capture::directory(&root.join(&self.document))?;
             // Check the entire set against the same catalogue before cleanup.
             for (key, (path, _)) in files {
                 if !log.verify_entry(&live, key, &discover::read(&path.with_extension(""))?)? {
@@ -205,6 +214,7 @@ impl Notebook {
                 }
             }
             for (path, stamp) in files.values() {
+                let dir = crate::native_capture::directory(path.parent().ok_or_else(invalid)?)?;
                 let name = path.file_name().ok_or_else(invalid)?;
                 let current = regular_file(&dir, name, MAX_PAGE_BYTES)?;
                 if FileStamp::from_metadata(&current.metadata()?).as_ref() != Some(stamp) {
@@ -212,8 +222,8 @@ impl Notebook {
                 }
                 copy.verify()?;
                 crate::native_capture::remove_at(&dir, name, 0)?;
+                dir.sync_all()?;
             }
-            dir.sync_all()?;
             Ok(true)
         })
     }
@@ -237,7 +247,11 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
         }
         let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
-        files.blocked |= name.ends_with(".remote");
+        if name.strip_suffix(".metadata.remote") == Some(doc) {
+            files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
+        } else {
+            files.blocked |= name.ends_with(".remote");
+        }
         if name == doc {
             // An unreadable subtree holds this generation just like a
             // sidecar. Finish the other books before returning the error.

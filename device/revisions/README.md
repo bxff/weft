@@ -65,7 +65,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. An existing notebook can join from its original registered version or the latest one. All its files must match the same version. If two tablets start from the same copy while offline, Weft brings their later edits into one history when they reconnect.
+Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. If two tablets start from the same notebook offline, Weft keeps both sets of pen edits when they reconnect. The newest reading position follows the notebook.
 
 Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
 
@@ -192,7 +192,7 @@ For a whole library, call `Library.create(relay, token, store)` once and save `l
 
 A library profile syncs the tablet’s whole library. Save `library.tabletProfile(deviceToken)` as its private profile. Generate a separate profile for each tablet. After the first connection, the companion can record new notebooks offline. They appear on other devices after the first complete upload. Keep the local history directory with the profile.
 
-A new tablet downloads the latest confirmed copy of each book. Existing files must match. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
+A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
 
 Save this script in the repository root and set `PAGE_ID` to a page UUID.
 

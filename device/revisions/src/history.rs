@@ -947,7 +947,7 @@ impl History {
                 // Reconcile a stock replacement even when Weft has not
                 // changed. The two versions may not have a common editor.
                 let observed = mirror
-                    && native_ink(key)
+                    && (native_ink(key) || proposal && key == "metadata")
                     && prior.is_some()
                     && prior != incoming
                     && incoming != local;
@@ -957,7 +957,8 @@ impl History {
                 let diverged = prior != incoming && incoming != local;
                 if key == "metadata" || key.ends_with("/ink") {
                     can_resolve = (key == "metadata" || !group.is_empty())
-                        && !excluded.contains(group)
+                        && (!excluded.contains(group)
+                            || observed && key == "metadata" && prior == local)
                         && prior.is_some()
                         && local.is_some()
                         && incoming.is_some()
@@ -991,6 +992,7 @@ impl History {
                     // Receiving a whole prior page again after an adoption
                     // cannot reverse a restore. Record the receipt unchanged.
                     if observed
+                        && native_ink(key)
                         && self
                             .path(parent)
                             .any(|(_, e)| e.files.get(key).is_some_and(|f| f.value == incoming))

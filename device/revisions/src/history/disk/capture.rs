@@ -74,9 +74,14 @@ impl Journal {
         Err(stale())
     }
 
-    /// A complete page can be kept on its own branch until both scenes
-    /// reconcile. Everything else must match the same native snapshot.
-    pub fn independent_page(&self, pin: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
+    /// Keep the actual tablet bytes when registering independently edited
+    /// pages or reading positions against the same native snapshot.
+    pub fn independent_file(&self, pin: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        if key == "metadata" {
+            return Ok(self
+                .read_entry(pin, key)?
+                .is_some_and(|before| crate::catalogue::independent_metadata(&before, bytes)));
+        }
         Ok(native_ink(key)
             && crate::ink::framed(bytes)
             && self
@@ -116,23 +121,50 @@ impl Journal {
         let current = content(&primary)?;
         let pages = crate::catalogue::document_pages(&current).map_err(io::Error::other)?;
         if h.background(&primary) != h.background(&live)
-            || keys
-                .clone()
-                .any(|key| !native_ink(key) || !pages.iter().any(|p| p == page(key)))
+            || keys.clone().any(|key| {
+                key != "metadata" && (!native_ink(key) || !pages.iter().any(|p| p == page(key)))
+            })
         {
             return Err(stale());
         }
-        crate::catalogue::same_background(&current, &content(&live)?, keys.clone().map(page))
-            .map_err(io::Error::other)?;
+        crate::catalogue::same_background(
+            &current,
+            &content(&live)?,
+            keys.clone().filter(|&k| native_ink(k)).map(page),
+        )
+        .map_err(io::Error::other)?;
         // A restart can leave just a subset of the already merged pages.
         // Compare before adopting, or replay would upload them again.
+        let mut inputs = Vec::new();
         let mut saved = true;
-        for key in keys.clone() {
+        for key in keys {
             let bytes = read(key)?;
-            if !self.independent_page(&live, key, &bytes)? {
+            // A rename or move may land after the sidecar was accepted.
+            // Its original anchor, rather than today's title, proves a retry.
+            if key == "metadata" {
+                let value = hash(Some(&bytes));
+                let original = h
+                    .path(previous.as_deref().unwrap_or(&live))
+                    .take_while(|(_, e)| e.header.branch == writer)
+                    .filter(|(_, e)| e.header.action == Action::Edit)
+                    .chain(h.path(&live))
+                    .find(|(_, e)| e.files.get(key).is_some_and(|f| f.value == value));
+                if let Some((id, _)) = original {
+                    let (_, anchor) = h.origin(id).map_err(io::Error::other)?;
+                    if h.is_confirmed(id)
+                        && self.independent_file(anchor, key, &bytes)?
+                        && self.verify_entry(id, key, &bytes)?
+                    {
+                        continue;
+                    }
+                }
+            }
+            if !self.independent_file(&live, key, &bytes)? {
                 return Err(stale());
             }
             saved &= self.verify_entry(previous.as_deref().unwrap_or(&live), key, &bytes)?;
+            // If another page is new, adoption replaces this page's base too.
+            inputs.push(key);
         }
         if saved {
             verify()?;
@@ -142,7 +174,9 @@ impl Journal {
         if let Some(d) = self.delivery(&writer, false)? {
             self.append(&Vault::id(&d.sealed), &d.sealed)?;
         }
-        let inputs = keys.map(|key| Ok((key.to_owned(), read(key)?)));
+        let inputs = inputs
+            .into_iter()
+            .map(|key| Ok((key.to_owned(), read(key)?)));
         self.capture(&writer, inputs, verify)?;
         Ok(None)
     }
@@ -195,7 +229,7 @@ impl Journal {
             }
             let bytes = read(first, key)?;
             if !self.verify_entry(pin, key, &bytes)? {
-                if !self.independent_page(pin, key, &bytes)? {
+                if !self.independent_file(pin, key, &bytes)? {
                     return Err(stale());
                 }
                 independent.insert(key.clone(), file.clone());
