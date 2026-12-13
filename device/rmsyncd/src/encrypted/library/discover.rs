@@ -13,6 +13,8 @@ pub(super) struct Pending {
     #[serde(skip)]
     stock_files: Files,
     #[serde(skip)]
+    incomplete: Option<String>,
+    #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
     #[serde(skip)]
     task: Option<tokio::task::JoinHandle<()>>,
@@ -125,6 +127,7 @@ impl Pending {
             kind,
             stock: store.stock_owns_index,
             stock_files: Files::new(),
+            incomplete: None,
             log: None,
             task: None,
             target: None,
@@ -247,8 +250,8 @@ impl Pending {
         Ok(())
     }
 
-    fn confirmed(&self, doc: &str) -> io::Result<Option<Entry>> {
-        let Some(log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
+    fn confirmed(&mut self, doc: &str) -> io::Result<Option<Entry>> {
+        let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
             return Ok(None);
         };
         // The original writer forks immediately after the first complete
@@ -264,11 +267,30 @@ impl Pending {
         if !h.is_confirmed(first) || !h.live_contains(&self.library, first) {
             return Ok(None);
         }
-        verify_member(&log, first, doc, Some(&self.kind))?;
         let tip = h.head(&self.library).ok_or_else(invalid)?;
-        if !h.is_confirmed(&tip) {
+        if !h.is_confirmed(&tip) || self.incomplete.as_ref() == Some(&tip) {
             return Ok(None);
         }
+        verify_member(&log, first, doc, Some(&self.kind))?;
+        // The initial live capture didn't pass through a merge. Keep its
+        // journal recording, but don't advertise a page without its images.
+        let first = first.to_owned();
+        let content = serde_json::from_slice(&log.read(&tip, "content")?.ok_or_else(invalid)?)?;
+        let pages = weft_revisions::catalogue::document_order(&content).ok_or_else(invalid)?;
+        log.with_shared_reads(|log| {
+            for page in pages {
+                let ink = log.read(&tip, &format!("{page}/ink"))?;
+                log.history()
+                    .check_page(&tip, &tip, &page, ink, None)
+                    .map_err(|e| {
+                        // A later photo gets a new tip. Don't reread a held
+                        // notebook on every scan while other books enroll.
+                        self.incomplete = Some(tip.clone());
+                        io::Error::other(e)
+                    })?;
+            }
+            Ok::<_, io::Error>(())
+        })?;
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         Ok(Some(Entry {
             document: doc.to_owned(),
@@ -278,7 +300,7 @@ impl Pending {
                 library: self.library.clone(),
                 key: self.key.clone(),
                 kind: self.kind.clone(),
-                revision: first.into(),
+                revision: first,
             }),
         }))
     }

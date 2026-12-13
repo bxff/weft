@@ -830,6 +830,64 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
 
+test('tablet discovery registers the other notebook while a first page waits for its photo', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-discover-')), live = join(root, 'tablet')
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const library = await Library.create('http://127.0.0.1:' + cloud.port, async () => key, new MemoryStorage())
+    const profile = library.tabletProfile(cloud.store.mintDeviceToken('user', 'test'))
+    const config = join(root, 'profile'), page = crypto.randomUUID()
+    const waiting = crypto.randomUUID(), other = crypto.randomUUID(), assetUuid = crypto.randomUUID()
+    const filename = assetUuid + '.png', image = await Bun.file('fixtures/test-photo.png').bytes()
+    const add = (id: string, doc: RmDocument) => {
+        mkdirSync(join(live, id, page), { recursive: true })
+        writeFileSync(join(live, id, page + '.rm'), doc.serialize())
+        writeFileSync(join(live, id + '.content'), JSON.stringify({ fileType: 'notebook', formatVersion: 2,
+            cPages: { uuids: [], pages: [{ id: page, idx: { value: 'aa', timestamp: '0:1' } }] } }))
+        writeFileSync(join(live, id + '.metadata'), JSON.stringify({ type: 'DocumentType', visibleName: id, parent: '' }))
+    }
+    const doc = RmDocument.empty(page)
+    applyOps(doc, { shapes: [] }, [{ type: 'insert-image', assetUuid, filename,
+        vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }], { authorUuid: page })
+    add(waiting, doc)
+    writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
+    const child = Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+    const listed = (id: string) => library.list().some(item => item.document === id)
+    const until = async (ready: () => boolean) => {
+        for (let i = 0; i < 150 && child.exitCode === null; i++) {
+            await library.refresh()
+            if (ready()) return
+            await Bun.sleep(100)
+        }
+        throw Error('Tablet discovery stalled')
+    }
+    try {
+        const history = 'history-' + profile.directory.library + '-' + profile.sync.replica
+        await until(() => readdirSync(root).includes(history) && readdirSync(join(root, history)).some(scope =>
+            /^[a-f0-9]{32}$/.test(scope) && (cloud.store.encrypted.since('user', scope, [])?.length ?? 0) >= 2))
+        add(other, RmDocument.empty(page))
+        await until(() => listed(other))
+        expect(listed(waiting)).toBe(false)
+        writeFileSync(join(live, waiting, page, filename), image)
+        await until(() => listed(waiting))
+        const { book, tip } = await library.open(waiting)
+        const first = [...book.trace()][0]!.revision
+        expect(first).not.toBe(tip)
+        expect(await book.read(first, page + '/ink')).toEqual(doc.serialize())
+        expect(await book.read(tip, page + '/ink')).toEqual(doc.serialize())
+        expect(await book.read(tip, page + '/' + filename)).toEqual(image)
+        book.close()
+    } finally {
+        child.kill()
+        await child.exited
+        library.close()
+        cloud.stop()
+        cloud.store.close()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 45_000)
+
 test('a page waits for its image without losing the earlier save', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const { key } = cloud.store.mintApiKey('user', 'script')
