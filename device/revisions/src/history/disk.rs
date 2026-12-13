@@ -581,14 +581,14 @@ impl Journal {
         self.check_pages(&parent, source)?;
         let mut changes = Changes::new();
         let base = h.merge_base(source).map_err(io::Error::other)?;
-        for key in h.merge_inputs(&parent, source).map_err(io::Error::other)? {
+        for key in h
+            .merge_inputs(&parent, source, &mut changes)
+            .map_err(io::Error::other)?
+        {
             let read = |tip: &str, k: &str| self.read(tip, k)?.ok_or_else(invalid);
             let draft = read(source, &key)?;
             if key == "content" {
                 changes.resolve_catalogue(&read(&base, &key)?, &draft, &read(&parent, &key)?)
-            } else if key == "metadata" && h.replayed_metadata(&parent, source) {
-                let live = read(&parent, &key)?;
-                changes.resolve(key, live.clone(), live)
             } else if key == "metadata" {
                 let prior = read(&base, &key)?;
                 let fields = |bytes: &[u8]| {
@@ -1456,16 +1456,25 @@ fn a_stock_photo_cannot_undo_a_restore_after_adoption() -> io::Result<()> {
             live.clone(),
             first.clone(),
             Action::Merge,
-            orange,
+            orange.clone(),
             Changes::new(),
         )
         .unwrap();
     let last = Vault::id(&merged);
     log.append(&last, &merged).unwrap();
-    let changes = log.history.page_restore(&last, &first, page).unwrap();
+    let replay = save(&mut log, &stock, &orange, Action::Edit, (&key, b"red"));
+    let (_, ack) = log.prepare_merge(&replay)?.unwrap();
+    let tip = Vault::id(&ack);
+    log.append(&tip, &ack)?;
+    drop(log);
+    let mut log = open();
+    assert_eq!(log.read(&tip, &key)?.unwrap(), b"orange");
+    assert!(log.prepare_merge(&replay)?.is_none());
+
+    let changes = log.history.page_restore(&tip, &first, page).unwrap();
     let packet = log
         .history
-        .prepare(live, last, Action::Restore, first, changes)
+        .prepare(live, tip, Action::Restore, first, changes)
         .unwrap();
     let restored = Vault::id(&packet);
     log.append(&restored, &packet)?;
@@ -1477,11 +1486,15 @@ fn a_stock_photo_cannot_undo_a_restore_after_adoption() -> io::Result<()> {
     let prior = Vault::id(&d.sealed);
     let late = save(&mut log, &stock, &prior, Action::Edit, (&key, b"green"));
     assert_eq!(
-        log.history.merge_inputs(&restored, &late),
+        log.history
+            .merge_inputs(&restored, &late, &mut Changes::new()),
         Err("Draft predates a page restore")
     );
     let fresh = save(&mut log, &stock, &late, Action::Edit, (&key, b"blue"));
-    let files = log.history.merge_inputs(&restored, &fresh).unwrap();
+    let files = log
+        .history
+        .merge_inputs(&restored, &fresh, &mut Changes::new())
+        .unwrap();
     assert!(files.is_empty());
     Ok(())
 }

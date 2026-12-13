@@ -1099,8 +1099,10 @@ test('a browser edit between an erase and a stale mirror save cannot revive eras
                 await book.publish(root)
                 for (const i of order) {
                     const changes = new Changes()
-                    changes.put(file, base, edits[+i]!)
-                    const id = await book.stage(('0' + (+i + 2)).repeat(16), root, changes, i === '2' ? Action.Mirror : Action.Replica)
+                    // The mirror may have adopted the erase before the old page arrives.
+                    const parent = i === '2' && order === '012' ? book.head(main)! : root
+                    changes.put(file, await book.read(parent, file), edits[+i]!)
+                    const id = await book.stage(('0' + (+i + 2)).repeat(16), parent, changes, i === '2' ? Action.Mirror : Action.Replica)
                     await book.publish(id)
                     expect(await book.sync(main)).toEqual([])
                 }

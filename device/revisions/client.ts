@@ -2158,10 +2158,10 @@ export class Notebook {
     private async merge(parent: string, source: string) {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
         if (!this.index.needs_merge(source)) return
-        const inputs = this.index.merge_inputs(parent, source)
         const changes = new Changes()
-        if (!inputs.length) return changes
         try {
+            const inputs = this.index.merge_inputs(parent, source, changes)
+            if (!inputs.length) return changes
             const base = this.mergeBase(source)
             const triple = (key: string) => Promise.all([
                 this.read(base, key), this.read(source, key), this.read(parent, key),
@@ -2171,7 +2171,6 @@ export class Notebook {
                 if (!prior || !incoming || !current) throw Error('Incomplete revision')
                 if (key === 'content' || key === 'metadata') {
                     if (key === 'content') changes.resolve_catalogue(prior, incoming, current)
-                    else if (this.index.replayed_metadata(parent, source)) changes.resolve(key, current, current)
                     else {
                         let changed = 0
                         if (changed_fields(prior, incoming)) for (const id of this.index.intervening_listings(parent, source)) {

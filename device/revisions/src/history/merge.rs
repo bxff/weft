@@ -16,6 +16,7 @@ pub struct PageMerge {
     baseline: Option<Vec<u8>>,
     retry: Option<([u8; 32], bool)>,
     aliases: Vec<ink::Portable>,
+    needs_original: bool,
     result: Option<Vec<u8>>,
     observation: Option<ink::Observation>,
 }
@@ -196,6 +197,7 @@ impl History {
         };
         let mut retry = None;
         let mut aliases = Vec::new();
+        let mut needs_original = false;
         let result = if observation.is_some() || quick.is_some() {
             quick
         } else {
@@ -219,7 +221,14 @@ impl History {
             } else {
                 ink::Origin::Writer
             };
-            let merged = ink::merge_recording(&prior, &draft, &live, origin, &assets, &mut aliases);
+            let mut merged =
+                ink::merge_recording(&prior, &draft, &live, origin, &assets, &mut aliases);
+            if merged.is_none() && observed && !check.is_empty() {
+                // Stock can return a pen after we adopted its erase. Require
+                // a retained copy with the same ID, origins and payload.
+                needs_original = true;
+                merged = ink::reconcile(&prior, &draft, &live, ink::Origin::Recheck, &assets);
+            }
             let witness = if merged.is_none() {
                 // A tablet can save a conflicting stroke and erase it offline.
                 // Only one intervening version can prove that erase unambiguously.
@@ -269,6 +278,7 @@ impl History {
             check,
             retry,
             aliases,
+            needs_original,
             baseline: (retry.is_some() || overlays[0].is_some() && overlays[0] != overlays[1])
                 .then_some(prior),
             result,
@@ -317,16 +327,17 @@ impl PageMerge {
             self.check.pop();
             return Ok(());
         }
-        let agrees = match &mut self.observation {
-            Some(page) => page.check(previous),
-            None => ink::reconcile(
-                previous,
-                &self.draft,
-                &self.live,
-                ink::Origin::Recheck,
-                &self.assets,
-            )
-            .is_some_and(|other| Some(&other) == self.result.as_ref()),
+        let matches = |origin| {
+            ink::reconcile(previous, &self.draft, &self.live, origin, &self.assets)
+                .is_some_and(|other| Some(&other) == self.result.as_ref())
+        };
+        let agrees = if let Some(page) = &mut self.observation {
+            page.check(previous)
+        } else if self.needs_original && matches(ink::Origin::Mirror) {
+            self.needs_original = false;
+            true
+        } else {
+            matches(ink::Origin::Recheck)
         };
         if !agrees {
             return Err(OVERLAP);
@@ -342,7 +353,7 @@ impl PageMerge {
         incoming: Option<Vec<u8>>,
         current: Option<Vec<u8>>,
     ) -> Result<(), &'static str> {
-        if !self.check.is_empty() {
+        if self.needs_original || !self.check.is_empty() {
             return Err(OVERLAP);
         }
         if self.overlays != [&prior, &incoming, &current].map(|bytes| hash(bytes.as_deref())) {

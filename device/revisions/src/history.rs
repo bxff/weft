@@ -524,6 +524,12 @@ fn native_ink(key: &str) -> bool {
     key.strip_suffix("/ink").is_some_and(crate::catalogue::uuid)
 }
 
+fn photo(key: &str) -> bool {
+    key.split_once('/').is_some_and(|(page, name)| {
+        crate::catalogue::uuid(page) && crate::catalogue::valid_asset_filename(name)
+    })
+}
+
 #[derive(Clone)]
 struct Branch {
     name: Option<String>,
@@ -927,10 +933,7 @@ impl History {
     // A new placement may bring its own file. An existing one can be
     // reused only if every version still refers to the same image bytes.
     fn compatible_photo(&self, base: &str, parent: &str, source: &str, key: &str) -> bool {
-        let Some((id, file)) = key.split_once('/') else {
-            return false;
-        };
-        if !crate::catalogue::uuid(id) || !crate::catalogue::valid_asset_filename(file) {
+        if !photo(key) {
             return false;
         }
         let live = self.version(parent, key);
@@ -1124,6 +1127,49 @@ impl History {
                         && (prior != local || observed)
                         && diverged;
                 }
+                // A mirror may send an old photo even after adopting the
+                // replacement. Record an explicit decision to keep the live
+                // bytes. Older receipts still replay their original decision.
+                let candidate = proposal
+                    && mirror
+                    && diverged
+                    && prior == local
+                    && !observed
+                    && !restored.contains(group);
+                let image = candidate && photo(key) && local.is_some() && incoming.is_some();
+                let mut duplicate = false;
+                if image || candidate && self.restored.values().any(|p| p.contains(group)) {
+                    let mut restored_after = false;
+                    for &id in published
+                        .get_or_insert_with(|| self.published(parent))
+                        .iter()
+                        .rev()
+                    {
+                        if self.entries[id]
+                            .files
+                            .get(key)
+                            .is_some_and(|f| f.value == incoming)
+                        {
+                            if restored_after {
+                                return Err("Draft predates a page restore");
+                            }
+                            duplicate = image;
+                        }
+                        restored_after |= self.restored.get(id).is_some_and(|p| p.contains(group));
+                    }
+                }
+                if duplicate {
+                    resolved = true;
+                    edited = true;
+                    if let Some(result) = files.get(key) {
+                        if result.value != local {
+                            return Err(INVALID);
+                        }
+                    } else {
+                        overlaps.push(key.clone());
+                    }
+                    continue;
+                }
                 if let Some(result) = files.get_mut(key) {
                     if check && !diverged {
                         return Err(INVALID);
@@ -1174,27 +1220,6 @@ impl History {
                     overlaps.push(key.clone());
                     resolved = true;
                     continue;
-                }
-                // A stock sync can replace a photo without changing the ink.
-                // After adoption an exact pre-restore copy is still ambiguous.
-                if proposal
-                    && mirror
-                    && self.restored.values().any(|pages| pages.contains(group))
-                    && published
-                        .get_or_insert_with(|| self.published(parent))
-                        .iter()
-                        .rev()
-                        .copied()
-                        .skip_while(|id| !self.restored.get(*id).is_some_and(|p| p.contains(group)))
-                        .skip(1)
-                        .any(|id| {
-                            self.entries[id]
-                                .files
-                                .get(key)
-                                .is_some_and(|f| f.value == incoming)
-                        })
-                {
-                    return Err("Draft predates a page restore");
                 }
                 files.insert(
                     key.clone(),
@@ -1606,36 +1631,18 @@ impl History {
 
     // Without a version, an older stock file can replay a name or parent
     // the tablet has already replaced. Accept the receipt, keep live bytes.
-    pub fn replayed_metadata(&self, parent: &str, source: &str) -> bool {
-        if !self.observed(source) {
-            return false;
-        }
-        let Some(incoming) = self.version(source, "metadata") else {
+    fn replayed_metadata(&self, parent: &str, source: &str) -> bool {
+        let Some(value) = self
+            .version(source, "metadata")
+            .filter(|_| self.observed(source))
+        else {
             return false;
         };
-        let same = |e: &Entry| {
-            e.files
+        self.published(parent).into_iter().rev().any(|id| {
+            self.entries[id]
+                .files
                 .get("metadata")
-                .is_some_and(|f| f.value == Some(incoming))
-        };
-        // A rejected destination may only exist on the original writer.
-        // Its latest accepted tip includes all earlier saves on that branch.
-        let mut writers = BTreeSet::new();
-        self.path(parent).any(|(_, e)| {
-            if same(e) {
-                return true;
-            }
-            if e.header.action != Action::Merge {
-                return false;
-            }
-            let tip = &e.header.source;
-            let branch = &self.entries[tip].header.branch;
-            self.is_replica(branch)
-                && writers.insert(branch)
-                && self
-                    .path(tip)
-                    .take_while(|(_, draft)| draft.header.branch == *branch)
-                    .any(|(_, draft)| same(draft))
+                .is_some_and(|f| f.value == Some(value))
         })
     }
 
@@ -1962,12 +1969,36 @@ impl History {
         self.file_saves_since(tip, ROOT, key).next().is_some()
     }
 
-    /// Files that need three-way reconciliation on the client.
-    pub fn merge_inputs(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
-        if self.tip(&self.live).map(String::as_str) != Some(parent) {
+    /// Acknowledge exact replays by hash. Return the files that need bytes.
+    pub fn merge_inputs(
+        &self,
+        parent: &str,
+        source: &str,
+        changes: &mut Changes,
+    ) -> Result<Vec<String>, &'static str> {
+        if self.tip(&self.live).map(String::as_str) != Some(parent) || !changes.is_empty() {
             return Err(STALE);
         }
-        self.integrate(parent, source, &mut Files::new(), true, None)
+        let mut inputs = Vec::new();
+        for key in self.integrate(parent, source, &mut Files::new(), true, None)? {
+            if photo(&key) || key == "metadata" && self.replayed_metadata(parent, source) {
+                let live = self.version(parent, &key).ok_or(INVALID)?;
+                changes.0.push((
+                    key,
+                    Patch {
+                        before: Some(live),
+                        after: Some(live),
+                        prefix: live.len,
+                        ..Patch::default()
+                    },
+                ));
+            } else {
+                inputs.push(key);
+            }
+        }
+        // Catalogue keys are visited before pages, regardless of byte order.
+        changes.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok(inputs)
     }
 
     /// Save this key privately before committing the change on the relay.

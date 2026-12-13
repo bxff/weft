@@ -333,12 +333,11 @@ impl<'a> Page<'a> {
             if head == Some(item) {
                 continue;
             }
-            // The first pass already matched the exact incoming stroke to
-            // its original bytes. An intermediate save may contain only the
-            // same erase as the live page. Never waive the first comparison.
+            // Another checkpoint must match the exact pen. This one may
+            // predate the pen or contain only the same erase as the live page.
             if origin == Origin::Recheck
                 && matches!(item.value, Value::Line(..))
-                && old == head
+                && (old.is_none() || old == head)
                 && head.is_some_and(|h| matches!(h.header[3], 5 | 8) && *h == item.erase(h.header))
             {
                 continue;
