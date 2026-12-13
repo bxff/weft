@@ -888,6 +888,20 @@ test('the tablet defers old books and rotates verified history, then returns bot
         child = boot()
         await until(() => !!entry(current) && [old, prior].every(id => entry(id)?.availability === 'tablet'))
         await stop()
+        // A second client can change the directory between pull and availability.
+        const disk = new MemoryStorage(), read = disk.getPair.bind(disk)
+        const peer = await Library.recover(library.keyFile, 'http://127.0.0.1:' + port, async () => key, disk)
+        disk.getPair = async (path, guard) => {
+            if (path.startsWith('availability/')) {
+                disk.getPair = read
+                await library.updateItem(current, entry(current)!.listingRevision, { name: 'Updated' })
+            }
+            return read(path, guard)
+        }
+        expect(await peer.refresh()).toBe(true)
+        expect(peer.list().find(x => x.document === current)?.metadata.visibleName).toBe('Updated')
+        expect(peer.list().find(x => x.document === old)?.availability).toBe('tablet')
+        peer.close()
         const anchor = entry(old)!.listingRevision
         expect(cloud.store.encrypted.read('user', original.library, original.tip)).toBeNull()
         expect(cloud.store.encrypted.markers('user')).toHaveLength(1)

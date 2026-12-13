@@ -447,18 +447,34 @@ export class Library {
     }
 
     async #checkWindow(action?: { request: string } | { open: string[] }, signal?: AbortSignal,
-        visit?: [string, Uint8Array]) {
+        visit?: [string, Uint8Array], retries = 2): Promise<boolean> {
         const session = this.#current
         const { root, key, store, tip, entries } = session
         const path = windowKey(key.relay)
         const guard = visit?.[0] ?? key.relay + '/api/encrypted/' + key.library + '/cursor'
         const attempt = ++this.#check
-        const current = () => attempt === this.#check && session === this.#session && session.tip === tip &&
+        const active = () => attempt === this.#check && session === this.#session &&
             !signal?.aborted && !session.signal?.aborted
+        const current = () => active() && session.tip === tip
         const [cached, pointer] = await store.getPair(path, guard)
         if (visit && !sameBytes(visit[1], pointer)) return false
         const scopes = entries.flatMap(entry => entry.book ? [entry.book.library] : [])
-        const result = await root[windowControl]({ head: tip, scopes, ...action }, !!action, signal)
+        let result
+        try {
+            result = await root[windowControl]({ head: tip, scopes, ...action }, !!action, signal)
+        } catch (error) {
+            // Another tablet can list a book between pulling the directory
+            // and reading availability. Never rebase a proof of opening it.
+            if (!retries || visit || action && 'open' in action || (error as { status?: number })?.status !== 409 ||
+                !current() || !await this.#pullDirectory(signal) || !active()) throw error
+            if (action) {
+                const item = entries.find(e => e.book?.library === action.request)
+                if (!item || !session.entries.some(e => e.document === item.document && e.book?.library === action.request)) throw error
+                this.#guard(item.document)
+            }
+            await this.#checkWindow(action, signal, undefined, retries - 1)
+            return true
+        }
         if (!current()) return false
         const next = holds(cached)
         if (!result) return this.#apply(next)
@@ -623,15 +639,19 @@ export class Library {
     }
 
     async refresh(signal?: AbortSignal) {
+        const changed = await this.#pullDirectory(signal)
+        return await this.#checkWindow(undefined, signal) || changed
+    }
+
+    async #pullDirectory(signal?: AbortSignal) {
         const { root, tip, key } = this.#current
         await root.pull(true, signal)
-        if (root.directoryHead(tip) === tip) return this.#checkWindow(undefined, signal)
+        if (root.directoryHead(tip) === tip) return false
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
         if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip)
             Object.assign(this.#current, snapshot)
-        await this.#checkWindow(undefined, signal)
         return true
     }
 
