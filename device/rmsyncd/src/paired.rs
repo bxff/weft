@@ -34,9 +34,9 @@ fn private_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
     Ok((file, bytes))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     version: u8,
     working_library: PathBuf,
     account_sha256: String,
@@ -47,7 +47,7 @@ struct Profile {
 }
 
 impl Profile {
-    fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {
+    fn binary() -> io::Result<(File, String)> {
         let binary = File::open("/usr/bin/rm-sync")?;
         let info = binary.metadata()?;
         if !info.is_file() || info.uid() != 0 || info.mode() & 0o022 != 0 {
@@ -56,7 +56,39 @@ impl Profile {
         let mut bytes = (&binary).take(64 << 20);
         let mut hash = Sha256::new();
         io::copy(&mut bytes, &mut hash)?;
-        if bytes.limit() == 0 || hex::encode(hash.finalize()) != self.stock_binary_sha256 {
+        if bytes.limit() == 0 {
+            return Err(io::Error::other("unexpected stock binary size"));
+        }
+        Ok((binary, hex::encode(hash.finalize())))
+    }
+
+    pub(crate) fn prepare(
+        receipt: crate::native_capture::migration::Receipt,
+        account_sha256: String,
+    ) -> io::Result<Self> {
+        let (working_library, seed) = receipt.pairing()?;
+        let live = Path::new(crate::native_capture::LIVE_ROOT);
+        let library = Library::open(&working_library, live)?;
+        let (_, bytes) = private_config(Path::new("/home/root/weft/cloud.json"))?;
+        if !crate::recovery::is_digest(&account_sha256)
+            || !matches!(crate::cloud::config_object(&bytes)?, crate::encrypted::Profile::Directory { .. })
+        {
+            return Err(io::Error::other("expected an encrypted directory and a reMarkable account digest"));
+        }
+        Ok(Self {
+            version: 2,
+            account_sha256,
+            working_library,
+            seed,
+            stock_library_identity: library.recovery_identity()?,
+            editor_config_sha256: crate::encrypted::pairing_digest(&bytes)?,
+            stock_binary_sha256: Self::binary()?.1,
+        })
+    }
+
+    fn open_hardware(&self, live: &Path) -> io::Result<(Library, File)> {
+        let (binary, hash) = Self::binary()?;
+        if hash != self.stock_binary_sha256 {
             return Err(io::Error::other("stock binary does not match paired profile"));
         }
         let library = Library::open(&self.working_library, live)?;
@@ -387,7 +419,7 @@ impl Peer {
         let (file, bytes) = private_config(config)?;
         if profile.version != 2
             || !crate::recovery::is_digest(&profile.account_sha256)
-            || profile.editor_config_sha256 != crate::store::sha256_hex(&bytes)
+            || profile.editor_config_sha256 != crate::encrypted::pairing_digest(&bytes)?
         {
             return Err(io::Error::other("paired profile does not match the encrypted library"));
         }
@@ -403,7 +435,7 @@ impl Peer {
         }
         crate::native_capture::check_replica_state_roots(home, &profile.working_library)?;
         let mut books = crate::encrypted::open(config, live, &file, directory)?;
-        let (receipt, binding) = books.pairing_receipt(&opt_in)?;
+        let (receipt, binding) = books.pairing_receipt(&serde_json::to_vec(&profile)?)?;
         let new = match private_config(&receipt) {
             Ok((_, bytes)) if bytes == binding.as_bytes() => false,
             Err(e) if e.kind() == io::ErrorKind::NotFound && matches!(activation, Activation::Install) => {

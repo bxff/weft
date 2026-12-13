@@ -44,7 +44,7 @@ test.each(['profile', 'profile-update', 'profile-refused', 'profile-health', 're
         binary[4] = failure === 'release-wrong-arch' ? 1 : 2
         binary[5] = binary[6] = 1
         binary.writeUInt16LE(183, 18)
-        binary.write(' --check-dbus-profile --check-encrypted-profile ', 64)
+        binary.write(' weft-dbus-profile=current weft-encrypted-profile=v1 ', 64)
         const sha256 = createHash('sha256').update(binary).digest('hex')
         const installedReceipt = failure === 'release-downgrade' ? `tablet-v3.0.0 ${commit} ${sha256}\n`
             : failure === 'release-retag' ? `tablet-v2.10.0 ${'b'.repeat(40)} ${sha256}\n`

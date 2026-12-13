@@ -39,6 +39,7 @@ else
 test "$1" = --check-dbus-profile || exit 2
 printf '%s\\n' "$1" >> "$TABLET/preflight"
 test "$PROFILE" = no-receipt && exit 0
+# weft-dbus-profile=current
 echo "FIRMWARE MISMATCH: unrecognized stock sync D-Bus interface" >&2
 exit 1
 DAEMON

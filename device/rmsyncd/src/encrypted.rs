@@ -201,7 +201,11 @@ fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
         }
         _ => return Err(invalid()),
     }
-    let mut data: serde_json::Value = serde_json::from_slice(&bytes)?;
+    profile_identity(&bytes)
+}
+
+fn profile_identity(bytes: &[u8]) -> io::Result<serde_json::Value> {
+    let mut data: serde_json::Value = serde_json::from_slice(bytes)?;
     if data["encrypted"]
         .as_array()
         .is_some_and(|books| books.iter().any(|b| !b.is_object()))
@@ -213,6 +217,16 @@ fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
         .ok_or_else(invalid)?
         .remove("token");
     Ok(data)
+}
+
+// Credential renewal keeps the original writer, directory and first key.
+// The journal separately verifies every extension of that key.
+#[cfg(target_os = "linux")]
+pub(crate) fn pairing_digest(bytes: &[u8]) -> io::Result<String> {
+    let mut identity = profile_identity(bytes)?;
+    let key = identity["directory"]["key"].as_str().ok_or_else(invalid)?;
+    identity["directory"]["key"] = key.split('.').next().ok_or_else(invalid)?.into();
+    Ok(crate::store::sha256_hex(&serde_json::to_vec(&identity)?))
 }
 
 fn extends_key(new: &str, old: &str) -> bool {

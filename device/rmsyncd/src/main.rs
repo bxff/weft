@@ -234,6 +234,13 @@ async fn main() {
         }
         return;
     }
+    if flag("--paired-account-sha256") && (!cfg!(target_os = "linux")
+        || !flag("--prepare-paired-migration") || !flag("--stock-working") || xochitl_dir != live_root
+        || !arg("--paired-account-sha256").as_deref().is_some_and(recovery::is_digest))
+    {
+        eprintln!("The account digest requires a paired migration on the tablet.");
+        std::process::exit(2);
+    }
     if flag("--prepare-paired-migration") {
         if flag("--paired-profile")
             || flag("--stage-native-capture")
@@ -267,9 +274,13 @@ async fn main() {
             if let Some(working) = stock_working {
                 receipt.stage_stock(Path::new(&working), Path::new(&editor), Path::new(&stock), &xochitl_dir)?;
             }
-            Ok(receipt)
+            #[cfg(target_os = "linux")]
+            if let Some(account) = arg("--paired-account-sha256") {
+                return Ok(serde_json::json!(paired::Profile::prepare(receipt, account)?));
+            }
+            Ok(serde_json::json!(receipt))
         }) {
-            Ok(receipt) => println!("{}", serde_json::json!(receipt)),
+            Ok(receipt) => println!("{receipt}"),
             Err(error) => {
                 eprintln!("paired migration: {error}");
                 std::process::exit(1);

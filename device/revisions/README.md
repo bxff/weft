@@ -1,6 +1,6 @@
 # Encrypted notebook preview
 
-Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there. The encrypted profile can’t run alongside reMarkable Cloud yet.
+Use a disposable notebook. This preview runs from a source checkout only. The npm packages don’t include it. The regular editor still uses the existing sync service. Earlier uploads remain there.
 
 Update the companion, browser client and any scripts together. Older clients can miss branch saves, read only part of a large file or stop at the first import of an independently edited page. Current clients can read earlier revisions.
 
@@ -45,6 +45,27 @@ bun apps/cli/src/cli.ts setup --profile /path/to/tablet.json --no-auto-reinstall
 The profile stays on the tablet with its local history. To update the companion, rebuild and run the same command without `--profile`. A new download from **Add tablet** creates a different writer. Keep the original profile for this tablet.
 
 To change keys, follow the [recovery key instructions](https://weft.page/docs/self-hosting#change-your-recovery-key). Setup keeps the tablet’s original pairing. It checks the profile locally before stopping sync. If Weft detects incompatible firmware, encrypted sync pauses. A firmware update can still restore reMarkable’s own sync service. Check the tablet’s cloud settings after updating.
+
+### Try paired sync on Paper Pro
+
+This opt-in sends a second copy to reMarkable Cloud. Weft’s encryption covers the Weft relay. The tablet’s signed-in reMarkable service can sync the whole account, including notebooks you haven’t opened.
+
+Use a disposable account and an encrypted directory from **Add tablet**. If you already have a paired test profile, use its `account_sha256` for the same reMarkable account. This is the SHA-256 digest of the reMarkable user ID. Keep the original libraries and backups.
+
+On the tablet, set `editor` and `stock` to separate, frozen copies of the two libraries. Use a private directory for `archive` and a new path for `working`, both outside the libraries and the Weft installation. Choose a new UUID for `migration_id`.
+
+```sh
+/home/root/weft/rmsyncd --prepare-paired-migration "$archive" \
+  --editor-snapshot "$editor" --stock-snapshot "$stock" \
+  --migration-id "$migration_id" --stock-working "$working" \
+  --paired-account-sha256 "$account_sha256" > paired.json
+```
+
+Keep `paired.json` on your computer for upgrades. From the checkout, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json`. Setup verifies the snapshots, installed companion, firmware and encrypted directory before switching. A failed check restarts the previous service if it was running.
+
+The editor keeps its usual files. reMarkable sync uses the working copy. The companion records edits from each in the same encrypted history. It waits for reMarkable sync to finish a pass before updating that copy.
+
+Run `bun apps/cli/src/cli.ts setup --weft-only` to stop sending changes to reMarkable Cloud. Both local copies stay on the tablet. Switch to Weft alone before updating the tablet’s encryption key. Once the update finishes, reuse the original `paired.json` to resume paired sync.
 
 ### Run on a local copy
 

@@ -35,7 +35,7 @@ struct ArchivedStock {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StockSeed {
     directory: PathBuf,
@@ -231,6 +231,12 @@ pub(crate) fn prepare(
 }
 
 impl Receipt {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pairing(self) -> io::Result<(PathBuf, StockSeed)> {
+        let working = self.working_directory.ok_or_else(|| invalid("paired setup requires --stock-working"))?;
+        Ok((working, StockSeed { directory: self.directory, manifest_sha256: self.manifest_sha256 }))
+    }
+
     pub(crate) fn stage_stock(
         &mut self, target: &Path, editor_snapshot: &Path, stock_snapshot: &Path, live: &Path,
     ) -> io::Result<()> {

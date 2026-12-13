@@ -24,7 +24,7 @@ KillMode=mixed`
 ExecStart=/home/root/weft/rmsyncd --cloud-config /home/root/weft/cloud.json`
 
     return `#!/bin/sh
-# weft-sync-mode=${paired ? 'paired' : 'weft-only'}
+# weft-sync-mode=${paired ? 'paired\n# weft-paired-version=2' : 'weft-only'}
 set -eu
 ${pairedFirmwareGuard(generator, activationLock)}
 early=$2

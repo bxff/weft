@@ -156,7 +156,6 @@ const flags = (() => {
                 'no-auto-reinstall': { type: 'boolean' },
                 'experimental-rm2': { type: 'boolean' },
                 'paired-profile': { type: 'string' },
-                'paired-config': { type: 'string' },
                 'weft-only': { type: 'boolean' },
             },
         }).values
@@ -307,9 +306,13 @@ const CLOUD = flags.cloud?.replace(/\/+$/, '')
 const TOKEN = flags.token
 
 // An older daemon ignores the check flag and would start its normal service.
-// Verify the staged binary implements the check before asking it to run.
+// Match an emitted receipt. The compiler can inline a flag comparison
+// without keeping the flag itself as a string in the executable.
+const supports = (binary: string, text: string) =>
+    `LC_ALL=C tr '\\000' '\\n' < ${binary} | LC_ALL=C grep -qF -- '${text}'`
+
 const firmwarePreflight = (binary: string): string => `check_sync_profile() {
-    if ! LC_ALL=C grep -qF -- '--check-dbus-profile' ${binary}; then
+    if ! ${supports(binary, 'weft-dbus-profile=')}; then
         echo 'FIRMWARE MISMATCH: this Weft daemon lacks the D-Bus profile check' >&2
         return 1
     fi
@@ -463,7 +466,7 @@ ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
 ${digest ? `printf '%s  %s\\n' '${digest}' '${incoming}' | sha256sum -c - >/dev/null` : ''}
 if [ "$encrypted" = 1 ] || [ "${flags.profile ? 1 : 0}" = 1 ]; then
-    if ! LC_ALL=C grep -qF -- '--check-encrypted-profile' ${binary}; then
+    if ! ${supports(binary, 'weft-encrypted-profile=v1')}; then
         echo 'This build cannot install an encrypted tablet profile.' >&2
         exit 1
     fi
@@ -646,14 +649,14 @@ function setupStep(label: string, result: { ok: boolean; out: string }): void {
 async function setup(): Promise<void> {
     const profile = flags['paired-profile']
     if (flags.profile !== undefined && (flags.cloud !== undefined || flags.token !== undefined ||
-        profile !== undefined || flags['paired-config'] !== undefined || flags['weft-only'])) {
+        profile !== undefined || flags['weft-only'])) {
         throw Error('Use --profile on its own to set up an encrypted tablet.')
     }
-    if (profile !== undefined || flags['weft-only'] || flags['paired-config'] !== undefined) {
+    if (profile !== undefined || flags['weft-only']) {
         if (flags.cloud !== undefined || flags.token !== undefined || flags['experimental-rm2']
-            || (flags['weft-only'] && (profile !== undefined || flags['paired-config'] !== undefined || flags.release !== undefined))
+            || (flags['weft-only'] && (profile !== undefined || flags.release !== undefined))
             || (!flags['weft-only'] && !profile)) {
-            throw Error('Use setup --paired-profile PROFILE [--paired-config TABLET_PATH] or setup --weft-only.')
+            throw Error('Use setup --paired-profile PROFILE or setup --weft-only.')
         }
         if (flags['weft-only']) await switchPairedService()
         else await setupPaired(profile!)
@@ -728,11 +731,17 @@ async function setup(): Promise<void> {
 
 async function setupPaired(profile: string): Promise<void> {
     const { pairedDirectory } = await import('./paired-service')
-    const config = flags['paired-config'] ?? `${INSTALL_DIR}/cloud.json`
-    if (!/^\/home\/root\/[a-zA-Z0-9/_.-]+$/.test(config) || /\/\.{1,2}(\/|$)|\/\/|\/$/.test(config)) {
-        throw Error('Use a canonical configuration path under /home/root on the tablet.')
+    const config = `${INSTALL_DIR}/cloud.json`
+    let contents: string
+    try {
+        const file = lstatSync(profile)
+        if (!file.isFile() || file.size > 16384) throw Error()
+        contents = readFileSync(profile, 'utf8')
+        const binding = JSON.parse(contents)
+        if (binding?.version !== 2 || !binding.seed || binding.replica_token !== undefined) throw Error()
+    } catch {
+        throw Error('Use the paired profile from the encrypted tablet migration.')
     }
-    const contents = readFileSync(profile, 'utf8')
     if (!DRY && ssh('uname -m').out.trim() !== 'aarch64') {
         throw Error('Paired sync requires a reachable Paper Pro.')
     }
@@ -772,7 +781,7 @@ async function switchPairedService(paired?: { deployment: string; config: string
     const generator = pairedGenerator(PAIRED_GENERATOR, setupActivationLock, STORE_TIMEOUT, paired)
     const activate = `set -eu
 ${setupActivationLock}
-${requireLegacy}
+${encryptedState}
 generator=${PAIRED_GENERATOR}
 if [ -L "$generator" ] || { [ -e "$generator" ] &&
     { [ ! -f "$generator" ] || ! grep -qxE '# weft-sync-mode=(paired|weft-only)' "$generator"; }; }; then
@@ -784,6 +793,13 @@ ${paired ? '' : `if ! grep -qxF '# weft-sync-mode=paired' "$generator"; then
     exit 1
 fi`}
 test -x ${INSTALL_DIR}/rmsyncd
+if [ "$encrypted" = 1 ] || [ "${paired ? 1 : 0}" = 1 ] || grep -qxF '# weft-paired-version=2' "$generator" 2>/dev/null; then
+    if ! ${supports(INSTALL_DIR + '/rmsyncd', 'weft-paired-profile=v2')} ||
+        [ "$(${INSTALL_DIR}/rmsyncd --check-encrypted-profile ${INSTALL_DIR}/cloud.json)" != weft-encrypted-profile=v1 ]; then
+        echo 'Update the Weft-only companion and its encrypted profile before switching sync modes.' >&2
+        exit 1
+    fi
+fi
 if [ ! -f "$generator" ]; then test -s /usr/lib/systemd/system/weft.service; fi
 systemctl is-active --quiet xochitl.service
 previous=$(systemctl is-active weft.service 2>/dev/null) || :
@@ -801,15 +817,13 @@ if grep -qxF '# weft-sync-mode=paired' "$generator" 2>/dev/null; then
     previous_profile=\${previous_pairing%% *}
     previous_config=\${previous_pairing#* }
     if [ "$previous_config" != '${paired.config}' ] || ! cmp -s "$previous_profile" ${paired.deployment}/profile.json; then
-        echo 'Return to Weft-only sync before changing the paired configuration.' >&2
+        echo 'Use the original paired profile for this installation.' >&2
         exit 1
     fi
     seed=
 fi
-if ! LC_ALL=C grep -qF -- '--check-paired-profile' ${paired.deployment}/rmsyncd ||
-    ! LC_ALL=C grep -qF -- '--require-paired-seed' ${paired.deployment}/rmsyncd ||
-    [ "$(${paired.deployment}/rmsyncd --check-paired-profile ${paired.deployment}/profile.json --cloud-config ${paired.config} $seed)" != weft-paired-profile=v1 ]; then
-    echo 'The daemon could not verify the paired profile.' >&2
+if ! ${supports(paired.deployment + '/rmsyncd', 'weft-paired-profile=v2')}; then
+    echo 'The paired companion must support encrypted sync.' >&2
     exit 1
 fi` : ''}
 mount -o remount,rw / 2>/dev/null || :
@@ -854,6 +868,11 @@ chmod 755 "$stage/next"
 sync
 changed=1
 systemctl stop weft.service
+${paired ? `# Preflight needs the writer lease and the directory journal.
+if [ "$(${paired.deployment}/rmsyncd --check-paired-profile ${paired.deployment}/profile.json --cloud-config ${paired.config} $seed)" != weft-paired-profile=v2 ]; then
+    echo 'The companion could not verify the paired profile.' >&2
+    exit 1
+fi` : ''}
 published=1
 mv -f "$stage/next" "$generator"
 sync
@@ -1119,7 +1138,7 @@ switch (command) {
         break
     default:
         console.log('usage: weft <setup [--profile tablet.json] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
-        console.log('       weft setup --paired-profile PROFILE [--paired-config TABLET_PATH] | weft setup --weft-only')
+        console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
