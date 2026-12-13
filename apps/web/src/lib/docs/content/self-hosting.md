@@ -43,8 +43,8 @@ docker compose -f docker-compose.yml \
 ```
 
 1. [Build the tablet companion](#build-the-tablet-companion) on the computer you’ll use for setup.
-2. Open `/install` on your domain, sign in, and generate a pairing token.
-3. Follow Setup from the computer connected to your tablet.
+2. Open [Setup](/install) on your domain. Create a library, save its recovery key and download a separate profile for each tablet.
+3. Connect over USB and run the command in Setup.
 
 ## Update or back up Weft
 
@@ -78,9 +78,9 @@ Connect over USB. Run the command from your [setup page](/install) in the reposi
 
 ## Install an encrypted profile
 
-Use a fresh test tablet. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. It erases the tablet.
+For an existing installation without a recovery key, [import the library](https://github.com/bxff/weft/tree/main/tools/migrate) before switching. For a new installation, follow [Setup](/install). [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. It erases the tablet.
 
-Build the companion above. In **My files**, choose **Add tablet** and save `tablet.json`. This file gives the tablet access to your whole library. Keep it private.
+Run the command from your Weft checkout. Use the path to the profile you just downloaded.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall

@@ -124,22 +124,6 @@ test('clerk path end-to-end: sign-in -> session token -> docs + pairing -> sign-
     await expect(page.getByText('clerk@example.com', { exact: true })).toBeVisible()
     await expect(page.getByText('Clerk Notebook')).toBeVisible()
 
-    // pairing uses the same session token; minted token must work as a device
-    // (the pair flow lives on /install: generate fills the setup command)
-    await page.goto('/install')
-    await page.getByTestId('generate-setup').click()
-    await expect(page.locator('.installer-cmd')).toContainText('--token chd_', {
-        timeout: 10_000,
-    })
-    const command = await page.locator('.installer-cmd').textContent()
-    const token = /--token (chd_[a-f0-9]+)/.exec(command!)![1]!
-    const viaDevice = await fetch(`${relay.origin}/api/documents`, {
-        headers: { 'x-device-token': token },
-    })
-    expect(viaDevice.ok).toBe(true)
-    const body = (await viaDevice.json()) as { documents: { name: string }[] }
-    expect(body.documents.some((d) => d.name === 'Clerk Notebook')).toBe(true)
-
     // sign out (from settings, where the account controls live) -> back to the gate
     await page.goto('/settings')
     await page.getByRole('button', { name: 'Sign out' }).click()

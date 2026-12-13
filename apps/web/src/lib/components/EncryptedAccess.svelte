@@ -23,6 +23,9 @@
     let managing = $state(false)
     let saved = $state(false)
     let profile = $state('')
+    let terms = $state<HTMLDialogElement>()
+    let accepted = false
+    let requested: 'create' | 'pair' = 'create'
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let paused = $state(false)
@@ -215,6 +218,12 @@
         | { item: Item; patch: Parameters<Library['updateItem']>[2] }
     async function run(action: Action) {
         if (!access.current() || busy) return
+        if ((action === 'pair' || action === 'create') && !accepted &&
+            ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
+            requested = action
+            terms?.showModal()
+            return
+        }
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
@@ -327,6 +336,8 @@
                 : action === 'back' ? 'Couldn’t reopen this page.'
                 : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
                 : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
+                : action === 'create' && (cause as { capacity?: boolean })?.capacity ? 'This Weft server is at capacity. Try again later.'
+                : action === 'create' && (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage to create a library.'
                 : action === 'create' ? 'Couldn’t create a library.'
                 : action === 'pair' ? 'Couldn’t create the tablet profile.'
                 : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
@@ -426,6 +437,25 @@
     </section>
 {:else if !canvas}
     <section class="wf-library text-sm">
+        <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title">
+            <h3 id="terms-title">Hosted Weft</h3>
+            <p class="my-4">
+                <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a> ·
+                <a href="/privacy" target="_blank" rel="noopener" class="wf-link">Privacy Notice</a>
+            </p>
+            <form onsubmit={event => {
+                event.preventDefault()
+                terms?.close()
+                accepted = true
+                void run(requested)
+            }}>
+                <label><input type="checkbox" required /> I agree to the Hosted Terms.</label>
+                <div class="wf-dialog-actions">
+                    <button class="wf-dialog-button" type="button" onclick={() => terms?.close()}>Cancel</button>
+                    <button class="wf-dialog-button wf-library-dialog-primary" type="submit">Continue</button>
+                </div>
+            </form>
+        </dialog>
         <div class="wf-library-toolbar">
             <nav class="wf-library-heading" aria-label="Folder path">
                 {#if path.length}
@@ -483,7 +513,7 @@
             {:else if profile}
                 <p class="mb-4 text-gray-7">
                     Keep <code>tablet.json</code> private. It contains your key and a tablet access token.
-                    <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile" target="_blank" rel="noopener">Install over USB</a>
+                    <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
                 </p>
             {/if}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}

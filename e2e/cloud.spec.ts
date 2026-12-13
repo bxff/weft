@@ -318,26 +318,6 @@ test('drawing in cloud mode advances the CLOUD revision', async ({ page }) => {
     expect(await revOf()).toMatch(/^(ops:\d+\+\d+|snap:\d+)$/)
 })
 
-test('pairing generates a working device token + link command', async ({ page }) => {
-    await enterCloudMode(page, USER)
-    await page.goto('/install')
-    await page.getByTestId('generate-setup').click()
-    await expect(page.locator('.installer-cmd')).toContainText('--token chd_', {
-        timeout: 10_000,
-    })
-    const command = await page.locator('.installer-cmd').textContent()
-    expect(command).toContain('bun apps/cli/src/cli.ts setup')
-    expect(command).toContain(`--cloud ${relay.origin}`)
-
-    const token = /--token (chd_[a-f0-9]+)/.exec(command!)![1]!
-    const viaDevice = await fetch(`${relay.origin}/api/documents`, {
-        headers: { 'x-device-token': token },
-    })
-    expect(viaDevice.ok).toBe(true)
-    const body = (await viaDevice.json()) as { documents: { name: string }[] }
-    expect(body.documents.some((d) => d.name === 'Cloud Notebook')).toBe(true)
-})
-
 test('API key management UI: create, copy-once, list, revoke', async ({ page }) => {
     page.on('dialog', (d) => void d.accept())
     await enterCloudMode(page, 'keymgmt-user')

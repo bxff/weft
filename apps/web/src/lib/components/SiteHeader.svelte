@@ -30,6 +30,8 @@
         {#if libraryAccount}
             {@render libraryAccount()}
         {:else if encryptedOnly}
+            <a href="/docs" class="wf-nav">Docs</a>
+            <a href="/install" class="wf-nav">Setup</a>
             <a href="/settings/keys" class="wf-nav">Access</a>
         {:else}
             <a href={docsUrl()} class="wf-nav">Docs</a>

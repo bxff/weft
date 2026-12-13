@@ -781,7 +781,10 @@ export class Notebook {
             signal?.throwIfAborted()
             response = await send()
         }
-        if (!response.ok) throw Object.assign(Error('Notebook sync failed'), { status: response.status })
+        if (!response.ok) {
+            const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
+            throw Object.assign(Error('Notebook sync failed'), { status: response.status, capacity })
+        }
         return response
     }
 
@@ -1243,7 +1246,7 @@ export class Notebook {
         } catch (error) {
             // Resolve a lost reply by checking the exact save on the next pull.
             const status = (error as { status?: number })?.status
-            if (!verifyLostReply || status && (status < 500 || status === 507)) throw error
+            if (!verifyLostReply || status && (status < 500 || status === 507) || (error as { capacity?: boolean })?.capacity) throw error
         }
         await this.confirm(id, signal, !!initial)
     }

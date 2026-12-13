@@ -824,7 +824,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const quota = req.method === "PUT" && path === "/api/admin/quota";
       const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
       if (only) {
-        if (path === "/" || /^\/(?:install|settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
+        if (path === "/" || /^\/(?:settings|join)\/?$/.test(path) || path.startsWith("/app/")) {
           return new Response(null, { status: 302, headers: { location: "/library" } });
         }
         if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&

@@ -1,8 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('reset instructions are visible and readiness requires both command and backup', async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
-    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' } }))
+test('reset instructions stay visible until backup is acknowledged', async ({ page }) => {
     const deviceRequests: string[] = []
     await page.route('http://10.11.99.1/**', route => {
         deviceRequests.push(route.request().url())
@@ -50,8 +48,6 @@ test('reset instructions are visible and readiness requires both command and bac
     )
 
     await verified.check()
-    await expect(reset).toBeVisible()
-    await page.getByRole('button', { name: 'Generate my token' }).click()
     await expect(reset).toHaveCount(0)
     const developerMode = page.getByRole('group', { name: 'Developer Mode screens' })
     const next = developerMode.getByRole('button', { name: 'Next' })
@@ -104,16 +100,16 @@ test('reset instructions are visible and readiness requires both command and bac
     expect(deviceRequests).toEqual([])
 })
 
-test('a pairing token is available before acknowledging the backup', async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'backup-flow-fixture'))
-    await page.route('**/api/pair', route => route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } }))
-
+test('setup uses a local profile without issuing or displaying credentials', async ({ page }) => {
+    const pairs: string[] = []
+    page.on('request', req => { if (req.url().includes('/api/pair')) pairs.push(req.url()) })
     await page.goto('/install')
-    const reset = page.locator('#reset-preflight')
-    await expect(reset).toBeVisible()
-    await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
-    await expect(reset).toBeVisible()
+    const command = page.locator('.installer-cmd')
+    await expect(command).toHaveText('bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json')
+    await page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' }).uncheck()
+    await page.getByRole('spinbutton').fill('900')
+    await expect(command).toContainText('--store-timeout 900 --no-auto-reinstall')
+    expect(pairs).toEqual([])
 })
 
 test('installer options stay accessible without crowding the phone layout', async ({ page }) => {

@@ -1,12 +1,13 @@
 import { expect, test } from '@playwright/test'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const hosted = 'https://api.weft.page'
-const pairUrl = hosted + '/api/pair'
+const pairUrl = hosted + '/api/pair/encrypted'
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 
 test('hosted install to real pair, isolated device, capacity and revocation', async ({ browser }) => {
@@ -58,13 +59,6 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
             return (await response.json()).devices
         }
 
-        async function documentIds(credentials: Record<string, string>): Promise<string[]> {
-            const response = await request('/api/documents', credentials)
-            expect(response.status).toBe(200)
-            const { documents } = await response.json() as { documents: { id: string }[] }
-            return documents.map(({ id }) => id)
-        }
-
         async function enroll(user: 'owner' | 'fresh', expected: 200 | 503) {
             const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' })
             let unexpected = 0
@@ -76,129 +70,106 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         localStorage.setItem('weft-clerk-pk', 'pk_test_open_beta')
                         localStorage.setItem('weft-server-url', hosted)
                         Object.assign(window, {
-                            __WEFT_CLERK_MOCK__: Promise.resolve({
-                                user: { id: user },
+                            __WEFT_CLERK_MOCK__: {
+                                user: { id: user }, addListener: () => () => {},
                                 session: { id: 'sess_' + user, getToken: async () => key },
-                            }),
+                            },
                         })
                     },
                     { user, key: keys[user], hosted },
                 )
 
-                // Serve only the install page and local assets. Forward the
-                // hosted pairing request to the isolated relay for validation.
                 await context.route(/^https?:\/\//, async route => {
                     const req = route.request()
                     const url = new URL(req.url())
-                    if (
-                        req.method() === 'GET' &&
-                        url.origin === origin &&
-                        (
-                            url.pathname === '/install' ||
-                            /^\/(?:_app|fonts)\//.test(url.pathname) ||
-                            (req.resourceType() === 'image' && /^\/setup\/paper-pro-[\w-]+-scene-(?:mobile|medium|desktop)\.webp$/.test(url.pathname))
-                        )
-                    ) return route.continue()
-                    if (url.href !== pairUrl || req.method() !== 'POST') {
+                    if (req.method() === 'GET' && url.origin === origin) return route.continue()
+                    if (url.origin !== hosted || !(url.href === pairUrl || url.pathname.startsWith('/api/encrypted/'))) {
                         unexpected++
                         return route.abort()
                     }
-                    calls++
-                    const response = await fetch(origin + '/api/pair', {
-                        method: 'POST',
-                        headers: {
-                            authorization: req.headers().authorization ?? '',
-                            'content-type': req.headers()['content-type'] ?? '',
-                        },
-                        body: req.postData(),
-                        redirect: 'error',
-                    })
-                    await route.fulfill({
-                        status: response.status,
-                        headers: { 'access-control-allow-origin': '*', 'content-type': 'application/json' },
-                        body: await response.text(),
-                    })
+                    if (url.href === pairUrl) calls++
+                    const response = await route.fetch({ url: origin + url.pathname + url.search, maxRedirects: 0 })
+                    await route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*' } })
                 })
 
-                await page.goto('/install')
-                const generate = page.getByRole('button', { name: 'Generate my token' })
-                await expect(generate).toBeDisabled()
-                expect(calls).toBe(0)
-                expect(await devices(bearer(keys[user]))).toEqual([])
+                await page.goto('/library')
+                const button = (name: string) => page.getByRole('button', { name, exact: true })
+                await button('Create library').click()
                 await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
+                await button('Continue').click()
+                await expect(page.getByRole('dialog')).toBeVisible()
+                expect(await devices(bearer(keys[user]))).toEqual([])
+                const first = page.waitForResponse(r => r.request().method() === 'PUT')
                 await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
-                const attempt = async () => {
-                    const paired = page.waitForResponse(response => response.url() === pairUrl && response.request().method() === 'POST')
-                    await generate.click()
-                    return paired
-                }
-                const response = await attempt()
-                expect(response.status()).toBe(expected)
-                expect(calls).toBe(1)
-
+                await button('Continue').click()
+                expect((await first).status()).toBe(expected)
+                expect(calls).toBe(0)
                 if (expected === 503) {
-                    expect(await response.json()).toMatchObject({ reason: 'capacity' })
-                    const capacity = page.getByText('This Weft server is at capacity.', { exact: false })
-                    await expect(capacity).toBeVisible()
-                    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled()
-                    await expect(generate).toBeEnabled()
-
-                    const retry = await attempt()
-                    expect(retry.status()).toBe(503)
-                    expect(await retry.json()).toMatchObject({ reason: 'capacity' })
-                    expect(calls).toBe(2)
-                    await expect(capacity).toBeVisible()
+                    await expect(page.getByRole('alert')).toContainText('This Weft server is at capacity.')
+                    await expect(button('Add tablet')).toHaveCount(0)
                     expect(await devices(bearer(keys[user]))).toEqual([])
                     return
                 }
-                const command = page.locator('.installer-cmd')
-                const tokenPattern = / --token (chd_[\w-]+)/
-                await expect(command).toContainText(tokenPattern)
-                return (await command.textContent())!.match(tokenPattern)![1]
+                const recovery = page.waitForEvent('download')
+                await button('Save recovery key').click()
+                await button('Lock').click()
+                await page.locator('input[type=file]').setInputFiles(await (await recovery).path())
+                await button('Add tablet').click()
+                await expect(page.getByRole('dialog')).toBeVisible()
+                expect(calls).toBe(0)
+                await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
+                await button('Continue').click()
+                const save = page.waitForEvent('download')
+                await button('Save tablet profile').click()
+                const file = await save
+                expect(file.suggestedFilename()).toBe('tablet.json')
+                const profile = JSON.parse(readFileSync(await file.path(), 'utf8'))
+                expect(profile.sync.token).toMatch(/^che_[0-9a-f]{64}$/)
+                expect(profile.sync.relay).toBe(hosted)
+                await expect(page.locator('body')).not.toContainText(profile.sync.token)
+                expect(calls).toBe(1)
+                return profile
             } finally {
                 await context.close()
                 expect(unexpected).toBe(0)
             }
         }
 
-        const token = (await enroll('owner', 200))!
-        const device = { 'x-device-token': token }
-        const docs = (id: string) => ({
-            method: 'PUT',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ documents: [{ id, name: id, type: 'notebook', lastModified: 10, pages: [] }] }),
-        })
-        expect((await request('/api/documents', peer, docs('peer-only'))).status).toBe(200)
-        expect((await request('/api/documents', device, docs('tablet-only'))).status).toBe(200)
-        expect(await documentIds(owner)).toEqual(['tablet-only'])
-        expect(await documentIds(device)).toEqual(['tablet-only'])
-        expect(await documentIds(peer)).toEqual(['peer-only'])
+        const { sync, directory } = await enroll('owner', 200)
+        const device = { 'x-device-token': sync.token }
+        const pathToSave = '/api/encrypted/' + directory.library + '/' + directory.from
+        const get = (as: Record<string, string>) => request(pathToSave, as)
+        const sealed = await (await get(device)).arrayBuffer()
+        expect(sealed.byteLength).toBeGreaterThan(40)
+        expect(await (await get(owner)).arrayBuffer()).toEqual(sealed)
+        expect((await get(peer)).status).toBe(404)
 
         const post = { method: 'POST' }
-        expect((await request('/api/devices', device)).status).toBe(403)
-        expect((await request('/api/pair', device, post)).status).toBe(403)
-        expect((await request('/api/pair', bearer(keys.expired), post)).status).toBe(401)
-        expect((await request('/api/pair', bearer(keys.owner + 'tampered'), post)).status).toBe(401)
+        expect((await request('/api/devices', device)).status).toBe(401)
+        expect((await request('/api/pair/encrypted', device, post)).status).toBe(401)
+        expect((await request('/api/pair/encrypted', bearer(keys.expired), post)).status).toBe(401)
+        expect((await request('/api/pair/encrypted', bearer(keys.owner + 'tampered'), post)).status).toBe(401)
 
-        // admission.test.ts exercises both thresholds and the hard write cap.
-        // Here one real capacity response is enough to check the browser path.
-        const filled = await request('/api/documents/tablet-only/pages/p1/assets/cap.png', device, {
-            method: 'PUT',
-            body: new Uint8Array(8100),
+        // Reach the 80% enrollment threshold, below the 85% write ceiling.
+        const padding = Buffer.alloc(8100 - sealed.byteLength - 2 * 512, 1)
+        const id = createHash('sha256').update(padding).digest('hex')
+        const other = crypto.randomUUID().replaceAll('-', '')
+        const filled = await request('/api/encrypted/' + other + '/' + id + '?branch=' + other, device, {
+            method: 'PUT', headers: { 'x-base-revision': 'new' }, body: padding,
         })
         expect(filled.status).toBe(200)
         await enroll('fresh', 503)
-        expect(await documentIds(device)).toEqual(['tablet-only'])
+        expect((await get(device)).status).toBe(200)
 
         const paired = await devices(owner)
         expect(paired).toHaveLength(1)
         const path = '/api/devices/' + paired[0]!.id
         const revoke = { method: 'DELETE' }
         expect((await request(path, peer, revoke)).status).toBe(404)
-        expect(await documentIds(device)).toEqual(['tablet-only'])
+        expect(await (await get(device)).arrayBuffer()).toEqual(sealed)
         expect((await request(path, owner, revoke)).status).toBe(200)
-        expect((await request('/api/documents', device)).status).toBe(401)
-        expect(await documentIds(owner)).toEqual(['tablet-only'])
+        expect((await get(device)).status).toBe(401)
+        expect((await get(owner)).status).toBe(200)
     } finally {
         child.kill('SIGTERM')
         let stopped = await exitedWithin(1500)

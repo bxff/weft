@@ -10,5 +10,5 @@ export const prerender = false
 export const load: LayoutLoad = ({ route }) => {
     if (!browser || !encryptedSite()) return
     if (route.id === '/settings') redirect(307, '/settings/keys')
-    if (route.id === '/install' || route.id === '/join' || route.id?.startsWith('/app/')) redirect(307, '/library')
+    if (route.id === '/join' || route.id?.startsWith('/app/')) redirect(307, '/library')
 }

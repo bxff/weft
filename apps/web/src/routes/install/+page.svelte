@@ -1,17 +1,9 @@
 <script lang="ts">
-    import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import ShellCommand from '$lib/components/ShellCommand.svelte'
     import TabletBackup from '$lib/components/TabletBackup.svelte'
     import PaperProSetupTour from '$lib/components/PaperProSetupTour.svelte'
-    import { connection } from '$lib/settings'
-    import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
-    import { authHeaders } from '$lib/authedAsset'
-
-    // Browsers can't SSH: the wizard emits one command that installs the daemon
-    // and connects the tablet to the account (no separate pair step).
-    const usbHost = '10.11.99.1'
     let copied = $state(false)
     let backupConfirmed = $state(false)
     let legacyTablet = $state(false)
@@ -22,68 +14,10 @@
     // faster tablet->web sync (daemon sees the write sooner). Default 1000ms.
     let storeTimeout = $state(500)
 
-    // The command needs a device token tied to the account and the server it
-    // mirrors to.
-    const server = connection().cloudUrl
-    let userLabel = $state<string | null>(null)
-    let ready = $state(false)
-    let token = $state<string | null>(null)
-    let minting = $state(false)
-    let mintError = $state<string | null>(null)
-    const hostedPairing = server === 'https://api.weft.page' || server === 'https://weft.page'
-    let acceptTerms = $state(false)
-
-    onMount(() => {
-        // Don't auto-mint the token: it's a credential, so showing it on load
-        // risks leaking it. Mint only on a deliberate click.
-        void currentUserLabel()
-            .then((label) => (userLabel = label), () => (userLabel = null))
-            .finally(() => (ready = true))
-    })
-
-    async function generate() {
-        if (hostedPairing && !acceptTerms) return
-        minting = true
-        mintError = null
-        try {
-            const headers = await authHeaders(server)
-            if (!headers.authorization) throw new Error('Sign in first.')
-            let r: Response
-            try {
-                r = await fetch(`${server}/api/pair`, {
-                    method: 'POST',
-                    headers: { ...headers, 'content-type': 'application/json' },
-                    body: JSON.stringify({ label: 'tablet' }),
-                })
-            } catch {
-                // fetch rejects (network error) when the server is unreachable
-                throw new Error(`Couldn't reach your weft server at ${server}. Is it running?`)
-            }
-            if (r.status === 401) throw new Error('Your session expired. Sign in again.')
-            if (r.status === 503 || r.status === 507) {
-                const failure = (await r.json().catch(() => null)) as { reason?: string } | null
-                if (failure?.reason === 'capacity') {
-                    throw new Error('This Weft server is at capacity. Try again later; nothing has been installed.')
-                }
-            }
-            if (!r.ok) throw new Error(`Server error minting token (${r.status}).`)
-            const reply = (await r.json().catch(() => null)) as { token?: unknown } | null
-            const received = reply?.token
-            if (typeof received !== 'string' || !/^chd_[0-9a-f]{32}$/.test(received)) {
-                throw new Error('Weft did not return a valid tablet token. Try again.')
-            }
-            token = received
-        } catch (e) {
-            mintError = String(e instanceof Error ? e.message : e)
-        } finally {
-            minting = false
-        }
-    }
-
     const command = $derived(
-        ('bun apps/cli/src/cli.ts setup' + (legacyTablet ? ' --experimental-rm2' : '')) +
-            ` --host root@${usbHost} --cloud ${server || '<your-server>'}` +
-            ` --token ${token ?? '<TOKEN>'} --store-timeout ${storeTimeout}` +
+        'bun apps/cli/src/cli.ts setup' + (legacyTablet ? ' --experimental-rm2' : '') +
+            ' --profile ~/Downloads/tablet.json' +
+            (storeTimeout && storeTimeout > 500 ? ' --store-timeout ' + Math.round(storeTimeout) : '') +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
 
@@ -128,69 +62,18 @@
         <p class="mt-2 mb-4">
             Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
             and make sure OpenSSH is available. <a href="/docs/self-hosting#build-the-tablet-companion" class="wf-link">Build the tablet companion</a>
-            before you generate the setup command.
+            from the same checkout you’ll use for setup.
         </p>
-
-        <p class="my-2 text-[13px]" style="color: var(--gray-7)">
-            Syncing to <span style="color: var(--gray-b)">{server || 'no server set'}</span>.
-            Self-hosting? Point at your own server in
-            <a href="/settings" class="wf-link">Settings → Server</a>.
+        <p class="my-4">
+            Open <a href="/library" class="wf-link" target="_blank" rel="noopener">My files</a>.
+            Create a library and save your recovery key, or open an existing library with its key.
+            Choose <strong>Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
+            Anyone with this file can read and change your notes.
         </p>
-
-        {#if hostedPairing}
-            <p class="my-4">
-                Hosted Weft stores your synced files on its relay. Sync is not end-to-end encrypted.
-                See the <a href="/privacy" class="wf-link">Privacy Notice</a>.
-            </p>
-        {:else if window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'}
-            <p class="my-4">Using hosted Weft? <a href="https://weft.page/install" class="wf-link">Open the hosted setup guide</a> to sign in with your Weft account.</p>
-        {/if}
-
-        {#if !ready}
-            <p class="my-2 text-[13px] text-gray-7">Checking whether you're signed in…</p>
-        {:else if !token && !userLabel && clerkEnabled()}
-            <div class="my-3 flex flex-wrap items-center gap-3">
-                <button type="button" class="wf-cta" onclick={() => void signIn('/install')}>Sign in or sign up</button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    {hostedPairing ? 'with your Weft account to prepare your setup command.' : 'to prepare your setup command.'}
-                </span>
-            </div>
-        {:else if !token && !userLabel && hostedPairing}
-            <div class="my-3 flex flex-wrap items-center gap-3">
-                <a href="https://weft.page/install" class="wf-cta">Open hosted setup</a>
-                <span class="text-[13px]" style="color: var(--gray-7)">to sign in with your Weft account.</span>
-            </div>
-        {:else if !token && !userLabel}
-            <div class="my-3 flex flex-wrap items-center gap-3">
-                <a href="/login?next=/install" class="wf-cta">Log in</a>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    to prepare your setup command for the server shown above.
-                </span>
-            </div>
-        {:else if !token}
-            {#if hostedPairing}
-                <div class="my-3">
-                    <input id="accept-hosted-terms" type="checkbox" bind:checked={acceptTerms} />
-                    <label for="accept-hosted-terms">I agree to the Hosted Terms.</label>
-                    <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a>
-                    ·
-                    <a href="/privacy" class="wf-link">Privacy Notice</a>
-                </div>
-            {/if}
-            <div class="my-3 flex flex-wrap items-center gap-3">
-                <button type="button" class="wf-cta disabled:opacity-50" onclick={generate} disabled={minting || (hostedPairing && !acceptTerms)} data-testid="generate-setup">
-                    {minting ? 'Generating…' : 'Generate my token'}
-                </button>
-                <span class="text-[13px]" style="color: var(--gray-7)">
-                    prepares the command for your account.
-                </span>
-            </div>
-            {#if mintError}<p role="alert" class="my-2 text-[13px]" style="color: var(--red)">{mintError}</p>{/if}
-        {:else}
-            <p class="my-2 text-[12px]" style="color: var(--gray-6)">
-                Command ready.
-            </p>
-        {/if}
+        <p class="my-4">
+            Already syncing with Weft? <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">Update your installation</a>
+            instead of adding the tablet again.
+        </p>
 
         {#if !legacyTablet}
         <TabletBackup bind:acknowledged={backupConfirmed} />
@@ -201,8 +84,8 @@
                 Already in Developer Mode? <a href="#connect" class="wf-link">Go to step 5</a>. <strong class="setup-warning">Turning it on factory-resets the tablet.</strong>
                 Verify your USB backup first. After the reset, <a href="#restore" class="wf-link">restore it in step 4</a>.
             </p>
-            {#if !token || !backupConfirmed}
-                <p id="reset-preflight" class="my-2">Generate your setup command and complete the backup checklist before resetting.</p>
+            {#if !backupConfirmed}
+                <p id="reset-preflight" class="my-2">Complete the backup checklist before resetting.</p>
             {/if}
             <PaperProSetupTour label="Developer Mode screens" slides={[
                 { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
@@ -291,8 +174,8 @@
             </p>
         {/if}
         <p class="mt-2 mb-4">
-            Run this command from the Weft repository. Enter the tablet’s SSH password when asked.
-            Don’t share the command: it contains your tablet’s sync token.
+            This pauses reMarkable Cloud sync. Run the command from the Weft repository.
+            Check the path points to the profile you just saved. Enter the tablet’s SSH password when asked.
         </p>
 
         <div class="my-3 flex flex-col gap-2 text-[14px]">
@@ -315,29 +198,25 @@
             </label>
         </div>
 
-        <!-- The command is always visible; signing in just fills the <TOKEN>. -->
         <div class="my-4 flex min-w-0 items-start gap-3">
             <ShellCommand {command} class="installer-cmd flex-1" />
-            <button class="wf-link cursor-pointer disabled:opacity-40" onclick={copy} disabled={!token}>
+            <button class="wf-link cursor-pointer" onclick={copy}>
                 {copied ? 'Copied!' : 'Copy'}
             </button>
         </div>
 
         <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            Keep the tablet awake and able to reach your Weft server. <a href="/library?setup=1" class="wf-link">Check your library</a>.
-            Notebook names may appear first. Open a notebook and check that its pages and ink load.
+            Keep the tablet awake and online. Open a notebook in <a href="/library" class="wf-link">My files</a>
+            and check that you can see the latest page. Run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
+            to check whether the tablet can save history offline.
         </p>
 
         <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>
         <p class="my-4">
-            Leave <strong>Try to keep Weft after firmware updates</strong> on (the default). Weft is designed to
-            resume syncing on its own after a compatible reMarkable update if it was running when the update
-            was prepared. You don’t normally need to reinstall it or reconnect USB.
-        </p>
-        <p class="my-4">
-            After the tablet restarts, check that a notebook syncs. If Weft sync doesn’t resume, connect the tablet by USB
-            and run <code class="wf-icode">bunx @bxff/weft doctor</code>.
+            After an update, check that a notebook syncs. If the firmware is incompatible, Weft pauses sync.
+            You can keep writing on the tablet. Connect over USB and run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
+            to check what happened.
         </p>
     </main>
 
