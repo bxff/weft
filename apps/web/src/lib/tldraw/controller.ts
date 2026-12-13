@@ -150,6 +150,7 @@ export interface NotebookPage {
     current(): boolean
     asset(name: string): Promise<Uint8Array | undefined>
     status(message: string): void
+    pendingText?(pending: boolean): void
 }
 
 export interface ControllerOptions {
@@ -266,7 +267,7 @@ export class StudioController {
                 await defaultHandleExternalTldrawContent(editor, input)
             }
         })
-        void this.ensureFont()
+        const drawFont = this.ensureFont()
         this.registerImageDrop()
         this.renderInitial()
         if (this.hasUnreadableShapes) throw Error('Unsupported page')
@@ -348,7 +349,9 @@ export class StudioController {
         }
         this.editor.on('event', completeDraw)
         this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
-        return true
+        // The first offline text edit needs the font and its outline parser.
+        if (!notebook.preview) await drawFont
+        return !this.disposed && notebook.current()
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
@@ -1662,6 +1665,7 @@ export class StudioController {
         const clear = () => { if (this.flushing === work) this.flushing = null }
         void work.then(() => {
             clear()
+            if (!this.disposed && !this.deferredTextProjection.size) this.opts.notebook.pendingText?.(false)
             this.rebuildSceneWhenIdle()
             this.finishDrawStageIfDrained()
         }, clear).catch(() => {})
@@ -1796,6 +1800,7 @@ export class StudioController {
             }
         }
         if (retries > 0) {
+            this.opts.notebook.pendingText?.(true)
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
         }

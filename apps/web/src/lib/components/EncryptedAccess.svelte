@@ -71,6 +71,7 @@
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
+    let pendingText = $state(false)
 
     const pdf = new NotebookPdf()
     let background: { stop: AbortController; task: Promise<void> } | undefined
@@ -202,6 +203,7 @@
             current: access.current,
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => { if (canvas === view) status = message },
+            pendingText: pending => { if (canvas === view) pendingText = pending },
             journal: {
                 ...journal,
                 async commit(parent, ops, photo) {
@@ -215,6 +217,7 @@
                 },
             },
         }
+        pendingText = false
         canvas = view
         schedule(650)
     }
@@ -490,7 +493,9 @@
                 </select>
                 <button class="wf-path-button" disabled={busy} onclick={() => run('history')}>History</button>
                 <button class="wf-path-button" disabled={busy} onclick={() => run('sync')}>Sync</button>
-                <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">{error ? '' : status}</span>
+                <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
+                    {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.' : status}
+                </span>
             {/if}
         </header>
         <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
