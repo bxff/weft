@@ -54,19 +54,17 @@ try {
             const failed = (await page.requests()).filter(r => r.failure() || !r.existingResponse()?.ok())
             const errors = await page.pageErrors()
             // Chromium can drop the first imports when Docker adds a network interface.
-            const interrupted = failed.length && failed.every(r =>
-                ['document', 'script'].includes(r.resourceType()) && new URL(r.url()).origin === origin &&
-                r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
+            const interrupted = failed.some(r => ['document', 'script'].includes(r.resourceType())) &&
+                failed.every(r => new URL(r.url()).origin === origin && r.failure()?.errorText === 'net::ERR_NETWORK_CHANGED')
             if (!attempt && interrupted && errors.every(e =>
                 e.message.startsWith('Failed to fetch dynamically imported module: ' + origin + '/_app/'))) {
                 await page.close()
                 page = await context.newPage()
                 continue
             }
-            console.error('Login form unavailable at', new URL(page.url()).pathname, 'JS errors', errors.length)
+            console.error('Login form unavailable at', new URL(page.url()).pathname, 'attempt', attempt + 1, 'JS errors', errors.length)
             for (const r of failed) {
-                if (!['document', 'script'].includes(r.resourceType())) continue
-                console.error(new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
+                console.error(r.resourceType(), new URL(r.url()).pathname, r.existingResponse()?.status() ?? '-', r.failure()?.errorText ?? '')
             }
             throw error
         }
