@@ -160,6 +160,7 @@ test('a real tablet page retains opaque metadata and old tombstone ranges under 
     local.appendLine(line(30), { authorUuid: tablet })
     head.appendLine(line(20), { authorUuid: relay })
     const merged = merge(base, local, head)
+    expect(merged.blocks.filter(block => block.type === 'authorIds')).toHaveLength(1)
     expect(merged.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
         .toEqual(head.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
     expect(live(merged).slice(-2).map(block => block.line!.points[0]!.x)).toEqual([20, 30])

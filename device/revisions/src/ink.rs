@@ -427,14 +427,12 @@ fn align<'a>(out: &mut Vec<u8>, mut head: Authors<'a>, other: &Authors<'a>) -> O
         } else {
             let slot = (1..=u8::MAX).find(|s| !head.contains_key(s))?;
             head.insert(slot, uuid);
-            extra.extend([25, 0, 0, 0, 0, 0, 1, 9, 1, 0x0c, 19, 0, 0, 0, 16]);
-            extra.extend(uuid);
-            extra.extend([slot, 0]);
+            extra.push((slot, uuid.try_into().ok()?));
             slot
         };
         slots[id as usize] = slot;
     }
-    out.splice(HEADER.len()..HEADER.len(), extra);
+    native::add_authors(out, extra)?;
     Some(slots)
 }
 

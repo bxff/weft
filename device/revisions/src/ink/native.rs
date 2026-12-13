@@ -164,28 +164,43 @@ impl Writer {
         self.var(code.into());
         self.frame(&[], write);
     }
-    fn finish(mut self, live: &Table, target: &Table) -> Option<Vec<u8>> {
-        let extra: Vec<_> = self
-            .used
-            .into_iter()
-            .filter(|k| !live.contains_key(k))
-            .collect();
-        let mut out = Self::default();
-        out.data.extend(HEADER);
-        if !extra.is_empty() {
-            out.frame(&[0, 0, 1, 9], |w| {
-                w.var(extra.len() as u64);
-                for slot in extra {
-                    w.data.extend([12, 19, 0, 0, 0, 16]);
-                    w.data.extend(target[&slot]);
-                    w.data.extend([slot, 0]);
-                }
-            });
-        }
-        require(out.data.len() + self.data.len() <= MAX_BYTES)?;
-        self.data.splice(..0, out.data);
-        Some(self.data)
+}
+
+// The desktop reader can drop ink or reject the page if a new author
+// table precedes the original one. Extend the first table in place.
+pub(super) fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
+    if extra.is_empty() {
+        return Some(());
     }
+    let mut data = page.strip_prefix(HEADER)?;
+    let (start, end, header, n, entries) = loop {
+        if data.is_empty() {
+            break (HEADER.len(), HEADER.len(), &[0, 1, 1, 9][..], 0, &[][..]);
+        }
+        let raw = data;
+        let (kind, _, mut body) = block(&mut data)?;
+        if kind == 9 {
+            break (
+                page.len() - raw.len(),
+                page.len() - data.len(),
+                &raw[4..8],
+                var(&mut body)?,
+                body,
+            );
+        }
+    };
+    let mut w = Writer::default();
+    w.frame(header, |w| {
+        w.var(n + extra.len() as u64);
+        w.data.extend(entries);
+        for (slot, name) in extra {
+            w.data.extend([12, 19, 0, 0, 0, 16]);
+            w.data.extend(name);
+            w.data.extend([slot, 0]);
+        }
+    });
+    page.splice(start..end, w.data);
+    Some(())
 }
 
 type Header = [u8; 4];
@@ -914,6 +929,7 @@ impl<'a> Page<'a> {
             + self.images.iter().map(Registry::records).sum::<usize>();
         require(records <= MAX_RECORDS)?;
         w.data.reserve(size);
+        w.data.extend(HEADER);
         for &record in &self.order {
             match record {
                 Record::Tree(id) => {
@@ -933,7 +949,14 @@ impl<'a> Page<'a> {
                 Record::Raw(raw) => w.data.extend(raw),
             }
         }
-        w.finish(live, target)
+        let extra = w
+            .used
+            .into_iter()
+            .filter(|k| !live.contains_key(k))
+            .map(|k| (k, target[&k]))
+            .collect();
+        add_authors(&mut w.data, extra)?;
+        (w.data.len() <= MAX_BYTES).then_some(w.data)
     }
 
     fn input_ranges(&self, peers: &[&Items]) -> Option<Ranges> {
