@@ -1,3 +1,4 @@
+import { passwordKey } from './password'
 import type { Access } from './keys'
 import type { Enrollment } from '../../../../device/revisions/client'
 import { browserDevice, cacheAccess, clearBrowserAccess } from './trusted-browser'
@@ -75,11 +76,17 @@ export async function passkey(access: Access, name?: string, credentialId?: stri
     return { key, credential: base64(new Uint8Array(credential.rawId)) }
 }
 
-type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>>
+export async function newPassword(value: string, signal: AbortSignal) {
+    if (value.length < 15 || value.length > 1024) throw Error('Choose a longer password')
+    const salt = random(16)
+    return { salt: base64(salt), key: await passwordKey(value, salt, signal) }
+}
+
+type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>> | Awaited<ReturnType<typeof newPassword>>
 type Device = Awaited<ReturnType<typeof browserDevice>>
 type Account = { usage?: { bytes: number; limit: number }; existing: boolean; root?: string; tag?: string; envelope?: string }
 type Slots = Record<string, string>
-type Method = 'passkey' | 'recovery' | 'link'
+type Method = 'password' | 'passkey' | 'recovery' | 'link'
 
 async function account(access: Access, change?: Enrollment): Promise<Account> {
     const response = await fetch(access.scope.relay + '/api/account/library', {
@@ -102,7 +109,7 @@ function unpack(envelope: string): [string, Slots] {
 }
 
 // One encrypted profile contains the existing revision pins. Each approved
-// browser, passkey or recovery code wraps only its random 32-byte key.
+// browser and sign-in method wraps only its random 32-byte key.
 export class LibraryAccess {
     private constructor(private session: Access, private device: Device, private record: Account) {}
 
@@ -126,6 +133,7 @@ export class LibraryAccess {
     get usage() { return this.record.usage }
     get existing() { return this.record.existing }
     get enrolled() { return !!this.record.envelope }
+    get password() { return !!this.slots.password }
     get passkey() { return !!this.slots.passkey }
     get credential() { return this.slots.credential }
     get recovery() { return !!this.slots.recovery }
@@ -213,7 +221,7 @@ export class LibraryAccess {
     }
 
     // For a new library or rotation, hand this to the SDK before publication.
-    async prepare(file: string, method: 'passkey' | 'recovery', secret: Secret, commit = true) {
+    async prepare(file: string, method: Exclude<Method, 'link'>, secret: Secret, commit = true) {
         if (commit && this.record.existing) {
             // Another browser may have joined since Settings opened. Rotate
             // only while this browser can still open the current profile.
@@ -232,6 +240,7 @@ export class LibraryAccess {
         const browser = await seal(this.device.key, aad + this.device.id, master)
         const slots: Slots = { [method]: slot, [this.device.id]: browser }
         if ('credential' in secret) slots.credential = secret.credential
+        if ('salt' in secret) slots.salt = secret.salt
         const update = await this.replace(file, box, slots, commit)
         if (!commit) await this.remember()
         return update
@@ -245,8 +254,9 @@ export class LibraryAccess {
 
     async connect(method: Method, secret: string | CryptoKey) {
         // Refresh before consuming a code generated after this page opened.
-        const key = typeof secret === 'string' ? await codeKey(secret) : secret
         this.record = await account(this.session)
+        const key = typeof secret !== 'string' ? secret : method === 'password'
+            ? await passwordKey(secret, this.passwordSalt(), this.session.signal) : await codeKey(secret)
         const { file, master, box, slots, aad } = await this.read(method, key)
         if (method === 'link') delete slots.link
         slots[this.device.id] = await seal(this.device.key, aad + this.device.id, master)
@@ -254,10 +264,19 @@ export class LibraryAccess {
         return file
     }
 
+    private passwordSalt() {
+        const { salt } = this.slots
+        if (salt?.length !== 24) throw Error('No password')
+        return Uint8Array.from(atob(salt), c => c.charCodeAt(0))
+    }
+
     async add(method: Method, secret: string | Secret) {
         const key = typeof secret === 'string' ? await codeKey(secret) : 'key' in secret ? secret.key : secret
         const fresh = await account(this.session)
-        if (!fresh.envelope || method !== 'link' && this.slots[method] !== unpack(fresh.envelope)[1][method])
+        // New browser slots are fine. Never adopt a changed sign-in method
+        // behind the Settings form, even when generating a one-use link.
+        const before = this.slots, after = fresh.envelope && unpack(fresh.envelope)[1]
+        if (!after || ['password', 'passkey', 'recovery'].some(name => before[name] !== after[name]))
             throw Object.assign(Error('Sign-in method changed'), { status: 409 })
         this.record = fresh
         const { file, master, box, slots, aad } = await this.read()
@@ -265,6 +284,7 @@ export class LibraryAccess {
         bytes.set(master)
         if (method === 'link') new DataView(bytes.buffer).setFloat64(32, Date.now() + 10 * 60_000)
         if (typeof secret !== 'string' && 'credential' in secret) slots.credential = secret.credential
+        if (typeof secret !== 'string' && 'salt' in secret) slots.salt = secret.salt
         slots[method] = await seal(key, aad + method, bytes)
         await this.replace(file, box, slots)
         await this.remember()

@@ -3,7 +3,7 @@ title: Self-hosting
 description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Docker Compose serves the editor and relay at one address. Everyone with the shared password uses the same account. A new browser also needs a passkey, recovery code or [a link from another browser](/docs#open-your-notes-on-another-device).
+Docker Compose serves the editor and relay at one address. Everyone with the shared server password uses the same account. Choose a separate Weft password to [open your encrypted notes](/docs#open-your-notes-on-another-device). The server receives the login password, so never reuse it for your notes.
 
 **Moving from an older installation?** If your relay stored readable notebooks, finish syncing every browser and tablet with the previous release. Follow the [offline migration guide](https://github.com/bxff/weft/tree/main/tools/migrate) before switching. Use a separate checkout, a new Compose project name and fresh storage for the encrypted relay. The relay refuses a v1 database. Keep the old backup and tablet files until you verify the import.
 
@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. On your domain, open `/login` and sign in. Save a passkey or a recovery code. If you imported an existing library, go to **Settings → Recover from a file** and choose its `.weft-key` file.
+1. On your domain, open `/login` and sign in. Choose a Weft password. If you imported an existing library, go to **Settings → Recover from a file** and choose its `.weft-key` file.
 2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
 3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
 4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
@@ -95,7 +95,7 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
-Use the new recovery code in your other browsers. Save a new passkey in Settings if you use one. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
+Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall

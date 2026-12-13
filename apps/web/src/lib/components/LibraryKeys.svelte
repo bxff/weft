@@ -99,7 +99,7 @@
         if (file && !busy) void choose(file)
     }} />
     {#if change}
-        <p>Changing the library key disconnects other browsers and replaces your passkey and recovery code. Save this new code and the key file before you switch.</p>
+        <p>Changing the library key disconnects other browsers and removes your password, passkey and recovery code. Save this new code and the key file before you switch.</p>
         <code class="wf-icode my-3 block select-all break-all">{code}</code>
     {:else if profile}
         <p>Keep this file private. <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile" target="_blank" rel="noopener">Install it over USB</a> on the same tablet.</p>

@@ -54,7 +54,7 @@ chmod 600 "$WEFT_API_KEY_FILE"
 device/target/release/examples/bridge --publish-initial
 ```
 
-The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and save a passkey or recovery code. Revoke the import key in **Access**. Check a few pages and their history on a second client.
+The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and set a Weft password. Revoke the import key in **Access**. Check a few pages and their history on a second client.
 
 ## Switch an existing tablet
 

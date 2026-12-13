@@ -1,8 +1,9 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import type { Access } from '$lib/keys'
+    import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
-    import { LibraryAccess, newCode, codeKey, passkey, supportsPasskeys } from '$lib/library-access'
+    import { LibraryAccess, newCode, codeKey, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
     import type { openBrowser, Library } from '../../../../../device/revisions/client'
 
     type Opened = Awaited<ReturnType<typeof openBrowser>>
@@ -25,6 +26,7 @@
     let code = $state('')
     let saved = $state(false)
     let input = $state('')
+    let otherMethods = $state(false)
     let enter = $state<'recovery' | 'link'>()
 
     function show(opened: Opened) {
@@ -62,15 +64,17 @@
         } finally { busy = false }
     }
 
-    async function setup() {
-        if (busy || !account || !access.signedIn()) return
+    const needConsent = $derived(hosted && !imported && !accepted)
+    async function setup(method: 'password' | 'passkey' | 'recovery', value = '') {
+        if (busy || !account || !access.signedIn() || needConsent) return
         error = ''
         busy = true
         let opened: Opened | undefined
         let prepared = false
         try {
-            const method = code ? 'recovery' : 'passkey'
-            const key = code ? await codeKey(code) : await passkey(access, identity || 'Weft')
+            const key = method === 'password' ? await newPassword(value, access.signal)
+                : method === 'recovery' ? await codeKey(code) : await passkey(access, identity || 'Weft')
+            if (!access.signedIn()) return
             prepared = true
             if (imported) {
                 await account.prepare(imported.file, method, key, false)
@@ -87,7 +91,8 @@
         } catch (cause) {
             if (opened && !('book' in opened)) opened.close()
             const { status, capacity } = cause as { status?: number; capacity?: boolean }
-            error = !prepared ? 'Couldn’t save a passkey. Try again or use a recovery code.'
+            error = !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
+                : 'Couldn’t set up encryption in this browser. Try again.'
                 : capacity ? 'This Weft server is at capacity. Try again later.'
                 : status === 507 ? 'There isn’t enough storage to create a library.'
                 : 'Couldn’t confirm setup. Check your connection and try again.'
@@ -104,15 +109,17 @@
         } finally { busy = false }
     }
 
-    async function connect(method: 'passkey' | 'recovery' | 'link') {
+    async function connect(method: 'password' | 'passkey' | 'recovery' | 'link', value = input) {
         if (!account || busy) return
         busy = true
         error = ''
         try {
-            const key = method === 'passkey' ? (await passkey(access, undefined, account.credential)).key : input
+            const key = method === 'passkey' ? (await passkey(access, undefined, account.credential)).key : value
             show(await recover(await account.connect(method, key)))
         } catch {
-            error = method === 'passkey' ? 'Couldn’t use that passkey. Try again or use a code.'
+            error = account?.recognized ? 'Couldn’t open your library. Check your connection and try again.'
+                : method === 'passkey' ? 'Couldn’t use that passkey. Try again or use a code.'
+                : method === 'password' ? 'Couldn’t open your library. Check your Weft password and try again.'
                 : 'Couldn’t open your library. Check the code and try again.'
         } finally { busy = false }
     }
@@ -151,38 +158,43 @@
         <p>Connect to the internet to set up this browser.</p>
         <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
     {:else if imported || !account.existing}
-        <form onsubmit={event => { event.preventDefault(); void setup() }}>
-            {#if imported && account.enrolled}
-                <p class="mb-4">This file opens your library. Setting up sign-in again will replace your passkey and recovery code. Other browsers will need to sign in again.</p>
-            {/if}
+        {@const label = imported ? 'Open library' : 'Create library'}
+        {#if imported && account.enrolled}
+            <p class="mb-4">Setting up sign-in again replaces your password, passkey and recovery code. Other browsers will need to sign in again.</p>
+        {/if}
+        {#if code}
+            <p>Save this recovery code in your password manager. You’ll need it if you lose access to this browser. Weft can’t replace it.</p>
+            <RecoveryCode {code} />
+            <label class="block"><input type="checkbox" bind:checked={saved} /> I’ve saved my recovery code</label>
+        {:else}
+            <p>Choose a separate password for your notes. Save it in your password manager for when you sign in on a new device.</p>
+        {/if}
+        {#if hosted && !imported}
+            <label class="mt-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the
+                <a href="/terms" class="wf-link" target="_blank" rel="noopener">Hosted Terms</a>.
+            </label>
+        {/if}
+        <div class="mt-4">
             {#if code}
-                <p>Save this recovery code in your password manager. You’ll need it if you lose access to this browser. Weft can’t replace it.</p>
-                <RecoveryCode {code} />
-                <label class="block"><input type="checkbox" bind:checked={saved} required /> I’ve saved my recovery code</label>
+                <button class="wf-library-action wf-library-action--primary" disabled={!saved || needConsent}
+                    onclick={() => setup('recovery')}>{label}</button>
             {:else}
-                <p>{supported ? 'Save a passkey to open your notes on your other devices.' : 'Save a recovery code to open your notes on your other devices.'} Weft encrypts your notes on this device.</p>
+                <LibraryPassword {identity} {label} create disabled={needConsent} submit={value => setup('password', value)} />
             {/if}
-            {#if hosted && !imported}
-                <label class="mt-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the
-                    <a href="/terms" class="wf-link" target="_blank" rel="noopener">Hosted Terms</a>.
-                </label>
+        </div>
+        <div class="mt-5 flex flex-wrap items-center gap-4">
+            {#if code}
+                <button class="wf-link" onclick={() => { code = error = ''; saved = false }}>Back</button>
+            {:else}
+                {#if supported}
+                    <button class="wf-link" disabled={needConsent} onclick={() => setup('passkey')}>Save passkey</button>
+                {/if}
+                <button class="wf-link" onclick={() => { code = newCode(); error = '' }}>Use a recovery code</button>
             {/if}
-            <div class="mt-5 flex flex-wrap items-center gap-4">
-                {#if code || supported}
-                    <button class="wf-library-action wf-library-action--primary" disabled={!!code && !saved || hosted && !imported && !accepted}>
-                        {code ? imported ? 'Open library' : 'Create library' : 'Save passkey'}
-                    </button>
-                {/if}
-                {#if imported}
-                    <button type="button" class="wf-nav" onclick={() => { imported?.library.close(); imported = undefined; code = error = '' }}>Cancel</button>
-                {/if}
-                {#if code && supported}
-                    <button type="button" class="wf-link" onclick={() => { code = ''; saved = false }}>Use a passkey</button>
-                {:else if !code}
-                    <button type="button" class="wf-link" onclick={() => { code = newCode(); error = '' }}>Use a recovery code</button>
-                {/if}
-            </div>
-        </form>
+            {#if imported}
+                <button class="wf-nav" onclick={() => { imported?.library.close(); imported = undefined; code = error = ''; saved = false }}>Cancel</button>
+            {/if}
+        </div>
     {:else if account.enrolled && !recovering}
         {#if enter}
             <form onsubmit={event => { event.preventDefault(); void connect(enter!) }}>
@@ -198,15 +210,24 @@
                 </div>
             </form>
         {:else}
-            <p>{account.passkey && supported ? 'Use your Weft passkey to open your notes in this browser.' : 'Use your recovery code or link this browser from a device that already has your notes.'}</p>
+            {#if account.password}
+                <p class="mb-4">Enter your Weft password to open your notes on this device.</p>
+                <LibraryPassword {identity} label="Open library" submit={value => connect('password', value)} />
+            {:else}
+                <p>{account.passkey && supported ? 'Use your Weft passkey to open your notes in this browser.' : 'Use your recovery code or link this browser from a device that already has your notes.'}</p>
+            {/if}
             <div class="mt-5 flex flex-wrap items-center gap-4">
                 {#if account.passkey && supported}
-                    <button class="wf-library-action wf-library-action--primary" onclick={() => connect('passkey')}>Use passkey</button>
+                    <button class={account.password ? 'wf-link' : 'wf-library-action wf-library-action--primary'} onclick={() => connect('passkey')}>Use passkey</button>
                 {/if}
-                {#if account.recovery}
-                    <button class="wf-link" onclick={() => { enter = 'recovery'; error = '' }}>Use a recovery code</button>
+                {#if account.password && !otherMethods}
+                    <button class="wf-link" onclick={() => { otherMethods = true; error = '' }}>Forgot your password?</button>
+                {:else}
+                    {#if account.recovery}
+                        <button class="wf-link" onclick={() => { enter = 'recovery'; error = '' }}>Use a recovery code</button>
+                    {/if}
+                    <button class="wf-link" onclick={() => { enter = 'link'; error = '' }}>Link this browser</button>
                 {/if}
-                <button class="wf-link" onclick={() => { enter = 'link'; error = '' }}>Link this browser</button>
             </div>
         {/if}
     {:else if !settings}

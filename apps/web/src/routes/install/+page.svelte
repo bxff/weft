@@ -66,7 +66,7 @@
         </p>
         <p class="my-4">
             Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
-            The first time, save a passkey or recovery code.
+            The first time, choose a Weft password.
             Choose <strong>Settings → Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
             Anyone with this file can read and change your notes.
         </p>

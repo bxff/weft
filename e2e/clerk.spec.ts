@@ -1,5 +1,5 @@
 import { expect } from '@playwright/test'
-import { button, createItem, createLibrary, test } from './notebook'
+import { button, createItem, createLibrary, login, test } from './notebook'
 
 test('only shows an API key at creation, revokes it and signs out across tabs', async ({ page, context }) => {
     await createLibrary(page)
@@ -156,4 +156,30 @@ test('sign-in remembers this browser and its passkey opens the library on a clea
     await expect(button(page, 'Travel notes')).toHaveCount(0)
     await button(page, 'Use passkey').click()
     await expect(button(page, 'Travel notes')).toBeVisible()
+})
+
+test('a Weft password opens encrypted notes on a new computer and stays local', async ({ page, browser }) => {
+    const password = '  Travel café and maps  '
+    const other = await browser.newPage()
+    let transmitted = false
+    for (const tab of [page, other]) tab.on('request', request => {
+        if (request.postData()?.includes(password.trim()) || decodeURI(request.url()).includes(password.trim()))
+            transmitted = true
+    })
+    await login(page)
+    await page.getByLabel('Weft password').fill(password)
+    await page.getByLabel('Confirm password').fill(password)
+    await button(page, 'Create library').click()
+    await createItem(page, 'Travel notes')
+    await login(other)
+    await other.getByLabel('Weft password').fill(password.trim())
+    await button(other, 'Open library').click()
+    await expect(other.getByRole('alert')).toContainText('Check your Weft password')
+    await other.getByLabel('Weft password').fill(password)
+    await button(other, 'Open library').click()
+    await expect(button(other, 'Travel notes')).toBeVisible()
+    await other.reload()
+    await expect(button(other, 'Travel notes')).toBeVisible()
+    expect(transmitted).toBe(false)
+    await other.close()
 })

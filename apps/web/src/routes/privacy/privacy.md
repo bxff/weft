@@ -21,7 +21,7 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 
-- **Library access.** The relay stores your library key in encrypted form, random browser identifiers and which sign-in methods you’ve set up. If you save a passkey, Weft stores its public credential ID. Your browser uses a local key, a passkey or a code to decrypt it. The relay doesn’t receive your recovery code, link code or passkey secret.
+- **Library access.** Your browser uses your Weft password to open an encrypted copy of your library key. The relay stores that copy, a random salt, browser identifiers and the sign-in methods you’ve set up. If you save a passkey, it stores the public credential ID. The relay never receives your Weft password, recovery code, link code or passkey secret. Anyone with a copy of the encrypted key can try to guess your password. Use a long, unique password.
 
 - **API keys.** The [SDK](/docs/api) reads your key on your computer. It sends the authorization token to Weft and keeps the decryption key local. Revoking a key blocks future requests. It can’t erase copies an app already downloaded.
 

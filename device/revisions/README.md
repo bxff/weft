@@ -28,7 +28,7 @@ Use a new database for `--db`. The relay remembers to accept only encrypted revi
 
 If you serve the web app separately, set `PUBLIC_CLOUD_URL` to the relay before building. For hosted sign-in use `PUBLIC_CLERK_PUBLISHABLE_KEY` in the web build and `CLERK_SECRET_KEY` in place of `WEFT_PASSWORD` on the relay. Account exports contain encrypted revisions. Keep the recovery key separately.
 
-[Sign in](http://127.0.0.1:8080/login) with that password. Choose **Use a recovery code**, save it in a password manager and create your library. On a domain with a compatible browser you can use a passkey instead.
+[Sign in](http://127.0.0.1:8080/login) with that password. Create your library with a separate Weft password. Save it in your password manager and get a recovery code in Settings.
 
 Choose **Settings → Add tablet** and save the profile. It syncs the **whole tablet library**. Use a copy of your test files. Keep the recovery code and the profile outside the checkout and notebook directory. The profile contains your key and a device token. Set its permissions to `0600`.
 
@@ -88,7 +88,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
   --xochitl-dir "$TEST_LIBRARY" --cloud-config "$PROFILE"
 ```
 
-Open [Library](http://127.0.0.1:8080/library). This browser remembers your library after sign-in. For another browser, sign in and use your passkey or recovery code, or choose **Settings → Link another browser** here. To open a standalone notebook key, choose **Settings → Advanced recovery → Recover from a file**.
+Open [Library](http://127.0.0.1:8080/library). This browser remembers your library after sign-in. On another computer, sign in and enter your Weft password. A saved passkey, a recovery code or **Settings → Link another browser** also works. To open a standalone notebook key, choose **Settings → Advanced recovery → Recover from a file**.
 
 Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen a cached notebook offline, use the same signed-in browser. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together.
 

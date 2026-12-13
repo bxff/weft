@@ -53,8 +53,9 @@
             </p>
 
             <form onsubmit={submit} class="max-w-sm">
+                <input hidden type="text" value="Weft server" autocomplete="username" />
                 <label class="block">
-                    <span class="text-gray-7 text-[14px]">Password</span>
+                    <span class="text-gray-7 text-[14px]">Server password</span>
                     <input
                         type="password"
                         bind:value={password}

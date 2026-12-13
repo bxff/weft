@@ -82,7 +82,7 @@ try {
     }
     // A pinned build before browser enrollment used a key file once per tab.
     const recovery = button('Use a recovery code')
-    await expect(recovery.or(button('Create library'))).toBeVisible()
+    await expect(recovery.or(button('Create library')).first()).toBeVisible()
     let key, code
     if (await recovery.isVisible()) {
         await recovery.click()

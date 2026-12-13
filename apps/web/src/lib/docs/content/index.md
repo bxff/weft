@@ -7,16 +7,18 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 ## Open your first notebook
 
-1. Sign in to [Library](/library). The first time, save a passkey or keep a recovery code in your password manager.
+1. Sign in to [Library](/library). Choose a Weft password and save it in your password manager.
 2. Choose **New notebook** or [import a file](/docs/library#import-a-file).
 
-Next time, sign in on the same browser and your library opens.
+This browser remembers your library. Save a recovery code in [Settings](/settings) in case you forget your password.
 
 ## Open your notes on another device
 
-Sign in with the same account. If your passkey is on this device, choose **Use passkey**. You can also enter your recovery code.
+Sign in with the same account, then enter your Weft password. It opens your notes on this device. Use a different password from the one you use for Google.
 
-If you have neither, open [Settings](/settings) in a browser that still has your notes. Choose **Link another browser**. On the new device, choose **Link this browser** and enter the code within ten minutes. It works once.
+A passkey works too if you’ve saved one. If you’ve forgotten your password, choose **Forgot your password?** and use your recovery code.
+
+You can also choose **Link another browser** in [Settings](/settings) on a device where you can read your notes. On the new device, choose **Link this browser** under **Forgot your password?** and enter the code within ten minutes. It works once.
 
 ## Connect your tablet
 
@@ -42,9 +44,9 @@ Your browser and tablet encrypt your notebooks before sending them to Weft. Host
 
 Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 
-### What if I lose a key or a device?
+### What if I forget my password or lose a device?
 
-If you can still see your notes, save a new passkey or recovery code in [Settings](/settings). If you saved a `.weft-key` file, choose **Recover from a file** there. Signing in alone can’t recover your notes on a new device.
+If you can still open your notes, choose **Change password** in [Settings](/settings). If you saved a `.weft-key` file, choose **Recover from a file** there. Weft can’t reset your password or decrypt your notes for you.
 
 For a missing tablet, [revoke its access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key). This protects future edits. Copies already on the tablet stay there.
 

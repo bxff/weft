@@ -326,6 +326,8 @@ test("a library and its encrypted sign-in methods commit, restore and disappear 
   const commit = (access: typeof first, full = false) => log.commit("u", [row],
     () => full ? new Response(null, { status: 507 }) : null, false, undefined, access);
   try {
+    for (const slots of [{ password: "a".repeat(80) }, { recovery: "a".repeat(80), salt: "b".repeat(22) + "==" }])
+      expect(() => commit({ ...first, envelope: JSON.stringify(["x".repeat(160), slots]) })).toThrow();
     expect(() => commit(first, true)).toThrow();
     expect(log.access("u")).toEqual({ existing: false });
     expect(commit(first)).toEqual([root]);

@@ -449,10 +449,12 @@ export class EncryptedRevisions {
     if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
         parsed[0].length < 128 || !/^[A-Za-z0-9+/]+={0,2}$/.test(parsed[0]) ||
         !parsed[1] || typeof parsed[1] !== "object" || Array.isArray(parsed[1]) ||
-        Object.keys(parsed[1]).length > 128 || !(parsed[1].passkey || parsed[1].recovery) ||
+        Object.keys(parsed[1]).length > 128 || !(parsed[1].password || parsed[1].passkey || parsed[1].recovery) ||
+        !!parsed[1].password !== !!parsed[1].salt ||
         Object.entries(parsed[1]).some(([id, value]) => typeof value !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(value) ||
           (id === "credential" ? !parsed[1].passkey || value.length > 2048 :
-            !/^(passkey|recovery|link|[a-f0-9-]{36})$/.test(id) || value.length !== (id === "link" ? 92 : 80))))
+            id === "salt" ? value.length !== 24 || !value.endsWith("==") :
+            !/^(password|passkey|recovery|link|[a-f0-9-]{36})$/.test(id) || value.length !== (id === "link" ? 92 : 80))))
       throw invalid();
     const previous = this.access(user);
     const tag = new Bun.CryptoHasher("sha256").update(envelope).digest("hex");

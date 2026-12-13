@@ -1,8 +1,9 @@
 <script lang="ts">
     import type { Access } from '$lib/keys'
     import { signOut } from '$lib/auth'
+    import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
-    import { type LibraryAccess, newCode, passkey, supportsPasskeys } from '$lib/library-access'
+    import { type LibraryAccess, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
 
     let { account, access, identity, busy, pair, manage, storage }: {
         account: LibraryAccess
@@ -13,17 +14,19 @@
         manage: () => void
         storage: () => void
     } = $props()
-    type Choice = 'passkey' | 'recovery' | 'link' | 'forget'
+    type Choice = 'password' | 'passkey' | 'recovery' | 'link' | 'forget'
     let working = $state(false)
     let message = $state('')
     let code = $state('')
     let saving = $state(false)
     const supported = $derived(supportsPasskeys())
+    let editing = $state(false)
+    let hasPassword = $derived(account.password)
     let hasPasskey = $derived(account.passkey)
     let hasRecovery = $derived(account.recovery)
     const disabled = $derived(working || busy)
 
-    async function update(choice: Choice) {
+    async function update(choice: Choice, password = '') {
         if (disabled) return
         if (choice === 'recovery' && !saving) {
             code = newCode()
@@ -32,7 +35,7 @@
             return
         }
         if (choice === 'passkey' && hasPasskey && !confirm('Replace your Weft passkey? You’ll need the new passkey on other devices.')) return
-        if (choice === 'forget' && !confirm('Sign out and forget this browser? You’ll need a passkey or code next time.')) return
+        if (choice === 'forget' && !confirm('Sign out and forget this browser? You’ll need to open your notes again next time.')) return
         working = true
         const session = access
         if (!saving) message = code = ''
@@ -47,7 +50,12 @@
                 }
                 return
             }
-            if (choice === 'passkey') {
+            if (choice === 'password') {
+                await account.add(choice, await newPassword(password, session.signal))
+                hasPassword = true
+                editing = false
+                message = 'Password saved. Other devices stay signed in.'
+            } else if (choice === 'passkey') {
                 await account.add(choice, await passkey(access, identity || 'Weft'))
                 hasPasskey = true
                 message = 'Passkey saved.'
@@ -93,9 +101,14 @@
     </section>
     <section>
         <h2>Sign-in and recovery</h2>
-        {#if !code}
-            <p>{supported ? 'A passkey opens your notes on a new device. Save a recovery code as a backup.' : 'Keep a recovery code so you can open your notes on a new device.'}</p>
+        {#if editing}
+            <p>You’ll use this password to open your notes on new devices. Other devices stay signed in.</p>
+            <LibraryPassword {identity} create label="Save password" {disabled} submit={value => update('password', value)} />
+            <button class="wf-nav mt-4" {disabled} onclick={() => { editing = false; message = '' }}>Cancel</button>
+        {:else if !code}
+            <p>{hasPassword ? 'Use your Weft password to open your notes on a new device.' : 'Set a Weft password to open your notes on a new device.'} Keep a recovery code as a backup.</p>
             <div class="flex flex-wrap gap-x-5 gap-y-3">
+                <button class="wf-link" {disabled} onclick={() => { editing = true; message = '' }}>{hasPassword ? 'Change password' : 'Set password'}</button>
                 {#if supported}
                     <button class="wf-link" {disabled} onclick={() => update('passkey')}>{hasPasskey ? 'Replace passkey' : 'Save passkey'}</button>
                 {/if}
