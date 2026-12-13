@@ -1,86 +1,125 @@
 /** Synthetic input only. Each mode runs on a different clean CI runner. */
 import assert from 'node:assert/strict'
 import { Database } from 'bun:sqlite'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
-import { RmDocument } from '../packages/rm-format/src'
-import { encodeSnapshot } from '../packages/sync-engine/src'
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { crdtId, Pen, PenColor, RmDocument } from '../packages/rm-format/src'
+import { Action, Changes, init, MemoryStorage, newNotebookKey, Notebook } from '../device/revisions/client'
+import { History, Vault, new_catalogue } from '../device/target/revisions/weft_revisions.js'
 import { provisionLedger, recordDeletion, RESTORE_LEDGER_KEY } from '../apps/cloud/src/offline-restore-ledger'
 import { startCloud } from '../apps/cloud/src/server'
 import { CloudStore } from '../apps/cloud/src/store'
 
 const [phase, root] = process.argv.slice(2)
 assert.ok(root, 'Pass an empty scratch directory')
-const doc = 'synthetic-notebook', page = 'page-one'
+const doc = 'aaaaaaaa-0000-4000-a000-000000000001', page = 'aaaaaaaa-0000-4000-a000-000000000002'
 const target = 'synthetic-deleted', peer = 'synthetic-retained'
 const deployment = 'restore-drill'
 const ledger = join(root, 'external', 'ledger.sqlite')
+type Account = { library: string; key: string; token: string; api: string; original: string; latest: string }
 const tokens = join(root, 'external', 'synthetic-tokens.json')
-const snapshot = encodeSnapshot(RmDocument.empty('aaaaaaaa-0000-4000-a000-000000000001').serialize(), { shapes: [] })
-const source = new TextEncoder().encode('Synthetic retained source contents')
-const asset = Uint8Array.of(1, 3, 5)
+const source = await Bun.file('fixtures/encrypted-blank-page.pdf').bytes()
+const json = (v: unknown) => new TextEncoder().encode(JSON.stringify(v))
+const photo = page + '/photo.png'
+const asset = await Bun.file('fixtures/test-photo.png').bytes()
+await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
 
 if (phase === 'capture') {
     mkdirSync(join(root, 'external'))
-    const store = new CloudStore(join(root, 'source.db'))
+    const store = new CloudStore(join(root, 'source.db'), { encrypted: 'only' })
     try {
         provisionLedger(ledger, deployment)
         store['db'].run('INSERT INTO config (key,value) VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])
-        for (const user of [target, peer]) {
-            store.putDocuments(user, JSON.stringify({ documents: [{ id: doc, name: user, pages: [{ id: page }] }] }))
-            store.putFile(user, doc, user === peer ? source : Uint8Array.of(2))
-            store.putSnapshot(user, doc, page, snapshot)
-            store.putAsset(user, doc, page, 'attachment.png', asset)
-        }
-        writeFileSync(tokens, JSON.stringify([store.mintDeviceToken(target, 'test'), store.mintDeviceToken(peer, 'test')]))
+        const accounts = [target, peer].map((user): Account => {
+            const { library, key } = newNotebookKey('http://localhost')
+            const history = new History(Vault.from_hex(library, key))
+            const save = (parent: string, edits: Changes) => {
+                const bytes = history.prepare(library, parent, Action.Edit, '', edits)
+                const id = Vault.id(bytes)
+                const revision = { library, branch: library, id, parent, bytes }
+                assert.deepEqual(store.encrypted!.append(user, revision, () => null), { id, head: id })
+                history.ingest(library, parent, id, bytes)
+                return id
+            }
+            const [metadata, content] = JSON.parse(new TextDecoder().decode(new_catalogue(json({
+                name: user, parent: '', pages: [{ id: page, fileIndex: 0 }], pdfPages: 1, createdTime: 1,
+            }))))
+            const ink = RmDocument.empty(crypto.randomUUID())
+            const blank = ink.serialize()
+            const first = new Changes()
+            first.put('document', undefined, new TextEncoder().encode(doc))
+            first.put('metadata', undefined, json(metadata))
+            first.put('content', undefined, json(content))
+            first.put('pdf', undefined, source)
+            first.put(page + '/ink', undefined, blank)
+            const original = save('new', first)
+            ink.appendLine({
+                kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0),
+                moveId: null, thicknessScale: 2, startingLength: 0,
+                points: [20, 120].map(x => ({ x, y: 80, speed: 0, width: 20, direction: 0, pressure: 128 })),
+            }, { authorUuid: crypto.randomUUID() })
+            const edit = new Changes()
+            edit.put(page + '/ink', blank, ink.serialize())
+            edit.put(photo, undefined, asset)
+            const latest = save(original, edit)
+            history.free()
+            return { library, key, original, latest, token: store.mintDeviceToken(user, 'test', true),
+                api: store.mintApiKey(user, 'test', true).key }
+        })
+        writeFileSync(tokens, JSON.stringify(accounts), { mode: 0o600 })
         store.backup(join(root, 'archive'))
         // This intent is newer than the archive. Transport the trusted floor outside it.
         console.log(recordDeletion(ledger, deployment, target))
-    } finally { store['db'].close() }
+    } finally { store.close() }
 } else if (phase === 'verify') {
     // Observe the CLI output before startup gets a chance to replay missed fences.
     const captures = readdirSync(join(root, 'archive'))
     assert.equal(captures.length, 1)
-    const capture = join(root, 'archive', captures[0]!)
-    const before = new Database(join(capture, 'weft.db'), { readonly: true })
+    const before = new Database(join(root, 'archive', captures[0]!, 'weft.db'), { readonly: true })
     const restored = join(root, 'restored', 'relay.db')
     const after = new Database(restored, { readonly: true })
     try {
         assert.equal(before.query('SELECT 1 FROM account_purge_fences WHERE user_id=?').get(target), null)
         assert.ok(after.query('SELECT 1 FROM account_purge_fences WHERE user_id=?').get(target))
         assert.equal(after.query('SELECT 1 FROM account_purge_files WHERE user_id=?').get(target), null)
-        assert.ok(before.query('SELECT 1 FROM device_tokens WHERE user_id=?').get(target))
-        assert.equal(after.query('SELECT 1 FROM device_tokens WHERE user_id=?').get(target), null)
-        for (const [table, folder] of [['files', ''], ['page_snapshots', 'snapshots']] as const) {
-            const paths = before.query<{ path: string }, [string]>(`SELECT path FROM ${table} WHERE user_id=?`).all(target)
-            assert.equal(paths.length, 1)
-            assert.ok(existsSync(join(capture, 'files', folder, basename(paths[0]!.path))))
-            assert.equal(existsSync(join(restored + '-files', folder, basename(paths[0]!.path))), false)
-            assert.equal(after.query(`SELECT 1 FROM ${table} WHERE user_id=?`).get(target), null)
-            assert.ok(after.query(`SELECT 1 FROM ${table} WHERE user_id=?`).get(peer))
+        for (const table of ['device_tokens', 'api_keys', 'user_usage', 'encrypted_revisions']) {
+            const count = (db: Database, user: string) => db.query<{ n: number }, [string]>(
+                `SELECT count(*) AS n FROM ${table} WHERE user_id=?`).get(user)!.n
+            const n = table === 'encrypted_revisions' ? 2 : 1
+            assert.equal(count(before, target), n)
+            assert.equal(count(after, target), 0)
+            assert.equal(count(after, peer), n)
         }
     } finally { before.close(); after.close() }
     process.env.HOST = '127.0.0.1'
-    const relay = startCloud({ port: 0, db: join(root, 'restored', 'relay.db') })
+    process.env.WEFT_PASSWORD = crypto.randomUUID()
+    const relay = startCloud({ port: 0, db: restored })
     try {
-        const [revoked, retained] = JSON.parse(readFileSync(tokens, 'utf8')) as string[]
-        const documents = (token: string) => fetch('http://127.0.0.1:' + relay.port + '/api/documents', {
-            headers: { 'x-device-token': token },
-        })
-        assert.equal((await documents(revoked!)).status, 401)
-        const response = await documents(retained!)
+        const [revoked, retained] = await Bun.file(tokens).json() as [Account, Account]
+        const origin = 'http://127.0.0.1:' + relay.port
+        const packet = ({ library, token, original }: Account) =>
+            fetch(origin + '/api/encrypted/' + library + '/' + original, { headers: { 'x-device-token': token } })
+        assert.equal((await packet(revoked)).status, 401)
+        const response = await packet(retained)
         assert.equal(response.status, 200)
-        assert.ok((await response.json()).documents.some((entry: { id: string; name: string }) =>
-            entry.id === doc && entry.name === peer))
+        assert.equal(Vault.id(await response.bytes()), retained.original)
         assert.ok(relay.store.isAccountFenced(target))
-        assert.equal(relay.store.getFile(target, doc), null)
-        assert.equal(relay.store.getAsset(target, doc, page, 'attachment.png'), null)
-        assert.equal(relay.store.latestSnapshot(target, doc, page), null)
-        assert.deepEqual(relay.store.getFile(peer, doc), source)
-        assert.deepEqual(relay.store.getAsset(peer, doc, page, 'attachment.png'), asset)
-        assert.deepEqual(relay.store.latestSnapshot(peer, doc, page)?.bytes, snapshot)
-        console.log('Restored notebook, snapshot, source, and attachment. Deleted user remains fenced.')
-    } finally { relay.stop(); relay.store['db'].close() }
+        const { library, key, api, original, latest } = retained
+        const book = await Notebook.open({ library, key, relay: origin }, async () => api, new MemoryStorage())
+        try {
+            await book.pull()
+            assert.equal(book.head(library), latest)
+            assert.equal(JSON.parse(new TextDecoder().decode(await book.read(latest, 'metadata'))).visibleName, peer)
+            for (const [id, count] of [[original, 0], [latest, 1]] as const) {
+                const ink = RmDocument.parse((await book.read(id, page + '/ink'))!)
+                assert.equal(ink.blocks.filter(block => block.type === 'sceneLineItem').length, count)
+                assert.deepEqual(await book.read(id, 'pdf'), source)
+            }
+            assert.equal(await book.read(original, photo), undefined)
+            assert.deepEqual(await book.read(latest, photo), asset)
+        } finally { book.close() }
+        console.log('Decrypted both revisions, source and attachment. Deleted account remains fenced.')
+    } finally { relay.stop(); relay.store.close() }
 } else {
     throw new Error('Expected capture or verify')
 }
