@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 
 // Revision deletion updates the meter, so remove the meter last.
-export const accountTables = ["device_tokens", "api_keys", "encrypted_revisions", "sync_window", "library_access", "user_quotas", "user_usage"] as const;
-const required = [...accountTables.filter(name => name !== "sync_window" && name !== "library_access"), "config"];
+export const accountTables = ["device_tokens", "api_keys", "encrypted_revisions", "sync_window", "library_access", "encrypted_covers", "user_quotas", "user_usage"] as const;
+const required = [...accountTables.filter(name => name !== "sync_window" && name !== "library_access" && name !== "encrypted_covers"), "config"];
 const allowed = new Set([...accountTables, "config", "account_purge_fences", "account_manual_deletions"]);
 
 // Early encrypted-only builds created these unused tables. They can stay in

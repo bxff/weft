@@ -211,7 +211,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
   const CORS = {
     "access-control-allow-origin": "*",
-    "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, x-device-token, x-api-key",
+    "access-control-allow-headers": "authorization, content-type, x-base-revision, x-weft-directory, if-none-match, x-device-token, x-api-key",
     "access-control-allow-methods": "GET, PUT, POST, DELETE, OPTIONS",
     "access-control-expose-headers": "retry-after",
   };
@@ -577,7 +577,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (path.startsWith("/api/encrypted/")) {
       const revisions = store.encrypted;
       const device = auth.via === "device" ? store.deviceId(req.headers.get("x-device-token")!) : undefined;
-      const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
+      const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}|cover))?$/.exec(path);
       const probe = path === "/api/encrypted/changes" && req.method === "POST";
       const commit = path === "/api/encrypted/commit" && req.method === "POST";
       const rotate = path === "/api/encrypted/rotate" && req.method === "POST";
@@ -596,6 +596,40 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       };
       const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
         (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!) !== user);
+      if (id === "cover") {
+        if (req.method === "GET") {
+          const cover = revisions.cover(user, library, req.headers.get("if-none-match"));
+          if (cover instanceof Response) return failure(cover);
+          if (!cover) return json({ error: "not found" }, 404, headers);
+          return new Response(cover.bytes && Buffer.from(cover.bytes), { status: cover.bytes ? 200 : 204, headers: {
+            ...headers, "content-type": "application/octet-stream", etag: `"${cover.id}"`, "x-base-revision": cover.tip,
+            "access-control-expose-headers": "etag, x-base-revision, retry-after",
+          } });
+        }
+        if (req.method !== "PUT") return json({ error: "method not allowed" }, 405, headers);
+        if (!device) return json({ error: "Tablet required" }, 403, headers);
+        const tip = req.headers.get("x-base-revision");
+        if (!tip || !directory) return json({ error: "Missing notebook or directory revision" }, 409, headers);
+        const body = await readBytes(req, (4 << 20) + 57);
+        if ("error" in body) return body.error;
+        if (store.isAccountFenced(user)) return accountClosed();
+        if (expired()) return json({ error: "unauthorized" }, 401);
+        const { bytes } = body;
+        if (!validEnvelope(bytes) || bytes.length > (4 << 20) + (bytes[0] === 1 ? 41 : 57))
+          return json({ error: "Invalid encrypted cover" }, 400, headers);
+        const hash = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+        const refusal = revisions.putCover(user, library, directory, { tip, id: hash, bytes }, (own, total) => {
+          const limit = quotaFor(user);
+          // Keep the next maximum-sized packet free even on a self-host.
+          // Never request notebook offload in response to optional traffic.
+          if (own > 64 << 20 || total > 512 << 20 || limit && own + store.usageTotal(user) > limit ||
+              CAPACITY_BYTES && (total > CAPACITY_BYTES * 0.05 || newAccountWatermark(store.totalUsageBytes() + total)) ||
+              !store.hasDatabaseHeadroom(bytes.length * 2, MAX_PACKET))
+            return json({ error: "Cover cache full" }, 507, headers);
+          return null;
+        });
+        return refusal ? failure(refusal) : new Response(null, { status: 204, headers });
+      }
       if (!id && (req.method === "GET" || req.method === "POST")) {
         if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
         const body = req.method === "POST" ? await readJson(req, rotate ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };

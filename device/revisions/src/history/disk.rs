@@ -507,6 +507,35 @@ impl Journal {
         Ok(())
     }
 
+    /// Only a receipt made with the current notebook key counts. Invalidate
+    /// the old one before sending, in case the reply is lost and the tablet
+    /// switches back to the previous image.
+    pub fn begin_cover(&self, digest: &str) -> io::Result<bool> {
+        self.check_root()?;
+        let path = self.root.join(".pending-cover");
+        let vault = &self.history.vault;
+        if let Ok(b) = read_bounded(&path, 256) {
+            if vault.generation(&b).ok() == Some(vault.keys.len() - 1)
+                && vault
+                    .decrypt(Kind::Data, &b, "cover/1")
+                    .is_ok_and(|s| s == digest.as_bytes())
+            {
+                return Ok(false);
+            }
+            fs::remove_file(path)?;
+        }
+        Ok(true)
+    }
+
+    pub fn remember_cover(&self, digest: &str) -> io::Result<()> {
+        let sealed = self
+            .history
+            .vault
+            .encrypt(Kind::Data, digest.as_bytes(), "cover/1")
+            .map_err(io::Error::other)?;
+        self.cache(&self.root.join(".pending-cover"), &sealed)
+    }
+
     // A lost cache costs a new listing. It never discards a packet or
     // advances past a local capture that the relay has not acknowledged.
     #[cfg(feature = "relay")]
@@ -1521,5 +1550,26 @@ fn a_delayed_move_or_title_does_not_undo_a_published_change() -> io::Result<()> 
         let fresh = edit(&mut log, &writer, "", "Later");
         assert!(log.prepare_merge(&fresh)?.is_some());
     }
+    Ok(())
+}
+
+#[test]
+fn cover_receipt_survives_only_the_same_key_and_image() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let open =
+        |key: &str| Journal::open(dir.path(), Vault::from_hex(&"01".repeat(16), key).unwrap());
+    let key = "02".repeat(32);
+    let log = open(&key)?;
+    assert!(log.begin_cover("a")?);
+    log.remember_cover("a")?;
+    drop(log);
+    let log = open(&key)?;
+    assert!(!log.begin_cover("a")?);
+    assert!(log.begin_cover("b")?);
+    assert!(log.begin_cover("a")?); // lost response for b
+    log.remember_cover("a")?;
+    drop(log);
+    let rotated = open(&format!("{key}.{}", "03".repeat(64)))?;
+    assert!(rotated.begin_cover("a")?);
     Ok(())
 }

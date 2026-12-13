@@ -373,5 +373,65 @@ test("child writes require the supplied directory to stay current through stagin
     log.append("u", { library, branch: draft, parent: b, id, bytes: packet(3) }, () => null);
     expect((await commit(fresh)).status).toBe(409);
     expect(log.sequence("u", main)).toBe(1);
-  } finally { server.stop(); }
+  } finally { server.stop(); server.store.close(); }
+});
+
+test("encrypted covers follow the live key, never a branch, renewal or usage charge", async () => {
+  const server = startCloud({ port: 0, testLocal: true });
+  const { store } = server, log = store.encrypted;
+  try {
+    const tablet = { "x-device-token": store.mintDeviceToken("u", "tablet") };
+    const client = { "x-api-key": store.mintApiKey("u", "client").key };
+    const a = digest(packet(1)), b = digest(packet(2)), directory = library + "/" + a;
+    const url = "http://localhost/api/encrypted/" + main + "/cover";
+    const put = (body = packet(3), tip = b, root = directory, auth: Record<string, string> = tablet) =>
+      server.fetch(new Request(url, { method: "PUT", body,
+        headers: { ...auth, "x-base-revision": tip, "x-weft-directory": root } }));
+    const get = (headers: Record<string, string> = client) => server.fetch(new Request(url, { headers }));
+    const append = (scope: string, n: number, parent = "new") =>
+      log.append("u", { library: scope, branch: scope, id: digest(packet(n)), bytes: packet(n), parent }, () => null);
+    append(library, 1);
+    append(main, 2);
+    const used = store.usageTotal("u");
+    expect((await put(packet(3), b, directory, client)).status).toBe(403);
+    expect((await put(packet(3), a)).status).toBe(409);
+    expect((await put(packet(3), b, library + "/" + b)).status).toBe(409);
+    expect((await put()).status).toBe(204);
+    const cover = await get();
+    expect(new Uint8Array(await cover.arrayBuffer())).toEqual(packet(3));
+    const etag = '"' + digest(packet(3)) + '"';
+    expect(cover.headers.get("etag")).toBe(etag);
+    const cached = { ...client, "if-none-match": etag };
+    expect((await get(cached)).status).toBe(204);
+    expect((await get({ "x-api-key": store.mintApiKey("other", "reader").key })).status).toBe(404);
+    expect(store.usageTotal("u")).toBe(used);
+    store.setUserQuota("u", used);
+    expect((await put()).status).toBe(204);
+    expect((await put(packet(4))).status).toBe(507);
+    store.setUserQuota("u", used + 10000);
+    append(main, 5, b);
+    const c = digest(packet(5));
+    expect((await put()).status).toBe(409);
+    expect((await get(cached)).status).toBe(204);
+    expect((await put(packet(4), c)).status).toBe(204);
+    expect((await get(cached)).status).toBe(200);
+    const db = store["db"];
+    db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,device)
+      VALUES ('u',?,?,?,1,1,'returning',?)`, [Buffer.from(main, "hex"), library, b, store.deviceId(tablet["x-device-token"])!]);
+    expect((await get(tablet)).status).toBe(423);
+    expect((await put(packet(4), c)).status).toBe(423);
+    db.run("UPDATE sync_window SET state='online'");
+    const marker = Buffer.alloc(64, 2), next = digest(marker);
+    const rotate = () => log.commit("u", [[main, main, c, next, marker.toString("base64"), [c]]], () => null, true);
+    rotate();
+    expect((await get()).status).toBe(404);
+    expect((await put(packet(4), next)).status).toBe(409);
+    const refreshed = Buffer.from(marker);
+    refreshed[50] = 3;
+    expect((await put(refreshed, next)).status).toBe(204);
+    rotate();
+    expect((await get()).status).toBe(200);
+    store.stageAccountPurge("u");
+    expect(db.query("SELECT 1 FROM encrypted_covers").get()).toBeNull();
+  } finally { server.stop(); server.store.close(); }
 });

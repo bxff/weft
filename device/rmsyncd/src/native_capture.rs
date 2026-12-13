@@ -313,7 +313,7 @@ pub(crate) fn check_directory_path(dir: &File, path: &Path) -> io::Result<()> {
     check_directory_identity(dir, &directory(path)?)
 }
 
-fn optional_directory(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+pub(crate) fn optional_directory(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     match open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY) {
         Ok(entry) => {
             #[cfg(target_os = "linux")]

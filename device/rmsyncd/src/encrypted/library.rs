@@ -1,5 +1,6 @@
 //! The directory is a small encrypted journal. Each book runs the same
 //! capture and exchange loop as a tablet paired to just that book.
+mod cover;
 mod discover;
 mod folders;
 #[cfg(any(test, target_os = "linux"))]
@@ -28,6 +29,7 @@ struct OpenBook {
     waiting: Option<String>,
     last_open: Option<(String, u64)>,
     stock_pending: bool,
+    cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
 }
@@ -42,6 +44,7 @@ impl OpenBook {
             waiting: None,
             last_open: None,
             stock_pending: false,
+            cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
         }
@@ -127,6 +130,7 @@ pub(super) struct Directory {
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
+    covers: cover::Scan,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
     trash: [BTreeMap<String, Files>; 2],
@@ -192,6 +196,7 @@ impl Key {
             local,
             moves: folders::Moves::default(),
             window: window::Window::default(),
+            covers: cover::Scan::default(),
             dirty: false,
             trash: Default::default(),
             hidden: BTreeSet::new(),
@@ -310,7 +315,7 @@ impl Directory {
     async fn refresh(
         &mut self,
         pin: &str,
-        sync: &relay::Connection,
+        sync: &Arc<relay::Connection>,
         state: &AppState,
         registry: &Registry,
         batch: bool,
@@ -348,7 +353,7 @@ impl Directory {
             self.local.settle(&self.journal.lock().unwrap());
             self.dirty = true;
         }
-        let changed = self
+        let (changed, visible) = self
             .follow(&mut entries, sync, state, registry, !offline)
             .await?;
         let mut additions = Vec::new();
@@ -376,6 +381,9 @@ impl Directory {
                 .await?;
         }
         if offline || (!changed && additions.is_empty()) {
+            if !offline {
+                self.scan_covers(visible, sync, &state.store, registry);
+            }
             return Ok(false);
         }
         // Give a bulk import one second to collect other completed books.
@@ -525,7 +533,7 @@ impl Directory {
         state: &AppState,
         registry: &Registry,
         update: bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, Vec<String>)> {
         self.moves.begin(entries)?;
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
@@ -596,17 +604,19 @@ impl Directory {
                 job.abort();
             }
         }
+        let mut live = vec![];
         tokio::task::block_in_place(|| {
             for entry in books {
                 if let Some(Some(book)) = self.opened.get_mut(&entry.document) {
                     match book.refresh(entry, &visible) {
-                        Ok(updated) => changed |= updated,
+                        Ok(false) => live.push(entry.document.clone()),
+                        Ok(true) => changed = true,
                         Err(e) => eprintln!("Encrypted listing pending: {e}"),
                     }
                 }
             }
         });
-        Ok(changed)
+        Ok((changed, live))
     }
 
     async fn enroll(

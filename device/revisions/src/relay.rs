@@ -45,6 +45,33 @@ pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 }
 
 impl Connection {
+    /// A cover is optional. The next scan, after checking the local files
+    /// again, handles any refusal or missing reply.
+    pub async fn put_cover(
+        &self,
+        scope: &str,
+        tip: &str,
+        directory: &str,
+        sealed: Vec<u8>,
+    ) -> io::Result<()> {
+        let feed = self.connect(scope, None)?.feed;
+        let response = feed
+            .client
+            .put(format!("{}/cover", feed.url))
+            .header("x-device-token", &self.token)
+            .header("x-base-revision", tip)
+            .header("x-weft-directory", directory)
+            .timeout(Duration::from_secs(10))
+            .body(sealed)
+            .send()
+            .await
+            .map_err(disconnected)?;
+        if response.status() != 204 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// An idle check never advances a journal. A reported difference still
     /// goes through the normal authenticated pull, including after a restore.
     pub async fn changed(&self, mut reports: &[(String, Vec<String>)]) -> io::Result<Vec<String>> {

@@ -26,6 +26,10 @@ impl Window {
         }
     }
 
+    pub fn available(&self, scope: &str) -> bool {
+        !self.may_defer() || matches!(self.status.get(scope), Some(None))
+    }
+
     pub fn held(&self, scope: &str) -> bool {
         self.may_defer() && !matches!(self.status.get(scope), Some(None | Some(State::Upload)))
     }

@@ -57,7 +57,7 @@ impl Signal {
         self.hidden.load(Ordering::Acquire)
     }
 
-    fn paused(&self) -> bool {
+    pub(super) fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) || self.hidden()
     }
 

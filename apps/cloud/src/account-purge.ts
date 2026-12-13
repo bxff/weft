@@ -38,6 +38,11 @@ export function initAccountPurge(db: Database): void {
     db.run(`CREATE TABLE IF NOT EXISTS library_access (
       user_id TEXT PRIMARY KEY, root TEXT NOT NULL, tag TEXT NOT NULL, envelope TEXT NOT NULL
     ) WITHOUT ROWID`);
+    db.run(`CREATE TABLE IF NOT EXISTS encrypted_covers (
+      user_id TEXT NOT NULL, library BLOB NOT NULL, tip TEXT NOT NULL, id TEXT NOT NULL, bytes BLOB NOT NULL,
+      PRIMARY KEY(user_id, library)
+    )`);
+    db.run("CREATE INDEX IF NOT EXISTS encrypted_cover_sizes ON encrypted_covers(user_id,library,length(bytes))");
     // Authoritative admission even for body reads that started before the
     // fence was written. Device tokens/configuration alone cannot recreate it.
     for (const table of accountTables) {

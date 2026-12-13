@@ -6,7 +6,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -49,6 +49,13 @@ const INLINE_LIMIT = 4096
 
 // Cancelling one exchange must not cancel a shared credential refresh.
 async function credential(token: Token, signal?: AbortSignal) {
+    const value = await waitForToken(token, signal)
+    if (!value) throw Error('Notebook is locked')
+    if (/^ch[kde]_|weft_(?:local|http)_/i.test(value.trim())) throw Error('Use an encrypted API key')
+    return value
+}
+
+async function waitForToken(token: Token, signal?: AbortSignal) {
     if (!signal) return token()
     signal.throwIfAborted()
     let abort: () => void
@@ -289,6 +296,33 @@ type Availability = SyncWindow & { status: [string, TabletStatus][] }
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
+const covers = 'covers/'
+
+// FIFO bounded by both entries and bytes. A delayed response cannot overwrite
+// another tab's replacement, or cause the editor to reclaim notebook space.
+async function cacheCover(store: KeyValueStorage, path: string, old: Uint8Array | null,
+    next: Uint8Array | null, signal: AbortSignal) {
+    for (;;) {
+        const [index, packet] = await store.getPair(covers, path)
+        if (signal.aborted || !sameBytes(packet, old)) return
+        const sizes = new Map<string, number>(index ? decode(index) : [])
+        sizes.delete(path)
+        if (next) sizes.set(path, next.length)
+        let total = [...sizes.values()].reduce((sum, size) => sum + size, 0)
+        const writes: [string, null][] = []
+        for (const [name, size] of sizes) {
+            if (total <= (16 << 20) && sizes.size <= 64) break
+            if (!name.startsWith(covers)) return
+            total -= size
+            sizes.delete(name)
+            writes.push([name, null])
+        }
+        const result = await store.commitSave?.({ optional: true, mayWrite: () => !signal.aborted,
+            expected: [index, packet], checkpoint: [[covers, encode([...sizes])], [path, next]], writes })
+        if (result !== 'conflict') return
+    }
+}
+
 const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
 const visitKey = (key: NotebookKey) => 'visited/' + key.relay + '/' + key.library + '/'
@@ -717,6 +751,63 @@ export class Library {
                 ...(excluded.has(document) && { excluded: direct ? 'item' as const : 'folder' as const }),
                 ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
             }))
+    }
+
+    // Use only the unlocked directory. A preview never opens or renews a book.
+    async cover(document: string, mode: Access = 'online', signal?: AbortSignal) {
+        const session = this.#current
+        const { entries, store, key, token } = session
+        const book = entries.find(item => item.document === document)?.book
+        if (!book) return
+        const eligible = () => {
+            if (this.#session !== session || session.excluded.has(document) ||
+                session.trash.has(document) || this.#unavailable[book.library]) return false
+            const current = session.entries === entries ? book : session.entries.find(item => item.document === document)?.book
+            return current?.library === book.library && current.key === book.key
+        }
+        if (!eligible()) return
+        const lifetime = AbortSignal.any([this.#children.signal, ...[session.signal, signal].filter(s => !!s)])
+        const url = key.relay + '/api/encrypted/' + book.library + '/cover'
+        const path = covers + url
+        const old = await store.get(path).catch(() => null)
+        lifetime.throwIfAborted()
+        let data = old, id = old && Vault.id(old)
+        if (mode !== 'local') {
+            const authorization = 'Bearer ' + await credential(token, lifetime)
+            if (!eligible()) return
+            const result = await fetch(url, {
+                signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
+                headers: { authorization, ...(id && { 'if-none-match': '"' + id + '"' }) },
+            }).catch(error => {
+                if (mode !== 'prefer-online' || lifetime.aborted) throw error
+                return null
+            })
+            if (result?.status === 404 || result?.status === 423) {
+                if (old) await cacheCover(store, path, old, null, lifetime).catch(() => {})
+                return
+            }
+            if (result?.status === 200) {
+                id = result.headers.get('etag')?.match(/^"([0-9a-f]{64})"$/)?.[1] ?? null
+                if (!id || !result.body) return
+                let left = (4 << 20) + 57
+                const stream = result.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+                    transform(chunk, controller) {
+                        if ((left -= chunk.length) < 0) throw Error('Invalid cover')
+                        controller.enqueue(chunk)
+                    },
+                }))
+                data = new Uint8Array(await new Response(stream).arrayBuffer())
+            } else if (result && (result.status !== 204 || result.headers.get('etag') !== '"' + id + '"')) return
+        }
+        lifetime.throwIfAborted()
+        if (!id || !data || data.length > (4 << 20) + 57 || !eligible()) return
+        const vault = Vault.from_hex(book.library, book.key)
+        try {
+            const image = vault.open(Kind.Cover, id, data)
+            if (image.length > (4 << 20) || !valid_image('cover.png', image)) return
+            if (data !== old) await cacheCover(store, path, old, data, lifetime).catch(() => {})
+            if (!lifetime.aborted && eligible()) return { id, image }
+        } finally { vault.free() }
     }
 
     async setSync(document: string, enabled: boolean) {
@@ -1600,8 +1691,7 @@ export class Notebook {
     } = {}) {
         signal = signal && this.signal ? AbortSignal.any([signal, this.signal]) : signal ?? this.signal
         const token = await credential(this.token, signal)
-        if (!token || this.closed) throw Error('Notebook is locked')
-        if (/^ch[kde]_|weft_(?:local|http)_/i.test(token.trim())) throw Error('Use an encrypted API key')
+        if (this.closed) throw Error('Notebook is locked')
         const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
         const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
@@ -2617,7 +2707,7 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
 export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll) {
     await init()
     signal.throwIfAborted()
-    const store = new IdbStorage('weft-encrypted/' + account)
+    const store = new IdbStorage('weft-encrypted/' + account, covers)
     if (file === undefined) return Library.create(relay, token, store, signal, enroll)
     return readKey(file, relay).document
         ? Notebook.recover(file, relay, token, store, signal, mode)

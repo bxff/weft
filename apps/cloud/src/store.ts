@@ -165,10 +165,10 @@ export class CloudStore {
     this.storageReserve = reserve;
   }
 
-  hasDatabaseHeadroom(incoming = 0): boolean {
+  hasDatabaseHeadroom(incoming = 0, extraReserve = 0): boolean {
     return this.dbPath === ":memory:" || (
-      hasStorageHeadroom(this.dbPath, this.storageReserve, incoming) &&
-      hasStorageHeadroom(dirname(this.dbPath), this.storageReserve, incoming)
+      hasStorageHeadroom(this.dbPath, this.storageReserve + extraReserve, incoming) &&
+      hasStorageHeadroom(dirname(this.dbPath), this.storageReserve + extraReserve, incoming)
     );
   }
 

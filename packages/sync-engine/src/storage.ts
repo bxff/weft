@@ -8,6 +8,7 @@ export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 
 type SaveCommit = {
     strict?: boolean
+    optional?: boolean
     expected: StoragePair
     checkpoint: readonly [Mutation, Mutation]
     writes: readonly Mutation[]
@@ -99,7 +100,7 @@ function keyRange(prefix: string) {
 export class IdbStorage implements KeyValueStorage {
     private opening?: Promise<IDBDatabase>
 
-    constructor(private readonly databaseName: string) {}
+    constructor(private readonly databaseName: string, private readonly disposable?: string) {}
 
     // Only retry an aborted transaction. The original save compares its
     // pointers and checks the caller is still active on every attempt.
@@ -166,8 +167,11 @@ export class IdbStorage implements KeyValueStorage {
             }
             transaction.onabort = () => {
                 const error = transaction.error ?? new DOMException('Storage transaction aborted', 'AbortError')
-                if (error.name !== 'QuotaExceededError' || !retry || !this.makeRoom) return reject(error)
-                this.makeRoom().then(freed => {
+                if (error.name !== 'QuotaExceededError' || !retry) return reject(error)
+                // Drop replaceable cache entries before evicting any verified pages,
+                // even when the editor is offline.
+                const discard = this.disposable ? this.removeIf(this.disposable, [], keys => keys) : Promise.resolve(false)
+                discard.then(freed => freed || this.makeRoom?.()).then(freed => {
                     if (freed) resolve(this.transaction(mode, run, strict, retry))
                     else reject(error)
                 }, () => reject(error))
@@ -262,7 +266,7 @@ export class IdbStorage implements KeyValueStorage {
                 } catch (error) { abortWith(error) }
             }
             return () => result
-        }, commit.strict, true)
+        }, commit.strict, !commit.optional)
     }
     async setStrict(key: string, value: Uint8Array): Promise<void> {
         await this.transaction('readwrite', store => {

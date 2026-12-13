@@ -565,7 +565,23 @@ fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
 // Unused slots can refer to earlier versions of the document. Keep the
 // whole author table. No new slot assignment is needed for a subset.
 pub(crate) fn views(left: &[u8], right: &[u8]) -> Result<Option<std::cmp::Ordering>, &'static str> {
-    let parse = |v| serde_json::from_slice(v).ok().and_then(structure);
+    compare_views(left, right, false)
+}
+
+fn compare_views(
+    left: &[u8],
+    right: &[u8],
+    allow_cover: bool,
+) -> Result<Option<std::cmp::Ordering>, &'static str> {
+    let parse = |v| {
+        let (mut doc, authors) = structure(serde_json::from_slice(v).ok()?)?;
+        // A one-sided cover choice can change independently of page order.
+        // Concurrent different choices still require a decision.
+        if allow_cover {
+            doc.as_object_mut()?.remove("coverPageNumber");
+        }
+        Some((doc, authors))
+    };
     let Some(((a, authors), (b, other))) = parse(left).zip(parse(right)) else {
         return Ok(None);
     };
@@ -581,7 +597,10 @@ pub(crate) fn same_catalogue(left: &[u8], right: &[u8]) -> bool {
 
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
-    if views(prior, next).ok()?.is_some_and(|order| !order.is_gt()) {
+    if compare_views(prior, next, true)
+        .ok()?
+        .is_some_and(|order| !order.is_gt())
+    {
         return Some(PageChanges::default());
     }
     let mut old: Value = serde_json::from_slice(prior).ok()?;
@@ -1063,6 +1082,9 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
     .is_err());
     let mut last = initial.clone();
     last["coverPageNumber"] = json!(-1);
+    let chosen = last.to_string();
+    assert!(check_catalogue(&original, chosen.as_bytes()).is_some());
+    assert!(!same_catalogue(&original, chosen.as_bytes()));
     let order = vec![b.clone(), a.clone()];
     let dynamic = reorder_pages(last.to_string().as_bytes(), order.clone(), &actor).unwrap();
     assert_eq!(

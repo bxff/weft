@@ -993,7 +993,7 @@
                 {/if}
                 {#if visible.length}
                     {#key folder}
-                        <LibraryGrid bind:this={grid} {folders} {notebooks} docs={cards} {busy} {fileTarget}
+                        <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={actions}
                             visit={item => {
                                 if (item.kind === 'folder') { folder = item.document; status = error = '' }

@@ -20,6 +20,9 @@ test("purge is atomic, survives reopen and fences only the exact owner", () => {
         envelope: JSON.stringify(["a".repeat(160), { recovery: "b".repeat(80) }]) });
       store["db"].run("INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state) VALUES (?,?,?, ?,0,0,'tablet')",
         [user, Buffer.alloc(16, 1), "23".repeat(16), "22".repeat(32)]);
+      const cover = revision(9);
+      store["db"].run("INSERT INTO encrypted_covers VALUES (?,?,?,?,?)",
+        [user, Buffer.alloc(16, 1), first.id, cover.id, cover.bytes]);
       store.mintApiKey(user, "script");
       store.mintDeviceToken(user, "device");
       store.setUserQuota(user, 2048);

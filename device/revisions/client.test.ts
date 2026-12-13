@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { serve, serveApiKey, localProof } from './examples/http'
-import { History, Vault, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
+import { History, Vault, Kind, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
@@ -1605,6 +1605,37 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         relay.stop()
         rmSync(root, { recursive: true, force: true })
     }
+})
+
+test('a tablet cover needs only the directory and caches only ciphertext', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const token = relay.store.mintApiKey('u', 'test').key, auth = async () => token
+    const owner = await Library.create(url, auth, new MemoryStorage())
+    try {
+        const doc = await owner.createItem('notebook', 'Notes')
+        const { library, book, keyFile, tip } = await owner.open(doc)
+        book.close()
+        const root = JSON.parse(owner.keyFile)
+        const vault = Vault.from_hex(library, JSON.parse(keyFile).key)
+        const image = await Bun.file('fixtures/test-photo.png').bytes()
+        const packet = vault.seal(Kind.Cover, image)
+        vault.free()
+        const endpoint = url + '/api/encrypted/' + library
+        expect((await fetch(endpoint + '/cover', { method: 'PUT', body: packet, headers: {
+            'x-device-token': relay.store.mintDeviceToken('u', 'tablet'), 'x-base-revision': tip,
+            'x-weft-directory': root.library + '/' + root.revision,
+        } })).status).toBe(204)
+        const disk = new MemoryStorage()
+        const peer = await Library.recover(owner.keyFile, url, auth, disk)
+        expect((await peer.cover(doc))?.image).toEqual(image)
+        expect((await peer.cover(doc, 'local'))?.image).toEqual(image)
+        expect(await disk.get('covers/' + endpoint + '/cover')).toEqual(packet)
+        expect(await disk.keys(endpoint)).toHaveLength(0)
+        await peer.setSync(doc, false)
+        expect(await peer.cover(doc, 'local')).toBeUndefined()
+        peer.close()
+    } finally { owner.close(); relay.stop() }
 })
 
 test('pausing a folder stops stale uploads and keeps the pending save and child choices', async () => {

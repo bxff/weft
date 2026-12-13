@@ -19,6 +19,7 @@ export function validEnvelope(bytes: Uint8Array) {
 // until the next rotation. The relay only compares the headers.
 const generation = (bytes: Uint8Array) => bytes[0] === 1 ? "01" : hex(bytes.subarray(0, 17));
 
+type Cover = { tip: string; id: string; bytes: Uint8Array };
 type Packet = Stored<Identifier> & { user_id: string; seq: number; rotation: Uint8Array | null };
 export type Recovery = { log: EncryptedRevisions; path: string; verify(): void; close(): void };
 type Cold = { user_id: string; library: Uint8Array; checksum: string; charge: number };
@@ -188,6 +189,13 @@ export class EncryptedRevisions {
           if (new Bun.CryptoHasher("sha256").update(envelope).digest("hex") !== tag || !this.sequence(user, root))
             throw new Error("Invalid library access record");
           digest.update(JSON.stringify(["access", user, root, tag]));
+        }
+      }
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE name='encrypted_covers'").get()) {
+        for (const row of db.query<Cover & { user_id: string; library: Identifier }, []>(
+          "SELECT * FROM encrypted_covers ORDER BY user_id,library").iterate()) {
+          verify(row);
+          digest.update(JSON.stringify(["cover", row.user_id, hex(row.library), row.tip, row.id]));
         }
       }
       if (db.query("SELECT 1 FROM sqlite_schema WHERE name='sync_window'").get()) {
@@ -407,6 +415,50 @@ export class EncryptedRevisions {
     }
   }
 
+  private generation(user: string, scope: Identifier) {
+    const active = this.db.query<{ rotation: Uint8Array }, Identifier[]>(`
+      SELECT rotation FROM encrypted_revisions WHERE user_id=? AND library=? AND rotation IS NOT NULL ORDER BY seq DESC LIMIT 1
+    `).get(user, scope);
+    return active ? hex(active.rotation) : "01";
+  }
+
+  // Only the tablet can supply the original image. Keep the last one across
+  // edits, but never serve it during a return, even to the returning tablet.
+  cover(user: string, library: string, etag: string | null) {
+    return this.db.transaction(() => {
+      if (this.blocked(user, library)) return this.unavailable();
+      return this.db.query<{ id: string; tip: string; bytes: Uint8Array | null }, (Identifier | null)[]>(`
+        SELECT tip,id,CASE WHEN '"'||id||'"'=? THEN NULL ELSE bytes END bytes
+        FROM encrypted_covers WHERE user_id=? AND library=?
+      `).get(etag, user, this.key(library));
+    })();
+  }
+
+  putCover(user: string, library: string, directory: string, { tip, id, bytes }: Cover,
+           admit: (own: number, total: number) => Response | null) {
+    return this.db.transaction(() => {
+      if (this.blocked(user, library)) return this.unavailable();
+      const scope = this.key(library);
+      if (directory.startsWith(library + "/") || this.guard(user, directory) ||
+          this.head(user, library) !== tip || generation(bytes) !== this.generation(user, scope))
+        return Response.json({ error: "Notebook changed" }, { status: 409 });
+      if (this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=? AND id=? AND tip=?")
+        .get(user, scope, id, tip)) return null;
+
+      // The cache must fit without displacing an edit. Charge it only
+      // against preview admission, never against the notebook usage meter.
+      const usage = this.db.query<{ total: number; own: number }, Identifier[]>(`
+        SELECT total(length(bytes)+512) total, total(CASE WHEN user_id=? THEN length(bytes)+512 END) own
+        FROM encrypted_covers INDEXED BY encrypted_cover_sizes WHERE NOT (user_id=? AND library=?)
+      `).get(user, user, scope)!;
+      const cost = bytes.length + 512;
+      const refusal = admit(usage.own + cost, usage.total + cost);
+      if (refusal) return refusal;
+      this.db.run("INSERT OR REPLACE INTO encrypted_covers VALUES (?,?,?,?,?)", [user, scope, tip, id, bytes]);
+      return null;
+    }).immediate();
+  }
+
   // Parts do not enter the feed, backups or usage counter until the
   // directory and the complete notebook commit in the same transaction.
   expireUploads(user?: string) {
@@ -590,12 +642,9 @@ export class EncryptedRevisions {
     if (device && this.db.query(`SELECT 1 FROM sync_window WHERE user_id=? AND library=? AND prefix IS NOT NULL
       AND ? <= json_array_length(prefix) AND (?!=? OR json_extract(prefix, '$[' || ? || ']')!=?)`)
       .get(user, scope, seq, branch, library, seq - 1, id)) return null;
-    const active = this.db.query<{ rotation: Uint8Array }, Identifier[]>(`
-      SELECT rotation FROM encrypted_revisions WHERE user_id=? AND library=? AND rotation IS NOT NULL ORDER BY seq DESC LIMIT 1
-    `).get(user, scope);
     if (rotate) {
       if (!head) return null;
-    } else if (generation(bytes) !== (active ? hex(active.rotation) : "01")) {
+    } else if (generation(bytes) !== this.generation(user, scope)) {
       return Response.json({ error: "Notebook key changed" }, { status: seq > 1 ? 409 : 400 });
     }
     // A draft starts at an existing revision. Only the first branch creates a root.
@@ -615,6 +664,7 @@ export class EncryptedRevisions {
     this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes, rotation)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [user, scope, seq, writer, this.key(parent), this.key(id), bytes, rotate ? bytes.subarray(0, 17) : null]);
+    if (rotate) this.db.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", [user, scope]);
     return { id, head: id };
   }
 }

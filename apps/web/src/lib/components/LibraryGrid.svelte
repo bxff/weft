@@ -1,12 +1,15 @@
 <script lang="ts">
     import { Check, CloudOff, FileText, FolderClosed, FolderInput, Notebook, Pin } from '@lucide/svelte'
     import { onDestroy, tick, type Snippet } from 'svelte'
+    import { previews } from '$lib/covers.svelte'
     import type { Library } from '../../../../../device/revisions/client'
     import LibraryDialog, { type Card } from './LibraryDialog.svelte'
 
     type Item = ReturnType<Library['list']>[number]
-    let { folders, notebooks, docs, busy, readOnly, fileTarget, caption, syncLabel, visit, menu, move,
+    let { library, online, folders, notebooks, docs, busy, readOnly, fileTarget, caption, syncLabel, visit, menu, move,
         error = $bindable('') }: {
+        library: Library
+        online: boolean
         folders: Item[]
         notebooks: Item[]
         docs: Card[]
@@ -21,6 +24,7 @@
         error: string
     } = $props()
 
+    const cover = previews(() => library, () => online)
     let selected = $state.raw<string[]>([])
     let moving = $state.raw<Item[]>()
     let dragged = $state.raw<Item>()
@@ -222,6 +226,12 @@
                         {:else if item.kind === 'notebook'}<Notebook size={28} strokeWidth={1.5} />
                         {:else}<FileText size={28} strokeWidth={1.5} />{/if}
                     </span>
+                    {#if !item.availability}
+                        {#key item.listingRevision}
+                            <img use:cover data-document={id} hidden alt="" draggable="false"
+                                class="absolute inset-0 h-full w-full bg-gray-1 object-cover object-top" />
+                        {/key}
+                    {/if}
                     {#if selecting() && !item.availability}{@render check(id)}{/if}
                 </span>
                 <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
