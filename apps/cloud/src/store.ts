@@ -1,10 +1,12 @@
-import { Database } from "bun:sqlite";
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { EncryptedRevisions, REVISION_OVERHEAD } from "./encrypted-revisions";
+import { constants, Database } from "bun:sqlite";
+import { existsSync, realpathSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { EncryptedRevisions, REVISION_OVERHEAD, type Recovery } from "./encrypted-revisions";
 import { hasStorageHeadroom } from "./storage-headroom";
+import { SyncWindow } from "./sync-window";
 import { publishBackup } from "./backup";
-import { guardDeletionLedgerStartup, type WitnessSnapshot } from "./offline-restore-ledger";
+import { guardDeletionLedgerStartup, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY, type WitnessSnapshot } from "./offline-restore-ledger";
 import { durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge } from "./account-purge";
 
 function encryptedToken(prefix: "che_" | "chs_") {
@@ -23,6 +25,7 @@ export class CloudStore {
   private readonly deletionHolds = new Set<string>();
   private storageReserve = 0;
   readonly encrypted: EncryptedRevisions;
+  recovery?: Recovery;
 
   constructor(path = ":memory:") {
     this.dbPath = path === ":memory:" ? path : resolve(path);
@@ -111,7 +114,50 @@ export class CloudStore {
     stageAccountPurge(this.db, userId, providerTag);
   }
 
+  // Trust only the explicitly configured, independently restored deployment.
+  // Account identity, access and revocation always come from the live store.
+  mount(path?: string) {
+    if (!path) {
+      if (this.encrypted.markers().length) throw Error("Missing recovery snapshot");
+      return;
+    }
+    if (!isAbsolute(path)) throw Error("Expected an absolute path to the recovery snapshot");
+    const file = lstatSync(path, { bigint: true });
+    const live = statSync(this.dbPath, { bigint: true });
+    if (!file.isFile() || file.dev === live.dev && file.ino === live.ino) throw Error("Invalid recovery file");
+    const verify = () => {
+      const next = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (!next?.isFile() || next.dev !== file.dev || next.ino !== file.ino || next.size !== file.size ||
+          next.mtimeNs !== file.mtimeNs || ["-wal", "-journal"].some(ext => lstatSync(path + ext, { throwIfNoEntry: false })?.size)) {
+        throw Error("Recovery mount changed");
+      }
+    };
+    verify();
+    const source = new Database(pathToFileURL(path).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
+    try {
+      const binding = (db: Database, key: string) =>
+        db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(key)?.value;
+      if (!binding(this.db, RESTORE_LEDGER_KEY) ||
+          [RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY].some(key => binding(source, key) !== binding(this.db, key))) {
+        throw Error("Wrong recovery deployment");
+      }
+      const log = EncryptedRevisions.open(source, true);
+      const recovery = { log, path: realpathSync(path), verify, close: () => source.close() };
+      verify();
+      this.encrypted.reclaim(recovery);
+      this.recovery = recovery;
+    } catch (error) {
+      source.close();
+      throw error;
+    }
+  }
+
+  syncWindow(hosted: boolean) {
+    return new SyncWindow(this.db, this.encrypted, this.recovery, process.env, hosted);
+  }
+
   close(): void {
+    this.recovery?.close();
     this.db.close();
   }
 
@@ -261,6 +307,10 @@ export class CloudStore {
     return { id, key };
   }
 
+  deviceId(token: string) {
+    return this.db.query<{ id: string }, [string]>("SELECT id FROM device_tokens WHERE token=?").get(encryptedVerifier(token))?.id;
+  }
+
   userForDeviceToken(token: string) {
     return token.startsWith("che_") ? this.lookup("device_tokens", token) : null;
   }
@@ -321,7 +371,7 @@ export class CloudStore {
   }
 
   backup(destDir: string): string {
-    return publishBackup(this.db, destDir, this.storageReserve);
+    return publishBackup(this.db, destDir, this.storageReserve, this.recovery);
   }
 
   /** Rotate through an archive whose publication this caller confirmed. */
@@ -330,6 +380,7 @@ export class CloudStore {
     // A newer archive can be visible before another publisher fsyncs the rename.
     // Do not count it toward retention until that publisher confirms publication.
     const through = basename(published);
+    this.recovery?.verify();
     // A reused backup mount can contain v1 archives with identical names.
     // Only count and rotate snapshots positively identified as encrypted.
     const dirs = readdirSync(destDir, { withFileTypes: true })
@@ -340,6 +391,7 @@ export class CloudStore {
         if (!entry.isDirectory() || !lstatSync(db, { throwIfNoEntry: false })?.isFile() ||
             !lstatSync(join(archive, "encrypted.sha256"), { throwIfNoEntry: false })?.isFile() ||
             !lstatSync(join(archive, "files"), { throwIfNoEntry: false })?.isDirectory()) return false;
+        if (this.recovery?.path.startsWith(realpathSync(archive) + sep)) return false;
         try { EncryptedRevisions.preflight(db); }
         catch { return false; }
         return true;

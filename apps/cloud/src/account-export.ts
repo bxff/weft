@@ -43,7 +43,7 @@ export function streamNotebookExport(live: CloudStore, user: string, finish: () 
     // Required by the v1 archive format. The catalogue is itself encrypted.
     yield* tarEntry("documents.json", json({ documents: [] }), open);
     let sequence = 0;
-    for (const { bytes, ...header } of snapshot.revisions.export(user)) {
+    for (const { bytes, ...header } of snapshot.revisions.export(user, live.recovery)) {
       open();
       const path = "encrypted/" + sequence++;
       yield* tarEntry(path + "/revision.json", json(header), open);

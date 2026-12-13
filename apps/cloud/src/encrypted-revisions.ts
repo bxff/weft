@@ -19,7 +19,10 @@ export function validEnvelope(bytes: Uint8Array) {
 // until the next rotation. The relay only compares the headers.
 const generation = (bytes: Uint8Array) => bytes[0] === 1 ? "01" : hex(bytes.subarray(0, 17));
 
-type Admission = (growth: number) => Response | null;
+type Packet = Stored<Identifier> & { user_id: string; seq: number; rotation: Uint8Array | null };
+export type Recovery = { log: EncryptedRevisions; path: string; verify(): void; close(): void };
+type Cold = { user_id: string; library: Uint8Array; checksum: string; charge: number };
+export type Admission = (growth: number, scope: string) => Response | null;
 type Identifier = string | Uint8Array;
 type Revision<T> = { id: T; branch: T; parent: T };
 type Stored<T = string> = Revision<T> & { bytes: Uint8Array; library: T };
@@ -125,16 +128,21 @@ export class EncryptedRevisions {
   // Keep one tip per writer while checking a snapshot. Only a client with
   // the notebook key can check the encrypted contents and merge inputs.
   static backupDigest(db: Database) {
-    const log = EncryptedRevisions.open(db, true);
+    return EncryptedRevisions.open(db, true).digest();
+  }
+
+  digest(only?: [string, Uint8Array]) {
+    const db = this.db;
+    let charge = 0;
     const digest = new Bun.CryptoHasher("sha256");
     const tips = new Map<string, string>();
     let active = "01";
     const generations = new Set<string>();
-    const key = (value: Identifier) => log.binary ? value instanceof Uint8Array : typeof value === "string";
+    const key = (value: Identifier) => this.binary ? value instanceof Uint8Array : typeof value === "string";
     let owner: string | undefined, scope: string | undefined, last = 0;
-    for (const row of db.query<Stored<Identifier> & { user_id: string; seq: number; rotation?: Uint8Array | null }, []>(
-      "SELECT * FROM encrypted_revisions ORDER BY user_id, library, seq",
-    ).iterate()) {
+    for (const row of db.query<Packet, Identifier[]>(
+      "SELECT * FROM encrypted_revisions" + (only ? " WHERE user_id=? AND library=?" : "") + " ORDER BY user_id, library, seq",
+    ).iterate(...only ?? [])) {
       const { user_id: user, seq } = row;
       // SQLite compares TEXT and BLOB differently even for equivalent IDs.
       if (typeof user !== "string" || !key(row.library) || !key(row.branch) || !key(row.id) ||
@@ -161,17 +169,127 @@ export class EncryptedRevisions {
       }
       const head = tips.get(branch);
       const follows = head ? parent === head : seq === 1 ? parent === "new" :
-        (log.position(user, row.library, parent)?.seq ?? Infinity) < seq;
+        (this.position(user, row.library, parent)?.seq ?? Infinity) < seq;
       if (!follows || seq !== last + 1 || !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           (parent !== "new" && !/^[a-f0-9]{64}$/.test(parent)) ||
           !validEnvelope(bytes) || bytes.length > 32 * 1024 * 1024) {
         throw new Error("Invalid encrypted revision history");
       }
+      charge += bytes.length + REVISION_OVERHEAD;
       last = seq;
       tips.set(branch, id);
       digest.update(JSON.stringify([user, library, seq, branch, parent, id]));
     }
-    return { checksum: digest.digest("hex"), required: log.binary };
+    if (only && !charge) throw Error("Missing notebook");
+    if (!only) {
+      if (db.query("SELECT 1 FROM sqlite_schema WHERE name='sync_window'").get()) {
+        for (const marker of this.markers()) this.validate(marker);
+        for (const row of db.query(`SELECT user_id, hex(library), root, anchor, used, opened, returned, state,
+          replica, device, checksum, charge, prefix FROM sync_window ORDER BY user_id,library`).values()) {
+          digest.update(JSON.stringify(["window", ...row]));
+        }
+      }
+    }
+    return { checksum: digest.digest("hex"), required: this.binary, charge };
+  }
+
+  // A restored backup contains all archived scopes. The live database
+  // keeps the same receipts and offloads their packets to a verified copy.
+  markers(user?: string) {
+    // Backups that predate the sync window have no receipts.
+    if (!this.db.query("SELECT 1 FROM sqlite_schema WHERE name='sync_window'").get()) return [];
+    return this.db.query<Cold, string[]>("SELECT * FROM sync_window WHERE charge IS NOT NULL" +
+      (user === undefined ? "" : " AND user_id=?") + " ORDER BY user_id,library")
+      .all(...user === undefined ? [] : [user]);
+  }
+
+  blocked(user: string, library: string, device?: string) {
+    return !!this.db.query(`SELECT 1 FROM sync_window WHERE user_id=? AND library=? AND state!='online'
+      AND (state!='returning' OR device IS NOT ?)`).get(user, this.key(library), device ?? "");
+  }
+
+  unavailable() {
+    return Response.json({ error: "Open this item on your tablet to sync it", reason: "tablet" }, { status: 423 });
+  }
+
+  private validate(row: Cold) {
+    const { checksum, charge } = this.digest([row.user_id, row.library]);
+    if (checksum !== row.checksum || charge !== row.charge) throw Error("Recovery mismatch");
+  }
+
+  private *packets(source: Recovery | undefined, row: Cold) {
+    if (!source) throw Error("Missing recovery snapshot");
+    source.verify();
+    source.log.validate(row);
+    source.verify();
+    // A canceled export must not leave a cached iterator positioned mid-page.
+    const cursor = source.log.db.prepare<Packet, Identifier[]>(
+      "SELECT * FROM encrypted_revisions WHERE user_id=? AND library=? ORDER BY seq");
+    try {
+      for (const packet of cursor.iterate(row.user_id, row.library)) yield packet;
+      source.verify();
+    } finally { cursor.finalize(); }
+  }
+
+  copy(source: Recovery | undefined, row: Cold) {
+    const put = this.db.query("INSERT INTO encrypted_revisions (user_id,library,seq,branch,parent,id,bytes,rotation) VALUES (?,?,?,?,?,?,?,?)");
+    for (const r of this.packets(source, row)) {
+      put.run(row.user_id, row.library, r.seq, r.branch, r.parent, r.id, r.bytes, r.rotation);
+    }
+    this.validate(row);
+  }
+
+  // Only reclaim a promoted archive after checking both copies. Deletions
+  // have already replayed, so an old recovery file can never add an owner.
+  reclaim(source: Recovery) {
+    withFullDurability(this.db, () => this.db.transaction(() => {
+      for (const row of this.markers()) {
+        source.verify();
+        source.log.validate(row);
+        const pair = [row.user_id, row.library];
+        if (this.db.query("SELECT 1 FROM encrypted_revisions WHERE user_id=? AND library=? LIMIT 1").get(...pair)) {
+          this.validate(row);
+          this.db.run("DELETE FROM encrypted_revisions WHERE user_id=? AND library=?", pair);
+        }
+      }
+      source.verify();
+    }).immediate());
+  }
+
+  // The window caller rechecks the device and directory while this transaction
+  // holds the writer lock. A successful freeze removes every packet or none.
+  freeze(source: Recovery, user: string, library: string, replica: string, device: string) {
+    if (!this.db.inTransaction || !this.binary) throw Error("Not a window transaction");
+    const scope = Buffer.from(library, "hex");
+    const { checksum, charge } = this.digest([user, scope]);
+    source.verify();
+    source.log.validate({ user_id: user, library: scope, checksum, charge });
+    const saved = this.db.run(`UPDATE sync_window SET state='tablet', checksum=?, charge=?, replica=?, device=?
+      WHERE user_id=? AND library=? AND state='online'`, [checksum, charge, replica, device, user, scope]);
+    if (!saved.changes) throw Error("Changed notebook");
+    this.db.run("DELETE FROM encrypted_revisions WHERE user_id=? AND library=?", [user, scope]);
+    source.verify();
+  }
+
+  thaw(source: Recovery | undefined, user: string, library: string, device: string, replica: string, admit: Admission) {
+    if (!this.db.inTransaction) throw Error("Not a window transaction");
+    const scope = Buffer.from(library, "hex");
+    const row = this.db.query<Cold, Identifier[]>(`SELECT * FROM sync_window WHERE user_id=? AND library=?
+      AND state IN ('tablet','requested') AND charge IS NOT NULL`).get(user, scope);
+    if (row) {
+      const refusal = admit(row.charge, library);
+      if (refusal) throw refusal;
+      this.copy(source, row);
+    }
+    // Both restores and first uploads stay private to the returning tablet
+    // until it has also sent any local edits made while the book was away.
+    this.db.run(`UPDATE sync_window SET state='returning', device=?, replica=?, checksum=NULL, charge=NULL
+      WHERE user_id=? AND library=? AND state!='online'`, [device, replica, user, scope]);
+  }
+
+  sequence(user: string, scope: string) {
+    return this.db.query<{ n: number }, Identifier[]>(
+      "SELECT coalesce(max(seq),0) n FROM encrypted_revisions WHERE user_id=? AND library=?").get(user, this.key(scope))!.n;
   }
 
   private position(user: string, library: Identifier, id: string) {
@@ -235,11 +353,14 @@ export class EncryptedRevisions {
     return row && unpack(row);
   }
 
-  *export(user: string) {
+  *export(user: string, source?: Recovery) {
     for (const row of this.db.query<Stored<Identifier>, [string]>(
       "SELECT library, branch, parent, id, bytes FROM encrypted_revisions WHERE user_id=? ORDER BY library, seq",
     ).iterate(user)) {
       yield unpack(row);
+    }
+    for (const marker of this.markers(user)) {
+      for (const row of this.packets(source, marker)) yield unpack(row);
     }
   }
 
@@ -249,7 +370,8 @@ export class EncryptedRevisions {
     this.db.run("DELETE FROM temp.uploads WHERE expires <= ? OR user = ?", [Date.now(), user ?? null]);
   }
 
-  stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission) {
+  stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string) {
+    if (this.blocked(user, library, device)) return this.unavailable();
     this.expireUploads();
     const until = Date.now() + 15 * 60_000;
     this.db.run("UPDATE temp.uploads SET expires=? WHERE user=? AND scope=?", [until, user, library]);
@@ -258,7 +380,7 @@ export class EncryptedRevisions {
     if (this.position(user, this.key(library), id) ||
         this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND id=?").get(user, library, id))
       return { id };
-    const rejected = admit(bytes.length + REVISION_OVERHEAD);
+    const rejected = admit(bytes.length + REVISION_OVERHEAD, library);
     if (rejected) return rejected;
     // Bound both the bytes and the number of temporary records. SQLite
     // owns the staging files and drops them when the relay closes.
@@ -272,7 +394,7 @@ export class EncryptedRevisions {
     return { id };
   }
 
-  commit(user: string, input: unknown, admit: Admission, rotate = false) {
+  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
     const records: Stored[] = [];
@@ -300,6 +422,7 @@ export class EncryptedRevisions {
       records.push({ library, branch, parent, id, bytes });
     }
     return withFullDurability(this.db, () => this.db.transaction(() => {
+      if (records.some(row => this.blocked(user, row.library, device))) throw this.unavailable();
       const conflict = () => Response.json({ error: "Branch changed" }, { status: 409 });
       if (rotate) {
         let known = 0;
@@ -332,7 +455,7 @@ export class EncryptedRevisions {
           this.db.run("DELETE FROM temp.uploads WHERE user=? AND scope=? AND id=?", [...args]);
           record = { ...record, bytes: pending.bytes };
         }
-        const saved = this.insert(user, record, admit, rotate);
+        const saved = this.insert(user, record, admit, rotate, device);
         // Roll back the entire group, including any usage charges.
         if (!saved) throw conflict();
         if (saved instanceof Response) throw saved;
@@ -341,12 +464,13 @@ export class EncryptedRevisions {
     }).immediate(), "at-least-FULL");
   }
 
-  append(user: string, record: Stored, admit: Admission) {
+  append(user: string, record: Stored, admit: Admission, device?: string) {
     return withFullDurability(this.db, () =>
-      this.db.transaction(() => this.insert(user, record, admit)).immediate(), "at-least-FULL");
+      this.db.transaction(() => this.blocked(user, record.library, device) ? this.unavailable()
+        : this.insert(user, record, admit, false, device)).immediate(), "at-least-FULL");
   }
 
-  private insert(user: string, record: Stored, admit: Admission, rotate = false) {
+  private insert(user: string, record: Stored, admit: Admission, rotate = false, device?: string) {
     const { library, branch, parent, id, bytes } = record;
     const scope = this.key(library), writer = this.key(branch);
     const last = this.db.query<{ id: Identifier }, Identifier[]>(`
@@ -356,9 +480,12 @@ export class EncryptedRevisions {
     const prior = this.read(user, library, id);
     if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
 
-    const seq = this.db.query<{ next: number }, Identifier[]>(`
-      SELECT coalesce(max(seq),0)+1 AS next FROM encrypted_revisions WHERE user_id=? AND library=?
-    `).get(user, scope)!.next;
+    const seq = this.sequence(user, library) + 1;
+    // A tablet-only registration pins the complete first save. Large saves
+    // start with several parts, all of which precede the directory's anchor.
+    if (device && this.db.query(`SELECT 1 FROM sync_window WHERE user_id=? AND library=? AND prefix IS NOT NULL
+      AND ? <= json_array_length(prefix) AND (?!=? OR json_extract(prefix, '$[' || ? || ']')!=?)`)
+      .get(user, scope, seq, branch, library, seq - 1, id)) return null;
     const active = this.db.query<{ rotation: Uint8Array }, Identifier[]>(`
       SELECT rotation FROM encrypted_revisions WHERE user_id=? AND library=? AND rotation IS NOT NULL ORDER BY seq DESC LIMIT 1
     `).get(user, scope);
@@ -379,7 +506,7 @@ export class EncryptedRevisions {
       }
     }
 
-    const refusal = admit(bytes.length + REVISION_OVERHEAD);
+    const refusal = admit(bytes.length + REVISION_OVERHEAD, library);
     if (refusal) return refusal;
     this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes, rotation)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,

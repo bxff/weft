@@ -164,6 +164,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
   const store = new CloudStore(dbPath);
   store.guardDeletionLedgerStartup(process.env, prepared?.snapshot);
+  let syncWindow;
+  try {
+    store.mount(process.env.WEFT_SYNC_WINDOW_RESTORE);
+    syncWindow = store.syncWindow(!!secretKey && !password);
+  }
+  catch (error) { store.close(); throw error; }
   // Keep the selected mode stable for the lifetime of this listener.
   const selfHostSecret = password ? process.env.WEFT_JWT_SECRET || store.getOrCreateJwtSecret() : undefined;
   const credentials = { selfHostSecret, secretKey, jwtKey: opts.testClerkJwtKey };
@@ -288,7 +294,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       },
     );
   };
-  const quotaFor = (uid: string) => store.userQuotaOverride(uid) ?? defaultQuota;
+  const quotaFor = (uid: string) => syncWindow.limit(uid, store.userQuotaOverride(uid) ?? defaultQuota);
   /** Watermark check for a storage-growing write; null = allowed. Runs before
    *  the per-user quota so a capacity refusal reports reason:"capacity", never
    *  misread as the user's own quota. */
@@ -324,13 +330,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
     return null;
   };
-  const storageGuard = (uid: string, incoming: number, pending = incoming): Response | null => {
+  const storageGuard = (uid: string, scope: string, incoming: number, pending = incoming): Response | null => {
     const full = atCapacity(uid, pending, incoming);
-    if (full) return full;
+    if (full) {
+      syncWindow.full(uid);
+      return full;
+    }
     const limit = quotaFor(uid);
     if (!limit) return null;
     const usage = store.usageTotal(uid);
     if (usage + incoming <= limit) return null;
+    syncWindow.refused(uid, scope, pending);
     counters.quota507++;
     // A rejected group rolls back its earlier rows, including their usage.
     return json({ error: "storage quota exceeded", reason: "quota", class: "created",
@@ -554,6 +564,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
     if (path.startsWith("/api/encrypted/")) {
       const revisions = store.encrypted;
+      const device = auth.via === "device" ? store.deviceId(req.headers.get("x-device-token")!) : undefined;
       const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}))?$/.exec(path);
       const probe = path === "/api/encrypted/changes" && req.method === "POST";
       const commit = path === "/api/encrypted/commit" && req.method === "POST";
@@ -576,6 +587,11 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (store.isAccountFenced(user)) return accountClosed();
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
         const have = body.value;
+        if (match && req.method === "POST" && url.searchParams.has("window")) {
+          const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
+            (n, scope) => storageGuard(user, scope, n)));
+          return result instanceof Response ? failure(result) : json(result, 200, headers);
+        }
         if (commit || rotate) {
           if (rotate && (await authenticate(req, store, credentials))?.userId !== user)
             return json({ error: "unauthorized" }, 401);
@@ -584,7 +600,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           // still include all pages buffered by this transaction.
           let pending = 0;
           const result = respondToAdmission(() => revisions.commit(user, have,
-            n => storageGuard(user, n, pending += n), rotate));
+            (n, scope) => storageGuard(user, scope, n, pending += n), rotate, device));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {
@@ -594,9 +610,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               new Set(have.map(row => row[0])).size !== have.length) {
             return json({ error: "Invalid notebook list" }, 400, headers);
           }
-          return json(have.filter(([scope, tips]) => revisions.since(user, scope, tips, 0, "probe") === null)
+          return json(have.filter(([scope, tips]) => !revisions.blocked(user, scope, device) && revisions.since(user, scope, tips, 0, "probe") === null)
             .map(([scope]) => scope), 200, headers);
         }
+        if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
         if (!validTips(have)) {
           return json({ error: "Invalid revision list" }, 400, headers);
         }
@@ -615,6 +632,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               if (store.isAccountFenced(user) || expired()) return accountClosed();
             }
           }
+          if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
           return json({ verified: true }, 200, headers);
         }
         const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
@@ -622,6 +640,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);
       }
       if (req.method === "GET" && id) {
+        if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
         const row = revisions.read(user, library, id);
         return row ? new Response(Buffer.from(row.bytes), { headers: { ...headers, "content-type": "application/octet-stream" } })
           : json({ error: "not found" }, 404, headers);
@@ -645,8 +664,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         return json({ error: "unauthorized" }, 401);
       }
       const result = staging
-        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, n))
-        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, n));
+        ? revisions.stage(user, library, id, bytes, n => storageGuard(user, library, n), device)
+        : revisions.append(user, { library, branch, parent, id, bytes }, n => storageGuard(user, library, n), device);
       if (result instanceof Response) return failure(result);
       return result ? json(result, 200, headers) : json({ error: "Branch changed" }, 409, headers);
     }

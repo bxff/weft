@@ -1,0 +1,243 @@
+import type { Database } from "bun:sqlite";
+import type { Admission, EncryptedRevisions, Recovery } from "./encrypted-revisions";
+import { withFullDurability } from "./sqlite-durability";
+
+const DAY = 86_400_000;
+const WINDOW = 50 * DAY;
+const id = (value: unknown, length = 32): value is string =>
+  typeof value === "string" && value.length === length && /^[a-f0-9]+$/.test(value);
+const key = (scope: string) => Buffer.from(scope, "hex");
+const invalid = () => Response.json({ error: "Invalid sync window request" }, { status: 400 });
+const retry = () => Response.json({ error: "Sync the library again" }, { status: 409 });
+
+type Book = {
+  root: string; anchor: string; used: number; opened: number; returned: number;
+  replica: string | null; device: string | null; charge: number | null; state: "online" | "tablet" | "requested" | "returning";
+};
+type Proof = {
+  user: string; device: string; root: string; head: string; scope: string; replica: string;
+  rootSeq: number; opened: number; used: number; state: Book["state"]; seq: number; expires: number;
+};
+
+// A pressure request is a hint to look for colder books. It never authorizes
+// removal by itself. Both it and unfinished proofs expire on restart.
+export class SyncWindow {
+  private readonly free: Set<string>;
+  private readonly cap: number;
+  private readonly proofs = new Map<string, Proof>();
+  private readonly capacity = new Map<string, number>();
+  private readonly pressure = new Map<string, { scope: string; growth: number; time: number; seq: number }>();
+
+  constructor(private db: Database, private log: EncryptedRevisions, private source: Recovery | undefined,
+              env: NodeJS.ProcessEnv, hosted: boolean) {
+    this.free = new Set(env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.split(",").map(s => s.trim()).filter(Boolean));
+    if (this.free.has("*")) throw Error("Name each Free account explicitly");
+    if (!hosted || env.WEFT_BILLING_PREVIEW === "1" || env.WEFT_CREEM_ENABLED === "1") this.free.clear();
+    if (this.free.size && !source) throw Error("Set WEFT_SYNC_WINDOW_RESTORE before enrolling a Free account");
+    this.cap = Number(env.WEFT_FREE_SYNC_CAP_BYTES ?? 1024 ** 3);
+    if (this.free.size && (!Number.isSafeInteger(this.cap) || this.cap <= 0)) throw Error("Invalid Free storage limit");
+  }
+
+  limit(user: string, quota: number) {
+    return this.free.has(user) ? Math.min(quota || this.cap, this.cap) : quota;
+  }
+
+  full(user: string) {
+    this.pressure.delete(user);
+    if (this.free.has(user)) this.capacity.set(user, Date.now() + 60_000);
+  }
+
+  refused(user: string, scope: string, growth: number) {
+    this.capacity.delete(user);
+    if (this.free.has(user)) this.pressure.set(user, { scope, growth, time: Date.now(), seq: this.log.sequence(user, scope) });
+  }
+
+  private waiting(user: string, limit: number) {
+    const need = this.pressure.get(user);
+    if (!need || Date.now() - need.time >= 60_000 || this.log.sequence(user, need.scope) > need.seq) return;
+    const usage = this.db.query<{ bytes: number }, [string]>(
+      "SELECT bytes FROM user_usage WHERE user_id=? AND class='created'").get(user)?.bytes ?? 0;
+    if (usage + need.growth <= limit) return;
+    const target = this.book(user, need.scope);
+    return { ...need, priority: target?.state === "online" ? target.used : need.time };
+  }
+
+  private book(user: string, scope: string) {
+    return this.db.query<Book, [string, Uint8Array]>("SELECT * FROM sync_window WHERE user_id=? AND library=?")
+      .get(user, key(scope));
+  }
+
+  private head(user: string, scope: string) {
+    return this.db.query<{ id: string }, [string, Uint8Array]>(`SELECT lower(hex(id)) id FROM encrypted_revisions
+      WHERE user_id=? AND library=? AND branch=library ORDER BY seq DESC LIMIT 1`).get(user, key(scope))?.id;
+  }
+
+  private anchored(user: string, scope: string, anchor: string) {
+    return this.db.query(`SELECT 1 FROM encrypted_revisions
+      WHERE user_id=? AND library=? AND branch=library AND id=?`).get(user, key(scope), key(anchor));
+  }
+
+  private member(user: string, root: string, scope: string, anchor: string, opened: number,
+                 replica: string | null, action: string, parts: string[] = []) {
+    const prior = this.book(user, scope);
+    // Library.add can register a notebook at a later pin in a second
+    // directory. Only its original registration can authorize rotation.
+    if (prior) return prior;
+    if (!this.free.has(user) || this.staged(user, scope)) return;
+    const exists = this.anchored(user, scope, anchor);
+    if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || this.head(user, scope))) return;
+    // A library is never eligible as a child, including through another registration.
+    if (scope === root || this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND root=?").get(user, scope))
+      throw invalid();
+    if (this.db.query("SELECT 1 FROM sync_window WHERE user_id=? LIMIT 1 OFFSET 8192").get(user)) throw invalid();
+    this.db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,replica,prefix)
+      VALUES (?,?,?,?,?,?,?,?,?)`, [user, key(scope), root, anchor, action === "open" ? Date.now() : opened || Date.now(), opened,
+      exists ? "online" : "tablet", exists ? null : replica, exists ? null : JSON.stringify([...parts, anchor])]);
+    return this.book(user, scope)!;
+  }
+
+  private staged(user: string, scope: string) {
+    return this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND expires>?").get(user, scope, Date.now());
+  }
+
+  private eligible(scope: string, book: Book, limit: number, need: ReturnType<SyncWindow["waiting"]>) {
+    if (scope === need?.scope || Date.now() - book.returned < 5 * 60_000) return false;
+    return Date.now() - book.used >= WINDOW || !!need && need.growth <= limit && book.used < need.priority;
+  }
+
+  // Challenge every ciphertext in a stable order. The tablet's local insert
+  // order may differ from both the relay and a second offline writer.
+  private confirm(user: string, device: string, root: string, head: string, nonce: string, proof: string, limit: number) {
+    const grant = this.proofs.get(nonce);
+    if (!grant || grant.user !== user || grant.device !== device || grant.root !== root || grant.head !== head)
+      throw retry();
+    this.proofs.delete(nonce);
+    const { scope, used, replica, state, seq, expires } = grant;
+    const book = this.book(user, scope);
+    if (expires <= Date.now() || book?.used !== used || book.state !== state || this.log.sequence(user, scope) !== seq ||
+        (state === "returning" ? book.device !== device : !this.free.has(user) || !this.eligible(scope, book, limit, this.waiting(user, limit))) ||
+        this.log.sequence(user, root) !== grant.rootSeq ||
+        this.staged(user, root) || this.staged(user, scope)) throw retry();
+    const hash = new Bun.CryptoHasher("sha256").update(nonce);
+    for (const row of this.db.query<{ id: Uint8Array; bytes: Uint8Array }, [string, Uint8Array]>(
+      "SELECT id, bytes FROM encrypted_revisions WHERE user_id=? AND library=? ORDER BY id"
+    ).iterate(user, key(scope))) hash.update(row.id).update(row.bytes);
+    if (hash.digest("hex") !== proof || !this.anchored(user, scope, book.anchor)) throw retry();
+    if (state === "returning") {
+      // A request allows time to open the returned item. Only a completed
+      // editable open can renew its 50 days, even after a successful return.
+      const now = Date.now();
+      this.db.run(`UPDATE sync_window SET state='online', returned=?, used=?, opened=?, replica=NULL, device=NULL, prefix=NULL
+        WHERE user_id=? AND library=?`, [now, grant.opened > book.opened ? now : used, grant.opened, user, key(scope)]);
+    } else {
+      try {
+        this.log.freeze(this.source!, user, scope, replica, device);
+      } catch {
+        // A backup can legitimately lag the tablet. Keep the live copy.
+        throw Response.json({ error: "Recovery copy not current", reason: "backup" }, { status: 409 });
+      }
+    }
+    if (expires <= Date.now()) throw retry();
+  }
+
+  handle(user: string, device: string | undefined, root: string, input: unknown, limit: number, admit: Admission) {
+    if (!input || typeof input !== "object") throw invalid();
+    const { head, open, request, items, confirm, scopes } = input as Record<string, unknown>;
+    if (!id(head, 64) || [open, request, items, confirm].filter(x => x !== undefined).length > 1) throw invalid();
+    if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 8192 || scopes.some(scope => !id(scope)))) throw invalid();
+    const free = this.free.has(user);
+    if (!free && !this.db.query("SELECT 1 FROM sync_window WHERE user_id=?").get(user)) return {};
+    for (const [nonce, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(nonce);
+    return withFullDurability(this.db, () => this.db.transaction(() => {
+      if (this.head(user, root) !== head || this.book(user, root) || this.db.query(
+        "SELECT 1 FROM encrypted_revisions WHERE user_id=? AND library=? AND branch!=library LIMIT 1"
+      ).get(user, key(root))) throw retry();
+      const checks: [string, string][] = [];
+      const visible = new Set([...(scopes ?? []), request]);
+      if (confirm !== undefined) {
+        if (!device || !Array.isArray(confirm) || confirm.length !== 2 || !id(confirm[0]) || !id(confirm[1], 64)) throw invalid();
+        this.confirm(user, device, root, head, confirm[0], confirm[1], limit);
+      } else if (open !== undefined) {
+        if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
+        const [scope, anchor, tip] = open;
+        if (this.head(user, scope) !== tip || this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
+          throw retry();
+        this.db.run("UPDATE sync_window SET used=max(used+1,?) WHERE user_id=? AND library=?", [Date.now(), user, key(scope)]);
+      } else if (request !== undefined) {
+        if (!id(request) || !this.book(user, request)) throw invalid();
+        this.db.run(`UPDATE sync_window SET state='requested' WHERE user_id=? AND library=? AND state='tablet'`,
+          [user, key(request)]);
+      } else if (items !== undefined) {
+        if (!device || !Array.isArray(items) || items.length > 512) throw invalid();
+        const rootSeq = this.log.sequence(user, root);
+        const candidates: { scope: string; replica: string; book: Book; opened: number }[] = [];
+        const seen = new Set<string>();
+        for (const row of items) {
+          if (!Array.isArray(row) || row.length < 5 || row.length > 6) throw invalid();
+          const [scope, anchor, replica, opened, action, parts = []] = row;
+          if (!Array.isArray(parts) || parts.length > 256 || parts.some(p => !id(p, 64)) ||
+              parts.length && (action !== "defer" || new Set([...parts, anchor]).size !== parts.length + 1)) throw invalid();
+          if (!id(scope) || !id(anchor, 64) || !id(replica) || !Number.isSafeInteger(opened) || opened < 0 ||
+              !["seen", "defer", "open", "resume"].includes(action) || seen.has(scope)) throw invalid();
+          seen.add(scope);
+          visible.add(scope);
+          const time = opened <= Date.now() + DAY ? opened : 0;
+          const book = this.member(user, root, scope, anchor, time, replica, action, parts);
+          if (!book) continue;
+          const renewed = action === "open" && time > book.opened;
+          if (renewed && book.state === "online" && this.anchored(user, scope, anchor)) {
+            this.db.run("UPDATE sync_window SET used=max(used+1,?), opened=? WHERE user_id=? AND library=?",
+              [Date.now(), time, user, key(scope)]);
+            continue;
+          }
+          if (book.root !== root || book.anchor !== anchor) continue;
+          if (book.state !== "online") {
+            const retired = book.device && !this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? AND id=?")
+              .get(user, book.device);
+            if (book.replica !== replica && !(retired && (book.charge || this.anchored(user, scope, anchor)))) continue;
+            if (book.state === "requested" || book.state === "tablet" && (renewed || action === "resume" || !free) ||
+                book.state === "returning" && retired) {
+              try {
+                this.log.thaw(this.source, user, scope, device, replica, admit);
+              } catch (error) {
+                // A full account needs the other, colder books in this very batch.
+                if (!(error instanceof Response && error.status === 507)) throw error;
+              }
+              continue;
+            }
+            if (book.state !== "returning" || book.device !== device) continue;
+          }
+          candidates.push({ scope, replica, book, opened: renewed ? time : book.opened });
+        }
+        const pending = new Map([...this.proofs].filter(([, p]) => p.device === device && p.root === root &&
+          p.rootSeq === rootSeq).map(([nonce, p]) => [p.scope, { nonce, p }]));
+        // Give every eligible item a turn even when a few tablets cannot prove a match.
+        const need = this.waiting(user, limit);
+        for (const { scope, replica, book, opened } of candidates.sort((a, b) =>
+          Number(pending.has(a.scope)) - Number(pending.has(b.scope)) || a.book.used - b.book.used)) {
+          if (book.state === "online" && (!free || !this.eligible(scope, book, limit, need))) continue;
+          const seq = this.log.sequence(user, scope);
+          if (!seq || this.staged(user, scope) || book.state === "online" && this.source?.log.sequence(user, scope) !== seq)
+            continue;
+          const existing = pending.get(scope);
+          if (existing && existing.p.seq === seq && existing.p.used === book.used && existing.p.opened === opened &&
+              existing.p.state === book.state && existing.p.replica === replica) {
+            checks.push([scope, existing.nonce]);
+          } else {
+            if (existing) this.proofs.delete(existing.nonce);
+            const nonce = crypto.randomUUID().replaceAll("-", "");
+            this.proofs.set(nonce, { user, device, root, rootSeq, head, scope, replica, opened, used: book.used,
+              state: book.state, seq, expires: Date.now() + 30_000 });
+            checks.push([scope, nonce]);
+          }
+          if (checks.length === 8) break;
+        }
+      }
+      const status = this.db.query<{ scope: string; state: string; root: string; device: string | null }, [string]>(
+        "SELECT lower(hex(library)) scope,root,state,device FROM sync_window WHERE user_id=? AND state!='online'"
+      ).all(user).filter(row => row.root === root || visible.has(row.scope))
+        .map(row => [row.scope, row.state === "returning" && row.device === device ? "upload" : row.state]);
+      return { free, limit, status, checks, paused: !!this.waiting(user, limit), capacity: (this.capacity.get(user) ?? 0) > Date.now() };
+    }).immediate());
+  }
+}

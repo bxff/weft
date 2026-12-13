@@ -4,8 +4,10 @@ import { cpSync, mkdtempSync, existsSync, mkdirSync, readdirSync, rmSync } from 
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
+import { SyncWindow } from '../src/sync-window'
+import { RESTORE_LEDGER_KEY } from '../src/offline-restore-ledger'
 import { CloudStore } from '../src/store'
-import { seedRevision } from './revision-fixture'
+import { revision, seedRevision } from './revision-fixture'
 import { HOSTED_STORAGE_RESERVE } from '../src/storage-headroom'
 
 function restoreBackup(archive: string, dir: string): CloudStore {
@@ -59,6 +61,66 @@ test('a reused backup mount never rotates out v1 or unrelated archives', () => {
         expect(readdirSync(dest).sort()).toEqual([basename(old), basename(b)])
         expect(existsSync(a)).toBe(false)
         expect(entries()).toEqual(before)
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Free rotation waits for current proof and restores the original history behind the tablet', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-archive-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'backups')
+    try {
+        store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
+        const directory = 'ab'.repeat(16)
+        const device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        const row = revision(9), head = row.id
+        store.encrypted.append('u', { ...row, library: directory, branch: directory }, () => null)
+        const base = store.usageTotal('u')
+        const first = seedRevision(store, 'u', 1), last = seedRevision(store, 'u', 2, first.id)
+        const scope = first.library, count = store.usageTotal('u')
+        const old = store.backup(dest), copy = join(old, 'independent.db')
+        cpSync(join(old, 'weft.db'), copy)
+        const connect = (live: CloudStore) => {
+            live.mount(copy)
+            const window = new SyncWindow(live['db'], live.encrypted, live.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+            return (body: object, limit = count) => window.handle('u', device, directory, { head, ...body },
+                limit, n => live.usageTotal('u') + n > limit ? new Response(null, { status: 507 }) : null)
+        }
+        const items = [[scope, first.id, 'aa'.repeat(16), Date.now() - 51 * 86_400_000, 'seen']]
+        const prove = (send: ReturnType<typeof connect>) => {
+            const nonce = send({ items }).checks![0]![1]
+            const hash = new Bun.CryptoHasher('sha256').update(nonce)
+            for (const packet of [first, last].sort((a, b) => a.id.localeCompare(b.id)))
+                hash.update(Buffer.from(packet.id, 'hex')).update(packet.bytes)
+            return () => send({ confirm: [nonce, hash.digest('hex')] })
+        }
+        const send = connect(store)
+        const stale = prove(send)
+        store.encrypted.stage('u', scope, row.id, row.bytes, () => null)
+        expect(stale).toThrow()
+        expect(store.usageTotal('u')).toBe(count)
+        store.encrypted.expireUploads('u')
+        prove(send)()
+        expect(store.usageTotal('u')).toBe(base)
+        expect(store.encrypted.read('u', scope, last.id)).toBeNull()
+        expect([...store.encrypted.export('u', store.recovery)].filter(r => r.library === scope)).toEqual([first, last])
+        const saved = store.backup(dest)
+        store.pruneBackups(dest, 1, saved)
+        const restored = restoreBackup(saved, join(root, 'restored'))
+        try {
+            expect(() => restored.mount()).toThrow('Missing recovery')
+            const resume = connect(restored)
+            resume({ request: scope })
+            resume({ items }, count - 1)
+            expect(restored.usageTotal('u')).toBe(base)
+            resume({ items })
+            expect(restored.encrypted.blocked('u', scope)).toBe(true)
+            expect(restored.encrypted.blocked('u', scope, device)).toBe(false)
+            prove(resume)()
+            expect(restored.encrypted.blocked('u', scope)).toBe(false)
+            expect(restored.encrypted.read('u', scope, last.id)).toEqual(last)
+        } finally { restored.close() }
+        fs.renameSync(copy, copy + '.old')
+        expect(() => store.backup(dest)).toThrow('Recovery mount changed')
     } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 

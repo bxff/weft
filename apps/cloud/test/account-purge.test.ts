@@ -16,6 +16,8 @@ test("purge is atomic, survives reopen and fences only the exact owner", () => {
   try {
     for (const user of [target, peer]) {
       seedRevision(store, user, 1);
+      store["db"].run("INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state) VALUES (?,?,?, ?,0,0,'tablet')",
+        [user, Buffer.alloc(16, 1), "23".repeat(16), "22".repeat(32)]);
       store.mintApiKey(user, "script");
       store.mintDeviceToken(user, "device");
       store.setUserQuota(user, 2048);

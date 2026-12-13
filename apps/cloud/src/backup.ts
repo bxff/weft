@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { EncryptedRevisions } from "./encrypted-revisions";
+import { EncryptedRevisions, type Recovery } from "./encrypted-revisions";
 import { requireStorageHeadroom } from "./storage-headroom";
 
 function syncPath(path: string): void {
@@ -22,7 +22,7 @@ function syncPath(path: string): void {
 }
 
 /** Write a compact SQLite snapshot, checking every packet before publication. */
-export function publishBackup(db: Database, destDir: string, reserve = 0): string {
+export function publishBackup(db: Database, destDir: string, reserve = 0, source?: Recovery): string {
   destDir = resolve(destDir);
   const created = mkdirSync(destDir, { recursive: true });
   if (reserve) {
@@ -34,9 +34,15 @@ export function publishBackup(db: Database, destDir: string, reserve = 0): strin
   try {
     const dbPath = join(staging, "weft.db");
     db.run("VACUUM INTO ?", [dbPath]);
-    const capture = new Database(dbPath, { readonly: true });
+    const capture = new Database(dbPath, { readwrite: true, create: false });
     const files = join(staging, "files");
     try {
+      const history = EncryptedRevisions.open(capture, true);
+      capture.run("PRAGMA journal_mode=DELETE");
+      for (const row of history.markers()) {
+        requireStorageHeadroom(staging, reserve, row.charge);
+        capture.transaction(() => history.copy(source, row)).immediate();
+      }
       const { checksum } = EncryptedRevisions.backupDigest(capture);
       const path = join(staging, "encrypted.sha256");
       requireStorageHeadroom(staging, reserve, checksum.length);

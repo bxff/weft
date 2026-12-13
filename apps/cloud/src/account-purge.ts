@@ -26,6 +26,15 @@ export function initAccountPurge(db: Database): void {
       completed_at INTEGER
     ) WITHOUT ROWID`);
     db.run("CREATE INDEX IF NOT EXISTS account_manual_deletions_due ON account_manual_deletions(provider_tag, due_at) WHERE completed_at IS NULL");
+    db.run(`CREATE TABLE IF NOT EXISTS sync_window (
+      user_id TEXT NOT NULL, library BLOB NOT NULL CHECK(typeof(library)='blob' AND length(library)=16),
+      root TEXT NOT NULL, anchor TEXT NOT NULL, used INTEGER NOT NULL, opened INTEGER NOT NULL, returned INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL CHECK(state IN ('online','tablet','requested','returning')),
+      replica TEXT, device TEXT, checksum TEXT, charge INTEGER, prefix TEXT,
+      CHECK((charge IS NULL AND checksum IS NULL) OR
+        (charge>0 AND checksum IS NOT NULL AND state IN ('tablet','requested'))),
+      PRIMARY KEY(user_id, library)
+    ) WITHOUT ROWID`);
     // Authoritative admission even for body reads that started before the
     // fence was written. Device tokens/configuration alone cannot recreate it.
     for (const table of accountTables) {
