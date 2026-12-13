@@ -68,7 +68,7 @@ impl Directory {
             if !current() {
                 return Err(invalid());
             }
-            captured |= self.archive(doc, true, files, |files| {
+            captured |= self.archive(doc, store, false, files, |files| {
                 if !current()
                     || trash_files(store, doc, native, hidden)?
                         .as_ref()
@@ -639,6 +639,46 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     fs::write(&file, original)?;
     fs::write(live.path().join(format!("{doc}.content")), b"page")?;
     assert!(pass(true, true).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let page = "10000000-1111-2222-3333-444444444444";
+    let reg = Registry::default();
+    fs::write(
+        live.path().join(format!("{doc}.metadata")),
+        br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+    )?;
+    fs::write(
+        live.path().join(format!("{doc}.content")),
+        format!(r#"{{"fileType":"notebook","pages":["{page}","{doc}"]}}"#),
+    )?;
+    fs::create_dir(live.path().join(doc))?;
+    let ink = live.path().join(doc).join(format!("{page}.rm"));
+    for bytes in [b"initial", b"revised", b"revised"] {
+        fs::write(&ink, bytes)?;
+        let mut added = vec![];
+        assert!(
+            !dir.mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+                .await?
+        );
+        assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    }
+    let (_, log) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert_eq!(log.ids().len(), 2);
+    for bytes in [b"initial", b"revised"] {
+        assert!(log
+            .ids()
+            .any(|id| log.matches_entry(id, &format!("{page}/ink"), bytes)));
+    }
+    assert!(!live.path().join(doc).join(format!("{doc}.rm")).exists());
     Ok(())
 }
 

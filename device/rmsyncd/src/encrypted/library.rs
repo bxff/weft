@@ -136,6 +136,7 @@ pub(super) struct Directory {
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
     trash: [BTreeMap<String, Files>; 2],
+    incomplete: [BTreeMap<String, Files>; 2],
     hidden: BTreeSet<String>,
     #[cfg(target_os = "linux")]
     pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
@@ -202,6 +203,7 @@ impl Key {
             covers: cover::Scan::default(),
             dirty: false,
             trash: Default::default(),
+            incomplete: Default::default(),
             hidden: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             paired: None,
@@ -443,12 +445,24 @@ impl Directory {
     fn archive(
         &mut self,
         doc: &str,
-        stock: bool,
+        store: &crate::store::Store,
+        incomplete: bool,
         files: Files,
         verify: impl Fn(&Files) -> io::Result<()>,
     ) -> io::Result<bool> {
-        let kind = if stock { "trash" } else { "editor-trash" };
-        let changed = self.trash[stock as usize].get(doc) != Some(&files);
+        let stock = store.stock_owns_index;
+        let kind = match (stock, incomplete) {
+            (true, true) => "stock-partial",
+            (false, true) => "editor-partial",
+            (true, false) => "trash",
+            (false, false) => "editor-trash",
+        };
+        let saved = if incomplete {
+            &self.incomplete
+        } else {
+            &self.trash
+        };
+        let changed = saved[stock as usize].get(doc) != Some(&files);
         let editor = relay::Relay::book_writer(&self.relay.writer, &self.library, false);
         let writer = if stock { &self.relay.writer } else { &editor };
         let Some((branch, mut log)) = self.local_history(kind, writer, doc, changed)? else {
@@ -461,7 +475,12 @@ impl Directory {
             changes.chain(changed_files(&files, &Files::new())),
             || verify(&files),
         )?;
-        self.trash[stock as usize].insert(doc.to_owned(), files);
+        let saved = if incomplete {
+            &mut self.incomplete
+        } else {
+            &mut self.trash
+        };
+        saved[stock as usize].insert(doc.to_owned(), files);
         Ok(true)
     }
 
@@ -491,7 +510,7 @@ impl Directory {
             add(&mut files, "metadata".into(), path.clone())?;
             Ok(files)
         };
-        self.archive(doc, false, scan()?, |files| {
+        self.archive(doc, store, false, scan()?, |files| {
             if scan()? != *files || !store.hidden(doc)? {
                 return Err(invalid());
             }

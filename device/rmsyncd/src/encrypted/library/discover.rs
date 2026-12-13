@@ -344,6 +344,40 @@ impl Directory {
         Ok(())
     }
 
+    // A native download can stop after the catalogue arrives. Preserve
+    // exactly what exists before the stock worker runs again. Never list a
+    // partial book, create empty pages or use this copy as a merge base.
+    fn keep_partial(&mut self, doc: &str, store: &Store) -> io::Result<()> {
+        let root = &store.xochitl_dir;
+        let files = inventory(root, doc)?;
+        let json = |key: &str| -> io::Result<serde_json::Value> {
+            let (path, stamp) = &files[key];
+            Ok(serde_json::from_slice(&read_stamped(path, stamp)?)?)
+        };
+        let meta = json("metadata")?;
+        let content = json("content")?;
+        if meta["type"] != "DocumentType"
+            || !parent(&meta).is_some_and(|p| store.can_apply_parent(doc, p))
+            || content["fileType"] != "notebook"
+            || files.contains_key("pdf")
+            || files.contains_key("epub")
+            || !weft_revisions::catalogue::document_order(&content).is_some_and(|pages| {
+                pages
+                    .iter()
+                    .any(|id| !files.contains_key(&format!("{id}/ink")))
+            })
+        {
+            return Err(invalid());
+        }
+        self.archive(doc, store, true, files, |saved| {
+            if &inventory(root, doc)? != saved {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn discover(&mut self, doc: String, store: &Store) -> io::Result<Option<Entry>> {
         let path = store.xochitl_dir.join(format!("{doc}.metadata"));
         let bytes = read(&path)?;
@@ -434,6 +468,8 @@ impl Directory {
                 .iter()
                 .map(|entry| entry.document.to_ascii_lowercase()),
         );
+        let side = usize::from(stock.is_some());
+        let mut partial = BTreeSet::new();
         for doc in documents(&state.store.xochitl_dir)? {
             let doc = doc?;
             if !seen.insert(doc.to_ascii_lowercase()) || stock.is_some_and(|f| !f(&doc)) {
@@ -441,16 +477,24 @@ impl Directory {
             }
             // Xochitl can publish metadata before a book's backing files.
             // A partial entry is retried on the next pass.
-            match self.discover(doc, &state.store) {
+            match self.discover(doc.clone(), &state.store) {
                 Ok(Some(folder)) => additions.push(folder),
                 Err(e) => {
                     skipped += 1;
                     oversized += usize::from(e.kind() == io::ErrorKind::FileTooLarge);
-                    eprintln!("Encrypted discovery pending: {e}");
+                    if self.keep_partial(&doc, &state.store).is_ok() {
+                        partial.insert(doc.clone());
+                        if stock.is_some_and(|active| active(&doc)) {
+                            captured.push(doc);
+                        }
+                    } else {
+                        eprintln!("Encrypted discovery pending: {e}");
+                    }
                 }
                 _ => (),
             }
         }
+        self.incomplete[side].retain(|doc, _| partial.contains(doc));
         if self.dirty {
             self.persist_enrollment()?;
         }
@@ -540,7 +584,6 @@ impl Directory {
         }
         {
             let mut progress = self.offline.0.lock().unwrap();
-            let side = usize::from(stock.is_some());
             progress.scanned = true;
             progress.skipped[side] = skipped;
             progress.oversized[side] = oversized;
