@@ -330,6 +330,7 @@ impl Feed {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
                 409 => io::ErrorKind::AlreadyExists,
+                429 => io::ErrorKind::WouldBlock,
                 500 | 502..=504 => io::ErrorKind::ConnectionAborted,
                 _ => io::ErrorKind::Other,
             };

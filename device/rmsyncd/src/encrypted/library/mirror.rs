@@ -45,27 +45,16 @@ impl Directory {
         let root = &store.xochitl_dir;
         let mut inactive = BTreeSet::new();
         let mut captured = false;
-        for (doc, native) in local.iter_mut() {
+        let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
             if !native.metadata {
-                if !restore::absent(&self.path.join(format!("trash-{doc}")))? {
-                    if native.payload {
-                        native.blocked = true;
-                    } else {
-                        inactive.insert(doc.clone());
-                    }
+                let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
+                if tagged && native.payload {
+                    return Err(invalid());
                 }
-                continue;
+                return Ok(tagged);
             }
-            if native.blocked {
-                continue;
-            }
-            let files = match trash_files(store, doc, native) {
-                Ok(None) => continue,
-                Err(_) => {
-                    native.blocked = true;
-                    continue;
-                }
-                Ok(Some(files)) => files,
+            let Some(files) = trash_files(store, doc, native)? else {
+                return Ok(false);
             };
             if !current() {
                 return Err(invalid());
@@ -88,17 +77,36 @@ impl Directory {
                         Ok(())
                     },
                 )?;
-                self.trash.insert(doc.clone(), files);
+                self.trash.insert(doc.to_owned(), files);
                 captured = true;
             }
-            inactive.insert(doc.clone());
+            Ok(true)
+        };
+        for (doc, native) in local.iter_mut() {
+            if native.blocked {
+                continue;
+            }
+            match archive(doc, native) {
+                Ok(true) => {
+                    inactive.insert(doc.clone());
+                }
+                Ok(false) => (),
+                Err(e) => {
+                    // Leave the failed document in the uncaptured set. Do
+                    // not restore over it or stop other books being saved.
+                    native.blocked = true;
+                    eprintln!("Encrypted stock inspection pending: {e}");
+                }
+            }
         }
         // Check for new sidecars once per batch while the stock worker is stopped.
         if captured {
             let latest = documents(root)?;
-            if inactive.iter().any(|d| latest.get(d) != local.get(d)) {
-                return Err(invalid());
-            }
+            inactive.retain(|doc| {
+                let native = local.get_mut(doc).unwrap();
+                native.blocked = latest.get(doc) != Some(native);
+                !native.blocked
+            });
         }
         self.trash.retain(|doc, _| inactive.contains(doc));
         for doc in &inactive {
@@ -142,9 +150,18 @@ impl Directory {
             if meta["deleted"] == true
                 || !visible.contains(parent) && !files.is_some_and(|f| f.metadata)
                 || inactive.contains(doc)
-                || files.is_none() && !restore::absent(&self.path.join(format!("trash-{doc}")))?
             {
                 continue;
+            }
+            if files.is_none() {
+                match restore::absent(&self.path.join(format!("trash-{doc}"))) {
+                    Ok(true) => (),
+                    Ok(false) => continue,
+                    Err(e) => {
+                        result = Err(e);
+                        continue;
+                    }
+                }
             }
             if files.is_some_and(|f| {
                 f.blocked || !f.siblings.is_empty() && (entry.book.is_none() || !f.metadata)
@@ -443,6 +460,8 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     }];
     let reg = Registry::default();
     let file = live.path().join(format!("{doc}.metadata"));
+    let trash = "00000000-1111-2222-3333-444444444445";
+    let broken = directory.path.join(format!("trash-{trash}"));
     let mut pass = async |signed_in: bool, baseline: bool| {
         directory
             .mirror(
@@ -460,8 +479,19 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     fs::create_dir(live.path().join(format!("{doc}.thumbnails")))?;
     assert!(pass(true, false).await.is_err());
     assert!(!file.exists());
-    assert!(pass(true, true).await?);
-    assert_eq!(fs::read(&file)?, entries[0].metadata.as_bytes());
+    // A damaged trash journal holds the stock worker across passes,
+    // but does not prevent the unrelated folder being installed.
+    fs::write(
+        live.path().join(format!("{trash}.metadata")),
+        br#"{"type":"CollectionType","parent":"trash","visibleName":"Other"}"#,
+    )?;
+    fs::write(&broken, b"bad journal")?;
+    for _ in 0..2 {
+        assert!(pass(true, true).await.is_err());
+        assert_eq!(fs::read(&file)?, entries[0].metadata.as_bytes());
+        assert_eq!(fs::read(&broken)?, b"bad journal");
+    }
+    fs::remove_file(&broken)?;
     assert!(!pass(true, true).await?);
     let original = fs::read(&file)?;
     fs::write(

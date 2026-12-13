@@ -370,10 +370,19 @@ pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Resu
         Profile::Books { encrypted, sync } => (encrypted, sync),
     };
     check_books(&encrypted, sync.as_ref())?;
-    let books = encrypted
-        .into_iter()
-        .map(|book| book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None))
-        .collect::<io::Result<_>>()?;
+    let mut books = Vec::new();
+    for (index, book) in encrypted.into_iter().enumerate() {
+        match book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None) {
+            Ok(book) => books.push(book),
+            Err(e) => eprintln!(
+                "Encrypted notebook {} unavailable at startup: {e}",
+                index + 1
+            ),
+        }
+    }
+    if books.is_empty() {
+        return Err(io::Error::other("No encrypted notebook could be opened"));
+    }
     Ok(EnrollmentSet {
         #[cfg(target_os = "linux")]
         peer: None,
@@ -1001,17 +1010,69 @@ mod tests {
     use super::*;
     use crate::{server::AppState, store::Store};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stopped_copy_resumes_its_receipt_before_capturing_stock() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
-        let history = tempfile::tempdir()?;
-        let state = AppState {
-            store: Store::new(root.path().into()).with_stock_index(),
+    fn test_state(store: Store) -> AppState {
+        AppState {
+            store,
             dbus: None,
             events: tokio::sync::broadcast::channel(1).0,
             firmware: String::new(),
             model: String::new(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_records_despite_a_broken_neighbor() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let profile = tempfile::NamedTempFile::new_in(home.path())?;
+        let book = |id| Enrollment {
+            document: format!("00000000-1111-2222-3333-44444444444{id}"),
+            library: format!("{id:032x}"),
+            key: "ab".repeat(32),
+            from: None,
         };
+        let enroll = |encrypted| {
+            open(
+                profile.path(),
+                root.path(),
+                profile.as_file(),
+                Profile::Books {
+                    encrypted,
+                    sync: None,
+                },
+            )
+        };
+        let bad = home.path().join(format!("history-{}", book(1).library));
+        fs::write(&bad, b"unavailable")?;
+        assert!(enroll(vec![book(1)]).is_err());
+        let enrolled = enroll(vec![book(1), book(2)])?;
+        assert_eq!(enrolled.books.len(), 1);
+        let log = enrolled.books[0].journal.clone();
+        let doc = &book(2).document;
+        fs::write(root.path().join(format!("{doc}.metadata")), b"{}")?;
+        fs::write(root.path().join(format!("{doc}.content")), b"{}")?;
+        spawn(
+            enrolled,
+            &test_state(Store::new(root.path().canonicalize()?)),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while log.lock().unwrap().ids().len() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let log = log.lock().unwrap();
+        let tip = log.history().head(&book(2).library).unwrap();
+        assert_eq!(log.read(&tip, "document")?.unwrap(), doc.as_bytes());
+        assert_eq!(fs::read(&bad)?, b"unavailable");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_copy_resumes_its_receipt_before_capturing_stock() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let history = tempfile::tempdir()?;
+        let state = test_state(Store::new(root.path().into()).with_stock_index());
         let doc = "00000000-1111-2222-3333-444444444444";
         let page = "11111111-0000-1111-0000-111111111111";
         let key = format!("{page}/ink");

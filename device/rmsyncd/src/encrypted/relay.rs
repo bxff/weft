@@ -60,7 +60,17 @@ pub(super) async fn poll(connection: Arc<Connection>, registry: Registry) {
                         clients[&id].wake.notify_one();
                     }
                 }
-                Err(e) => eprintln!("Encrypted change check pending: {e}"),
+                Err(e) => {
+                    use io::ErrorKind::{ConnectionAborted, PermissionDenied, WouldBlock};
+                    eprintln!("Encrypted change check pending: {e}");
+                    // Fall back to individual pulls on a bad batch, without
+                    // waking every idle writer when the relay is offline.
+                    if !matches!(e.kind(), ConnectionAborted | PermissionDenied | WouldBlock) {
+                        for signal in clients.values() {
+                            signal.wake.notify_one();
+                        }
+                    }
+                }
             }
         }
         tokio::time::sleep(Duration::from_secs(10)).await;

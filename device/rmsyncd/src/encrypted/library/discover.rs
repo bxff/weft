@@ -171,8 +171,10 @@ impl Pending {
             let log = child.journal.clone();
             let pin = listed.to_owned();
             self.download = Some(tokio::spawn(async move {
-                let _slot = relay::TRANSFERS.acquire().await.unwrap();
-                if let Err(e) = remote.bootstrap(&log, &pin).await {
+                let slot = relay::TRANSFERS.acquire().await.unwrap();
+                let result = remote.bootstrap(&log, &pin).await;
+                drop(slot);
+                if let Err(e) = result {
                     eprintln!("Encrypted registration pending: {e}");
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
