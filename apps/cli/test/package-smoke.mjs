@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -28,9 +28,12 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'restore-notebook', 'restore-duplicate', 'backup', 'restore', 'verify-native-capture']) {
+    for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
+    assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    const packed = readFileSync(join(consumer, 'node_modules/@bxff/weft/dist/cli.js'), 'utf8')
+    assert.doesNotMatch(packed, /WEFT_RESTORE_API_KEY|api\/recovery\/(notebook|duplicate)/)
     assert.throws(
         () => run(join(consumer, 'node_modules/.bin/weft'), ['backup'], consumer),
         error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),

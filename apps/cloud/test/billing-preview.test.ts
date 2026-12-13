@@ -71,16 +71,17 @@ function startFixture(enabled = "1", secret = "sk_test_billing_fixture") {
       return updated;
     },
   };
-  const cloud = startCloud({ port: 0, testClerkJwtKey: publicPem, testBillingProvider: provider });
+  const cloud = startCloud({ port: 0, testLocal: true, testClerkJwtKey: publicPem, testBillingProvider: provider });
   return {
     accounts, reads, cancels, catalog, item, faults,
     request(operation: "status" | "cancel", authorization = bearer(owner), from = origin, body?: string) {
       return fetch("http://127.0.0.1:" + cloud.port + "/api/account/billing/" + operation, {
-        method: "POST", headers: { origin: from, authorization }, body,
+        method: "POST", headers: { origin: from, authorization }, body: body ?? null,
       });
     },
     close() {
       cloud.stop();
+      cloud.store.close();
       for (const name of Object.keys(env)) set(name, previous[name]);
     },
   };

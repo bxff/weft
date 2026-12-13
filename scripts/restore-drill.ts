@@ -26,7 +26,7 @@ await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisi
 
 if (phase === 'capture') {
     mkdirSync(join(root, 'external'))
-    const store = new CloudStore(join(root, 'source.db'), { encrypted: 'only' })
+    const store = new CloudStore(join(root, 'source.db'))
     try {
         provisionLedger(ledger, deployment)
         store['db'].run('INSERT INTO config (key,value) VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])
@@ -37,7 +37,7 @@ if (phase === 'capture') {
                 const bytes = history.prepare(library, parent, Action.Edit, '', edits)
                 const id = Vault.id(bytes)
                 const revision = { library, branch: library, id, parent, bytes }
-                assert.deepEqual(store.encrypted!.append(user, revision, () => null), { id, head: id })
+                assert.deepEqual(store.encrypted.append(user, revision, () => null), { id, head: id })
                 history.ingest(library, parent, id, bytes)
                 return id
             }
@@ -63,8 +63,8 @@ if (phase === 'capture') {
             edit.put(photo, undefined, asset)
             const latest = save(original, edit)
             history.free()
-            return { library, key, original, latest, token: store.mintDeviceToken(user, 'test', true),
-                api: store.mintApiKey(user, 'test', true).key }
+            return { library, key, original, latest, token: store.mintDeviceToken(user, 'test'),
+                api: store.mintApiKey(user, 'test').key }
         })
         writeFileSync(tokens, JSON.stringify(accounts), { mode: 0o600 })
         store.backup(join(root, 'archive'))

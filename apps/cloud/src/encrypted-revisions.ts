@@ -1,4 +1,7 @@
-import type { Database } from "bun:sqlite";
+import { constants, Database } from "bun:sqlite";
+import { lstatSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { checkAccountTables } from "./account-purge-plan";
 import { withFullDurability } from "./sqlite-durability";
 
 // One JSON string per writer or private branch. New branches must leave
@@ -27,7 +30,7 @@ const route = (row: Revision<Identifier>) => ({ id: hex(row.id), parent: hex(row
 // One row is the publication, its retry receipt and its position in the feed.
 // Branch names, edit records and content dependencies stay inside the envelope.
 export class EncryptedRevisions {
-  private constructor(private db: Database, readonly only: boolean, private binary: boolean) {}
+  private constructor(private db: Database, private binary: boolean) {}
 
   // Existing previews use TEXT keys. Keep one representation per database
   // so a downgraded relay cannot start a second root under a text key.
@@ -35,21 +38,40 @@ export class EncryptedRevisions {
     return this.binary && id !== "new" ? Buffer.from(id, "hex") : id;
   }
 
-  static isOnly(db: Database) {
-    return !!db.query("SELECT 1 FROM pragma_table_xinfo('device_tokens') WHERE name='inventory_revision' AND hidden=2").get();
+  private static requireMarker(db: Database) {
+    // The generated column was introduced before enabling WAL. A plaintext
+    // inventory cannot have this immutable revision, even in a dual-mode DB.
+    if (!db.query("SELECT 1 FROM pragma_table_xinfo('device_tokens') WHERE name='inventory_revision' AND hidden=2").get()) {
+      throw new Error("Encrypted sync requires a new database. Use the previous release and offline migration for v1.");
+    }
   }
 
-  static open(db: Database, mode: boolean | "only", allowOnly: boolean, readOnly = false) {
-    // Encrypted devices never publish a plaintext inventory. Its revision is
-    // immutable. Older relays cannot migrate this generated column to a writable one.
-    const only = EncryptedRevisions.isOnly(db);
-    if ((only || mode === "only") && !allowOnly) throw new Error("Encrypted-only sync requires exactly one of WEFT_PASSWORD or CLERK_SECRET_KEY");
-    if (mode === "only" && !db.query("SELECT 1 FROM pragma_database_list WHERE name='main' AND file<>''").get()) {
-      throw new Error("Encrypted-only sync requires a persistent database");
+  // Opening SQLite normally can recover a journal or create WAL sidecars,
+  // even before our first write. Inspect the main file without doing either.
+  static preflight(path: string) {
+    const file = lstatSync(path, { throwIfNoEntry: false });
+    if (!file) {
+      if (["-wal", "-shm", "-journal", "-files"].some(suffix => lstatSync(path + suffix, { throwIfNoEntry: false }))) {
+        throw new Error("Missing relay database beside existing storage. Restore it before starting.");
+      }
+      return;
     }
-    if (!readOnly && (mode || only)) withFullDurability(db, () => db.transaction(() => {
-      if (mode === "only" && !only) {
-        if (db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get()) throw new Error("Encrypted-only sync requires a new database");
+    if (!file.isFile()) throw new Error("Expected a regular relay database file");
+    // Linux SQLite builds can disable URI parsing by default.
+    const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI;
+    const db = new Database(pathToFileURL(path).href + "?immutable=1", flags);
+    try { EncryptedRevisions.requireMarker(db); }
+    finally { db.close(); }
+  }
+
+  static open(db: Database, readOnly = false) {
+    const fresh = !db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+    if (readOnly || !fresh) {
+      EncryptedRevisions.requireMarker(db);
+      checkAccountTables(db, !readOnly);
+    }
+    if (!readOnly) withFullDurability(db, () => db.transaction(() => {
+      if (fresh) {
         db.exec(`CREATE TABLE device_tokens (
           token TEXT PRIMARY KEY CHECK(token GLOB 'che_*'), id TEXT NOT NULL UNIQUE,
           user_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -58,7 +80,7 @@ export class EncryptedRevisions {
       }
       // Keep the packet in a table leaf. A WITHOUT ROWID index spills even
       // small pen edits to individual overflow pages on a 4 KiB database.
-      if (!only) db.exec(`
+      if (fresh) db.exec(`
         CREATE TABLE IF NOT EXISTS encrypted_revisions (
           user_id TEXT NOT NULL, library BLOB NOT NULL CHECK(typeof(library)='blob' AND length(library)=16),
           seq INTEGER NOT NULL,
@@ -72,7 +94,7 @@ export class EncryptedRevisions {
       // Only a key change needs an index entry. Reading even the prefix of
       // the previous packet can load a whole PDF chunk on a cold cache.
       if (!db.query("SELECT 1 FROM pragma_table_info('encrypted_revisions') WHERE name='rotation'").get()) {
-        if (only && !db.query("SELECT 1 FROM sqlite_master WHERE name='encrypted_revisions'").get()) {
+        if (!fresh && !db.query("SELECT 1 FROM sqlite_master WHERE name='encrypted_revisions'").get()) {
           throw new Error("Missing encrypted revisions");
         }
         db.exec("ALTER TABLE encrypted_revisions ADD COLUMN rotation BLOB");
@@ -91,17 +113,16 @@ export class EncryptedRevisions {
     ).get();
     if (column) {
       if (column.type !== "BLOB" && column.type !== "TEXT") throw new Error("Unknown revision key format");
-      return new EncryptedRevisions(db, only || mode === "only", column.type === "BLOB");
+      return new EncryptedRevisions(db, column.type === "BLOB");
     }
-    if (only) throw new Error("Missing encrypted revisions");
+    throw new Error("Missing encrypted revisions");
   }
 
   // A valid SQLite file can still have a damaged packet or a missing branch.
   // Keep one tip per writer while checking a snapshot. Only a client with
   // the notebook key can check the encrypted contents and merge inputs.
   static backupDigest(db: Database) {
-    const log = EncryptedRevisions.open(db, false, true, true);
-    if (!log) return;
+    const log = EncryptedRevisions.open(db, true);
     const digest = new Bun.CryptoHasher("sha256");
     const tips = new Map<string, string>();
     let active = "01";

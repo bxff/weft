@@ -70,7 +70,8 @@ compatibility still need validation.
    have a separate disposable test tablet, you can try an archive there.
    After the intended tablet has reset, import the supported archives and open
    them to verify editable ink and text, pages, and PDF annotations before
-   installing Weft. The relay `restore-notebook` command uses a different format.
+   installing Weft. Save the Weft recovery key separately. USB backups do not
+   include encrypted revision history.
 
 Without Connect, [reMarkable's 50-day window](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription)
 applies to files you've opened or used **and** successfully synced online.

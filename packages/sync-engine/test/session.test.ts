@@ -1,486 +1,236 @@
-/**
- * Full bidirectional sync scenarios against the fake daemon, no hardware.
- */
-
-import { describe, expect, test } from 'bun:test'
-import { PageSession } from './page-session-harness'
-import type { LocalOp } from '../src/apply-ops'
-import { FakeDaemon } from '../src/fake-daemon'
-import type { ViewPatch } from '../src/types'
-import { itemRefKey } from '../src/types'
-import { RefResolver } from '../src/refs'
+import { expect, test } from 'bun:test'
+import {
+    BlockType, ParagraphStyle, RmDocument, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
+} from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
+import { OfflineSession, type PageJournal } from '../src/offline-session'
+import { applyOps, hasLayer, layerIdToRef, type LocalOp } from '../src/apply-ops'
+import { RefResolver } from '../src/refs'
+import { pageText } from '../src/page-text'
+import { auditOverlay } from './audit-overlay'
 
-const DOC = 'doc-1'
-const PAGE = 'page-1'
-const ENGINE_AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
+const authorUuid = 'c8050a7c-0000-4000-a000-000000000001'
+const tablet = '00000001-0000-4000-a000-000000000002'
+const version = (ts: number) => ({ ts, actor: authorUuid })
 
-function strokes(n: number, offset = 0) {
-    return Array.from({ length: n }, (_, i) => ({
-        points: polylineToPoints(
-            [
-                { x: 100 + i * 10 + offset, y: 100 },
-                { x: 100 + i * 10 + offset, y: 200 },
-            ],
-            { width: 40 },
-        ),
-        color: 'black',
-    }))
-}
-
-// monotonic wall-clock stamp: each successive edit is strictly newer, so the
-// LWW register treats a genuine re-edit as a winner, not a stale no-op
-let versionClock = 0
-function textShapeOp(shapeId: string, text: string): LocalOp {
-    // one part per glyph, one stroke per part (simplified projection)
+function stroke(ts: number, x = 100, id = 'shape:line'): LocalOp {
     return {
         type: 'upsert-shape',
         shape: {
-            shapeId,
-            kind: 'text',
-            props: { text },
-            x: 50,
-            y: 50,
-            rotation: 0,
-            renderRevision: `r-${text}`,
-            version: { ts: ++versionClock, actor: 'test' },
+            shapeId: id, kind: 'draw-native', props: {}, x, y: 0, rotation: 0,
+            version: version(ts), renderRevision: String(x),
         },
-        parts: [...text].map((_, i) => ({
-            partKey: `glyph:${i}`,
-            strokes: strokes(1, i * 20),
-        })),
+        parts: [{ partKey: 'stroke:0', strokes: [{
+            points: polylineToPoints([{ x, y: 20 }, { x, y: 100 }], { width: 40 }),
+            color: 'black',
+        }] }],
     }
 }
 
-async function openSession(daemon: FakeDaemon, patches: ViewPatch[]) {
-    return PageSession.open(daemon, DOC, PAGE, {
-        clientId: 'studio-1',
-        authorUuid: ENGINE_AUTHOR,
-        onPatch: (p) => patches.push(p),
-    })
+function open() {
+    const photos: Uint8Array[] = []
+    let fail = false
+    let updates = 0
+    const journal: PageJournal = {
+        revision: '0', authorUuid, doc: RmDocument.empty(tablet), overlay: { shapes: [] },
+        async commit(parent, ops, photo) {
+            const doc = RmDocument.parse(this.doc.serialize())
+            const overlay = structuredClone(this.overlay)
+            const result = applyOps(doc, overlay, ops, { authorUuid })
+            if (fail) throw Error('Storage full')
+            if (parent !== this.revision) throw Error('Stale revision')
+            if (photo) photos.push(photo)
+            this.revision = String(Number(parent) + 1)
+            this.doc = RmDocument.parse(doc.serialize())
+            this.overlay = overlay
+            return { revision: this.revision, doc: this.doc, overlay, ...result }
+        },
+    }
+    const session = new OfflineSession(journal, () => { updates++ })
+    return { session, journal, photos, fail: (value: boolean) => { fail = value }, updates: () => updates }
 }
 
-const tick = () => new Promise((r) => setTimeout(r, 10))
-
-describe('PageSession', () => {
-    test('local shape write round-trips through daemon with revision advance', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-        const rev0 = session.currentRevision
-
-        await session.apply([textShapeOp('shape:T1', 'AB')])
-        expect(session.currentRevision).not.toBe(rev0)
-        expect(session.currentOverlay.shapes).toHaveLength(1)
-        expect(session.currentOverlay.shapes[0]!.rendered).toHaveLength(2)
-        // our own write produced no view patches (no echo!)
-        await tick()
-        expect(patches).toHaveLength(0)
-        session.close()
-    })
-
-    test('tablet ink arrives as ink-added, never echoes back (LESSONS B1)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        daemon.tabletDraw(DOC, PAGE, [
-            { x: 500, y: 500 },
-            { x: 600, y: 600 },
-        ])
-        await tick()
-        expect(patches).toHaveLength(1)
-        expect(patches[0]!.type).toBe('ink-added')
-
-        // a second unrelated tablet stroke produces exactly one more patch
-        daemon.tabletDraw(DOC, PAGE, [
-            { x: 700, y: 700 },
-            { x: 800, y: 800 },
-        ])
-        await tick()
-        expect(patches).toHaveLength(2)
-        session.close()
-    })
-
-    test('tablet erase of tablet ink emits ink-removed', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        const ref = daemon.tabletDraw(DOC, PAGE, [
-            { x: 500, y: 500 },
-            { x: 600, y: 600 },
-        ])
-        await tick()
-        daemon.tabletErase(DOC, PAGE, [ref])
-        await tick()
-
-        expect(patches.map((p) => p.type)).toEqual(['ink-added', 'ink-removed'])
-        const removed = patches[1] as Extract<ViewPatch, { type: 'ink-removed' }>
-        expect(removed.items.map(itemRefKey)).toEqual([itemRefKey(ref)])
-        session.close()
-    })
-
-    test('ABCD -> ABC: clean glyph erase repairs the text semantically (§4 case 1)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        await session.apply([textShapeOp('shape:T1', 'ABCD')])
-        const shape = session.currentOverlay.shapes[0]!
-        const glyphD = shape.rendered.find((p) => p.partKey === 'glyph:3')!
-
-        daemon.tabletErase(DOC, PAGE, glyphD.items)
-        await tick()
-
-        const edits = patches.filter((p) => p.type === 'shape-edited')
-        expect(edits).toHaveLength(1)
-        const edit = edits[0] as Extract<ViewPatch, { type: 'shape-edited' }>
-        expect(edit.shapeId).toBe('shape:T1')
-        expect(edit.edit).toEqual({ kind: 'text-truncate-glyphs', removedGlyphIndices: [3] })
-        // shape stays live (the view re-projects to 'ABC' and re-applies)
-        expect(session.currentOverlay.shapes[0]!.state).toBe('live')
-        session.close()
-    })
-
-    test('MIDDLE glyph erase detaches (no silent reflow) — D8', async () => {
-        // erasing a middle glyph leaves a hole ("ab d"); reflowing to "abd" would
-        // not match the surviving ink positions, so this must detach, not reflow
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        await session.apply([textShapeOp('shape:T1', 'abcd')])
-        const shape = session.currentOverlay.shapes[0]!
-        const glyphC = shape.rendered.find((p) => p.partKey === 'glyph:2')!
-
-        daemon.tabletErase(DOC, PAGE, glyphC.items)
-        await tick()
-
-        // detach, NOT a truncate/reflow
-        expect(patches.map((p) => p.type)).toContain('shape-detached')
-        expect(patches.map((p) => p.type)).not.toContain('shape-edited')
-        expect(session.currentOverlay.shapes[0]!.state).toBe('detached')
-        const stored = await daemon.getOverlay(DOC, PAGE)
-        expect(stored.shapes[0]!.state).toBe('detached')
-        session.close()
-    })
-
-    test('partial erase within a glyph detaches the shape (§4 case 2)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        // Two strokes in one glyph part: erase only one of them.
-        await session.apply([
-            {
-                type: 'upsert-shape',
-                shape: {
-                    shapeId: 'shape:T2',
-                    kind: 'text',
-                    props: { text: 'X' },
-                    x: 0,
-                    y: 0,
-                    rotation: 0,
-                    renderRevision: 'r1',
-                    version: { ts: ++versionClock, actor: 'test' },
-                },
-                parts: [{ partKey: 'glyph:0', strokes: strokes(2) }],
-            },
-        ])
-        const part = session.currentOverlay.shapes[0]!.rendered[0]!
-        expect(part.items).toHaveLength(2)
-
-        daemon.tabletErase(DOC, PAGE, [part.items[0]!])
-        await tick()
-
-        expect(patches.map((p) => p.type)).toContain('shape-detached')
-        expect(session.currentOverlay.shapes[0]!.state).toBe('detached')
-        // detached state persisted to the daemon overlay
-        const stored = await daemon.getOverlay(DOC, PAGE)
-        expect(stored.shapes[0]!.state).toBe('detached')
-        session.close()
-    })
-
-    test('LIVE tablet move dissolves the shape without reload (BUG #3)', async () => {
-        // the live reconcile path must emit shape-removed on a full-item move,
-        // not just repair/detach (which would ghost the shape until reload)
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-        await session.apply([textShapeOp('shape:T1', 'HI')])
-        const allItems = session.currentOverlay.shapes[0]!.rendered.flatMap((p) => p.items)
-
-        // the move, with the session still open: erase every rendered item
-        daemon.tabletErase(DOC, PAGE, allItems)
-        await tick()
-
-        expect(patches.map((p) => p.type)).toContain('shape-removed')
-        // no degenerate text-truncate repair removing every glyph
-        expect(patches.map((p) => p.type)).not.toContain('shape-edited')
-        expect(session.currentOverlay.shapes).toHaveLength(0)
-        // healed overlay persisted to the daemon (survives a later reload)
-        const stored = await daemon.getOverlay(DOC, PAGE)
-        expect(stored.shapes).toHaveLength(0)
-        session.close()
-    })
-
-    test('shape update re-mints ONLY changed parts (unchanged glyphs keep their strokes)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const session = await openSession(daemon, [])
-
-        await session.apply([textShapeOp('shape:T1', 'AB')])
-        const before = session.currentOverlay.shapes[0]!.rendered.flatMap((p) => p.items)
-        await session.apply([textShapeOp('shape:T1', 'ABC')])
-        const after = session.currentOverlay.shapes[0]!.rendered.flatMap((p) => p.items)
-
-        expect(after).toHaveLength(3)
-        // per-part reuse: unchanged glyph parts keep their minted strokes, only
-        // the new glyph mints ink — a one-char edit must not re-add the whole shape
-        for (const oldRef of before) {
-            expect(after.map(itemRefKey)).toContain(itemRefKey(oldRef))
-        }
-        expect(after.length - before.length).toBe(1)
-        session.close()
-    })
-
-    test('409 rebase: concurrent tablet write does not lose either side (LESSONS B2)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const patches: ViewPatch[] = []
-        const session = await openSession(daemon, patches)
-
-        // Interleave: tablet writes land while our PUT is in flight.
-        const originalPut = daemon.putPage.bind(daemon)
-        let injected = false
-        let tabletRef: ReturnType<typeof daemon.tabletDraw> | null = null
-        daemon.putPage = async (doc, page, base, bytes, client) => {
-            if (!injected) {
-                injected = true
-                tabletRef = daemon.tabletDraw(DOC, PAGE, [
-                    { x: 900, y: 900 },
-                    { x: 950, y: 950 },
-                ])
-            }
-            return originalPut(doc, page, base, bytes, client)
-        }
-
-        await session.apply([textShapeOp('shape:T1', 'AB')])
-
-        // Both the tablet stroke and our shape must exist in the final doc.
-        const final = await daemon.getPage(DOC, PAGE)
-        const { RmDocument } = await import('@weft/rm-format')
-        const doc = RmDocument.parse(final!.bytes)
-        const live = doc.blocks.filter(
-            (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
-        )
-        expect(live.length).toBe(3) // 2 glyph strokes + 1 tablet stroke
-        expect(tabletRef).not.toBeNull()
-        session.close()
-    })
-
-    test('reload-equivalent: a fresh session sees the same overlay (LESSONS A1/A2)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const session = await openSession(daemon, [])
-        await session.apply([textShapeOp('shape:T1', 'HELLO')])
-        session.close()
-
-        // "Reload": brand-new session, same daemon — identity must survive.
-        const session2 = await openSession(daemon, [])
-        const shape = session2.currentOverlay.shapes[0]!
-        expect(shape.shapeId).toBe('shape:T1')
-        expect(shape.kind).toBe('text')
-        expect((shape.props as { text: string }).text).toBe('HELLO')
-        expect(shape.rendered).toHaveLength(5)
-        session2.close()
-    })
+test('a refresh that removes the selected layer keeps the next draw reachable', async () => {
+    const { session, journal } = open()
+    const id = journal.doc.createLayer('Second', { authorUuid })
+    const layer = layerIdToRef(journal.doc, id)
+    expect(hasLayer(session.document, layer)).toBe(true)
+    const incoming = RmDocument.parse(journal.doc.serialize())
+    const link = incoming.blocks.find(b => b.type === 'sceneGroupItem' &&
+        b.nodeId?.part1 === id.part1 && b.nodeId.part2 === id.part2)
+    if (link?.type !== 'sceneGroupItem') throw Error('Missing layer link')
+    link.deletedLength = 1
+    link.nodeId = null
+    journal.doc = RmDocument.parse(incoming.serialize())
+    session.refreshJournal('0', journal)
+    expect(hasLayer(session.document, layer)).toBe(false)
+    const draw = stroke(1)
+    if (draw.type !== 'upsert-shape') throw Error('Missing projection')
+    await session.apply([{ ...draw, layer }])
+    expect([...session.document.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(1)
 })
 
-test('Z-LAYERING PIN: render order is the TREE WALK (edit order), file order is storage only', async () => {
-    // after an xochitl-style rewrite the file is laid out grouped by (author,
-    // clock) - a storage convention - while the device renders the scene-tree
-    // walk; the web controller must render the walk, never doc.blocks
-    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-    const session = await openSession(daemon, [])
-    const { RmDocument } = await import('@weft/rm-format')
-
-    // three browser shapes applied in order (one stroke each, x = 100/200/300
-    // via the strokes() offset), then a tablet stroke at x=150
-    const shapeOp = (id: string, offset: number): LocalOp => ({
-        type: 'upsert-shape',
-        shape: {
-            shapeId: id,
-            kind: 'text',
-            props: { text: 'X' },
-            x: 0,
-            y: 0,
-            rotation: 0,
-            renderRevision: `r-${id}`,
-            version: { ts: ++versionClock, actor: 'test' },
-        },
-        parts: [{ partKey: 'glyph:0', strokes: strokes(1, offset) }],
-    })
-    await session.apply([shapeOp('shape:A', 0)])
-    await session.apply([shapeOp('shape:B', 100)])
-    await session.apply([shapeOp('shape:C', 200)])
-    const tabletRef = daemon.tabletDraw(DOC, PAGE, [
-        { x: 150, y: 100 },
-        { x: 150, y: 200 },
-    ])
-    await tick()
-
-    type LineBlock = { itemId: object; leftId: object; line?: { points: { x: number }[] } }
-    const doc = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes)
-    const live = doc.blocks.filter(
-        (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
-    ) as unknown as LineBlock[]
-    expect(live).toHaveLength(4)
-    const resolver = new RefResolver(doc)
-
-    // render order = scene-tree walk = edit order (A, B, C, tablet): most recent on top
-    const walk = [...doc.tree().walk()].filter(([, item]) => item.kind === 'line')
-    const walkXs = walk.map(([, item]) => (item as never as { points: { x: number }[] }).points[0]!.x)
-    expect(walkXs).toEqual([100, 200, 300, 150])
-    // the topmost rendered item IS the tablet stroke
-    expect(itemRefKey(resolver.toRef(walk[3]![0])!)).toBe(itemRefKey(tabletRef))
-
-    // the tablet stroke's left origin is the real adjacent item (frontier append, never a toposort id)
-    const tabletBlock = live.find(
-        (b) => itemRefKey(resolver.toRef(b.itemId as never)!) === itemRefKey(tabletRef),
-    )!
-    const walkIds = walk.map(([id]) => id as object)
-    expect(JSON.stringify(tabletBlock.leftId)).toBe(JSON.stringify(walkIds[2])) // C's stroke
-
-    // file order is grouped by (author, clock), not z-order (tripwire for renderers that read doc.blocks)
-    const fileXs = live.map((b) => b.line!.points[0]!.x)
-    expect(fileXs).toEqual([150, 100, 200, 300])
-
-    // serialize -> reparse: walk order unchanged (layering survives reload)
-    const doc2 = RmDocument.parse(doc.serialize())
-    const walkXs2 = [...doc2.tree().walk()]
-        .filter(([, item]) => item.kind === 'line')
-        .map(([, item]) => (item as never as { points: { x: number }[] }).points[0]!.x)
-    expect(walkXs2).toEqual(walkXs)
-    session.close()
+test('queued writes block refresh, drain on close, and do not accept later edits', async () => {
+    const { session, journal, updates } = open()
+    session.refreshJournal('0', journal)
+    expect(updates()).toBe(1)
+    expect(() => session.refreshJournal('stale', journal)).toThrow('Page changed')
+    const draw = session.apply([stroke(1)])
+    const erase = session.apply([{ type: 'remove-shape', shapeId: 'shape:line', version: version(2) }])
+    expect(() => session.refreshJournal('0', journal)).toThrow('Page changed')
+    const drained = session.disposeAndDrainLocalWrites()
+    await expect(session.apply([stroke(3)])).rejects.toThrow('Page closed')
+    await Promise.all([draw, erase, drained])
+    expect(session.localRevision).toBe('2')
+    expect(session.currentOverlay.shapes).toEqual([])
+    expect(updates()).toBe(1)
 })
 
-describe('overlay audit at open (the duplicate-Hello bug)', () => {
-    test('TABLET MOVE while away: ghost shape dissolves on reopen', async () => {
-        // moving ink on the tablet: xochitl tombstones every original item and
-        // recreates it under its own author, so a reopened overlay must not
-        // still point at tombstones and re-render a ghost duplicate
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const s1 = await openSession(daemon, [])
-        await s1.apply([textShapeOp('shape:T1', 'HI')])
-        const allItems = s1.currentOverlay.shapes[0]!.rendered.flatMap((p) => p.items)
-        s1.close()
-
-        // the "move": tablet erases ALL rendered items + draws replacements
-        daemon.tabletErase(DOC, PAGE, allItems)
-        daemon.tabletDraw(DOC, PAGE, [
-            { x: 700, y: 700 },
-            { x: 800, y: 800 },
-        ])
-
-        const patches: ViewPatch[] = []
-        const s2 = await openSession(daemon, patches)
-        expect(s2.currentOverlay.shapes).toHaveLength(0)
-        expect(patches.map((p) => p.type)).toContain('shape-removed')
-        const { RmDocument } = await import('@weft/rm-format')
-        const doc = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes)
-        const liveEngine = doc.blocks.filter(
-            (b) =>
-                b.type === 'sceneLineItem' &&
-                b.deletedLength === 0 &&
-                (b as { itemId: { part1: number } }).itemId.part1 !== 1, // author 1 = tablet
-        )
-        expect(liveEngine).toHaveLength(0) // NO ghost re-render at engine level
-        s2.close()
-    })
-
-    test('partial erase while away: shape opens as detached, not live', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const s1 = await openSession(daemon, [])
-        await s1.apply([
-            {
-                type: 'upsert-shape',
-                shape: {
-                    shapeId: 'shape:T2',
-                    kind: 'text',
-                    props: { text: 'X' },
-                    x: 0,
-                    y: 0,
-                    rotation: 0,
-                    renderRevision: 'r1',
-                    version: { ts: ++versionClock, actor: 'test' },
-                },
-                parts: [{ partKey: 'glyph:0', strokes: strokes(2) }],
-            },
-        ])
-        const part = s1.currentOverlay.shapes[0]!.rendered[0]!
-        s1.close()
-
-        daemon.tabletErase(DOC, PAGE, [part.items[0]!])
-
-        const patches: ViewPatch[] = []
-        const s2 = await openSession(daemon, patches)
-        expect(s2.currentOverlay.shapes[0]!.state).toBe('detached')
-        expect(patches.map((p) => p.type)).toContain('shape-detached')
-        s2.close()
-    })
-
-    test('clean glyph erase while away: text repairs on reopen (ABCD -> ABC)', async () => {
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const s1 = await openSession(daemon, [])
-        await s1.apply([textShapeOp('shape:T1', 'ABCD')])
-        const glyphD = s1.currentOverlay.shapes[0]!.rendered.find((p) => p.partKey === 'glyph:3')!
-        s1.close()
-
-        daemon.tabletErase(DOC, PAGE, glyphD.items)
-
-        const patches: ViewPatch[] = []
-        const s2 = await openSession(daemon, patches)
-        const edit = patches.find((p) => p.type === 'shape-edited') as
-            | Extract<ViewPatch, { type: 'shape-edited' }>
-            | undefined
-        expect(edit?.edit).toEqual({ kind: 'text-truncate-glyphs', removedGlyphIndices: [3] })
-        s2.close()
-    })
-
-    test('MIDDLE glyph erase while away: shape opens detached, not reflowed — D8', async () => {
-        // auditOverlay (reopen path) mirrors the live reconcile: a hole in the
-        // middle of a text shape must open DETACHED, never as a truncate repair.
-        const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-        const s1 = await openSession(daemon, [])
-        await s1.apply([textShapeOp('shape:T1', 'abcd')])
-        const glyphC = s1.currentOverlay.shapes[0]!.rendered.find((p) => p.partKey === 'glyph:2')!
-        s1.close()
-
-        daemon.tabletErase(DOC, PAGE, glyphC.items)
-
-        const patches: ViewPatch[] = []
-        const s2 = await openSession(daemon, patches)
-        expect(s2.currentOverlay.shapes[0]!.state).toBe('detached')
-        expect(patches.map((p) => p.type)).toContain('shape-detached')
-        expect(patches.map((p) => p.type)).not.toContain('shape-edited')
-        s2.close()
-    })
-})
-
-test('release-shape: overlay forgets the shape, surviving ink stays live', async () => {
-    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-    const session = await openSession(daemon, [])
-    await session.apply([textShapeOp('shape:T1', 'AB')])
-    const { RmDocument } = await import('@weft/rm-format')
-    const liveBefore = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes).blocks.filter(
-        (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
-    ).length
-    await session.apply([
-        { type: 'release-shape', shapeId: 'shape:T1', version: { ts: ++versionClock, actor: 'test' } },
-    ])
+test('draw, undo, redo and stale undo preserve exactly one live projection after retry', async () => {
+    const { session, journal, fail } = open()
+    const undo: LocalOp = { type: 'remove-shape', shapeId: 'shape:line', version: version(2) }
+    fail(true)
+    await expect(session.apply([stroke(1)])).rejects.toThrow('Storage full')
+    expect(session.pendingCount).toBe(1)
+    expect(session.currentOverlay.shapes).toHaveLength(1)
+    expect(journal.overlay.shapes).toHaveLength(0)
+    expect(() => session.refreshJournal('0', journal)).toThrow('Page changed')
+    fail(false)
+    await session.savePending()
+    await session.apply([undo])
     expect(session.currentOverlay.shapes).toHaveLength(0)
-    const liveAfter = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes).blocks.filter(
-        (b) => b.type === 'sceneLineItem' && b.deletedLength === 0,
-    ).length
-    expect(liveAfter).toBe(liveBefore) // strokes NOT tombstoned
-    session.close()
+    await session.apply([stroke(3)])
+    await session.apply([undo])
+    const doc = RmDocument.parse(journal.doc.serialize())
+    expect(session.pendingCount).toBe(0)
+    expect(journal.overlay.shapes[0]?.version).toEqual(version(3))
+    expect(doc.blocks.filter(b => b.type === 'sceneLineItem' && !b.deletedLength)).toHaveLength(1)
+    expect(auditOverlay(doc, journal.overlay)).toEqual([])
+})
+
+test('a failed rich text plan keeps earlier ink and retries the draft once against its original character IDs', async () => {
+    const { session, journal, fail } = open()
+    const compose = () => session.applyStableLocalBatch(stage => {
+        stage({ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α🖋\nTitle' }] })
+        const line = rootTextCharPositions(session.document.rootTextBlock!.text).find(c => c.offset === -1)!
+        stage({ type: 'edit-root-text', styles: [[crdtIdKey(line.id), ParagraphStyle.HEADING]] })
+    })
+    fail(true)
+    await expect(session.apply([stroke(1)])).rejects.toThrow('Storage full')
+    await expect(compose()).rejects.toThrow('Storage full')
+    expect(session.pendingCount).toBe(1)
+    expect(session.document.rootTextBlock).toBeFalsy()
+    expect(journal.revision).toBe('0')
+    fail(false)
+    await compose()
+    expect(session.pendingCount).toBe(0)
+    expect(journal.revision).toBe('1')
+    expect(journal.overlay.shapes).toHaveLength(1)
+    expect(pageText(journal.doc)).toBe('α🖋\nTitle')
+    expect(linearizeRootText(journal.doc.rootTextBlock!.text)[1]?.style).toBe(ParagraphStyle.HEADING)
+})
+
+test('opaque native text prevents writing a new column or part of a batch', async () => {
+    const { session, journal } = open()
+    journal.doc.blocks.push({
+        type: 'raw', blockType: BlockType.RootText, version: { min: 1, current: 1 },
+        extraData: new Uint8Array(), data: Uint8Array.of(1), parseError: null,
+    })
+    const original = journal.doc.serialize()
+    const edit: LocalOp = { type: 'edit-root-text', create: {} }
+    await expect(session.apply([edit])).rejects.toBeInstanceOf(RootTextWireConflict)
+    await expect(session.applyStableLocalBatch(stage => {
+        stage(stroke(1))
+        stage(edit)
+    })).rejects.toBeInstanceOf(RootTextWireConflict)
+    expect(session.pendingCount).toBe(0)
+    expect(journal.doc.serialize()).toEqual(original)
+    expect(journal.revision).toBe('0')
+})
+
+test('photo bytes and placement commit together, then a moved photo keeps its replacement identity', async () => {
+    const { session, journal, photos, fail } = open()
+    const vertices = [0, 0, 0, 0, 50, 0, 1, 0, 50, 50, 1, 1, 0, 50, 0, 1]
+    const placement: Extract<LocalOp, { type: 'insert-image' }> = {
+        type: 'insert-image', assetUuid: authorUuid, filename: authorUuid + '.png', vertices,
+    }
+    const bytes = Uint8Array.of(1, 2, 3)
+    await expect(session.apply([placement])).rejects.toThrow('file')
+    fail(true)
+    await expect(session.insertJournalImage(placement, bytes)).rejects.toThrow('Storage full')
+    expect(session.pendingCount).toBe(0)
+    expect(photos).toHaveLength(0)
+    expect(journal.revision).toBe('0')
+    fail(false)
+    await session.insertJournalImage(placement, bytes)
+    const live = () => journal.doc.blocks.flatMap(b => b.type === 'sceneImageItem' && !b.deletedLength
+        ? [new RefResolver(journal.doc).toRef(b.itemId)!] : [])
+    const move: LocalOp = {
+        type: 'move-image', item: live()[0]!, vertices: vertices.map((v, i) => i % 4 ? v : v + 20),
+    }
+    let bound = move.item
+    const drag = (op: typeof move) => session.apply([op], () => {
+        bound = session.imageMoveTarget(op)!
+    })
+    fail(true)
+    await expect(drag(move)).rejects.toThrow('Storage full')
+    expect(bound).not.toEqual(move.item)
+    const moved = { ...move, item: bound, vertices: vertices.map((v, i) => i % 4 ? v : v + 40) }
+    fail(false)
+    await drag(moved)
+    expect(bound).not.toEqual(moved.item)
+    expect(live()).toEqual([bound])
+    const placementAfterRetry = journal.doc.blocks.find(b => b.type === 'sceneImageItem' && !b.deletedLength)
+    expect(placementAfterRetry?.type === 'sceneImageItem' && placementAfterRetry.image?.vertices).toEqual(moved.vertices)
+    expect(photos).toEqual([bytes])
+    fail(true)
+    await expect(drag({ ...move, item: bound })).rejects.toThrow('Storage full')
+    fail(false)
+    await session.apply([{ type: 'remove-ink', items: [bound] }])
+    expect(live()).toHaveLength(0)
+    expect(session.pendingCount).toBe(0)
+})
+
+test('a failed tablet stroke move can be moved again or erased before retry', async () => {
+    const { session, journal, fail } = open()
+    await session.apply([stroke(1), { type: 'release-shape', shapeId: 'shape:line', version: version(2) }])
+    const line = () => {
+        const doc = session.document
+        const block = doc.blocks.find(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength)
+        if (block?.type !== 'sceneLineItem' || !block.line) throw Error('Missing line')
+        return { ref: new RefResolver(doc).toRef(block.itemId)!, points: block.line.points }
+    }
+    let bound = line()
+    const move = () => session.apply([{
+        type: 'transform-ink',
+        items: [{ ...bound, translation: { x: 20, y: 0 } }],
+    }], () => { bound = line() })
+    fail(true)
+    await expect(move()).rejects.toThrow('Storage full')
+    expect(bound.points[0]!.x).toBe(120)
+    fail(false)
+    await move()
+    expect(bound.points[0]!.x).toBe(140)
+    fail(true)
+    await expect(move()).rejects.toThrow('Storage full')
+    fail(false)
+    await session.apply([{ type: 'remove-ink', items: [bound.ref] }])
+    expect(journal.doc.blocks.some(b => b.type === 'sceneLineItem' && b.line)).toBe(false)
+    expect(session.pendingCount).toBe(0)
+})
+
+test('native tree order survives a tablet rewrite grouped by author and clock', async () => {
+    const { session, journal } = open()
+    await session.apply([stroke(1), stroke(2, 200, 'shape:b'), stroke(3, 300, 'shape:c')])
+    const doc = RmDocument.parse(journal.doc.serialize())
+    const first = doc.blocks.find(b => b.type === 'sceneLineItem')!
+    const pen = doc.appendLine({ ...first.line!, points: first.line!.points.map(point => ({ ...point, x: 150 })) },
+        { authorUuid: tablet })
+    const ink = doc.blocks.filter(b => b.type === 'sceneLineItem')
+        .sort((a, b) => a.itemId.part1 - b.itemId.part1 || a.itemId.part2 - b.itemId.part2)
+    doc.blocks.splice(0, doc.blocks.length, ...doc.blocks.filter(b => b.type !== 'sceneLineItem'), ...ink)
+    expect(ink.map(b => b.line!.points[0]?.x)).toEqual([150, 100, 200, 300])
+    const walk = [...RmDocument.parse(doc.serialize()).tree().walk()].filter(([, item]) => item.kind === 'line')
+    expect(walk.flatMap(([, item]) => item.kind === 'line' ? [item.points[0]?.x] : [])).toEqual([100, 200, 300, 150])
+    expect(pen.leftId).toEqual(walk[2]![0])
 })

@@ -2,7 +2,6 @@
  * Auth by deployment mode: HOSTED uses Clerk JWTs; SELF-HOST uses one shared
  * password (WEFT_PASSWORD) exchanged at /api/login for an HS256 session JWT for
  * the single user 'self'. Both also accept device tokens and API keys.
- * CLOUD_DEV_USER accepts `Bearer dev:<user>` for CI (only when no real auth set).
  */
 
 import { verifyToken } from '@clerk/backend'
@@ -14,9 +13,7 @@ export interface AuthContext {
     clerkAuthorizedParty?: string
     clerkOwner?: boolean
     clerkSession?: { issued: number; expires: number; firstFactorAgeMinutes: number }
-    // 'ticket' = browser WS authed by a single-use /api/ws-ticket nonce (resolved
-    // in server.ts), keeping the session JWT out of the WS URL.
-    via: 'clerk' | 'device' | 'dev' | 'apikey' | 'selfhost' | 'ticket'
+    via: 'clerk' | 'device' | 'apikey' | 'selfhost'
 }
 
 /** The single user id for a self-hosted (password) deployment. */
@@ -63,25 +60,11 @@ async function verifySelfHostToken(token: string, secret: string): Promise<strin
             sub?: string
             exp?: number
         }
-        if (claims.exp && claims.exp < Math.floor(Date.now() / 1000)) return null
-        return claims.sub ?? null
+        if (typeof claims.exp !== 'number' || claims.exp <= Math.floor(Date.now() / 1000)) return null
+        return claims.sub === SELF_HOST_USER ? SELF_HOST_USER : null
     } catch {
         return null
     }
-}
-
-/** True when this is a self-host deployment (shared-password login enabled). */
-export function selfHostEnabled(): boolean {
-    return !!process.env.WEFT_PASSWORD
-}
-
-/**
- * Secret for signing/verifying self-host session JWTs: WEFT_JWT_SECRET, else a
- * stable generated store secret. Never the login password (must not double as
- * a signing key).
- */
-export function jwtSigningSecret(store: CloudStore): string {
-    return process.env.WEFT_JWT_SECRET || store.getOrCreateJwtSecret()
 }
 
 /** A token refresh does not reset the first-factor age. */
@@ -99,54 +82,44 @@ function bearerToken(req: Request) {
 
 export function apiKeyOf(req: Request) {
     const token = bearerToken(req)
-    return req.headers.get('x-api-key') ?? (token && /^ch[ks]_/.test(token) ? token : null)
+    return req.headers.get('x-api-key') ?? (token && token.startsWith('chs_') ? token : null)
 }
 
 export async function authenticate(
-    req: Request, store: CloudStore, testClerkJwtKey?: string,
+    req: Request, store: CloudStore,
+    { selfHostSecret, secretKey, jwtKey }: {
+        selfHostSecret: string | undefined
+        secretKey: string | undefined
+        jwtKey: string | undefined
+    },
 ): Promise<AuthContext | null> {
     const url = new URL(req.url)
     const encrypted = url.pathname.startsWith('/api/encrypted/')
     const deviceToken = req.headers.get('x-device-token')
     if (deviceToken) {
-        const userId = store.userForDeviceToken(deviceToken, encrypted)
+        const userId = encrypted && store.userForDeviceToken(deviceToken)
         return userId ? { userId, via: 'device' } : null
     }
 
     const apiKey = apiKeyOf(req)
     if (apiKey) {
-        const userId = store.userForApiKey(apiKey, encrypted)
+        const userId = encrypted && store.userForApiKey(apiKey)
         return userId ? { userId, via: 'apikey' } : null
     }
 
-    // Browsers cannot set headers on WS upgrades: /ws (only /ws, to keep tokens
-    // out of logged paths) carries the bearer as a ?token= query param.
-    const queryToken = url.pathname === '/ws' ? url.searchParams.get('token') : null
-    const token = bearerToken(req) ?? queryToken
+    const token = bearerToken(req)
     if (!token) return null
-
-    // Dev/CI token, only when no real auth is configured, so a stray
-    // CLOUD_DEV_USER can't become an impersonation bypass (Bearer dev:<anyone>).
-    if (
-        process.env.CLOUD_DEV_USER &&
-        !process.env.CLERK_SECRET_KEY &&
-        !process.env.WEFT_PASSWORD &&
-        token.startsWith('dev:')
-    ) {
-        return { userId: token.slice(4), via: 'dev' }
-    }
 
     // Self-host: shared-password HS256 session JWT. Mutually exclusive with
     // Clerk by env (startCloud refuses to boot if both are set).
-    if (selfHostEnabled()) {
-        const sub = await verifySelfHostToken(token, jwtSigningSecret(store))
+    if (selfHostSecret) {
+        const sub = await verifySelfHostToken(token, selfHostSecret)
         return sub ? { userId: sub, via: 'selfhost' } : null
     }
 
-    const secretKey = process.env.CLERK_SECRET_KEY
     if (!secretKey) return null
     try {
-        const payload = await verifyToken(token, { secretKey, jwtKey: testClerkJwtKey })
+        const payload = await verifyToken(token, { secretKey, jwtKey })
         if (!payload.sub) return null
         const firstFactor = Array.isArray(payload.fva) ? payload.fva[0] : undefined
         const clerkOwner = payload.act === undefined && typeof payload.sid === 'string' && payload.sid.length > 0

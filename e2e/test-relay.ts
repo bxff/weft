@@ -10,11 +10,11 @@ export async function startTestRelay(
 ) {
     const child = spawn(
         join(homedir(), '.bun/bin/bun'),
-        ['apps/cloud/src/server.ts', '--port', opts.port ?? '0', '--db', opts.db ?? ':memory:',
+        ['--no-env-file', 'apps/cloud/src/server.ts', '--port', opts.port ?? '0', '--db', opts.db ?? ':memory:',
             ...(opts.staticDir ? ['--static-dir', opts.staticDir] : [])],
         {
             cwd: opts.sourceRoot ?? join(import.meta.dirname, '..'),
-            env: { ...process.env, CLOUD_DEV_USER: '1', HOST: '127.0.0.1', ...env },
+            env: { HOST: '127.0.0.1', ...env },
             stdio: ['ignore', 'pipe', 'inherit'],
         },
     )

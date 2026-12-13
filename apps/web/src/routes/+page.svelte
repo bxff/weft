@@ -9,7 +9,6 @@
     const heroImage = heroManifest.at(-1)
     const heroSrcset = heroManifest.map(({ src, width }) => `${src} ${width}w`).join(', ')
 
-    // Auth state for the in-body CTA (the header has its own copy).
     let userLabel = $state<string | null>(null)
     let ready = $state(false)
 
@@ -30,7 +29,7 @@
     <div
         class="mx-auto grid size-full min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] gap-4 p-4"
     >
-        <SiteHeader />
+        <SiteHeader {ready} {showSignIn} />
 
         <main>
             <div>

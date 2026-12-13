@@ -38,7 +38,7 @@ weft-tablet screenshot after.png
 `0.5 0.5` taps the center. Coordinates are fractions measured from the top left of the screenshot.
 
 - Run `weft-tablet doctor` for the model, software version, and input devices. On the tablet, see **Settings → General → Software** for its version.
-- Create a scratch notebook or edit its text with [`weft-notebook`](https://github.com/bxff/weft/tree/main/tools/weft-tablet#notebook-fixtures-and-pdf-comparison). After it syncs, pass the notebook ID to `weft-tablet export-pdf` to get the tablet’s PDF.
+- Generate a native ink fixture with [`weft-notebook make-rm`](https://github.com/bxff/weft/tree/main/tools/weft-tablet). To create an encrypted notebook or edit text, use the [local HTTP API](/docs/api).
 
 ## Install a verified tablet release
 

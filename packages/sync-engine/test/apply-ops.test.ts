@@ -1,7 +1,3 @@
-/**
- * applyOps unit coverage for the edit-root-text LocalOp (device typed-text
- * edits; snapshot fallback like layer ops).
- */
 import { expect, test } from 'bun:test'
 import { RmDocument } from '@weft/rm-format'
 import { applyOps } from '../src/apply-ops'
@@ -9,7 +5,6 @@ import type { OverlayDocument } from '../src/types'
 
 const AUTHOR = 'c8050a7c-9999-4999-a999-000000000001'
 
-// ----- device typed-text edits (the snapshot-fallback text op) -----
 import {
     linearizeRootText as _linearize,
     rootTextCharPositions as _positions,
@@ -17,10 +12,10 @@ import {
     ParagraphStyle as _PS,
 } from '@weft/rm-format'
 
-test('edit-root-text: create + insert + style, snapshot fallback flagged', () => {
+test('edit-root-text: create + insert + style', () => {
     const doc = RmDocument.empty(AUTHOR)
     const overlay: OverlayDocument = { shapes: [] }
-    const r1 = applyOps(
+    applyOps(
         doc,
         overlay,
         [
@@ -32,7 +27,6 @@ test('edit-root-text: create + insert + style, snapshot fallback flagged', () =>
         ],
         { authorUuid: AUTHOR },
     )
-    expect(r1.complete).toBe(false) // must publish a snapshot
     const rt = doc.tree().rootText!
     expect(
         _linearize(rt)
@@ -42,13 +36,12 @@ test('edit-root-text: create + insert + style, snapshot fallback flagged', () =>
 
     // style the second paragraph via its opening newline
     const nl = _positions(rt).find((c) => c.offset === -1)!
-    const r2 = applyOps(
+    applyOps(
         doc,
         overlay,
         [{ type: 'edit-root-text', styles: [[_key(nl.id), _PS.HEADING]] }],
         { authorUuid: AUTHOR },
     )
-    expect(r2.complete).toBe(false)
     expect(_linearize(doc.tree().rootText!)[1]!.style).toBe(_PS.HEADING)
 })
 

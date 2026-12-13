@@ -11,8 +11,6 @@ const pairUrl = hosted + '/api/pair/encrypted'
 test.use({ trace: 'off', screenshot: 'off', video: 'off' })
 
 test('hosted install to real pair, isolated device, capacity and revocation', async ({ browser }) => {
-    // Standard suite still serves existing fixtures. Use a private child
-    // relay here for real token validation and per-test capacity state.
     const scratch = mkdtempSync(join(tmpdir(), 'weft-hosted-enrollment-'))
     const child = spawn(
         join(homedir(), '.bun', 'bin', 'bun'),

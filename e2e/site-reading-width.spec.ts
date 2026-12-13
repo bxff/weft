@@ -1,4 +1,7 @@
 import { expect, test } from '@playwright/test'
+import { home } from './home'
+
+test.beforeEach(home)
 
 test('the tab title follows navigation from Docs to the rest of the site', async ({ page }) => {
     const header = page.getByRole('banner')
@@ -9,8 +12,8 @@ test('the tab title follows navigation from Docs to the rest of the site', async
     await expect(page).toHaveTitle('weft')
     await page.goBack()
     await expect(page).toHaveTitle('Packages and tablet tools · weft')
-    await header.getByRole('link', { name: 'Settings', exact: true }).click()
-    await expect(page).toHaveTitle('Settings · weft')
+    await header.getByRole('link', { name: 'Access', exact: true }).click()
+    await expect(page).toHaveTitle('Access · weft')
     await page.getByRole('link', { name: 'API reference' }).click()
     await expect(page).toHaveURL(/\/docs\/api$/)
     await expect(page.getByRole('heading', { name: 'API', exact: true })).toBeVisible()
@@ -44,7 +47,7 @@ for (const width of [390, 900, 1100, 1440]) {
         for (const [url, selector] of [
             ['/docs', '.wf-docs-article'],
             ['/install', 'main'],
-            ['/settings', 'main'],
+            ['/settings/keys', 'main'],
         ]) {
             expect((await page.goto(url))?.status(), url).toBe(200)
             const content = page.locator(selector)

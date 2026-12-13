@@ -26,16 +26,16 @@ let expectedDigest: string | undefined
 for (let i = 0; i < 4; i++) {
     const doc = RmDocument.parse(bytes)
     const start = performance.now()
-    const result = applyOps(doc, { shapes: [] }, [{ type: 'transform-ink', items }], {
+    applyOps(doc, { shapes: [] }, [{ type: 'transform-ink', items }], {
         authorUuid: '9bd69700-0000-4000-a000-000000000001',
     })
     const ms = performance.now() - start
     const digest = new Bun.CryptoHasher('sha256')
-        .update(doc.serialize()).update(JSON.stringify(result)).digest('hex')
+        .update(doc.serialize()).digest('hex')
     if (expectedDigest && expectedDigest !== digest) throw new Error('Non-deterministic output')
     expectedDigest = digest
     if (i > 0) elapsed.push(ms)
-    console.log(JSON.stringify({ fixture, strokes: items.length, points, deltas: result.deltas.length,
+    console.log(JSON.stringify({ fixture, strokes: items.length, points,
         ms, digest, warmup: i === 0 }))
 }
 elapsed.sort((a, b) => a - b)

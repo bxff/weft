@@ -43,7 +43,7 @@ delete process.env.WEFT_BACKUP_DIR
 const { startCloud } = await import('../apps/cloud/src/server.ts')
 const scratch = process.argv[2]
 if (!scratch) throw Error('Missing enrollment fixture directory')
-const cloud = startCloud({ port: 0, db: join(scratch, 'relay.db'), encryptedSync: 'only', staticDir: 'apps/web/build' })
+const cloud = startCloud({ port: 0, db: join(scratch, 'relay.db'), staticDir: 'apps/web/build' })
 const incomplete = join(scratch, 'ready.incomplete')
 writeFileSync(
     incomplete,

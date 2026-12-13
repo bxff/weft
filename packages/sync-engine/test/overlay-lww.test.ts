@@ -1,58 +1,26 @@
-/**
- * Wall-clock LWW versioning for overlay objects: the overlay merge is a
- * per-object-id LWW register keyed by `version = { ts, actor }`. An incoming
- * op wins only if its version is strictly greater than the stored version
- * (compare ts, then actor string). Deletes carry a version and leave a
- * versioned tombstone; different ids never conflict (union-by-id).
- *
- * Proven here: deterministic convergence regardless of apply order; a stale
- * upsert after a delete does not resurrect; a newer upsert after a delete
- * re-creates; the losing upsert survives in the op log; idempotent re-apply
- * is a no-op.
- */
-
 import { describe, expect, test } from 'bun:test'
-import {
-    applyRemoteOps,
-    compareVersion,
-    currentObjectVersion,
-    decodeOp,
-    encodeOp,
-    mergeOverlayOp,
-    mergeOverlayDocuments,
-    type DeleteObjectOp,
-    type Op,
-    type UpsertObjectOp,
-} from '../src/ops'
+import { compareVersion, currentObjectVersion, mergeOverlayDocuments } from '../src/ops'
+import type { OverlayShape } from '../src/types'
 import { RmDocument } from '@weft/rm-format'
 import { applyOps } from '../src/apply-ops'
 import type { OpVersion, OverlayDocument } from '../src/types'
 
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
 
-function upsert(id: string, version: OpVersion, tag = version.ts): UpsertObjectOp {
-    return {
-        op: 'upsert-object',
-        id,
-        objType: 'draw-native',
-        // a version-distinguishing payload so we can tell which edit won
-        props: { tag },
-        transform: { x: 0, y: 0, rotation: 0 },
-        rendered: [],
-        version,
-        renderRevision: `rev-${id}-${tag}`,
-    }
+
+function upsert(shapeId: string, version: OpVersion, tag = version.ts): OverlayShape {
+    return { shapeId, version, kind: 'draw-native', props: { tag }, x: 0, y: 0, rotation: 0,
+        rendered: [], state: 'live', renderRevision: 'rev-' + shapeId + '-' + tag }
 }
 
-function del(id: string, version: OpVersion): DeleteObjectOp {
-    return { op: 'delete-object', id, version }
+function del(id: string, version: OpVersion) {
+    return { id, version }
 }
 
-function replay(ops: Op[]): OverlayDocument {
-    const doc = RmDocument.empty(AUTHOR)
-    const overlay: OverlayDocument = { shapes: [] }
-    applyRemoteOps(doc, overlay, ops)
-    return overlay
+function replay(edits: (OverlayShape | ReturnType<typeof del>)[]): OverlayDocument {
+    return edits.reduce<OverlayDocument>((page, edit) => mergeOverlayDocuments(page, 'id' in edit
+        ? { shapes: [], tombstones: { [edit.id]: edit.version } }
+        : { shapes: [edit] }), { shapes: [] })
 }
 
 /** Every permutation of a small array (for the order-independence proofs). */
@@ -172,58 +140,6 @@ describe('delete vs upsert LWW (versioned tombstone)', () => {
     })
 })
 
-describe('the losing edit survives in the op log (recoverable history)', () => {
-    test('the log still contains the loser even though it lost the merge', () => {
-        const loser = upsert('shape:x', { ts: 100, actor: 'client-A' })
-        const winner = upsert('shape:x', { ts: 200, actor: 'client-B' })
-        const log: Op[] = [loser, winner]
-
-        const overlay = replay(log)
-        // merge drops the loser from live state, but it stays in the op log (recoverable)
-        expect((overlay.shapes[0]!.props as { tag: number }).tag).toBe(200)
-        expect(log).toContain(loser)
-        const recovered = log.find(
-            (o): o is UpsertObjectOp =>
-                o.op === 'upsert-object' &&
-                compareVersion(o.version, { ts: 100, actor: 'client-A' }) === 0,
-        )
-        expect(recovered).toBeDefined()
-        expect((recovered!.props as { tag: number }).tag).toBe(100)
-    })
-})
-
-describe('idempotence', () => {
-    test('re-applying the same op batch is a no-op', () => {
-        const ops = [
-            upsert('shape:a', { ts: 100, actor: 'a' }),
-            upsert('shape:b', { ts: 200, actor: 'b' }),
-            del('shape:b', { ts: 300, actor: 'b' }),
-        ]
-        const once = replay(ops)
-        const twice = replay([...ops, ...ops])
-        const thrice = replay([...ops, ...ops, ...ops])
-        expect(twice).toEqual(once)
-        expect(thrice).toEqual(once)
-    })
-
-    test('re-applying a single winning upsert does not churn (mergeOverlayOp)', () => {
-        const overlay: OverlayDocument = { shapes: [] }
-        const op = upsert('shape:x', { ts: 100, actor: 'a' })
-        expect(mergeOverlayOp(overlay, op).kind).toBe('upsert')
-        // an equal version is NOT strictly greater -> dropped as idempotent
-        expect(mergeOverlayOp(overlay, op).kind).toBe('none')
-        expect(overlay.shapes).toHaveLength(1)
-    })
-
-    test('a stale op is dropped as none (never flips state back)', () => {
-        const overlay: OverlayDocument = { shapes: [] }
-        mergeOverlayOp(overlay, upsert('shape:x', { ts: 200, actor: 'a' }))
-        const result = mergeOverlayOp(overlay, upsert('shape:x', { ts: 100, actor: 'a' }))
-        expect(result.kind).toBe('none')
-        expect(overlay.shapes[0]!.version).toEqual({ ts: 200, actor: 'a' })
-    })
-})
-
 test('legacy upserts preserve a known opacity only for a continuing shape', () => {
     const id = 'shape:x'
     const faint = { ...upsert(id, { ts: 1, actor: 'new' }), opacity: 0.25 }
@@ -284,13 +200,11 @@ test('a rebased local opacity edit ships its original clock without minting nati
     const { opacityVersion: _carried, ...withoutClock } = shape
     const native = RmDocument.empty(AUTHOR)
     const before = native.serialize()
-    const { deltas } = applyOps(native, overlay, [{
+    applyOps(native, overlay, [{
         type: 'upsert-shape', shape: { ...withoutClock, opacity: 1, version }, parts: [],
     }], { authorUuid: AUTHOR })
-    expect(deltas).toHaveLength(1)
-    expect(deltas[0]).toMatchObject({ op: 'upsert-object', version: legacy.version, opacity: 1, opacityVersion: version })
+    expect(overlay.shapes[0]).toMatchObject({ version: legacy.version, opacity: 1, opacityVersion: version })
     expect(native.serialize()).toEqual(before)
-    expect(replay([initial, legacy, ...deltas.map(op => decodeOp(encodeOp(op)))])).toEqual(overlay)
 })
 
 test('a same-value explicit reset fences late opacity while an identical projection remains a no-op', () => {
@@ -304,13 +218,16 @@ test('a same-value explicit reset fences late opacity while an identical project
     const before = doc.serialize()
     const project = (opacity?: number) => applyOps(doc, overlay, [{
         type: 'upsert-shape', shape: { ...shape, version, ...(opacity !== undefined && { opacity }) }, parts: [],
-    }], { authorUuid: AUTHOR }).deltas
+    }], { authorUuid: AUTHOR })
 
-    expect(project()).toEqual([])
-    const deltas = project(1)
-    expect(deltas).toHaveLength(1)
-    expect(replay([initial, ...deltas, late]).shapes[0]?.opacity).toBe(1)
-    expect(replay([initial, late, ...deltas]).shapes[0]?.opacity).toBe(1)
+    project()
+    expect(overlay.shapes[0]?.version).toEqual(initial.version)
+    project(1)
+    expect(overlay.shapes[0]?.version).toEqual(version)
+    expect(mergeOverlayDocuments(overlay, replay([late])).shapes[0]?.opacity).toBe(1)
+    expect(mergeOverlayDocuments(replay([late]), overlay).shapes[0]?.opacity).toBe(1)
     expect(doc.serialize()).toEqual(before)
-    expect(project(1)).toEqual([])
+    const after = structuredClone(overlay)
+    project(1)
+    expect(overlay).toEqual(after)
 })

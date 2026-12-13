@@ -14,7 +14,7 @@
     },
     "apps/cli": {
       "name": "@bxff/weft",
-      "version": "0.1.3",
+      "version": "0.1.7",
       "bin": {
         "weft": "./dist/cli.js",
       },
@@ -27,9 +27,6 @@
       "version": "0.0.1",
       "dependencies": {
         "@clerk/backend": "^3.2.0",
-        "@weft/rm-format": "workspace:*",
-        "@weft/rm-ink": "workspace:*",
-        "@weft/sync-engine": "workspace:*",
         "negotiator": "1.0.0",
       },
       "devDependencies": {
@@ -110,7 +107,6 @@
       "dependencies": {
         "@weft/rm-format": "workspace:*",
         "@weft/rm-ink": "workspace:*",
-        "fast-sha256": "1.3.0",
       },
     },
   },

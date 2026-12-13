@@ -8,8 +8,6 @@
  *   weft setup     --host root@10.11.99.1 [--profile tablet.json] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
- *   weft restore-notebook --cloud URL --notebook UUID --recovery-dir DIR --native-dir DIR
- *   weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)
  *
  * The profile and history live in /home/root/weft. The boot guard
  * checks each firmware update before starting sync.
@@ -142,16 +140,8 @@ const flags = (() => {
                 profile: { type: 'string' },
                 'from-v1': { type: 'string' },
                 release: { type: 'string' },
-                notebook: { type: 'string' },
-                source: { type: 'string' },
-                target: { type: 'string' },
-                checkpoint: { type: 'string' },
-                'recovery-dir': { type: 'string' },
-                'native-dir': { type: 'string' },
                 'store-timeout': { type: 'string' },
                 'dry-run': { type: 'boolean' },
-                'include-newer-native': { type: 'boolean' },
-                'two-way': { type: 'boolean' },
                 'no-auto-reinstall': { type: 'boolean' },
                 'experimental-rm2': { type: 'boolean' },
                 'paired-profile': { type: 'string' },
@@ -297,7 +287,6 @@ const STORE_TIMEOUT = (() => {
     return Number.isFinite(n) && n >= 500 ? Math.round(n) : 500
 })()
 const AUTO_REINSTALL = !flags['no-auto-reinstall']
-const CLOUD = flags.cloud?.replace(/\/+$/, '')
 const migration = flags['from-v1']
 
 // An older daemon ignores the check flag and would start its normal service.
@@ -976,48 +965,6 @@ function uninstall(): void {
     console.log(`\nDaemon removed. Files in ${INSTALL_DIR} were kept; delete manually if desired.`)
 }
 
-async function restoreNotebook(): Promise<void> {
-    if (!flags.notebook || !flags['recovery-dir'] || !flags['native-dir'] || !CLOUD) {
-        throw Error('Usage: weft restore-notebook --cloud URL --notebook UUID --recovery-dir DIR --native-dir DIR [--include-newer-native] [--dry-run]')
-    }
-    const { prepareNotebookRestore, submitNotebookRestore } = await import('./recovery')
-    const restore = prepareNotebookRestore({
-        notebookId: flags.notebook,
-        recoveryDirectory: flags['recovery-dir'],
-        nativeDirectory: flags['native-dir'],
-        includeNewerNative: flags['include-newer-native'],
-    })
-    if (DRY) {
-        console.log(`Verified ${restore.pages.length} page(s). Nothing uploaded or changed.`)
-        return
-    }
-    const key = process.env.WEFT_RESTORE_API_KEY
-    if (!key) throw Error('Set WEFT_RESTORE_API_KEY to the new relay account’s API key')
-    await submitNotebookRestore({ cloud: CLOUD, apiKey: key, restore })
-    console.log(`Restored ${restore.pages.length} page(s) to the new relay. The tablet is unchanged.`)
-}
-
-async function restoreDuplicate(): Promise<void> {
-    if (!flags.source || !flags.target || !CLOUD || Boolean(DRY) === Boolean(flags.checkpoint)) {
-        throw Error('Usage: weft restore-duplicate --cloud URL --source UUID --target UUID (--dry-run | --checkpoint SHA256)')
-    }
-    const key = process.env.WEFT_RESTORE_API_KEY
-    if (!key) throw Error('Set WEFT_RESTORE_API_KEY to an API key for the relay account with both notebooks')
-    const { requestDuplicateRecovery } = await import('./recovery')
-    const preview = await requestDuplicateRecovery({
-        cloud: CLOUD, apiKey: key, source: flags.source, target: flags.target, checkpoint: flags.checkpoint,
-    })
-    if (!preview) {
-        console.log('The relay confirmed editable overlay recovery for the duplicate.')
-        return
-    }
-    console.log('Confirm you want these current source revisions. Matching tablet bytes do not identify the overlay at the time of duplication.')
-    for (const page of preview.pages) {
-        console.log(`${page.sourcePage} (${page.sourceRevision}) → ${page.targetPage}`)
-    }
-    console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
-}
-
 if (migration !== undefined && (command !== 'setup' || !flags.profile || !/^[a-f0-9]{64}$/.test(migration))) {
     console.error('Use weft setup --profile tablet.json --from-v1 REVISION with the revision printed by the importer.')
     process.exit(1)
@@ -1027,7 +974,7 @@ if (flags.profile !== undefined && command !== 'setup') {
     process.exit(1)
 }
 
-if (command === 'link' || flags.token !== undefined || (command === 'setup' && flags.cloud !== undefined)) {
+if (command === 'link' || flags.token !== undefined || flags.cloud !== undefined) {
     console.error('Use weft setup --profile tablet.json. Get the profile from Add tablet.')
     process.exit(1)
 }
@@ -1043,16 +990,8 @@ switch (command) {
     case 'uninstall':
         uninstall()
         break
-    case 'restore-notebook':
-        try { await restoreNotebook() }
-        catch (e) { console.error(e instanceof Error ? e.message : 'Restore failed'); process.exitCode = 1 }
-        break
-    case 'restore-duplicate':
-        try { await restoreDuplicate() }
-        catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
-        break
     default:
-        console.log('usage: weft <setup [--profile tablet.json [--from-v1 REVISION]] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--profile tablet.json [--from-v1 REVISION]] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)

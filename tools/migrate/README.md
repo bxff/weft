@@ -1,10 +1,10 @@
 # Import a library
 
-Use a private machine and a copy of a closed relay database. Keep the matching `-files` directory beside it. The importer reads one account at a time. Run it after every device has finished syncing. It can’t see unsent edits.
+Finish syncing every browser and tablet with the previous release. If the old installation runs paired sync, use that release’s `weft setup --weft-only` and keep both tablet directories. Stop the old writers and relay, then back up the closed SQLite database, its matching `-files` directory and the tablet’s notebook folder. The importer reads one account at a time from a copy of the closed database and files on a private machine. It can’t see unsent edits.
 
-If the old installation runs paired sync, use that release’s `weft setup --weft-only` before freezing the library. Keep both tablet directories.
+Start the new relay with a fresh database at a separate path. It refuses the old schema. Keep the old installation and backup until you verify the imported library.
 
-Keep the original backup until you’ve checked the import on another device. A backup from before an account deletion must go through Weft’s [restore procedure](../../docs/account-deletion-recovery.md) first.
+If the backup predates an account deletion, use the previous release’s offline restore tools and a current, independently verified deletion ledger to replay deletions first. Import only the closed, restored copy. Stop if you can’t verify the deletion state.
 
 ## Prepare the reader
 
@@ -28,13 +28,13 @@ unset WEFT_API_KEY
 bun --no-env-file --no-install tools/migrate/index.ts --prepare
 ```
 
-Save the printed revision ID. Back up the key file, its `.originals` companion and the cache. The key opens the new library. The second file unlocks a local archive of the original page records, edits, checkpoints and drafts, including retired pages.
+Save the printed revision ID as `REVISION`. Back up the key file, its `.originals` companion and the cache. The key opens the new library. The second file unlocks a local archive of the original page records, edits, checkpoints and drafts, including retired pages.
 
 To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bun --no-env-file --no-install tools/migrate/index.ts --extract-originals`. The output contains readable JSON lines with binary fields in base64.
 
 ## Publish
 
-Use an empty encrypted relay. Set `WEFT_API_KEY` to the destination owner’s encrypted-notebook API key.
+Sign in to the new relay as the destination owner. Create an API key in **Access** and set `WEFT_API_KEY` privately in your shell.
 
 ```sh
 device/target/release/examples/bridge --publish-initial
@@ -44,10 +44,10 @@ The bridge downloads each uploaded notebook and checks it before publishing the 
 
 ## Switch an existing tablet
 
-Before editing anything, open the imported library and choose **Add tablet**. Save the profile. Use the revision printed by the importer and the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
+Before editing anything, open the imported library and choose **Add tablet**. Save the profile outside your checkout. Use the revision printed by the importer and the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
 
 ```sh
-bun apps/cli/src/cli.ts setup --profile tablet.json --from-v1 "$REVISION" --no-auto-reinstall
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --from-v1 "$REVISION" --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor
 ```
 
@@ -55,10 +55,10 @@ Setup checks the revision, names, folders and document types against the tablet 
 
 The old relay and its backups still contain readable data. Keep the old writers stopped during the switch.
 
-## Run the legacy relay tests
+## Test the importer
 
-The relay and browser tests that still use the old protocol seed a local database with the pinned tablet build. With the reader checkout above, run
+With the pinned reader and release bridge above, run this local test from the repository root. It uses synthetic data and opens the old store directly without starting a legacy server.
 
 ```sh
-cargo build --locked --release --no-default-features --manifest-path "$WEFT_LEGACY_ROOT/device/Cargo.toml" --target-dir device/target/v1
+bun --no-env-file test tools/migrate/import.test.ts
 ```

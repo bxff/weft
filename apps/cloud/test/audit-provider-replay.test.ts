@@ -1,3 +1,4 @@
+import { seedRevision } from "./revision-fixture";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,16 +17,14 @@ test("trusted external provider work survives restoring an older local backup", 
   const store = new CloudStore(join(root, "primary.db"));
   const ledger = join(root, "external.db");
   const deployment = "synthetic-tenant";
-  const target = "deletion-target", peer = "unrelated-user", doc = "shared-document-id";
+  const target = "deletion-target", peer = "unrelated-user";
   const providerTag = "a".repeat(64);
   const db = store["db"];
   try {
     provisionLedger(ledger, deployment);
     db.run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-    for (const user of [target, peer]) {
-      store.putDocuments(user, JSON.stringify({documents:[{id:doc,name:"Synthetic"}]}));
-      store.putFile(user, doc, Uint8Array.of(user === peer ? 2 : 1));
-    }
+    seedRevision(store, target, 1);
+    seedRevision(store, peer, 2);
     const archive = store.backup(join(root, "archives"));
     const generation = recordDeletion(ledger, deployment, target, providerTag);
     expect(recordDeletion(ledger, deployment, target, providerTag)).toBe(generation);
@@ -39,8 +38,8 @@ test("trusted external provider work survives restoring an older local backup", 
     const restored = new Database(restoredPath, { readonly: true });
     try {
       expect(isAccountFenced(restored, target)).toBe(true);
-      expect(restored.query("SELECT 1 FROM files WHERE user_id=?").get(peer)).not.toBeNull();
-      expect(restored.query("SELECT 1 FROM files WHERE user_id=?").get(target)).toBeNull();
+      expect(restored.query("SELECT 1 FROM encrypted_revisions WHERE user_id=?").get(peer)).not.toBeNull();
+      expect(restored.query("SELECT 1 FROM encrypted_revisions WHERE user_id=?").get(target)).toBeNull();
       expect(queue(restored, target)).toEqual({ provider_tag: providerTag, completed_at: null });
     } finally { restored.close(); }
 

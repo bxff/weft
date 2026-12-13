@@ -1,8 +1,4 @@
-# CI gates — the same suites the repo runs locally. Notes:
-#  - apps/web/.env is gitignored: the e2e build gets its PUBLIC_* env inline
-#    (e2e drives server/keys via localStorage overrides, so empties are fine).
-#  - The old relay tests use a pinned tablet fixture. Encrypted SDK, native
-#    archive and installer tests run the companion from this checkout.
+# Production-shaped browser tests use a temporary relay on loopback.
 name: ci
 on:
   push:
@@ -56,7 +52,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
-      - run: bash scripts/setup-pdf-parser.sh
       - run: bun install --frozen-lockfile
       - name: Smoke test the packed npm installer
         run: npm run test:package --workspace @bxff/weft
@@ -109,7 +104,6 @@ jobs:
           cargo check --locked --target aarch64-unknown-linux-musl
         working-directory: tools/weft-tablet
       - uses: oven-sh/setup-bun@v2
-      - run: bash scripts/setup-pdf-parser.sh
       - run: bun install --frozen-lockfile
       - name: Build and test the encrypted notebook client
         run: |
@@ -142,13 +136,6 @@ jobs:
         run: bun --no-env-file test tools/weft-tablet/retain-native-generation.test.ts
         env:
           WEFT_RMSYNCD: ${{ github.workspace }}/device/target/release/rmsyncd
-      - name: Build the pre-encryption tablet fixture
-        run: cargo build --locked --release --no-default-features --manifest-path .migration-reader/device/Cargo.toml --target-dir device/target/v1
-      - name: Check the previous tablet against the legacy relay
-        run: |
-          test -x device/target/v1/release/rmsyncd
-          bun test apps/cloud/test/daemon-cloud.test.ts apps/cloud/test/tablet-late-assets.test.ts
-          bun test apps/cloud/test/tablet-shared-ink.test.ts
 
   prepare-e2e:
     needs: browser-scope
@@ -164,14 +151,6 @@ jobs:
         with:
           workspaces: device
           shared-key: device-release
-      - uses: actions/checkout@v4
-        with:
-          ref: 7c2d9ea9f4714e1befe1afede3132214aac8bebc
-          path: .migration-reader
-          persist-credentials: false
-          sparse-checkout: device
-      - name: Build the pre-encryption tablet fixture
-        run: cargo build --locked --release --no-default-features --manifest-path .migration-reader/device/Cargo.toml --target-dir device/target/v1
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -184,11 +163,7 @@ jobs:
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
-          PUBLIC_GUARDED_SAVES: "0"
-      # Browser loading checks also read the client asset manifest.
-      - run: |
-          tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build \
-            apps/web/.svelte-kit/output/client/.vite/manifest.json device/target/v1/release/rmsyncd
+      - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs
@@ -204,15 +179,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [default-1, default-2, default-3, default-4, save-variants, managed-photo, self-host]
+        suite: [browser, self-host]
     env:
       WEFT_E2E_FULL_CHROMIUM: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          # Account-scoped saves and self-host upgrades use pinned predecessors.
-          fetch-depth: ${{ matrix.suite != 'save-variants' && matrix.suite != 'self-host' && 1 || 0 }}
+          fetch-depth: ${{ matrix.suite != 'self-host' && 1 || 0 }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: e2e-inputs
@@ -222,8 +196,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.22.3"
-      - run: bash scripts/setup-pdf-parser.sh
-        if: matrix.suite != 'self-host'
       - run: bun install --frozen-lockfile
       - name: Install Chromium
         run: |
@@ -240,150 +212,6 @@ jobs:
       - name: Upgrade a running self-host install with pending browser edits
         if: matrix.suite == 'self-host'
         run: bash scripts/test-selfhost-upgrade.sh
-      - id: default-e2e
-        name: Run the default browser shard
-        if: startsWith(matrix.suite, 'default-')
-        # Keep the short Chromium sessions and give each shard its own runner.
-        env:
-          PUBLIC_GUARDED_SAVES: "0"
-          SUITE: ${{ matrix.suite }}
-        run: |
-          shard=${SUITE#default-}
-          node node_modules/@playwright/test/cli.js test \
-            --shard="$shard/4" --output="test-results/default-shard-$shard"
-      - name: Retain cold and warm notebook loading benchmark
-        if: ${{ !cancelled() && (steps.default-e2e.outcome == 'success' || steps.default-e2e.outcome == 'failure') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: notebook-loading-benchmark-${{ matrix.suite }}-${{ github.run_attempt }}
-          path: test-results/default-shard-*/notebook-loading-*/notebook-loading.json
-          if-no-files-found: ignore
-          retention-days: 14
-      # Both filename variants have lost their page context in CI. Retain the
-      # failing synthetic fixture's full trace without rerunning its Undo.
-      - name: Retain photo history navigation diagnostics
-        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: photo-history-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
-          path: test-results/default-shard-*/native-source-geometry-pho-*-ce-UUID-new-filename-*/
-          if-no-files-found: ignore
-          retention-days: 2
-      # The local save/navigation specimen uses only the generated E2E library.
-      - name: Retain native text departure diagnostics
-        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: native-text-departure-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
-          path: test-results/default-shard-*/persistent-editor-departur-*--for-font-and-local-storage/
-          if-no-files-found: ignore
-          retention-days: 2
-      # This fixture drops an image generated by the E2E store, never a user notebook.
-      - name: Retain native image departure diagnostics
-        if: ${{ failure() && steps.default-e2e.outcome == 'failure' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: native-image-departure-diagnostics-${{ matrix.suite }}-${{ github.run_attempt }}
-          path: test-results/default-shard-*/image-departure-audit-native-image-*/
-          if-no-files-found: ignore
-          retention-days: 2
-
-      # Keep the shipping build above flag-off. Use a fresh synthetic relay for
-      # the guarded browser save contract; never reuse this build for deploys.
-      - name: Build guarded browser saves for E2E
-        id: guarded-build
-        if: matrix.suite == 'save-variants'
-        run: bun run build
-        working-directory: apps/web
-        env:
-          PUBLIC_CLOUD_URL: ""
-          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-          PUBLIC_DOCS_URL: ""
-          PUBLIC_TLDRAW_LICENSE_KEY: ""
-          PUBLIC_GUARDED_SAVES: "1"
-          PUBLIC_WEFT_PAGES_ORIGIN: "http://localhost:9100"
-          PUBLIC_HOSTED_IMAGE_RECOVERY: "0"
-      - name: Exercise guarded browser saves
-        id: guarded-e2e
-        if: ${{ !cancelled() && steps.guarded-build.outcome == 'success' }}
-        env:
-          PUBLIC_GUARDED_SAVES: "1"
-          WEFT_ENABLE_GUARDED_SAVES: "1"
-        run: |
-          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/guarded-e2e.json"
-          node node_modules/@playwright/test/cli.js test \
-            --grep 'guarded-[^.]+\.spec\.ts|guarded erase parks|guarded general save fences photo' \
-            --workers=1 --reporter=line,json --output="$RUNNER_TEMP/guarded-test-results"
-          node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
-          const { stats } = require(process.argv[2])
-          if (stats.expected < 14 || stats.skipped !== 0 || stats.unexpected !== 0 || stats.flaky !== 0) {
-            console.error('Guarded E2E must execute all persistence cases without skips:', stats)
-            process.exit(1)
-          }
-          JS
-
-      - name: Retain guarded save diagnostics
-        if: ${{ !cancelled() && steps.guarded-e2e.outcome == 'failure' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: guarded-save-diagnostics-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/guarded-test-results/
-            ${{ runner.temp }}/guarded-e2e.json
-          if-no-files-found: ignore
-          retention-days: 2
-
-      - name: Verify account-scoped notebooks with ordinary saves
-        if: ${{ !cancelled() && steps.guarded-build.outcome != 'skipped' && matrix.suite == 'save-variants' }}
-        env:
-          PUBLIC_CLOUD_URL: ""
-          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-          PUBLIC_DOCS_URL: ""
-          PUBLIC_TLDRAW_LICENSE_KEY: ""
-          PUBLIC_GUARDED_SAVES: "0"
-          PUBLIC_CLERK_SCOPED_NOTEBOOKS: "1"
-          PUBLIC_SCOPED_EXACT_SAVES: "1"
-        run: |
-          bun run --cwd apps/web build
-          export WEFT_SCOPED_NOTEBOOK_OLD_RELAY="$RUNNER_TEMP/scoped-notebook-old-relay"
-          git worktree add --detach "$WEFT_SCOPED_NOTEBOOK_OLD_RELAY" 95d20f630c896905b5cba5017426f532693dd725
-          bun install --cwd "$WEFT_SCOPED_NOTEBOOK_OLD_RELAY" --frozen-lockfile
-          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/scoped-notebook-e2e.json"
-          node node_modules/@playwright/test/cli.js test e2e/scoped-ordinary-notebook.spec.ts \
-            --workers=1 --reporter=line,json --output="$RUNNER_TEMP/scoped-notebook-test-results"
-          node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
-          const { stats } = require(process.argv[2])
-          if (stats.expected < 13 || stats.skipped || stats.unexpected || stats.flaky) {
-            console.error('Scoped ordinary notebook cases must run without skips:', stats)
-            process.exit(1)
-          }
-          JS
-
-      # These two cases use the same current relay and a simulated managed
-      # frontend on another origin. Production flags are independent.
-      - name: Verify managed photo rollout defaults
-        if: matrix.suite == 'managed-photo'
-        env:
-          PUBLIC_CLOUD_URL: http://127.0.0.1:17603
-          PUBLIC_WEFT_PAGES_ORIGIN: http://127.0.0.1:17600
-          PUBLIC_CLERK_PUBLISHABLE_KEY: ""
-          PUBLIC_DOCS_URL: ""
-          PUBLIC_TLDRAW_LICENSE_KEY: ""
-          PUBLIC_GUARDED_SAVES: "0"
-        run: |
-          export WEFT_HOSTED_IMAGE_BUILDS="$(mktemp -d "$RUNNER_TEMP/weft-hosted-photo.XXXXXX")"
-          PUBLIC_HOSTED_IMAGE_RECOVERY=0 bun run --cwd apps/web build
-          cp -R apps/web/build "$WEFT_HOSTED_IMAGE_BUILDS/default"
-          PUBLIC_HOSTED_IMAGE_RECOVERY=1 bun run --cwd apps/web build
-          cp -R apps/web/build "$WEFT_HOSTED_IMAGE_BUILDS/enabled"
-          export PLAYWRIGHT_JSON_OUTPUT_FILE="$RUNNER_TEMP/managed-photo-e2e.json"
-          node node_modules/@playwright/test/cli.js test e2e/image-publication-recovery.spec.ts \
-            --grep 'configured upload path: (default|enabled)$' \
-            --workers=1 --reporter=line,json --output="$RUNNER_TEMP/managed-photo-test-results"
-          node --input-type=commonjs - "$PLAYWRIGHT_JSON_OUTPUT_FILE" <<'JS'
-          const { stats } = require(process.argv[2])
-          if (stats.expected !== 2 || stats.skipped || stats.unexpected || stats.flaky) {
-            console.error('Both current managed photo modes must pass without skips:', stats)
-            process.exit(1)
-          }
-          JS
+      - name: Exercise the encrypted library and editor
+        if: matrix.suite == 'browser'
+        run: node node_modules/@playwright/test/cli.js test --workers=1

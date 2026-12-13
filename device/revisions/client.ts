@@ -191,7 +191,8 @@ function directory(entries: Entry[], library: string) {
     return { bytes, entries: decode(read_directory(bytes, library)) as Entry[] }
 }
 
-type Access = 'online' | 'local'
+type Access = 'online' | 'local' | 'prefer-online'
+class RelayUnavailable extends Error {}
 
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
@@ -244,9 +245,8 @@ export class Library {
     static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
         const { document, revision, ...key } = readKey(file, relay)
         if (document || !revision) throw Error('Expected a library key')
-        const root = await Notebook.open(key, token, store, signal)
+        const root = await Notebook.open(key, token, store, signal, mode)
         try {
-            if (mode === 'online') await root.pull()
             const snapshot = await Library.#read(root, key.library, revision)
             return new Library({ root, key, token, store, signal, ...snapshot })
         } catch (error) {
@@ -397,16 +397,43 @@ export class Library {
         }
     }
 
-    async open(document: string, mode: Access = 'online') {
+    // The marker commits with the local edit. Another tab can finish the upload
+    // even after the editor closes, without opening every notebook on the relay.
+    async resumeEdits(signal: AbortSignal, active?: { document: string, book: Notebook }) {
+        const { store, key } = this.#current
+        const prefix = 'outbox/' + key.relay + '/api/encrypted/'
+        const pending = new Set(await store.keys(prefix))
+        if (!pending.size) return 0
+        // A second tab may have created the document since the editor opened.
+        if (active) await this.refresh(signal)
+        let waiting = 0
+        for (const { document, book } of this.#current.entries) {
+            if (!book || !pending.has(prefix + book.library)) continue
+            signal.throwIfAborted()
+            try {
+                if (active?.document === document && sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip()))) continue
+                const opened = await this.open(document, 'online', signal)
+                try { await opened.book.exchangeEditor(undefined, signal) }
+                finally { opened.book.close() }
+            } catch {
+                signal.throwIfAborted()
+                waiting++
+            }
+        }
+        return waiting
+    }
+
+    async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
         const { key: { relay }, entries, token, store, signal } = this.#current
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
         const { key, library, revision } = entry.book
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const local = this.#children.signal
-        const child = await Notebook.recover(file, relay, token, store, signal ? AbortSignal.any([signal, local]) : local, mode)
+        const lifetime = AbortSignal.any([local, ...signal ? [signal] : [], ...stop ? [stop] : []])
+        const child = await Notebook.recover(file, relay, token, store, lifetime, mode)
         const current = this.#session?.entries.find(item => item.document === document)
-        if (local.aborted || signal?.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
+        if (lifetime.aborted || !current?.book || current.book.library !== library || current.book.key !== key ||
             current.book.revision !== revision || !child.book.covers(revision, current.indexed ?? revision)) {
             child.book.close()
             throw Error(current ? 'Incomplete notebook history' : 'Library closed')
@@ -598,6 +625,7 @@ export class Notebook {
     private displayed?: string
     private signal?: AbortSignal
     private exchanging = false
+    private delivered?: string
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         this.library = credential.library
@@ -625,7 +653,13 @@ export class Notebook {
             }
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
-            if (mode === 'online') await book.pull()
+            if (mode !== 'local') {
+                try { await book.pull() }
+                catch (error) {
+                    if (mode !== 'prefer-online' || !book.cursor || !(error instanceof RelayUnavailable)) throw error
+                    book.checkOpen()
+                }
+            }
             const drafts = book.prefix + 'draft/'
             for (const name of await store.keys(drafts)) {
                 const tip = decode(await book.required(name.slice(book.prefix.length)))
@@ -771,6 +805,9 @@ export class Notebook {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }) },
             ...(body && { body: new Uint8Array(body) }),
+        }).catch(error => {
+            if (signal?.aborted || !(error instanceof TypeError)) throw error
+            throw new RelayUnavailable('Couldn’t reach the relay', { cause: error })
         })
         let response = await send()
         const seconds = Number(response.headers.get('retry-after'))
@@ -909,7 +946,20 @@ export class Notebook {
         this.exchanging = true
         try {
             await this.flushDraft(this.editorId, signal)
-            return await this.sync(live, signal)
+            const held = await this.sync(live, signal)
+            const tip = this.tips.get(this.editorId)
+            if (tip && tip !== this.delivered && this.head(this.editorId) === tip && !this.unsent.has(tip)) {
+                // A new save in this or another tab must keep its own marker.
+                const cursor = this.cursor!
+                const outcome = await this.store.commitSave?.({
+                    expected: [encode(tip), cursor],
+                    checkpoint: [[this.prefix + 'editor', encode(tip)], [this.prefix + 'cursor', cursor]],
+                    writes: [['outbox/' + this.url, null]],
+                    mayWrite: () => !this.closed && !this.signal?.aborted,
+                })
+                if (outcome === 'committed') this.delivered = tip
+            }
+            return held
         } finally {
             this.exchanging = false
         }
@@ -963,7 +1013,7 @@ export class Notebook {
         const id = Vault.id(sealed)
         const tip = this.tips.get(writer)
         const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
-        await this.persist(pointer, tip ? encode(tip) : null, encode(id), { key: this.prefix + id, bytes: sealed })
+        await this.persist(pointer, tip ? encode(tip) : null, encode(id), [this.prefix + id, sealed])
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
         this.tips.set(writer, id)
@@ -971,14 +1021,16 @@ export class Notebook {
         return id
     }
 
-    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, queue?: { key: string; bytes: Uint8Array }) {
+    private persist(pointer: string, previous: Uint8Array | null, value: Uint8Array, packet?: [string, Uint8Array]) {
         const cursor = this.cursor
         if (!cursor) throw Error('Missing draft base')
+        const writes = packet ? [packet] : []
+        if (pointer === 'editor') writes.push(['outbox/' + this.url, value])
         return keyLock(this.store, false, async () => {
             const outcome = await this.store.commitSave?.({
                 expected: [previous, cursor],
                 checkpoint: [[this.prefix + pointer, value], [this.prefix + 'cursor', cursor]],
-                ...(queue ? { queue } : { strict: true }),
+                writes, strict: true,
                 mayWrite: () => !this.closed && !this.signal?.aborted && !changing.has(this.store),
             })
             if (outcome !== 'committed') throw Error('Cannot advance draft')
@@ -1287,7 +1339,7 @@ export class Notebook {
                         const outcome = await this.store.commitSave?.({
                             expected: [this.cursor, local],
                             checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
-                            queue: { key: this.prefix + 'entry/' + this.count, bytes: encode({ id, branch, parent }) },
+                            writes: [[this.prefix + 'entry/' + this.count, encode({ id, branch, parent })]],
                             mayWrite: () => !this.closed && !this.signal?.aborted,
                         })
                         // A second tab may already have committed the same feed entry.
@@ -1603,12 +1655,12 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
-export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string) {
+export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online') {
     await init()
     signal.throwIfAborted()
     const store = new IdbStorage('weft-encrypted/' + account)
     if (file === undefined) return Library.create(relay, token, store, signal)
     return readKey(file, relay).document
-        ? Notebook.recover(file, relay, token, store, signal)
-        : Library.recover(file, relay, token, store, signal)
+        ? Notebook.recover(file, relay, token, store, signal, mode)
+        : Library.recover(file, relay, token, store, signal, mode)
 }

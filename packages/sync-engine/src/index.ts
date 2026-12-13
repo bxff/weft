@@ -1,19 +1,6 @@
-/**
- * @weft/sync-engine — overlay document model, identity-based diffing,
- * reconciliation, and the per-page session state machine.
- */
-export * from './types'
-export * from './transport'
-export * from './refs'
-export * from './differ'
-export * from './reconciler'
-export * from './fake-daemon'
-export { HttpTransport } from './http-transport'
-export * from './apply-ops'
-export * from './ops'
-export * from './snapshot'
-export * from './bridge'
-export * from './storage'
-export * from './page-text'
-export * from './offline-session'
-export type { HeldImage } from './image-publication'
+export { itemRefKey, type OpVersion, type OverlayShape } from './types'
+export { RefResolver } from './refs'
+export { hasLayer, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp } from './apply-ops'
+export { shapeOpacity } from './ops'
+export { pageText } from './page-text'
+export { OfflineSession, type PageJournal } from './offline-session'

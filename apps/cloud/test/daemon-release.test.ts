@@ -3,23 +3,24 @@ import { startCloud } from "../src/server";
 
 test("a relay with old release settings cannot distribute tablet executables", async () => {
   const settings = {
-    CLOUD_DEV_USER: "1",
     WEFT_DAEMON_RELEASE: import.meta.path,
     WEFT_DAEMON_RELEASE_ARMV7: import.meta.path,
   };
   const previous = Object.keys(settings).map(key => [key, process.env[key]] as const);
   Object.assign(process.env, settings);
   try {
-    const server = startCloud({ port: 0 });
+    const server = startCloud({ port: 0, testLocal: true });
     try {
+      const key = server.store.mintApiKey("owner", "tablet").key;
       for (const arch of ["aarch64", "armv7"]) {
-        const res = await fetch(`http://localhost:${server.port}/api/daemon/release?arch=${arch}`, {
-          headers: { authorization: "Bearer dev:updater" },
+        const res = await fetch(`http://127.0.0.1:${server.port}/api/daemon/release?arch=${arch}`, {
+          headers: { authorization: "Bearer " + key },
         });
         expect(res.status).toBe(404);
       }
     } finally {
       server.stop();
+      server.store.close();
     }
   } finally {
     for (const [key, value] of previous) {

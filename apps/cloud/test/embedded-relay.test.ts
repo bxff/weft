@@ -7,9 +7,9 @@ test('embedded relays leave process error handling and failure exit status to th
         const events = ['uncaughtException', 'unhandledRejection']
         const counts = () => events.map(event => process.listenerCount(event))
         const before = counts()
-        const relays = [startCloud({port: 0}), startCloud({port: 0})]
+        const relays = [startCloud({port: 0, testLocal: true}), startCloud({port: 0, testLocal: true})]
         const during = counts()
-        for (const relay of relays) relay.stop()
+        for (const relay of relays) { relay.stop(); relay.store.close() }
         console.log(JSON.stringify({ before, during, after: counts() }))
         throw Error('failed after stopping both relays')
     `], {

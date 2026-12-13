@@ -19,12 +19,6 @@ export function connection(): Connection {
     return { mode: 'cloud', cloudUrl: url }
 }
 
-// The relay marks its own HTML. A separately deployed static site selects
-// the same client at build time, before it opens any local notebook caches.
-export function encryptedSite(): boolean {
-    return import.meta.env.PUBLIC_ENCRYPTED_SYNC === 'only' || document.body.hasAttribute('data-encrypted-only')
-}
-
 /** True when pointed at a self-hosted server (a stored override is set). */
 export function isSelfHosted(): boolean {
     return (localStorage.getItem(URL_KEY) ?? '').trim().length > 0

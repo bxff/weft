@@ -1,12 +1,23 @@
-/**
- * The snapshot container frames .rm + overlay into one opaque blob (the relay
- * never parses it) and unframes losslessly on bootstrap.
- */
-
 import { describe, expect, test } from 'bun:test'
 import { RmDocument } from '@weft/rm-format'
-import { encodeSnapshot, decodeSnapshot } from '../src/snapshot'
+import { decodeSnapshot } from '../src/snapshot'
 import type { OverlayDocument } from '../src/types'
+
+// Construct a v1 migration fixture without using the decoder's header constants.
+const MAGIC = 0x57464e53
+const VERSION = 1
+const HEADER = 12
+function encodeSnapshot(rm: Uint8Array, overlay: OverlayDocument): Uint8Array {
+    const overlayBytes = new TextEncoder().encode(JSON.stringify(overlay))
+    const out = new Uint8Array(HEADER + rm.length + overlayBytes.length)
+    const view = new DataView(out.buffer)
+    view.setUint32(0, MAGIC, true)
+    view.setUint32(4, VERSION, true)
+    view.setUint32(8, rm.length, true)
+    out.set(rm, HEADER)
+    out.set(overlayBytes, HEADER + rm.length)
+    return out
+}
 
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
 

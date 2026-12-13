@@ -17,7 +17,7 @@
     type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
     type Item = ReturnType<Library['list']>[number]
 
-    let { access, refresh }: { access: Access; refresh?: () => Promise<void> } = $props()
+    let { access }: { access: Access } = $props()
     let picker = $state<HTMLInputElement>()
     let library = $state.raw<Library>()
     let managing = $state(false)
@@ -29,6 +29,8 @@
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let paused = $state(false)
+    let waiting = $state(false)
+    const mode = () => navigator.onLine ? 'prefer-online' : 'local'
     const card = (item: Item) => ({
         id: item.document, parent: item.metadata.parent, name: item.metadata.visibleName, type: item.kind,
     })
@@ -63,6 +65,7 @@
     let index = $state(0)
     let displayed = $state('')
     let preview = $state.raw<PageHistory>()
+    let menuTarget = $state<HTMLSpanElement>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let status = $state('')
@@ -79,12 +82,16 @@
         library?.close()
     })
 
-    async function poll(open: Library, signal: AbortSignal) {
+    async function poll(signal: AbortSignal) {
+        const open = library
+        if (canvas && session) await exchange(session, canvas, displayed, signal)
+        if (!open || signal.aborted || !access.current() || open !== library) return
         try {
-            const changed = await open.refresh(signal)
+            const changed = !session && await open.refresh(signal)
             if (signal.aborted || !access.current() || open !== library) return
             if (changed) list()
             paused = false
+            waiting = (await open.resumeEdits(signal, session)) > 0
         } catch {
             if (!signal.aborted && access.current() && open === library) paused = true
         }
@@ -97,10 +104,7 @@
             timer = undefined
             if (background || busy || !access.current() || document.hidden || !navigator.onLine) return schedule()
             const stop = new AbortController()
-            const work = canvas && session ? exchange(session, canvas, displayed, stop.signal)
-                : library ? poll(library, stop.signal) : undefined
-            if (!work) return
-            const task = work.finally(() => {
+            const task = poll(stop.signal).finally(() => {
                 if (background?.stop !== stop) return
                 background = undefined
                 if (!timer) schedule()
@@ -239,7 +243,7 @@
                 if (action instanceof File && action.size > 4096) throw Error()
                 const file = action instanceof File
                     ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await action.arrayBuffer()) : undefined
-                const opened = await (await load()).openBrowser(file, scope.relay, token, signal, scope.key)
+                const opened = await (await load()).openBrowser(file, scope.relay, token, signal, scope.key, mode())
                 if ('book' in opened) {
                     if (!current()) return opened.book.close()
                     session = opened
@@ -259,7 +263,6 @@
                 const device = await pair()
                 if (!current()) return
                 profile = JSON.stringify((library ?? session!).tabletProfile(device))
-                await refresh?.()
             } else if (typeof action === 'object' && ('create' in action || 'patch' in action)) {
                 try {
                     if ('create' in action) await library!.createItem(action.create, action.name, folder, action.document)
@@ -273,7 +276,7 @@
                 status = ''
                 return true
             } else if (typeof action === 'object') {
-                const opened = await library!.open(action.document)
+                const opened = await library!.open(action.document, mode())
                 if (!current()) return opened.book.close()
                 session = opened
                 await readPage()
@@ -301,9 +304,10 @@
                             if (held.length) status = syncStatus(held)
                         }
                     } catch {
-                        status = 'Saved in this browser. Open the notebook again to sync.'
+                        waiting = true
                     }
                     closeBook()
+                    if (current()) list()
                 }
             } else if (action === 'back') {
                 await readPage()
@@ -330,6 +334,7 @@
                 : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
                 : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
+                : !navigator.onLine && (action instanceof File || typeof action === 'object') ? 'Reconnect to open notes that aren’t on this device.'
                 : action instanceof File ? 'Couldn’t verify this key with the current account.'
                 : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
                 : action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
@@ -350,7 +355,7 @@
                 : 'Couldn’t open this page.'
         } finally {
             busy = saving = false
-            if (library && !canvas) schedule()
+            if (library && !canvas) schedule(0)
         }
     }
 
@@ -370,6 +375,7 @@
 {#if canvas && session}
     <div class="wf-notebook fixed inset-0 z-[500] bg-gray-0" style="--wf-dock-width: 48px">
         <header class="wf-notebook-header px-2" aria-label="Encrypted notebook">
+            <span bind:this={menuTarget} class="wf-header-menu"></span>
             {#if busy && !saving}
                 <button class="wf-path-button" onclick={() => access.lock()}>Lock</button>
                 <span class="text-xs text-gray-7" role="status">Working…</span>
@@ -419,7 +425,7 @@
         </header>
         <div inert={busy} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
             {#key canvas}
-                <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} />
+                <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} {menuTarget} />
             {/key}
         </div>
         {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
@@ -518,7 +524,11 @@
             {/if}
             {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
             {#if library}
-                {#if paused}<p class="mb-3 text-gray-7" role="status">Can’t refresh the library. Retrying…</p>{/if}
+                {#if paused || waiting}
+                    <p class="mb-3 text-gray-7" role="status">
+                        {paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
+                    </p>
+                {/if}
                 {#if visible.length}
                     <span hidden id="library-pinned">Pinned</span>
                     <div class="wf-library-grid wf-library-folders library-items">

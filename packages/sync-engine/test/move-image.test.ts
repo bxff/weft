@@ -104,11 +104,10 @@ describe('move-image', () => {
             type: 'move-image', item, vertices: source.image!.vertices,
         }))
 
-        const { complete, imageMoves } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
+        const { imageMoves } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
         const resolver = new RefResolver(doc)
         const live = doc.blocks.flatMap(block => block.type === 'sceneImageItem' && !block.deletedLength
-            ? [resolver.toRef(block.itemId)] : [])
-        expect(complete).toBe(false)
+            ? [resolver.toRef(block.itemId)!] : [])
         expect(live).toHaveLength(2)
         expect(live.map(ref => ref?.clock)).not.toContain(first.clock)
         expect(live.map(ref => ref?.clock)).not.toContain(second.clock)
@@ -122,10 +121,9 @@ describe('move-image', () => {
         doc.blocks.push({ ...source })
         const vertices = [...source.image!.vertices]
         const before = doc.serialize()
-        const { complete, imageMoves } = applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }], {
+        const { imageMoves } = applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }], {
             authorUuid: AUTHOR,
         })
-        expect(complete).toBe(false)
         expect(imageMoves).toBeUndefined()
         expect(doc.serialize()).toEqual(before)
     })

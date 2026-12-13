@@ -1,4 +1,7 @@
 import { expect, test } from '@playwright/test'
+import { home } from './home'
+
+test.beforeEach(home)
 
 for (const signedIn of [false, true]) {
     test(`homepage waits for hosted identity (signed in: ${signedIn})`, async ({ page }) => {

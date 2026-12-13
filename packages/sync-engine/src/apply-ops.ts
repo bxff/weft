@@ -1,23 +1,14 @@
-/**
- * Apply local entity ops to a document + overlay pair. Pure with respect to
- * inputs (mutates the passed doc/overlay, which callers clone): the same op
- * list can be re-applied to fresher bytes during a 409 rebase or an offline
- * reconcile — ops describe intent, not byte positions.
- */
-
 import {
     RmDocument,
     Pen,
     crdtId,
     crdtIdKey,
-    isEndMarker,
     lww,
     uuidToBytesLE,
     createRootText,
     insertText,
     insertFormatCode,
     deleteText,
-    rootTextCharPositions,
     setParagraphStyle,
     type CrdtId,
     type Point,
@@ -25,9 +16,8 @@ import {
     type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
-import { Hash } from 'fast-sha256'
 import { RefResolver } from './refs'
-import { compareVersion, currentObjectVersion, idToOpRef, lineBlockToAddOp, mergeBrowserOrder, mergeShapeOpacity, type Op } from './ops'
+import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
 import type { ItemRef, OpVersion, OverlayDocument, OverlayShape, RenderedPart } from './types'
 
 export interface ProjectedPart {
@@ -42,16 +32,15 @@ export interface LayerRef {
 }
 
 export function layerRefToId(doc: RmDocument, ref: LayerRef): CrdtId | null {
-    if (ref.authorUuid === null) return crdtId(0, ref.clock)
-    for (const [index, uuid] of doc.authorTable()) {
-        if (uuid.toLowerCase() === ref.authorUuid.toLowerCase()) return crdtId(index, ref.clock)
-    }
-    return null
+    // An author and node record can outlive the layer's group membership.
+    const slot = ref.authorUuid === null ? 0 : [...doc.authorTable()].find(
+        ([, uuid]) => uuid.toLowerCase() === ref.authorUuid?.toLowerCase(),
+    )?.[0]
+    return doc.layers().find(({ nodeId }) => nodeId.part1 === slot && nodeId.part2 === ref.clock)?.nodeId ?? null
 }
 
 export function hasLayer(doc: RmDocument, ref: LayerRef) {
-    const id = layerRefToId(doc, ref)
-    return !!id && doc.layers().some(layer => layer.nodeId.part1 === id.part1 && layer.nodeId.part2 === id.part2)
+    return layerRefToId(doc, ref) !== null
 }
 
 export function layerIdToRef(doc: RmDocument, id: CrdtId): LayerRef {
@@ -63,10 +52,6 @@ export function layerIdToRef(doc: RmDocument, id: CrdtId): LayerRef {
 export type LocalOp =
     | {
           type: 'upsert-shape'
-          /** `version` (inside `shape`) is stamped by the producer at edit-
-           *  capture (wall-clock ms + clientId, D7) and reproduced verbatim onto
-           *  the delta, so the edit-time timestamp survives rebase/replay (never
-           *  the later apply time). */
           shape: Omit<OverlayShape, 'rendered' | 'state'>
           parts: ProjectedPart[]
           /** Target layer; omitted = the document's default (first) layer. */
@@ -91,9 +76,7 @@ export type LocalOp =
     | { type: 'create-layer'; label: string }
     | { type: 'set-layer-visible'; layer: LayerRef; visible: boolean }
     | {
-          /** Insert an embedded image. The caller uploads the asset
-           *  bytes to <doc>/<page>/<filename> BEFORE applying (the op only
-           *  writes the .rm registry + placement). */
+          /** The notebook commits the image and its placement together. */
           type: 'insert-image'
           /** Canonical uuid string naming the asset. */
           assetUuid: string
@@ -114,15 +97,7 @@ export type LocalOp =
           vertices: number[]
       }
     | {
-          /** Device typed-text edits (the page's text COLUMN), applied via
-           *  the rm-format text CRDT under our author identity. No op-channel
-           *  form — snapshot fallback, like layer ops. Char ids travel as
-           *  "part1:part2" keys. */
           type: 'edit-root-text'
-          /** Portable, journal-scoped identity of IDs minted by this edit. */
-          textIntentId?: string
-          /** Rich plans are only valid against the complete text they were composed on. */
-          expectedTextBasis?: string
           /** Create the column first (pages with no text; device defaults). */
           create?: { posX?: number; posY?: number; width?: number }
           /** Either a text run or a chain of inline format codes (1/2 bold
@@ -132,203 +107,17 @@ export type LocalOp =
           /** [anchor char key, ParagraphStyle, wire extra bytes (size /
            *  indent property pairs) or undefined, native indent override?] LWW sets.
            * A persisted boolean uses the legacy clear-indent flag. */
-          styles?: [anchor: string, style: number, extra?: number[], indent?: number | null | boolean][]
+          styles?: [anchor: string, style: number, extra?: number[] | undefined, indent?: number | null | boolean][]
       }
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
-
-export class NativeTextReferenceConflict extends Error {}
-
-export type RootTextEdit = Extract<LocalOp, { type: 'edit-root-text' }>
-
-export function nativeTextPlanBasis(doc: RmDocument): string {
-    const digest = new Hash()
-    const encoder = new TextEncoder()
-    // Each versioned record is unambiguously framed: JSON escapes newlines
-    // in text or IDs. Feed one record at a time rather than holding a
-    // duplicate of the whole pre-edit document in memory or in the journal.
-    const add = (record: unknown) => digest.update(encoder.encode(JSON.stringify(record) + '\n'))
-    add(['weft-native-text-plan-basis', 1])
-    const block = doc.rootTextBlock
-    if (block) {
-        const authors = doc.authorTable()
-        const ref = (id: CrdtId) => [
-            id.part1 === 0 ? 'system' : (authors.get(id.part1)?.toLowerCase() ?? `unmapped:${id.part1}`),
-            id.part2,
-        ] as const
-        const text = block.text
-        add(['layout', text.posX, text.posY, text.width])
-        for (const item of block.textItems) {
-            add(['item', ref(item.itemId), ref(item.leftId), ref(item.rightId), item.deletedLength, item.value])
-        }
-        const styles = [...text.styles].map(([key, style]) => {
-            const [slot, clock] = key.split(':').map(Number)
-            return [ref(crdtId(slot!, clock!)), ref(style.timestamp), style.value,
-                style.extra ? Array.from(style.extra) : null] as const
-        }).sort(([a], [b]) => (a[0] === b[0] ? a[1] - b[1] : a[0] < b[0] ? -1 : 1))
-        for (const style of styles) add(['style', ...style])
-    }
-    return 'sha256-v1:' + Array.from(digest.digest(), byte => byte.toString(16).padStart(2, '0')).join('')
-}
-
-export function mapRootTextReferences(
-    edit: RootTextEdit,
-    convert: (key: string) => string,
-): RootTextEdit {
-    return {
-        ...edit,
-        ...(edit.inserts && { inserts: edit.inserts.map(ins => ({
-            ...ins, afterKey: ins.afterKey === null ? null : convert(ins.afterKey),
-        })) }),
-        ...(edit.deleteKeys && { deleteKeys: edit.deleteKeys.map(convert) }),
-        ...(edit.styles && { styles: edit.styles.map(([key, ...style]): NonNullable<RootTextEdit['styles']>[number] =>
-            [convert(key), ...style]) }),
-    }
-}
-
-function portableTextId(authors: ReadonlyMap<number, string>, id: CrdtId): string {
-    if (id.part1 === 0) return `0@${id.part2}`
-    const uuid = authors.get(id.part1)
-    if (!uuid) throw new Error('Unknown native text author')
-    return `${uuid.toLowerCase()}@${id.part2}`
-}
-
-export function captureTextReferences(
-    doc: RmDocument, edit: RootTextEdit, intent: string, minted: ReadonlyMap<string, CrdtId>,
-    committedBasis?: RmDocument,
-): RootTextEdit {
-    const authors = doc.authorTable()
-    const fromView = new Map([...minted].map(([key, id]) => [crdtIdKey(id), key]))
-    let committedReference: ReturnType<typeof indexTextReferences> | undefined
-    let needsBasis = false
-    const captured = mapRootTextReferences(edit, key => {
-        const [slot, clock] = key.split(':').map(Number)
-        if (!Number.isSafeInteger(slot) || !Number.isSafeInteger(clock)) throw new Error('Invalid native text reference')
-        const provisional = fromView.get(key)
-        if (!committedBasis && provisional) return provisional
-        const portable = portableTextId(authors, crdtId(slot!, clock!))
-        if (provisional) needsBasis = true
-        else if (committedBasis && committedBasis !== doc && !needsBasis) {
-            // A legacy pending insertion has no symbolic id in the view.
-            // Its reference still needs proof if the committed text lacks it.
-            committedReference ??= indexTextReferences(committedBasis, new Map())
-            try { committedReference(portable, true) } catch (error) {
-                if (!(error instanceof NativeTextReferenceConflict)) throw error
-                needsBasis = true
-            }
-        }
-        return portable
-    })
-    if (needsBasis && captured.expectedTextBasis === undefined) captured.expectedTextBasis = nativeTextPlanBasis(doc)
-    return { ...captured, textIntentId: intent }
-}
-
-function indexTextReferences(
-    doc: RmDocument, minted: ReadonlyMap<string, CrdtId>,
-): (key: string, style?: boolean) => CrdtId {
-    const slots = new Map<string, number[]>()
-    for (const [slot, uuid] of doc.authorTable()) {
-        if (slot === 0) continue
-        const key = uuid.toLowerCase()
-        const assigned = slots.get(key)
-        if (assigned) assigned.push(slot)
-        else slots.set(key, [slot])
-    }
-    const current = doc.rootTextBlock
-    const ranges = new Map<number, { start: number; end: number }[]>()
-    for (const item of current?.textItems ?? []) {
-        const count = item.deletedLength || (typeof item.value === 'string' ? [...item.value].length : 1)
-        const { part1: slot, part2: start } = item.itemId
-        let spans = ranges.get(slot)
-        if (!spans) ranges.set(slot, spans = [])
-        spans.push({ start, end: start + count })
-    }
-    for (const spans of ranges.values()) {
-        spans.sort((a, b) => a.start - b.start)
-        for (let i = 1; i < spans.length; i++) spans[i]!.end = Math.max(spans[i]!.end, spans[i - 1]!.end)
-    }
-    const exists = (id: CrdtId, style: boolean) => {
-        const spans = ranges.get(id.part1)
-        let lo = 0, hi = spans?.length ?? 0
-        while (lo < hi) {
-            const middle = (lo + hi) >>> 1
-            if (spans![middle]!.start <= id.part2) lo = middle + 1
-            else hi = middle
-        }
-        return (lo > 0 && id.part2 < spans![lo - 1]!.end) ||
-            (style && (isEndMarker(id) || current?.text.styles.has(crdtIdKey(id)) === true))
-    }
-    return (key, style = false) => {
-        const provisional = minted.get(key)
-        if (provisional && exists(provisional, style)) return provisional
-        const [author, rawClock] = key.split('@')
-        const clock = Number(rawClock)
-        if (Number.isSafeInteger(clock) && clock >= 0) {
-            const matching = author === '0' ? [0] : (slots.get(author!) ?? [])
-            const candidates = matching.map(slot => crdtId(slot, clock)).filter(id => exists(id, style))
-            if (candidates.length === 1) return candidates[0]!
-            if (candidates.length > 1) throw new NativeTextReferenceConflict('Ambiguous native text identity')
-        }
-        throw new NativeTextReferenceConflict('Target native text identity is missing from the current checkpoint')
-    }
-}
-
-export function publicationTextReferences(doc: RmDocument, minted: ReadonlyMap<string, CrdtId>): Record<string, string> {
-    const authors = doc.authorTable()
-    return Object.fromEntries([...minted].map(([key, id]) => [key, portableTextId(authors, id)]))
-}
-
-export function resolveAcceptedTextIds(
-    doc: RmDocument, aliases: Readonly<Record<string, string>>,
-): (logical: string) => string {
-    const authors = doc.authorTable()
-    const text = doc.rootTextBlock?.text
-    const current = new Map<string, string | null>()
-    for (const entry of text ? rootTextCharPositions(text) : []) {
-        const wire = portableTextId(authors, entry.id)
-        const logical = Object.hasOwn(aliases, wire) ? aliases[wire]! : wire
-        const previous = current.get(logical)
-        current.set(logical, previous !== undefined && previous !== wire ? null : wire)
-    }
-    return logical => {
-        const wire = current.get(logical)
-        if (!wire) throw new NativeTextReferenceConflict('The accepted text ID cannot be verified in the current checkpoint')
-        return wire
-    }
-}
-
-export function acceptedTextEdit(
-    edit: LocalOp, accepted: Readonly<Record<string, string>>, resolve?: (logical: string) => string,
-): LocalOp {
-    if (edit.type !== 'edit-root-text' || !edit.textIntentId) return edit
-    return mapRootTextReferences(edit, key => {
-        if (!Object.hasOwn(accepted, key)) return key
-        const logical = accepted[key]!
-        return resolve ? resolve(logical) : logical
-    })
-}
 
 export interface ApplyOptions {
     authorUuid: string
     pen?: Pen | undefined
 }
 
-/**
- * Result of applying local ops. `deltas` are the commutative,
- * id-anchored CRDT ops the apply minted — ship them on the op channel and
- * replay them (applyInkDeltas + overlay upserts) to reproduce this exact state
- * on any peer. Callers that only want the in-place mutation can ignore it.
- *
- * `complete` is true only when EVERY applied op is fully captured by `deltas`.
- * Image and layer ops have no replayable ink delta yet (InkDeltaApplier rejects
- * image adds; layers have no op form), so when one of those is applied `deltas`
- * omits it and `complete` is false — the caller MUST fall back to a snapshot for
- * convergence rather than trusting the op log alone. This keeps the op log free
- * of un-replayable entries (no partial image move = no orphaned tombstone).
- */
 export interface ApplyResult {
-    deltas: Op[]
-    complete: boolean
     imageMoves?: Map<ImageMoveOp, ItemRef>
 }
 
@@ -337,7 +126,6 @@ export function applyOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
-    mintedText = new Map<string, CrdtId>(),
 ): ApplyResult {
     if (ops.length > 1) {
         const existing = new Set(overlay.shapes.map((shape) => shape.shapeId))
@@ -349,10 +137,10 @@ export function applyOps(
         const parent = freshShapes ? doc.defaultLayerId() : null
         if (parent) {
             return doc.withLineAppender(opts.authorUuid, (_append, appendBatch) =>
-                applyLocalOps(doc, overlay, ops, opts, mintedText, (lines) => appendBatch(lines, parent)))
+                applyLocalOps(doc, overlay, ops, opts, (lines) => appendBatch(lines, parent)))
         }
     }
-    return applyLocalOps(doc, overlay, ops, opts, mintedText)
+    return applyLocalOps(doc, overlay, ops, opts)
 }
 
 function applyLocalOps(
@@ -360,26 +148,13 @@ function applyLocalOps(
     overlay: OverlayDocument,
     ops: LocalOp[],
     opts: ApplyOptions,
-    mintedText: Map<string, CrdtId>,
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
-    const deltas: Op[] = []
     let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
-        deltas.push({
-            op: 'upsert-object', id: shape.shapeId, objType: shape.kind, props: shape.props,
-            transform: { x: shape.x, y: shape.y, rotation: shape.rotation },
-            ...(shape.coordinateSpace && { coordinateSpace: shape.coordinateSpace }),
-            ...(shape.opacity !== undefined && { opacity: shape.opacity }),
-            ...(shape.opacityVersion && { opacityVersion: shape.opacityVersion }),
-            rendered: shape.rendered, version: shape.version, renderRevision: shape.renderRevision,
-            ...(shape.browserIndex !== undefined && { browserIndex: shape.browserIndex }),
-            ...(shape.browserIndexVersion && { browserIndexVersion: shape.browserIndexVersion }),
-        })
     }
-    let complete = true
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]!
         switch (op.type) {
@@ -393,16 +168,6 @@ function applyLocalOps(
                 break
             }
             case 'upsert-shape': {
-                // Wall-clock LWW register: applyOps is ALSO a merge site —
-                // in op-mode runReconcileOps pulls foreign ops BEFORE it pushes,
-                // so a STALE local pending upsert can meet a NEWER already-merged
-                // remote edit to the same id here. Enforce the same
-                // strictly-greater guard as mergeOverlayOp: if the incoming
-                // version is not strictly newer than the currently-stored version
-                // (live shape OR tombstone), drop the whole mutation — do not
-                // mint strokes, do not tombstone the winner's ink, do not emit an
-                // upsert-object delta. Otherwise the loser would clobber the
-                // winner and (via the ink-reconcile path) even propagate back.
                 const currentVersion = currentObjectVersion(overlay, op.shape.shapeId)
                 const existing = overlay.shapes.find((s) => s.shapeId === op.shape.shapeId)
                 const deletedAt = overlay.tombstones?.[op.shape.shapeId]
@@ -503,9 +268,6 @@ function applyLocalOps(
                 // shape, detached included (re-attach re-projects from props;
                 // the old surviving strokes must die or they linger as loose
                 // double-rendered ink — pruneInkShapes keys on exactly this).
-                // Skip the delta for already-dead items (a repair
-                // re-projection's dropped part was erased by the device —
-                // re-shipping its tombstones is redundant wire noise).
                 if (existing) {
                     const resolver = new RefResolver(doc)
                     for (const part of existing.rendered) {
@@ -513,9 +275,7 @@ function applyLocalOps(
                         for (const ref of part.items) {
                             const id = resolver.toId(ref)
                             if (!id) continue
-                            const wasLive = (doc.findLineItem(id)?.deletedLength ?? 1) === 0
                             doc.tombstone(id)
-                            if (wasLive) deltas.push({ op: 'tombstone', id: idToOpRef(doc, id) })
                         }
                     }
                 }
@@ -557,8 +317,6 @@ function applyLocalOps(
                     authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}),
                 })
                 const resolver = new RefResolver(doc) // author table stable post-append
-                // capture every minted line as an addItem delta (origins verbatim)
-                for (const block of blocks) deltas.push(lineBlockToAddOp(doc, block))
                 const freshRendered = new Map<string, RenderedPart>()
                 let cursor = 0
                 for (const part of freshParts) {
@@ -584,34 +342,23 @@ function applyLocalOps(
             case 'remove-shape': {
                 // LWW register: a STALE delete (version <= the stored
                 // version) must not remove a newer live shape or overwrite a
-                // newer tombstone. Same strictly-greater guard as mergeOverlayOp.
+                // newer tombstone.
                 const currentVersion = currentObjectVersion(overlay, op.shapeId)
                 if (currentVersion !== null && compareVersion(op.version, currentVersion) <= 0) {
                     break // stale/idempotent
                 }
                 const existing = overlay.shapes.find((s) => s.shapeId === op.shapeId)
-                // Unknown id -> deliberate no-op (no tombstone, no delta). This
-                // differs from mergeOverlayOp, which tombstones unknown ids —
-                // correct there because remote deletes can arrive before their
-                // upsert. remove-shape is a PRODUCER-side op: the user can only
-                // delete a shape their editor shows, so an unknown id here is a
-                // ghost (already removed), and minting a tombstone would ship a
-                // delete-object for a shape no peer has.
                 if (!existing) break
                 const resolver = new RefResolver(doc)
                 for (const part of existing.rendered) {
                     for (const ref of part.items) {
                         const id = resolver.toId(ref)
-                        if (id) {
-                            doc.tombstone(id)
-                            deltas.push({ op: 'tombstone', id: idToOpRef(doc, id) })
-                        }
+                        if (id) doc.tombstone(id)
                     }
                 }
                 overlay.shapes = overlay.shapes.filter((s) => s.shapeId !== op.shapeId)
                 overlay.tombstones ??= {}
                 overlay.tombstones[op.shapeId] = op.version
-                deltas.push({ op: 'delete-object', id: op.shapeId, version: op.version })
                 break
             }
             case 'release-shape': {
@@ -628,14 +375,9 @@ function applyLocalOps(
                 overlay.shapes = overlay.shapes.filter((s) => s.shapeId !== op.shapeId)
                 overlay.tombstones ??= {}
                 overlay.tombstones[op.shapeId] = op.version
-                deltas.push({ op: 'delete-object', id: op.shapeId, version: op.version })
                 break
             }
             case 'insert-image': {
-                // image adds have no replayable ink delta yet (InkDeltaApplier
-                // rejects them): force snapshot fallback rather than emit an op
-                // the consumer can't replay.
-                complete = false
                 const author = doc.resolveAuthor(opts.authorUuid)
                 // registry: ensure a SceneImageInfo block carries this asset
                 let info = doc.blocks.find((b) => b.type === 'sceneImageInfo')
@@ -680,7 +422,6 @@ function applyLocalOps(
                 break
             }
             case 'move-image': {
-                complete = false // tombstone+re-add of an image: not op-replayable yet
                 const resolver = new RefResolver(doc)
                 const authorUuid = op.item.authorUuid.toLowerCase()
                 const matches = doc.blocks.filter(block =>
@@ -700,41 +441,26 @@ function applyLocalOps(
                 break
             }
             case 'edit-root-text': {
-                complete = false // text ops have no op form yet (snapshot fallback)
-                if (op.expectedTextBasis !== undefined && nativeTextPlanBasis(doc) !== op.expectedTextBasis) {
-                    throw new NativeTextReferenceConflict('Native text changed before the complete formatting plan could publish')
+                const parseKey = (key: string): CrdtId => {
+                    const [a, b] = key.split(':').map(Number)
+                    return crdtId(a!, b!)
                 }
-                const parseKey = op.textIntentId
-                    ? indexTextReferences(doc, mintedText)
-                    : (key: string): CrdtId => {
-                        const [a, b] = key.split(':').map(Number)
-                        return crdtId(a!, b!)
-                    }
                 // Resolve every input against the starting view, before any
                 // writes. Internally chained format codes mint their own ids.
                 const anchors = op.inserts?.map(ins => ins.afterKey ? parseKey(ins.afterKey) : null)
                 const deleted = op.deleteKeys?.map(key => parseKey(key))
-                const styles = op.styles?.map(([key, ...style]) => [parseKey(key, true), ...style] as const)
+                const styles = op.styles?.map(([key, ...style]) => [parseKey(key), ...style] as const)
                 if (op.create && !doc.rootTextBlock) createRootText(doc, op.create)
-                let ordinal = 0
-                const record = (id: CrdtId, count: number) => {
-                    if (!op.textIntentId) return
-                    for (let i = 0; i < count; i++) {
-                        mintedText.set(`${op.textIntentId}:${ordinal++}`, crdtId(id.part1, id.part2 + i))
-                    }
-                }
                 for (const [i, ins] of (op.inserts ?? []).entries()) {
                     let after = anchors![i]!
                     if (ins.text !== undefined) {
-                        const id = insertText(doc, after, ins.text, { authorUuid: opts.authorUuid })
-                        record(id, [...ins.text].length)
+                        insertText(doc, after, ins.text, { authorUuid: opts.authorUuid })
                     }
                     for (const code of ins.codes ?? []) {
                         // chain: each code lands right after the previous one
                         after = insertFormatCode(doc, after, code, {
                             authorUuid: opts.authorUuid,
                         })
-                        record(after, 1)
                     }
                 }
                 if (deleted?.length) deleteText(doc, deleted)
@@ -751,12 +477,10 @@ function applyLocalOps(
                 break
             }
             case 'create-layer': {
-                complete = false // layer ops have no op form yet (snapshot fallback)
                 doc.createLayer(op.label, { authorUuid: opts.authorUuid })
                 break
             }
             case 'set-layer-visible': {
-                complete = false // layer ops have no op form yet (snapshot fallback)
                 const id = layerRefToId(doc, op.layer)
                 if (id) doc.setLayerVisible(id, op.visible, { authorUuid: opts.authorUuid })
                 break
@@ -765,10 +489,7 @@ function applyLocalOps(
                 const resolver = new RefResolver(doc)
                 for (const ref of op.items) {
                     const id = resolver.toId(ref)
-                    if (id) {
-                        doc.tombstone(id)
-                        deltas.push({ op: 'tombstone', id: idToOpRef(doc, id) })
-                    }
+                    if (id) doc.tombstone(id)
                 }
                 break
             }
@@ -777,7 +498,7 @@ function applyLocalOps(
                 // can mint IDs or change the file-order frontier.
                 let move = op
                 let resolver = new RefResolver(doc)
-                let authors: Map<number, string> | undefined
+                let registered = false
                 doc.withLineAppender(opts.authorUuid, (append) => {
                     while (true) {
                         // Registration is visible to the next intent. The
@@ -803,13 +524,11 @@ function applyLocalOps(
                                 }))
                             const line = { ...block.line, points, moveId: id }
                             doc.tombstone(id)
-                            const added = append(line, block.parentId)
-                            if (!authors) {
-                                authors = doc.authorTable()
+                            append(line, block.parentId)
+                            if (!registered) {
+                                registered = true
                                 resolver = new RefResolver(doc)
                             }
-                            deltas.push({ op: 'tombstone', id: idToOpRef(doc, id, authors) })
-                            deltas.push(lineBlockToAddOp(doc, added, authors))
                         }
                         const next = ops[i + 1]
                         if (next?.type !== 'transform-ink') break
@@ -821,7 +540,7 @@ function applyLocalOps(
             }
         }
     }
-    return { deltas, complete, ...(imageMoves && { imageMoves }) }
+    return imageMoves ? { imageMoves } : {}
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

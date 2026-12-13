@@ -4,8 +4,8 @@ import { base, build, files, version } from '$service-worker'
 const worker = self as unknown as ServiceWorkerGlobalScope
 const cachePrefix = `weft-shell:${worker.registration.scope}:`
 const cacheName = cachePrefix + version
-const shell = `${base}/app/shell/shell.html`
-const cleanShell = `${base}/app/shell/shell`
+const shell = `${base}/library.html`
+const cleanShell = `${base}/library`
 const environment = `${base}/_app/env.js`
 const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
 const manifestPath = `${base}/_app/offline-notebook.json`
@@ -222,11 +222,7 @@ worker.addEventListener('fetch', (event) => {
     const url = new URL(request.url)
     if (request.method !== 'GET' || url.origin !== worker.location.origin) return
 
-    if (request.mode === 'navigate' && url.pathname.startsWith(`${base}/app/`) &&
-        /^\/app\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/?$/.test(url.pathname.slice(base.length))) {
-        // A worker-forwarded reload can lose the navigation headers that
-        // the relay uses to distinguish notebook routes from asset requests.
-        // This public shell serves the same notebook route in either case.
+    if (request.mode === 'navigate' && (url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
         event.respondWith((async () => {
             try {
                 const response = await fetch(request)

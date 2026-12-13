@@ -36,7 +36,6 @@ rsync "$@"
 {
     cd src
     "$HOME/.bun/bin/bun" install --frozen-lockfile --filter @weft/cloud
-    bash scripts/setup-pdf-parser.sh
     export XDG_RUNTIME_DIR="/run/user/$(id -u)"
     systemctl --user restart weft-cloud
     sleep 2

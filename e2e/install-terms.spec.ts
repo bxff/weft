@@ -3,7 +3,7 @@ import { startTestRelay } from './test-relay'
 
 test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }, testInfo) => {
     const password = 'setup-test-password'
-    const relay = await startTestRelay({ WEFT_PASSWORD: password, CLOUD_DEV_USER: '', WEFT_ENCRYPTED_SYNC: 'only' },
+    const relay = await startTestRelay({ WEFT_PASSWORD: password },
         { db: testInfo.outputPath('setup.db'), staticDir: 'apps/web/build' })
     try {
         await page.goto(relay.origin + '/install')

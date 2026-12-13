@@ -1,8 +1,3 @@
-/**
- * API-key management client. Keys let a third-party app act on the user's
- * notes via the same cloud API. Management calls require a session token: an
- * API key cannot mint/list/revoke keys.
- */
 import { clerkEnabled, getAuthToken, guardedBearer, guardedPageScope, selfHostExpiry, watchGuardedPageScope, type GuardedPageScope } from './auth'
 
 export interface AccessEntry {
@@ -71,8 +66,8 @@ function accessFor(scope: GuardedPageScope, lock: () => void) {
     return {
         scope, token, current, lock, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
-        keys: () => request<{ keys: AccessEntry[]; encryptedSync?: boolean; encryptedOnly?: boolean }>('keys'),
-        create: (label: string, encrypted: boolean) => request<{ id: string; key: string }>(encrypted ? 'keys/encrypted' : 'keys', 'POST', label),
+        keys: () => request<{ keys: AccessEntry[] }>('keys'),
+        create: (label: string) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label),
         pair: async () => (await request<{ token: string }>('pair/encrypted', 'POST', 'Encrypted notebook')).token,
         revoke: (kind: 'device' | 'key', id: string) => request<void>(kind + 's/' + encodeURIComponent(id), 'DELETE'),
     }

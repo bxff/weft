@@ -3,9 +3,7 @@ import { Database } from "bun:sqlite";
 import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { EncryptedRevisions } from "./encrypted-revisions";
-import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
-import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
-import { RETENTION_CAPSULE_STORAGE_KEY } from "./retention-capsule";
+import { durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 
 export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
@@ -186,6 +184,7 @@ export function requireWitnessEnrollment(dbPath: string | undefined, binding: st
       !lstatSync(dbPath + "-files", { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error("Hosted deletion witness requires existing relay storage");
   }
+  EncryptedRevisions.preflight(dbPath);
   const db = new Database(dbPath, { readonly: true });
   try {
     if (db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(RESTORE_WITNESS_KEY)?.value !== binding) {
@@ -198,8 +197,12 @@ export function requireWitnessEnrollment(dbPath: string | undefined, binding: st
 export function enrollDeletionWitness(dbPath: string, env: NodeJS.ProcessEnv, witness: WitnessSnapshot): void {
   const filesDir = dbPath + "-files";
   if (!lstatSync(dbPath).isFile() || !lstatSync(filesDir).isDirectory()) throw new Error("Expected the existing relay storage");
+  EncryptedRevisions.preflight(dbPath);
   const db = new Database(dbPath, { readwrite: true, create: false });
-  try { guardDeletionLedgerStartup(db, dbPath, filesDir, env, witness, true); }
+  try {
+    EncryptedRevisions.open(db, true);
+    guardDeletionLedgerStartup(db, dbPath, filesDir, env, witness, true);
+  }
   finally { db.close(); }
 }
 
@@ -241,9 +244,14 @@ export function restoreWithLedger(options: {
     // External ledger reads are one SQLite snapshot. No live primary should exist during restore.
     const archiveDb = join(archive, "weft.db"), files = join(archive, "files");
     checkTree(archiveDb);
-    checkTree(files);
+    // Older encrypted archives included empty snapshots and capsules directories.
+    if (!lstatSync(files).isDirectory() || readdirSync(files).some(name =>
+        !["snapshots", "capsules"].includes(name) || !lstatSync(join(files, name)).isDirectory() ||
+        readdirSync(join(files, name)).length > 0)) {
+      throw new Error("Unexpected external files in encrypted archive");
+    }
     cpSync(archiveDb, path, { errorOnExist: true });
-    cpSync(files, path + "-files", { recursive: true, errorOnExist: true });
+    mkdirSync(path + "-files");
     const db = new Database(path, { readwrite: true, create: false });
     try {
       const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
@@ -262,7 +270,7 @@ export function restoreWithLedger(options: {
       const digest = EncryptedRevisions.backupDigest(db);
       const summary = join(archive, "encrypted.sha256");
       const stat = lstatSync(summary, { throwIfNoEntry: false });
-      if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest?.checksum : digest?.required) {
+      if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest.checksum : digest.required) {
         throw new Error("Encrypted history differs from the backup");
       }
       const intents = options.witness
@@ -274,20 +282,6 @@ export function restoreWithLedger(options: {
       }
       initAccountPurge(db);
       replayDeletionFences(db, intents);
-      for (const { user_id } of intents) {
-        for (;;) {
-          const { removed, remaining } = drainAccountPurge(db, path + "-files", user_id);
-          if (!remaining) break;
-          if (!removed) throw new Error("Restore cannot finish a recorded deletion; shared or unsafe file");
-        }
-      }
-      const buffer = new Uint8Array(128 * 1024);
-      for (const { folder, name, size, digest } of backupBlobReferences(db)) {
-        verifyAndSyncBlob(join(path + "-files", folder, name), size, digest, buffer);
-      }
-      // Copies restored from an older recovery point must never adopt or
-      // clean the original primary's external capsule directory.
-      db.run("INSERT OR REPLACE INTO config(key,value) VALUES (?,?)", [RETENTION_CAPSULE_STORAGE_KEY, crypto.randomUUID()]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
     checkTree(staging, true);

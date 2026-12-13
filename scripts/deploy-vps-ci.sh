@@ -174,7 +174,7 @@ trap 'exit 143' TERM
 mkdir -- "$stage"
 tar -xzf - -C "$stage"
 test -s "$stage/apps/cloud/src/server.ts"
-(cd "$stage" && "$bun" install --frozen-lockfile --filter @weft/cloud && bash scripts/setup-pdf-parser.sh)
+(cd "$stage" && "$bun" install --frozen-lockfile --filter @weft/cloud)
 mv -T -- "$live" "$prior"
 mv -T -- "$stage" "$live"
 timeout 30 "${service[@]}" restart weft-cloud

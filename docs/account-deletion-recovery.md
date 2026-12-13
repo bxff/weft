@@ -1,24 +1,38 @@
 # Hosted account-deletion recovery
 
-A hosted relay can record each deletion in an independent witness before it fences the account and returns `202`. The Worker and its D1 database retain only an encrypted Clerk user ID, a keyed digest for deduplication, and the provider binding. The local SQLite ledger mirrors the witness and belongs outside the relay database, blob tree, and app backup directory.
+These procedures apply to encrypted-only Clerk deployments. For a v1 or mixed backup, use the matching previous release to restore and replay deletions in isolation. Then [migrate a closed copy](../tools/migrate/README.md) to a fresh deployment. Neither enrollment nor witness adoption converts the old notebook schema.
 
-Every startup of an enrolled relay reads the witness before listening, validates and extends the local mirror, and applies deletion fences. This also applies with the account-deletion UI disabled. The relay refuses startup when the data volume is missing, the witness is unavailable, or the mirror and witness disagree. An uncertain append keeps the affected account closed and pauses new deletion requests while the relay retries that same intent. Unrelated accounts remain online. A confirmed pre-write rejection allows the requester to try again. On restart the relay checks and replays any receipt that reached D1.
+A hosted relay can record each deletion in an independent witness before closing the account. The Worker and its D1 database keep the encrypted Clerk user ID, a keyed digest for deduplication and the provider binding. The relay’s SQLite ledger mirrors the witness. Keep it outside the relay data and backup directories.
 
-In Compose, pass these variables to the cloud service and mount the local ledger directory there.
+At every startup, including when the deletion UI is disabled, an enrolled relay reads the witness and replays deletions before listening. A missing data volume, unavailable witness or conflicting mirror blocks startup. An uncertain append keeps the affected account closed and pauses new deletion requests while the relay retries the same intent. Other accounts remain available. A confirmed rejection before the write lets the requester retry.
 
 ## Enroll an existing deployment
 
-1. Provision the [private deletion witness](../infra/deletion-witness/) for one deployment. Keep the Worker token and the 32-byte base64url witness key in the relay secret store. Keep a recoverable copy of the witness key outside the VPS and all restorable images. Changing the token is independent of the encryption key. The key must remain available to decrypt past receipts.
-2. On the current deployment, stop the previous primary and keep public ingress closed during enrollment. Identify the database, blob directory, deployment name, and pinned Clerk instance and issuer from the running deployment and its trusted configuration. Set `WEFT_DELETION_WITNESS_REQUIRED=1` and the witness and ledger environment variables from `.env.example`. Use `WEFT_DELETION_MIN_GENERATION=0` for a fresh witness with no prior accepted deletions. If this deployment already has deletion intents, reconcile the migration before enrollment. A legacy ledger with local-only entries cannot be silently converted into an independently witnessed ledger.
-3. Provision the SQLite mirror once at the selected external path. Use `bun -e 'import { provisionLedger } from "./apps/cloud/src/offline-restore-ledger"; provisionLedger(process.env.WEFT_DELETION_LEDGER_PATH!, process.env.WEFT_DELETION_DEPLOYMENT!)'` from the repository root. The directory must already exist. Keep the file accessible to the relay's service account.
-4. With the old primary still stopped, run `bun apps/cloud/src/restore-backup.ts --offline --witness --adopt-existing-db /path/to/relay.db`. This records the witness enrollment in the existing database after replay. Start the updated relay with the trusted environment and check readiness before reopening ingress.
+1. Provision a [private deletion witness](../infra/deletion-witness/) for this deployment. Keep the Worker token and 32-byte base64url witness key in the relay secret store. Keep a recoverable copy of the key outside the server and its backups. You can rotate the Worker token independently. The original encryption key is required to read earlier receipts.
+2. Identify the encrypted database, matching `-files` directory, deployment name, [Clerk instance and issuer](account-deletion-key-rotation.md) from trusted configuration. Stop the primary and keep public access closed. Export the witness and ledger settings shown in [`.env.example`](../.env.example), including `WEFT_DELETION_WITNESS_REQUIRED=1`. For Compose, also pass them to `cloud` and mount the mirror directory. Use `WEFT_DELETION_MIN_GENERATION=0` only for a fresh witness with no prior accepted deletions. Resolve any local-only intents before enrollment.
+3. If you need a new mirror, create its parent directory and run this command once from the repository root using the service account.
+
+```sh
+bun --no-env-file -e 'import { provisionLedger } from "./apps/cloud/src/offline-restore-ledger"; provisionLedger(process.env.WEFT_DELETION_LEDGER_PATH!, process.env.WEFT_DELETION_DEPLOYMENT!)'
+```
+
+Enroll the existing database while the relay is stopped. Use paths accessible to the process running the command.
+
+```sh
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
+  --adopt-existing-db /path/to/weft.db
+```
+
+Restart with the trusted settings. Check `/api/health` for `encryptedOnly: true` and `authMode: "clerk"`. If you enabled `WEFT_ACCOUNT_DELETION=1`, check that `accountDeletion` becomes `true` after provider verification.
 
 ## Restore a backup
 
-Keep the previous primary stopped and keep public ingress closed while selecting trusted storage. Obtain the witness endpoint, token, encryption key, provider binding, deployment name, and trusted generation from outside the selected archive or disk image. On a replacement host, provision an empty SQLite mirror at the external path if none is available. The command checks a retained mirror against the current witness and catches up a stale copy.
+Stop the previous primary and keep public access closed. Obtain the endpoint, token, witness key, provider binding, deployment name and trusted minimum generation independently of the archive. Export those settings as above. On a replacement host, provision a new mirror if needed. The command compares an existing mirror with the witness and catches up a stale copy.
+
+Select a complete timestamped backup and a fresh destination outside it. If the encrypted archive predates witness enrollment, independently verify its deployment identity before adding `--adopt-witness`.
 
 ```sh
-bun apps/cloud/src/restore-backup.ts --offline --witness \
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
   --archive /path/to/backup \
   --destination /path/to/fresh-restore \
   --ledger "$WEFT_DELETION_LEDGER_PATH" \
@@ -26,4 +40,4 @@ bun apps/cloud/src/restore-backup.ts --offline --witness \
   --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
 ```
 
-The archive and destination must be disjoint. The command copies the backup, replays all intents, drains deleted-account blobs, and validates retained blobs before publishing the destination. For an archive captured before witness enrollment, first verify that it belongs to the same deployment, then add `--adopt-witness` to enroll the copy. An old full-disk image may contain both old data and an old service that bypasses replay. Boot it in isolation and use the current relay and trusted configuration before allowing it to serve traffic. Direct startup on an unmarked database is refused when witness configuration is enabled.
+The command checks the copied database and encrypted history, replays deletion intents and publishes `relay.db` with `relay.db-files/`. Set `CLOUD_DB` to the restored `relay.db`, retain the witness and external ledger settings, and verify readiness before reopening access. Boot old disk images in isolation so an earlier service cannot serve accounts before replay.

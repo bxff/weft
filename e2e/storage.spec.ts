@@ -18,7 +18,7 @@ test.beforeEach(async ({ page }) => {
         contentType: 'text/html', body: '<!doctype html><title>Storage regression</title>',
     }))
     await page.goto('/__storage_test')
-    await page.addScriptTag({ content: `const exports = {}; ${script}; window.storage = new exports.IdbStorage();` })
+    await page.addScriptTag({ content: `const exports = {}; ${script}; window.storage = new exports.IdbStorage('weft-encrypted/test');` })
 })
 
 test('local writes resolve after transaction completion and survive a new connection', async ({ page }) => {
@@ -34,7 +34,7 @@ test('local writes resolve after transaction completion and survive a new connec
         try {
             await storage.set('page:test', new Uint8Array([1, 2, 3]))
             const completeWhenResolved = completed
-            const reopened = new (storage.constructor as typeof IdbStorage)()
+            const reopened = new (storage.constructor as typeof IdbStorage)('weft-encrypted/test')
             const bytes = Array.from((await reopened.get('page:test'))!)
             const keys = await reopened.keys('page:')
             await reopened.delete('page:test')
@@ -46,7 +46,7 @@ test('local writes resolve after transaction completion and survive a new connec
     expect(result).toEqual({ completeWhenResolved: true, bytes: [1, 2, 3], keys: ['page:test'], afterDelete: null })
 })
 
-for (const operation of ['set', 'delete'] as const) {
+for (const operation of ['set', 'delete', 'commitSave'] as const) {
     test(`an aborted ${operation} rejects even after its request succeeds`, async ({ page }) => {
         const result = await page.evaluate(async (operation) => {
             const storage = window.storage
@@ -67,97 +67,39 @@ for (const operation of ['set', 'delete'] as const) {
             let error: string | null = null
             try {
                 if (operation === 'set') await storage.set('page:test', new Uint8Array([9]))
-                else await storage.delete('page:test')
+                else if (operation === 'delete') await storage.delete('page:test')
+                else await storage.commitSave({
+                    expected: [new Uint8Array([7]), null],
+                    checkpoint: [['page:test', new Uint8Array([9])], ['page:cursor', new Uint8Array([10])]],
+                    writes: [['page:edit', new Uint8Array([11])], ['outbox/page', new Uint8Array([9])]], mayWrite: () => true,
+                })
             } catch (caught) {
                 error = (caught as DOMException).name
             } finally {
                 await abortFinished
                 IDBDatabase.prototype.transaction = original
             }
-            return { requestSucceeded, error, saved: Array.from((await storage.get('page:test'))!) }
+            return { requestSucceeded, error, saved: Array.from((await storage.get('page:test'))!), pending: await storage.keys('outbox/') }
         }, operation)
-        expect(result).toEqual({ requestSucceeded: true, error: 'AbortError', saved: [7] })
+        expect(result).toEqual({ requestSucceeded: true, error: 'AbortError', saved: [7], pending: [] })
     })
 }
 
-for (const operation of ['update', 'eviction'] as const) {
-    test(`an aborted checkpoint ${operation} leaves the previous base and cursor together`, async ({ page }) => {
-        const result = await page.evaluate(async operation => {
-            const storage = window.storage
-            const first = 'page:test/base'
-            const second = 'page:test/state'
-            await storage.setPair([first, new Uint8Array([1])], [second, new Uint8Array([2])])
-            const original = IDBDatabase.prototype.transaction
-            let successfulRequests = 0
-            IDBDatabase.prototype.transaction = function (...args: Parameters<typeof original>) {
-                const transaction = original.apply(this, args)
-                if (args[1] === 'readwrite') {
-                    transaction.addEventListener('success', () => {
-                        successfulRequests++
-                        if (successfulRequests === 2) transaction.abort()
-                    }, { capture: true })
-                }
-                return transaction
-            } as typeof original
-
-            let writeError: string | null = null
-            try {
-                if (operation === 'eviction') await storage.delete(first, second)
-                else await storage.setPair([first, new Uint8Array([3])], [second, new Uint8Array([4])])
-            } catch (error) {
-                writeError = (error as DOMException).name
-            } finally {
-                IDBDatabase.prototype.transaction = original
-            }
-            const reopened = new (storage.constructor as typeof IdbStorage)()
-            const previous = (await reopened.getPair(first, second)).map((bytes) => Array.from(bytes!))
-            await reopened.setPair([first, new Uint8Array([3])], [second, new Uint8Array([4])])
-            await storage.setPair([first, new Uint8Array([5])], [second, new Uint8Array([6])], () => false)
-            const replacement = (await storage.getPair(first, second)).map((bytes) => Array.from(bytes!))
-            return { successfulRequests, writeError, previous, replacement }
-        }, operation)
-        expect(result).toEqual({
-            successfulRequests: 2, writeError: 'AbortError', previous: [[1], [2]], replacement: [[3], [4]],
-        })
-    })
-}
-
-test('an aborted transfer retains both old values after both requests succeed', async ({ page }) => {
+test('an older reply cannot clear the retry for a later edit', async ({ page }) => {
     const result = await page.evaluate(async () => {
         const storage = window.storage
-        await storage.set('pending:destination', new Uint8Array([1]))
-        await storage.set('pending:source', new Uint8Array([2]))
-        const original = IDBDatabase.prototype.transaction
-        let successes = 0
-        IDBDatabase.prototype.transaction = function (...args: Parameters<typeof original>) {
-            const tx = original.apply(this, args)
-            tx.addEventListener('success', () => {
-                successes++
-                if (successes === 2) tx.abort()
-            }, { capture: true })
-            return tx
-        } as typeof original
-        let error: string | null = null
-        try {
-            await storage.setAndDelete('pending:destination', new Uint8Array([1, 2]), 'pending:source')
-        } catch (caught) {
-            error = (caught as DOMException).name
-        } finally {
-            IDBDatabase.prototype.transaction = original
-        }
-
-        const reopened = new (storage.constructor as typeof IdbStorage)()
-        const oldDestination = Array.from((await reopened.get('pending:destination'))!)
-        const oldSource = Array.from((await reopened.get('pending:source'))!)
-        await reopened.setAndDelete('pending:destination', new Uint8Array([1, 2]), 'pending:source')
-        return {
-            successes, error, oldDestination, oldSource,
-            destination: Array.from((await storage.get('pending:destination'))!),
-            source: await storage.get('pending:source'),
-        }
+        const head = Uint8Array.of(2)
+        const cursor = Uint8Array.of(3)
+        await storage.commitSave({
+            expected: [null, null], checkpoint: [['editor', head], ['cursor', cursor]],
+            writes: [['outbox/page', head]], mayWrite: () => true,
+        })
+        const stale = Uint8Array.of(1)
+        const outcome = await storage.commitSave({
+            expected: [stale, cursor], checkpoint: [['editor', stale], ['cursor', cursor]],
+            writes: [['outbox/page', null]], mayWrite: () => true,
+        })
+        return [outcome, (await storage.get('editor'))?.[0], (await storage.get('outbox/page'))?.[0]]
     })
-    expect(result).toEqual({
-        successes: 2, error: 'AbortError', oldDestination: [1], oldSource: [2],
-        destination: [1, 2], source: null,
-    })
+    expect(result).toEqual(['conflict', 2, 2])
 })

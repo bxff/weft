@@ -1,12 +1,9 @@
 /**
- * TipTap text flattening for contour projection, and targeted glyph repair.
+ * TipTap text flattening for contour projection.
  * Blocks join by '\n' as a separator, not a terminator (a terminator adds a
  * phantom trailing newline and drops empty paragraphs, collapsing blank lines
  * on-device).
  */
-
-import type { JSONContent } from '@tiptap/core'
-import type { TLRichText } from 'tldraw'
 
 const isTextBlock = (type: string | undefined) => type === 'paragraph' || type === 'heading'
 
@@ -34,53 +31,6 @@ export function textBlocksFromNode(node: unknown): string[] {
 
 export function textFromNode(node: unknown): string {
     return textBlocksFromNode(node).join('\n')
-}
-
-/** Erase at the same code-point positions used by the contour projection.
- * Block separators and hard breaks occupy positions but have no drawn glyph. */
-export function eraseRichTextGlyphs(richText: TLRichText, indices: readonly number[]): TLRichText {
-    if (!indices.length) return richText
-    const removed = new Set(indices)
-    // Projection joins text leaves before iterating code points. A surrogate
-    // pair can span marked leaves, so remove its UTF-16 units together.
-    const units = new Set<number>()
-    let offset = 0
-    let glyph = 0
-    for (const char of textFromNode(richText)) {
-        if (removed.has(glyph)) {
-            for (let i = 0; i < char.length; i++) units.add(offset + i)
-        }
-        offset += char.length
-        glyph++
-    }
-    if (!units.size) return richText
-    let position = 0
-    let seenBlock = false
-
-    const visit = (value: unknown, inline = false): unknown => {
-        if (!value || typeof value !== 'object') return value
-        const node = value as JSONContent
-        if (!inline && isTextBlock(node.type)) {
-            if (seenBlock) position++
-            seenBlock = true
-            inline = true
-        } else if (inline && node.type === 'hardBreak') {
-            position++
-            return node
-        } else if (inline && node.type === 'text' && typeof node.text === 'string') {
-            const text = node.text.split('').filter(() => !units.has(position++)).join('')
-            if (text === node.text) return node
-            return text.length ? { ...node, text } : undefined
-        }
-
-        const { content } = node
-        if (!Array.isArray(content)) return node
-        const next = content.map((child) => visit(child, inline))
-        if (next.every((child, i) => child === content[i])) return node
-        return { ...node, content: next.filter((child) => child !== undefined) }
-    }
-
-    return visit(richText) as TLRichText
 }
 
 /**

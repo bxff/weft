@@ -59,8 +59,8 @@ describe('mergeOverlayDocuments', () => {
         const incoming = doc([], { s1: { ts: 6, actor: 'a' }, other: { ts: 2, actor: 'a' } })
         const m = mergeOverlayDocuments(local, incoming)
         expect(m.shapes).toHaveLength(0) // s1@4 loses to tombstone@6
-        expect(m.tombstones!.s1.ts).toBe(6)
-        expect(m.tombstones!.other.ts).toBe(2)
+        expect(m.tombstones!.s1!.ts).toBe(6)
+        expect(m.tombstones!.other!.ts).toBe(2)
     })
 
     test('a live shape NEWER than the tombstone survives and retains the delete boundary', () => {

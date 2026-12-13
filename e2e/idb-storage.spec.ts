@@ -16,12 +16,13 @@ test('large backing buffers do not inflate persisted IndexedDB views', async ({ 
         const buffer = new Uint8Array(64 * 1024 * 1024)
         buffer.set([97, 10, 20, 30, 98], 73)
         const bytes = buffer.subarray(74, 77)
-        const storage = new IdbStorage()
-        await storage.set('test/input', bytes)
-        await storage.setAndDelete('test/output', bytes, 'test/input')
-        await storage.setPair(['test/base', bytes], ['test/state', Uint8Array.of(43)])
+        const storage = new IdbStorage('weft-encrypted/test')
+        await storage.commitSave({
+            expected: [null, null], checkpoint: [['test/base', bytes], ['test/state', Uint8Array.of(43)]],
+            writes: [['test/output', bytes]], mayWrite: () => true,
+        })
 
-        const reader = new IdbStorage()
+        const reader = new IdbStorage('weft-encrypted/test')
         const [base, state] = await reader.getPair('test/base', 'test/state')
         const [output, input] = await reader.getPair('test/output', 'test/input')
         return {

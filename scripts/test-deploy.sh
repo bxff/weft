@@ -9,7 +9,6 @@ export HOME="$scratch/local" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/tmp"
 mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src,repo/device}
 cp scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
-printf '#!/bin/sh\necho pdf-parser >> "$WEFT_TEST_LOG"\n' > scripts/setup-pdf-parser.sh
 git init -q
 printf 'tested relay source\n' > apps/cloud/src/server.ts
 printf 'lockfile\n' > bun.lock
@@ -188,7 +187,6 @@ grep -Fqx 'restart: old relay source' "$WEFT_TEST_LOG"
 
 prepare
 bash scripts/deploy-vps-ci.sh
-grep -Fxq pdf-parser "$WEFT_TEST_LOG"
 grep -Fqx 'tested relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 grep -Fqx 'owner runtime secrets' "$WEFT_TEST_HOME/weft/env"
 grep -Fqx 'existing database' "$WEFT_TEST_HOME/weft/production.db"

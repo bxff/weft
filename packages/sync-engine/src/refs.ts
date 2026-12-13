@@ -3,7 +3,7 @@
  */
 
 import { type CrdtId, type RmDocument, crdtId } from '@weft/rm-format'
-import { type ItemRef, itemRefKey } from './types'
+import { type ItemRef } from './types'
 
 export class RefResolver {
     private byIndex: Map<number, string>
@@ -27,30 +27,4 @@ export class RefResolver {
         if (index === undefined) return null
         return crdtId(index, ref.clock)
     }
-}
-
-/** All line-item refs in a document, split by tombstone state. */
-export function collectItemRefs(doc: RmDocument): {
-    live: Map<string, ItemRef>
-    dead: Map<string, ItemRef>
-} {
-    const resolver = new RefResolver(doc)
-    const live = new Map<string, ItemRef>()
-    const dead = new Map<string, ItemRef>()
-    for (const block of doc.blocks) {
-        if (
-            block.type !== 'sceneLineItem' &&
-            block.type !== 'sceneGlyphItem' &&
-            block.type !== 'sceneTombstoneItem' &&
-            block.type !== 'sceneImageItem'
-        ) {
-            continue
-        }
-        const ref = resolver.toRef(block.itemId)
-        if (!ref) continue
-        const key = itemRefKey(ref)
-        if (block.deletedLength > 0) dead.set(key, ref)
-        else live.set(key, ref)
-    }
-    return { live, dead }
 }

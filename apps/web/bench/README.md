@@ -7,7 +7,7 @@ WEFT_BENCH_SCENES=native WEFT_BENCH_RENDERERS=weft \
   WEFT_BENCH_SHAPES=10000 WEFT_BENCH_RUNS=5 bun apps/web/bench/ink.ts
 ```
 
-The dense scene builds 10,000 synthetic strokes of 80 points each. Each run opens a fresh Chromium context. The timer includes synthetic point generation, record projection, editor mount and the frame waits for visible ink. Bundle loading happens before this timer. The existing `apps/web/bench/cold.ts` measures navigation through the built application and a loopback relay.
+The dense scene builds 10,000 synthetic strokes of 80 points each. Each run opens a fresh Chromium context. The timer includes synthetic point generation, record projection, editor mount and the frame waits for visible ink. Bundle loading happens before this timer. After a production build, run `bun --no-env-file apps/web/bench/cold.ts` to measure key unlock and time to visible ink in a fresh browser. It creates a one-stroke notebook on a temporary loopback relay.
 
 The pan sample includes 48 animation-frame intervals and crosses newly exposed ink. The runner reports the 95th-percentile interval and the count above 25 ms. A 16.7 ms interval is one frame at 60 Hz. A 33.4 ms interval spans two frames at that cadence. These intervals measure frame delivery during the scripted camera motion. Measure pen-down to presented ink separately.
 

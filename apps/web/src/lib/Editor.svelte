@@ -2,61 +2,20 @@
     import { onMount } from 'svelte'
     import { afterNavigate, beforeNavigate, goto } from '$app/navigation'
     import { navigating } from '$app/state'
-    import type { NotebookPage, NotebookReplica, StudioController } from './tldraw/controller'
-    import { replicaLockKey, useReplica } from './replicaSweep'
+    import type { NotebookPage, StudioController } from './tldraw/controller'
     import { loadNotebookEditor } from './loadNotebookEditor'
-    import { readCachedDocumentList } from './library-cache'
-    import { createPageTemplateSource } from './page-template'
-    import type { PdfPreview } from './pdf-preview'
-    import type { HeldImage } from '@weft/sync-engine'
 
-    let { docId, pageId, notebook, replica, templateName, requireFreshBootstrap, menuTarget }: {
-        docId: string; pageId: string; notebook?: NotebookPage; replica?: NotebookReplica; templateName?: string
-        requireFreshBootstrap?: boolean; menuTarget?: HTMLElement
+    let { docId, pageId, notebook, menuTarget }: {
+        docId: string; pageId: string; notebook: NotebookPage; menuTarget?: HTMLElement | undefined
     } = $props()
-    const loadTemplate = createPageTemplateSource()
-    $effect(() => {
-        if (downloadFailed || !templateName || templateName === 'Blank') return
-        return loadTemplate(templateName).release
-    })
+
     let loadingEditor = $state(true)
     let downloadFailed = $state(false)
-    // Protect the offline page as soon as its route mounts, including while
-    // the editor bundle is still downloading.
-    $effect.pre(() => {
-        if (notebook || downloadFailed) return
-        const key = replicaLockKey(`${docId}/${pageId}`, replica?.account.key)
-        const lifetime = new AbortController()
-        void useReplica(key, lifetime.signal).catch(() => {})
-        return () => lifetime.abort()
-    })
     let container: HTMLDivElement
 
     let root: import('react-dom/client').Root | null = null
-    let createElement: typeof import('react').createElement | null = null
-    let TldrawApp: typeof import('./tldraw/TldrawApp').TldrawApp | null = null
-    let pdfOpen: { key: string; abort: AbortController; preview?: Promise<PdfPreview | null> } | undefined
-    function openPdfPreview(docId: string, pageId: string) {
-        if (notebook) return
-        const key = `${docId}/${pageId}`
-        if (pdfOpen?.key === key) return pdfOpen.preview
-        pdfOpen?.abort.abort()
-        const abort = new AbortController()
-        const doc = readCachedDocumentList()?.find(doc => doc.id === docId)
-        const index = doc?.pages.find(page => page.id === pageId)?.fileIndex
-        const preview = (doc?.type === 'pdf' || doc?.type === 'epub') && index != null && index >= 0
-            ? import('./pdf-preview').then(({ preparePdfPreview }) => preparePdfPreview(docId, index, abort.signal)).catch(() => null)
-            : undefined
-        pdfOpen = { key, abort, preview }
-        return preview
-    }
+    let render: ((target?: HTMLElement) => void) | undefined
     let controller: StudioController | null = null
-    let held = $state<HeldImage[]>([])
-    let legacyHeld = $state(false)
-    let imageRecoveryNeedsSecureConnection = $state(false)
-    let imageNotice = $state('')
-    let imageAction = $state(false)
-    let unwatchImages: (() => void) | undefined
     let frozen: { docId: string; pageId: string; focus: HTMLElement | null } | null = null
     let focusObserver: MutationObserver | undefined
     function restoreCanvasInput() {
@@ -97,16 +56,8 @@
     }
     const onController = (next: StudioController | null) => {
         if (next) loadingEditor = false
-        unwatchImages?.()
         controller = next
-        held = []
-        legacyHeld = false
-        imageRecoveryNeedsSecureConnection = next?.interruptedImageRecovery === 'secure-connection-required'
-        imageNotice = ''
-        unwatchImages = notebook ? undefined : next?.watchHeldImages((jobs, legacy) => { held = jobs; legacyHeld = legacy })
-        // React can swap the persistent editor after SvelteKit has committed.
-        if (next && frozen && (frozen.docId !== docId || frozen.pageId !== pageId)) resumeEditor()
-        else if (next && focusObserver) restoreCanvasInput()
+        if (next && focusObserver) restoreCanvasInput()
     }
     let saving = $state(false)
     let saveError = $state('')
@@ -123,27 +74,6 @@
         await controller?.saveBeforeNavigation()
     }
 
-    async function handleImage(id: string, discard = false) {
-        const source = controller
-        if (!source || imageAction || (discard && !window.confirm('Remove this local copy? This will not change the notebook on the relay.'))) return
-        imageAction = true
-        imageNotice = ''
-        try {
-            if (discard) await source.discardHeldImage(id)
-            else {
-                const { name, blob } = await source.downloadHeldImage(id)
-                if (controller !== source) return
-                const url = URL.createObjectURL(blob)
-                const link = document.createElement('a')
-                link.href = url
-                link.download = name
-                link.click()
-                setTimeout(() => URL.revokeObjectURL(url), 10_000)
-            }
-        } catch (error) {
-            if (controller === source) imageNotice = error instanceof Error ? error.message : 'This local image is unavailable.'
-        } finally { imageAction = false }
-    }
     afterNavigate(() => {
         historyEntry = JSON.stringify(history.state)
         if (frozen?.docId === docId && frozen.pageId === pageId) resumeEditor()
@@ -220,73 +150,38 @@
         for (const type of ['gesturestart', 'gesturechange', 'gestureend']) {
             window.addEventListener(type, event => event.preventDefault(), gestureOptions)
         }
-        // Lazy-load React + tldraw so landing stays light. Root is created once
-        // and reused; page/doc switches re-render TldrawApp instead of remounting.
         void (async () => {
-            const nav = (window as unknown as { __weftNavAt?: number }).__weftNavAt ?? 0
-            const since = () => (performance.now() - nav).toFixed(0)
             const modules = await loadNotebookEditor().catch(() => {
                 if (!cancelled) downloadFailed = true
                 return null
             })
             if (cancelled || !modules) return
             const [react, { createRoot }, mod] = modules
-            console.debug(`weft:boot chunk-loaded +${since()}ms after nav`)
-            createElement = react.createElement
-            TldrawApp = mod.TldrawApp
             root = createRoot(container)
-            root.render(createElement(TldrawApp, { notebook, docId, pageId, replica, requireFreshBootstrap, menuTarget,
-                onController, loadTemplate, pdfPreview: openPdfPreview(docId, pageId) }))
-            console.debug(`weft:boot react-render-called +${since()}ms after nav`)
+            render = target => root?.render(react.createElement(mod.TldrawApp, {
+                notebook, pageId, menuTarget: target, onController,
+            }))
+            render(menuTarget)
         })()
         return () => {
             cancelled = true
             gestures.abort()
-            pdfOpen?.abort.abort()
             focusObserver?.disconnect()
             focusObserver = undefined
-            unwatchImages?.()
+            render = undefined
             root?.unmount()
             root = null
         }
     })
 
-    // Re-render (not remount) on route change: TldrawApp keeps one <Tldraw>
-    // mounted and swaps content internally.
+    // The header menu target may unmount during a save.
     $effect(() => {
-        const d = docId
-        const p = pageId
-        const current = replica
-        const fresh = requireFreshBootstrap
-        const menu = menuTarget
-        const pdfPreview = openPdfPreview(d, p)
-        if (root && createElement && TldrawApp) {
-            root.render(createElement(TldrawApp, { notebook, docId: d, pageId: p, replica: current,
-                requireFreshBootstrap: fresh, menuTarget: menu, onController, loadTemplate, pdfPreview }))
-        }
+        const target = menuTarget
+        render?.(target)
     })
 </script>
 
 <div bind:this={container} class="fixed inset-0"></div>
-
-{#if imageRecoveryNeedsSecureConnection}
-    <p class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="image-connection-help">
-        To recover interrupted photo uploads, open Weft over HTTPS or at localhost.
-    </p>
-{:else if held.length || legacyHeld}
-    <details class="fixed bottom-3 left-3 z-[500] max-w-72 border bg-white px-3 py-2 text-xs text-black" data-testid="held-images">
-        <summary>{held.length ? `${held.length} image ${held.length === 1 ? 'save needs' : 'saves need'} attention` : 'Older image draft needs attention'}</summary>
-        {#if legacyHeld}<p class="my-2">An older draft is still on this browser, but its account cannot be verified. It was not sent again.</p>{/if}
-        {#each held as job (job.id)}
-            <div class="my-2" data-testid="held-image">
-                <p>{job.uncommitted ? 'Not placed. You can download the photo and add it again.' : 'Placement not confirmed. Check this notebook before adding the photo again.'}</p>
-                <button type="button" class="mr-2 underline" disabled={imageAction} onclick={() => handleImage(job.id)}>Download photo</button>
-                <button type="button" class="underline" disabled={imageAction} onclick={() => handleImage(job.id, true)}>Remove local copy</button>
-            </div>
-        {/each}
-        {#if imageNotice}<p role="alert">{imageNotice}</p>{/if}
-    </details>
-{/if}
 
 {#if loadingEditor && !downloadFailed}
     <div role="status" class="wf-editor-opening wf-editor-surface z-10">

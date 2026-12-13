@@ -1,3 +1,4 @@
+import { feed, seedRevision } from "./revision-fixture";
 import { expect, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
@@ -14,7 +15,6 @@ const endpoint = "https://witness.example.invalid";
 const deployment = "witness-fixture";
 const owner = "user_fixtureOwner";
 const peer = "user_fixturePeer";
-const doc = "synthetic-notebook";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -127,10 +127,8 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
       provisionLedger(ledger, deployment);
       cpSync(ledger, staleLedger);
       const seed = new CloudStore(live);
-      for (const [user, bytes] of [[owner, Uint8Array.of(1)], [peer, Uint8Array.of(2)]] as const) {
-        seed.putDocuments(user, JSON.stringify({ documents: [{ id: doc, name: "Synthetic" }] }));
-        seed.putFile(user, doc, bytes);
-      }
+      seedRevision(seed, owner, 1);
+      const retained = seedRevision(seed, peer, 2);
       const ownerDevice = seed.mintDeviceToken(owner, "synthetic owner");
       const peerDevice = seed.mintDeviceToken(peer, "synthetic peer");
       const untagged = seed.backup(join(root, "before-enrollment"));
@@ -147,7 +145,7 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
         if (i === 99) throw new Error("Provider was not verified");
         await Bun.sleep(10);
       }
-      const docs = (device: string) => fetch(base + "/api/documents", { headers: { "x-device-token": device } });
+      const docs = (device: string) => fetch(base + feed, { headers: { "x-device-token": device } });
       const deletion = (user = owner) => fetch(base + "/api/account", { method: "DELETE", headers: { origin,
         authorization: "Bearer " + token(user), "content-type": "application/json" }, body: JSON.stringify({ confirm: "DELETE" }) });
       remote.controls.refuse = true;
@@ -156,13 +154,6 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
       expect((await docs(peerDevice)).status).toBe(200);
       expect(remote.rows).toHaveLength(0);
       remote.controls.refuse = false;
-      const ownerSocket = new WebSocket(base.replace("http:", "ws:") + "/ws", { headers: { "x-device-token": ownerDevice } });
-      const peerSocket = new WebSocket(base.replace("http:", "ws:") + "/ws", { headers: { "x-device-token": peerDevice } });
-      await Promise.all([ownerSocket, peerSocket].map(socket => new Promise<void>((resolve, reject) => {
-        socket.addEventListener("open", () => resolve(), { once: true });
-        socket.addEventListener("error", reject, { once: true });
-      })));
-      const closed = new Promise<void>(resolve => ownerSocket.addEventListener("close", () => resolve(), { once: true }));
       const seen = Promise.withResolvers<void>();
       const released = Promise.withResolvers<void>();
       remote.controls.hold = { observed: seen.resolve, released: released.promise };
@@ -174,10 +165,6 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
         expect(relay.store.isAccountFenced(owner)).toBe(true);
         expect((await docs(ownerDevice)).status).toBe(410);
         expect((await docs(peerDevice)).status).toBe(200);
-        await closed;
-        expect(peerSocket.readyState).toBe(WebSocket.OPEN);
-        const upgrade = await fetch(base + "/ws", { headers: { "x-device-token": ownerDevice } });
-        expect(upgrade.status).toBe(410);
       } finally { released.resolve(); }
       const result = await request;
       expect(result.status).toBe(loseReceipt ? 503 : 202);
@@ -199,8 +186,7 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
         expect((await docs(peerDevice)).status).toBe(200);
         expect((await (await fetch(base + "/api/health")).json()).accountDeletion).toBe(true);
       }
-      expect(peerSocket.readyState).toBe(WebSocket.OPEN);
-      peerSocket.close();
+      expect((await docs(peerDevice)).status).toBe(200);
       stop();
       const options = { archive, finalDir: join(root, "recovered"), ledger: staleLedger, deployment, minimumGeneration: 0 };
       expect(() => restoreWithLedger(options)).toThrow("deletion witness");
@@ -215,8 +201,8 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
         process.env.WEFT_ACCOUNT_DELETION = "0";
         relay = await start(coldDb);
         const coldBase = "http://127.0.0.1:" + relay.port;
-        expect((await fetch(coldBase + "/api/documents", { headers: { "x-device-token": ownerDevice } })).status).toBe(401);
-        expect((await fetch(coldBase + "/api/documents", { headers: { "x-device-token": peerDevice } })).status).toBe(200);
+        expect((await fetch(coldBase + feed, { headers: { "x-device-token": ownerDevice } })).status).toBe(401);
+        expect((await fetch(coldBase + feed, { headers: { "x-device-token": peerDevice } })).status).toBe(200);
         expect(readDeletionIntents(coldLedger, deployment, 1)).toEqual(snapshot.rows);
         stop();
       }
@@ -228,11 +214,11 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
       remote.controls.offline = false;
       relay = await start(restored);
       const restoredBase = "http://127.0.0.1:" + relay.port;
-      const restoredDocs = (device: string) => fetch(restoredBase + "/api/documents", { headers: { "x-device-token": device } });
+      const restoredDocs = (device: string) => fetch(restoredBase + feed, { headers: { "x-device-token": device } });
       expect((await restoredDocs(ownerDevice)).status).toBe(401);
       expect((await restoredDocs(peerDevice)).status).toBe(200);
-      expect(relay.store.getFile(owner, doc)).toBeNull();
-      expect(relay.store.getFile(peer, doc)).toEqual(Uint8Array.of(2));
+      expect([...relay.store.encrypted.export(owner)]).toEqual([]);
+      expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);
       expect(readDeletionIntents(staleLedger, deployment, 1)).toEqual(snapshot.rows);
     } finally { stop(); remote.close(); rmSync(root, { recursive: true, force: true }); }
   });

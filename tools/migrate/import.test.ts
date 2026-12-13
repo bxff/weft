@@ -3,11 +3,21 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, truncateSync } f
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
-import { encodeSnapshot } from '../../packages/sync-engine/src/snapshot'
+import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
+import { init } from '../../device/revisions/client'
+import { catalogue } from './catalogue'
+
+async function reader() {
+    if (!process.env.WEFT_LEGACY_ROOT) throw Error('Set WEFT_LEGACY_ROOT to the pinned release checkout')
+    const root = resolve(process.env.WEFT_LEGACY_ROOT)
+    const { CloudStore } = await import(join(root, 'apps/cloud/src/store.ts'))
+    const { encodeSnapshot } = await import(join(root, 'packages/sync-engine/src/snapshot.ts'))
+    return { root, CloudStore, encodeSnapshot }
+}
 
 test('the offline copy includes retired pages from just one owner', async () => {
-    const root = resolve(process.env.WEFT_LEGACY_ROOT ?? '.')
-    const { CloudStore } = await import(join(root, 'apps/cloud/src/store.ts'))
+    const { root, CloudStore, encodeSnapshot } = await reader()
     const dir = mkdtempSync(join(tmpdir(), 'weft-import-'))
     const live = join(dir, 'source'), snapshot = join(dir, 'frozen')
     const cache = join(dir, 'sealed'), key = join(dir, 'key'), output = join(dir, 'originals')
@@ -48,4 +58,55 @@ test('the offline copy includes retired pages from just one owner', async () => 
         expect(await run('--extract-originals')).toBe(1)
         expect(existsSync(output)).toBe(false)
     } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('offline history preserves checkpoint identity, reverted photos and page templates', async () => {
+    const { CloudStore, encodeSnapshot } = await reader()
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const document = crypto.randomUUID(), page = crypto.randomUUID(), authorUuid = crypto.randomUUID()
+    const scene = RmDocument.empty(authorUuid)
+    const blank = scene.serialize()
+    for (let length = 1; length <= 7; length++) {
+        const partial = Buffer.concat([blank, Buffer.alloc(length)])
+        expect(() => recoveryImageReferences(partial, true)).toThrow('Incomplete native block header')
+    }
+    const malformed = Uint8Array.from([...blank.slice(0, 43), 0, 0, 0, 0, 0, 1, 2, 5])
+    expect(() => recoveryImageReferences(malformed, true)).toThrow('Unreadable native block')
+    const assetUuid = crypto.randomUUID(), filename = assetUuid + '.png'
+    applyOps(scene, { shapes: [] }, [{
+        type: 'insert-image', assetUuid, filename,
+        vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1],
+    }], { authorUuid })
+    const drawn = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    const dir = mkdtempSync(join(tmpdir(), 'weft-history-'))
+    const snapshot = join(dir, 'source')
+    const source = new CloudStore(snapshot)
+    const readHistory = async () => {
+        for await (const { book } of catalogue(source, 'owner', snapshot)) {
+            expect(JSON.parse(Buffer.from(book!.content).toString()).cPages.pages[0].template.value).toBe('Grid')
+            return Array.from(book!.history)
+        }
+        throw Error('Missing notebook')
+    }
+    try {
+        const snapshots = [scene.serialize(), drawn].map(rm =>
+            source.putSnapshot('owner', document, page, encodeSnapshot(rm, { shapes: [] })))
+        source.putDocuments('owner', JSON.stringify({ documents: [
+            { id: document, type: 'notebook', name: 'Old book', pages: [{ id: page, template: 'Grid' }] },
+        ] }))
+        await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
+        source.putAsset('owner', document, page, filename, image)
+        source.revertToSnapshot('owner', document, page, snapshots[0]!)
+        const rows = (await readHistory()).map(row => Object.fromEntries(JSON.parse(row).map(
+            ([name, data]: [string, string]) => [name, Buffer.from(data, 'base64')])))
+        expect(rows.slice(0, 2).map(r => JSON.parse(r['origin/point']).point.snapSeq)).toEqual(snapshots)
+        expect(rows[0]![page + '/' + filename]).toEqual(Buffer.from(image))
+        expect(rows[0]![page + '/ink']).toEqual(Buffer.from(scene.serialize()))
+        expect(rows[1]![page + '/ink']).toEqual(Buffer.from(drawn))
+        expect(rows.at(-1)![page + '/ink']).toEqual(rows[0]![page + '/ink'])
+    } finally {
+        source.close()
+        rmSync(dir, { recursive: true, force: true })
+    }
 })

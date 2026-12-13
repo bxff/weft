@@ -9,9 +9,7 @@ import { History, Vault, combine_ink, merge_ink, revise_pages } from '../target/
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
-import { catalogue } from '../../tools/migrate/catalogue'
-import { encodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
-import { auditOverlay } from '../../packages/sync-engine/src/reconciler'
+import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
 import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, init, newNotebookKey, restoreTablet } from './client'
@@ -29,10 +27,10 @@ beforeAll(async () => {
 })
 
 test('two encrypted clients can retry, fork and read history offline', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const endpoint = 'http://127.0.0.1:' + relay.port
     const credential = newNotebookKey(endpoint)
-    const { key } = relay.store.mintApiKey('user', 'script', true)
+    const { key } = relay.store.mintApiKey('user', 'script')
     const token = async () => key
     const disk = new MemoryStorage()
     const open = () => Notebook.open(credential, token, disk)
@@ -262,7 +260,7 @@ test('the companion captures offline undo and image replacements, then reconcile
     const { key, library } = newNotebookKey('https://example.org')
     const dir = join(root, 'history-' + library)
     const files = () => readdirSync(dir).filter(f => !f.startsWith('.')).sort()
-    const blank = RmDocument.empty(crypto.randomUUID()).serialize()
+    const blank = new Uint8Array(RmDocument.empty(crypto.randomUUID()).serialize())
     const drawn = new Uint8Array(await Bun.file('fixtures/ferrari-bridge-real-page.rm').arrayBuffer())
     const start = (folder = live) => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
         '--no-dbus', '--port', '0', '--xochitl-dir', folder, '--cloud-config', config], { stderr: 'pipe' })
@@ -346,16 +344,15 @@ test('the companion captures offline undo and image replacements, then reconcile
         log.free()
         await stop()
 
-        const legacy = startCloud({ port: 0, encryptedSync: false })
         process.env.WEFT_PASSWORD = crypto.randomUUID()
-        const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), encryptedSync: 'only' })
+        const cloud = startCloud({ port: 0, db: join(root, 'relay.db'), testLocal: true })
         const endpoint = 'http://127.0.0.1:' + cloud.port
-        for (const path of ['/', '/settings', '/app/test/page']) {
+        for (const path of ['/', '/join', '/settings', '/app/test/page']) {
             const landing = await fetch(endpoint + path, { redirect: 'manual' })
-            expect(landing.headers.get('location')).toBe('/library')
+            expect(landing.headers.get('location')).toBe(path === '/settings' ? '/settings/keys' : '/library')
         }
-        const token = cloud.store.mintDeviceToken('user', 'tablet', true)
-        const { id, key: script } = cloud.store.mintApiKey('user', 'script', true)
+        const token = cloud.store.mintDeviceToken('user', 'tablet')
+        const { id, key: script } = cloud.store.mintApiKey('user', 'script')
         let dropped = false, unexpected = false, withheld = ''
         let loseReply: 'batch' | 'single' | undefined
         const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
@@ -393,10 +390,10 @@ test('the companion captures offline undo and image replacements, then reconcile
         try {
             const relay = 'http://127.0.0.1:' + proxy.port
             const { profile, keyFile } = createTabletEnrollment(relay, document, token, { relay, key, library })
-            const revision = [...packets.keys()].at(-1)
+            const revision = [...packets.keys()].at(-1)!
             const importFile = (revision: string | undefined) => JSON.stringify({ ...JSON.parse(keyFile), revision })
             const imported = importFile(revision)
-            const api = cloud.store.mintApiKey('import', 'offline', true).key
+            const api = cloud.store.mintApiKey('import', 'offline').key
             await withBridge(relay, api, importFile([...packets.keys()][0]), async bridge => {
                 await expect(bridge('--publish-initial')).rejects.toThrow()
             }, dir)
@@ -412,10 +409,9 @@ test('the companion captures offline undo and image replacements, then reconcile
             const draft = profile.sync.replica
             expect(createTabletEnrollment(relay, document, token).profile.sync.replica).not.toBe(draft)
             expect(keyFile).not.toContain(token)
-            // An older link command can overwrite a profile, but the local
-            // journal must prevent it from turning on plaintext uploads.
+            // Refuse a restored v1 config or a misplaced API key before any upload.
             for (const invalid of [
-                { url: relay, token: legacy.store.mintDeviceToken('user', 'legacy') },
+                { url: relay, token: 'chd_' + 'a'.repeat(32) },
                 { ...profile, sync: { ...profile.sync, token: script } },
             ]) {
                 writeFileSync(config, JSON.stringify(invalid))
@@ -654,7 +650,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.pages(current)).toEqual([second, page])
             expect(await web.read(current, 'metadata')).toEqual(title)
             expect(await web.read(current, second + '/ink')).toEqual(drawn)
-            expect(await Bun.file(join(retry, document + '.content')).bytes()).toEqual(await web.read(reordered, 'content'))
+            expect(await web.read(reordered, 'content')).toEqual(await Bun.file(join(retry, document + '.content')).bytes())
             await stop()
             await web.syncEditor()
             // Only the tablet is online when the two pen saves meet.
@@ -697,7 +693,7 @@ test('the companion captures offline undo and image replacements, then reconcile
             const photoId = crypto.randomUUID()
             const placement = { type: 'insert-image' as const, assetUuid: photoId, filename: photoId + '.png',
                 vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }
-            const photos = OfflineSession.fromJournal(document, added, await web.editorPage(added), { clientId: 'web', onPatch() {} })
+            const photos = new OfflineSession(await web.editorPage(added), () => {})
             await expect(photos.apply([placement])).rejects.toThrow()
             await expect(photos.insertJournalImage({ ...placement, vertices: Array(16) }, image)).rejects.toThrow()
             await expect(photos.insertJournalImage(placement, blank)).rejects.toThrow()
@@ -716,8 +712,8 @@ test('the companion captures offline undo and image replacements, then reconcile
             await wait(async () => Buffer.from(await Bun.file(join(retry, document + '.content')).bytes()).equals(content))
             expect(await web.pages(reduced)).toEqual([second, added])
             expect(await Bun.file(join(folder, added, placement.filename)).bytes()).toEqual(image)
-            expect(await Bun.file(join(folder, added + '.rm')).bytes()).toEqual(await web.read(written, added + '/ink'))
-            expect(await Bun.file(path).bytes()).toEqual(mergedInk.bytes)
+            expect(await web.read(written, added + '/ink')).toEqual(await Bun.file(join(folder, added + '.rm')).bytes())
+            expect(mergedInk.bytes).toEqual(await Bun.file(path).bytes())
             expect(await web.read(prior, page + '/ink')).toEqual(mergedInk.bytes)
             await expect(web.stageRestore(library, web.head(library)!, current, added))
                 .rejects.toBe('No saved page at this revision')
@@ -763,35 +759,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             await web.publish(await web.stage(library, base, await pen(base, 20)))
             expect(await web.syncEditor()).toEqual([])
             const liveTip = web.head(library)!
-            const malformed = Uint8Array.from([...blank.slice(0, 43), 0, 0, 0, 0, 0, 1, 2, 5])
-            expect(() => recoveryImageReferences(malformed, true)).toThrow('Unreadable native block')
-            const originals = [(await web.read(written, added + '/ink'))!, drawn].map(rm => encodeSnapshot(rm, { shapes: [] }))
-            const snapshots = originals.map(bytes => legacy.store.putSnapshot('user', document, second, bytes))
-            const old = legacy.store.mintApiKey('user', 'import')
             const open = (keyForRelay: string) => Notebook.open({ key, library, relay: endpoint }, async () => keyForRelay, new MemoryStorage())
-            const wrong = await open(old.key)
+            const wrong = await open('chk_' + 'a'.repeat(64))
             await expect(wrong.pull()).rejects.toThrow('encrypted API key')
             wrong.close()
-            legacy.store.putDocuments('user', JSON.stringify({ documents: [
-                { id: document, type: 'notebook', name: 'Old book', pages: [{ id: second, template: 'Grid' }] },
-            ] }))
-            const readHistory = async () => {
-                for await (const { book } of catalogue(legacy.store, 'user', ':memory:')) {
-                    const page = JSON.parse(Buffer.from(book!.content).toString()).cPages.pages[0]
-                    expect(page.template.value).toBe('Grid')
-                    return Array.from(book!.history)
-                }
-                throw Error('Missing notebook')
-            }
-            await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
-            legacy.store.putAsset('user', document, second, placement.filename, image)
-            legacy.store.revertToSnapshot('user', document, second, snapshots[0]!)
-            const rows = (await readHistory()).map(row => Object.fromEntries(JSON.parse(row).map(
-                ([name, data]: string[]) => [name, Buffer.from(data!, 'base64')])))
-            expect(rows.slice(0, 2).map(r => JSON.parse(r['origin/point']).point.snapSeq)).toEqual(snapshots)
-            expect(rows[0][second + '/' + placement.filename]).toEqual(Buffer.from(image))
-            expect(rows[0][second + '/ink']).toEqual(rows.at(-1)[second + '/ink'])
-            expect(rows[1][second + '/ink']).toEqual(Buffer.from(drawn))
             const restored = await recover(keyFile)
             try {
                 expect(restored.tip).toBe(liveTip)
@@ -808,8 +779,6 @@ test('the companion captures offline undo and image replacements, then reconcile
             proxy.stop(true)
             cloud.stop()
             cloud.store.close()
-            legacy.stop()
-            legacy.store.close()
         }
     } finally {
         if (password === undefined) delete process.env.WEFT_PASSWORD
@@ -875,9 +844,9 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
 })
 
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
-    const cloud = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const cloud = startCloud({ port: 0, testLocal: true })
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
-    const { key } = cloud.store.mintApiKey('user', 'script', true)
+    const { key } = cloud.store.mintApiKey('user', 'script')
     const book = await Notebook.open(credential, async () => key, new MemoryStorage())
     const page = crypto.randomUUID(), file = page + '/ink'
     const save = async (branch: string, parent: string, doc: RmDocument, action = Action.Edit, source = '') => {
@@ -1063,7 +1032,7 @@ async function withBridge(origin: string, script: string, keyFile: string, test:
 
 test('one library key follows new books and their independent saves', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-directory-'))
-    const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), encryptedSync: true })
+    const relay = startCloud({ port: 0, db: join(root, 'relay.sqlite'), testLocal: true })
     const source = newNotebookKey('http://127.0.0.1:' + relay.port)
     const foreign = newNotebookKey(source.relay)
     let rootScope = ''
@@ -1075,7 +1044,7 @@ test('one library key follows new books and their independent saves', async () =
             ? new Response(null, { status: 502 }) : reply
     } })
     const url = 'http://127.0.0.1:' + drop.port
-    const { key } = relay.store.mintApiKey('u', 'sdk', true)
+    const { key } = relay.store.mintApiKey('u', 'sdk')
     const token = async () => key
     const folder = crypto.randomUUID(), document = crypto.randomUUID(), page = crypto.randomUUID()
     const ink = page + '/ink'
@@ -1099,7 +1068,7 @@ test('one library key follows new books and their independent saves', async () =
         const seed = blankNotebook(document, ' Sketchbook ', folder, page)
         const first = await original.stage(source.library, 'new', seed)
         await original.publish(first)
-        const blank = await original.read(first, ink)
+        const blank = (await original.read(first, ink))!
         expect(await original.pages(first)).toEqual([page])
         expect(await original.text(first, page)).toBe('')
         await expect(library.add([file])).rejects.toBe('Missing folder or folder cycle')
@@ -1154,7 +1123,7 @@ test('one library key follows new books and their independent saves', async () =
             const trace = await bridge('--library', document, '--trace')
             expect(trace.split('\n').map(row => JSON.parse(row))).toEqual([...original.trace()])
         })
-        const device = relay.store.mintDeviceToken('u', 'tablet', true)
+        const device = relay.store.mintDeviceToken('u', 'tablet')
         expect(() => library.tabletProfile(key)).toThrow('Invalid tablet token')
         const profile = stale.tabletProfile(device)
         expect(JSON.stringify(profile)).not.toContain(document)
@@ -1167,7 +1136,7 @@ test('one library key follows new books and their independent saves', async () =
             writeFileSync(next, JSON.stringify(candidate), { mode: 0o600 })
             return Bun.spawnSync([daemon, '--check-encrypted-profile', next, '--cloud-config', config])
         }
-        const replacement = relay.store.mintDeviceToken('u', 'new token', true)
+        const replacement = relay.store.mintDeviceToken('u', 'new token')
         expect(check({ ...profile, sync: { ...profile.sync, token: replacement } }).stdout.toString().trim())
             .toBe('weft-encrypted-profile=v1')
         expect(check(stale.tabletProfile(replacement)).exitCode).toBe(78)
@@ -1202,7 +1171,7 @@ test('one library key follows new books and their independent saves', async () =
             cpSync(published, extra)
             expect(await migrate()).toBe(78)
             rmSync(extra)
-            writeFileSync(pageFile, blank!)
+            writeFileSync(pageFile, blank)
             writeFileSync(config, JSON.stringify(stale.tabletProfile(device)))
             child = start()
             for (let i = 0; i < 120 && Bun.deepEquals(await Bun.file(pageFile).bytes(), blank); i++) await Bun.sleep(40)
@@ -1297,11 +1266,11 @@ test('one library key follows new books and their independent saves', async () =
 }, 15_000)
 
 test('the encrypted editor reopens its unsent version and adopts a concurrent page once', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const origin = 'http://127.0.0.1:' + relay.port, disk = new MemoryStorage()
-    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test', true))
+    const { profile, keyFile } = createTabletEnrollment(origin, crypto.randomUUID(), relay.store.mintDeviceToken('u', 'test'))
     const { key, library, document } = profile.encrypted[0]!
-    const { key: script } = relay.store.mintApiKey('u', 'editor', true)
+    const { key: script } = relay.store.mintApiKey('u', 'editor')
     const token = async () => script
     const tablet = await Notebook.open({ key, library, relay: origin }, token, new MemoryStorage())
     const stop = new AbortController()
@@ -1333,7 +1302,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         expect(await book.read(joined, 'other/ink')).toEqual(encode('concurrent'))
         expect(await book.pending()).toEqual([])
         await second.pull()
-        const writer = relay.store.encrypted!.since('u', library, [root])!.find(row => row.id === saved)!.branch
+        const writer = relay.store.encrypted.since('u', library, [root])!.find(row => row.id === saved)!.branch
         await expect(second.stageAdoption(writer, joined, book.head(library)!)).rejects.toThrow('Reopen this draft')
         second.close()
         book.close()
@@ -1379,9 +1348,9 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
 })
 
 test('a new browser can restore a save from the middle of an offline edit session', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const key = newNotebookKey('http://127.0.0.1:' + relay.port)
-    const { key: token } = relay.store.mintApiKey('u', 'history', true)
+    const { key: token } = relay.store.mintApiKey('u', 'history')
     const open = () => Notebook.open(key, async () => token, new MemoryStorage())
     const writer = await open(), reader = await open()
     try {
@@ -1443,9 +1412,9 @@ test('a new browser can restore a save from the middle of an offline edit sessio
 })
 
 test('a PDF gains its first annotation without changing the source or following a replacement', async () => {
-    const relay = startCloud({ port: 0, encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const key = newNotebookKey('http://127.0.0.1:' + relay.port)
-    const token = relay.store.mintApiKey('u', 'paper', true).key
+    const token = relay.store.mintApiKey('u', 'paper').key
     const open = () => Notebook.open(key, async () => token, new MemoryStorage())
     const a = await open(), b = await open()
     try {
@@ -1494,9 +1463,9 @@ test('a PDF gains its first annotation without changing the source or following 
 })
 
 test('two scripts can save from one revision and retry after a restore', async () => {
-    const relay = startCloud({ port: 0, encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const key = newNotebookKey('http://127.0.0.1:' + relay.port)
-    const token = relay.store.mintApiKey('u', 'script', true).key
+    const token = relay.store.mintApiKey('u', 'script').key
     const open = () => Notebook.open(key, async () => token, new MemoryStorage())
     const a = await open(), reader = await open()
     const library = await Library.create(key.relay, async () => token, new MemoryStorage())
@@ -1546,9 +1515,9 @@ test('two scripts can save from one revision and retry after a restore', async (
 })
 
 test('offline text writers keep distinct authors and preserve the native ink', async () => {
-    const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
+    const relay = startCloud({ port: 0, testLocal: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
-    const { key } = relay.store.mintApiKey('u', 'text', true)
+    const { key } = relay.store.mintApiKey('u', 'text')
     const disk = new MemoryStorage(), otherDisk = new MemoryStorage()
     const open = (storage = new MemoryStorage()) => Notebook.open(credential, async () => key, storage)
     const a = await open(disk), b = await open(otherDisk)
@@ -1574,9 +1543,7 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const draft = await a.stage('ab'.repeat(16), root, rename, Action.Fork)
         await a.publish(draft)
         await expect(a.stage(live, root, override, Action.Merge, draft)).rejects.toBe('A merge cannot replace the catalogue')
-        const textSession = OfflineSession.fromJournal('test', page, await a.editorPage(page), {
-            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
-        })
+        const textSession = new OfflineSession(await a.editorPage(page), () => { throw Error('Unexpected relay patch') })
         const typedFirst = textSession.applyStableLocalBatch(stage => stage({
             type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α' }],
         }))
@@ -1639,22 +1606,16 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         const journal = await a.editorPage(page)
         const commit = journal.commit
         journal.commit = async () => { throw Error('Storage full') }
-        const options = {
-            clientId: 'web', onPatch: () => { throw Error('Unexpected relay patch') },
-            imagePublicationScope: () => { throw Error('Unexpected plaintext storage') },
-        }
-        const session = OfflineSession.fromJournal('test', page, journal, options)
-        expect(session.imagePlacementAuthority).toBeNull()
+        const session = new OfflineSession(journal, () => { throw Error('Unexpected relay patch') })
         const withExtra = { ...label, shape: { ...shape, props: { text: 'I', unused: undefined } } }
         await expect(session.apply([withExtra])).rejects.toThrow('Storage full')
         expect(a.editorTip()).toBe(journal.revision)
         expect(session.pendingCount).toBe(1)
         journal.commit = commit
         await session.savePending()
-        await session.reconcile()
         expect(session.pendingCount).toBe(0)
         const drawn = a.editorTip()
-        expect(session.document.serialize()).toEqual(await a.read(drawn, page + '/ink'))
+        expect(await a.read(drawn, page + '/ink')).toEqual(session.document.serialize())
         expect(session.currentOverlay).toStrictEqual((await a.page(drawn, page)).overlay)
         expect(await a.saveOps(drawn, page, [label])).toBe(drawn)
         await expect(a.saveOps(tip, page, [label])).rejects.toThrow()
@@ -1734,7 +1695,7 @@ test('offline text writers keep distinct authors and preserve the native ink', a
 test('a saved replacement key opens the same history after a lost reply', async () => {
     process.env.WEFT_PASSWORD = 'change-keys'
     const root = mkdtempSync(join(tmpdir(), 'weft-owner-'))
-    const server = startCloud({ port: 0, db: join(root, 'db'), encryptedSync: 'only' })
+    const server = startCloud({ port: 0, db: join(root, 'db'), testLocal: true })
     const origin = 'http://127.0.0.1:' + server.port
     let writes = 0
     const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {

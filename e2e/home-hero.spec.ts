@@ -1,4 +1,7 @@
 import { expect, test } from '@playwright/test'
+import { home } from './home'
+
+test.beforeEach(home)
 
 test.use({ serviceWorkers: 'block' })
 
