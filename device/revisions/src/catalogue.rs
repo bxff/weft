@@ -95,8 +95,12 @@ fn positioned(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
             order.push((position(page)?, id, page));
         }
     }
-    order.sort_unstable_by_key(|entry| entry.0);
-    if order.is_empty() || order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    // Some tablets write equal positions. Keep both pages in their native
+    // array order. A source document also needs an unambiguous page map.
+    order.sort_by_key(|entry| entry.0);
+    if order.is_empty()
+        || content["fileType"] != "notebook" && order.windows(2).any(|pair| pair[0].0 == pair[1].0)
+    {
         return None;
     }
     Some(order.into_iter().map(|(_, id, page)| (id, page)))
@@ -388,6 +392,7 @@ pub fn revise(
         }
     }
     keys.sort_unstable();
+    keys.dedup();
     while keys.len() < pages.len() {
         keys.push(next_position(keys.last()?)?);
     }
@@ -612,7 +617,15 @@ fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
             offset["value"].as_f64()?;
         }
     }
-    pages.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    // Keep the same tie order as positioned(). Retired entries have no
+    // place in the visible sequence, so compare them by ID.
+    fn sort_key(page: &Value) -> (bool, Option<&str>) {
+        match deleted(page) {
+            Some(true) => (false, page["id"].as_str()),
+            _ => (true, position(page)),
+        }
+    }
+    pages.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
     Some((doc, names))
 }
 
@@ -1121,6 +1134,20 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
         {"id":c,"deleted":{"value":1,"timestamp":"0:9"}}
     ]}});
     let original = initial.to_string().into_bytes();
+    let mut tied = initial.clone();
+    tied["cPages"]["pages"][1]["idx"]["value"] = "aa".into();
+    tied["cPages"]["pages"].as_array_mut().unwrap().swap(0, 1);
+    assert_eq!(live_order(&tied).unwrap(), [b.clone(), a.clone()]);
+    let source = tied.to_string();
+    tied["cPages"]["pages"].as_array_mut().unwrap().swap(0, 1);
+    assert!(!same_catalogue(
+        source.as_bytes(),
+        tied.to_string().as_bytes()
+    ));
+    let fixed = reorder_pages(source.as_bytes(), vec![a.clone(), b.clone()], &actor).unwrap();
+    assert_eq!(notebook_pages(&fixed).unwrap(), [a.clone(), b.clone()]);
+    let fixed: Value = serde_json::from_slice(&fixed).unwrap();
+    assert_eq!(position(&fixed["cPages"]["pages"][1]), Some("ab"));
     for invalid in [
         vec![a.clone()],
         vec![a.clone(), a.clone()],

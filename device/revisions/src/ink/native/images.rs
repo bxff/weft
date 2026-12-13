@@ -127,10 +127,11 @@ pub(super) struct Placement<'a> {
     id: Uuid,
     time: Key,
     geometry: &'a [u8],
+    origin: Option<Key>,
 }
 
 impl<'a> Placement<'a> {
-    pub(super) fn read(b: &mut &'a [u8], s: &Slots, unbound: &mut Option<Unbound>) -> Option<Self> {
+    pub(super) fn read(b: &mut &'a [u8], s: &Slots, unbound: &mut Option<u8>) -> Option<Self> {
         tag(b, 7)?;
         let mut reg = sub(b, 0x1c)?;
         let (stamp, missing) = s.stamp(&mut reg, 0x1f)?;
@@ -145,12 +146,16 @@ impl<'a> Placement<'a> {
             id,
             time,
             geometry: &geometry[..geometry.len() - b.len()],
+            origin: if b.is_empty() {
+                None
+            } else {
+                Some(s.key(b, 0x5f)?)
+            },
         };
         if let Some(slot) = missing {
-            let origin = s.key(b, 0x5f)?;
-            require(origin.0 != 0 && id != [0; 16])?;
+            require(item.origin?.0 != 0 && id != [0; 16])?;
             item.verify()?;
-            *unbound = Some((slot, origin));
+            *unbound = Some(slot);
         }
         Some(item)
     }
@@ -162,6 +167,9 @@ impl<'a> Placement<'a> {
         });
         w.key(0x2f, self.time);
         w.data.extend(self.geometry);
+        if let Some(origin) = self.origin {
+            w.key(0x5f, origin);
+        }
     }
     fn verify(&self) -> Option<()> {
         let mut b = self.geometry;

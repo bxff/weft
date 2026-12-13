@@ -243,11 +243,8 @@ struct Item<'a> {
     value: Value<'a>,
 }
 
-// Missing timestamp slot and the mapped origin of an older image placement.
-type Unbound = (u8, Key);
-
 impl<'a> Item<'a> {
-    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<Unbound>)> {
+    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<u8>)> {
         let mut unbound = None;
         let parent = s.key(&mut b, 0x1f)?;
         let links = Links::read(&mut b, s)?;
@@ -270,7 +267,7 @@ impl<'a> Item<'a> {
                 pen_payload(&mut val, header[2], true)?;
                 let pen = &start[..start.len() - val.len()];
                 let (time, missing) = s.stamp(&mut val, 0x6f)?;
-                unbound = missing.map(|slot| (slot, END));
+                unbound = missing;
                 let moved = if val.first() == Some(&0x7f) {
                     Some(s.key(&mut val, 0x7f)?)
                 } else {
@@ -795,7 +792,7 @@ struct Page<'a> {
     text: Option<Text<'a>>,
     images: Vec<Registry<'a>>,
     items: Items<'a>,
-    unbound: BTreeMap<Key, Unbound>,
+    unbound: BTreeMap<Key, u8>,
 }
 
 impl<'a> Page<'a> {
@@ -1007,7 +1004,7 @@ pub(crate) fn merge_recording(
     let mut table = head.clone();
     table.insert(0, [0; 16]);
     let mut live = Page::read(live, &Slots::new(&head, &table)?)?;
-    let reserved: BTreeSet<_> = live.unbound.values().map(|v| v.0).collect();
+    let reserved: BTreeSet<_> = live.unbound.values().copied().collect();
     let names: BTreeSet<_> = previous
         .values()
         .chain(local_authors.values())

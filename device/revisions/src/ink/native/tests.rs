@@ -632,6 +632,14 @@ fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
         out.data
     };
     let first = moved(2, 20.);
+    // Xochitl also writes the original placement ID after the geometry.
+    let mut native = first.clone();
+    native[erased.len()] += 3;
+    native[erased.len() + 26] += 3;
+    native.extend([0x5f, 2, 15]);
+    assert!(crate::ink::images_bound(&native, &assets));
+    assert_eq!(read(&native).write(&table, &table, 0).unwrap(), native);
+    assert!(merge(&registered, &native, &live.data, false, &assets).is_some());
     assert!(merge(&registered, &first, &live.data, false, &[]).is_none());
     assert!(merge(&registered, &first, &live.data, true, &assets).is_none());
     assert!(merge(&registered, &moved(2, f32::NAN), &live.data, false, &assets).is_none());
