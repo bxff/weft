@@ -4,7 +4,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-previous=${WEFT_UPGRADE_FROM:-2d8a29fd23372f4a53a7b549376cd561ef08cf7d}
+previous=${WEFT_UPGRADE_FROM:-78434b79568ec0dc96c5d9823e5dfd5e5524e785}
 [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || { echo "WEFT_UPGRADE_FROM must be a full commit SHA." >&2; exit 1; }
 export WEFT_UPGRADE_COMMIT="$(git -C "$root" rev-parse HEAD)"
 export WEFT_UPGRADE_TAG=selfhost-v0.0.1000000
@@ -43,6 +43,8 @@ export WEFT_HEALTH_URL="$origin/api/health"
 cat > "$WEFT_COMPOSE_OVERRIDES" <<'COMPOSE'
 services:
   cloud:
+    environment:
+      WEFT_ENCRYPTED_SYNC: only
     ports: !override ["127.0.0.1:${WEFT_CI_UPGRADE_PORT:?}:8080"]
     extra_hosts:
       weft.page: "127.0.0.1"
@@ -83,7 +85,9 @@ shopt -s nullglob
 backups=(.weft-upgrade/backups/*)
 test "${#backups[@]}" = 1
 test -s "${backups[0]}/data/weft.db"
-blobs=("${backups[0]}"/data/weft.db-files/[0-9a-f]*)
-test "${#blobs[@]}" = 1
-test -f "${blobs[0]}" && test -s "${blobs[0]}"
+bun -e '
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv.at(-1), { readonly: true });
+    if (!db.query("SELECT 1 FROM encrypted_revisions LIMIT 1").get()) process.exit(1);
+' "${backups[0]}/data/weft.db"
 test -s "${backups[0]}/web-build/index.html"

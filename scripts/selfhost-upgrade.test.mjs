@@ -92,7 +92,8 @@ if(args[0]==='compose'){
     },Mounts:[{Destination:'/data',Type:'volume',Name:'weft-upgrade-fixture_cloud-data',RW:true},
       {Destination:'/web',Type:'bind',Source:p.join(process.cwd(),'apps/web/build'),RW:false}]}]));
   }
-}else if(args[0]==='ps') output(current);
+}else if(args[0]==='exec' && mode==='legacy' && args.some(arg=>arg.includes('encryptedOnly'))) failure(1);
+else if(args[0]==='ps') output(current);
 else if(args[0]==='cp'){
   if(mode==='copy-fail') failure(41);
   fs.cpSync(p.join(d,'data'),args[2],{recursive:true});
@@ -160,6 +161,7 @@ test('tag/SHA and active managed revision mismatch refuse before build or downti
   assert.match(f.upgrade({ from: '1'.repeat(40) }).stderr, /checkout changed/)
   assert.match(f.upgrade({ from: f.old }).stderr, /require a managed release/)
   assert.match(f.upgrade({ from: f.old, deployed: f.target }).stderr, /does not match the running/)
+  assert.match(f.upgrade({ mode: 'legacy' }).stderr, /Migrate older libraries/)
   assert.equal(f.events().some((args) => ['build', 'stop'].includes(args[0])), false)
 })
 

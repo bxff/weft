@@ -77,7 +77,8 @@ validate_config() {
     jq -e --arg root "$root" '
         .services.cloud as $c |
         select($c.build.context == $root and $c.build.dockerfile == "apps/cloud/Dockerfile"
-            and (($c.build | keys) - ["context", "dockerfile"] | length) == 0
+            and (($c.build | keys) - ["context", "dockerfile", "target"] | length) == 0
+            and ($c.build.target == null or $c.build.target == "encrypted-relay")
             and $c.platform == null and $c.image == null
             and $c.environment.CLOUD_DB == "/data/weft.db" and $c.environment.CLOUD_STATIC_DIR == "/web"
             and ($c.environment.WEFT_DELETION_LEDGER_PATH // "") == ""
@@ -117,13 +118,15 @@ fi
 health() {
     docker exec "$1" bun -e '
         const response = await fetch("http://127.0.0.1:" + (process.env.PORT || "8080") + "/api/health", { signal: AbortSignal.timeout(3000) });
-        if (!response.ok || (await response.json()).daemon !== "weft-cloud") process.exit(1);
+        const status = await response.json();
+        if (!response.ok || status.daemon !== "weft-cloud" || status.encryptedOnly !== true ||
+            !["password", "clerk"].includes(status.authMode)) process.exit(1);
     ' >/dev/null 2>&1 || return 1
     if [[ -n "${WEFT_HEALTH_URL:-}" ]]; then
-        curl -fsS --max-time 3 "$WEFT_HEALTH_URL" | jq -e '.daemon == "weft-cloud"' >/dev/null || return 1
+        curl -fsS --max-time 3 "$WEFT_HEALTH_URL" | jq -e '.daemon == "weft-cloud" and .encryptedOnly == true and (.authMode == "password" or .authMode == "clerk")' >/dev/null || return 1
     fi
 }
-health "$old_id" || fail 'existing relay is not healthy; leaving it alone'
+health "$old_id" || fail 'expected a healthy encrypted relay. Migrate older libraries before upgrading. The running relay was left alone'
 if [[ "$deployed" == "$revision" ]]; then
     printf 'Already on %s (%s); no deployment change.\n' "$tag" "$revision"
     exit 0

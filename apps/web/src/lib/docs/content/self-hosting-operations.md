@@ -9,8 +9,15 @@ description: Update, back up, and monitor a self-hosted Weft server.
 
 Choose a stable `selfhost-vMAJOR.MINOR.PATCH` tag and its full commit SHA from the [release notes](https://github.com/bxff/weft/releases). Use the checkout and Docker context that started `cloud`. The checkout must match the version you’re running, including before your first managed upgrade.
 
+This command upgrades an encrypted relay. If you used Weft before recovery keys, keep your current relay running and [migrate a copy of your data](https://github.com/bxff/weft/tree/main/tools/migrate) first. A direct Compose rebuild skips this check.
+
+Run the helper from the verified release in your existing checkout.
+
 ```sh
-bash scripts/selfhost-upgrade.sh selfhost-vMAJOR.MINOR.PATCH FULL_COMMIT_SHA
+tag=selfhost-vMAJOR.MINOR.PATCH
+commit=FULL_COMMIT_SHA
+git fetch origin tag "$tag"
+git show "$commit:scripts/selfhost-upgrade.sh" | bash -s -- "$tag" "$commit"
 ```
 
 The helper needs a full Git clone, Bash, Bun, [Rust](https://rustup.rs/), Docker Compose v2 and `jq`. If your checkout predates it, get the script from the exact target release and run `bash /path/to/selfhost-upgrade.sh …` from the existing deployment checkout.

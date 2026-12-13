@@ -63,9 +63,13 @@ health() {
     "${service[@]}" is-active --quiet weft-cloud || return 1
     response=$(curl --silent --show-error --fail --noproxy '*' --max-time 2 \
         http://127.0.0.1:8080/api/health) || return 1
-    [[ "$response" =~ \"daemon\"[[:space:]]*:[[:space:]]*\"weft-cloud\" ]]
+    "$bun" --no-env-file -e '
+        const status = JSON.parse(process.argv.at(-1));
+        if (status.daemon !== "weft-cloud" || status.encryptedOnly !== true ||
+            !["password", "clerk"].includes(status.authMode)) process.exit(1);
+    ' "$response"
 }
-health || fail "The existing relay is not healthy; refusing to switch source."
+health || fail "Expected a healthy encrypted relay. Migrate older libraries before switching source."
 
 # Determine the data path from the active process, not by sourcing the
 # private env file or printing its contents. A relative DB outside source

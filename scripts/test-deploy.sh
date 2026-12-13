@@ -81,12 +81,13 @@ MOCK
 cat > "$scratch/bin/curl" <<'MOCK'
 #!/bin/bash
 test "${*: -1}" = http://127.0.0.1:8080/api/health || exit 1
-test "${WEFT_TEST_FAIL_MANUAL_HEALTH:-}" != 1 || exit 1
+if [[ "${WEFT_TEST_FAIL_MANUAL_HEALTH:-}" == 1 ]] &&
+        grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"; then exit 1; fi
 if [[ "${WEFT_TEST_FAIL_HEALTH:-}" == 1 ]] &&
         grep -Fq 'tested relay' "$HOME/weft/src/apps/cloud/src/server.ts"; then
     exit 1
 fi
-printf '{"daemon":"weft-cloud"}\n'
+printf '{"daemon":"weft-cloud","authMode":"clerk","encryptedOnly":%s}\n' "${WEFT_TEST_ENCRYPTED:-true}"
 MOCK
 cat > "$scratch/bin/timeout" <<'MOCK'
 #!/bin/bash
@@ -135,6 +136,7 @@ prepare() {
     /bin/cat > "$WEFT_TEST_HOME/.bun/bin/bun" <<'MOCK'
 #!/bin/bash
 set -eu
+if [[ "$1" == --no-env-file ]]; then shift; exec node "$@"; fi
 [[ "$*" == 'install --frozen-lockfile --filter @weft/cloud' ]]
 if [[ "$PWD" == */weft/src ]]; then
     grep -Fqx 'untested modification' apps/cloud/src/server.ts
@@ -161,6 +163,11 @@ prepare
 export WEFT_TEST_DB="$WEFT_TEST_HOME/weft/src/local.db"
 touch "$WEFT_TEST_DB"
 bash scripts/deploy-vps-ci.sh && exit 1
+if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+
+prepare
+WEFT_TEST_ENCRYPTED=false bash scripts/deploy-vps-ci.sh && exit 1
+grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
 
 prepare
@@ -197,6 +204,11 @@ export WEFT_VPS=weft-mock-manual
 export RSYNC_RSH=ssh
 
 prepare
+WEFT_TEST_ENCRYPTED=false bash scripts/deploy-vps.sh && exit 1
+grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+
+prepare
 (
     exec 9>"$WEFT_TEST_HOME/weft/.relay-deploy.lock"
     flock -n 9
@@ -224,5 +236,6 @@ prepare
 mv -T -- "$WEFT_TEST_HOME/weft/releases" "$WEFT_TEST_HOME/old-releases"
 bash scripts/deploy-vps-ci.sh
 if WEFT_TEST_FAIL_MANUAL_HEALTH=1 bash scripts/deploy-vps.sh; then exit 1; fi
+grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"
 [[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 echo 'Relay deployment script checks passed.'

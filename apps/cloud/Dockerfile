@@ -10,7 +10,7 @@
 #   docker build -f apps/cloud/Dockerfile -t weft-cloud .
 # (docker-compose.yml already sets context: . and dockerfile accordingly.)
 
-FROM oven/bun:1-slim
+FROM oven/bun:1-slim AS encrypted-relay
 
 WORKDIR /app
 
@@ -40,6 +40,7 @@ COPY packages/sync-engine/src ./packages/sync-engine/src
 # --- runtime -----------------------------------------------------------------
 # Persist the bun:sqlite DB on a volume. /data is declared as a volume so the
 # notebook store survives container restarts/redeploys.
+ENV WEFT_ENCRYPTED_SYNC=only
 ENV CLOUD_DB=/data/weft.db
 ENV PORT=8080
 RUN mkdir -p /data && chown bun:bun /data

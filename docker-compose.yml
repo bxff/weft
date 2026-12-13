@@ -44,6 +44,8 @@ services:
       # Repo root context so packages/* workspace deps resolve in the image.
       context: .
       dockerfile: apps/cloud/Dockerfile
+      # Older updaters reject unknown build options before stopping the relay.
+      target: encrypted-relay
     restart: unless-stopped
     # Loopback-only publish: the public path is Caddy (TLS). Keeping 8080 on
     # 127.0.0.1 preserves local dev + ssh-tunnel access without exposing the
