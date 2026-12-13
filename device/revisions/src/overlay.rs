@@ -202,7 +202,10 @@ fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -
 /// a tablet changes any part of a shape, without touching the ink itself.
 pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
     let mut page = Overlay::read(Some(overlay))?;
-    if page.shapes.is_empty() {
+    if page.shapes.iter().all(|shape| {
+        shape.data["state"] == "live"
+            && shape.data["rendered"].as_array().is_some_and(Vec::is_empty)
+    }) {
         return Some(overlay.to_vec());
     }
     let before = crate::ink::live_lines(current_ink)?;

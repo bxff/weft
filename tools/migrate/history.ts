@@ -1,7 +1,7 @@
 // Read a frozen v1 snapshot on the owner's machine. No source credentials
 // or network access are needed while converting a page.
-import { decodeSnapshot, recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
-import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
+import { decodeSnapshot, recoveryPage } from '../../packages/sync-engine/src/snapshot'
+import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { sameBytes } from '../../packages/sync-engine/src/storage'
 
 type Address = [user: string, document: string, page: string]
@@ -26,6 +26,29 @@ export function record(files: [string, Uint8Array][]) {
     return JSON.stringify(files.map(([name, bytes]) => [name, Buffer.from(bytes).toString('base64')])) + '\n'
 }
 
+// A v1 browser shape can outlive the lines it drew on the tablet.
+// An unrelated tablet edit must not turn that old gap into a fresh erase.
+function unbindMissing(live: Set<string>, overlay: OverlayDocument) {
+    const copy = structuredClone(overlay)
+    let changed = false
+    for (const shape of copy.shapes) {
+        if (shape.state !== 'live') continue
+        shape.rendered = shape.rendered.filter(part => {
+            const remaining = part.items.filter(item => {
+                if (item.clock < 0 || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.authorUuid))
+                    throw Error('Invalid browser stroke reference')
+                return live.has(itemRefKey(item))
+            })
+            if (remaining.length === part.items.length) return true
+            changed = true
+            part.items = remaining
+            part.contentHash = ''
+            return remaining.length > 0
+        })
+    }
+    if (changed) return copy
+}
+
 export function* history(db: PageReader, address: Address, fallback?: Uint8Array | 'sparse',
     tabletImage?: (name: string) => Uint8Array | undefined) {
     const [, document, page] = address
@@ -39,11 +62,12 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
         photos.set(file, bytes)
     }
 
-    let previous: Page | undefined
+    let previous: Page | undefined, lines: Set<string> | undefined
     function save(point: Point | null, state: Page, fromTablet = false) {
         if (!isPageOverlay(state.overlay)) throw Error('Invalid overlay')
-        for (const name of new Set(recoveryImageReferences(state.rm, true))) {
-            if (!name) throw Error('Missing image name')
+        const native = recoveryPage(state.rm, state.overlay.shapes.some(s => s.state === 'live' && s.rendered.length))
+        lines = native.lines
+        for (const name of native.images) {
             const saved = photos.get(name)
             const bytes = fromTablet ? tabletImage?.(name) : saved
             if (!bytes) throw Error('Missing image in page history')
@@ -81,4 +105,6 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
     if (!previous || !sameBytes(previous.rm, rm) || !sameBytes(json(previous.overlay), json(overlay)))
         // A tablet photo can accompany its own page, never a historical save.
         yield save(null, { rm, overlay }, !head && !previous)
+    const repaired = lines && overlay.shapes.length > 0 && unbindMissing(lines, overlay)
+    if (repaired) yield record([[page + '/overlay', json(repaired)]])
 }

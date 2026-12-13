@@ -420,6 +420,7 @@ function readAuthorIds(reader: TaggedBlockReader, version: BlockVersion): Author
         const authorIndex = reader.data.readUint16()
         const extra = reader.endSubblock()
         if (extra.length > 0) throw new Error('authorIds subblock leftover')
+        if (authors.has(authorIndex)) throw new Error('Duplicate author slot')
         authors.set(authorIndex, bytesToUuidLE(uuidBytes))
     }
     return { type: 'authorIds', version, extraData: EMPTY, authors }

@@ -28,6 +28,8 @@ unset WEFT_API_KEY
 bun --no-env-file --no-install tools/migrate/index.ts --prepare
 ```
 
+Some older browser shapes refer to strokes that have since been erased on the tablet. The importer keeps the original revision, then saves a copy of the browser shapes without those links. It leaves the tablet ink alone.
+
 Save the printed revision ID as `REVISION`. Back up the key file, its `.originals` companion and the cache. The key opens the new library. The second file unlocks a local archive of the original page records, edits, checkpoints and drafts, including retired pages.
 
 To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bun --no-env-file --no-install tools/migrate/index.ts --extract-originals`. The output contains readable JSON lines with binary fields in base64.

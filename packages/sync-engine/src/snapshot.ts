@@ -1,18 +1,45 @@
 /** V1 import container: magic, version, native byte length (u32 LE), .rm bytes, overlay JSON. */
-import { BlockType, buildTree, readBlocks } from '@weft/rm-format'
-import type { OverlayDocument } from './types'
+import { BlockType, buildTree, crdtIdKey, readBlocks } from '@weft/rm-format'
+import { itemRefKey, type OverlayDocument } from './types'
 
 const knownBlocks = new Set<number>(Object.values(BlockType))
 
 // Keep unknown blocks verbatim. A known block that failed to parse can
 // hide ink or an image from the migration reader.
-export function recoveryImageReferences(bytes: Uint8Array, strict = false) {
-    const blocks = [...readBlocks(bytes, { strictFraming: strict })]
-    if (strict && blocks.some(b => b.type === 'raw' && knownBlocks.has(b.blockType)))
+export function recoveryPage(bytes: Uint8Array, withProjections = false) {
+    const blocks = [...readBlocks(bytes, { strictFraming: true })]
+    if (blocks.some(b => b.type === 'raw' && knownBlocks.has(b.blockType)))
         throw Error('Unreadable native block')
-    const names = []
-    for (const [, item] of buildTree(blocks).walk()) if (item.kind === 'image') names.push(item.filename)
-    return names
+    const authors = new Map<number, string>()
+    if (withProjections) {
+        const seen = new Set<string>()
+        for (const block of blocks) {
+            if (block.type === 'authorIds') {
+                for (const [slot, id] of block.authors) {
+                    if (authors.has(slot) && authors.get(slot) !== id) throw Error('Ambiguous page author')
+                    authors.set(slot, id)
+                }
+            } else if (block.type === 'sceneLineItem') {
+                const id = crdtIdKey(block.itemId)
+                if (seen.has(id)) throw Error('Duplicate page stroke')
+                seen.add(id)
+            }
+        }
+        if (new Set(authors.values()).size !== authors.size) throw Error('Ambiguous page author')
+    }
+    const images = new Set<string>(), lines = new Set<string>()
+    for (const [id, item] of buildTree(blocks).walk()) {
+        if (item.kind === 'image') {
+            if (!item.filename) throw Error('Missing image name')
+            images.add(item.filename)
+        }
+        if (withProjections && item.kind === 'line') {
+            const authorUuid = authors.get(id.part1)
+            if (!authorUuid) throw Error('Missing page author')
+            lines.add(itemRefKey({ authorUuid, clock: id.part2 }))
+        }
+    }
+    return { images, lines }
 }
 
 const MAGIC = 0x57464e53 // 'WFNS' (weft snapshot)

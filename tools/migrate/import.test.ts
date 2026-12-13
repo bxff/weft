@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
-import { recoveryImageReferences } from '../../packages/sync-engine/src/snapshot'
+import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { init } from '../../device/revisions/client'
 import { catalogue } from './catalogue'
 
@@ -68,10 +68,10 @@ test('offline history preserves checkpoint identity, reverted photos and page te
     const blank = scene.serialize()
     for (let length = 1; length <= 7; length++) {
         const partial = Buffer.concat([blank, Buffer.alloc(length)])
-        expect(() => recoveryImageReferences(partial, true)).toThrow('Incomplete native block header')
+        expect(() => recoveryPage(partial)).toThrow('Incomplete native block header')
     }
     const malformed = Uint8Array.from([...blank.slice(0, 43), 0, 0, 0, 0, 0, 1, 2, 5])
-    expect(() => recoveryImageReferences(malformed, true)).toThrow('Unreadable native block')
+    expect(() => recoveryPage(malformed)).toThrow('Unreadable native block')
     const assetUuid = crypto.randomUUID(), filename = assetUuid + '.png'
     applyOps(scene, { shapes: [] }, [{
         type: 'insert-image', assetUuid, filename,
@@ -108,8 +108,23 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         expect(tablet[page + '/' + filename]).toBe(Buffer.from(image).toString('base64'))
 
         // The tablet photo can't fill a hole in a retained checkpoint.
-        const snapshots = [scene.serialize(), drawn].map(rm =>
-            source.putSnapshot('owner', document, page, encodeSnapshot(rm, { shapes: [] })))
+        const alias = RmDocument.empty(authorUuid)
+        alias.resolveAuthor(crypto.randomUUID())
+        for (const b of alias.blocks) if (b.type === 'authorIds') b.authors.set(2, authorUuid)
+        expect(() => recoveryPage(alias.serialize(), true)).toThrow('Ambiguous page author')
+        const line = RmDocument.parse(drawn).blocks.find(b => b.type === 'sceneLineItem' && b.line)
+        if (line?.type !== 'sceneLineItem' || !line.line) throw Error('Missing stroke fixture')
+        const clock = scene.appendLine(line.line, { authorUuid }).itemId.part2
+        const label = {
+            shapeId: 'shape:label', kind: 'text', props: { text: 'Label' }, x: 1, y: 2, rotation: 0,
+            version: { actor: 'writer', ts: 1 }, state: 'live', renderRevision: 'rev',
+            rendered: [
+                { partKey: 'missing', contentHash: 'old', items: [{ authorUuid, clock: 9999 }] },
+                { partKey: 'mixed', contentHash: 'old', items: [{ authorUuid, clock }, { authorUuid, clock: 9999 }] },
+            ],
+        }
+        const snapshots = [scene.serialize(), drawn].map((rm, i) =>
+            source.putSnapshot('owner', document, page, encodeSnapshot(rm, { shapes: i ? [] : [label] })))
         await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
         source.putAsset('owner', document, page, filename, image)
         source.revertToSnapshot('owner', document, page, snapshots[0]!)
@@ -119,7 +134,12 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         expect(rows[0]![page + '/' + filename]).toEqual(Buffer.from(image))
         expect(rows[0]![page + '/ink']).toEqual(Buffer.from(scene.serialize()))
         expect(rows[1]![page + '/ink']).toEqual(Buffer.from(drawn))
-        expect(rows.at(-1)![page + '/ink']).toEqual(rows[0]![page + '/ink'])
+        expect(rows.at(-2)![page + '/ink']).toEqual(rows[0]![page + '/ink'])
+        expect(JSON.parse(rows.at(-2)![page + '/overlay'])).toEqual({ shapes: [label] })
+        expect(Object.keys(rows.at(-1)!)).toEqual([page + '/overlay'])
+        expect(JSON.parse(rows.at(-1)![page + '/overlay'])).toEqual({ shapes: [{ ...label, rendered: [
+            { partKey: 'mixed', contentHash: '', items: [{ authorUuid, clock }] },
+        ] }] })
     } finally {
         source.close()
         rmSync(dir, { recursive: true, force: true })
