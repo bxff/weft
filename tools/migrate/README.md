@@ -83,7 +83,15 @@ bun apps/cli/src/cli.ts doctor
 
 Setup checks the revision, names, folders and document types against the tablet before stopping sync. If every item is excluded, the frozen tablet inventory must match the imported library. If the check fails, keep the original installation and compare the frozen copies. Stay online until `doctor` reports that offline history is ready. Keep this tablet’s profile for future upgrades.
 
-The old relay and its backups still contain readable data. Keep the old writers stopped during the switch.
+## Check the switch
+
+Keep the old relay stopped. Open the library on a second device. Check the folder layout, Trash, recent edits, an earlier revision and a notebook with photos. Compare any files listed in `tablet_files` with the imported pages. A mark missing from one copy may have been erased.
+
+Restore an encrypted backup on an isolated host and open it with the saved key. If you accept account deletions, [replay the deletion ledger](../../docs/account-deletion-recovery.md#restore-a-backup) before starting the restored relay.
+
+Before the first new edit, you can roll back by stopping the new clients and relay and returning to the frozen installation. Once someone edits the imported library, use its encrypted backups for recovery. The old relay can’t read those edits.
+
+After verifying every account, retire the old database, its files and any recovery capsules. Keep earlier backups private until they expire. They can contain readable notes.
 
 ## Test the importer
 
