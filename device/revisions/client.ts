@@ -1592,6 +1592,13 @@ export class Notebook {
     async restorePage(page: string, parent: string, source: string) {
         if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Restore requires Web Locks')
         return this.withEditor(async () => {
+            // A lost confirmation can leave this client at the reviewed parent.
+            await this.pull()
+            if (parent !== this.head(this.library)) {
+                const receipt = this.index.restore_receipt(this.library, parent, source, page)
+                if (receipt) return receipt
+                throw Error('Page history changed')
+            }
             const history = await this.editorHistory(page)
             if (parent !== history.parent || history.versions.indexOf(source) <= 0) throw Error('Page history changed')
             if (history.matchesCurrent(source)) return parent

@@ -1599,7 +1599,8 @@ test('two scripts can save from one revision and retry after a restore', async (
         await a.publish(root)
         await library.add([JSON.stringify({ ...key, version: 1, document: id, revision: root })])
         api = serve(key.relay, library.keyFile)
-        const url = api.url.origin + '/api/documents/' + id + '/pages/' + page + '/text'
+        const endpoint = () => api!.url.origin + '/api/documents/' + id + '/pages/' + page
+        const url = endpoint() + '/text'
         const save = (revision: string, text: string) => fetch(url, {
             method: 'PUT', headers: { 'x-api-key': token, 'content-type': 'application/json' },
             body: JSON.stringify({ revision, text }),
@@ -1627,6 +1628,26 @@ test('two scripts can save from one revision and retry after a restore', async (
         expect(fresh.text).toBe('C')
         expect(await a.updateText(fresh.revision, page, 'C')).toEqual(fresh)
         expect(a.versions(fresh.revision, page)).toHaveLength(6)
+
+        const restore = (revision: string, source = root) => fetch(endpoint() + '/revert', {
+            method: 'POST', headers: { 'x-api-key': token, 'content-type': 'application/json' },
+            body: JSON.stringify({ revision, source }),
+        })
+        const receipt = await (await restore(fresh.revision)).json()
+        expect(await (await restore(receipt.revision)).json()).toEqual(receipt)
+        const later = await a.updateText(receipt.revision, page, 'Keep this')
+        api.stop(true)
+        api = serve(key.relay, library.keyFile)
+        expect(await (await restore(fresh.revision)).json()).toEqual(receipt)
+        expect((await restore(fresh.revision, merged.revision)).status).toBe(409)
+        expect((await restore(receipt.revision)).status).toBe(409) // The no-op created no receipt.
+        expect(await reader.restorePage(page, fresh.revision, root)).toBe(receipt.revision)
+        expect(reader.head(key.library)).toBe(later.revision)
+        expect(await reader.text(later.revision, page)).toBe('Keep this')
+        const again = await (await restore(later.revision)).json()
+        await reader.pull()
+        expect(reader.head(key.library)).toBe(again.revision)
+        expect(await reader.text(again.revision, page)).toBe('')
     } finally {
         api?.stop(true)
         library.close()

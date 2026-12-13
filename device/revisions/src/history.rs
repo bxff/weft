@@ -2012,6 +2012,28 @@ impl History {
         Ok(saves)
     }
 
+    /// A confirmed live restore is its own receipt, even after later edits.
+    pub fn restore_receipt(
+        &self,
+        branch: &str,
+        parent: &str,
+        source: &str,
+        group: &str,
+    ) -> Option<String> {
+        if !self.live_contains(branch, parent) || group.is_empty() {
+            return None;
+        }
+        let (id, entry) = self
+            .path(self.tip(branch)?)
+            .find(|(_, e)| e.header.parent == parent)?;
+        (entry.header.action == Action::Restore
+            && entry.header.source == source
+            && self.is_confirmed(id)
+            && !entry.files.is_empty()
+            && entry.files.keys().all(|key| page(key) == group))
+        .then(|| id.to_owned())
+    }
+
     pub fn restored_from(&self, id: &str) -> Option<String> {
         let entry = self.revision(id)?;
         (entry.header.action == Action::Restore).then(|| entry.header.source.clone())

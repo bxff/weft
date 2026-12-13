@@ -60,17 +60,17 @@ async function handle(req: Request, url: URL, library: Library) {
             const { visibleName: name, parent, pinned = false } = JSON.parse(new TextDecoder().decode(metadata))
             return json({ id, revision: at, doc: { ...item, name, parent, pinned, listingRevision: at, pages: order.map(id => ({ id })) } })
         }
-        if (pages !== 'pages' || !page || !order.includes(page)) return missing()
+        if (pages !== 'pages' || !page) return missing()
+        if (!file && resource === 'revert' && req.method === 'POST') {
+            const target = await body(req)
+            if (!revision(target?.revision) || !revision(target.source)) return invalid()
+            return json({ revision: await book.restorePage(page, target.revision, target.source) })
+        }
+        if (!order.includes(page)) return missing()
         if (!file && resource === 'text' && req.method === 'PUT') {
             const draft = await body(req)
             if (!revision(draft?.revision) || typeof draft.text !== 'string' || /[\ud800-\udfff]/u.test(draft.text)) return invalid()
             return json(await book.updateText(draft.revision, page, draft.text))
-        }
-        if (!file && resource === 'revert' && req.method === 'POST') {
-            const target = await body(req)
-            if (!revision(target?.revision) || !revision(target.source)) return invalid()
-            if (tip !== target.revision) return json({ error: 'Read history again' }, 409)
-            return json({ revision: await book.restorePage(page, tip, target.source) })
         }
         if (!get) return missing()
         if (resource === 'assets') {
