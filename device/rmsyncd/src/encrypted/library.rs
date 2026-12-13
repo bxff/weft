@@ -117,6 +117,8 @@ pub(super) struct Directory {
     pending: BTreeMap<String, discover::Pending>,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
+    #[cfg(any(test, target_os = "linux"))]
+    trash: BTreeMap<String, Files>,
     #[cfg(target_os = "linux")]
     pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
 }
@@ -153,6 +155,8 @@ impl Key {
             journal: Mutex::new(journal),
             pending,
             dirty: false,
+            #[cfg(any(test, target_os = "linux"))]
+            trash: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             paired: None,
             relay,

@@ -34,6 +34,86 @@ impl Directory {
         Ok(())
     }
 
+    // Keep stock's trash on this tablet. A tagged local journal is also
+    // evidence against reinstalling a book after stock empties the trash.
+    fn keep_trash(
+        &mut self,
+        state: &AppState,
+        local: &mut BTreeMap<String, Native>,
+        current: &dyn Fn() -> bool,
+    ) -> io::Result<BTreeSet<String>> {
+        let store = &state.store;
+        let root = &store.xochitl_dir;
+        let mut inactive = BTreeSet::new();
+        let mut captured = false;
+        for (doc, native) in local.iter_mut() {
+            if !native.metadata {
+                if !restore::absent(&self.path.join(format!("trash-{doc}")))? {
+                    if native.payload {
+                        native.blocked = true;
+                    } else {
+                        inactive.insert(doc.clone());
+                    }
+                }
+                continue;
+            }
+            if native.blocked {
+                continue;
+            }
+            let files = match trash_files(store, doc, native) {
+                Ok(None) => continue,
+                Err(_) => {
+                    native.blocked = true;
+                    continue;
+                }
+                Ok(Some(files)) => files,
+            };
+            if !current() {
+                return Err(invalid());
+            }
+            let path = self.path.join(format!("trash-{doc}"));
+            let parent = Home::Library(&self.home).prepare(&path)?;
+            let (branch, vault) = self
+                .journal
+                .lock()
+                .unwrap()
+                .local_copy(&self.relay.writer, doc)?;
+            let slot = path.join(&branch);
+            let existing = !restore::absent(&slot)?;
+            Home::Library(&parent).prepare(&slot)?;
+            if !existing || self.trash.get(doc) != Some(&files) {
+                let mut log = Journal::open(&slot, vault)?;
+                let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
+                let changes = std::iter::once(Ok(("files".into(), manifest)));
+                log.capture(
+                    &branch,
+                    changes.chain(changed_files(&files, &Files::new())),
+                    || {
+                        if !current() || trash_files(store, doc, native)?.as_ref() != Some(&files) {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    },
+                )?;
+                self.trash.insert(doc.clone(), files);
+                captured = true;
+            }
+            inactive.insert(doc.clone());
+        }
+        // Check for new sidecars once per batch while the stock worker is stopped.
+        if captured {
+            let latest = documents(root)?;
+            if inactive.iter().any(|d| latest.get(d) != local.get(d)) {
+                return Err(invalid());
+            }
+        }
+        self.trash.retain(|doc, _| inactive.contains(doc));
+        for doc in &inactive {
+            local.remove(doc);
+        }
+        Ok(inactive)
+    }
+
     pub(super) async fn mirror(
         &mut self,
         entries: &[Entry],
@@ -47,12 +127,13 @@ impl Directory {
             return Err(invalid());
         }
         let root = &state.store.xochitl_dir;
-        let mut local = tokio::task::block_in_place(|| {
-            let files = documents(root)?;
+        let (mut local, inactive) = tokio::task::block_in_place(|| {
+            let mut files = documents(root)?;
+            let inactive = self.keep_trash(state, &mut files, current)?;
             let allowed =
                 |doc: &str| current() && files.get(doc).is_some_and(|f| f.metadata && !f.blocked);
             self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
-            Ok::<_, io::Error>(files)
+            Ok::<_, io::Error>((files, inactive))
         })?;
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
@@ -64,10 +145,14 @@ impl Directory {
             let doc = &entry.document;
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
-            if meta["deleted"] == true || !visible.contains(parent) {
+            let files = local.get(doc);
+            if meta["deleted"] == true
+                || !visible.contains(parent) && !files.is_some_and(|f| f.metadata)
+                || inactive.contains(doc)
+                || files.is_none() && !restore::absent(&self.path.join(format!("trash-{doc}")))?
+            {
                 continue;
             }
-            let files = local.get(doc);
             if files.is_some_and(|f| {
                 f.blocked || !f.siblings.is_empty() && (entry.book.is_none() || !f.metadata)
             }) {
@@ -229,9 +314,54 @@ impl Notebook {
     }
 }
 
-#[derive(Default)]
+fn trash_files(
+    store: &crate::store::Store,
+    doc: &str,
+    native: &Native,
+) -> io::Result<Option<Files>> {
+    if !native.metadata || native.blocked {
+        return Err(invalid());
+    }
+    let root = &store.xochitl_dir;
+    let path = root.join(format!("{doc}.metadata"));
+    let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
+    let deleted = meta
+        .get("deleted")
+        .map_or(Some(false), serde_json::Value::as_bool)
+        .ok_or_else(invalid)?;
+    if !deleted
+        && !store
+            .parent_trashed(doc, meta["parent"].as_str().ok_or_else(invalid)?)
+            .ok_or_else(invalid)?
+    {
+        return Ok(None);
+    }
+    let mut files = match meta["type"].as_str() {
+        Some("CollectionType") => {
+            Directory::validate_folder(root, doc)?;
+            let mut files = Files::new();
+            add(&mut files, "metadata".into(), path)?;
+            files
+        }
+        Some("DocumentType") => {
+            let files = inventory(root, doc)?;
+            let content = serde_json::from_slice(&discover::read(&files["content"].0)?)?;
+            weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
+                .map_err(io::Error::other)?;
+            files
+        }
+        _ => return Err(invalid()),
+    };
+    for (key, (path, _)) in &native.siblings {
+        add(&mut files, format!("remote/{key}"), path.clone())?;
+    }
+    Ok(Some(files))
+}
+
+#[derive(Default, PartialEq, Eq)]
 struct Native {
     metadata: bool,
+    payload: bool,
     blocked: bool,
     siblings: Files,
 }
@@ -246,6 +376,8 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             continue;
         }
         let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
+        files.payload |=
+            name.strip_suffix(".thumbnails") != Some(doc) || !entry.file_type()?.is_dir();
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
@@ -337,8 +469,18 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     assert!(pass(true, false).await.is_err());
     assert!(!file.exists());
     assert!(pass(true, true).await?);
-    assert_eq!(fs::read(file)?, entries[0].metadata.as_bytes());
+    assert_eq!(fs::read(&file)?, entries[0].metadata.as_bytes());
     assert!(!pass(true, true).await?);
+    let original = fs::read(&file)?;
+    fs::write(
+        &file,
+        br#"{"type":"CollectionType","parent":"trash","visibleName":"Work"}"#,
+    )?;
+    assert!(!pass(true, true).await?);
+    fs::remove_file(&file)?;
+    assert!(!pass(true, true).await?);
+    assert!(!file.exists());
+    fs::write(&file, original)?;
     fs::write(live.path().join(format!("{doc}.content")), b"page")?;
     assert!(pass(true, true).await.is_err());
     Ok(())

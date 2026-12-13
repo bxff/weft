@@ -451,6 +451,18 @@ fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
 
 type Inputs = Box<dyn Iterator<Item = io::Result<(String, Vec<u8>)>>>;
 
+fn changed_files<'a>(
+    files: &'a Files,
+    prior: &'a Files,
+) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> + 'a {
+    files
+        .iter()
+        .filter(|(key, (_, stamp))| prior.get(*key).is_none_or(|(_, old)| old != stamp))
+        .flat_map(|(key, (path, stamp))| {
+            capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+        })
+}
+
 fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs> {
     if matches!(key, "pdf" | "epub") {
         let dir = File::open(path.parent().ok_or_else(invalid)?)?;
@@ -674,28 +686,22 @@ impl Notebook {
             }
             local.verify()
         };
-        let inputs = files
-            .iter()
-            .filter(|(key, (_, stamp))| self.stamps.get(*key).is_none_or(|(_, old)| old != stamp))
-            .flat_map(|(key, (path, stamp))| {
-                capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
-            })
-            .map(|input| {
-                let (key, bytes) = input?;
-                if self.kind.is_some() {
-                    if key.contains('/') {
-                        delivery::checked_item(&key, &bytes)?;
-                    } else if key == "metadata" {
-                        let meta = serde_json::from_slice(&bytes)?;
-                        let parent = weft_revisions::catalogue::document_parent(&meta)
-                            .ok_or_else(invalid)?;
-                        if enrolling && !store.can_apply_parent(&self.document, parent) {
-                            return Err(invalid());
-                        }
+        let inputs = changed_files(&files, &self.stamps).map(|input| {
+            let (key, bytes) = input?;
+            if self.kind.is_some() {
+                if key.contains('/') {
+                    delivery::checked_item(&key, &bytes)?;
+                } else if key == "metadata" {
+                    let meta = serde_json::from_slice(&bytes)?;
+                    let parent =
+                        weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                    if enrolling && !store.can_apply_parent(&self.document, parent) {
+                        return Err(invalid());
                     }
                 }
-                Ok((key, bytes))
-            });
+            }
+            Ok((key, bytes))
+        });
         let pin = if let Some(candidates) = join {
             let keys = files
                 .keys()

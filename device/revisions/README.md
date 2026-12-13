@@ -194,6 +194,10 @@ A library profile syncs the tablet’s whole library. Save `library.tabletProfil
 
 A new tablet downloads the latest confirmed copy of each book. For an existing copy, the title, folder, page list and attachments must match the original or latest registered version. Ink and reading position can differ. The companion skips the trash and keeps missing documents in the encrypted library. Notebook names and moves appear in the library once the tablet confirms the save. Folder renames and moves don’t sync yet.
 
+In the paired preview, items in reMarkable’s trash stay off the relay. The companion saves a local history under `trash-<document UUID>` in the tablet’s history directory. Emptying the trash leaves that history on the tablet.
+
+To read a local copy with the Rust SDK, call `Vault::local_copy` on the directory vault with the profile’s `replica` and the document UUID. Open the subdirectory named by the returned branch with `Journal::open` and the returned vault. Each revision’s `files` entry lists the files present at that save. For an earlier key, use the recovery key from that time.
+
 Save this script in the repository root and set `PAGE_ID` to a page UUID.
 
 ```ts

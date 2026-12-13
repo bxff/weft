@@ -853,25 +853,31 @@ impl Store {
 
     // A valid relay move can still form a cycle with an offline native move.
     pub(crate) fn can_apply_parent(&self, doc: &str, parent: &str) -> bool {
+        self.parent_trashed(doc, parent) == Some(false)
+    }
+
+    // Missing or cyclic ancestry is incomplete evidence of a deletion.
+    pub(crate) fn parent_trashed(&self, doc: &str, parent: &str) -> Option<bool> {
         let mut ancestor = parent.to_owned();
         let mut visited = std::collections::HashSet::new();
         while !ancestor.is_empty() {
-            if ancestor == doc || ancestor == "trash" || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
-                return false;
+            if ancestor == "trash" {
+                return Some(true);
+            }
+            if ancestor == doc || !safe_id(&ancestor) || !visited.insert(ancestor.clone()) {
+                return None;
             }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
-            let Ok(metadata) = read_inventory_metadata(&path) else {
-                return false;
-            };
-            if metadata["type"] != "CollectionType"
-                || metadata.get("deleted").is_some_and(|value| value.as_bool() != Some(false))
-            {
-                return false;
+            let metadata = read_inventory_metadata(&path).ok()?;
+            if metadata["type"] != "CollectionType" {
+                return None;
             }
-            let Some(parent) = metadata["parent"].as_str() else { return false };
-            ancestor = parent.to_owned();
+            if let Some(value) = metadata.get("deleted") {
+                if value.as_bool()? { return Some(true) }
+            }
+            ancestor = metadata["parent"].as_str()?.to_owned();
         }
-        true
+        Some(false)
     }
 
     /// Apply a cloud rename/move to `.metadata` by per-doc LWW: only when the

@@ -42,6 +42,33 @@ pub struct Journal {
     uncertain: bool,
 }
 
+impl Vault {
+    /// An unpublished device history has its own authenticated scope.
+    /// A key rotation starts a new local history. Open older ones with
+    /// the matching prefix of the directory recovery key.
+    pub fn local_copy(&self, writer: &str, document: &str) -> io::Result<(String, Vault)> {
+        if !identifier(writer, 32) || !crate::catalogue::uuid(document) {
+            return Err(io::Error::other(INVALID));
+        }
+        let key = self.keys.last().unwrap().clone();
+        let digest = Sha256::new()
+            .chain_update(b"weft/local/1")
+            .chain_update(self.scope)
+            .chain_update(key.id)
+            .chain_update(writer)
+            .chain_update(document)
+            .finalize();
+        let scope: [u8; 16] = digest[..16].try_into().unwrap();
+        Ok((
+            hex::encode(scope),
+            Vault {
+                scope,
+                keys: vec![key],
+            },
+        ))
+    }
+}
+
 impl Journal {
     pub fn open(dir: &Path, vault: Vault) -> io::Result<Self> {
         if !dir.symlink_metadata()?.is_dir() {
@@ -675,6 +702,13 @@ impl Journal {
         self.accept(id, sealed, true, Some((branch, parent)))?;
         self.history.confirm(id);
         Ok(())
+    }
+
+    pub fn local_copy(&self, writer: &str, document: &str) -> io::Result<(String, Vault)> {
+        if self.awaiting_key() {
+            return Err(io::Error::other(INVALID));
+        }
+        self.history.vault.local_copy(writer, document)
     }
 
     /// A tablet must keep keys for newly created books across a crash, even
