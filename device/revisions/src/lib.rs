@@ -303,6 +303,7 @@ pub mod catalogue;
 pub mod directory;
 mod history;
 pub mod ink;
+mod overlay;
 #[cfg(all(unix, feature = "relay"))]
 pub mod relay;
 #[cfg(unix)]
@@ -311,3 +312,15 @@ pub use history::disk::{Delivery, Journal};
 pub use history::source::source_files;
 pub use history::source::MAX_SOURCE_BYTES;
 pub use history::{Action, Changes, DraftReplay, History, Reader};
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+pub fn merge_scene(
+    base: &[u8],
+    incoming: &[u8],
+    live: &[u8],
+    observed: bool,
+    verified: Vec<String>,
+) -> Option<Vec<u8>> {
+    ink::merge_scene(base, incoming, live, observed, &verified)
+}

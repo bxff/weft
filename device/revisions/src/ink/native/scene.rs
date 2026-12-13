@@ -1,0 +1,458 @@
+//! Three-way reconciliation after all IDs have been mapped to live slots.
+//! Keep the live record order, insert declarations before new operations,
+//! then verify each affected layer and sequence in the resulting scene.
+use super::*;
+
+pub(super) fn merge<'a>(
+    base: Page<'a>,
+    mut local: Page<'a>,
+    live: Page<'a>,
+    table: &Table,
+    origin: Origin,
+    verified: &[String],
+) -> Option<Page<'a>> {
+    let observed = origin != Origin::Writer;
+    if !observed
+        && [&base, &local, &live]
+            .iter()
+            .any(|page| page.layers.values().any(|n| n.target(0x7c).is_some()))
+    {
+        let fixed = base.text == live.text && base.text == local.text;
+        let text = base.text.as_ref().filter(|_| fixed);
+        local.anchors(&base, text)?;
+        live.anchors(&base, text)?;
+    }
+    if observed {
+        ranges(&local.items)?;
+    } else {
+        local.infer_undo(&base, &live)?;
+    }
+    let mut result = live.clone();
+    let mut touched = HashSet::new();
+    result.structure(&base, &local, table, observed, &mut touched)?;
+    let new = result.merge_items(&base, &local, &live, origin)?;
+    result.images(&base, &local, &live, &new, verified, observed)?;
+    result.keep_edited_layers(&base, &local, &live, &mut touched)?;
+    result.verify(&new, touched)?;
+    result.distinct(ranges(&result.items)?)?;
+    Some(result)
+}
+
+impl<'a> Page<'a> {
+    fn structure(
+        &mut self,
+        base: &Self,
+        local: &Self,
+        table: &Table,
+        observed: bool,
+        touched: &mut HashSet<Key>,
+    ) -> Option<()> {
+        require(local.opaque == base.opaque || local.opaque == self.opaque)?;
+        require(local.format == base.format || local.format == self.format)?;
+        let mut added = Vec::new();
+        let existing_trees = self.trees.len();
+        for (&id, tree) in &local.trees {
+            let old = base.trees.get(&id);
+            let head = self.trees.get(&id);
+            if old == Some(tree) || head == Some(tree) {
+                continue;
+            }
+            require(old.is_none() && head.is_none() && tree.header[2] == 1)?;
+            self.trees.insert(id, *tree);
+            added.push(Record::Tree(id));
+            touched.insert(id);
+        }
+        for (&id, node) in &local.layers {
+            let old = base.layers.get(&id);
+            let head = self.layers.get(&id);
+            if old == Some(node) || head == Some(node) {
+                continue;
+            }
+            require(node.header[2] <= 2 && node.extra.is_empty())?;
+            let next = if let Some(current) = head {
+                // Two independently created layers cannot share one operation ID.
+                require(old.is_some())?;
+                node.combine(old, current, table, observed)?
+            } else {
+                require(
+                    old.is_none()
+                        && (node.target(0x7c).is_none()
+                            || (!observed
+                                && self
+                                    .trees
+                                    .get_index_of(&id)
+                                    .is_some_and(|index| index >= existing_trees))),
+                )?;
+                added.push(Record::Layer(id));
+                node.clone()
+            };
+            if head != Some(&next) {
+                self.layers.insert(id, next);
+                touched.insert(id);
+            }
+        }
+        if let Some(node) = local
+            .info
+            .as_ref()
+            .filter(|_| local.info != self.info && local.info != base.info)
+        {
+            require(node.header[2] <= 1)?;
+            let next = if let Some(head) = &self.info {
+                node.combine(base.info.as_ref(), head, table, observed)?
+            } else {
+                require(base.info.is_none() && node.extra.is_empty())?;
+                added.push(Record::Info);
+                node.clone()
+            };
+            let layer = next.target(0x1c)?;
+            if layer != END && self.info.as_ref().and_then(|n| n.target(0x1c)) != Some(layer) {
+                touched.insert(layer);
+            }
+            self.info = Some(next);
+        }
+        if !observed {
+            require(base.text.is_none() || local.text.is_some())?
+        }
+        if let Some(text) = local
+            .text
+            .as_ref()
+            .filter(|_| local.text != self.text && local.text != base.text)
+        {
+            if self.text.is_none() {
+                added.push(Record::Text)
+            }
+            self.text = Some(text.combine(base.text.as_ref(), self.text.as_ref(), table)?);
+        }
+        let at = self
+            .order
+            .iter()
+            .position(|r| matches!(r, Record::Item(_)))
+            .unwrap_or(self.order.len());
+        self.order.splice(at..at, added);
+        Some(())
+    }
+}
+
+// Check the two origin constraints of each operation without recursion.
+pub(super) fn acyclic(links: Vec<Links>) -> Option<()> {
+    // Appends and forward-only chains already have a valid topological order.
+    if links
+        .iter()
+        .all(|l| (l.left == END || l.left.1 < l.id.1) && (l.right == END || l.right.1 > l.id.1))
+    {
+        return Some(());
+    }
+    let mut graph = IndexMap::<Key, (usize, Vec<usize>)>::new();
+    for l in links {
+        for (from, to) in [(l.left, l.id), (l.id, l.right)] {
+            if from == END || to == END {
+                continue;
+            }
+            let dest = graph.entry(to).or_default();
+            dest.0 += 1;
+            let index = graph.get_index_of(&to)?;
+            graph.entry(from).or_default().1.push(index);
+        }
+    }
+    let mut ready: Vec<_> = graph
+        .values()
+        .enumerate()
+        .filter_map(|(i, (n, _))| (*n == 0).then_some(i))
+        .collect();
+    let mut count = 0;
+    while let Some(index) = ready.pop() {
+        count += 1;
+        for i in std::mem::take(&mut graph[index].1) {
+            graph[i].0 -= 1;
+            if graph[i].0 == 0 {
+                ready.push(i)
+            }
+        }
+    }
+    require(count == graph.len())
+}
+
+impl<'a> Page<'a> {
+    fn parents(&self) -> BTreeMap<Key, Option<Key>> {
+        let mut map = BTreeMap::new();
+        for item in self.items.values() {
+            if let Value::Group(id) = item.value {
+                if map.insert(id, Some(item.parent)).is_some() {
+                    map.insert(id, None);
+                }
+            }
+        }
+        map
+    }
+
+    pub(super) fn attached(
+        &self,
+        targets: impl IntoIterator<Item = Key>,
+    ) -> Option<HashMap<Key, bool>> {
+        let parents = self.parents();
+        let mut seen = HashMap::from([(ROOT, true)]);
+        for mut node in targets {
+            if seen.contains_key(&node) {
+                continue;
+            }
+            let mut path = HashSet::new();
+            while !seen.contains_key(&node) {
+                require(path.insert(node))?;
+                let Some(parent) = parents.get(&node) else {
+                    break;
+                };
+                require(self.layers.contains_key(&node) && self.trees.contains_key(&node))?;
+                node = (*parent)?;
+            }
+            let live = seen.get(&node).copied().unwrap_or(false);
+            seen.extend(path.into_iter().map(|key| (key, live)));
+        }
+        Some(seen)
+    }
+
+    fn verify(&self, new: &[Key], mut touched: HashSet<Key>) -> Option<()> {
+        if new.is_empty() && touched.is_empty() {
+            return Some(());
+        }
+        let spans = ranges(&self.items)?;
+        let mut sequences = BTreeMap::new();
+        for id in new {
+            let item = self.items.get(id)?;
+            touched.insert(item.parent);
+            sequences.insert(item.parent, Vec::new());
+            if let Value::Group(node) = item.value {
+                touched.insert(node);
+            }
+            for origin in [item.links.left, item.links.right] {
+                if origin != END {
+                    require(self.items[&covering(&spans, origin)?].parent == item.parent)?
+                }
+            }
+        }
+        require(self.attached(touched)?.values().all(|&live| live))?;
+        for item in self.items.values() {
+            if let Some(sequence) = sequences.get_mut(&item.parent) {
+                sequence.push(item.links);
+            }
+        }
+        for sequence in sequences.into_values() {
+            acyclic(sequence)?;
+        }
+        Some(())
+    }
+
+    fn anchors(&self, base: &Self, text: Option<&Text>) -> Option<()> {
+        let parents = self.parents();
+        let mut touched = HashSet::new();
+        let mut targets = HashSet::new();
+        for (&id, node) in &self.layers {
+            let old = base.layers.get(&id);
+            if node.target(0x7c).is_none() && old.and_then(|n| n.target(0x7c)).is_none() {
+                continue;
+            }
+            if let Some(parent) = parents.get(&id) {
+                require(*parent == Some(self.trees.get(&id)?.parent))?
+            }
+            if let Some(prev) = old {
+                require(base.trees.get(&id) == self.trees.get(&id))?;
+                if node.fields.range(0x7c..).eq(prev.fields.range(0x7c..)) {
+                    continue;
+                }
+            }
+            require(text.is_some() && node.header[2] == 2 && node.extra.is_empty())?;
+            for (&k, r) in node.fields.range(0x7c..) {
+                require(r.stamp.1 < LIMIT)?;
+                if let Some(old) = old {
+                    let previous = old.fields.get(&k)?;
+                    require(r.value == previous.value && r.stamp.1 >= previous.stamp.1)?;
+                }
+            }
+            let anchor = node.target(0x7c)?;
+            if anchor.0 != 0 || anchor.1 < LIMIT {
+                targets.insert(anchor);
+            }
+            touched.insert(id);
+        }
+        if let Some(text) = text {
+            text.targets(targets, false)?;
+        }
+        let new: Vec<_> = self
+            .items
+            .keys()
+            .copied()
+            .filter(|id| !base.items.contains_key(id))
+            .collect();
+        self.verify(&new, touched)
+    }
+
+    fn infer_undo(&mut self, base: &Self, live: &Self) -> Option<()> {
+        let spans = ranges(&self.items)?;
+        let mut parents = HashSet::new();
+        for (&id, item) in &base.items {
+            if item.links.deleted != 0 || covering(&spans, id).is_some() {
+                continue;
+            }
+            require(matches!(item.value, Value::Line(..)))?;
+            if live.items.contains_key(&id) {
+                parents.insert(item.parent);
+                self.items.insert(id, item.erase(item.header));
+            }
+        }
+        self.verify(&[], parents)
+    }
+
+    fn merge_items(
+        &mut self,
+        base: &Self,
+        local: &Self,
+        live: &Self,
+        origin: Origin,
+    ) -> Option<Vec<Key>> {
+        let before = ranges(&base.items)?;
+        let current = ranges(&live.items)?;
+        let mut new = Vec::new();
+        for (&id, item) in &local.items {
+            let old = covering(&before, id).map(|k| &base.items[&k]);
+            let head = covering(&current, id).map(|k| &live.items[&k]);
+            if old == Some(item) || head == Some(item) {
+                continue;
+            }
+            // The first pass already matched the exact incoming stroke to
+            // its original bytes. An intermediate save may contain only the
+            // same erase as the live page. Never waive the first comparison.
+            if origin == Origin::Recheck
+                && matches!(item.value, Value::Line(..))
+                && old == head
+                && head.is_some_and(|h| matches!(h.header[3], 5 | 8) && *h == item.erase(h.header))
+            {
+                continue;
+            }
+            let kind = item.header[3];
+            require(item.header[2] <= if matches!(kind, 5 | 15) { 2 } else { 1 })?;
+            match item.value {
+                Value::Opaque(_) => return None,
+                Value::Image(_) | Value::Group(_) | Value::Line(..) => {
+                    require(old.is_none() && head.is_none())?
+                }
+                Value::Empty if head.is_some() => {
+                    // Ranges are evidence only for identities present in the
+                    // checkpoint. Keep each surviving peer's exact origins.
+                    let mut clock = id.1;
+                    while clock < item.end() {
+                        let key = covering(&current, (id.0, clock))?;
+                        let peer = &live.items[&key];
+                        require(peer.parent == item.parent)?;
+                        if peer.value != Value::Empty {
+                            require(
+                                (matches!(peer.value, Value::Line(..) | Value::Group(_))
+                                    || (kind == 15 && matches!(peer.value, Value::Image(_))))
+                                    && (kind == 8 || kind == peer.header[3])
+                                    && base.items.get(&key) == Some(peer),
+                            )?;
+                            self.items.insert(key, peer.erase(item.header));
+                        }
+                        clock = peer.end();
+                    }
+                    continue;
+                }
+                Value::Empty => {
+                    if let Some(old) = old {
+                        require(old.parent == item.parent && item.links.deleted == 1)?
+                    }
+                }
+            }
+            self.items.insert(id, *item);
+            self.order.push(Record::Item(id));
+            new.push(id);
+        }
+        Some(new)
+    }
+
+    fn keep_edited_layers(
+        &mut self,
+        base: &Self,
+        local: &Self,
+        live: &Self,
+        touched: &mut HashSet<Key>,
+    ) -> Option<()> {
+        let mut erased = BTreeMap::new();
+        for (&id, item) in &base.items {
+            if let Value::Group(node) = item.value {
+                if self.items.get(&id).is_some_and(|i| i.value == Value::Empty) {
+                    require(erased.insert(node, item).is_none())?;
+                }
+            }
+        }
+        if erased.is_empty() {
+            return Some(());
+        }
+        let mut parents = self.parents();
+        for (side, other) in [(local, live), (live, local)] {
+            let fresh: Vec<_> = side
+                .items
+                .iter()
+                .filter_map(|(&id, item)| {
+                    (matches!(item.value, Value::Line(..) | Value::Image(_))
+                        && !base.items.contains_key(&id)
+                        && !other.items.contains_key(&id))
+                    .then_some(id)
+                })
+                .collect();
+            side.verify(&fresh, HashSet::new())?;
+            let mut seen = HashSet::from([ROOT]);
+            for id in fresh {
+                let mut node = side.items[&id].parent;
+                touched.insert(node);
+                while seen.insert(node) {
+                    // Follow moves before restoring the old group link.
+                    if let Some(next) = parents.get(&node) {
+                        node = (*next)?;
+                        continue;
+                    }
+                    let link = *erased.get(&node)?;
+                    let key = link.links.id;
+                    let tombstone = self.items.get(&key)?;
+                    require(
+                        side.items.get(&key) == Some(link)
+                            && tombstone.links.deleted == 1
+                            && tombstone.parent == link.parent,
+                    )?;
+                    self.items.insert(key, *link);
+                    parents.insert(node, Some(link.parent));
+                    node = link.parent;
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        let mut children = BTreeMap::<Key, Vec<&Item>>::new();
+        for (&id, item) in &live.items {
+            if item.links.deleted != 0 {
+                continue;
+            }
+            children.entry(item.parent).or_default().push(item);
+            if let Value::Group(node) = item.value {
+                if self.items[&id].links.deleted > 0 && !parents.contains_key(&node) {
+                    removed.push(node)
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        while let Some(node) = removed.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            require(base.layers.get(&node) == live.layers.get(&node))?;
+            for &item in children.get(&node).into_iter().flatten() {
+                let key = item.links.id;
+                if let Value::Group(child) = item.value {
+                    if self.items[&key].links.deleted > 0 && parents.contains_key(&child) {
+                        continue;
+                    }
+                    removed.push(child);
+                }
+                require(base.items.get(&key) == Some(item))?;
+            }
+        }
+        Some(())
+    }
+}

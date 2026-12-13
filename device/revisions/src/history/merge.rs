@@ -1,0 +1,291 @@
+//! Both the tablet and browser supply bytes from their local journals. The
+//! history selects the predecessor, admissible images and older Undo checks.
+use super::*;
+
+const OVERLAP: &str = "Overlapping edits";
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct PageMerge {
+    key: String,
+    tips: (String, String),
+    overlays: [Option<Fingerprint>; 3],
+    live: Vec<u8>,
+    draft: Vec<u8>,
+    assets: Vec<String>,
+    check: Vec<(String, Fingerprint)>,
+    baseline: Option<Vec<u8>>,
+    result: Option<Vec<u8>>,
+    observation: Option<ink::Observation>,
+}
+
+impl History {
+    pub(super) fn projected_change(
+        &self,
+        base: &str,
+        parent: &str,
+        source: &str,
+        group: &str,
+    ) -> bool {
+        let versions = |suffix: &str| {
+            let key = format!("{group}/{suffix}");
+            [base, source, parent].map(|tip| self.version(tip, &key))
+        };
+        let [old, draft, live] = versions("overlay");
+        if live.is_none() && draft.is_none() {
+            return false;
+        }
+        let [Some(a), Some(b), Some(c)] = versions("ink") else {
+            return false;
+        };
+        let new_ink = a != b && b != c;
+        let new_shape = old != draft && draft != live;
+        new_ink || new_shape
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl History {
+    // A photo can change without changing the native page. Include
+    // source-only removals, too. The page may still reference that image.
+    pub fn changed_pages(&self, parent: &str, source: &str) -> Result<Vec<String>, &'static str> {
+        let base = self.base_at(source, parent)?;
+        Ok(self
+            .latest_since(source, &base)
+            .into_iter()
+            .filter_map(|(key, file)| {
+                let (group, name) = key.split_once('/')?;
+                (crate::catalogue::uuid(group)
+                    && (matches!(name, "ink" | "overlay")
+                        || crate::catalogue::valid_asset_filename(name))
+                    && file.value != self.version(&base, key))
+                .then_some(group)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    // Only changed bytes need to be decoded again. A reader verifies the
+    // revision digest before returning the local file.
+    pub fn check_page(
+        &self,
+        parent: &str,
+        source: &str,
+        group: &str,
+        page: Option<Vec<u8>>,
+        shapes: Option<Vec<u8>>,
+    ) -> Result<Vec<String>, &'static str> {
+        if hash(page.as_deref()) != self.version(source, &format!("{group}/ink"))
+            || hash(shapes.as_deref()) != self.version(source, &format!("{group}/overlay"))
+        {
+            return Err(STALE);
+        }
+        let bytes = page.as_deref().unwrap_or_default();
+        // A new page can arrive without ever passing through page_merge.
+        if let Some(shapes) = shapes {
+            let valid = if self.raw_projection(source, group) {
+                // An old tablet can leave a browser object referring to erased
+                // strokes. Only the merge with that object's parent can fix it.
+                self.base_at(source, parent).is_ok_and(|base| {
+                    self.version(&base, &format!("{group}/overlay")) == hash(Some(&shapes))
+                        && self.projected_change(&base, parent, source, group)
+                })
+            } else {
+                overlay::reconcile_overlay(bytes, bytes, &shapes).as_ref() == Some(&shapes)
+            };
+            if !valid {
+                return Err("Conflicting shape projections");
+            }
+        }
+        let mut changed = Vec::new();
+        for name in ink::images(bytes).ok_or("Missing page image")? {
+            let key = format!("{group}/{name}");
+            let photo = self.version(source, &key);
+            if !crate::catalogue::valid_asset_filename(&name)
+                || !photo.is_some_and(|f| {
+                    (1..=crate::catalogue::MAX_ASSET_BYTES).contains(&u64::from(f.len))
+                })
+            {
+                return Err("Missing page image");
+            }
+            if self.version(parent, &key) != photo {
+                changed.push(name);
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn inherited_shapes(&self, parent: &str, changes: &Changes) -> Vec<String> {
+        changes
+            .0
+            .iter()
+            .filter_map(|(key, _)| {
+                let group = key.strip_suffix("/ink")?;
+                let overlay = format!("{group}/overlay");
+                (changes.index(&overlay).is_err() && self.version(parent, &overlay).is_some())
+                    .then(|| group.to_owned())
+            })
+            .collect()
+    }
+
+    pub fn page_merge(
+        &self,
+        parent: &str,
+        source: &str,
+        key: String,
+        prior: Vec<u8>,
+        draft: Vec<u8>,
+        live: Vec<u8>,
+    ) -> Result<PageMerge, &'static str> {
+        let base = self.base_at(source, parent)?;
+        let group = key.strip_suffix("/ink").ok_or(INVALID)?;
+        let overlay = format!("{group}/overlay");
+        let ids = [&*base, source, parent];
+        if ids.map(|id| self.version(id, &key))
+            != [&prior, &draft, &live].map(|bytes| hash(Some(bytes)))
+        {
+            return Err(STALE);
+        }
+        let overlays = ids.map(|id| self.version(id, &overlay));
+        let observed = self.observed(source) && prior != draft && draft != live;
+        let mut check = Vec::new();
+        if observed {
+            for id in self.undo_bases(parent, source, &key) {
+                if id != base {
+                    let print = self.version(&id, &key).ok_or(STALE)?;
+                    check.push((id, print));
+                }
+            }
+        }
+        let mut assets = self.assets(source, group);
+        assets.retain(|name| {
+            self.compatible_photo(&base, parent, source, &format!("{group}/{name}"))
+        });
+        for name in self.assets(parent, group) {
+            if self.version(source, &format!("{group}/{name}")).is_none()
+                && self.version(&base, &format!("{group}/{name}")).is_none()
+            {
+                assets.push(name);
+            }
+        }
+        let mut observation = None;
+        let quick = if prior == draft || draft == live {
+            Some(live.clone())
+        } else if observed {
+            observation = ink::observe_from(&prior, &live, &draft);
+            None
+        } else if prior == live {
+            // A tablet edited the only copy. No scene rewrite is necessary,
+            // but the page may still need to retire a browser projection.
+            Some(draft.clone())
+        } else {
+            ink::merge_ink(&prior, &draft, &live, self.shared_page(&base, &key))
+        };
+        let result = if observation.is_some() {
+            None
+        } else {
+            Some(
+                quick
+                    .or_else(|| ink::merge_scene(&prior, &draft, &live, observed, &assets))
+                    .ok_or(OVERLAP)?,
+            )
+        };
+        Ok(PageMerge {
+            key,
+            tips: (parent.to_owned(), source.to_owned()),
+            overlays,
+            live,
+            draft,
+            assets,
+            check,
+            baseline: (overlays[0].is_some() && overlays[0] != overlays[1]).then_some(prior),
+            result,
+            observation,
+        })
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl PageMerge {
+    pub fn predecessor(&self) -> Option<String> {
+        self.check.last().map(|(id, _)| id.clone())
+    }
+
+    pub fn check(&mut self, previous: &[u8]) -> Result<(), &'static str> {
+        if hash(Some(previous)) != self.check.last().map(|(_, print)| *print) {
+            return Err(STALE);
+        }
+        let agrees = match &mut self.observation {
+            Some(page) => page.check(previous),
+            None => ink::reconcile(
+                previous,
+                &self.draft,
+                &self.live,
+                ink::Origin::Recheck,
+                &self.assets,
+            )
+            .is_some_and(|other| Some(&other) == self.result.as_ref()),
+        };
+        if !agrees {
+            return Err(OVERLAP);
+        }
+        self.check.pop();
+        Ok(())
+    }
+
+    pub fn finish(
+        self,
+        changes: &mut Changes,
+        prior: Option<Vec<u8>>,
+        incoming: Option<Vec<u8>>,
+        current: Option<Vec<u8>>,
+    ) -> Result<(), &'static str> {
+        if !self.check.is_empty() {
+            return Err(OVERLAP);
+        }
+        if self.overlays != [&prior, &incoming, &current].map(|bytes| hash(bytes.as_deref())) {
+            return Err(STALE);
+        }
+        let ink = self
+            .result
+            .or_else(|| self.observation?.finish())
+            .ok_or(OVERLAP)?;
+        if !ink::images_bound(&ink, &self.assets) {
+            return Err(OVERLAP);
+        }
+        if prior.is_some() || incoming.is_some() || current.is_some() {
+            let conflict = "Conflicting shape projections";
+            let overlay = format!("{}/overlay", page(&self.key));
+            // A native save may include metadata adjusted for the file the
+            // tablet saw. Apply that adjustment to the resolved ink instead.
+            let derived = prior == incoming
+                || self
+                    .baseline
+                    .as_deref()
+                    .zip(prior.as_deref())
+                    .zip(incoming.as_deref())
+                    .is_some_and(|((base, old), new)| {
+                        overlay::reconcile_overlay(base, &self.draft, old).as_deref() == Some(new)
+                    });
+            if let Some(bytes) = current.as_ref().filter(|_| derived) {
+                let repaired =
+                    overlay::reconcile_overlay(&self.live, &ink, bytes).ok_or(conflict)?;
+                changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
+            } else {
+                let result = overlay::merge_overlay(
+                    &self.live,
+                    &self.draft,
+                    &ink,
+                    prior.as_deref(),
+                    incoming.as_deref(),
+                    current.as_deref(),
+                )
+                .ok_or(conflict)?;
+                changes.patch(overlay, current.as_deref(), Some(&result), true)?;
+            }
+        }
+        changes.2.insert(page(&self.key).to_owned(), self.tips);
+        changes.resolve(self.key, self.live, ink)
+    }
+}

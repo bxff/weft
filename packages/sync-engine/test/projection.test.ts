@@ -4,7 +4,7 @@ import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { applyOps, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
-import { mergeOverlayDocuments } from '../src/ops'
+import { mergeBrowserOrder } from '../src/ops'
 import type { OverlayDocument } from '../src/types'
 
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
@@ -349,8 +349,7 @@ test('a page-level browser reorder changes only the overlay order', () => {
     const olderWriter = structuredClone(overlay)
     delete olderWriter.shapes[0]!.browserIndex
     olderWriter.shapes[0]!.version.ts = 3
-    expect(mergeOverlayDocuments(overlay, olderWriter).shapes[0]?.browserIndex).toBe('a3')
-    expect(mergeOverlayDocuments(olderWriter, overlay).shapes[0]?.browserIndex).toBe('a3')
+    expect(mergeBrowserOrder(olderWriter.shapes[0]!, overlay.shapes[0]).browserIndex).toBe('a3')
 })
 
 
@@ -383,14 +382,12 @@ test('materializing a split tie preserves concurrent shape content and ignores a
     const edited = { ...accepted.shapes[0]!, x: 180, props: { color: 'red' }, version: { ts: 3, actor: 'peer' } }
     delete edited.browserIndex
     delete edited.browserIndexVersion
-    const peer = { shapes: [edited] }
-    for (const merged of [mergeOverlayDocuments(peer, overlay), mergeOverlayDocuments(overlay, peer)]) {
-        expect(merged.shapes[0]).toMatchObject({ ...edited, browserIndex: 'a4', browserIndexVersion: normalize.version })
-        applyOps(doc, merged, [
-            { type: 'remove-shape', shapeId: edited.shapeId, version: { ts: 4, actor: 'peer' } }, normalize,
-        ], { authorUuid: AUTHOR })
-        expect(merged.shapes).toEqual([])
-    }
+    const merged = { shapes: [mergeBrowserOrder(edited, overlay.shapes[0])] }
+    expect(merged.shapes[0]).toMatchObject({ ...edited, browserIndex: 'a4', browserIndexVersion: normalize.version })
+    applyOps(doc, merged, [
+        { type: 'remove-shape', shapeId: edited.shapeId, version: { ts: 4, actor: 'peer' } }, normalize,
+    ], { authorUuid: AUTHOR })
+    expect(merged.shapes).toEqual([])
 })
 
 test.each([false, true])('fresh shape batches match serial allocation (reserved boundary: %s)', (reservedBoundary) => {

@@ -125,9 +125,12 @@ function isReplayingHistory(editor: Editor): boolean {
 const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
 const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note'])
 
-/** Overlay kind -> tldraw shape type (only 'draw-native' differs). */
-function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
-    return kind === 'draw-native' ? 'draw' : kind
+function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
+    if (kind !== 'draw-native') return kind
+    // Earlier highlights shared the draw tag but have no pen-only style fields.
+    if (props && typeof props === 'object' && 'segments' in props &&
+        !('dash' in props || 'fill' in props || 'isClosed' in props)) return 'highlight'
+    return 'draw'
 }
 
 export type DeviceTextConflict = { text: string; richText: TLRichText }
@@ -499,7 +502,7 @@ export class StudioController {
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
 
     private canRenderOverlayShape(shape: OverlayShape): boolean {
-        const type = overlayShapeType(shape.kind) as TLShape['type']
+        const type = overlayShapeType(shape)
         if (typeof shape.shapeId !== 'string' || !isShapeId(shape.shapeId) ||
             shape.shapeId === 'shape:device-text' || !this.editor.hasShapeUtil(type) ||
             ![shape.x, shape.y, shape.rotation].every(Number.isFinite) ||
@@ -771,7 +774,7 @@ export class StudioController {
             .filter(shape => this.canRenderOverlayShape(shape) && !this.deferOpacityWhilePending(shape.shapeId))
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
-                type: overlayShapeType(shape.kind),
+                type: overlayShapeType(shape),
                 // Snapshot reconciliation already treats stored poses as page-relative.
                 ...this.displayOverlayPose(shape, 'page'),
                 index: this.displayIndex(shape),
@@ -1499,14 +1502,15 @@ export class StudioController {
         if (!before || before.opacity !== record.opacity) {
             this.pendingOpacityWrites.set(record.id, { opacity: record.opacity, opacityVersion: this.version() })
         }
+        // The first freehand event sets the index. Completion only updates the stroke.
+        const changedOrder = isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)
+        if (changedOrder) this.pendingBrowserOrder.set(record.id, record.index)
         // freehand shapes (draw, highlight) only sync once the stroke is done
         if (
             (record.type === 'draw' || record.type === 'highlight') &&
             !(record as TLDrawShape).props.isComplete
         )
             return
-        const changedOrder = isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)
-        if (changedOrder) this.pendingBrowserOrder.set(record.id, record.index)
         const checkProjection = changedOrder || this.orderOnlyShapeIds.has(record.id)
         if (checkProjection) {
             const sameProjection = before && before.parentId === record.parentId && before.type === record.type &&
@@ -1856,7 +1860,7 @@ export class StudioController {
         for (const id of ready) {
             const winner = accepted.get(id)
             const live = this.editor.getShape(id as TLShapeId)
-            if (!winner || !live || live.type !== overlayShapeType(winner.kind)) continue
+            if (!winner || !live || live.type !== overlayShapeType(winner)) continue
             const masked = this.layerMaskedShapes.has(live.id)
             const shown = displayOpacity(winner)
             if (masked) this.layerMaskedShapes.set(live.id, shown)
@@ -2639,7 +2643,7 @@ export class StudioController {
         const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
-            kind: shape.type as OverlayShape['kind'],
+            kind: shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind'],
             props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
                 previous && typeof previous === 'object' ? previous : undefined) : shape.props,
             x: page?.e ?? shape.x,
@@ -2678,7 +2682,7 @@ export class StudioController {
                 }
                 return {
                     type: 'upsert-shape',
-                    shape: { ...base, kind: 'draw-native' },
+                    shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
                     ...(this.activeLayer ? { layer: this.activeLayer } : {}),
                 }
@@ -2700,7 +2704,7 @@ export class StudioController {
                 for (const p of ink.points) p.width = Math.round(p.width * 3.2)
                 return {
                     type: 'upsert-shape',
-                    shape: { ...base, kind: 'draw-native' },
+                    shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
                     ...(this.activeLayer ? { layer: this.activeLayer } : {}),
                 }

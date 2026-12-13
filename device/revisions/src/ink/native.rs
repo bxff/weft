@@ -1,0 +1,795 @@
+//! Align the three author tables before comparing operations. A record keeps
+//! its clock and origins even if the file-local author byte has changed.
+pub(super) mod images;
+mod scene;
+mod text;
+
+use super::{block, field, number, pen_payload, require, tag, HEADER};
+use images::{Placement, Registry};
+use indexmap::{IndexMap, IndexSet};
+use scene::acyclic;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use text::Text;
+
+type Key = (u8, u64);
+type Uuid = [u8; 16];
+type Table = BTreeMap<u8, Uuid>;
+const END: Key = (0, 0);
+const ROOT: Key = (0, 1);
+const LIMIT: u64 = (1 << 48) - 2;
+const MAX_BYTES: usize = 32 << 20;
+
+// Three input indexes and a result coexist in WASM. Bound decoded records
+// separately: tiny erase records cost far more in memory than on disk.
+const MAX_RECORDS: usize = MAX_BYTES / 256;
+
+fn count(data: &mut &[u8], remaining: &mut usize) -> Option<usize> {
+    let n = usize::try_from(var(data)?).ok()?;
+    *remaining = remaining.checked_sub(n)?;
+    Some(n)
+}
+
+fn uuid(mut wire: Uuid) -> Uuid {
+    wire[..4].reverse();
+    wire[4..6].reverse();
+    wire[6..8].reverse();
+    wire
+}
+
+fn var(data: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..49).step_by(7) {
+        let byte = *data.split_off_first()?;
+        value |= u64::from(byte & 127) << shift;
+        if byte < 128 {
+            return (value < (1 << 48) && (shift == 0 || byte != 0)).then_some(value);
+        }
+    }
+    None
+}
+
+fn sub<'a>(data: &mut &'a [u8], key: u8) -> Option<&'a [u8]> {
+    tag(data, key)?;
+    field(data)
+}
+
+fn authors(bytes: &[u8]) -> Option<Table> {
+    let mut data = bytes.strip_prefix(HEADER)?;
+    require(!data.is_empty() && bytes.len() <= MAX_BYTES)?;
+    let mut slots = Table::new();
+    let mut names = BTreeMap::new();
+    while !data.is_empty() {
+        let (kind, version, mut body) = block(&mut data)?;
+        require(version != u8::MAX)?;
+        if kind != 9 {
+            continue;
+        }
+        require(version <= 1)?;
+        let n = var(&mut body)?;
+        require(n <= 255)?;
+        let mut declared = [false; 256];
+        for _ in 0..n {
+            let mut entry = sub(&mut body, 12)?;
+            tag(&mut entry, 16)?;
+            let name: Uuid = entry.split_off(..16)?.try_into().ok()?;
+            let slot = *entry.split_off_first()?;
+            require(slot > 0 && !declared[slot as usize] && name != [0; 16] && entry == [0])?;
+            declared[slot as usize] = true;
+            require(slots.insert(slot, name).is_none_or(|old| old == name))?;
+            require(names.insert(name, slot).is_none_or(|old| old == slot))?;
+        }
+        require(body.is_empty())?;
+    }
+    Some(slots)
+}
+
+struct Slots([u8; 256]);
+
+impl Slots {
+    fn new(local: &Table, target: &Table) -> Option<Self> {
+        let by_uuid: BTreeMap<_, _> = target.iter().map(|(&slot, name)| (name, slot)).collect();
+        let mut slots = [0; 256];
+        for (&slot, name) in local {
+            slots[slot as usize] = *by_uuid.get(name)?;
+        }
+        Some(Self(slots))
+    }
+
+    fn key(&self, data: &mut &[u8], code: u8) -> Option<Key> {
+        if code != 0 {
+            tag(data, code)?;
+        }
+        let slot = *data.split_off_first()?;
+        let mapped = self.0[slot as usize];
+        require(slot == 0 || mapped != 0)?;
+        Some((mapped, var(data)?))
+    }
+}
+
+#[derive(Default)]
+struct Writer {
+    data: Vec<u8>,
+    used: IndexSet<u8>,
+}
+
+impl Writer {
+    fn var(&mut self, mut n: u64) {
+        while n >= 128 {
+            self.data.push(n as u8 | 128);
+            n >>= 7;
+        }
+        self.data.push(n as u8);
+    }
+    fn key(&mut self, code: u8, (author, clock): Key) {
+        if code != 0 {
+            self.data.push(code)
+        }
+        if author != 0 {
+            self.used.insert(author);
+        }
+        self.data.push(author);
+        self.var(clock);
+    }
+    fn frame(&mut self, header: &[u8], write: impl FnOnce(&mut Self)) {
+        let at = self.data.len();
+        self.data.extend([0; 4]);
+        self.data.extend(header);
+        write(self);
+        let size = self.data.len() - at - 4 - header.len();
+        self.data[at..at + 4].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    fn sub(&mut self, code: u8, write: impl FnOnce(&mut Self)) {
+        self.var(code.into());
+        self.frame(&[], write);
+    }
+    fn finish(mut self, live: &Table, target: &Table) -> Option<Vec<u8>> {
+        let extra: Vec<_> = self
+            .used
+            .into_iter()
+            .filter(|k| !live.contains_key(k))
+            .collect();
+        let mut out = Self::default();
+        out.data.extend(HEADER);
+        if !extra.is_empty() {
+            out.frame(&[0, 0, 1, 9], |w| {
+                w.var(extra.len() as u64);
+                for slot in extra {
+                    w.data.extend([12, 19, 0, 0, 0, 16]);
+                    w.data.extend(target[&slot]);
+                    w.data.extend([slot, 0]);
+                }
+            });
+        }
+        require(out.data.len() + self.data.len() <= MAX_BYTES)?;
+        self.data.splice(..0, out.data);
+        Some(self.data)
+    }
+}
+
+type Header = [u8; 4];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Links {
+    id: Key,
+    left: Key,
+    right: Key,
+    deleted: u32,
+}
+
+impl Links {
+    fn read(b: &mut &[u8], s: &Slots) -> Option<Self> {
+        let id = s.key(b, 0x2f)?;
+        let left = s.key(b, 0x3f)?;
+        let right = s.key(b, 0x4f)?;
+        tag(b, 0x54)?;
+        let deleted = number(b)?;
+        require(id != END && id.1 + u64::from(deleted.max(1)) <= LIMIT)?;
+        Some(Self {
+            id,
+            left,
+            right,
+            deleted,
+        })
+    }
+    fn write(&self, w: &mut Writer) {
+        w.key(0x2f, self.id);
+        w.key(0x3f, self.left);
+        w.key(0x4f, self.right);
+        w.data.push(0x54);
+        w.data.extend(self.deleted.to_le_bytes());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Value<'a> {
+    Empty,
+    Group(Key),
+    Line(&'a [u8], Key, Option<Key>),
+    Image(Placement<'a>),
+    Opaque(&'a [u8]),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Item<'a> {
+    header: Header,
+    parent: Key,
+    links: Links,
+    value: Value<'a>,
+}
+
+impl<'a> Item<'a> {
+    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<Self> {
+        let parent = s.key(&mut b, 0x1f)?;
+        let links = Links::read(&mut b, s)?;
+        let kind = header[3];
+        let value = if b.is_empty() && matches!(kind, 4 | 5 | 8 | 15) {
+            require(links.deleted > 0)?;
+            Value::Empty
+        } else if matches!(kind, 4 | 5 | 15) && !b.is_empty() {
+            require(links.deleted == 0)?;
+            let mut val = sub(&mut b, 0x6c)?;
+            let value = if kind == 4 {
+                tag(&mut val, 2)?;
+                let node = s.key(&mut val, 0x2f)?;
+                require(node != END && node != ROOT && node != parent)?;
+                Value::Group(node)
+            } else if kind == 15 {
+                Value::Image(Placement::read(&mut val, s)?)
+            } else {
+                let start = val;
+                pen_payload(&mut val, header[2], true)?;
+                let pen = &start[..start.len() - val.len()];
+                let time = s.key(&mut val, 0x6f)?;
+                let moved = if val.first() == Some(&0x7f) {
+                    Some(s.key(&mut val, 0x7f)?)
+                } else {
+                    None
+                };
+                Value::Line(pen, time, moved)
+            };
+            require(val.is_empty() && b.is_empty())?;
+            value
+        } else {
+            Value::Opaque(b)
+        };
+        Some(Self {
+            header,
+            parent,
+            links,
+            value,
+        })
+    }
+    fn write(&self, w: &mut Writer) {
+        w.frame(&self.header, |w| {
+            w.key(0x1f, self.parent);
+            self.links.write(w);
+            match self.value {
+                Value::Empty => (),
+                Value::Group(node) => w.sub(0x6c, |w| {
+                    w.data.push(2);
+                    w.key(0x2f, node)
+                }),
+                Value::Line(pen, time, moved) => w.sub(0x6c, |w| {
+                    w.data.extend(pen);
+                    w.key(0x6f, time);
+                    if let Some(id) = moved {
+                        w.key(0x7f, id)
+                    }
+                }),
+                Value::Image(img) => w.sub(0x6c, |w| img.write(w)),
+                Value::Opaque(raw) => w.data.extend(raw),
+            }
+        });
+    }
+    fn end(&self) -> u64 {
+        self.links.id.1 + u64::from(self.links.deleted.max(1))
+    }
+    fn erase(&self, header: Header) -> Self {
+        Self {
+            header,
+            links: Links {
+                deleted: 1,
+                ..self.links
+            },
+            value: Value::Empty,
+            ..*self
+        }
+    }
+}
+
+type Portable = (Uuid, u64);
+type Projection<'a> = (&'a [u8], Portable, Option<[u8; 32]>);
+
+/// Compare native ownership by pen data and parent identity, independent of
+/// author slots. Hidden layers still own their ink, erased links do not.
+pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
+    let mut table = authors(ink)?;
+    let page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    page.distinct(ranges(&page.items)?)?;
+    table.insert(0, [0; 16]);
+    let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
+    // The editor offsets lines by their direct parent's text anchor. Layout
+    // can move when text reflows, even if the anchor and pen are unchanged.
+    // Compare layout inputs once per anchored layer, ignoring anchor stamps.
+    use sha2::{Digest, Sha256};
+    let mut anchors = HashMap::new();
+    let mut layout = None;
+    for (&id, node) in &page.layers {
+        let Some((slot, clock)) = node.target(0x7c) else {
+            continue;
+        };
+        let text = layout.get_or_insert_with(|| {
+            let mut w = Writer::default();
+            if let Some(t) = &page.text {
+                t.write(&mut w);
+            }
+            let mut hash = Sha256::new().chain_update(w.data);
+            for slot in w.used {
+                hash.update(table[&slot]);
+            }
+            hash.finalize()
+        });
+        let mut hash = Sha256::new()
+            .chain_update(*text)
+            .chain_update(table[&slot])
+            .chain_update(clock.to_le_bytes());
+        for (_, reg) in node.fields.range(0x8c..) {
+            let Field::Raw(bytes) = reg.value else {
+                return None;
+            };
+            hash.update(bytes);
+        }
+        anchors.insert(id, <[u8; 32]>::from(hash.finalize()));
+    }
+    let lines = page
+        .items
+        .iter()
+        .filter_map(|(&id, item)| match item.value {
+            Value::Line(pen, ..) if id.0 != 0 => Some((id, pen, item.parent)),
+            _ => None,
+        });
+    let attached = page.attached(lines.clone().map(|(_, _, parent)| parent))?;
+    Some(
+        lines
+            .filter(|(_, _, parent)| attached[parent])
+            .map(|(id, pen, parent)| {
+                (
+                    portable(id),
+                    (pen, portable(parent), anchors.get(&parent).copied()),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn string<'a>(b: &mut &'a [u8]) -> Option<&'a str> {
+    let len = usize::try_from(var(b)?).ok()?;
+    tag(b, 1)?;
+    std::str::from_utf8(b.split_off(..len)?).ok()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Field<'a> {
+    Ref(Key),
+    Raw(&'a [u8]),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Register<'a> {
+    stamp: Key,
+    value: Field<'a>,
+}
+
+impl<'a> Register<'a> {
+    fn read(b: &mut &'a [u8], s: &Slots, kind: u8) -> Option<Self> {
+        let stamp = s.key(b, 0x1f)?;
+        let orig = *b;
+        let value = if kind == 0x2f {
+            Field::Ref(s.key(b, kind)?)
+        } else {
+            tag(b, kind)?;
+            match kind {
+                0x21 => {
+                    b.split_off_first()?;
+                }
+                0x24 => require(f32::from_bits(number(b)?).is_finite())?,
+                0x2c => {
+                    field(b)?;
+                }
+                _ => return None,
+            }
+            Field::Raw(&orig[..orig.len() - b.len()])
+        };
+        Some(Self { stamp, value })
+    }
+    fn write(&self, w: &mut Writer) {
+        w.key(0x1f, self.stamp);
+        match self.value {
+            Field::Ref(k) => w.key(0x2f, k),
+            Field::Raw(bytes) => w.data.extend(bytes),
+        }
+    }
+    fn wins(&self, base: Option<&Self>, head: Option<&Self>, table: &Table) -> Option<bool> {
+        if Some(self) == base || Some(self) == head {
+            return Some(false);
+        }
+        if let Some(old) = base {
+            require(self.stamp != old.stamp && self.stamp.1 >= old.stamp.1)?
+        }
+        let Some(current) = head else {
+            return Some(true);
+        };
+        require(self.stamp != current.stamp)?;
+        // Equal clocks prefer the smaller UUID in native byte order.
+        Some(if self.stamp.1 == current.stamp.1 {
+            table[&self.stamp.0] < table[&current.stamp.0]
+        } else {
+            self.stamp.1 > current.stamp.1
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Node<'a> {
+    header: Header,
+    fields: BTreeMap<u8, Register<'a>>,
+    extra: &'a [u8],
+}
+
+impl<'a> Node<'a> {
+    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<Self> {
+        let mut fields = BTreeMap::new();
+        let mut read = |code: u8, kind: u8, optional: bool| -> Option<()> {
+            if optional && b.first() != Some(&code) {
+                return Some(());
+            }
+            require(var(&mut b)? == u64::from(code))?;
+            let mut data = field(&mut b)?;
+            let reg = Register::read(&mut data, s, kind)?;
+            require(data.is_empty())?;
+            if let Field::Raw(raw) = reg.value {
+                if kind == 0x2c {
+                    let mut label = &raw[5..];
+                    string(&mut label)?;
+                    require(label.is_empty())?;
+                } else if kind == 0x21 {
+                    require(raw[1] <= if code == 0x8c { 2 } else { 1 })?;
+                }
+            }
+            fields.insert(code, reg);
+            Some(())
+        };
+        if header[3] == 13 {
+            read(0x1c, 0x2f, false)?;
+            read(0x2c, 0x21, true)?;
+            read(0x3c, 0x21, true)?;
+        } else {
+            read(0x2c, 0x2c, false)?;
+            read(0x3c, 0x21, false)?;
+            read(0x7c, 0x2f, true)?;
+            read(0x8c, 0x21, true)?;
+            read(0x9c, 0x24, true)?;
+            read(0xac, 0x24, true)?;
+            require(matches!(fields.len(), 2 | 6))?;
+        }
+        Some(Self {
+            header,
+            fields,
+            extra: b,
+        })
+    }
+    fn write(&self, w: &mut Writer, id: Option<Key>) {
+        w.frame(&self.header, |w| {
+            if let Some(id) = id {
+                w.key(0x1f, id)
+            }
+            for (&code, reg) in &self.fields {
+                w.sub(code, |w| reg.write(w));
+            }
+            w.data.extend(self.extra);
+        });
+    }
+    fn target(&self, code: u8) -> Option<Key> {
+        match self.fields.get(&code)?.value {
+            Field::Ref(k) => Some(k),
+            _ => None,
+        }
+    }
+    fn combine(
+        &self,
+        base: Option<&Self>,
+        head: &Self,
+        table: &Table,
+        observed: bool,
+    ) -> Option<Self> {
+        if self.header[3] == 13 {
+            require(
+                (self.header, self.extra) == (head.header, head.extra)
+                    || base.is_some_and(|b| (self.header, self.extra) == (b.header, b.extra)),
+            )?;
+        } else {
+            require(self.header == head.header && self.extra == head.extra)?;
+            if observed {
+                let same = |other: &Self| self.fields.range(0x7c..).eq(other.fields.range(0x7c..));
+                require(same(head) || base.is_some_and(same))?;
+            } else {
+                require(
+                    self.fields
+                        .range(0x7c..)
+                        .map(|(_, r)| r.value)
+                        .eq(head.fields.range(0x7c..).map(|(_, r)| r.value)),
+                )?;
+            }
+        }
+        let mut result = head.clone();
+        for (&code, r) in &self.fields {
+            if observed && code >= 0x7c {
+                continue;
+            }
+            if r.wins(
+                base.and_then(|b| b.fields.get(&code)),
+                head.fields.get(&code),
+                table,
+            )? {
+                result.fields.insert(code, *r);
+            }
+        }
+        Some(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Tree {
+    header: Header,
+    node: Key,
+    update: u8,
+    parent: Key,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Record<'a> {
+    Raw(&'a [u8]),
+    Tree(Key),
+    Layer(Key),
+    Info,
+    Text,
+    Images(usize),
+    Item(Key),
+}
+
+type Items<'a> = IndexMap<Key, Item<'a>>;
+type Ranges = BTreeMap<Key, u64>;
+
+fn ranges(items: &Items) -> Option<Ranges> {
+    let mut spans = Ranges::new();
+    for (&id, item) in items {
+        spans.insert(id, item.end());
+    }
+    disjoint(&spans)?;
+    Some(spans)
+}
+
+fn disjoint(spans: &Ranges) -> Option<()> {
+    let mut last = END;
+    for (&start, &end) in spans {
+        require(start >= last)?;
+        last = (start.0, end);
+    }
+    Some(())
+}
+
+fn covering(spans: &Ranges, id: Key) -> Option<Key> {
+    let (&first, &end) = spans.range(..=id).next_back()?;
+    (first.0 == id.0 && end > id.1).then_some(first)
+}
+
+#[derive(Clone, PartialEq)]
+enum Opaque<'a> {
+    Migration(Header, Key, &'a [u8]),
+    Glyph(Item<'a>),
+    Raw(&'a [u8]),
+}
+
+#[derive(Default, Clone)]
+struct Page<'a> {
+    order: Vec<Record<'a>>,
+    opaque: Vec<Opaque<'a>>,
+    format: Option<(Header, bool, &'a [u8])>,
+    trees: IndexMap<Key, Tree>,
+    layers: IndexMap<Key, Node<'a>>,
+    info: Option<Node<'a>>,
+    text: Option<Text<'a>>,
+    images: Vec<Registry<'a>>,
+    items: Items<'a>,
+}
+
+impl<'a> Page<'a> {
+    fn read(bytes: &'a [u8], s: &Slots) -> Option<Self> {
+        let mut page = Self::default();
+        let mut remaining = MAX_RECORDS;
+        let mut data = bytes.strip_prefix(HEADER)?;
+        while !data.is_empty() {
+            let start = data;
+            let (kind, _, mut b) = block(&mut data)?;
+            remaining = remaining.checked_sub(if kind == 2 { 4 } else { 1 })?;
+            let raw = &start[..start.len() - data.len()];
+            let header: Header = raw[4..8].try_into().ok()?;
+            let record = match kind {
+                9 => Record::Raw(raw),
+                10 => {
+                    for code in [0x14, 0x24, 0x34, 0x44] {
+                        tag(&mut b, code)?;
+                        number(&mut b)?;
+                    }
+                    let folio = b.first() == Some(&0x54);
+                    if folio {
+                        tag(&mut b, 0x54)?;
+                        number(&mut b)?;
+                    }
+                    require(page.format.replace((header, folio, b)).is_none())?;
+                    Record::Raw(raw)
+                }
+                1 => {
+                    let id = s.key(&mut b, 0x1f)?;
+                    let node = s.key(&mut b, 0x2f)?;
+                    tag(&mut b, 0x31)?;
+                    let update = *b.split_off_first()?;
+                    let mut sub = sub(&mut b, 0x4c)?;
+                    let parent = s.key(&mut sub, 0x1f)?;
+                    require(update <= 1 && b.is_empty() && sub.is_empty())?;
+                    require(
+                        page.trees
+                            .insert(
+                                id,
+                                Tree {
+                                    header,
+                                    node,
+                                    update,
+                                    parent,
+                                },
+                            )
+                            .is_none(),
+                    )?;
+                    Record::Tree(id)
+                }
+                2 => {
+                    let id = s.key(&mut b, 0x1f)?;
+                    require(page.layers.insert(id, Node::read(header, b, s)?).is_none())?;
+                    Record::Layer(id)
+                }
+                13 => {
+                    require(page.info.replace(Node::read(header, b, s)?).is_none())?;
+                    Record::Info
+                }
+                7 => {
+                    require(
+                        page.text
+                            .replace(Text::read(header, b, s, &mut remaining)?)
+                            .is_none(),
+                    )?;
+                    Record::Text
+                }
+                14 => {
+                    page.images
+                        .push(Registry::read(header, b, s, &mut remaining)?);
+                    Record::Images(page.images.len() - 1)
+                }
+                3..=6 | 8 | 15 => {
+                    let item = Item::read(header, b, s)?;
+                    let id = item.links.id;
+                    require(page.items.insert(id, item).is_none())?;
+                    if kind == 3 {
+                        page.opaque.push(Opaque::Glyph(item));
+                    }
+                    Record::Item(id)
+                }
+                0 => {
+                    let key = s.key(&mut b, 0x1f)?;
+                    let tail = b;
+                    tag(&mut b, 0x21)?;
+                    require(*b.split_off_first()? <= 1)?;
+                    page.opaque.push(Opaque::Migration(header, key, tail));
+                    Record::Raw(raw)
+                }
+                _ => {
+                    page.opaque.push(Opaque::Raw(raw));
+                    Record::Raw(raw)
+                }
+            };
+            page.order.push(record);
+        }
+        Some(page)
+    }
+
+    fn write(&self, live: &Table, target: &Table, size: usize) -> Option<Vec<u8>> {
+        let mut w = Writer::default();
+        let records = self.order.len()
+            + self.layers.len() * 3
+            + self.text.as_ref().map_or(0, Text::records)
+            + self.images.iter().map(Registry::records).sum::<usize>();
+        require(records <= MAX_RECORDS)?;
+        w.data.reserve(size);
+        for &record in &self.order {
+            match record {
+                Record::Tree(id) => {
+                    let t = self.trees[&id];
+                    w.frame(&t.header, |w| {
+                        w.key(0x1f, id);
+                        w.key(0x2f, t.node);
+                        w.data.extend([0x31, t.update]);
+                        w.sub(0x4c, |w| w.key(0x1f, t.parent));
+                    });
+                }
+                Record::Images(i) => self.images[i].write(&mut w),
+                Record::Layer(id) => self.layers[&id].write(&mut w, Some(id)),
+                Record::Info => self.info.as_ref().unwrap().write(&mut w, None),
+                Record::Text => self.text.as_ref().unwrap().write(&mut w),
+                Record::Item(id) => self.items[&id].write(&mut w),
+                Record::Raw(raw) => w.data.extend(raw),
+            }
+        }
+        w.finish(live, target)
+    }
+
+    fn distinct(&self, mut spans: Ranges) -> Option<()> {
+        for &id in self.layers.keys().chain(
+            self.trees
+                .keys()
+                .filter(|id| !self.layers.contains_key(*id)),
+        ) {
+            if id.0 != 0 {
+                require(spans.insert(id, id.1 + 1).is_none())?
+            }
+        }
+        if let Some(text) = &self.text {
+            for (id, end) in text.spans() {
+                if id.0 != 0 {
+                    require(spans.insert(id, end).is_none())?
+                }
+            }
+        }
+        disjoint(&spans)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Origin {
+    Writer,
+    Mirror,
+    Recheck,
+}
+
+pub(crate) fn merge(
+    base: &[u8],
+    incoming: &[u8],
+    live: &[u8],
+    origin: Origin,
+    verified: &[String],
+) -> Option<Vec<u8>> {
+    let previous = authors(base)?;
+    let size = (live.len() + incoming.len().saturating_sub(base.len()) + 128).min(MAX_BYTES);
+    let local = authors(incoming)?;
+    let head = authors(live)?;
+    let mut table = head.clone();
+    table.insert(0, [0; 16]);
+    let names: BTreeSet<_> = previous
+        .values()
+        .chain(local.values())
+        .copied()
+        .map(uuid)
+        .collect();
+    for name in names.into_iter().map(uuid) {
+        if !table.values().any(|v| *v == name) {
+            let free = (1..=255).find(|k| !table.contains_key(k))?;
+            table.insert(free, name);
+        }
+    }
+    let base = Page::read(base, &Slots::new(&previous, &table)?)?;
+    let local = Page::read(incoming, &Slots::new(&local, &table)?)?;
+    let live = Page::read(live, &Slots::new(&head, &table)?)?;
+    let result = scene::merge(base, local, live, &table, origin, verified)?;
+    result.write(&head, &table, size)
+}
+
+#[cfg(test)]
+mod tests;

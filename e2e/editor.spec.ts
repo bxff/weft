@@ -36,6 +36,41 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     expect(lines).toHaveLength(1)
 })
 
+test('sticky notes, styled strokes and highlights reopen as editable shapes', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    await createItem(page, 'Shapes')
+    await openNotebook(page, 'Shapes')
+    const box = (await canvas(page).boundingBox())!
+    const x = box.x + box.width / 2
+    await page.keyboard.press('n')
+    await page.mouse.click(x, box.y + 220)
+    await page.keyboard.type('Keep this')
+    await page.keyboard.press('Escape')
+    for (const [i, style] of ['dashed', 'dotted', 'highlight'].entries()) {
+        await page.keyboard.press(style === 'highlight' ? 'Shift+d' : 'd')
+        if (style !== 'highlight') await page.getByTestId('style.dash.' + style).click()
+        const y = box.y + 370 + i * 50
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x + 140, y, { steps: 15 })
+        await page.mouse.up()
+    }
+    await button(page, 'Close').click()
+    await expect(button(page, 'Shapes')).toBeVisible()
+    const other = await browser.newPage()
+    await login(other)
+    await unlock(other, key)
+    await openNotebook(other, 'Shapes')
+    await expect(other.locator('.tl-shape[data-shape-type=note]')).toContainText('Keep this')
+    // The highlighter also paints a background under the other shapes.
+    const shapes = other.locator('.tl-shape:not(.tl-shape-background)')
+    await expect(shapes).toHaveCount(4)
+    expect(await shapes.evaluateAll(nodes => nodes
+        .sort((a, b) => Number(getComputedStyle(a).zIndex) - Number(getComputedStyle(b).zIndex))
+        .map(node => node.getAttribute('data-shape-type')))).toEqual(['note', 'draw', 'draw', 'highlight'])
+    await other.close()
+})
+
 test('restore creates a new revision and keeps the later edit in history', async ({ page }) => {
     const key = await createLibrary(page)
     await createItem(page, 'Versions')

@@ -3,11 +3,12 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, write
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import { mergeNativeEdits } from '../../packages/rm-format/src/native-page-merge'
 import { serve } from './examples/http'
-import { History, Vault, combine_ink, merge_ink, revise_pages } from '../target/revisions/weft_revisions.js'
+import { History, Vault, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
+import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
+import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
@@ -663,10 +664,10 @@ test('the companion captures offline undo and image replacements, then reconcile
             draw(browserPage, 40, author)
             draw(browserPage, 50, author)
             const draftInk = browserPage.serialize(), localInk = tablet.serialize()
-            const mergedInk = mergeNativeEdits(drawn, draftInk, localInk)
-            if (!mergedInk.ok) throw Error(mergedInk.reason)
-            expect(merge_ink(drawn, draftInk, localInk, false)).toEqual(mergedInk.bytes)
-            expect(RmDocument.parse(mergedInk.bytes).findLineItem(previous.itemId)?.deletedLength).toBe(1)
+            const mergedInk = merge_scene(drawn, draftInk, localInk, false, [])!
+            expect(mergedInk).toBeDefined()
+            expect(merge_ink(drawn, draftInk, localInk, false)).toEqual(mergedInk)
+            expect(RmDocument.parse(mergedInk).findLineItem(previous.itemId)?.deletedLength).toBe(1)
             expect(merge_ink(drawn, draftInk, draftInk, false)).toBeUndefined()
             const invalid = draftInk.slice()
             new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
@@ -678,12 +679,12 @@ test('the companion captures offline undo and image replacements, then reconcile
             const path = join(folder, page + '.rm')
             writeFileSync(path, localInk)
             child = start(retry)
-            await wait(async () => Buffer.from(await Bun.file(path).bytes()).equals(mergedInk.bytes))
+            await wait(async () => Buffer.from(await Bun.file(path).bytes()).equals(mergedInk))
             await stop()
             await web.pull()
             const penTip = web.head(library)!
             expect(web.mergeBase(pending)).toBe(pending)
-            expect(await web.read(penTip, page + '/ink')).toEqual(mergedInk.bytes)
+            expect(await web.read(penTip, page + '/ink')).toEqual(mergedInk)
             expect(await web.read(pending, page + '/ink')).toEqual(draftInk)
             await web.syncEditor()
             const added = crypto.randomUUID()
@@ -713,8 +714,8 @@ test('the companion captures offline undo and image replacements, then reconcile
             expect(await web.pages(reduced)).toEqual([second, added])
             expect(await Bun.file(join(folder, added, placement.filename)).bytes()).toEqual(image)
             expect(await web.read(written, added + '/ink')).toEqual(await Bun.file(join(folder, added + '.rm')).bytes())
-            expect(mergedInk.bytes).toEqual(await Bun.file(path).bytes())
-            expect(await web.read(prior, page + '/ink')).toEqual(mergedInk.bytes)
+            expect(mergedInk).toEqual(await Bun.file(path).bytes())
+            expect(await web.read(prior, page + '/ink')).toEqual(mergedInk)
             await expect(web.stageRestore(library, web.head(library)!, current, added))
                 .rejects.toBe('No saved page at this revision')
             await stop()
@@ -771,6 +772,41 @@ test('the companion captures offline undo and image replacements, then reconcile
                     .toEqual([10, 20])
                 expect(await restored.book.read(liveTip, added + '/' + placement.filename)).toEqual(image)
             } finally { restored.book.close() }
+
+            // The browser publishes a text edit and goes away. The companion
+            // alone must reconcile it with a partial erase of a two-line label.
+            const points = polylineToPoints([{ x: 5, y: 10 }, { x: 5, y: 30 }], { width: 40 })
+            const label = await web.saveOps(web.editorTip(), added, [{
+                type: 'upsert-shape', shape: { shapeId: 'shape:ii', kind: 'text', props: { text: 'ii' },
+                    x: 5, y: 10, rotation: 0, renderRevision: 'ii', version: { ts: 1, actor: 'web' } },
+                parts: [{ partKey: 'ii', strokes: [{ points, color: 'red' }, { points, color: 'black' }] }],
+            }])
+            expect(await web.syncEditor()).toEqual([])
+            const installedLabel = (await web.read(label, added + '/ink'))!
+            const paper = join(folder, added + '.rm')
+            await resume(uploaded + 1, retry)
+            await wait(async () => Buffer.from(await Bun.file(paper).bytes()).equals(installedLabel))
+            await stop()
+            const erase = RmDocument.parse(installedLabel)
+            const [part] = erase.blocks.filter(b => b.type === 'sceneLineItem' && b.line).slice(-2)
+            if (part?.type !== 'sceneLineItem') throw Error('No projected stroke')
+            expect(erase.tombstone(part.itemId)).toBe(true)
+            writeFileSync(paper, erase.serialize())
+            const text = await web.saveText(web.editorTip(), added, 'After the erase')
+            await web.publish(text)
+            await resume(uploaded + 2, retry)
+            await wait(async () => {
+                await web.pull()
+                const tip = web.head(library)!
+                return web.mergeBase(text) === text && await web.text(tip, added) === 'After the erase' &&
+                    !(await web.page(tip, added)).overlay.shapes.length &&
+                    Buffer.from(await Bun.file(paper).bytes()).equals((await web.read(tip, added + '/ink'))!)
+            })
+            await stop()
+            const final = await web.page(web.head(library)!, added)
+            expect([...final.doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(3)
+            expect(await web.read(web.head(library)!, added + '/' + placement.filename)).toEqual(image)
+            expect((await web.page(label, added)).overlay.shapes).toHaveLength(1)
             expect(unexpected).toBe(false)
             cloud.store.revokeApiKey('user', id)
             await expect(recover(keyFile)).rejects.toMatchObject({ status: 401 })
@@ -794,23 +830,110 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
 
-test('two observed pages keep missing ink and apply explicit erases once', () => {
+test('a page waits for its image without losing the earlier save', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const book = await Notebook.open(profile, async () => key, new MemoryStorage())
+    const page = crypto.randomUUID(), photo = crypto.randomUUID(), file = photo + '.png'
+    try {
+        const root = await book.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Photos', '', page))
+        await book.publish(root)
+        const { doc } = await book.page(root, page)
+        const before = doc.serialize()
+        applyOps(doc, { shapes: [] }, [{ type: 'insert-image', assetUuid: photo, filename: file,
+            vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }], { authorUuid: page })
+        const ink = new Changes()
+        ink.put(page + '/ink', before, doc.serialize())
+        const waiting = await book.stage(draft, root, ink, Action.Replica)
+        await book.publish(waiting)
+        expect(await book.sync(profile.library)).toEqual([waiting])
+        expect(book.head(profile.library)).toBe(root)
+        const image = await Bun.file('fixtures/test-photo.png').bytes()
+        const upload = new Changes()
+        upload.put(page + '/' + file, undefined, image)
+        await book.publish(await book.stage(draft, waiting, upload))
+        expect(await book.sync(profile.library)).toEqual([])
+        const head = book.head(profile.library)!
+        expect(await book.read(head, page + '/' + file)).toEqual(image)
+        expect(await book.read(waiting, page + '/ink')).toEqual(doc.serialize())
+        await expect(book.stageRestore(profile.library, head, waiting, page)).rejects.toBe('Missing page image')
+    } finally { book.close(); cloud.stop() }
+})
+
+test('two observed pages keep missing ink and apply explicit erases once', async () => {
     const page = RmDocument.empty(crypto.randomUUID())
     const stroke = draw(page, 10)
-    const copy = RmDocument.parse(page.serialize())
+    const base = page.serialize()
+    const copy = RmDocument.parse(base)
     draw(page, 20)
     copy.tombstone(stroke.itemId)
     draw(copy, 30)
     const a = page.serialize(), b = copy.serialize()
     const appended = RmDocument.parse(a)
     draw(appended, 40)
-    expect(combine_ink(a, appended.serialize())).toEqual(appended.serialize())
-    for (const [local, incoming] of [[a, b], [b, a]] as const) {
-        const merged = combine_ink(local, incoming)!
-        const visible = [...RmDocument.parse(merged).tree().walk()]
-        expect(visible.flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : []).sort()).toEqual([20, 30])
-        expect(combine_ink(merged, incoming)).toEqual(merged)
-    }
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const file = crypto.randomUUID() + '/ink'
+    try {
+        for (const [local, incoming] of [[a, b], [b, a], [a, appended.serialize()]] as const) {
+            const book = await Notebook.open(newNotebookKey('http://127.0.0.1:' + cloud.port), async () => key, new MemoryStorage())
+            const save = async (branch: string, parent: string, data: Uint8Array, kind = Action.Edit) => {
+                const changes = new Changes()
+                changes.put(file, parent === 'new' ? undefined : base, data)
+                const id = await book.stage(branch, parent, changes, kind)
+                await book.publish(id)
+                return id
+            }
+            const root = await save(main, 'new', base)
+            await save(main, root, local)
+            await save(draft, root, incoming, Action.Mirror)
+            expect(await book.sync(main)).toEqual([])
+            const head = book.head(main)!
+            const visible = [...RmDocument.parse((await book.read(head, file))!).tree().walk()]
+            expect(visible.flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : []).sort())
+                .toEqual(incoming === b || local === b ? [20, 30] : [10, 20, 40])
+            expect(await book.sync(main)).toEqual([])
+            expect(book.head(main)).toBe(head)
+            book.close()
+        }
+    } finally { cloud.stop() }
+})
+
+test('a browser edit between an erase and a stale mirror save cannot revive erased ink', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const doc = RmDocument.empty(crypto.randomUUID())
+    const mark = draw(doc, 10)
+    const base = doc.serialize(), file = crypto.randomUUID() + '/ink'
+    const edits = [20, 30, 40].map(x => {
+        const page = RmDocument.parse(base)
+        if (x === 20) page.tombstone(mark.itemId)
+        if (x === 30) editPageText(page, page, 'heading', crypto.randomUUID())
+        draw(page, x)
+        return page.serialize()
+    })
+    try {
+        for (const order of ['012', '021', '102', '120', '201', '210']) {
+            const book = await Notebook.open(newNotebookKey('http://127.0.0.1:' + cloud.port), async () => key, new MemoryStorage())
+            try {
+                const seed = new Changes()
+                seed.put(file, undefined, base)
+                const root = await book.stage(main, 'new', seed)
+                await book.publish(root)
+                for (const i of order) {
+                    const changes = new Changes()
+                    changes.put(file, base, edits[+i]!)
+                    const id = await book.stage(('0' + (+i + 2)).repeat(16), root, changes, i === '2' ? Action.Mirror : Action.Replica)
+                    await book.publish(id)
+                    expect(await book.sync(main)).toEqual([])
+                }
+                const result = RmDocument.parse((await book.read(book.head(main)!, file))!)
+                expect(pageText(result)).toBe('heading')
+                expect([...result.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : []).sort()).toEqual([20, 30, 40])
+            } finally { book.close() }
+        }
+    } finally { cloud.stop() }
 })
 
 test('an erased layer keeps concurrent ink and honours the stroke erased with it', () => {
@@ -835,7 +958,7 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
     }
     for (const [draft, head] of [[ink, erase], [erase, ink]] as const) {
         const merged = merge_ink(base, draft, head, false)!
-        expect(mergeNativeEdits(base, draft, head)).toEqual({ ok: true, bytes: merged })
+        expect(merge_scene(base, draft, head, false, [])).toEqual(merged)
         const doc = RmDocument.parse(merged)
         expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
     }
@@ -1664,6 +1787,14 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         expect(auditOverlay(reopened.doc, reopened.overlay)).toEqual([])
         const visible = (data: Uint8Array) => lines(data).filter(line => line.line)
         expect(visible(reopened.doc.serialize())).toHaveLength(visible(ink).length + 2)
+        await a.saveOps(a.editorTip(), page, [{
+            type: 'release-shape', shapeId: 'shape:other', version: { ts: 3, actor: 'b' },
+        }])
+        expect(await a.syncEditor()).toEqual([])
+        const released = await a.page(a.head(live)!, page)
+        expect(released.overlay.shapes).toEqual([])
+        expect(released.doc.serialize()).toEqual(reopened.doc.serialize())
+        await b.syncEditor()
         const tab = await open(disk)
         const preview = await tab.editorHistory(page)
         const offline = await a.saveText(a.editorTip(), page, before + 'α offline')

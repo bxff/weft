@@ -1,0 +1,488 @@
+//! Browser shapes own native lines by author UUID and clock, never by file-local slot.
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{value::RawValue, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Deserialize, Serialize)]
+struct Shape<'a> {
+    #[serde(rename = "shapeId")]
+    id: String,
+    // The browser hashes JSON.stringify(props), including object key order.
+    #[serde(borrow)]
+    props: &'a RawValue,
+    #[serde(flatten)]
+    data: Value,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Overlay<'a> {
+    #[serde(borrow)]
+    shapes: Vec<Shape<'a>>,
+    #[serde(default)]
+    tombstones: BTreeMap<String, Value>,
+}
+
+fn version(v: &Value) -> bool {
+    v["ts"].is_number() && v["actor"].is_string()
+}
+
+// JavaScript breaks timestamp ties by UTF-16 code unit order.
+fn newer(a: &Value, b: &Value) -> bool {
+    fn actor(v: &Value) -> std::str::EncodeUtf16<'_> {
+        v["actor"].as_str().unwrap().encode_utf16()
+    }
+    let (a_ts, b_ts) = (a["ts"].as_f64().unwrap(), b["ts"].as_f64().unwrap());
+    a_ts > b_ts || a_ts == b_ts && actor(a).cmp(actor(b)).is_gt()
+}
+
+impl<'a> Overlay<'a> {
+    fn read(bytes: Option<&'a [u8]>) -> Option<Self> {
+        let Some(bytes) = bytes else {
+            return Some(Self::default());
+        };
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        // Serde accepts positional arrays for structs; an overlay must be an object.
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return None;
+        }
+        let page: Self = serde_json::from_slice(bytes).ok()?;
+        let mut ids = HashSet::new();
+        for shape in &page.shapes {
+            // RawValue preserves the browser's key order but skips checking
+            // whether escaped surrogate pairs form valid Unicode.
+            if shape.props.get().contains("\\u") {
+                serde_json::from_str::<Value>(shape.props.get()).ok()?;
+            }
+            let s = &shape.data;
+            if !ids.insert(&shape.id)
+                || !matches!(
+                    s["kind"].as_str()?,
+                    "text" | "geo" | "arrow" | "line" | "draw-native" | "note" | "highlight"
+                )
+                || !matches!(s["state"].as_str()?, "live" | "detached")
+                || !s["renderRevision"].is_string()
+                || !["x", "y", "rotation"].iter().all(|k| s[k].is_number())
+                || !version(&s["version"])
+                || !["opacityVersion", "browserIndexVersion"]
+                    .iter()
+                    .all(|k| s.get(k).is_none_or(version))
+            {
+                return None;
+            }
+        }
+        page.tombstones.values().all(version).then_some(page)
+    }
+
+    fn retire(&mut self, id: String, stamp: Value) {
+        if self
+            .tombstones
+            .get(&id)
+            .is_none_or(|old| newer(&stamp, old))
+        {
+            self.tombstones.insert(id, stamp);
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Option<Self> {
+        for (id, stamp) in other.tombstones {
+            self.retire(id, stamp);
+        }
+        // Preserve local paint order, then append new incoming shapes.
+        let mut pairs: IndexMap<String, (Shape<'a>, Option<Value>)> = IndexMap::new();
+        for mut s in self.shapes.into_iter().chain(other.shapes) {
+            if let Some((winner, peer)) = pairs.get_mut(&s.id) {
+                if newer(&s.data["version"], &winner.data["version"]) {
+                    std::mem::swap(winner, &mut s);
+                } else if !newer(&winner.data["version"], &s.data["version"])
+                    && !winner.same_projection(&s)
+                {
+                    return None;
+                }
+                *peer = Some(s.data);
+            } else {
+                pairs.insert(s.id.clone(), (s, None));
+            }
+        }
+        self.shapes = Vec::new();
+        for (id, (mut winner, other)) in pairs {
+            let deleted = self.tombstones.get(&id);
+            if deleted.is_some_and(|v| !newer(&winner.data["version"], v)) {
+                continue;
+            }
+            metadata(&mut winner.data, other.as_ref(), deleted)?;
+            self.shapes.push(winner);
+        }
+        Some(self)
+    }
+}
+
+impl Shape<'_> {
+    fn same_projection(&self, other: &Self) -> bool {
+        fn content(data: &Value) -> impl Iterator<Item = (&String, &Value)> {
+            data.as_object().into_iter().flatten().filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "version"
+                        | "opacity"
+                        | "opacityVersion"
+                        | "browserIndex"
+                        | "browserIndexVersion"
+                )
+            })
+        }
+        self.props.get() == other.props.get() && content(&self.data).eq(content(&other.data))
+    }
+
+    fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
+        for part in self.data["rendered"].as_array()? {
+            part["partKey"].as_str()?;
+            part["contentHash"].as_str()?;
+            for item in part["items"].as_array()? {
+                let id = item["authorUuid"].as_str()?;
+                let clock = item["clock"].as_u64()?;
+                if !crate::catalogue::uuid(id) || clock >= 1 << 53 {
+                    return None;
+                }
+                let mut author = [0; 16];
+                hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
+                if !check((author, clock)) {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+// Reordering and explicit opacity writes can outlive a concurrent geometry edit.
+fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -> Option<()> {
+    for (field, stamp) in [
+        ("browserIndex", "browserIndexVersion"),
+        ("opacity", "opacityVersion"),
+    ] {
+        fn clock<'a>(s: &'a Value, stamp: &str) -> &'a Value {
+            s.get(stamp).unwrap_or(&s["version"])
+        }
+        let valid = |s: &Value| {
+            let v = clock(s, stamp);
+            if deleted.is_some_and(|d| !newer(v, d)) {
+                return false;
+            }
+            if field == "browserIndex" {
+                return s.get(field).is_some();
+            }
+            s["kind"] == shape["kind"]
+                && s[field].as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
+                && !newer(v, &s["version"])
+        };
+        let current = valid(shape);
+        let other = other.filter(|s| valid(s));
+        if current
+            && other
+                .is_some_and(|s| clock(s, stamp) == clock(shape, stamp) && s[field] != shape[field])
+        {
+            return None;
+        }
+        if let Some(s) = other.filter(|s| !current || newer(clock(s, stamp), clock(shape, stamp))) {
+            shape[field] = s[field].clone();
+            shape[stamp] = clock(s, stamp).clone();
+        } else if !current {
+            let map = shape.as_object_mut().unwrap();
+            map.remove(field);
+            map.remove(stamp);
+        }
+    }
+    Some(())
+}
+
+/// Only the resolved page proves an erase: stock may omit a stroke it
+/// hasn't received yet. Keep surviving ink editable as native lines when
+/// a tablet changes any part of a shape, without touching the ink itself.
+pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
+    let mut page = Overlay::read(Some(overlay))?;
+    if page.shapes.is_empty() {
+        return Some(overlay.to_vec());
+    }
+    let before = crate::ink::live_lines(current_ink)?;
+    let after = crate::ink::live_lines(merged_ink)?;
+    let mut seen = HashSet::new();
+    let count = page.shapes.len();
+    for mut shape in std::mem::take(&mut page.shapes) {
+        if shape.data["state"] != "live" {
+            return None;
+        }
+        let mut intact = true;
+        shape.projections(|id| {
+            intact &= before
+                .get(&id)
+                .is_some_and(|line| after.get(&id) == Some(line));
+            seen.insert(id)
+        })?;
+        if intact {
+            page.shapes.push(shape)
+        } else {
+            page.retire(shape.id, shape.data["version"].take())
+        }
+    }
+    if page.shapes.len() == count {
+        Some(overlay.to_vec())
+    } else {
+        serde_json::to_vec(&page).ok()
+    }
+}
+
+pub fn merge_overlay(
+    current_ink: &[u8],
+    incoming_ink: &[u8],
+    ink: &[u8],
+    prior: Option<&[u8]>,
+    incoming: Option<&[u8]>,
+    current: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let mut left = Overlay::read(current)?;
+    let same = current == incoming;
+    let mut right = Overlay::read(incoming.filter(|_| !same))?;
+    // Either a tablet can retire a partial projection or a browser can
+    // release it as native ink. Both require the original shape's identity.
+    let mut inherited = BTreeMap::new();
+    if !left.tombstones.is_empty() || !right.tombstones.is_empty() {
+        for s in Overlay::read(prior)?.shapes {
+            inherited.insert(s.id.clone(), s);
+        }
+    }
+    let mut native = HashSet::new();
+    let mut live = HashMap::new();
+    let mut draft = HashMap::new();
+    for (shapes, peer, deleted, claims) in [
+        (
+            &right.shapes,
+            &left.shapes,
+            &mut left.tombstones,
+            &mut draft,
+        ),
+        (
+            &left.shapes,
+            &right.shapes,
+            &mut right.tombstones,
+            &mut live,
+        ),
+    ] {
+        let present: HashSet<_> = peer
+            .iter()
+            .map(|s| &s.id)
+            .filter(|id| deleted.contains_key(*id))
+            .collect();
+        for shape in shapes {
+            if let (Some(old), Some(stamp)) = (inherited.get(&shape.id), deleted.get_mut(&shape.id))
+            {
+                if !present.contains(&shape.id)
+                    && !newer(&old.data["version"], stamp)
+                    && old.same_projection(shape)
+                {
+                    shape.projections(|id| native.insert(id))?;
+                    // Metadata can advance the version without drawing.
+                    if newer(&shape.data["version"], stamp) {
+                        *stamp = shape.data["version"].clone();
+                    }
+                    continue;
+                }
+            }
+            shape.projections(|id| claims.insert(id, &shape.id).is_none())?;
+        }
+    }
+    let mut visible = HashSet::new();
+    if !live.is_empty() || !draft.is_empty() || !native.is_empty() {
+        let lines = crate::ink::live_lines(ink)?;
+        let before = crate::ink::live_lines(current_ink)?;
+        for id in native {
+            if live.contains_key(&id)
+                || draft.contains_key(&id)
+                || lines
+                    .get(&id)
+                    .is_some_and(|line| before.get(&id) != Some(line))
+            {
+                return None;
+            }
+        }
+        // An ID can survive a tablet edit with a different pen or parent.
+        // Compare each surviving projection with its actual input branch.
+        for id in live.keys() {
+            if let Some(line) = lines.get(id) {
+                if before.get(id) != Some(line) {
+                    return None;
+                }
+                visible.insert(*id);
+            }
+        }
+        if !draft.is_empty() {
+            let incoming = crate::ink::live_lines(incoming_ink)?;
+            for (id, owner) in draft {
+                if let Some(line) = lines.get(&id) {
+                    if incoming.get(&id) != Some(line)
+                        || before.contains_key(&id) && live.get(&id) != Some(&owner)
+                    {
+                        return None;
+                    }
+                    visible.insert(id);
+                }
+            }
+        }
+    }
+    let (page, original) = if same || prior == incoming {
+        (left, current)
+    } else if prior == current {
+        (right, incoming)
+    } else {
+        (left.merge(right)?, None)
+    };
+    if page.shapes.iter().any(|s| s.data["state"] != "live") {
+        return None;
+    }
+    // Exactly one winning shape must own each surviving projection.
+    for shape in &page.shapes {
+        shape.projections(|item| visible.remove(&item))?;
+    }
+    if !visible.is_empty() {
+        return None;
+    }
+    original
+        .map(|b| b.to_vec())
+        .or_else(|| serde_json::to_vec(&page).ok())
+}
+
+#[cfg(test)]
+fn two_strokes() -> (Vec<u8>, Vec<u8>, &'static str) {
+    // Two native lines authored at clocks 14 and 15. Undo drops the last.
+    let mut both = b"reMarkable .lines file, version=6          ".to_vec();
+    let first = concat!(
+        "1900000000000009010c1300000010111111111111111111111111111111110100",
+        "45000000000002051f00012f010e3f00004f000054000000006c2f0000000314110000002400000000",
+        "38000000000000004044000000005c0e00000000000000000000000000140000806f010e",
+    );
+    let second = concat!(
+        "45000000000002051f00012f010f3f010e4f000054000000006c2f0000000314110000002400000000",
+        "38000000000000004044000000005c0e0000000000803f000000000000140000806f010f",
+    );
+    both.extend(hex::decode(first).unwrap());
+    let ink = both.clone();
+    both.extend(hex::decode(second).unwrap());
+    let old = r#"{"shapes":[{"shapeId":"a","kind":"text","props":{},"state":"live",
+        "x":1,"y":0,"rotation":0,"renderRevision":"a","version":{"ts":1,"actor":"a"},
+        "rendered":[{"partKey":"a","contentHash":"x","items":[
+        {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":14},
+        {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":15}]}]}]}"#;
+    (both, ink, old)
+}
+
+#[test]
+fn release_leaves_native_ink_even_with_concurrent_opacity() {
+    let (ink, _, old) = two_strokes();
+    let edit = old
+        .replace(r#""ts":1"#, r#""ts":2"#)
+        .replace(r#""x":1"#, r#""x":1,"opacity":0.4"#);
+    let released = br#"{"shapes":[],"tombstones":{"a":{"ts":3,"actor":"b"}}}"#;
+    let merge = |current: &[u8], incoming: &[u8]| {
+        merge_overlay(
+            &ink,
+            &ink,
+            &ink,
+            Some(old.as_bytes()),
+            Some(incoming),
+            Some(current),
+        )
+    };
+    assert_eq!(merge(old.as_bytes(), released).unwrap(), released);
+    for (a, b) in [
+        (edit.as_bytes(), released.as_slice()),
+        (released.as_slice(), edit.as_bytes()),
+    ] {
+        let bytes = merge(a, b).unwrap();
+        let page = Overlay::read(Some(&bytes)).unwrap();
+        assert!(page.shapes.is_empty());
+        assert_eq!(page.tombstones["a"]["ts"], 3);
+    }
+    assert!(merge(old.as_bytes(), br#"{"shapes":[]}"#).is_none());
+}
+
+#[test]
+fn opacity_cannot_revive_a_partially_erased_shape() {
+    let (both, ink, old) = two_strokes();
+    let ink = ink.as_slice();
+    let edit = old
+        .replace(r#""ts":1"#, r#""ts":2"#)
+        .replace(r#""x":1"#, r#""x":1,"opacity":0.4"#);
+    let old = old.as_bytes();
+    let erased = reconcile_overlay(&both, ink, old).unwrap();
+    let merge = |after: &[u8], change: &[u8]| {
+        merge_overlay(ink, &both, after, Some(old), Some(change), Some(&erased))
+    };
+    let changed = edit.replace(r#""x":1"#, r#""x":2"#);
+    let edit = edit.as_bytes();
+    let expected = reconcile_overlay(&both, ink, edit).unwrap();
+    assert_eq!(merge(ink, edit).unwrap(), expected);
+    assert!(merge(&both, edit).is_none());
+    assert!(merge(ink, changed.as_bytes()).is_none());
+    let intact = merge_overlay(&both, &both, &both, Some(old), Some(edit), Some(old));
+    assert_eq!(intact.unwrap(), edit);
+    // Neither a new claim on unrelated ink nor reuse of a replaced
+    // glyph under the same author and clock proves shape ownership.
+    assert!(merge_overlay(&both, &both, &both, None, Some(edit), None).is_none());
+    let mut changed = both.clone();
+    changed[ink.len() - 17] ^= 1;
+    let merged = |live: &[u8], draft: &[u8]| {
+        merge_overlay(live, draft, &changed, Some(old), Some(edit), Some(old))
+    };
+    assert!(merged(&changed, &both).is_none());
+    assert!(merged(&both, &changed).is_none());
+}
+
+#[test]
+fn conflicting_stamps_hold_and_recreation_starts_without_old_order() {
+    let old = r#"{"shapes":[{"shapeId":"a","kind":"text","state":"live","props":{"v":"x"},
+        "x":1,"y":0,"rotation":0,"rendered":[],"renderRevision":"r",
+        "version":{"ts":1,"actor":"a"},"browserIndex":"a1"}]}"#;
+    let merge = |a: &str, b: &str| {
+        merge_overlay(&[], &[], &[], None, Some(a.as_bytes()), Some(b.as_bytes()))
+    };
+    for other in [old.replace(r#""x":1"#, r#""x":2"#), old.replace("a1", "a2")] {
+        assert!(merge(old, &other).is_none());
+        assert!(merge(&other, old).is_none());
+    }
+    let escaped =
+        |value: &str| Overlay::read(Some(old.replacen(r#""x""#, value, 1).as_bytes())).is_some();
+    assert!(!escaped(r#""\uD800""#));
+    assert!(escaped(r#""\uD800\uDC00""#));
+    let new = r#"{"shapes":[{"shapeId":"a","kind":"text","state":"live","props":{},
+        "x":2,"y":0,"rotation":0,"rendered":[],"renderRevision":"s",
+        "version":{"ts":3,"actor":"a"}}],"tombstones":{"a":{"ts":2,"actor":"a"}}}"#;
+    let merged = merge(new, old).unwrap();
+    let page = Overlay::read(Some(&merged)).unwrap();
+    assert!(page.shapes[0].data.get("browserIndex").is_none());
+}
+
+#[test]
+fn shape_order_and_opacity_have_independent_clocks() {
+    let older = br#"{"shapes":[{"shapeId":"a","kind":"geo","props":{},"state":"live",
+        "x":1,"y":0,"rotation":0,"rendered":[],"renderRevision":"old","version":{"ts":3,"actor":"a"},
+        "browserIndex":"a2","browserIndexVersion":{"ts":5,"actor":"a"},"opacity":0.5}]}"#;
+    let newer = br#"{"shapes":[{"shapeId":"a","kind":"geo","props":{"z":1,"a":2},"state":"live",
+        "x":2,"y":0,"rotation":0,"rendered":[],"renderRevision":"new","version":{"ts":4,"actor":"b"},
+        "browserIndex":"a1","opacity":1,"opacityVersion":{"ts":1,"actor":"a"}}],
+        "tombstones":{"a":{"ts":2,"actor":"b"}}}"#;
+    for (a, b) in [
+        (older.as_slice(), newer.as_slice()),
+        (newer.as_slice(), older.as_slice()),
+    ] {
+        let merged = merge_overlay(&[], &[], &[], None, Some(a), Some(b)).unwrap();
+        let page = Overlay::read(Some(&merged)).unwrap();
+        let shape = &page.shapes[0];
+        assert_eq!(shape.props.get(), r#"{"z":1,"a":2}"#);
+        assert_eq!(shape.data["browserIndex"], "a2");
+        assert_eq!(shape.data["opacity"], 0.5);
+        let deleted = br#"{"shapes":[],"tombstones":{"a":{"ts":4,"actor":"b"}}}"#;
+        let erased = merge_overlay(&[], &[], &[], None, Some(deleted), Some(&merged)).unwrap();
+        assert!(Overlay::read(Some(&erased)).unwrap().shapes.is_empty());
+    }
+}

@@ -23,13 +23,20 @@ export function currentObjectVersion(overlay: OverlayDocument, id: string): OpVe
 export function mergeBrowserOrder(
     shape: OverlayShape,
     other: Pick<OverlayShape, 'browserIndex' | 'browserIndexVersion' | 'version'> | undefined,
+    deletedAt?: OpVersion,
 ): OverlayShape {
-    if (other?.browserIndex === undefined) return shape
-    const incoming = other.browserIndexVersion ?? other.version
-    if (shape.browserIndex !== undefined && compareVersion(incoming, shape.browserIndexVersion ?? shape.version) <= 0) {
-        return shape
+    const order = (s: NonNullable<typeof other>) => {
+        const version = s.browserIndexVersion ?? s.version
+        if (s.browserIndex === undefined || (deletedAt && compareVersion(version, deletedAt) <= 0)) return
+        return { index: s.browserIndex, version }
     }
-    return { ...shape, browserIndex: other.browserIndex, browserIndexVersion: incoming }
+    const current = order(shape)
+    const incoming = other && order(other)
+    if (incoming && (!current || compareVersion(incoming.version, current.version) > 0))
+        return { ...shape, browserIndex: incoming.index, browserIndexVersion: incoming.version }
+    if (current || (shape.browserIndex === undefined && shape.browserIndexVersion === undefined)) return shape
+    const { browserIndex, browserIndexVersion, ...rest } = shape
+    return rest
 }
 
 export function shapeOpacity(value: unknown): number | undefined {
@@ -59,38 +66,4 @@ export function mergeShapeOpacity(
     delete next.opacity
     delete next.opacityVersion
     return next
-}
-
-/** Merge content, order, opacity and tombstones using their own edit clocks. */
-export function mergeOverlayDocuments(
-    local: OverlayDocument,
-    incoming: OverlayDocument,
-): OverlayDocument {
-    const out: OverlayDocument = { shapes: [], tombstones: {} }
-    const ids = new Set([
-        ...Object.keys(local.tombstones ?? {}),
-        ...Object.keys(incoming.tombstones ?? {}),
-    ])
-    for (const id of ids) {
-        const a = local.tombstones?.[id] ?? null
-        const b = incoming.tombstones?.[id] ?? null
-        out.tombstones![id] = a && b ? (compareVersion(a, b) >= 0 ? a : b) : (a ?? b)!
-    }
-    const incomingById = new Map(incoming.shapes.map((s) => [s.shapeId, s]))
-    const place = (shape: OverlayShape, previous?: OverlayShape) => {
-        const t = out.tombstones![shape.shapeId]
-        if (t && compareVersion(t, shape.version) >= 0) return // a newer-or-equal delete wins
-        out.shapes.push(mergeBrowserOrder(mergeShapeOpacity(shape, previous, t), previous))
-    }
-    const seen = new Set<string>()
-    for (const l of local.shapes) {
-        seen.add(l.shapeId)
-        const r = incomingById.get(l.shapeId)
-        const incomingWins = r && compareVersion(r.version, l.version) > 0
-        place(incomingWins ? r : l, incomingWins ? l : r)
-    }
-    for (const r of incoming.shapes) {
-        if (!seen.has(r.shapeId)) place(r)
-    }
-    return out
 }

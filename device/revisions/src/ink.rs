@@ -202,8 +202,13 @@ impl Frontier {
 // Pen payload in a version 2 line. A point is two floats and six bytes
 // of pen samples. Reject nonfinite values before copying the wire data.
 fn pen(data: &mut &[u8]) -> Option<()> {
+    pen_payload(data, 2, false)
+}
+
+fn pen_payload(data: &mut &[u8], version: u8, erasers: bool) -> Option<()> {
     *data = data.strip_prefix(&[3, 0x14])?;
-    require(matches!(number(data)?, 0..=5 | 7 | 12..=18 | 21 | 23))?;
+    let tool = number(data)?;
+    require(matches!(tool, 0..=5 | 7 | 12..=18 | 21 | 23) || (erasers && matches!(tool, 6 | 8)))?;
     tag(data, 0x24)?;
     require(number(data)? <= 13)?;
     tag(data, 0x38)?;
@@ -212,7 +217,14 @@ fn pen(data: &mut &[u8]) -> Option<()> {
     require(f32::from_bits(number(data)?).is_finite())?;
     tag(data, 0x5c)?;
     let points = field(data)?;
-    require(!points.is_empty() && points.len().is_multiple_of(14))?;
+    if version == 1 {
+        require(!points.is_empty() && points.len().is_multiple_of(24))?;
+        for mut sample in points.chunks_exact(4) {
+            require(f32::from_bits(number(&mut sample)?).is_finite())?;
+        }
+        return Some(());
+    }
+    require(version == 2 && !points.is_empty() && points.len().is_multiple_of(14))?;
     for mut xy in points.chunks_exact(14) {
         require(f32::from_bits(number(&mut xy)?).is_finite())?;
         require(f32::from_bits(number(&mut xy)?).is_finite())?;
@@ -432,18 +444,22 @@ fn erase(record: &mut [u8], mark: usize) -> Option<()> {
 
 type Range = std::ops::Range<usize>;
 
+#[derive(PartialEq)]
+enum Previous {
+    Absent,
+    Erased,
+    Matching,
+}
+
 struct Edit {
     position: usize,
     mark: usize,
-    erase: Option<Range>,
-    seen: bool,
+    previous: Previous,
 }
 
-// Only additions and erases that would change the live page need to be
-// checked against Undo and restores. Keep their original payloads until
-// every older version has been checked for conflicting IDs.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub struct Observation {
+// Keep additions intact until older versions have been checked for Undo
+// and conflicting payloads.
+pub(crate) struct Observation {
     prefix: Vec<u8>,
     records: Vec<u8>,
     order: Vec<(u32, Range)>,
@@ -451,15 +467,9 @@ pub struct Observation {
     edits: std::collections::BTreeMap<Id, Edit>,
 }
 
-/// Neither file proves what the other editor saw. Retain missing strokes.
-/// Only an explicit erasure of the same item can replace it.
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn combine_ink(current: &[u8], incoming: &[u8]) -> Option<Vec<u8>> {
-    observe_ink(current, incoming)?.finish()
-}
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn observe_ink(current: &[u8], incoming: &[u8]) -> Option<Observation> {
+/// A divergent tombstone can mean a stale erase, a restore or a different
+/// operation using the same clock. Leave that decision to the full scene.
+pub(crate) fn observe_from(base: &[u8], current: &[u8], incoming: &[u8]) -> Option<Observation> {
     use std::collections::HashMap;
     const LIMIT: usize = 32 << 20;
     require(current.len().max(incoming.len()) <= LIMIT)?;
@@ -540,37 +550,18 @@ pub fn observe_ink(current: &[u8], incoming: &[u8]) -> Option<Observation> {
             if let Some((slot, seen)) = positions.get_mut(&key) {
                 require(*seen != second)?;
                 *seen = second;
-                let prior = &mut order[*slot].1;
-                let (old, new) = (&records[prior.clone()], &records[range.clone()]);
-                if old != new {
-                    let (line, mut erased) = if old.len() > new.len() {
-                        (old, new)
-                    } else {
-                        (new, old)
-                    };
-                    retained(&mut erased, line, mark)?;
-                    require(erased.is_empty())?;
-                    if old.len() > new.len() {
-                        edits.insert(
-                            key,
-                            Edit {
-                                position: *slot,
-                                mark,
-                                erase: Some(range),
-                                seen: false,
-                            },
-                        );
-                    }
-                }
+                require(records[order[*slot].1.clone()] == records[range])?;
             } else {
-                if second && range.len() > mark + 5 {
+                // A head-only tombstone stays intact. An incoming erase
+                // without a matching ID needs the three-way policy.
+                require(!second || range.len() > mark + 5)?;
+                if second {
                     edits.insert(
                         key,
                         Edit {
                             position: order.len(),
                             mark,
-                            erase: None,
-                            seen: false,
+                            previous: Previous::Absent,
                         },
                     );
                 }
@@ -582,16 +573,19 @@ pub fn observe_ink(current: &[u8], incoming: &[u8]) -> Option<Observation> {
             }
         }
     }
-    Some(Observation {
+    let mut page = Observation {
         prefix: result,
         records,
         order,
         reorder,
         edits,
-    })
+    };
+    // A checkpoint overlap needs either an exact comparison or an explicit
+    // pending conflict. Never treat the checkpoint itself as an Undo.
+    require(page.check(base) && page.edits.values().all(|e| e.previous == Previous::Absent))?;
+    Some(page)
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl Observation {
     pub fn check(&mut self, previous: &[u8]) -> bool {
         self.verify(previous).is_some()
@@ -600,11 +594,9 @@ impl Observation {
     pub fn finish(mut self) -> Option<Vec<u8>> {
         for edit in self.edits.into_values() {
             let record = &mut self.order[edit.position].1;
-            if let Some(tombstone) = edit.erase {
-                if !edit.seen {
-                    *record = tombstone;
-                }
-            } else if edit.seen {
+            if edit.previous != Previous::Absent {
+                // A historical tombstone alone has no pen data to compare.
+                require(edit.previous == Previous::Matching)?;
                 // An old line can still be the left origin of a new stroke.
                 record.end = record.start + edit.mark + 5;
                 erase(&mut self.records[record.clone()], edit.mark)?;
@@ -622,9 +614,7 @@ impl Observation {
         }
         Some(self.prefix)
     }
-}
 
-impl Observation {
     fn verify(&mut self, previous: &[u8]) -> Option<()> {
         let (head, _) = scene(&self.prefix)?;
         let (authors, data) = scene(previous)?;
@@ -653,8 +643,51 @@ impl Observation {
             let mut older = &mapped[..];
             retained(&mut older, line, mark)?;
             require(older.is_empty())?;
-            edit.seen |= edit.erase.is_none() || mapped.len() < line.len();
+            if mapped.len() == line.len() {
+                edit.previous = Previous::Matching;
+            } else if edit.previous != Previous::Matching {
+                edit.previous = Previous::Erased;
+            }
         }
         Some(())
     }
+}
+
+mod native;
+pub(crate) use native::{live_lines, merge as reconcile, Origin};
+
+/// Legacy pages have no v6 image bindings. A malformed v6 page must not
+/// silently bypass the check as legacy data.
+pub(crate) fn images(ink: &[u8]) -> Option<Vec<String>> {
+    if !ink.starts_with(b"reMarkable .lines file, version=6") {
+        return Some(Vec::new());
+    }
+    native::images::bindings(ink)
+}
+
+pub(crate) fn images_bound(ink: &[u8], assets: &[String]) -> bool {
+    images(ink).is_some_and(|files| files.iter().all(|file| assets.contains(file)))
+}
+
+/// Merge a complete scene. An observed tablet checkpoint may omit unchanged
+/// records. Only an exact predecessor can prove an Undo by physical omission.
+/// The caller must have verified each asset filename against its revision.
+pub fn merge_scene(
+    base: &[u8],
+    incoming: &[u8],
+    live: &[u8],
+    observed: bool,
+    verified: &[String],
+) -> Option<Vec<u8>> {
+    native::merge(
+        base,
+        incoming,
+        live,
+        if observed {
+            Origin::Mirror
+        } else {
+            Origin::Writer
+        },
+        verified,
+    )
 }

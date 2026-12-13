@@ -20,7 +20,9 @@ export interface RenderedPart {
     contentHash: string
 }
 
-export type OverlayShapeKind = 'text' | 'geo' | 'arrow' | 'line' | 'draw-native'
+const kinds = ['text', 'geo', 'arrow', 'line', 'draw-native', 'highlight', 'note'] as const
+export type OverlayShapeKind = typeof kinds[number]
+const shapeKinds = new Set<unknown>(kinds)
 
 /**
  * Wall-clock LWW version. `ts` = client wall-clock ms at edit time, `actor` =
@@ -75,7 +77,6 @@ export interface OverlayDocument {
 const record = (value: unknown): value is Record<string, unknown> =>
     typeof value === 'object' && value !== null && !Array.isArray(value)
 const version = (value: unknown) => record(value) && Number.isFinite(value.ts) && typeof value.actor === 'string'
-const shapeKinds = new Set<unknown>(['text', 'geo', 'arrow', 'line', 'draw-native'])
 
 export function isPageOverlay(overlay: unknown): overlay is OverlayDocument {
     if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false

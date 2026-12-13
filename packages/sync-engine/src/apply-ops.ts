@@ -163,7 +163,7 @@ function applyLocalOps(
                 if (!existing || (op.from !== undefined && existing.browserIndex !== op.from)) break
                 const next = mergeBrowserOrder(existing, {
                     browserIndex: op.index, browserIndexVersion: op.version, version: op.version,
-                })
+                }, overlay.tombstones?.[op.shapeId])
                 if (next !== existing) upsert(next, existing)
                 break
             }
@@ -173,23 +173,14 @@ function applyLocalOps(
                 const deletedAt = overlay.tombstones?.[op.shape.shapeId]
                 if (currentVersion !== null && compareVersion(op.shape.version, currentVersion) <= 0) {
                     if (existing) {
-                        const ordered = op.shape.browserIndexVersion ? mergeBrowserOrder(existing, op.shape) : existing
+                        const ordered = op.shape.browserIndexVersion ? mergeBrowserOrder(existing, op.shape, deletedAt) : existing
                         const next = mergeShapeOpacity(ordered, op.shape, deletedAt)
                         if (next !== existing) upsert(next, existing)
                     }
                     break
                 }
-                // CONTENT idempotence: if a peer already
-                // projected this exact shape state (same renderRevision),
-                // minting our own copy would tombstone the same old ink and
-                // add a SECOND set of strokes under our author - the overlay
-                // register keeps one projection but nothing reaps the
-                // loser's ink, so the page grows a duplicate ghost of every
-                // shape (two clients opening one page right after a
-                // PROJECTION_VERSION bump). Same content = nothing to do.
-                // EXEMPT a detached shape: re-attach intentionally re-renders
-                // the SAME props over diverged ink, so equal revisions there
-                // are the point, not a duplicate.
+                // A second projection would duplicate the ink. A detached
+                // shape is being reattached and needs new native lines.
                 if (
                     existing &&
                     existing.state !== 'detached' &&
@@ -201,10 +192,11 @@ function applyLocalOps(
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
                     // The stored pose format can change without changing the projected ink.
-                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace) {
-                        upsert(mergeBrowserOrder(edited, existing), existing)
+                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace ||
+                        edited.version.actor !== existing.version.actor) {
+                        upsert(mergeBrowserOrder(edited, existing, deletedAt), existing)
                     } else {
-                        const next = mergeBrowserOrder(existing, op.shape)
+                        const next = mergeBrowserOrder(existing, op.shape, deletedAt)
                         if (next !== existing && next.browserIndex !== existing.browserIndex) upsert(next, existing)
                     }
                     break
@@ -335,46 +327,36 @@ function applyLocalOps(
                 const rendered: RenderedPart[] = op.parts.map(
                     (p) => reused.get(p.partKey) ?? freshRendered.get(p.partKey)!,
                 )
-                const next = mergeBrowserOrder(mergeShapeOpacity({ ...op.shape, rendered, state: 'live' }, existing, deletedAt), existing)
+                const next = mergeBrowserOrder(mergeShapeOpacity({ ...op.shape, rendered, state: 'live' }, existing, deletedAt), existing, deletedAt)
                 upsert(next, existing)
                 break
             }
-            case 'remove-shape': {
-                // LWW register: a STALE delete (version <= the stored
-                // version) must not remove a newer live shape or overwrite a
-                // newer tombstone.
-                const currentVersion = currentObjectVersion(overlay, op.shapeId)
-                if (currentVersion !== null && compareVersion(op.version, currentVersion) <= 0) {
-                    break // stale/idempotent
-                }
-                const existing = overlay.shapes.find((s) => s.shapeId === op.shapeId)
+            case 'remove-shape':
+            case 'release-shape': {
+                const { shapeId, version } = op
+                const previous = overlay.tombstones?.[shapeId]
+                if (previous && compareVersion(version, previous) <= 0) break
+                overlay.tombstones ??= {}
+                overlay.tombstones[shapeId] = version
+                const existing = overlay.shapes.find(s => s.shapeId === shapeId)
                 if (!existing) break
-                const resolver = new RefResolver(doc)
-                for (const part of existing.rendered) {
-                    for (const ref of part.items) {
-                        const id = resolver.toId(ref)
-                        if (id) doc.tombstone(id)
+                if (compareVersion(version, existing.version) < 0) {
+                    // A late deletion ends the previous lifetime. Keep a
+                    // newer shape but discard its inherited opacity and order.
+                    const next = mergeBrowserOrder(mergeShapeOpacity(existing, undefined, version), undefined, version)
+                    if (next !== existing) upsert(next, existing)
+                    break
+                }
+                if (op.type === 'remove-shape') {
+                    const resolver = new RefResolver(doc)
+                    for (const part of existing.rendered) {
+                        for (const ref of part.items) {
+                            const id = resolver.toId(ref)
+                            if (id) doc.tombstone(id)
+                        }
                     }
                 }
-                overlay.shapes = overlay.shapes.filter((s) => s.shapeId !== op.shapeId)
-                overlay.tombstones ??= {}
-                overlay.tombstones[op.shapeId] = op.version
-                break
-            }
-            case 'release-shape': {
-                // LWW register: a stale release must not overwrite a newer
-                // live shape or tombstone. Same strictly-greater guard.
-                const currentVersion = currentObjectVersion(overlay, op.shapeId)
-                if (currentVersion !== null && compareVersion(op.version, currentVersion) <= 0) {
-                    break // stale/idempotent
-                }
-                // forget the overlay shape but keep its ink: only the object op,
-                // no tombstones on the ink (the strokes stay live on the page),
-                // but a versioned overlay tombstone so a stale upsert can't
-                // resurrect the object.
-                overlay.shapes = overlay.shapes.filter((s) => s.shapeId !== op.shapeId)
-                overlay.tombstones ??= {}
-                overlay.tombstones[op.shapeId] = op.version
+                overlay.shapes = overlay.shapes.filter(s => s !== existing)
                 break
             }
             case 'insert-image': {

@@ -438,7 +438,87 @@ impl Journal {
         Ok(())
     }
 
-    #[cfg(feature = "relay")]
+    /// Prepare a merge from the local journal without a server connection.
+    /// Returns the reviewed live parent and the sealed merge, or None if
+    /// the live history already contains this source.
+    pub fn prepare_merge(&self, source: &str) -> io::Result<Option<(String, Vec<u8>)>> {
+        let h = &self.history;
+        let invalid = || io::Error::other(INVALID);
+        if !h.needs_merge(source).map_err(io::Error::other)? {
+            return Ok(None);
+        }
+        let parent = h.head(&h.live).ok_or_else(invalid)?;
+        self.check_pages(&parent, source)?;
+        let mut changes = Changes::new();
+        let base = h.merge_base(source).map_err(io::Error::other)?;
+        for key in h.merge_inputs(&parent, source).map_err(io::Error::other)? {
+            let read = |tip: &str, k: &str| self.read(tip, k)?.ok_or_else(invalid);
+            let draft = read(source, &key)?;
+            if key == "content" {
+                changes.resolve_catalogue(&read(&base, &key)?, &draft, &read(&parent, &key)?)
+            } else if key == "metadata" {
+                changes.resolve_metadata(&read(&base, &key)?, &draft, read(&parent, &key)?)
+            } else {
+                let group = key.strip_suffix("/ink").ok_or_else(invalid)?;
+                let overlay = format!("{group}/overlay");
+                let mut page = h
+                    .page_merge(
+                        &parent,
+                        source,
+                        key.clone(),
+                        read(&base, &key)?,
+                        draft,
+                        read(&parent, &key)?,
+                    )
+                    .map_err(io::Error::other)?;
+                while let Some(id) = page.predecessor() {
+                    page.check(&read(&id, &key)?).map_err(io::Error::other)?;
+                }
+                page.finish(
+                    &mut changes,
+                    self.read(&base, &overlay)?,
+                    self.read(source, &overlay)?,
+                    self.read(&parent, &overlay)?,
+                )
+            }
+            .map_err(io::Error::other)?;
+        }
+        let bytes = h
+            .prepare(
+                h.live.clone(),
+                parent.clone(),
+                Action::Merge,
+                source.to_owned(),
+                changes,
+            )
+            .map_err(io::Error::other)?;
+        Ok(Some((parent, bytes)))
+    }
+
+    fn check_bindings(&self, parent: &str, source: &str, pages: &[String]) -> io::Result<()> {
+        for page in pages {
+            let changed = self
+                .history
+                .check_page(
+                    parent,
+                    source,
+                    page,
+                    self.read(source, &format!("{page}/ink"))?,
+                    self.read(source, &format!("{page}/overlay"))?,
+                )
+                .map_err(io::Error::other)?;
+            for name in changed {
+                if !self
+                    .read(source, &format!("{page}/{name}"))?
+                    .is_some_and(|bytes| crate::catalogue::valid_image(&name, &bytes))
+                {
+                    return Err(io::Error::other("Missing page image"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_pages(&self, parent: &str, source: &str) -> io::Result<()> {
         let check = |bytes, prior| {
             self.history
@@ -450,6 +530,11 @@ impl Journal {
                 .ok_or_else(|| io::Error::other("Overlapping edits"))
         };
         let inputs = check(None, None)?;
+        let pages = self
+            .history
+            .changed_pages(parent, source)
+            .map_err(io::Error::other)?;
+        self.check_bindings(parent, source, &pages)?;
         if let [id, base, edits @ ..] = inputs.as_slice() {
             let pages = read(id, "content")?;
             let prior = read(base, "content")?;
@@ -476,6 +561,7 @@ impl Journal {
         if let [_, parent, source] = route.as_slice() {
             self.check_pages(parent, source)?;
         } else if let [_, parent, source, pages @ ..] = route.as_slice() {
+            self.check_bindings(parent, source, pages)?;
             self.history
                 .check_restore(
                     parent,
@@ -702,6 +788,10 @@ impl Journal {
         self.accept(id, sealed, true, Some((branch, parent)))?;
         self.history.confirm(id);
         Ok(())
+    }
+
+    pub fn awaiting_key(&self) -> bool {
+        !self.history.entries.is_empty() && !self.history.current_key()
     }
 
     pub fn local_copy(&self, writer: &str, document: &str) -> io::Result<(String, Vault)> {

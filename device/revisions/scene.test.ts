@@ -1,10 +1,14 @@
-import { expect, test } from 'bun:test'
+import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { mergeNativeEdits } from '../src/native-page-merge'
+import init, { merge_scene } from '../target/revisions/weft_revisions.js'
 import {
-    createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, mergeNativePages, Pen, PenColor, RmDocument, rootTextCharPositions,
+    createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
-} from '../src/index'
+} from '../../packages/rm-format/src/index'
+
+beforeAll(async () => {
+    await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
 
 const tablet = 'a0000000-0000-4000-a000-000000000001'
 const relay = 'b0000000-0000-4000-a000-000000000002'
@@ -18,16 +22,21 @@ const line = (x: number): Line => ({
 const live = (doc: RmDocument) => doc.blocks.filter((block): block is SceneLineItemBlock =>
     block.type === 'sceneLineItem' && block.deletedLength === 0)
 
+function branches(initial = RmDocument.empty(owner)) {
+    const base = initial.serialize()
+    return { base, local: RmDocument.parse(base), head: RmDocument.parse(base) }
+}
+
+function resolve(base: Uint8Array, local: RmDocument, head: RmDocument, observed = true, assets: string[] = []) {
+    return merge_scene(base, local.serialize(), head.serialize(), observed, assets)
+}
+
 function merge(base: Uint8Array, local: RmDocument, head: RmDocument) {
-    const result = mergeNativePages(base, local.serialize(), head.serialize())
-    if (!result.ok) throw new Error(result.reason)
-    return RmDocument.parse(result.bytes)
+    return RmDocument.parse(resolve(base, local, head)!)
 }
 
 test('portable authors preserve simultaneous ink and repeat without changing bytes', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     const remoteLine = head.appendLine(line(20), { authorUuid: relay })
     const tabletLine = local.appendLine(line(30), { authorUuid: tablet })
     expect(tabletLine.itemId).toEqual(remoteLine.itemId)
@@ -42,9 +51,7 @@ test('a stale omission never erases relay ink and a stale copy cannot resurrect 
     const initial = RmDocument.empty(owner)
     const erased = initial.appendLine(line(10), { authorUuid: owner })
     const omitted = initial.appendLine(line(11), { authorUuid: owner })
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     local.blocks.splice(local.blocks.findIndex(block => 'itemId' in block && block.itemId.part2 === omitted.itemId.part2), 1)
     local.appendLine(line(30), { authorUuid: tablet })
     head.tombstone(erased.itemId)
@@ -62,15 +69,13 @@ test('a missing layer declaration cannot prove a physical undo', () => {
     const base = live.serialize()
     live.appendLine(line(20), { authorUuid: relay })
     draft.blocks.splice(draft.blocks.findIndex(b => b.type === 'sceneTree'), 1)
-    expect(mergeNativeEdits(base, draft.serialize(), live.serialize()).ok).toBe(false)
+    expect(resolve(base, draft, live, false)).toBeUndefined()
 })
 
 test('explicit scene erase preserves the original placement and a concurrent head addition', () => {
     const initial = RmDocument.empty(owner)
     const prior = initial.appendLine(line(10), { authorUuid: owner })
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     const index = local.blocks.findIndex(block => block.type === 'sceneLineItem')
     local.blocks[index] = {
         type: 'sceneTombstoneItem', version: { min: 0, current: 1 }, parentId: prior.parentId, itemId: prior.itemId,
@@ -88,9 +93,7 @@ test('explicit scene erase preserves the original placement and a concurrent hea
 test('new layers and independent visible registers retain their native author and group structure', () => {
     const initial = RmDocument.empty(owner)
     const layer = initial.defaultLayerId()!
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     const newLayer = local.createLayer('Tablet notes', { authorUuid: tablet })
     local.appendLine(line(30), { authorUuid: tablet, parentId: newLayer })
     head.setLayerVisible(layer, false, { authorUuid: relay })
@@ -105,9 +108,7 @@ test('concurrent root text additions retain the original clocks and implicit cha
     const initial = RmDocument.empty(owner)
     createRootText(initial)
     const anchor = insertText(initial, null, 'base', { authorUuid: owner })
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     const a = insertText(local, crdtId(anchor.part1, anchor.part2 + 3), ' tablet', { authorUuid: tablet })
     const b = insertText(head, crdtId(anchor.part1, anchor.part2 + 3), ' relay', { authorUuid: relay })
     const merged = merge(base, local, head)
@@ -152,7 +153,7 @@ test('editing one of two concurrent text runs keeps the other in place after reo
 })
 
 test('a real tablet page retains opaque metadata and old tombstone ranges under concurrent adds', () => {
-    const base = new Uint8Array(readFileSync(new URL('../../../fixtures/ferrari-bridge-real-page.rm', import.meta.url)))
+    const base = new Uint8Array(readFileSync(new URL('../../fixtures/ferrari-bridge-real-page.rm', import.meta.url)))
     const local = RmDocument.parse(base)
     const head = RmDocument.parse(base)
     const oldBlocks = head.blocks.length
@@ -165,18 +166,16 @@ test('a real tablet page retains opaque metadata and old tombstone ranges under 
 })
 
 test('reused operation IDs, changed opaque bytes, and truncated pages fail closed', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     local.appendLine(line(10), { authorUuid: tablet })
     head.appendLine(line(20), { authorUuid: tablet })
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toMatchObject({ ok: false })
-    expect(mergeNativePages(base, local.serialize().subarray(0, -1), head.serialize())).toMatchObject({ ok: false })
+    expect(resolve(base, local, head)).toBeUndefined()
+    expect(merge_scene(base, local.serialize().subarray(0, -1), head.serialize(), true, [])).toBeUndefined()
     local.blocks.splice(-1, 1, {
         type: 'raw', blockType: 255, version: { min: 1, current: 1 },
         extraData: new Uint8Array(), data: Uint8Array.of(42), parseError: null,
     })
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toMatchObject({ ok: false })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 test('a carried-through checkpoint tombstone does not erase a later head restoration', () => {
@@ -191,22 +190,18 @@ test('a carried-through checkpoint tombstone does not erase a later head restora
 })
 
 test('an unmatched tablet erase cannot delete a live head-only identity', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     const tabletLine = local.appendLine(line(10), { authorUuid: owner })
     local.tombstone(tabletLine.itemId)
     head.appendLine(line(20), { authorUuid: owner })
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toMatchObject({ ok: false })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 test('an explicit native erase range deletes the matched base strokes and keeps each origin', () => {
     const initial = RmDocument.empty(owner)
     const first = initial.appendLine(line(10), { authorUuid: owner })
     const second = initial.appendLine(line(11), { authorUuid: owner })
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     local.tombstone(first.itemId)
     local.findLineItem(first.itemId)!.deletedLength = 2
     local.blocks.pop()
@@ -219,14 +214,12 @@ test('an explicit native erase range deletes the matched base strokes and keeps 
 })
 
 test('simultaneous ink and text cannot claim the same author clock', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     createRootText(local)
     const typed = insertText(local, null, 'New typing', { authorUuid: owner })
     const stroke = head.appendLine(line(20), { authorUuid: owner })
     expect(typed).toEqual(stroke.itemId)
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toMatchObject({ ok: false })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 for (const nested of [false, true]) {
@@ -254,22 +247,20 @@ for (const nested of [false, true]) {
         erased.nodeId = null
         head.appendLine(line(20), { authorUuid: relay, parentId: parent })
         if (nested) head.setLayerVisible(layer, false, { authorUuid: relay })
-        for (const reconcile of [mergeNativePages, mergeNativeEdits]) {
+        for (const observed of [true, false]) {
             for (const [draft, live] of [[local, head], [head, local]] as const) {
-                const result = reconcile(base, draft.serialize(), live.serialize())
-                if (!result.ok) throw Error(result.reason)
-                const doc = RmDocument.parse(result.bytes)
+                const result = resolve(base, draft, live, observed)!
+                const doc = RmDocument.parse(result)
                 expect(doc.layers().map(l => [l.nodeId, l.visible])).toEqual([[layer, !nested]])
                 expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
-                expect(reconcile(base, draft.serialize(), result.bytes)).toEqual(result)
-                const later = RmDocument.parse(result.bytes)
+                expect(merge_scene(base, draft.serialize(), result, observed, [])).toEqual(result)
+                const later = RmDocument.parse(result)
                 const membership = later.blocks.find(b => b.type === 'sceneGroupItem' && b.nodeId?.part2 === layer.part2)
                 if (membership?.type !== 'sceneGroupItem') throw Error('Missing membership')
                 membership.deletedLength = 1
                 membership.nodeId = null
-                const deletion = reconcile(result.bytes, later.serialize(), result.bytes)
-                if (!deletion.ok) throw Error(deletion.reason)
-                expect(RmDocument.parse(deletion.bytes).layers()).toHaveLength(0)
+                const deletion = merge_scene(result, later.serialize(), result, observed, [])
+                expect(RmDocument.parse(deletion!).layers()).toHaveLength(0)
             }
         }
     })
@@ -279,7 +270,7 @@ test('ink follows a moved group without restoring its deleted parent', () => {
     const moved = RmDocument.empty(owner)
     const outer = moved.blocks.find(b => b.type === 'sceneGroupItem')!
     const inner = moved.createLayer('Moved', { authorUuid: owner })
-    const link = moved.blocks.findLast(b => b.type === 'sceneGroupItem')!
+    const link = moved.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
     link.parentId = outer.nodeId!
     link.leftId = crdtId(0, 0)
     const base = moved.serialize()
@@ -301,16 +292,12 @@ for (const hasRootText of [false, true]) {
     test(`cyclic text cannot be imported into a page ${hasRootText ? 'with' : 'without'} existing text`, () => {
         const initial = RmDocument.empty(owner)
         if (hasRootText) createRootText(initial)
-        const base = initial.serialize()
-        const local = RmDocument.parse(base)
-        const head = RmDocument.parse(base)
+        const { base, local, head } = branches(initial)
         if (!hasRootText) createRootText(local)
         const id = insertText(local, null, 'Cyclic', { authorUuid: tablet })
         local.rootTextBlock!.textItems[0]!.leftId = id
         head.appendLine(line(20), { authorUuid: relay })
-        expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-            ok: false, reason: 'Native sequence origins would form a cycle',
-        })
+        expect(resolve(base, local, head)).toBeUndefined()
     })
 }
 
@@ -332,30 +319,23 @@ function addImage(doc: RmDocument, author: string, uuid: string, register = true
 }
 
 test('independently verified new native image retains both branches and is repeatable', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     addImage(local, tablet, localImage)
     addImage(head, relay, headImage)
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-        ok: false, reason: 'Native image asset bytes are unverified',
-    })
-    const options = { verifiedImageAssets: new Set([`${localImage}.png`]) }
-    const result = mergeNativePages(base, local.serialize(), head.serialize(), options)
-    if (!result.ok) throw new Error(result.reason)
-    const merged = RmDocument.parse(result.bytes)
+    expect(resolve(base, local, head)).toBeUndefined()
+    const assets = [`${localImage}.png`]
+    const result = resolve(base, local, head, true, assets)!
+    const merged = RmDocument.parse(result)
     expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : []).sort())
         .toEqual([`${localImage}.png`, `${headImage}.png`].sort())
-    expect(mergeNativePages(base, local.serialize(), result.bytes, options)).toEqual(result)
+    expect(merge_scene(base, local.serialize(), result, true, assets)).toEqual(result)
 })
 
 for (const removed of [false, true]) {
     test(`native image registration cannot replace an asset ${removed ? 'removed after the checkpoint' : 'already at head'}`, () => {
         const initial = RmDocument.empty(owner)
         addImage(initial, owner, localImage)
-        const base = initial.serialize()
-        const local = RmDocument.parse(base)
-        const head = RmDocument.parse(base)
+        const { base, local, head } = branches(initial)
         const registry = local.blocks.find(block => block.type === 'sceneImageInfo')
         if (!registry) throw new Error('missing image registry')
         registry.images[0]!.filename = lww(crdtId(1, 900), `${localImage}.jpg`)
@@ -365,39 +345,27 @@ for (const removed of [false, true]) {
         } else {
             head.appendLine(line(20), { authorUuid: relay })
         }
-        expect(mergeNativePages(base, local.serialize(), head.serialize(), {
-            verifiedImageAssets: new Set([`${localImage}.jpg`]),
-        })).toEqual({ ok: false, reason: 'Native image registration would overwrite an earlier asset' })
+        expect(resolve(base, local, head, true, [`${localImage}.jpg`])).toBeUndefined()
     })
 }
 
 test('an image placement cannot acquire its registration from another branch', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     addImage(local, tablet, localImage, false)
     addImage(head, relay, localImage)
-    expect(mergeNativePages(base, local.serialize(), head.serialize(), {
-        verifiedImageAssets: new Set([`${localImage}.png`]),
-    })).toEqual({ ok: false, reason: 'Native image requires its own new registration and placement' })
+    expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
 })
 
 test('an image registration alone cannot be grafted onto a head placement', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     addImage(local, tablet, localImage)
     local.blocks.pop()
     addImage(head, relay, localImage, false)
-    expect(mergeNativePages(base, local.serialize(), head.serialize(), {
-        verifiedImageAssets: new Set([`${localImage}.png`]),
-    })).toEqual({ ok: false, reason: 'Native image registry addition has no placement' })
+    expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
 })
 
 test('native glyph changes defer without PDF source identity', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     const slot = local.resolveAuthor(tablet)
     local.blocks.push({
         type: 'sceneGlyphItem', version: { min: 1, current: 1 },
@@ -409,46 +377,32 @@ test('native glyph changes defer without PDF source identity', () => {
         },
     })
     head.appendLine(line(10), { authorUuid: relay })
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-        ok: false, reason: 'Opaque native records changed',
-    })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 test('an update to a layer whose membership disappeared at head is deferred', () => {
     const initial = RmDocument.empty(owner)
     const layer = initial.defaultLayerId()!
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     local.setLayerVisible(layer, false, { authorUuid: tablet })
     head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneGroupItem'), 1)
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-        ok: false, reason: 'Native edit refers to an unreachable or ambiguous layer',
-    })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 test('a paragraph style update cannot silently target text erased at head', () => {
     const initial = RmDocument.empty(owner)
     createRootText(initial)
     const anchor = insertText(initial, null, '\nSecond paragraph', { authorUuid: owner })
-    const base = initial.serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches(initial)
     setParagraphStyle(local, anchor, ParagraphStyle.HEADING, { authorUuid: tablet })
     deleteText(head, [anchor])
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-        ok: false, reason: 'Native paragraph style lost its text anchor',
-    })
+    expect(resolve(base, local, head)).toBeUndefined()
 })
 
 test('a new item colliding with a head-only tombstone defers instead of silently dropping the addition', () => {
-    const base = RmDocument.empty(owner).serialize()
-    const local = RmDocument.parse(base)
-    const head = RmDocument.parse(base)
+    const { base, local, head } = branches()
     local.appendLine(line(10), { authorUuid: tablet })
     const erased = head.appendLine(line(20), { authorUuid: tablet })
     head.tombstone(erased.itemId)
-    expect(mergeNativePages(base, local.serialize(), head.serialize())).toEqual({
-        ok: false, reason: 'Concurrent native items reused an identity',
-    })
+    expect(resolve(base, local, head)).toBeUndefined()
 })

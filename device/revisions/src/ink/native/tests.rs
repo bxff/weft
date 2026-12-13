@@ -1,0 +1,468 @@
+use super::*;
+use crate::ink::{merge_ink, merge_scene as merge, observe_from};
+
+// The standard first layer and pen payload as written by RmDocument.empty
+// and appendLine. Feed both the narrow and full readers the same bytes.
+fn page(writer: u8) -> Writer {
+    let mut w = Writer::default();
+    w.data.extend(HEADER);
+    w.frame(&[0, 0, 0, 9], |w| {
+        w.var(if writer == 0 { 1 } else { 2 });
+        for (slot, author) in [(1, 1), (2, writer)] {
+            if author != 0 {
+                w.sub(12, |w| {
+                    w.data.push(16);
+                    w.data.extend([author; 16]);
+                    w.data.extend([slot, 0]);
+                })
+            }
+        }
+    });
+    w.data.extend(
+        hex::decode(concat!(
+        "07000000000101001f010121013100",
+        "190000000000010a14010000002400000000340000000044000000005400000000",
+        "10000000000101011f000b2f000031014c030000001f0001",
+        "1c000000000102021f00012c0a0000001f00002c0200000000013c050000001f00002101",
+        "23000000000102021f000b2c110000001f000c2c0900000007014c6179657220313c050000001f00002101",
+        "1a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b"
+    ))
+        .unwrap(),
+    );
+    w
+}
+
+fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {
+    let mut pen = hex::decode(
+        "031411000000240000000038000000000000004044000000005c0e0000000000f04100000000000014000080",
+    )
+    .unwrap();
+    pen[7] = color;
+    Item {
+        header: [0, 0, 2, 5],
+        parent: (0, 11),
+        links: Links {
+            id,
+            left,
+            right: END,
+            deleted: deleted.into(),
+        },
+        value: if deleted {
+            Value::Empty
+        } else {
+            Value::Line(&pen, id, None)
+        },
+    }
+    .write(w)
+}
+
+fn read(bytes: &[u8]) -> Page<'_> {
+    let t = authors(bytes).unwrap();
+    Page::read(bytes, &Slots::new(&t, &t).unwrap()).unwrap()
+}
+
+#[test]
+fn fast_and_full_merge_keep_identical_bytes_and_projection_ids() {
+    let mut base = page(0);
+    let first = (1, 14);
+    stroke(&mut base, first, END, 0, false);
+    for erased in [false, true] {
+        let mut draft = page(2);
+        let mut head = page(3);
+        stroke(&mut draft, first, END, 0, erased);
+        stroke(&mut head, first, END, 0, false);
+        for color in 0..=13 {
+            let id = (2, 15 + color as u64);
+            let left = if color == 0 { first } else { (2, id.1 - 1) };
+            stroke(&mut draft, id, left, color, false);
+            stroke(&mut head, id, left, color, false);
+        }
+        let merged = merge(&base.data, &draft.data, &head.data, false, &[]).unwrap();
+        assert_eq!(
+            merge_ink(&base.data, &draft.data, &head.data, true).unwrap(),
+            merged
+        );
+        assert_eq!(
+            merge(&base.data, &draft.data, &head.data, true, &[]).unwrap(),
+            merged
+        );
+        let fast = observe_from(&base.data, &head.data, &draft.data);
+        if erased {
+            assert!(fast.is_none());
+        } else {
+            assert_eq!(fast.unwrap().finish().unwrap(), merged);
+        }
+        assert_eq!(
+            merge(&base.data, &draft.data, &merged, true, &[]).unwrap(),
+            merged
+        );
+        let lines = live_lines(&merged).unwrap();
+        assert_eq!(lines.len(), if erased { 28 } else { 29 });
+        for source in [&draft, &head] {
+            for (id, value) in live_lines(&source.data).unwrap() {
+                if id.1 != 14 {
+                    assert_eq!(lines.get(&id), Some(&value));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn same_author_may_replay_but_cannot_reuse_a_clock() {
+    let base = page(0).data;
+    let mut draft = page(2);
+    let mut conflict = page(2);
+    stroke(&mut draft, (2, 14), END, 0, false);
+    stroke(&mut conflict, (2, 14), END, 1, false);
+    assert_eq!(
+        merge(&base, &draft.data, &draft.data, false, &[]).unwrap(),
+        draft.data
+    );
+    for observed in [true, false] {
+        assert!(merge(&base, &draft.data, &conflict.data, observed, &[]).is_none());
+    }
+    assert!(observe_from(&base, &draft.data, &conflict.data).is_none());
+    assert_eq!(
+        observe_from(&base, &base, &draft.data)
+            .unwrap()
+            .finish()
+            .unwrap(),
+        draft.data
+    );
+    assert!(merge_ink(&base, &draft.data, &conflict.data, true).is_none());
+    for cut in 1..draft.data.len() {
+        let bytes = &draft.data[..cut];
+        if !super::super::framed(bytes) {
+            assert!(merge(&base, bytes, &conflict.data, false, &[]).is_none());
+        }
+    }
+}
+
+#[test]
+fn an_unmatched_erase_cannot_hide_a_new_or_restored_line() {
+    let base = page(0).data;
+    let mut erased = page(0);
+    let mut restored = page(0);
+    stroke(&mut erased, (1, 14), END, 0, true);
+    stroke(&mut restored, (1, 14), END, 1, false);
+    for (draft, head) in [
+        (&erased.data, &restored.data),
+        (&restored.data, &erased.data),
+    ] {
+        assert!(observe_from(&base, head, draft).is_none());
+        assert!(merge_ink(&base, draft, head, true).is_none());
+        assert!(merge(&base, draft, head, true, &[]).is_none());
+    }
+    assert!(observe_from(&erased.data, &base, &restored.data).is_none());
+    assert!(merge(&erased.data, &restored.data, &base, true, &[]).is_none());
+    let historical = || {
+        let mut pending = observe_from(&base, &base, &restored.data).unwrap();
+        assert!(pending.check(&erased.data));
+        pending
+    };
+    assert!(historical().finish().is_none());
+    let mut confirmed = historical();
+    assert!(confirmed.check(&restored.data));
+    assert!(live_lines(&confirmed.finish().unwrap()).unwrap().is_empty());
+    let mut later = page(2);
+    stroke(&mut later, (1, 14), END, 0, true);
+    stroke(&mut later, (2, 15), (1, 14), 2, false);
+    assert!(observe_from(&erased.data, &restored.data, &later.data).is_none());
+    assert!(merge_ink(&erased.data, &later.data, &restored.data, true).is_none());
+    let out = merge(&erased.data, &later.data, &restored.data, true, &[]).unwrap();
+    assert_eq!(live_lines(&out).unwrap().len(), 2);
+}
+
+#[test]
+fn a_restored_head_can_keep_an_independent_observed_stroke() {
+    let mut live = page(2);
+    stroke(&mut live, (2, 14), END, 0, true);
+    stroke(&mut live, (2, 15), (2, 14), 1, false);
+    let mut imported = page(3);
+    stroke(&mut imported, (2, 14), END, 3, false);
+    let mut history = page(2);
+    stroke(&mut history, (2, 14), END, 0, false);
+    let mut page = observe_from(&live.data, &live.data, &imported.data).unwrap();
+    assert!(page.check(&history.data));
+    let merged = page.finish().unwrap();
+    let lines = live_lines(&merged).unwrap();
+    assert_eq!(lines.len(), 2);
+    assert!(lines.contains_key(&([3; 16], 14)));
+    assert!(lines.contains_key(&([2; 16], 15)));
+    assert_eq!(
+        merge(&live.data, &imported.data, &live.data, true, &[]).unwrap(),
+        merged
+    );
+}
+
+#[test]
+fn only_proven_undo_may_remove_an_omitted_stroke() {
+    let mut base = page(0);
+    let first = (1, 14);
+    stroke(&mut base, first, END, 0, false);
+    let draft = page(0).data;
+    let mut live = page(2);
+    stroke(&mut live, first, END, 0, false);
+    stroke(&mut live, (2, 15), first, 1, false);
+    assert_eq!(
+        merge(&base.data, &draft, &live.data, true, &[]).unwrap(),
+        live.data
+    );
+    let erased = merge(&base.data, &draft, &live.data, false, &[]).unwrap();
+    assert_eq!(
+        erased,
+        merge_ink(&base.data, &draft, &live.data, true).unwrap()
+    );
+    assert_eq!(read(&erased).items[&first].links.deleted, 1);
+    assert_eq!(live_lines(&erased).unwrap().len(), 1);
+}
+
+#[test]
+fn the_root_cannot_be_attached_as_a_child() {
+    let base = page(0).data;
+    let mut draft = page(2);
+    Item {
+        header: [0, 1, 1, 4],
+        parent: (0, 11),
+        links: Links {
+            id: (2, 14),
+            left: END,
+            right: END,
+            deleted: 0,
+        },
+        value: Value::Group(ROOT),
+    }
+    .write(&mut draft);
+    assert!(merge(&base, &draft.data, &base, true, &[]).is_none());
+}
+
+#[test]
+fn layer_erase_detaches_old_ink_but_cannot_hide_a_fresh_projection() {
+    let mut original = page(0);
+    stroke(&mut original, (1, 14), END, 0, false);
+    let mut erased = read(&original.data);
+    let link = erased.items.get_mut(&(0, 13)).unwrap();
+    *link = link.erase(link.header);
+    let table = authors(&original.data).unwrap();
+    let erased = erased.write(&table, &table, 0).unwrap();
+    assert!(live_lines(&erased).unwrap().is_empty());
+    let mut draft = page(2);
+    stroke(&mut draft, (1, 14), END, 0, false);
+    stroke(&mut draft, (2, 15), (1, 14), 3, false);
+    for (a, b) in [(&draft.data, &erased), (&erased, &draft.data)] {
+        let out = merge(&original.data, a, b, false, &[]).unwrap();
+        assert_eq!(live_lines(&out).unwrap().len(), 2);
+        assert_eq!(merge_ink(&original.data, a, b, false).unwrap(), out);
+    }
+}
+
+fn typed(writer: u8, word: Option<&str>, heading: bool) -> Vec<u8> {
+    let mut w = page(writer);
+    w.frame(&[0, 1, 1, 7], |w| {
+        w.key(0x1f, END);
+        w.sub(0x2c, |w| {
+            w.sub(0x1c, |w| {
+                w.sub(0x1c, |w| {
+                    w.var(1);
+                    w.sub(12, |w| {
+                        Links {
+                            id: (2, 14),
+                            left: END,
+                            right: END,
+                            deleted: word.is_none().into(),
+                        }
+                        .write(w);
+                        let Some(word) = word else { return };
+                        w.sub(0x6c, |w| {
+                            w.var(word.len() as u64);
+                            w.data.push(1);
+                            w.data.extend(word.as_bytes())
+                        });
+                    })
+                })
+            });
+            w.sub(0x2c, |w| {
+                w.sub(0x1c, |w| {
+                    w.var(heading.into());
+                    if heading {
+                        w.key(0, (2, 14));
+                        w.key(0x1f, (2, 15));
+                        w.sub(0x2c, |w| w.data.extend([17, 2]));
+                    }
+                })
+            });
+        });
+        w.sub(0x3c, |w| w.data.extend([0; 16]));
+        w.data.push(0x44);
+        w.data.extend(710f32.to_le_bytes());
+    });
+    w.data
+}
+
+#[test]
+fn projections_follow_parent_anchor_and_text_layout() {
+    let lines = |word: &str, x: u8, clock: u64| {
+        let bytes = typed(2, Some(word), false);
+        let table = authors(&bytes).unwrap();
+        let origin = [0x24, 0, 0, x, 0x40];
+        let mut scene = read(&bytes);
+        let fields = &mut scene.layers.get_mut(&(0, 11)).unwrap().fields;
+        for (code, value) in [
+            (0x7c, Field::Ref((0, LIMIT + 1))),
+            (0x8c, Field::Raw(&[0x21, 2])),
+            (0x9c, Field::Raw(&[0x24, 0, 0, 0, 0])),
+            (0xac, Field::Raw(&origin)),
+        ] {
+            fields.insert(
+                code,
+                Register {
+                    stamp: (1, clock),
+                    value,
+                },
+            );
+        }
+        let mut w = Writer {
+            data: scene.write(&table, &table, 0).unwrap(),
+            ..Writer::default()
+        };
+        stroke(&mut w, (1, 21), END, 0, false);
+        w.data
+    };
+    let bytes = lines("text", 0, 19);
+    let before = live_lines(&bytes).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before, live_lines(&lines("text", 0, 20)).unwrap());
+    assert_ne!(before, live_lines(&lines("text", 1, 20)).unwrap());
+    assert_ne!(before, live_lines(&lines("text\nmore", 0, 20)).unwrap());
+}
+
+#[test]
+fn heading_and_deleted_opener_conflict_in_both_directions() {
+    let base = typed(2, Some("\n"), false);
+    let heading = typed(2, Some("\n"), true);
+    let erased = typed(2, None, false);
+    for observed in [true, false] {
+        assert!(merge(&base, &heading, &base, observed, &[]).is_some());
+        assert!(merge(&base, &erased, &base, observed, &[]).is_some());
+        assert!(merge(&base, &heading, &erased, observed, &[]).is_none());
+        assert!(merge(&base, &erased, &heading, observed, &[]).is_none());
+    }
+}
+
+#[test]
+fn text_keeps_unicode_ids_and_rejects_reuse_inside_a_run() {
+    let base = page(0).data;
+    let a = typed(2, Some("A🖋B"), false);
+    let b = typed(3, Some("other"), false);
+    let merged = merge(&base, &a, &b, true, &[]).unwrap();
+    let parsed = read(&merged);
+    let text = parsed.text.unwrap();
+    assert!(text
+        .targets(HashSet::from([(3, 16), (2, 18)]), false)
+        .is_some());
+    assert!(text.targets(HashSet::from([(3, 17)]), false).is_none());
+    assert_eq!(merge(&base, &a, &merged, true, &[]).unwrap(), merged);
+    assert!(merge(&base, &a, &typed(2, Some("xxx"), false), true, &[]).is_none());
+    let mut ink = page(2);
+    stroke(&mut ink, (2, 15), END, 0, false);
+    assert!(merge(&base, &a, &ink.data, true, &[]).is_none());
+}
+
+fn photo() -> Vec<u8> {
+    let mut w = page(2);
+    // Registration and placement from a browser photo insert.
+    w.data.extend(hex::decode(concat!(
+        "610000000003030e1c5c000000010c56000000000000de00000040a0000000000000011c320000001f020e",
+        "2c2a000000280164653030303030302d303030302d343030302d613030302d3030303030303030303030312e706e67",
+        "2c0a0000001f020e2c020000001100",
+        "9b0000000002020f1f000b2f020f3f00004f000054000000006c85000000071c180000001f020e2c10000000",
+        "000000de00000040a0000000000000012f020f3c41000000100000000000009643000000000000000000004843",
+        "000096430000803f0000000000004843000016440000803f0000803f0000000000001644000000000000803f",
+        "4c1900000006000000000100000002000000020000000300000000000000"
+    )).unwrap());
+    w.data
+}
+
+#[test]
+fn only_active_image_placements_require_a_bound_asset() {
+    use crate::ink::images_bound;
+    let assets = ["de000000-0000-4000-a000-000000000001.png".to_owned()];
+    let bytes = photo();
+    assert!(images_bound(&[], &[]));
+    assert!(images_bound(b"reMarkable .lines file, version=5", &[]));
+    assert!(images_bound(&page(0).data, &[]));
+    assert!(images_bound(&bytes, &assets));
+    assert!(!images_bound(&bytes, &[]));
+    assert!(!images_bound(&bytes, &["unrelated.png".to_owned()]));
+    assert!(!images_bound(&bytes[..bytes.len() - 1], &assets));
+    let original = read(&bytes).items[&(2, 15)];
+    let mut orphan = page(2);
+    original.write(&mut orphan);
+    assert!(!images_bound(&orphan.data, &assets));
+    let mut erased = page(2);
+    original.erase(original.header).write(&mut erased);
+    assert!(images_bound(&erased.data, &[]));
+}
+
+#[test]
+fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
+    let assets = ["de000000-0000-4000-a000-000000000001.png".to_owned()];
+    let blank = page(0).data;
+    let base = photo();
+    assert!(merge(&blank, &base, &blank, true, &[]).is_none());
+    let registered = merge(&blank, &base, &blank, true, &assets).unwrap();
+    let mut live = Writer {
+        data: registered.clone(),
+        ..Writer::default()
+    };
+    stroke(&mut live, (1, 16), (2, 15), 0, false);
+    let mut erased = read(&registered);
+    let original = erased.items[&(2, 15)];
+    let mut orphan = page(2);
+    Item {
+        links: Links {
+            id: (2, 18),
+            ..original.links
+        },
+        ..original
+    }
+    .write(&mut orphan);
+    assert!(merge(&blank, &base, &orphan.data, true, &assets).is_none());
+    erased
+        .items
+        .insert((2, 15), original.erase(original.header));
+    let table = authors(&registered).unwrap();
+    let erased = erased.write(&table, &table, 0).unwrap();
+    let deleted = merge(&registered, &erased, &live.data, true, &[]).unwrap();
+    assert_eq!(read(&deleted).items[&(2, 15)].links.deleted, 1);
+    let moved = |slot: u8, x: f32| {
+        let mut out = Writer {
+            data: erased.clone(),
+            ..Writer::default()
+        };
+        let start = out.data.len();
+        original.write(&mut out);
+        // Change the item ID, its left origin, timestamp and first vertex.
+        let op = &mut out.data[start..];
+        op[12..14].copy_from_slice(&[slot, 16]);
+        op[15..17].copy_from_slice(&[2, 15]);
+        op[61..63].copy_from_slice(&[slot, 16]);
+        op[69..73].copy_from_slice(&x.to_le_bytes());
+        out.data
+    };
+    let first = moved(2, 20.);
+    assert!(merge(&registered, &first, &live.data, false, &[]).is_none());
+    assert!(merge(&registered, &first, &live.data, true, &assets).is_none());
+    assert!(merge(&registered, &moved(2, f32::NAN), &live.data, false, &assets).is_none());
+    let out = merge(&registered, &first, &live.data, false, &assets).unwrap();
+    assert_eq!(live_lines(&out).unwrap().len(), 1);
+    assert_eq!(
+        merge(&registered, &first, &out, false, &assets).unwrap(),
+        out
+    );
+    for conflict in [&erased, &moved(2, 30.), &moved(1, 30.)] {
+        assert!(merge(&registered, &first, conflict, false, &assets).is_none());
+        assert!(merge(&registered, conflict, &first, false, &assets).is_none());
+    }
+}

@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(unix)]
 pub(crate) mod disk;
+mod merge;
 pub(crate) mod source;
 use indexmap::IndexMap;
 use lz4_flex::block;
@@ -110,9 +111,9 @@ impl Patch {
     }
 
     // The output of a replacement is checked again on materialization.
-    fn valid(&self, action: Action) -> bool {
+    fn valid(&self, action: Action, retained_overlay: bool) -> bool {
         if self.before == self.after {
-            return action == Action::Merge
+            return (action == Action::Merge || retained_overlay)
                 && self.before.is_some_and(|v| v.len == self.prefix)
                 && self.insert.is_empty()
                 && self.suffix == 0;
@@ -183,11 +184,11 @@ fn adding_an_author_and_a_stroke_reuses_the_ink_between_them() {
             split,
         };
         patch.insert = postcard::to_allocvec(&invalid).unwrap();
-        assert!(!patch.valid(Action::Edit));
+        assert!(!patch.valid(Action::Edit, false));
         assert!(patch.apply(Some(first.clone())).is_err());
     }
     patch.insert.clear();
-    assert!(!patch.valid(Action::Edit));
+    assert!(!patch.valid(Action::Edit, false));
 }
 
 // One change set covers all files in a save, including images and page order.
@@ -197,20 +198,11 @@ fn adding_an_author_and_a_stroke_reuses_the_ink_between_them() {
 pub struct Changes(
     Vec<(String, Patch)>,
     #[serde(skip)] Option<(Fingerprint, Fingerprint)>,
+    // In-process evidence for adjustments to an inherited projection.
+    #[serde(skip)] BTreeMap<String, (String, String)>,
 );
 
 impl Changes {
-    fn restored_pages(&self) -> Vec<String> {
-        self.0
-            .iter()
-            .map(|(key, _)| page(key))
-            .filter(|id| crate::catalogue::uuid(id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
-    }
-
     // Retirement changes the catalogue. A page restore must keep its native file.
     fn check_ink(&self) -> Result<(), &'static str> {
         if self
@@ -235,6 +227,17 @@ impl Changes {
         Self::default()
     }
 
+    pub fn restored_pages(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(key, _)| page(key))
+            .filter(|id| crate::catalogue::uuid(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -247,7 +250,31 @@ impl Changes {
         live: Vec<u8>,
         merged: Vec<u8>,
     ) -> Result<(), &'static str> {
+        if key.ends_with("/overlay") {
+            return Err(INVALID);
+        }
         self.patch(key, Some(&live), Some(&merged), true)
+    }
+
+    /// Keep an inherited browser object only while the actual ink it owns
+    /// is still there. Record the binding even when no overlay bytes change.
+    pub fn project(
+        &mut self,
+        group: &str,
+        ink: Vec<u8>,
+        overlay: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let patch = &self.0[self.index(&format!("{group}/ink")).map_err(|_| INVALID)?].1;
+        let next = patch.apply(Some(ink.clone()))?.ok_or(INVALID)?;
+        let updated = overlay::reconcile_overlay(&ink, &next, overlay)
+            .ok_or("Conflicting shape projections")?;
+        self.patch(
+            format!("{group}/overlay"),
+            Some(overlay),
+            Some(&updated),
+            true,
+        )?;
+        Ok(updated)
     }
 
     // Keep the original registration table if the other copy knows
@@ -844,6 +871,23 @@ impl History {
         Ok((files, restored))
     }
 
+    // A new placement may bring its own file. An existing one can be
+    // reused only if every version still refers to the same image bytes.
+    fn compatible_photo(&self, base: &str, parent: &str, source: &str, key: &str) -> bool {
+        let Some((id, file)) = key.split_once('/') else {
+            return false;
+        };
+        if !crate::catalogue::uuid(id) || !crate::catalogue::valid_asset_filename(file) {
+            return false;
+        }
+        let live = self.version(parent, key);
+        let draft = self.version(source, key);
+        match self.version(base, key) {
+            None => live.is_none() || draft.is_none() || live == draft,
+            original => original == live && original == draft,
+        }
+    }
+
     // A merge refers to the frozen draft. Peers derive the same file links
     // from its ancestry, so an unchanged photo never needs a second upload.
     fn integrate(
@@ -852,6 +896,7 @@ impl History {
         source: &str,
         files: &mut Files,
         proposal: bool,
+        verified: Option<&Changes>,
     ) -> Result<Vec<String>, &'static str> {
         let base = self.merge_base(source)?;
         if base == source {
@@ -884,20 +929,6 @@ impl History {
             }
         }
         let mut overlaps = Vec::new();
-        // The writer may have added a photo before its last successful merge.
-        // It no longer conflicts if all three versions reference the same bytes.
-        let shared_photo = |key: &str| {
-            let Some((id, file)) = key.split_once('/') else {
-                return false;
-            };
-            if !crate::catalogue::uuid(id) || !crate::catalogue::valid_asset_filename(file) {
-                return false;
-            }
-            let prior = self.version(&base, key);
-            prior.is_some()
-                && prior == self.version(parent, key)
-                && prior == self.version(source, key)
-        };
         let mut excluded = BTreeSet::new();
         let mut restored = BTreeSet::new();
         for (tip, stop) in [(source, start), (parent, fork)] {
@@ -923,7 +954,7 @@ impl History {
                         || (first
                             && key != "metadata"
                             && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
-                            && !shared_photo(key))
+                            && !self.compatible_photo(&base, parent, source, key))
                         || entry.header.action == Action::Restore
                             && (entry.header.branch == self.live
                                 || !proposal
@@ -949,9 +980,18 @@ impl History {
         {
             return Err("A merge cannot replace the catalogue");
         }
+        let verified = |group: &str| {
+            verified
+                .and_then(|c| c.2.get(group))
+                .is_some_and(|(p, s)| p == parent && s == source)
+        };
         for key in files.keys() {
             let group = groups.get(page(key)).ok_or(INVALID)?;
-            if check && !group.contains(key) {
+            if check
+                && !group.contains(key)
+                && !(matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
+                    && verified(page(key)))
+            {
                 return Err(INVALID);
             }
         }
@@ -962,7 +1002,28 @@ impl History {
                 return Err("Archived history cannot replace a live page");
             }
             let explicit = files.keys().any(|k| page(k) == group);
-            let mut resolved = explicit;
+            // An overlay owns native strokes. If one changes independently,
+            // resolve the pair once, including an ink-only edit on a tablet.
+            let projected = proposal
+                && crate::catalogue::uuid(group)
+                && self.projected_change(&base, parent, source, group);
+            if projected {
+                if restored.contains(group) {
+                    return Err("Draft predates a page restore");
+                }
+                if excluded.contains(group)
+                    && (mirror
+                        || keys
+                            .iter()
+                            .any(|key| self.version(&base, key) != self.version(parent, key)))
+                {
+                    return Err("Overlapping edits");
+                }
+                if !verified(group) {
+                    overlaps.push(format!("{group}/ink"));
+                }
+            }
+            let mut resolved = explicit || projected;
             // A validated rename or move is independent of the page list.
             let layout = group.is_empty()
                 && keys
@@ -972,8 +1033,11 @@ impl History {
             // Keys sort ink before overlay. An overlay resolution is valid
             // only alongside a three-way merge of that same page's ink.
             let mut can_resolve = false;
-            let (mut edited, mut drafted, mut different) = (false, false, false);
+            let (mut edited, mut drafted, mut different) = (projected, projected, false);
             for key in keys {
+                if projected && matches!(key.strip_prefix(group), Some("/ink" | "/overlay")) {
+                    continue;
+                }
                 let prior = self.version(&base, key);
                 let local = self.version(parent, key);
                 let incoming = self.version(source, key);
@@ -1089,7 +1153,36 @@ impl History {
         rows
     }
 
-    fn can_restore(&self, parent: &str, source: &str, pages: &BTreeSet<&str>) -> bool {
+    // An older writer could change ink without checking inherited
+    // browser objects. Keep those raw inputs in trace, including across
+    // later photo-only saves. Restore the repaired version in the merge.
+    fn raw_projection(&self, id: &str, group: &str) -> bool {
+        let overlay = format!("{group}/overlay");
+        let ink = format!("{group}/ink");
+        for (_, entry) in self.path(id) {
+            if entry.header.branch == self.live
+                || matches!(entry.header.action, Action::Adopt | Action::Restore)
+                || entry.files.contains_key(&overlay)
+            {
+                return false;
+            }
+            if entry.files.contains_key(&ink) {
+                return self.version(&entry.header.parent, &overlay).is_some();
+            }
+        }
+        false
+    }
+
+    fn can_restore(
+        &self,
+        parent: &str,
+        source: &str,
+        pages: &BTreeSet<&str>,
+        proposal: bool,
+    ) -> bool {
+        if proposal && pages.iter().any(|g| self.raw_projection(source, g)) {
+            return false;
+        }
         if self.path(parent).any(|(id, _)| id == source) {
             return true;
         }
@@ -1224,7 +1317,7 @@ impl History {
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
-            if !self.can_restore(&h.parent, &h.source, &pages)
+            if !self.can_restore(&h.parent, &h.source, &pages, proposal)
                 || self
                     .restore_files(&h.parent, &h.source, &pages)
                     .0
@@ -1247,7 +1340,13 @@ impl History {
                             .get(&h.parent)
                             .is_some_and(|e| e.files.contains_key("archive/point"))))
                 || (key == "document" && h.parent != ROOT)
-                || !patch.valid(h.action)
+                || !patch.valid(
+                    h.action,
+                    key.ends_with("/overlay")
+                        && (h.action == Action::Part
+                            || matches!(h.action, Action::Edit | Action::Replica)
+                                && changes.index(&format!("{}/ink", page(key))).is_ok()),
+                )
                 || self.version(&h.parent, key) != patch.before
                 || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
             {
@@ -1264,7 +1363,7 @@ impl History {
         }
         if h.action == Action::Merge
             && !self
-                .integrate(&h.parent, &h.source, &mut files, proposal)?
+                .integrate(&h.parent, &h.source, &mut files, proposal, Some(changes))?
                 .is_empty()
         {
             return Err("Overlapping edits");
@@ -1562,7 +1661,7 @@ impl History {
         if self.tip(&self.live).map(String::as_str) != Some(parent) {
             return Err(STALE);
         }
-        self.integrate(parent, source, &mut Files::new(), true)
+        self.integrate(parent, source, &mut Files::new(), true, None)
     }
 
     /// Save this key privately before committing the change on the relay.
@@ -1698,7 +1797,7 @@ impl History {
         sealed: &[u8],
         proposal: bool,
     ) -> Result<Vec<String>, &'static str> {
-        let packet = decode(&self.vault, id, sealed)?;
+        let mut packet = decode(&self.vault, id, sealed)?;
         if proposal {
             if !self.current_key()
                 || packet.header.action == Action::Rotate
@@ -1710,6 +1809,21 @@ impl History {
             if self.contains(id) && packet.header.action != Action::Merge {
                 packet.changes.check_ink()?;
             } else {
+                // The seal covers both outputs and their parents. Rebuilding
+                // a staged proposal must not run a second merge.
+                let h = &packet.header;
+                if h.action == Action::Merge {
+                    for (key, _) in &packet.changes.0 {
+                        if let Some(group) = key.strip_suffix("/overlay") {
+                            if packet.changes.index(&format!("{group}/ink")).is_ok() {
+                                packet
+                                    .changes
+                                    .2
+                                    .insert(group.into(), (h.parent.clone(), h.source.clone()));
+                            }
+                        }
+                    }
+                }
                 self.validate(&packet, true)?;
             }
         }
@@ -1877,7 +1991,10 @@ impl History {
             let live = entry.header.branch == self.live;
             // An offline edit followed by an undo can leave the live merge
             // with no file changes. It still marks the current page.
-            if entry.header.action == Action::Adopt || !(changed || live && writer_save) {
+            if entry.header.action == Action::Adopt
+                || !(changed || live && writer_save)
+                || self.raw_projection(id, group)
+            {
                 continue;
             }
             if last.as_ref() == Some(state) {
@@ -1917,7 +2034,7 @@ impl History {
         if self.revision(parent).is_none()
             || group.is_empty()
             || group.contains('/')
-            || !self.can_restore(parent, source, &pages)
+            || !self.can_restore(parent, source, &pages, true)
         {
             return Err(STALE);
         }

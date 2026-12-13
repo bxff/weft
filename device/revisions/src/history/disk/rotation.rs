@@ -2,10 +2,6 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 impl Journal {
-    pub fn awaiting_key(&self) -> bool {
-        !self.history.entries.is_empty() && !self.history.current_key()
-    }
-
     // A rotation names every confirmed tip. Keep the unconfirmed suffix
     // out of that comparison, including a delivery interrupted on disk.
     pub(crate) fn stage_key(

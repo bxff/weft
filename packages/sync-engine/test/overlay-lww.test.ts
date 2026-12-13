@@ -1,12 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { compareVersion, currentObjectVersion, mergeOverlayDocuments } from '../src/ops'
+import { compareVersion, currentObjectVersion } from '../src/ops'
 import type { OverlayShape } from '../src/types'
 import { RmDocument } from '@weft/rm-format'
 import { applyOps } from '../src/apply-ops'
 import type { OpVersion, OverlayDocument } from '../src/types'
 
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
-
 
 function upsert(shapeId: string, version: OpVersion, tag = version.ts): OverlayShape {
     return { shapeId, version, kind: 'draw-native', props: { tag }, x: 0, y: 0, rotation: 0,
@@ -18,9 +17,14 @@ function del(id: string, version: OpVersion) {
 }
 
 function replay(edits: (OverlayShape | ReturnType<typeof del>)[]): OverlayDocument {
-    return edits.reduce<OverlayDocument>((page, edit) => mergeOverlayDocuments(page, 'id' in edit
-        ? { shapes: [], tombstones: { [edit.id]: edit.version } }
-        : { shapes: [edit] }), { shapes: [] })
+    const overlay: OverlayDocument = { shapes: [] }
+    const doc = RmDocument.empty(AUTHOR)
+    for (const edit of edits) {
+        applyOps(doc, overlay, ['id' in edit
+            ? { type: 'remove-shape', shapeId: edit.id, version: edit.version }
+            : { type: 'upsert-shape', shape: edit, parts: [] }], { authorUuid: AUTHOR })
+    }
+    return overlay
 }
 
 /** Every permutation of a small array (for the order-independence proofs). */
@@ -146,20 +150,17 @@ test('legacy upserts preserve a known opacity only for a continuing shape', () =
     const legacy = upsert(id, { ts: 2, actor: 'old' })
     const overlay = replay([faint, legacy, upsert('shape:other', { ts: 3, actor: 'old' })])
     expect(overlay.shapes.map(shape => shape.opacity)).toEqual([0.25, undefined])
-    const legacySnapshot = replay([legacy])
-    expect(mergeOverlayDocuments(replay([faint]), legacySnapshot).shapes[0]?.opacity).toBe(0.25)
-    expect(mergeOverlayDocuments(legacySnapshot, replay([faint])).shapes[0]?.opacity).toBe(0.25)
+    expect(replay([legacy, faint]).shapes[0]?.opacity).toBe(0.25)
     const opaque = { ...upsert(id, { ts: 4, actor: 'new' }), opacity: 1 }
     expect(replay([faint, legacy, opaque]).shapes[0]?.opacity).toBe(1)
     const deleted = del(id, { ts: 2, actor: 'old' })
     const recreated = upsert(id, { ts: 3, actor: 'old' })
     expect(replay([faint, deleted, recreated]).shapes[0]?.opacity).toBeUndefined()
-    expect(mergeOverlayDocuments(replay([faint, deleted]), replay([recreated])).shapes[0]?.opacity).toBeUndefined()
     expect(replay([faint, { ...legacy, opacity: 2 }]).shapes[0]?.opacity).toBe(0.25)
     expect(replay([faint, { ...legacy, opacity: 0 }]).shapes[0]?.opacity).toBe(0)
 })
 
-test('legacy updates leave the newest explicit opacity writer in control across op and snapshot order', () => {
+test('legacy updates leave the newest explicit opacity writer in control in every order', () => {
     const id = 'shape:x'
     const faint = { ...upsert(id, { ts: 1, actor: 'a' }), opacity: 0.25 }
     const reset = { ...upsert(id, { ts: 2, actor: 'b' }), opacity: 1 }
@@ -170,24 +171,21 @@ test('legacy updates leave the newest explicit opacity writer in control across 
         expect(shape.version).toEqual(legacy.version)
         expect(shape.opacity).toBe(1)
     }
-    const carried = replay([faint, legacy])
-    const updated = replay([reset])
-    for (const [left, right] of [[carried, updated], [updated, carried]] as const) {
-        expect(mergeOverlayDocuments(left, right).shapes[0]?.opacity).toBe(1)
-    }
 })
 
-test('late deletes fence prior opacity without removing a newer recreated shape', () => {
+test('a recreated shape inherits neither opacity nor order from before deletion', () => {
     const id = 'shape:x'
     const faint = { ...upsert(id, { ts: 1, actor: 'a' }), opacity: 0.25 }
     const remove = del(id, { ts: 2, actor: 'a' })
     const recreated = upsert(id, { ts: 3, actor: 'old' })
     for (const order of permutations([faint, remove, recreated])) {
-        expect(replay(order).shapes[0]?.opacity).toBeUndefined()
+        const result = replay(order)
+        expect(result.shapes[0]?.opacity).toBeUndefined()
+        applyOps(RmDocument.empty(AUTHOR), result, [{
+            type: 'set-browser-index', shapeId: id, index: 'a4', version: faint.version,
+        }], { authorUuid: AUTHOR })
+        expect(result.shapes[0]?.browserIndex).toBeUndefined()
     }
-    const previous = replay([faint])
-    const current = replay([remove, recreated])
-    expect(mergeOverlayDocuments(previous, current).shapes[0]?.opacity).toBeUndefined()
 })
 
 test('a rebased local opacity edit ships its original clock without minting native ink', () => {
@@ -224,8 +222,8 @@ test('a same-value explicit reset fences late opacity while an identical project
     expect(overlay.shapes[0]?.version).toEqual(initial.version)
     project(1)
     expect(overlay.shapes[0]?.version).toEqual(version)
-    expect(mergeOverlayDocuments(overlay, replay([late])).shapes[0]?.opacity).toBe(1)
-    expect(mergeOverlayDocuments(replay([late]), overlay).shapes[0]?.opacity).toBe(1)
+    applyOps(doc, overlay, [{ type: 'upsert-shape', shape: late, parts: [] }], { authorUuid: AUTHOR })
+    expect(overlay.shapes[0]?.opacity).toBe(1)
     expect(doc.serialize()).toEqual(before)
     const after = structuredClone(overlay)
     project(1)

@@ -1,6 +1,6 @@
 import {
     assertNoOpaqueRootText, createRootText, deleteText, diffCodePoints, insertText,
-    linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId, type RootTextLineage,
+    linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId,
 } from '@weft/rm-format'
 
 const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
@@ -34,7 +34,7 @@ export function pageText(doc: RmDocument): string {
     return root ? linearizeRootText(root.text).map(p => p.spans.map(s => s.text).join('')).join('\n') : ''
 }
 
-function characters(doc: RmDocument, text: string, lineage: RootTextLineage | undefined) {
+function characters(doc: RmDocument, text: string) {
     const authors = doc.authorTable()
     const points = [...text]
     let visible = 0
@@ -43,17 +43,15 @@ function characters(doc: RmDocument, text: string, lineage: RootTextLineage | un
     return positions.map(({ id, deleted }) => {
         const actor = id.part1 === 0 ? SYSTEM_AUTHOR : authors.get(id.part1)
         if (!actor) throw new PageTextError(422, 'Unknown native text author')
-        const clock = lineage?.[`${actor}:${id.part2}`]?.clock ?? id.part2
-        return { key: `${actor}:${clock}`, id, value: deleted ? null : points[visible++] }
+        return { key: `${actor}:${id.part2}`, id, value: deleted ? null : points[visible++] }
     })
 }
 
-export function editPageText(base: RmDocument, current: RmDocument, draft: string, authorUuid: string,
-    baseLineage?: RootTextLineage, currentLineage?: RootTextLineage): boolean {
+export function editPageText(base: RmDocument, current: RmDocument, draft: string, authorUuid: string): boolean {
     const original = pageText(base)
     if (original === draft) return false
-    const source = characters(base, original, baseLineage).filter(c => c.value !== null)
-    const currentChars = characters(current, pageText(current), currentLineage)
+    const source = characters(base, original).filter(c => c.value !== null)
+    const currentChars = characters(current, pageText(current))
     const byKey = new Map(currentChars.map(c => [c.key, c]))
     if (byKey.size !== currentChars.length || new Set(source.map(c => c.key)).size !== source.length) {
         throw new PageTextError(422, 'Ambiguous native text identity')

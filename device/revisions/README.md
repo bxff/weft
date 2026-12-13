@@ -13,20 +13,20 @@ bun install --frozen-lockfile
 sh device/revisions/build.sh
 (cd device && cargo build --release --locked -p rmsyncd)
 cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
-HOST=127.0.0.1 bun test device/revisions/client.test.ts
+HOST=127.0.0.1 bun test device/revisions/*.test.ts
 ```
 
 The site builds the WebAssembly client automatically. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
 
 ```sh
 bun run --cwd apps/web build
-HOST=127.0.0.1 WEFT_ENCRYPTED_SYNC=only bun apps/cloud/src/server.ts \
+HOST=127.0.0.1 bun apps/cloud/src/server.ts \
   --static-dir apps/web/build --db "$(mktemp -d)/encrypted.db"
 ```
 
 Use a new database for `--db`. The relay remembers to accept only encrypted revisions after a restart or backup restore. Older builds can’t open this database.
 
-If you serve the web app separately, build it with `PUBLIC_ENCRYPTED_SYNC=only` and set `PUBLIC_CLOUD_URL` to the relay. For hosted sign-in use `PUBLIC_CLERK_PUBLISHABLE_KEY` in the web build and `CLERK_SECRET_KEY` in place of `WEFT_PASSWORD` on the relay. Account exports contain encrypted revisions. Keep the recovery key separately.
+If you serve the web app separately, set `PUBLIC_CLOUD_URL` to the relay before building. For hosted sign-in use `PUBLIC_CLERK_PUBLISHABLE_KEY` in the web build and `CLERK_SECRET_KEY` in place of `WEFT_PASSWORD` on the relay. Account exports contain encrypted revisions. Keep the recovery key separately.
 
 [Sign in](http://127.0.0.1:8080/login) with that password. Choose **Create library** and save your recovery key. You’ll need it to open your notes again.
 
@@ -77,7 +77,7 @@ Each save records the bytes that changed. For instance, adding your first stroke
 
 The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
-New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. Replace earlier script keys with an encrypted API key. Existing keys still work with the original HTTP API.
+New tablet tokens (`che_`) work only on encrypted sync routes. If you used an earlier preview, choose **Add tablet** after checking the recovery key. Copy only `sync.token` from the new profile into the old one to keep your writer ID and offline history. Revoke the old token in **Settings → Access**. Replace earlier script keys with an encrypted API key.
 
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
@@ -88,7 +88,7 @@ device/target/release/rmsyncd --no-dbus --port 0 \
 
 Open [My files](http://127.0.0.1:8080/library) and choose **Open with key**. A library key opens all its folders. Older keys still open a single notebook. **Lock** closes the library. To pair another tablet, use **Add tablet** again. If two tablets start from the same notebook offline, Weft keeps both sets of pen edits when they reconnect. The newest reading position follows the notebook.
 
-Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen after a reload, reconnect and use the same key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together. The browser editor requires a v2 notebook. Use the SDK to read a PDF or EPUB.
+Select a notebook to draw, type or edit layers. Use the page menu to insert a blank page or remove the current page. The browser saves your edits locally, even offline. To reopen a cached notebook offline, use the same browser and key. Drop or paste a PNG or JPEG up to 20 MiB. The photo and its position save together.
 
 **Undo** and **Redo** follow your edits on the open page. **History** shows saved versions, including the ones you made offline. A single save can contain several strokes. **Restore** brings back the selected page and its photos. Later edits stay in history.
 
@@ -98,7 +98,9 @@ Each device remembers the last revision it received from each writer. After a re
 
 The relay can group encrypted saves by branch and see their sizes and upload times. The clients decrypt the changes and check their history. If the relay no longer recognizes one of those IDs, sync stops and keeps the local copy.
 
-Private branches stay separate. If an edit predates a page restore or can’t be merged safely, you can still read its revision. If the browser closes after uploading, the tablet can finish merging edits to different pages. On a plain page, one writer can erase an earlier stroke while another adds ink. If one removes the default layer while the other draws on it, the layer stays visible. Pages with text, images or browser shapes still need the browser for overlapping edits.
+The tablet and browser use the same Rust code to combine handwriting, text, layers, images and browser shapes. Either one can finish a merge after the other uploads its edits and goes offline. If one writer removes a layer while another draws on it, Weft keeps the layer and the new ink. An erase of an older stroke still applies.
+
+Private branches stay separate. If a change predates a restore or two different strokes have the same author and clock, Weft keeps the input revision on its branch. You can still read it through the SDK.
 
 If sync stalls, check the companion’s terminal. `Encrypted enrollment pending` means the second tablet hasn’t verified its starting copy. Check its connection and compare the local pages and images with the version you paired.
 

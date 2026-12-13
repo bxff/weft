@@ -689,7 +689,7 @@ impl Relay {
             if !disk.lock().unwrap().history().is_confirmed(&tip) {
                 return Err(invalid());
             }
-            let proposal = Storage::Tablet(disk).with(|log| self.propose(log, tip.clone()));
+            let proposal = Storage::Tablet(disk).with(|log| log.prepare_merge(&tip));
             let (parent, bytes) = match proposal {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
@@ -697,6 +697,8 @@ impl Relay {
                     if matches!(
                         e.to_string().as_str(),
                         "Overlapping edits"
+                            | "Missing page image"
+                            | "Conflicting shape projections"
                             | "Concurrent page retirement"
                             | "Draft predates a page restore"
                     ) =>
@@ -713,66 +715,6 @@ impl Relay {
             held.clear(); // Reconsider earlier edits against this new parent.
         }
         Ok(held)
-    }
-
-    fn propose(&self, log: &Journal, source: String) -> io::Result<Option<(String, Vec<u8>)>> {
-        let h = log.history();
-        if !h.needs_merge(&source).map_err(io::Error::other)? {
-            return Ok(None);
-        }
-        let parent = h.head(&self.feed.live).ok_or_else(invalid)?;
-        log.check_pages(&parent, &source)?;
-        let mut changes = Changes::new();
-        for key in h.merge_inputs(&parent, &source).map_err(io::Error::other)? {
-            let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
-            let base = h.merge_base(&source).map_err(io::Error::other)?;
-            let live = read(&parent)?;
-            if key == "content" {
-                changes.resolve_catalogue(&read(&base)?, &read(&source)?, &live)
-            } else if key == "metadata" {
-                changes.resolve_metadata(&read(&base)?, &read(&source)?, live)
-            } else {
-                let conflict = || io::Error::other("Overlapping edits");
-                let page = key.strip_suffix("/ink").ok_or_else(conflict)?;
-                let overlay = format!("{page}/overlay");
-                for tip in [&base, &source, &parent] {
-                    if log.read(tip, &overlay)?.is_some() {
-                        return Err(conflict());
-                    }
-                }
-                let incoming = read(&source)?;
-                let ink = if h.observed(&source) {
-                    let mut page =
-                        crate::ink::observe_ink(&live, &incoming).ok_or_else(conflict)?;
-                    for id in h.undo_bases(&parent, &source, &key) {
-                        if !page.check(&read(&id)?) {
-                            return Err(conflict());
-                        }
-                    }
-                    page.finish()
-                } else {
-                    crate::ink::merge_ink(
-                        &read(&base)?,
-                        &incoming,
-                        &live,
-                        h.shared_page(&base, &key),
-                    )
-                }
-                .ok_or_else(conflict)?;
-                changes.resolve(key, live, ink)
-            }
-            .map_err(io::Error::other)?;
-        }
-        let bytes = h
-            .prepare(
-                self.feed.live.clone(),
-                parent.clone(),
-                Action::Merge,
-                source,
-                changes,
-            )
-            .map_err(io::Error::other)?;
-        Ok(Some((parent, bytes)))
     }
 }
 
@@ -1042,6 +984,15 @@ impl Notebook {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    /// Merge a known writer or fork into the published notebook. After
+    /// losing a reply, sync and retry with the same immutable source ID.
+    pub async fn merge(&mut self, source: &str) -> io::Result<Option<String>> {
+        match self.log.prepare_merge(source)? {
+            Some((_, sealed)) => self.publish(&sealed).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Publish bytes returned by History::prepare. Retry the same bytes after

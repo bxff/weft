@@ -5,11 +5,8 @@ import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } 
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
-import { mergeOverlayDocuments } from '../../packages/sync-engine/src/ops'
-import { RefResolver } from '../../packages/sync-engine/src/refs'
-import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import { mergeNativeEdits, mergeNativePages } from '../../packages/rm-format/src/native-page-merge'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image, merge_ink, observe_ink } from '../target/revisions/weft_revisions.js'
+import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
+import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -143,36 +140,6 @@ function parseOverlay(data?: Uint8Array): OverlayDocument {
     catch { throw new NativeConflict('Invalid page overlay') }
     if (!isPageOverlay(overlay)) throw new NativeConflict('Invalid page overlay')
     return overlay
-}
-
-// A shape owns the native lines it projects. Picking a shape by timestamp
-// alone can leave the other projection on the page as a second drawing.
-function mergeShapes(ink: Uint8Array, prior?: Uint8Array, incoming?: Uint8Array, current?: Uint8Array) {
-    if (!prior && !incoming && !current) return
-    const left = parseOverlay(current), right = parseOverlay(incoming)
-    const result = sameBytes(prior ?? null, incoming ?? null) || sameBytes(current ?? null, incoming ?? null)
-        ? left : sameBytes(prior ?? null, current ?? null) ? right : mergeOverlayDocuments(left, right)
-    const doc = RmDocument.parse(ink)
-    const refs = new RefResolver(doc)
-    const unclaimed = new Set<string>()
-    for (const block of doc.blocks) {
-        if (block.type !== 'sceneLineItem' || !block.line || block.deletedLength) continue
-        const ref = refs.toRef(block.itemId)
-        if (ref) unclaimed.add(itemRefKey(ref))
-    }
-    const conflict = new NativeConflict('Conflicting shape projections')
-    for (const shape of result.shapes) {
-        if (shape.state !== 'live') throw conflict
-        for (const part of shape.rendered) for (const item of part.items) {
-            if (!unclaimed.delete(itemRefKey(item))) throw conflict
-        }
-    }
-    for (const shape of [...left.shapes, ...right.shapes]) {
-        for (const part of shape.rendered) for (const item of part.items) {
-            if (unclaimed.has(itemRefKey(item))) throw conflict
-        }
-    }
-    return result
 }
 
 function itemName(name: string) {
@@ -1007,9 +974,20 @@ export class Notebook {
         return this.write(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, ''))
     }
 
+    private async prepare(writer: string, parent: string, changes: Changes, action: Action, source: string) {
+        if (action === Action.Restore) return this.prepareRestore(writer, parent, source, changes)
+        if (action === Action.Edit || action === Action.Replica) {
+            for (const page of this.index.inherited_shapes(parent, changes)) {
+                const ink = await this.read(parent, page + '/ink'), overlay = await this.read(parent, page + '/overlay')
+                if (!ink || !overlay) throw Error('Incomplete revision')
+                changes.project(page, ink, overlay)
+            }
+        }
+        return this.index.prepare(writer, parent, action, source, changes)
+    }
+
     private async append(writer: string, parent: string, changes: Changes, action: Action, source: string) {
-        const sealed = action === Action.Restore ? await this.prepareRestore(writer, parent, source, changes)
-            : this.index.prepare(writer, parent, action, source, changes)
+        const sealed = await this.prepare(writer, parent, changes, action, source)
         const id = Vault.id(sealed)
         const tip = this.tips.get(writer)
         const pointer = writer === this.editorId ? 'editor' : 'draft/' + writer
@@ -1060,6 +1038,7 @@ export class Notebook {
         const [, parent, source, ...pages] = route
         if (!parent || !source || !pages.length) return route
         const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
+        await this.checkBindings(parent, source, pages)
         this.index.check_restore(parent, source, pages, current, earlier)
         return route.slice(0, 2)
     }
@@ -1099,6 +1078,7 @@ export class Notebook {
 
     private async checkPages(parent: string, source: string) {
         const [catalogue, base, after] = this.index.check_pages(parent, source)
+        await this.checkBindings(parent, source, this.index.changed_pages(parent, source))
         if (!catalogue || !base) return
         const read = async (id: string, key: string) => {
             const bytes = await this.read(id, key)
@@ -1121,8 +1101,7 @@ export class Notebook {
             throw Error('Reopen this draft')
         }
         if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
-        const sealed = action === Action.Restore ? await this.prepareRestore(branch, parent, source, changes)
-            : this.index.prepare(branch, parent, action, source, changes)
+        const sealed = await this.prepare(branch, parent, changes, action, source)
         const id = Vault.id(sealed)
         if (this.cursor) await this.persist('pending/' + id, null, sealed)
         else {
@@ -1132,7 +1111,20 @@ export class Notebook {
         return id
     }
 
+    private async checkBindings(parent: string, source: string, pages: string[]) {
+        for (const page of pages) {
+            const [ink, overlay] = await Promise.all([
+                this.read(source, page + '/ink'), this.read(source, page + '/overlay'),
+            ])
+            for (const name of this.index.check_page(parent, source, page, ink, overlay)) {
+                const image = await this.read(source, page + '/' + name)
+                if (!image || !valid_image(name, image)) throw 'Missing page image'
+            }
+        }
+    }
+
     private async prepareRestore(branch: string, parent: string, source: string, changes: Changes) {
+        await this.checkBindings(parent, source, changes.restored_pages())
         const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
         return this.index.prepare_restore(branch, parent, source, changes, current, earlier)
     }
@@ -1148,62 +1140,39 @@ export class Notebook {
         if (this.unsent.has(source)) throw Error('Publish the draft first')
         const base = this.mergeBase(source)
         if (base === source) return
-        const inputs = new Set(this.index.merge_inputs(parent, source))
+        const inputs = this.index.merge_inputs(parent, source)
         const changes = new Changes()
         try {
             const triple = (key: string) => Promise.all([
                 this.read(base, key), this.read(source, key), this.read(parent, key),
             ])
             for (const key of inputs) {
-                if (key.endsWith('/overlay')) continue
                 const [prior, incoming, current] = await triple(key)
                 if (!prior || !incoming || !current) throw Error('Incomplete revision')
-                if (key === 'content') {
-                    changes.resolve_catalogue(prior, incoming, current)
-                    continue
-                }
-                if (key === 'metadata') {
-                    changes.resolve_metadata(prior, incoming, current)
+                if (key === 'content' || key === 'metadata') {
+                    if (key === 'content') changes.resolve_catalogue(prior, incoming, current)
+                    else changes.resolve_metadata(prior, incoming, current)
                     continue
                 }
                 const overlay = key.replace(/\/ink$/, '/overlay')
-                const versions = await triple(overlay)
-                const observed = this.index.observed(source)
-                const bases = this.index.undo_bases(parent, source, key)
-                let ink: Uint8Array | undefined
-                if (!versions.some(Boolean)) {
-                    if (observed) {
-                        const page = observe_ink(current, incoming)
-                        if (page) {
-                            try {
-                                for (const id of bases) {
-                                    if (!page.check((await this.read(id, key))!)) throw new NativeConflict('Ambiguous prior edit')
-                                }
-                            } catch (error) {
-                                page.free()
-                                throw error
-                            }
-                            ink = page.finish()
-                        }
-                    } else ink = merge_ink(prior, incoming, current, this.index.shared_page(base, key))
-                }
-                if (!ink) {
-                    const result = observed ? mergeNativePages(prior, incoming, current)
-                        : mergeNativeEdits(prior, incoming, current)
-                    if (!result.ok) throw new NativeConflict(result.reason)
-                    for (const id of bases) {
-                        const other = mergeNativePages((await this.read(id, key))!, incoming, current)
-                        if (!other.ok || !sameBytes(other.bytes, result.bytes)) throw new NativeConflict('Ambiguous prior edit')
+                const result = this.index.page_merge(parent, source, key, prior, incoming, current)
+                let versions
+                try {
+                    for (let id = result.predecessor(); id; id = result.predecessor()) {
+                        const previous = await this.read(id, key)
+                        if (!previous) throw Error('Incomplete revision')
+                        result.check(previous)
                     }
-                    ink = result.bytes
+                    versions = await triple(overlay)
+                } catch (error) {
+                    result.free()
+                    throw error
                 }
-                changes.resolve(key, current, ink)
-                if (!versions.some(Boolean)) continue
-                const shapes = mergeShapes(ink, ...versions)
-                if (inputs.has(overlay)) changes.resolve(overlay, versions[2]!, encode(shapes))
+                result.finish(changes, ...versions)
             }
         } catch (error) {
             changes.free()
+            if (error === 'Conflicting shape projections') throw new NativeConflict(error)
             throw error
         }
         return changes
@@ -1250,7 +1219,8 @@ export class Notebook {
                     await this.send(Vault.id(sealed), sealed, [live, parent, source], signal)
                     break
                 } catch (error) {
-                    if (error === 'Concurrent page retirement' || error === 'Overlapping edits') {
+                    if (error === 'Concurrent page retirement' || error === 'Overlapping edits' ||
+                        error === 'Missing page image' || error === 'Conflicting shape projections') {
                         held.push(source)
                         break
                     }
@@ -1425,13 +1395,16 @@ export class Notebook {
             const result = pageText(parseTextPage(after))
             if (result !== pageText(doc) || revision === parent && result !== text)
                 throw new PageTextError(422, 'Native text did not round-trip')
-            const previous = await this.read(parent, 'api/text')
+            const [previous, overlay] = await Promise.all([
+                this.read(parent, 'api/text'), this.read(parent, page + '/overlay'),
+            ])
             if (this.head(this.library) !== parent) {
                 if (attempt < 2) continue
                 throw stale
             }
             const changes = new Changes()
             changes.put(key, before, after)
+            if (overlay && before) changes.project(page, before, overlay)
             changes.put('api/text', previous, receipt)
             const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
             const id = Vault.id(sealed)
@@ -1518,7 +1491,7 @@ export class Notebook {
     private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, fromCanvas = false) {
         const { key, before, doc } = await this.nativePage(parent, page)
         const shapes = page + '/overlay'
-        const prior = typeof edit === 'string' ? undefined : await this.read(parent, shapes)
+        const prior = await this.read(parent, shapes)
         const live = this.head(this.library)!
         // A gesture can finish after a peer retired the open page. Keep
         // that edit on its writer without putting the page back in the book.
@@ -1565,6 +1538,10 @@ export class Notebook {
             const changes = new Changes()
             changes.put(key, before, after)
             if (next) changes.put(shapes, prior, next)
+            else if (prior && before) {
+                const projected = changes.project(page, before, prior)
+                if (overlay) overlay = parseOverlay(projected)
+            }
             if (asset) changes.put(asset, undefined, photo)
             revision = await this.recordEdit(parent, changes)
         }

@@ -279,13 +279,21 @@ impl Journal {
         let mut changes = Changes::new();
         let mut size = 0;
         let mut seen = BTreeSet::new();
-        for file in files {
+        let mut inputs = files.into_iter();
+        let mut projection = None;
+        loop {
+            let derived = projection.is_some();
+            let Some(file) = projection.take().or_else(|| inputs.next()) else {
+                break;
+            };
             let (key, bytes) = file?;
             if !seen.insert(key.clone()) || bytes.len() > LIMIT {
                 return Err(invalid());
             }
             let old = self.history.version(base, &key);
-            if old.is_none() && source::unused(&key, &bytes) || hash(Some(&bytes)) == old {
+            if !derived
+                && (old.is_none() && source::unused(&key, &bytes) || hash(Some(&bytes)) == old)
+            {
                 continue;
             }
             let before = if old.is_some() {
@@ -293,6 +301,17 @@ impl Journal {
             } else {
                 None
             };
+            // Each offline save must be restorable on its own. A tablet
+            // edits the ink but cannot update a browser object's metadata.
+            if native_ink(&key) && self.history.is_replica(branch) {
+                let overlay = format!("{}/overlay", page(&key));
+                if let (Some(ink), Some(old)) = (&before, self.read_entry(base, &overlay)?) {
+                    // Keep even an unfamiliar scene on the input branch.
+                    // Only a verified projection may be restored or published.
+                    projection = overlay::reconcile_overlay(ink, &bytes, &old)
+                        .map(|updated| Ok((overlay, updated)));
+                }
+            }
             // A maximum-size file still needs room for its encrypted header.
             // Split only a large replacement, never a small delta on a large file.
             let mut prior = before.as_deref();
@@ -321,7 +340,7 @@ impl Journal {
                 }
                 size += cost;
                 changes
-                    .patch(key.clone(), prior, Some(after), false)
+                    .patch(key.clone(), prior, Some(after), derived)
                     .map_err(io::Error::other)?;
                 prior = Some(after);
             }

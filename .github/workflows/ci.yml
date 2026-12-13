@@ -110,7 +110,7 @@ jobs:
           sh device/revisions/build.sh
           bunx tsc --noEmit --target es2022 --module esnext --moduleResolution bundler --strict --skipLibCheck --noUncheckedIndexedAccess --exactOptionalPropertyTypes --typeRoots apps/cloud/node_modules/@types --types bun device/revisions/client.ts device/revisions/examples/http.ts tools/migrate/*.ts
           cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
-          bun test device/revisions/client.test.ts
+          bun test device/revisions/*.test.ts
       - uses: actions/checkout@v4
         with:
           ref: 7c2d9ea9f4714e1befe1afede3132214aac8bebc

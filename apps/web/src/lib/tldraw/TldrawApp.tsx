@@ -29,6 +29,7 @@ import {
     HighlightToolbarItem,
     LaserToolbarItem,
     LineToolbarItem,
+    NoteToolbarItem,
     OvalToolbarItem,
     RectangleToolbarItem,
     RhombusToolbarItem,
@@ -82,9 +83,7 @@ function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
 // (ephemeral); eraser stays (operates on syncable shapes).
 const uiOverrides: TLUiOverrides = {
     tools(editor, tools) {
-        // frames and notes are not ink, so nothing faithful projects to RM.
         delete tools.frame
-        delete tools.note
         // device text: the page's typed-text column, as a toolbar button.
         tools['device-text'] = {
             id: 'device-text',
@@ -152,6 +151,7 @@ function WeftToolbar() {
             <TextToolbarItem />
             <TldrawUiMenuToolItem toolId="device-text" />
             <AssetToolbarItem />
+            <NoteToolbarItem />
             <LineToolbarItem />
             <RectangleToolbarItem />
             <EllipseToolbarItem />
