@@ -151,6 +151,27 @@ export class IdbStorage implements KeyValueStorage {
     async set(key: string, value: Uint8Array): Promise<void> {
         await this.tx('readwrite', (s) => s.put(storageValue(value), key))
     }
+
+    // Consume in request order, with just one read ahead. A single
+    // encrypted attachment can be 32 MiB, so avoid buffering a batch.
+    readBatch(keys: string[], receive: (bytes: Uint8Array | null, index: number) => void) {
+        return this.transaction('readonly', (store, abort) => {
+            const load = (i: number) => {
+                if (i >= keys.length) return
+                const req = store.get(keys[i]!)
+                req.onsuccess = () => {
+                    try {
+                        receive(this.readBytes(req.result), i)
+                        load(i + 2)
+                    } catch (error) { abort(error) }
+                }
+            }
+            load(0)
+            load(1)
+            return () => {}
+        })
+    }
+
     getPair(first: string, second: string): Promise<StoragePair> {
         return this.transaction('readonly', (store) => {
             const firstRequest = store.get(first)

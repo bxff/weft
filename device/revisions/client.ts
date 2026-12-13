@@ -778,12 +778,19 @@ export class Notebook {
             if (book.cursor) {
                 const { count, last } = decode(book.cursor)
                 if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
+                // Read small windows of headers and authenticate each packet
+                // in journal order, including history from older clients.
                 let lastSeen
                 while (book.count < count) {
-                    const row: Header = decode(await book.required('entry/' + book.count))
-                    book.history.receive(row.branch, row.parent, row.id, await book.required(row.id))
-                    book.count++
-                    lastSeen = row.id
+                    const rows: Header[] = []
+                    const keys = Array.from({ length: Math.min(32, count - book.count) }, (_, i) => 'entry/' + (book.count + i))
+                    await book.readBatch(keys, bytes => rows.push(decode(bytes)))
+                    await book.readBatch(rows.map(r => r.id), (sealed, i) => {
+                        const { branch, parent, id } = rows[i]!
+                        book.index.receive(branch, parent, id, sealed)
+                        book.count++
+                        lastSeen = id
+                    })
                 }
                 if (last !== lastSeen) throw Error('Incomplete history')
             }
@@ -922,6 +929,16 @@ export class Notebook {
     assets(tip: string, page: string) { return this.index.assets(tip, page) }
     versions(tip: string, page: string) { return this.index.page_versions(tip, page) }
     mergeBase(source: string) { return this.index.merge_base(source) }
+
+    private async readBatch(keys: string[], consume: (bytes: Uint8Array, index: number) => void) {
+        if (this.store instanceof IdbStorage) {
+            return this.store.readBatch(keys.map(key => this.prefix + key), (bytes, i) => {
+                if (!bytes) throw Error('Missing local revision')
+                consume(bytes, i)
+            })
+        }
+        for (const [i, key] of keys.entries()) consume(await this.required(key), i)
+    }
 
     private async required(name: string) {
         const value = await this.store.get(this.prefix + name)

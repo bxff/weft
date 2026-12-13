@@ -103,3 +103,21 @@ test('an older reply cannot clear the retry for a later edit', async ({ page }) 
     })
     expect(result).toEqual(['conflict', 2, 2])
 })
+
+test('batch reads preserve request order and stop when verification fails', async ({ page }) => {
+    const replay = await page.evaluate(async () => {
+        const storage = window.storage
+        await storage.set('first', Uint8Array.of(1))
+        await storage.set('second', Uint8Array.of(2))
+        const seen: number[] = []
+        try {
+            await storage.readBatch(['second', 'first', 'missing', 'second'], bytes => {
+                if (!bytes) throw Error('Missing revision')
+                seen.push(bytes[0]!)
+            })
+        } catch (error) {
+            return { seen, error: (error as Error).message }
+        }
+    })
+    expect(replay).toEqual({ seen: [2, 1], error: 'Missing revision' })
+})
