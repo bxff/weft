@@ -320,9 +320,9 @@ pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<(
     let table = authors(target)?;
     let slots = Slots::new(&table, &table)?;
     let prior = Page::read(parent, &Slots::new(&authors(parent)?, &table)?)?;
-    let occupied = ranges(&prior.items)?;
     let installed = Page::read(target, &slots)?;
-    installed.distinct(ranges(&installed.items)?)?;
+    let occupied = prior.input_ranges(&[&installed.items])?;
+    installed.distinct(shared_ranges(&installed.items, &[&prior.items])?)?;
     let mut target = target.strip_prefix(HEADER)?;
     let mut after = after.strip_prefix(HEADER)?;
     let mut seen = false;
@@ -625,11 +625,43 @@ type Items<'a> = IndexMap<Key, Item<'a>>;
 type Ranges = BTreeMap<Key, u64>;
 
 fn ranges(items: &Items) -> Option<Ranges> {
-    let mut spans = Ranges::new();
-    for (&id, item) in items {
-        spans.insert(id, item.end());
+    shared_ranges(items, &[])
+}
+
+// Older files may keep individual tombstones inside a longer erase.
+// Index the outer range for lookups, but preserve every original record.
+// Merging is safe only if all inputs agree on both tombstones.
+fn shared_ranges(items: &Items, peers: &[&Items]) -> Option<Ranges> {
+    let mut spans: Ranges = items.iter().map(|(&id, item)| (id, item.end())).collect();
+    let mut active = Vec::<(Key, u64)>::new();
+    let mut nested = Vec::new();
+    for (&id, &end) in &spans {
+        while active
+            .last()
+            .is_some_and(|&(start, end)| id >= (start.0, end))
+        {
+            active.pop();
+        }
+        if let Some(&(outer, limit)) = active.last() {
+            let (wide, inner) = (&items[&outer], &items[&id]);
+            require(
+                end <= limit
+                    && wide.value == Value::Empty
+                    && inner.value == Value::Empty
+                    && wide.parent == inner.parent
+                    && peers
+                        .iter()
+                        .all(|p| p.get(&outer) == Some(wide) && p.get(&id) == Some(inner)),
+            )?;
+            nested.push(id);
+        }
+        if end > id.1 + 1 {
+            active.push((id, end));
+        }
     }
-    disjoint(&spans)?;
+    for id in nested {
+        spans.remove(&id);
+    }
     Some(spans)
 }
 
@@ -793,6 +825,14 @@ impl<'a> Page<'a> {
             }
         }
         w.finish(live, target)
+    }
+
+    fn input_ranges(&self, peers: &[&Items]) -> Option<Ranges> {
+        let spans = shared_ranges(&self.items, peers)?;
+        if spans.len() != self.items.len() {
+            self.distinct(spans.clone())?;
+        }
+        Some(spans)
     }
 
     fn distinct(&self, mut spans: Ranges) -> Option<()> {

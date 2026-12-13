@@ -213,6 +213,44 @@ test('an explicit native erase range deletes the matched base strokes and keeps 
     expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
 })
 
+test('nested erase records survive new strokes only while unchanged in all three files', () => {
+    const initial = RmDocument.empty(owner)
+    const erase = (x: number) => {
+        const row = initial.appendLine(line(x), { authorUuid: owner })
+        initial.tombstone(row.itemId)
+        return row
+    }
+    const outer = erase(10), inner = erase(11), last = erase(12)
+    outer.deletedLength = 3
+    const { base, local, head } = branches(initial)
+    local.appendLine(line(20), { authorUuid: tablet })
+    head.appendLine(line(30), { authorUuid: relay })
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        for (const mirror of [true, false]) {
+            const merged = RmDocument.parse(resolve(base, a, b, mirror)!)
+            expect(live(merged).length).toBe(2)
+            for (const row of [outer, inner, last]) expect(merged.findLineItem(row.itemId)).toEqual(row)
+            expect(resolve(base, a, merged, mirror)).toEqual(merged.serialize())
+        }
+    }
+    const changed = local.findLineItem(inner.itemId)!
+    changed.deletedLength = 4
+    expect(resolve(base, local, head)).toBeUndefined()
+    changed.deletedLength = 1
+    changed.leftId = crdtId(0, 0)
+    expect(resolve(base, head, local)).toBeUndefined()
+    local.blocks.splice(local.blocks.indexOf(changed), 1)
+    expect(resolve(base, local, head, false)).toBeUndefined()
+
+    // The two inner erases cross, even though the outer erase contains both.
+    outer.deletedLength = 8
+    inner.deletedLength = 3
+    last.deletedLength = 4
+    const bad = branches(initial)
+    bad.local.appendLine(line(20), { authorUuid: tablet })
+    expect(resolve(bad.base, bad.local, bad.head)).toBeUndefined()
+})
+
 test('simultaneous ink and text cannot claim the same author clock', () => {
     const { base, local, head } = branches()
     createRootText(local)

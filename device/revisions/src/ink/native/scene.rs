@@ -23,7 +23,7 @@ pub(super) fn merge<'a>(
         live.anchors(&base, text)?;
     }
     if observed {
-        ranges(&local.items)?;
+        local.input_ranges(&[&base.items, &live.items])?;
     } else {
         local.infer_undo(&base, &live)?;
     }
@@ -47,7 +47,10 @@ pub(super) fn merge<'a>(
         (matches!(item.value, Value::Group(_)) && !base.items.contains_key(&id)).then_some(id)
     }));
     result.verify(&new, touched)?;
-    result.distinct(ranges(&result.items)?)?;
+    result.distinct(shared_ranges(
+        &result.items,
+        &[&base.items, &local.items, &live.items],
+    )?)?;
     Some(result)
 }
 
@@ -296,7 +299,7 @@ impl<'a> Page<'a> {
     }
 
     fn infer_undo(&mut self, base: &Self, live: &Self) -> Option<()> {
-        let spans = ranges(&self.items)?;
+        let spans = self.input_ranges(&[&base.items, &live.items])?;
         let mut parents = HashSet::new();
         for (&id, item) in &base.items {
             if item.links.deleted != 0 || covering(&spans, id).is_some() {
@@ -318,13 +321,16 @@ impl<'a> Page<'a> {
         live: &Self,
         origin: Origin,
     ) -> Option<Vec<Key>> {
-        let before = ranges(&base.items)?;
-        let current = ranges(&live.items)?;
+        let before = base.input_ranges(&[&local.items, &live.items])?;
+        let current = live.input_ranges(&[&base.items, &local.items])?;
         let mut new = Vec::new();
         for (&id, item) in &local.items {
+            if base.items.get(&id) == Some(item) {
+                continue;
+            }
             let old = covering(&before, id).map(|k| &base.items[&k]);
             let head = covering(&current, id).map(|k| &live.items[&k]);
-            if old == Some(item) || head == Some(item) {
+            if head == Some(item) {
                 continue;
             }
             // The first pass already matched the exact incoming stroke to
