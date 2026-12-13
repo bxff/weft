@@ -215,6 +215,11 @@ impl Changes {
         Ok(())
     }
 
+    fn apply(&self, key: &str, before: Option<Vec<u8>>) -> Result<Option<Vec<u8>>, &'static str> {
+        let i = self.index(key).map_err(|_| INVALID)?;
+        self.0[i].1.apply(before)
+    }
+
     fn index(&self, key: &str) -> Result<usize, usize> {
         self.0.binary_search_by(|(k, _)| k.as_str().cmp(key))
     }
@@ -2253,9 +2258,7 @@ impl History {
         if !self.current_key() || !self.entries.contains_key(id) {
             return Err(STALE);
         }
-        let changes = decode(&self.vault, id, sealed)?.changes;
-        let i = changes.index(key).map_err(|_| INVALID)?;
-        changes.0[i].1.apply(before)
+        decode(&self.vault, id, sealed)?.changes.apply(key, before)
     }
 }
 

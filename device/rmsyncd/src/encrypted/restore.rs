@@ -107,13 +107,25 @@ impl Notebook {
         pin: &str,
         writer: &str,
     ) -> io::Result<bool> {
+        self.journal
+            .lock()
+            .unwrap()
+            .with_shared_reads(|log| self.install_files(local, pin, writer, log))
+    }
+
+    fn install_files(
+        &self,
+        local: Local<'_>,
+        pin: &str,
+        writer: &str,
+        log: &mut Journal,
+    ) -> io::Result<bool> {
         let store = &local.state.store;
         let root = &store.xochitl_dir;
         let doc = &self.document;
         let meta = root.join(format!("{doc}.metadata"));
         let folder = root.join(doc);
         let marker = format!(".weft-enroll-{writer}");
-        let mut log = self.journal.lock().unwrap();
         let ready = self.staged_metadata(writer);
         let read = |key| log.read(pin, key)?.ok_or_else(invalid);
         if !log.history().live_contains(&self.library, pin) || read("document")? != doc.as_bytes() {
@@ -126,7 +138,7 @@ impl Notebook {
             return Err(invalid());
         }
         let content: serde_json::Value = serde_json::from_slice(&read("content")?)?;
-        let mut keys = native_keys(&log, pin, log.keys(pin))?;
+        let mut keys = native_keys(log, pin, log.keys(pin))?;
         keys.remove("document");
         keys.remove("metadata");
         complete(&content, self.kind.as_deref(), |key| keys.contains(key))
@@ -189,7 +201,7 @@ impl Notebook {
                 return Err(invalid());
             }
             if absent(path)? {
-                let staged = stage(&log, pin, key, &folder, &partial)?;
+                let staged = stage(log, pin, key, &folder, &partial)?;
                 if !absent(&meta)? {
                     return Err(invalid());
                 }
@@ -225,9 +237,9 @@ impl Notebook {
             if path != &target {
                 return Err(invalid());
             }
-            verify_capture(&log, pin, capture_file(key, path, stamp)?)?;
+            verify_capture(log, pin, capture_file(key, path, stamp)?)?;
         }
-        local.fork(&mut log, Some(pin))?;
+        local.fork(log, Some(pin))?;
         owned(&folder, &marker, pin)?;
         if !store.can_apply_parent(doc, parent) || files != inventory()? {
             return Err(invalid());

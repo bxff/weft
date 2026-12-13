@@ -41,7 +41,14 @@ fn unpack(bytes: &[u8]) -> io::Result<[&[u8]; GROUP]> {
     Ok(packets)
 }
 
+struct Shared {
+    id: String,
+    sealed: Vec<u8>,
+    changes: Changes,
+}
+
 pub struct Journal {
+    shared: Option<std::sync::Mutex<Option<Shared>>>,
     root: PathBuf,
     lock: File,
     history: History,
@@ -86,6 +93,7 @@ impl Journal {
         let lock = File::open(&root)?;
         lock.try_lock()?;
         let mut log = Self {
+            shared: None,
             root,
             lock,
             history: History::new(vault),
@@ -330,6 +338,14 @@ impl Journal {
     }
 
     fn read_slot(&self, id: &str, pack: &mut Option<(usize, Vec<u8>)>) -> io::Result<Vec<u8>> {
+        let bytes = self.load_slot(id, pack)?;
+        if Vault::id(&bytes) != id {
+            return Err(io::Error::other(INVALID));
+        }
+        Ok(bytes)
+    }
+
+    fn load_slot(&self, id: &str, pack: &mut Option<(usize, Vec<u8>)>) -> io::Result<Vec<u8>> {
         let slot = self
             .history
             .entries
@@ -349,9 +365,6 @@ impl Journal {
         } else {
             read_packet(&self.path(slot, id))?
         };
-        if Vault::id(&bytes) != id {
-            return Err(io::Error::other(INVALID));
-        }
         Ok(bytes)
     }
 
@@ -387,8 +400,57 @@ impl Journal {
         })
     }
 
+    /// Share at most one packet for the duration of an install.
+    pub fn with_shared_reads<T>(&mut self, install: impl FnOnce(&mut Self) -> T) -> T {
+        self.shared = Some(std::sync::Mutex::new(None));
+        let result = install(self);
+        self.shared = None;
+        result
+    }
+
     fn read_entry(&self, tip: &str, key: &str) -> io::Result<Option<Vec<u8>>> {
         let mut reader = self.history.reader(tip, key).map_err(io::Error::other)?;
+        if let Some(batch) = &self.shared {
+            let mut shared = batch.lock().unwrap();
+            let single = match reader.path.as_slice() {
+                [id] if self.history.entries[id].files.len() > 1 => Some(id),
+                _ => None,
+            };
+            // Reuse only while walking adjacent files from the same packet.
+            let previous = shared.take();
+            if let Some(id) = single {
+                let previous = previous.filter(|old| old.id == *id);
+                let sealed = self.load_slot(id, &mut None)?;
+                if let Some(old) = previous {
+                    // Reopen each file. Only byte-identical ciphertext can
+                    // reuse the previous authenticated packet.
+                    if old.sealed != sealed {
+                        return Err(io::Error::other(INVALID));
+                    }
+                    let value = old.changes.apply(key, None).map_err(io::Error::other)?;
+                    *shared = Some(old);
+                    return Ok(value);
+                }
+                let changes = decode(&self.history.vault, id, &sealed)
+                    .map_err(io::Error::other)?
+                    .changes;
+                let value = changes.apply(key, None).map_err(io::Error::other)?;
+                let size = changes.0.capacity() * std::mem::size_of::<(String, Patch)>()
+                    + changes
+                        .0
+                        .iter()
+                        .map(|(k, p)| k.capacity() + p.insert.capacity())
+                        .sum::<usize>();
+                if size + sealed.capacity() <= LIMIT {
+                    *shared = Some(Shared {
+                        id: id.clone(),
+                        sealed,
+                        changes,
+                    });
+                }
+                return Ok(value);
+            }
+        }
         let cache = reader
             .cache_key()
             .map(|name| self.root.join(format!(".pending-cache-{name}")));
@@ -936,6 +998,31 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(INVALID));
     }
     Ok(bytes)
+}
+
+#[test]
+fn shared_packet_is_rechecked_for_each_file() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut log = Journal::open(root.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let branch = "01".repeat(16);
+    log.capture(
+        &branch,
+        ["a", "b"].map(|k| Ok((k.into(), k.as_bytes().to_vec()))),
+        || Ok(()),
+    )?;
+    let id = log.history.head(&branch).unwrap();
+    log.with_shared_reads(|batch| -> io::Result<()> {
+        assert!(batch.verify_entry(&id, "a", b"a")?);
+        assert!(batch.shared.as_ref().unwrap().lock().unwrap().is_some());
+        assert!(batch.verify_entry(&id, "b", b"b")?);
+        let mut packet = batch.packet(&id)?;
+        packet[1] ^= 1;
+        fs::write(batch.path(0, &id), packet)?;
+        assert!(batch.verify_entry(&id, "b", b"b").is_err());
+        Ok(())
+    })?;
+    assert!(log.shared.is_none());
+    Ok(())
 }
 
 #[cfg(all(test, feature = "relay"))]
