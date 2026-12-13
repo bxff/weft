@@ -9,6 +9,10 @@ The importer reads one account from a local backup. It can’t see unsent edits.
 
 Start the new relay with a fresh database at a separate path. It refuses the old schema. Keep the old installation and backup until you verify the imported library.
 
+For a hosted account, verify the destination owner, plan and quota separately. The importer leaves account settings, billing records, device credentials and API keys behind. The new quota counts encrypted history and source files together. Check that the import fits before switching clients.
+
+Keep the database, backups, deletion ledger and Free recovery snapshot outside the directory that deployments replace.
+
 If the backup predates an account deletion, use the previous release’s offline restore tools and a current, independently verified deletion ledger to replay deletions first. Import only the closed, restored copy. Stop if you can’t verify the deletion state.
 
 ## Prepare the reader

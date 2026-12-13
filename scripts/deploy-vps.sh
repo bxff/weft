@@ -5,6 +5,18 @@
 set -euo pipefail
 : "${WEFT_VPS:?set WEFT_VPS=user@host}"
 cd "$(dirname "$0")/.."
+receiver=$(cat scripts/deploy-preflight.sh - <<'REMOTE'
+rsync "$@"
+# Keep post-transfer output off rsync's protocol stream.
+{
+    cd "$live"
+    "$HOME/.bun/bin/bun" install --frozen-lockfile --filter @weft/cloud
+    "${service[@]}" restart weft-cloud
+    sleep 2
+    health
+} >&2
+REMOTE
+)
 stage=$(ssh "$WEFT_VPS" '
     set -eu
     umask 077
@@ -15,34 +27,7 @@ stage=$(ssh "$WEFT_VPS" '
         exit 1
     fi
     printf "%s\n" "$stage"
-' <<'REMOTE'
-#!/bin/bash
-set -euo pipefail
-cd "$HOME/weft"
-exec 9>.relay-deploy.lock
-flock -n 9 || { echo 'Another relay deployment holds the host lock.' >&2; exit 1; }
-health() {
-    local status
-    status=$(curl --fail --silent --noproxy '*' --max-time 3 http://127.0.0.1:8080/api/health) || return 1
-    "$HOME/.bun/bin/bun" --no-env-file -e '
-        const response = JSON.parse(process.argv.at(-1));
-        if (response.daemon !== "weft-cloud" || response.encryptedOnly !== true ||
-            !["password", "clerk"].includes(response.authMode)) process.exit(1);
-    ' "$status"
-}
-health || { echo 'Expected a healthy encrypted relay. Migrate older libraries before switching source.' >&2; exit 1; }
-rsync "$@"
-# Keep post-transfer output off rsync's protocol stream.
-{
-    cd src
-    "$HOME/.bun/bin/bun" install --frozen-lockfile --filter @weft/cloud
-    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-    systemctl --user restart weft-cloud
-    sleep 2
-    health
-} >&2
-REMOTE
-)
+' <<<"$receiver")
 [[ "$stage" =~ ^\.manual-deploy\.[a-zA-Z0-9]{8}$ ]]
 cleanup() {
     if ! ssh "$WEFT_VPS" "rm -rf -- \"\$HOME/weft/$stage\""; then

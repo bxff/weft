@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export WEFT_TEST_LOG="$scratch/commands" WEFT_TEST_HOME="$scratch/remote"
 export HOME="$scratch/local" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/tmp"
 mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src,repo/device}
-cp scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
+cp scripts/deploy-preflight.sh scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
 git init -q
 printf 'tested relay source\n' > apps/cloud/src/server.ts
@@ -54,7 +54,7 @@ cat > "$scratch/bin/cat" <<'MOCK'
 #!/bin/bash
 case "${1:-}" in
     /proc/999/environ)
-        printf 'CLOUD_DB=%s\0WEFT_BACKUP_DIR=%s\0' "$WEFT_TEST_DB" "$HOME/weft/backups" ;;
+        printf 'CLOUD_DB=%s\0WEFT_BACKUP_DIR=%s\0%s\0' "$WEFT_TEST_DB" "$HOME/weft/backups" "${WEFT_TEST_EXTRA:-}" ;;
     /proc/999/cmdline)
         printf '%s\0' bun src/server.ts ;;
     *) exec /bin/cat "$@" ;;
@@ -200,6 +200,16 @@ export WEFT_VPS=weft-mock-manual
 # Keep actual rsync's transfer protocol, but execute the receiving command
 # locally through the test's SSH shim.
 export RSYNC_RSH=ssh
+
+for script in scripts/deploy-vps-ci.sh scripts/deploy-vps.sh; do
+    for key in WEFT_SYNC_WINDOW_RESTORE WEFT_DELETION_LEDGER_PATH; do
+        prepare
+        WEFT_TEST_EXTRA="$key=$WEFT_TEST_HOME/weft/src/data" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
+        grep -Fq "Move $key outside" "$scratch/unsafe"
+        grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+        if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+    done
+done
 
 prepare
 WEFT_TEST_ENCRYPTED=false bash scripts/deploy-vps.sh && exit 1
