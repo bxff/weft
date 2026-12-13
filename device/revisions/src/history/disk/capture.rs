@@ -407,7 +407,7 @@ impl Journal {
         }
         let (sealed, header, files) = self
             .history
-            .close_capture(branch, base, changes)
+            .encode_capture(branch, base, changes, Action::Edit)
             .map_err(io::Error::other)?;
         let id = Vault::id(&sealed);
         let end = self.ids().len();
@@ -451,7 +451,7 @@ impl Journal {
     ) -> io::Result<()> {
         let (sealed, header, files) = self
             .history
-            .encode_part(branch, base, changes)
+            .encode_capture(branch, base, changes, Action::Part)
             .map_err(io::Error::other)?;
         self.stage_packet(dir, &sealed)?;
         self.history.install(&Vault::id(&sealed), header, files);

@@ -68,44 +68,6 @@ fn setup_pending(path: &Path) -> bool {
     }
 }
 
-#[cfg(test)]
-mod incompatible_unit_tests {
-    use super::stock_writer_excluded;
-
-    #[test]
-    fn encrypted_sync_waits_for_setup_to_finish() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("setup");
-        assert!(!super::setup_pending(&path));
-        let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
-        lock.lock().unwrap();
-        assert!(super::setup_pending(&path));
-        // Another parallel test can still be between fork and exec.
-        lock.unlock().unwrap();
-        assert!(!super::setup_pending(&path));
-        std::fs::create_dir(path.with_extension("busy")).unwrap();
-        assert!(super::setup_pending(&path));
-    }
-
-    #[test]
-    fn stock_service_must_be_masked_and_idle() {
-        let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
-        assert!(stock_writer_excluded(safe));
-        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
-        for unsafe_state in [
-            safe.replace("masked", "disabled"),
-            safe.replace("inactive", "deactivating"),
-            safe.replace("MainPID=0", "MainPID=500"),
-            safe.replace("ControlPID=0", "ControlPID=500"),
-            safe.replace("ControlPID=0\n", ""),
-            format!("{safe}MainPID=500\n"),
-        ] {
-            assert!(!stock_writer_excluded(&unsafe_state));
-        }
-    }
-
-}
-
 #[tokio::main]
 async fn main() {
     // A failed worker must not leave a healthy-looking daemon.
@@ -241,7 +203,8 @@ async fn main() {
             }
         };
         match native_capture::stage(
-            Path::new(&inbox), Path::new(&local), Path::new(&incoming), &xochitl_dir, &capture, &doc, &page, absent,
+            Path::new(&inbox), (Path::new(&local), Path::new(&incoming)),
+            &xochitl_dir, &capture, &doc, &page, absent,
         ) {
             Ok(receipt) => println!("{}", serde_json::json!({
                 "status": receipt.status,
@@ -464,4 +427,41 @@ async fn main() {
     // Park so the process (and its background sync/watch tasks) stays alive if
     // the health server never bound or later exited.
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod incompatible_unit_tests {
+    use super::stock_writer_excluded;
+
+    #[test]
+    fn encrypted_sync_waits_for_setup_to_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("setup");
+        assert!(!super::setup_pending(&path));
+        let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(super::setup_pending(&path));
+        // Another parallel test can still be between fork and exec.
+        lock.unlock().unwrap();
+        assert!(!super::setup_pending(&path));
+        std::fs::create_dir(path.with_extension("busy")).unwrap();
+        assert!(super::setup_pending(&path));
+    }
+
+    #[test]
+    fn stock_service_must_be_masked_and_idle() {
+        let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
+        assert!(stock_writer_excluded(safe));
+        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
+        for unsafe_state in [
+            safe.replace("masked", "disabled"),
+            safe.replace("inactive", "deactivating"),
+            safe.replace("MainPID=0", "MainPID=500"),
+            safe.replace("ControlPID=0", "ControlPID=500"),
+            safe.replace("ControlPID=0\n", ""),
+            format!("{safe}MainPID=500\n"),
+        ] {
+            assert!(!stock_writer_excluded(&unsafe_state));
+        }
+    }
 }

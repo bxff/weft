@@ -250,18 +250,9 @@ impl Journal {
             .map(str::to_owned)
             .or_else(|| self.history.head(&self.history.live))
             .ok_or_else(|| io::Error::other(STALE))?;
-        let header = Header {
-            branch: writer.into(),
-            parent,
-            action,
-            source: String::new(),
-        };
         let fork = self
             .history
-            .seal(Packet {
-                header,
-                changes: Changes::new(),
-            })
+            .prepare(writer.into(), parent, action, String::new(), Changes::new())
             .map_err(io::Error::other)?;
         self.append(&Vault::id(&fork), &fork)
     }

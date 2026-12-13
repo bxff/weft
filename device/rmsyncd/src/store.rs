@@ -375,36 +375,16 @@ impl Store {
         let tree_path = self.tree_path();
         let tree = std::fs::read(&tree_path)?;
         let needle = format!("{doc}/{page}.rm");
-        let needle = needle.as_bytes();
-
-        let Some(idx) = find(&tree, needle) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "page path not in .tree",
-            ));
-        };
-        let end = idx + needle.len();
-        let mut hash_offset = None;
-        for skip in 1..8 {
-            let pos = end + skip;
-            if pos + 1 < tree.len() && tree[pos] == 0x00 && tree[pos + 1] == 0x20 {
-                hash_offset = Some(pos + 2);
-                break;
-            }
-        }
-        let Some(off) = hash_offset else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "hash marker not found after page path",
-            ));
-        };
-        if off + 32 > tree.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                ".tree truncated at hash",
-            ));
-        }
-        let stored = &tree[off..off + 32];
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "page path not in .tree");
+        let invalid = |msg| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let start = tree.windows(needle.len()).position(|w| w == needle.as_bytes()).ok_or_else(missing)?;
+        let end = start + needle.len();
+        // Only the next seven offsets may carry a SHA-256 length marker.
+        let marker = tree[end..].windows(2).enumerate().skip(1).take(7)
+            .find(|(_, bytes)| *bytes == [0, 32])
+            .ok_or_else(|| invalid("hash marker not found after page path"))?;
+        let off = end + marker.0 + 2;
+        let stored = tree.get(off..off + 32).ok_or_else(|| invalid(".tree truncated at hash"))?;
         if stored == new_hash.as_slice() {
             return Ok(()); // already current (a prior patch or xochitl's own save)
         }
@@ -435,12 +415,6 @@ fn installed_page_disappeared(error: std::io::Error) -> std::io::Error {
         return std::io::Error::new(std::io::ErrorKind::WouldBlock, error);
     }
     error
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
 }
 
 fn read_inventory_metadata(path: &Path) -> io::Result<serde_json::Value> {

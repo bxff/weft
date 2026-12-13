@@ -8,6 +8,8 @@ const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
 const STOCK_FREE_RESERVE: u64 = 64 << 20;
 
+// statvfs field widths vary between the ARM tablets and the host.
+#[allow(clippy::unnecessary_cast)]
 fn free_bytes(dir: &File) -> io::Result<u64> {
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // The descriptor is live and statvfs initializes stats on success.

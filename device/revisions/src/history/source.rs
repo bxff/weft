@@ -92,37 +92,24 @@ pub fn source_files(
 impl History {
     // One physical parent chain, one visible edit. Both the tablet and
     // browser finish large imports with the same small commit record.
-    pub(super) fn encode_part(
+    pub(super) fn encode_capture(
         &self,
         branch: &str,
         base: &str,
         changes: Changes,
+        action: Action,
     ) -> Result<(Vec<u8>, Header, Files), &'static str> {
-        let parent = self.parts.get(branch).map_or(base, String::as_str);
+        let part = self.parts.get(branch);
+        let source = part
+            .filter(|_| action == Action::Edit)
+            .cloned()
+            .unwrap_or_default();
         self.encode(Packet {
             header: Header {
                 branch: branch.into(),
-                parent: parent.into(),
-                action: Action::Part,
-                source: String::new(),
-            },
-            changes,
-        })
-    }
-
-    pub(super) fn close_capture(
-        &self,
-        branch: &str,
-        base: &str,
-        changes: Changes,
-    ) -> Result<(Vec<u8>, Header, Files), &'static str> {
-        let source = self.parts.get(branch);
-        self.encode(Packet {
-            header: Header {
-                branch: branch.into(),
-                parent: source.map_or(base, String::as_str).into(),
-                action: Action::Edit,
-                source: source.cloned().unwrap_or_default(),
+                parent: part.map_or(base, String::as_str).into(),
+                action,
+                source,
             },
             changes,
         })
@@ -207,7 +194,7 @@ impl History {
                 }
             }
         }
-        let (sealed, header, files) = self.encode_part(branch, ROOT, changes)?;
+        let (sealed, header, files) = self.encode_capture(branch, ROOT, changes, Action::Part)?;
         self.install(&Vault::id(&sealed), header, files);
         Ok(sealed)
     }
@@ -216,7 +203,7 @@ impl History {
         if !self.heads.is_empty() || !self.parts.contains_key(branch) {
             return Err(STALE);
         }
-        self.close_capture(branch, ROOT, Changes::new())
+        self.encode_capture(branch, ROOT, Changes::new(), Action::Edit)
             .map(|(packet, _, _)| packet)
     }
 
