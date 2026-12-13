@@ -7,26 +7,35 @@ The tablet uses the Rust SDK, `weft-revisions`. The browser and local HTTP adapt
 
 ## Connect
 
-In [Access](/settings/keys), choose **Create API key**. Save it privately as `WEFT_API_KEY` in your script’s environment. This key authorizes reads and writes across your account. Revoke it in Access if you lose it.
+In [Devices and API keys](/settings/keys), name your app, choose **Create API key**, then **Save as file**. Anyone with the key can read and edit your library. Keep it private. Revoke it in Settings to stop future requests. The app can still read copies it saved. If you change your library key, replace the API key too.
 
-On a trusted computer, install Bun and Rust. From the repository root, start the adapter with your relay’s origin and your **library** recovery key. Replace both example values.
+The HTTP adapter runs on your computer. It decrypts notes locally. Only the authorization token and encrypted changes go to the relay.
+
+From the repository root, install Bun and Rust dependencies and start the adapter. Use the address of your relay and the path to your saved key.
 
 ```sh
 export WEFT_RELAY=https://your-relay.example
-export WEFT_KEY_FILE=/path/to/library.weft-key
+export WEFT_API_KEY_FILE=/path/to/weft-api-key
+chmod 600 "$WEFT_API_KEY_FILE"
 bun install --frozen-lockfile
 sh device/revisions/build.sh
 bun device/revisions/examples/http.ts
 ```
 
-The adapter reads your key locally. It sends your API credential and encrypted changes to the relay. Keep the adapter on loopback. Local scripts with the API key can read and change your notes through it.
-
-In a second terminal with `WEFT_API_KEY` set, list documents. Set `DOC_ID` to a notebook’s `documents[].id` before running the second request.
+In another terminal, set the same two variables. The helper sends a short header to the local adapter. Keep it on `127.0.0.1`.
 
 ```sh
 DOCS=http://127.0.0.1:8990/api/documents
-curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS"
-curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS/$DOC_ID"
+weft_header() {
+    bun device/revisions/examples/http.ts --header
+}
+weft_header | curl -fsS -H @- "$DOCS"
+```
+
+Set `DOC_ID` to a notebook’s `documents[].id` and list its pages.
+
+```sh
+weft_header | curl -fsS -H @- "$DOCS/$DOC_ID"
 ```
 
 If a document needs a tablet, the list includes `availability` and reads return `423`. Send `POST /api/documents/{id}/sync` to request it. A `202` means it’s queued or syncing. Check the list again. Once `availability` disappears, use the same document ID.
@@ -51,10 +60,13 @@ Read the text and its revision. Send back both with your edits.
 ```python
 import json
 import os
+from pathlib import Path
+from hashlib import sha256
 from urllib.request import Request, urlopen
 
 url = os.environ["PAGE"] + "/text"
-headers = {"x-api-key": os.environ["WEFT_API_KEY"]}
+key = Path(os.environ["WEFT_API_KEY_FILE"]).read_bytes().rstrip(b"\r\n")
+headers = {"x-api-key": "weft_http_1_" + sha256(key).hexdigest()}
 with urlopen(Request(url, headers=headers)) as response:
     draft = json.load(response)
 

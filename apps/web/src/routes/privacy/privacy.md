@@ -23,6 +23,8 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Library access.** The relay stores your library key in encrypted form, random browser identifiers and which sign-in methods you’ve set up. If you save a passkey, Weft stores its public credential ID. Your browser uses a local key, a passkey or a code to decrypt it. The relay doesn’t receive your recovery code, link code or passkey secret.
 
+- **API keys.** The [SDK](/docs/api) reads your key on your computer. It sends the authorization token to Weft and keeps the decryption key local. Revoking a key blocks future requests. It can’t erase copies an app already downloaded.
+
 - **Tablet files.** The tablet profile contains the library key and a device token. The relay receives the token during sync. Your tablet keeps readable notebook files. If you choose [paired sync](/docs/paired-sync), reMarkable’s service gets a separate readable copy and can sync your whole account.
 
 - **Service and support information.** Running the service can involve processing your IP address and request details. If you contact me, I receive your contact details and what you choose to send. Please keep recovery keys, tablet profiles and API keys private.

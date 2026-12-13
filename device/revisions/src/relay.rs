@@ -784,6 +784,17 @@ impl crate::RecoveryKey {
 }
 
 impl Library {
+    /// Open a library with a single Settings key and a trusted origin.
+    pub async fn from_api_key(
+        relay: &str,
+        secret: &str,
+        cache: &std::path::Path,
+    ) -> io::Result<Self> {
+        let relay = origin(relay)?;
+        let access = crate::access::parse_api_key(secret, &relay).map_err(|_| invalid())?;
+        Self::recover(&relay, access.file.as_bytes(), &access.authorization, cache).await
+    }
+
     pub async fn recover(
         relay: &str,
         key_file: &[u8],

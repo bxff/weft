@@ -3,7 +3,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, write
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
-import { serve } from './examples/http'
+import { serve, serveApiKey, localProof } from './examples/http'
 import { History, Vault, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
 import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
@@ -1428,6 +1428,46 @@ async function withBridge(origin: string, script: string, keyFile: string, test:
         rmSync(cache, { recursive: true, force: true })
     }
 }
+
+test('one local API key keeps saved child pins and checks authorization on every open', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + cloud.port
+    const account = cloud.store.mintApiKey('u', 'local')
+    const token = async () => account.key
+    const library = await Library.create(url, token, new MemoryStorage())
+    try {
+        const doc = await library.createItem('notebook', 'Script')
+        const file = ' \n' + await library.verifiedKeyFile() + '\n'
+        const loaded = await Library.recover(file, url, token, new MemoryStorage())
+        const key = loaded.apiKey(account.key)
+        loaded.close()
+        const saved = await Library.fromApiKey(key, url, new MemoryStorage())
+        expect(saved.keyFile).toBe(file)
+        saved.close()
+        await expect(Library.fromApiKey(key, url.replace('127.0.0.1', 'localhost'), new MemoryStorage())).rejects.toThrow()
+        await expect(Library.fromApiKey(key.slice(0, -2), url, new MemoryStorage())).rejects.toThrow()
+        await expect(Library.recover(file, url, async () => key, new MemoryStorage())).rejects.toThrow('Use an encrypted API key')
+        await expect(Library.recover(file, url, async () => localProof(key), new MemoryStorage())).rejects.toThrow('Use an encrypted API key')
+        const local = serveApiKey(url, key)
+        const request = () => fetch(local.url + 'api/documents/' + doc, {
+            headers: { 'x-api-key': localProof(key) },
+        })
+        const bridge = () => Bun.spawn([fileURLToPath(new URL('../target/debug/examples/bridge', import.meta.url)), '--library', doc], {
+            env: { WEFT_RELAY: url, WEFT_API_KEY_FILE: '-' }, stdin: new Blob([key + '\n']), stdout: 'ignore', stderr: 'ignore',
+        }).exited
+        try {
+            expect((await request()).ok).toBe(true)
+            expect(await bridge()).toBe(0)
+            cloud.store.revokeApiKey('u', account.id)
+            expect((await request()).status).toBe(401)
+            expect(await bridge()).not.toBe(0)
+            await expect(Library.fromApiKey(key, url, new MemoryStorage())).rejects.toThrow()
+        } finally { local.stop() }
+    } finally {
+        library.close()
+        cloud.stop()
+    }
+})
 
 test('saved library key rejects a missing notebook edit or draft, even when the directory is current', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-proof-'))

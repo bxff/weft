@@ -5,7 +5,11 @@ import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
-import { init } from '../../device/revisions/client'
+import { importApiKey, init } from '../../device/revisions/client'
+import { new_catalogue } from '../../device/target/revisions/weft_revisions.js'
+import { startCloud } from '../../apps/cloud/src/server'
+import { json, record } from './history'
+import { prepare } from './library'
 import { catalogue } from './catalogue'
 
 async function reader() {
@@ -153,4 +157,47 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         source.close()
         rmSync(dir, { recursive: true, force: true })
     }
+})
+
+test('the same prepared library resumes with a replacement Settings key', async () => {
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-import-'))
+    const cache = join(dir, 'sealed'), key = join(dir, 'key')
+    const cloud = startCloud({ port: 0, testLocal: true })
+    let interrupt = true
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+        const response = await cloud.fetch(req)
+        if (interrupt && response.ok && req.url.endsWith('/commit')) {
+            interrupt = false
+            return new Response(null, { status: 502 })
+        }
+        return response
+    } })
+    const relay = 'http://127.0.0.1:' + proxy.port
+    try {
+        const page = crypto.randomUUID()
+        const [meta, content] = JSON.parse(Buffer.from(new_catalogue(json({
+            name: 'Survey', parent: '', createdTime: Date.now(), orientation: 'portrait', pages: [{ id: page }],
+        }))).toString())
+        const ink = RmDocument.empty(crypto.randomUUID()).serialize()
+        const revision = await prepare(relay, cache, key, [{ document: crypto.randomUUID(),
+            metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }])
+        const pack = await importApiKey(Bun.file(key), relay)
+        const issue = () => cloud.store.mintApiKey('owner', 'migration')
+        const publish = (api: string) => Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
+            env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
+            stdin: new Blob([pack(api), '\n']), stdout: 'ignore', stderr: 'ignore',
+        }).exited
+        const first = issue()
+        expect(await publish(first.key)).not.toBe(0)
+        expect(cloud.store.encrypted.access('owner')).toEqual({ existing: true })
+        const { library } = await Bun.file(key).json()
+        expect(cloud.store.encrypted.read('owner', library, revision)).toBeNull()
+        cloud.store.revokeApiKey('owner', first.id)
+        expect(await publish(first.key)).not.toBe(0)
+        const next = issue()
+        expect(await publish(next.key)).toBe(0)
+        expect(await publish(next.key)).toBe(0)
+        expect(cloud.store.encrypted.read('owner', library, revision)).not.toBeNull()
+    } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
 })

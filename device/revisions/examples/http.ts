@@ -1,5 +1,7 @@
 // A script uses ordinary HTTP locally. Only the SDK talks to the relay.
-import { init, Library, MemoryStorage, readRecoveryFile } from '../client'
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
+import { timingSafeEqual } from 'node:crypto'
+import { apiAccess, init, Library, MemoryStorage, readRecoveryFile } from '../client'
 
 const headers = { 'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff' }
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers })
@@ -97,7 +99,28 @@ async function handle(req: Request, url: URL, library: Library) {
     }
 }
 
+// Local scripts derive this short bearer value from their one Settings key.
+// The private component never appears in the request, even with large pin sets.
+export function localProof(secret: string) {
+    return 'weft_http_1_' + new Bun.CryptoHasher('sha256').update(secret).digest('hex')
+}
+
+export function serveApiKey(relay: string, secret: string, port = 0) {
+    const open = apiAccess(secret, relay)
+    const proof = Buffer.from(localProof(secret))
+    return listen(port, token => {
+        const bytes = Buffer.from(token)
+        return bytes.length === proof.length && timingSafeEqual(proof, bytes) ? open : undefined
+    })
+}
+
 export function serve(relay: string, keyFile: string, port = 0) {
+    return listen(port, token => /^chs_[0-9a-f]{64}$/.test(token)
+        ? (store, signal) => Library.recover(keyFile, relay, async () => token, store, signal)
+        : undefined)
+}
+
+function listen(port: number, authenticate: (token: string) => ReturnType<typeof apiAccess> | undefined) {
     // Keep the directory and at most the last book's encrypted packets
     // between calls. Even a cache hit needs a fresh authenticated pull.
     let cache = { id: '', token: '', store: new MemoryStorage() }
@@ -109,11 +132,12 @@ export function serve(relay: string, keyFile: string, port = 0) {
                 req.headers.has('origin') || req.headers.has('sec-fetch-site')) return json({ error: 'Local scripts only' }, 403)
             if (url.pathname.includes('//') || !/^\/api\/documents(?:\/|$)/.test(url.pathname)) return missing()
             const token = req.headers.get('x-api-key')
-            if (!token || !/^chs_[0-9a-f]{64}$/.test(token)) return json({ error: 'Use an encrypted API key' }, 401)
+            const open = token && authenticate(token)
+            if (!token || !open) return json({ error: 'Use an encrypted API key' }, 401)
             const id = url.pathname.split('/')[3] ?? ''
             if (token !== cache.token || id === 'new' || id && id !== cache.id) cache = { id, token, store: new MemoryStorage() }
             try {
-                const library = await Library.recover(keyFile, relay, async () => token, cache.store, req.signal)
+                const library = await open(cache.store, req.signal)
                 try { return await handle(req, url, library) }
                 finally { library.close() }
             } catch (error) {
@@ -130,10 +154,42 @@ export function serve(relay: string, keyFile: string, port = 0) {
     })
 }
 
+function readSecret(path: string) {
+    const stdin = path === '-'
+    let fd = 0
+    try {
+        fd = stdin ? 0 : openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+        const meta = fstatSync(fd)
+        if (meta.isFile() ? meta.mode & 0o077 : !stdin || process.stdin.isTTY)
+            throw Error()
+        let value = ''
+        const bytes = Buffer.alloc(8192)
+        for (;;) {
+            const n = readSync(fd, bytes)
+            if (!n) return value.replace(/\r?\n$/, '')
+            value += bytes.toString('latin1', 0, n)
+            if (value.length > (8 << 20) + 2) throw Error('Invalid API key')
+        }
+    } catch {
+        throw Error('Use a private API key file or pipe')
+    } finally { if (!stdin && fd) closeSync(fd) }
+}
+
 if (import.meta.main) {
-    const { WEFT_RELAY: relay, WEFT_KEY_FILE: path } = process.env
-    if (!relay || !path) throw Error('Set WEFT_RELAY and WEFT_KEY_FILE')
-    const file = await readRecoveryFile(Bun.file(path))
+    const { WEFT_RELAY: relay, WEFT_KEY_FILE: path, WEFT_API_KEY: key, WEFT_API_KEY_FILE: file } = process.env
+    if (!relay || [path, key, file].filter(v => v !== undefined).length !== 1)
+        throw Error('Set WEFT_RELAY and one of WEFT_API_KEY, WEFT_API_KEY_FILE or WEFT_KEY_FILE')
     await init({ module_or_path: await Bun.file(import.meta.dir + '/../../target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
-    console.log('Listening on ' + serve(relay, file, Number(process.env.WEFT_HTTP_PORT ?? 8990)).url)
+    const secret = path === undefined ? key ?? readSecret(file!) : undefined
+    if (process.argv[2] === '--header') {
+        if (!secret || process.stdout.isTTY) throw Error('Pipe the API key header to your local HTTP client')
+        apiAccess(secret, relay)
+        console.log('x-api-key: ' + localProof(secret))
+    } else {
+        const port = Number(process.env.WEFT_HTTP_PORT ?? 8990)
+        const server = path !== undefined
+            ? serve(relay, await readRecoveryFile(Bun.file(path)), port)
+            : serveApiKey(relay, secret!, port)
+        console.log('Listening on ' + server.url)
+    }
 }

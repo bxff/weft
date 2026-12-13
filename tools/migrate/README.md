@@ -28,7 +28,7 @@ Set `WEFT_SNAPSHOT` to the database file, `WEFT_ACCOUNT` to the owner’s accoun
 If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. Resolve any sync exclusions before converting.
 
 ```sh
-unset WEFT_API_KEY
+unset WEFT_API_KEY WEFT_API_KEY_FILE
 bun --no-env-file --no-install tools/migrate/index.ts --prepare
 ```
 
@@ -42,13 +42,16 @@ To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bu
 
 ## Publish
 
-Sign in to the new relay as the destination owner. Create an API key in **Access** and set `WEFT_API_KEY` privately in your shell.
+Sign in as the destination owner before creating a library. In **Access → Import an existing library**, choose the library key file you just saved. Name the import, choose **Create API key**, then **Save as file**. Keep both files private. The bridge needs only the API key to publish.
 
 ```sh
+unset WEFT_KEY_FILE
+export WEFT_API_KEY_FILE=/path/to/weft-api-key
+chmod 600 "$WEFT_API_KEY_FILE"
 device/target/release/examples/bridge --publish-initial
 ```
 
-The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Select the new library key file and save a passkey or recovery code. Check a few pages and their history on a second client.
+The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and save a passkey or recovery code. Revoke the import key in **Access**. Check a few pages and their history on a second client.
 
 ## Switch an existing tablet
 

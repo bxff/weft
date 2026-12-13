@@ -818,6 +818,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         return json({ token: store.mintDeviceToken(user, label ?? "tablet") }, 200, privateHeaders);
       }
+      const before = (input.value as { before?: unknown } | null)?.before;
+      if (before !== undefined) {
+        if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, privateHeaders);
+        if (before !== (store.encrypted.access(user).tag ?? null))
+          return json({ error: "Library access changed" }, 409, privateHeaders);
+      }
       return json(store.mintApiKey(user, label ?? "api key"), 200, privateHeaders);
     }
     if (path === "/api/keys") {

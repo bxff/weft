@@ -123,56 +123,23 @@ You get the last complete save on each live branch at export time. The key can v
 
 ## Connect another app
 
-In **Access**, enter a name and choose **Create API key**. Copy it now. The key lets the app read and write encrypted revisions across your account. It also needs a local recovery key for the library or an individual notebook.
+In **Settings → Devices and API keys**, name your integration, choose **Create API key**, then **Save as file**. The key lets your app read and edit the library. The SDK uses the decryption key locally and sends only the authorization token to the relay.
 
-Set `WEFT_RELAY` to the relay origin you trust, `WEFT_API_KEY` to the new key and `WEFT_KEY_FILE` to the recovery file path. Only the API key goes to the relay.
+```sh
+export WEFT_RELAY=https://your-relay.example
+export WEFT_API_KEY_FILE=/path/to/weft-api-key
+chmod 600 "$WEFT_API_KEY_FILE"
+```
+
+The bridge and HTTP adapter also accept the key from a secret manager through `WEFT_API_KEY`, or from a pipe with `WEFT_API_KEY_FILE=-`. Use one source. After a library key change, revoke the old API key and create another.
 
 ### Local HTTP
 
-Run the adapter on the computer that holds your **library** key. Update any tablets on this preview first. Older companions can’t read script receipts.
-
-Set `WEFT_RELAY` and `WEFT_KEY_FILE` and start the adapter from the repository root.
-
-```sh
-sh device/revisions/build.sh
-bun device/revisions/examples/http.ts
-```
-
-In a second terminal, set `WEFT_API_KEY` and run the first request. Export `DOC_ID` from a notebook’s `documents[].id` before running the second. Your script sends its API key to `127.0.0.1`. The adapter reads and edits the page locally. Only the encrypted changes and your authorization go to the relay.
-
-```sh
-DOCS=http://127.0.0.1:8990/api/documents
-curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS"
-curl -fsS -H "x-api-key: $WEFT_API_KEY" "$DOCS/$DOC_ID"
-```
-
-Export `PAGE_ID` from the notebook’s `doc.pages[].id`. This example appends a line to the typed text.
-
-```python
-import json
-import os
-import urllib.request
-
-page = f"http://127.0.0.1:8990/api/documents/{os.environ['DOC_ID']}/pages/{os.environ['PAGE_ID']}"
-headers = {"x-api-key": os.environ["WEFT_API_KEY"], "Content-Type": "application/json"}
-with urllib.request.urlopen(urllib.request.Request(page + "/text", headers=headers)) as response:
-    draft = json.load(response)
-draft["text"] += "\nCheck the south plot."
-request = urllib.request.Request(page + "/text", json.dumps(draft).encode(), headers, method="PUT")
-with urllib.request.urlopen(request) as response:
-    print(json.load(response)["text"])
-```
-
-Keep the revision you read. If the reply goes missing, retry the same text and revision. Other writers’ additions may appear in the result. On `409`, keep your draft and read the page again.
-
-- To create a notebook, POST `{"kind":"notebook","name":"Field notes"}` to `/api/documents/new`. Use `folder` to create a folder. Supply a stable UUID as `id` if you plan to retry.
-- To move or rename an item, PATCH `/api/documents/{id}` with the `listingRevision` you read and any of `name`, `parent` or `pinned`. Use a folder ID for `parent`, or `""` for **My files**. A move can follow a rename. If someone changed the same field, read the item again on `409`.
-- Under a page, read `/rm`, `/overlay`, `/assets` or `/assets/{filename}`. The source PDF is at `/api/documents/{id}/file`. A page with no native ink file returns `204` for `/rm`.
-- Get `/history` and append `?revision={id}` to a read to see an earlier save. To restore it, POST the current `revision` and the earlier ID as `source` to `/revert`. An unchanged page keeps its revision. A retry returns the original result. Read `/history` again for the latest version.
+The [HTTP guide](../../apps/web/src/lib/docs/content/api.md) shows how to list notebooks, edit text and restore a page with curl or Python. Run the adapter on the same computer as your script.
 
 ### Rust
 
-On macOS or Linux, use the bridge with your library key. The first command after setup lists notebook and folder names. Set `DOC_ID` to a notebook’s `document` value for the second command.
+On macOS or Linux, use the bridge with your API key. The first command after setup lists notebook and folder names. Set `DOC_ID` to a notebook’s `document` value for the second command.
 
 ```sh
 export WEFT_CACHE="$(mktemp -d)"
@@ -180,11 +147,11 @@ cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -
 cargo run --manifest-path device/Cargo.toml -p weft-revisions --example bridge -- --library "$DOC_ID"
 ```
 
-The second command prints one JSON line per live revision with the files that changed, including removals. With a single-notebook key, omit `--library "$DOC_ID"`.
+The second command prints one JSON line per live revision with the files that changed, including removals.
 
 Keep that directory for the next run. Append `"$LAST_REVISION"` to the second command to resume. Record the revision only after the other app accepts all its changes. Use the revision ID to recognize a replay.
 
-For a one-time import, use `Journal::capture` to write each save to a new local notebook. Keep the original journal and put its final revision ID in the notebook key file. Set `WEFT_CACHE` to the journal directory and run the bridge with `--publish-initial`. It checks the uploaded history against a fresh download. After an interruption, rerun it with the same directory and key. Only add the notebook to your library after the command prints the expected revision.
+To bring an older library to a new relay, follow the [offline import guide](../../tools/migrate/README.md).
 
 To follow a save across devices, pass `--trace` instead of a cursor. With a library key, use `-- --library "$DOC_ID" --trace`. The bridge syncs first, so it shows confirmed saves. To see edits waiting to upload, iterate over `book.trace()` in the local JavaScript session or call `journal.history().trace(index)` in Rust, starting at zero. The output leaves out filenames and page contents.
 
@@ -192,7 +159,7 @@ Match packets by ID across devices. The ID is the SHA-256 hash of the encrypted 
 
 For example, you draw a circle offline in save B while the tablet saves an underline in C. A `Merge` with parent C and source B keeps both. If you restore C, the new `Restore` points back to that merge as its parent and to C as its source. You can still reopen the page with both marks.
 
-To build your own integration, [start with the bridge](examples/bridge.rs). Add the SDK to your project with Cargo.
+To build your own integration, open the library with `Library::from_api_key(relay, secret, cache).await?` as in [the bridge](examples/bridge.rs). Add the SDK to your project with Cargo.
 
 ```sh
 cargo add weft-revisions --path /path/to/weft/device/revisions
@@ -215,7 +182,7 @@ Keep the encrypted packet until you have the receipt. If the reply goes missing,
 
 ### Bun
 
-For a whole library, call `Library.create(relay, token, store)` once and save `library.keyFile` securely. Use `library.add([notebookKeyFile])` to register a synced notebook. For a notebook in a folder, include any missing folders in the same array as `{ document, metadata }`, with the folder UUID and the contents of its `.metadata` file. Reopen with `Library.recover(file, relay, token, store)`. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
+Open a library with `Library.fromApiKey(secret, relay, store)` after initializing WebAssembly. Call `await library.refresh()` to check for new entries. Use `library.list()` to see the directory and `library.open(document)` to get the latest notebook. Close both when done.
 
 While online, call `await library.verifiedKeyFile()` to save a new recovery file before exporting your data. Weft reads each notebook in turn and records its confirmed branch heads, including unmerged drafts. Resolve pending edits first. If a restored server or account export is missing a recorded save, opening that notebook fails. Later edits can still be missing, so keep the file that goes with each backup.
 
@@ -241,18 +208,15 @@ Folder edits stay in `folder-<document UUID>` under the same history directory. 
 
 To read a local copy with the Rust SDK, call `Vault::local_copy` on the directory vault with the profile’s `replica` and the document UUID. Open the subdirectory named by the returned branch with `Journal::open` and the returned vault. Each revision’s `files` entry lists the files present at that save. For an earlier key, use the recovery key from that time.
 
-Save this script in the repository root. Use a library key and export `DOC_ID` and `PAGE_ID` as in the HTTP example.
+Save this script in the repository root. Set `DOC_ID` and `PAGE_ID` to the notebook and page UUIDs.
 
 ```ts
 import { init, Library, MemoryStorage } from './device/revisions/client'
 
 const wasm = Bun.file('device/target/revisions/weft_revisions_bg.wasm')
 await init({ module_or_path: await wasm.arrayBuffer() })
-const library = await Library.recover(
-    await Bun.file(process.env.WEFT_KEY_FILE!).text(),
-    process.env.WEFT_RELAY!,
-    async () => process.env.WEFT_API_KEY!, new MemoryStorage(),
-)
+const secret = (await Bun.file(process.env.WEFT_API_KEY_FILE!).text()).trimEnd()
+const library = await Library.fromApiKey(secret, process.env.WEFT_RELAY!, new MemoryStorage())
 try {
     const { book, tip } = await library.open(process.env.DOC_ID!)
     try {

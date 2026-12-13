@@ -6,7 +6,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -314,7 +314,39 @@ async function keyLock<T>(store: KeyValueStorage, exclusive: boolean, work: () =
     try { return await work() } finally { changing.delete(store) }
 }
 
+// An offline import has a pinned directory but no account enrollment yet.
+export async function importApiKey(file: Blob, relay: string) {
+    await init()
+    const text = await readRecoveryFile(file)
+    readKey(text, relay)
+    if (JSON.parse(text).version !== 2) throw Error('Choose the library key from the offline import.')
+    return (token: string) => create_api_key(new TextEncoder().encode(text), relay, token)
+}
+
+// The portable key stays local. The SDK retains only the split values
+// needed for recovery and account authorization.
+export function apiAccess(secret: string, relay: string) {
+    let access
+    try {
+        if (typeof secret !== 'string' || secret.length > recoveryLimit * 2) throw Error()
+        relay = origin(relay)
+        access = parse_api_key(secret, relay)
+    } catch { throw Error('Invalid API key or relay') }
+    const { authorization, file } = access
+    access.free()
+    return (store: KeyValueStorage, signal?: AbortSignal) =>
+        Library.recover(file, relay, async () => authorization, store, signal)
+}
+
 export class Library {
+    static async fromApiKey(secret: string, relay: string, store: KeyValueStorage, signal?: AbortSignal) {
+        return apiAccess(secret, relay)(store, signal)
+    }
+
+    apiKey(authorization: string) {
+        return create_api_key(new TextEncoder().encode(this.keyFile), this.#current.key.relay, authorization)
+    }
+
     #children = new AbortController()
     #imports = new WeakMap<Blob, { identity: string; prepared: NewBook }>()
     #session: OpenLibrary | undefined
@@ -1475,7 +1507,7 @@ export class Notebook {
         signal = signal && this.signal ? AbortSignal.any([signal, this.signal]) : signal ?? this.signal
         const token = await credential(this.token, signal)
         if (!token || this.closed) throw Error('Notebook is locked')
-        if (/^ch[kde]_/.test(token.trim())) throw Error('Use an encrypted API key')
+        if (/^ch[kde]_|weft_(?:local|http)_/i.test(token.trim())) throw Error('Use an encrypted API key')
         const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
         const send = () => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,

@@ -63,7 +63,7 @@ async function main() {
     const [command, extra] = Bun.argv.slice(2)
     if (extra !== undefined || command !== '--prepare' && command !== '--extract-originals')
         throw new Invalid('Choose --prepare or --extract-originals')
-    if (process.env.WEFT_API_KEY) throw new Invalid('Unset WEFT_API_KEY for offline conversion')
+    if (process.env.WEFT_API_KEY || process.env.WEFT_API_KEY_FILE) throw new Invalid('Unset WEFT_API_KEY and WEFT_API_KEY_FILE for offline conversion')
     const root = resolve(env('WEFT_LEGACY_ROOT'), 'apps/cloud/src')
     const load = (name: string) => import(pathToFileURL(join(root, name + '.ts')).href)
     const { readCapsule, writeCapsule } = await load('retention-capsule')

@@ -79,11 +79,11 @@ function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => b
         return value
     }
 
-    async function request<T>(path: string, method = 'GET', label?: string): Promise<T> {
+    async function request<T>(path: string, method = 'GET', label?: string, before?: string | null): Promise<T> {
         const response = await fetch(scope.relay + '/api/' + path, {
             method, signal: lifetime.signal, credentials: 'omit', redirect: 'error',
             headers: { authorization: 'Bearer ' + await token(), 'content-type': 'application/json' },
-            ...(label !== undefined && { body: JSON.stringify({ label }) }),
+            ...(label !== undefined && { body: JSON.stringify({ label, before }) }),
         })
         if (!response.ok) throw Error(`Access request failed (${response.status})`)
         const result: T = method === 'DELETE' ? undefined as T : await response.json()
@@ -95,7 +95,7 @@ function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => b
         scope, localOnly: localOnly(), token, current, signedIn, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
         keys: () => request<{ keys: AccessEntry[] }>('keys'),
-        create: (label: string) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label),
+        create: (label: string, before: string | null) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label, before),
         pair: async () => (await request<{ token: string }>('pair/encrypted', 'POST', 'Encrypted notebook')).token,
         revoke: (kind: 'device' | 'key', id: string) => request<void>(kind + 's/' + encodeURIComponent(id), 'DELETE'),
     }

@@ -357,6 +357,7 @@ mod tests {
     }
 }
 
+pub mod access;
 pub mod catalogue;
 pub mod directory;
 mod history;

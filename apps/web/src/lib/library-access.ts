@@ -169,6 +169,31 @@ export class LibraryAccess {
         return (await this.read()).file
     }
 
+    async createApiKey(label: string, initial?: File) {
+        const { scope, token, signal } = this.session
+        const { openBrowser, importApiKey } = await import('../../../../device/revisions/client')
+        const file = await this.saved()
+        const library = file && await openBrowser(file, scope.relay, token, signal, scope.key)
+        if (library && 'book' in library) {
+            library.book.close()
+            throw Error('Expected a library.')
+        }
+        try {
+            const combine = library ? (auth: string) => library.apiKey(auth)
+                : !this.enrolled && initial && await importApiKey(initial, scope.relay)
+            if (!combine) throw Error('Open your library on this browser first.')
+            const issued = await this.session.create(label, this.record.tag ?? null).catch(() => {
+                throw Error('No key received. Revoke any new key in the list and reload to try again.')
+            })
+            try {
+                return { id: issued.id, key: combine(issued.key) }
+            } catch (error) {
+                await this.session.revoke('key', issued.id).catch(() => {})
+                throw error
+            }
+        } finally { if (library) library.close() }
+    }
+
     private async replace(file: string, box: string, slots: Slots, commit = false) {
         const { library: root, revision: anchor } = JSON.parse(file)
         const envelope = JSON.stringify([box, slots])
