@@ -402,6 +402,9 @@ pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option
         Some(author)
     };
     let peer = writer(current, &head)?.map(|slot| head[&slot]);
+    // A UUIDv8 may identify a cloned pen. Let the scene merge compare its
+    // full identity before appending anything to that author's strokes.
+    require(peer.is_none_or(|name| name[7] >> 4 != 8))?;
     let Some(slot) = writer(incoming, &local)? else {
         return Some(result);
     };
@@ -656,7 +659,9 @@ impl Observation {
 mod native;
 #[cfg(unix)]
 pub(crate) use native::erased_new;
-pub(crate) use native::{live_lines, merge as reconcile, Origin};
+pub(crate) use native::{
+    live_lines, merge as reconcile, merge_recording, unused_aliases, Origin, Portable,
+};
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.

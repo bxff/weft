@@ -196,6 +196,43 @@ fn only_an_erase_of_new_ink_identifies_the_installed_page() {
 }
 
 #[test]
+fn a_cloned_pen_needs_a_known_writer_and_unclaimed_clock() {
+    let base = page(0).data;
+    let mark = |color, deleted| {
+        let mut p = page(0);
+        stroke(&mut p, (1, 14), END, color, deleted);
+        p.data
+    };
+    let a = mark(0, false);
+    let b = mark(1, false);
+    let plain = Origin::Replica {
+        scope: [7; 32],
+        raw: false,
+        bare: true,
+        previous: None,
+    };
+    for origin in [
+        Origin::Writer,
+        Origin::Mirror,
+        Origin::Replica {
+            scope: [7; 32],
+            raw: false,
+            bare: false,
+            previous: None,
+        },
+    ] {
+        assert!(super::merge(&base, &a, &b, origin, &[]).is_none());
+    }
+    let erase = mark(0, true);
+    assert!(super::merge(&base, &erase, &b, plain, &[]).is_none());
+    assert!(super::merge(&base, &a, &erase, plain, &[]).is_none());
+    assert_eq!(super::merge(&base, &a, &a, plain, &[]).unwrap(), a);
+    let both = super::merge(&base, &a, &b, plain, &[]).unwrap();
+    assert_eq!(live_lines(&both).unwrap().len(), 2);
+    assert_eq!(super::merge(&base, &a, &b, plain, &[]).unwrap(), both);
+}
+
+#[test]
 fn an_unmatched_erase_cannot_hide_a_new_or_restored_line() {
     let base = page(0).data;
     let mut erased = page(0);

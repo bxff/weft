@@ -1,5 +1,6 @@
 //! Align the three author tables before comparing operations. A record keeps
 //! its clock and origins even if the file-local author byte has changed.
+mod clones;
 pub(super) mod images;
 mod scene;
 mod text;
@@ -346,7 +347,21 @@ pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<(
     require(seen && after.is_empty())
 }
 
-type Portable = (Uuid, u64);
+pub(crate) type Portable = (Uuid, u64);
+// A native Undo may remove an entire author slot. Include tombstones
+// and erased ranges when checking whether an alias was used before.
+pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
+    let table = authors(ink)?;
+    let page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    let spans = ranges(&page.items)?;
+    let slots: BTreeMap<_, _> = table.iter().map(|(&s, &a)| (uuid(a), s)).collect();
+    require(aliases.iter().all(|(name, time)| {
+        slots
+            .get(name)
+            .is_none_or(|slot| covering(&spans, (*slot, *time)).is_none())
+    }))
+}
+
 type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 
 /// Compare native ownership by pen data and parent identity, independent of
@@ -802,8 +817,14 @@ impl<'a> Page<'a> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Origin {
+pub(crate) enum Origin<'a> {
     Writer,
+    Replica {
+        scope: [u8; 32],
+        raw: bool,
+        bare: bool,
+        previous: Option<&'a [u8]>,
+    },
     Mirror,
     Recheck,
 }
@@ -814,6 +835,17 @@ pub(crate) fn merge(
     live: &[u8],
     origin: Origin,
     verified: &[String],
+) -> Option<Vec<u8>> {
+    merge_recording(base, incoming, live, origin, verified, &mut Vec::new())
+}
+
+pub(crate) fn merge_recording(
+    base: &[u8],
+    incoming: &[u8],
+    live: &[u8],
+    origin: Origin,
+    verified: &[String],
+    aliases: &mut Vec<Portable>,
 ) -> Option<Vec<u8>> {
     let previous = authors(base)?;
     let size = (live.len() + incoming.len().saturating_sub(base.len()) + 128).min(MAX_BYTES);
@@ -833,9 +865,10 @@ pub(crate) fn merge(
             table.insert(free, name);
         }
     }
-    let base = Page::read(base, &Slots::new(&previous, &table)?)?;
-    let local = Page::read(incoming, &Slots::new(&local, &table)?)?;
+    let mut base = Page::read(base, &Slots::new(&previous, &table)?)?;
+    let mut local = Page::read(incoming, &Slots::new(&local, &table)?)?;
     let live = Page::read(live, &Slots::new(&head, &table)?)?;
+    clones::align(&mut base, &mut local, &live, &mut table, origin, aliases)?;
     let result = scene::merge(base, local, live, &table, origin, verified)?;
     result.write(&head, &table, size)
 }

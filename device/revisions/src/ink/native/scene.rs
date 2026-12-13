@@ -11,7 +11,7 @@ pub(super) fn merge<'a>(
     origin: Origin,
     verified: &[String],
 ) -> Option<Page<'a>> {
-    let observed = origin != Origin::Writer;
+    let observed = matches!(origin, Origin::Mirror | Origin::Recheck);
     if !observed
         && [&base, &local, &live]
             .iter()

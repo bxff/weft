@@ -14,6 +14,8 @@ pub struct PageMerge {
     assets: Vec<String>,
     check: Vec<(String, Fingerprint)>,
     baseline: Option<Vec<u8>>,
+    retry: Option<([u8; 32], bool)>,
+    aliases: Vec<ink::Portable>,
     result: Option<Vec<u8>>,
     observation: Option<ink::Observation>,
 }
@@ -182,14 +184,70 @@ impl History {
         } else {
             ink::merge_ink(&prior, &draft, &live, self.shared_page(&base, &key))
         };
-        let result = if observation.is_some() {
-            None
+        let mut retry = None;
+        let mut aliases = Vec::new();
+        let result = if observation.is_some() || quick.is_some() {
+            quick
         } else {
-            Some(
-                quick
-                    .or_else(|| ink::merge_scene(&prior, &draft, &live, observed, &assets))
-                    .ok_or(OVERLAP)?,
-            )
+            let branch = &self.entries[source].header.branch;
+            let origin = if observed {
+                ink::Origin::Mirror
+            } else if self.heads[branch].kind == Action::Replica {
+                let anchor = self.origin(source)?.0;
+                let scope = Sha256::new()
+                    .chain_update(b"clone")
+                    .chain_update(&self.live)
+                    .chain_update(group)
+                    .finalize()
+                    .into();
+                ink::Origin::Replica {
+                    scope,
+                    raw: anchor != base,
+                    bare: overlays == [None; 3],
+                    previous: None,
+                }
+            } else {
+                ink::Origin::Writer
+            };
+            let merged = ink::merge_recording(&prior, &draft, &live, origin, &assets, &mut aliases);
+            let witness = if merged.is_none() {
+                // A tablet can save a conflicting stroke and erase it offline.
+                // Only one intervening version can prove that erase unambiguously.
+                let ink::Origin::Replica {
+                    scope,
+                    raw,
+                    bare: true,
+                    ..
+                } = origin
+                else {
+                    return Err(OVERLAP);
+                };
+                let mut saves = self.file_saves_since(source, &base, &key).skip(1);
+                let id = saves.next().ok_or(OVERLAP)?;
+                if saves.next().is_some() || self.version(id, &overlay).is_some() {
+                    return Err(OVERLAP);
+                }
+                aliases.clear();
+                retry = Some((scope, raw));
+                Some((id.to_owned(), self.version(id, &key).ok_or(OVERLAP)?))
+            } else {
+                None
+            };
+            if !aliases.is_empty() || retry.is_some() {
+                // A native Undo can drop both a pen and its author table.
+                // Check only versions followed by a replacement since this fork.
+                let mut replaced = false;
+                let start = self.origin(source)?.1;
+                for id in self.file_saves_since(parent, start, &key) {
+                    let file = &self.entries[id].files[&key];
+                    if replaced {
+                        check.push((id.to_owned(), file.value.ok_or(OVERLAP)?));
+                    }
+                    replaced = !file.appended;
+                }
+            }
+            check.extend(witness);
+            merged
         };
         Ok(PageMerge {
             key,
@@ -199,7 +257,10 @@ impl History {
             draft,
             assets,
             check,
-            baseline: (overlays[0].is_some() && overlays[0] != overlays[1]).then_some(prior),
+            retry,
+            aliases,
+            baseline: (retry.is_some() || overlays[0].is_some() && overlays[0] != overlays[1])
+                .then_some(prior),
             result,
             observation,
         })
@@ -215,6 +276,36 @@ impl PageMerge {
     pub fn check(&mut self, previous: &[u8]) -> Result<(), &'static str> {
         if hash(Some(previous)) != self.check.last().map(|(_, print)| *print) {
             return Err(STALE);
+        }
+        if let Some((scope, raw)) = self.retry {
+            let origin = ink::Origin::Replica {
+                scope,
+                raw,
+                bare: true,
+                previous: Some(previous),
+            };
+            self.result = Some(
+                ink::merge_recording(
+                    self.baseline.as_deref().ok_or(STALE)?,
+                    &self.draft,
+                    &self.live,
+                    origin,
+                    &self.assets,
+                    &mut self.aliases,
+                )
+                .ok_or(OVERLAP)?,
+            );
+            self.retry = None;
+            self.check.pop();
+            if self.aliases.is_empty() {
+                self.check.clear();
+            }
+            return Ok(());
+        }
+        if !self.aliases.is_empty() {
+            ink::unused_aliases(previous, &self.aliases).ok_or(OVERLAP)?;
+            self.check.pop();
+            return Ok(());
         }
         let agrees = match &mut self.observation {
             Some(page) => page.check(previous),

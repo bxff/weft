@@ -1024,6 +1024,114 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
     expect(merge_ink(base, deleted.serialize(), ink, false)).toBeUndefined()
 })
 
+test('a cloned tablet keeps its own stroke identity until adoption, including across restart', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    try {
+        for (const schedule of ['undo', 'move', 'offline', 'ambiguous', 'clone', 'dropped', 'erased']) {
+            const reverse = schedule === 'undo', offline = schedule === 'offline' || schedule === 'ambiguous'
+            const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const open = () => Notebook.open(profile, async () => key, new MemoryStorage())
+            let book = await open()
+            const file = crypto.randomUUID() + '/ink', author = crypto.randomUUID()
+            const save = async (writer: string, parent: string, doc: RmDocument, kind = Action.Edit, defer = false) => {
+                const changes = new Changes()
+                changes.put(file, parent === 'new' ? undefined : await book.read(parent, file), doc.serialize())
+                const id = await book.stage(writer, parent, changes, kind)
+                await book.publish(id)
+                if (!defer) expect(await book.sync(main)).toEqual([])
+                return id
+            }
+            const lines = async () => RmDocument.parse((await book.read(book.head(main)!, file))!).blocks
+                .filter(b => b.type === 'sceneLineItem').filter(b => b.line)
+            try {
+                const first = RmDocument.empty(author)
+                draw(first, 0, author)
+                const second = RmDocument.parse(first.serialize())
+                const root = await save(main, 'new', first)
+                const peer = '03'.repeat(16), a = reverse ? peer : draft, b = reverse ? draft : peer
+                const original = draw(first, 10, author), clone = draw(second, 20, author)
+                expect(clone.itemId).toEqual(original.itemId)
+                const left = await save(a, root, first, Action.Replica)
+                const right = await save(b, root, second, Action.Replica, offline)
+                if (offline) {
+                    second.tombstone(clone.itemId)
+                    if (schedule === 'ambiguous') second.findLineItem(clone.itemId)!.leftId = crdtId(0, 0)
+                    draw(second, 30, author)
+                    const last = await save(b, right, second, Action.Edit, true)
+                    book.close()
+                    book = await open()
+                    const valid = schedule === 'offline'
+                    expect(await book.sync(main)).toEqual(valid ? [] : [last])
+                    expect((await lines()).map(b => b.line!.points[0]!.x)).toEqual(valid ? [0, 10, 30] : [0, 10])
+                    expect(await book.read(last, file)).toEqual(second.serialize())
+                    if (valid) {
+                        await save(main, book.head(main)!, first)
+                        const stale = RmDocument.parse((await book.read(right, file))!)
+                        const copy = await save('04'.repeat(16), root, stale, Action.Replica, true)
+                        expect(await book.sync(main)).toEqual([copy])
+                    }
+                    continue
+                }
+                const merged = book.head(main)
+                book.close()
+                book = await open()
+                expect(await book.sync(main)).toEqual([])
+                expect(book.head(main)).toBe(merged)
+                expect(await book.read(right, file)).toEqual(second.serialize())
+                const both = await lines()
+                expect(both.map(b => b.line!.points[0]!.x)).toEqual([0, 10, 20])
+                const alias = both[2]!.itemId
+                expect(alias.part1).not.toBe(original.itemId.part1)
+                expect(alias.part2).toBe(original.itemId.part2)
+                if (schedule === 'erased') {
+                    // Another save removed the aliased pen and its author table.
+                    await save(main, merged!, first)
+                    const late = await save('04'.repeat(16), root, second, Action.Replica, true)
+                    expect(await book.sync(main)).toEqual([late])
+                    expect((await lines()).map(b => b.itemId)).toEqual(both.slice(0, 2).map(b => b.itemId))
+                    continue
+                }
+                if (schedule === 'dropped') {
+                    // Native Undo can omit the record, leaving only the aliased pen.
+                    const live = RmDocument.parse((await book.read(merged!, file))!)
+                    live.blocks.splice(live.blocks.indexOf(live.findLineItem(original.itemId)!), 1)
+                    await save(main, merged!, live)
+                    await save('04'.repeat(16), root, second, Action.Replica)
+                    expect((await lines()).map(b => b.itemId)).toEqual([both[0]!.itemId, alias])
+                    second.blocks.pop()
+                    await save(b, right, second)
+                    expect((await lines()).map(b => b.itemId)).toEqual([both[0]!.itemId])
+                    continue
+                }
+                if (schedule === 'clone') {
+                    const copy = RmDocument.parse(second.serialize()), writer = '04'.repeat(16)
+                    const other = await save(writer, root, copy, Action.Replica)
+                    expect((await lines()).map(b => b.itemId)).toEqual(both.map(b => b.itemId))
+                    copy.tombstone(clone.itemId)
+                    await save(writer, other, copy)
+                    draw(second, 30, author)
+                    await save(b, right, second)
+                    expect((await lines()).map(b => b.line!.points[0]!.x)).toEqual([0, 10, 30])
+                    continue
+                }
+                first.blocks.pop()
+                second.tombstone(clone.itemId)
+                draw(second, 30, author).line!.moveId = clone.itemId
+                const undo = () => save(a, left, first)
+                const move = () => save(b, right, second)
+                await (reverse ? undo : move)()
+                expect((await lines()).map(b => b.line!.points[0]!.x)).toEqual(reverse ? [0, 20] : [0, 10, 30])
+                await (reverse ? move : undo)()
+                const after = await lines()
+                expect(after.map(b => b.line!.points[0]!.x)).toEqual([0, 30])
+                expect(after[1]!.leftId).toEqual(alias)
+                expect(after[1]!.line!.moveId).toEqual(alias)
+            } finally { book.close() }
+        }
+    } finally { cloud.stop() }
+})
+
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
