@@ -457,6 +457,8 @@ pub struct History {
     parts: BTreeMap<String, String>,
     // Last confirmed physical packet per branch. Local edits can be ahead.
     confirmed: BTreeMap<String, usize>,
+    // Page groups restored by a save, including restores published via a merge.
+    restored: BTreeMap<String, BTreeSet<String>>,
     live: String,
 }
 
@@ -614,6 +616,26 @@ impl History {
                     tip: id.into(),
                 });
         }
+        let restored = match header.action {
+            Action::Restore => files.keys().map(|k| page(k).to_owned()).collect(),
+            Action::Merge if !self.restored.is_empty() => {
+                // Only the new suffix counts. A later edit from the same
+                // writer must not turn a historical restore into a new one.
+                let start = self
+                    .base_at(&header.source, &header.parent)
+                    .expect("validated merge");
+                self.path(&header.source)
+                    .take_while(|(save, _)| *save != start)
+                    .filter_map(|(save, _)| self.restored.get(save))
+                    .flatten()
+                    .cloned()
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        if !restored.is_empty() {
+            self.restored.insert(id.into(), restored);
+        }
         let entry = Entry {
             parent,
             header,
@@ -745,9 +767,8 @@ impl History {
         let mut files = Files::new();
         let mut restored = false;
         for (tip, stop) in [(&h.parent, start), (&h.source, live)] {
-            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
-                restored |=
-                    entry.header.action == Action::Restore && entry.header.branch == self.live;
+            for (id, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                restored |= entry.header.branch == self.live && self.restored.contains_key(id);
                 for key in entry.files.keys() {
                     files.entry(key.clone()).or_insert_with(|| File {
                         value: self.version(&h.source, key),
@@ -813,7 +834,19 @@ impl History {
         let mut excluded = BTreeSet::new();
         let mut restored = BTreeSet::new();
         for (tip, stop) in [(source, start), (parent, fork)] {
-            for (_, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+            for (id, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
+                // A writer may continue editing its own restore before
+                // adopting the merge that published it.
+                if proposal
+                    && entry.header.action == Action::Merge
+                    && self.entries[&entry.header.source].header.branch
+                        != self.entries[source].header.branch
+                {
+                    if let Some(pages) = self.restored.get(id) {
+                        excluded.extend(pages.iter().map(String::as_str));
+                        restored.extend(pages.iter().map(String::as_str));
+                    }
+                }
                 for (key, file) in &entry.files {
                     let Some(keys) = groups.get_mut(page(key)) else {
                         continue;
@@ -825,6 +858,9 @@ impl History {
                             && !matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
                             && !shared_photo(key))
                         || entry.header.action == Action::Restore
+                            && (entry.header.branch == self.live
+                                || !proposal
+                                || self.entries.get_index_of(id) > self.entries.get_index_of(&base))
                     {
                         excluded.insert(page(key));
                     }
@@ -1144,6 +1180,7 @@ impl History {
             heads: BTreeMap::new(),
             parts: BTreeMap::new(),
             confirmed: BTreeMap::new(),
+            restored: BTreeMap::new(),
             live: String::new(),
         }
     }
@@ -1305,6 +1342,53 @@ impl History {
             )?;
         }
         Ok(vec![])
+    }
+
+    /// A lost reply can be retried long after another edit or restore.
+    /// Receipts share one encrypted key. Earlier values live in history.
+    pub fn text_request(
+        &self,
+        tip: &str,
+        base: &str,
+        group: &str,
+        receipt: &[u8],
+    ) -> Result<Option<Vec<String>>, &'static str> {
+        if !self.live_range(&self.live, base, tip)
+            || !crate::catalogue::uuid(group)
+            || receipt.len() != 32
+        {
+            return Err(STALE);
+        }
+        let expected = hash(Some(receipt));
+        let mut restored = false;
+        let mut check = vec![];
+        for (id, entry) in self.path(tip).take_while(|(id, _)| *id != base) {
+            if entry.header.action == Action::Edit
+                && entry
+                    .files
+                    .get("api/text")
+                    .is_some_and(|file| file.value == expected)
+            {
+                return Ok(None);
+            }
+            // A page can be retired and reintroduced under the same ID.
+            // Inspect just the intervening changes to paper and page order.
+            if id != tip
+                && ["content", "pdf", "pdf.parts"]
+                    .iter()
+                    .any(|k| entry.files.contains_key(*k))
+            {
+                check.push(id.to_owned());
+            }
+            restored |= self
+                .restored
+                .get(id)
+                .is_some_and(|pages| pages.contains(group));
+        }
+        if restored {
+            return Err(STALE);
+        }
+        Ok(Some(check))
     }
 
     pub fn ever_saved(&self, tip: &str, key: &str) -> bool {

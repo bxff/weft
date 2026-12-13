@@ -1,7 +1,7 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
 import { bytesToUuidLE, RmDocument } from '../../packages/rm-format/src/index'
-import { editPageText, MAX_TEXT_UNITS, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
+import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
@@ -125,6 +125,10 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 }
 
 class NativeConflict extends Error {}
+
+function samePaper(a?: PageSource, b?: PageSource) {
+    return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId
+}
 
 function checkText(draft: string) {
     if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
@@ -1232,6 +1236,54 @@ export class Notebook {
         return { doc, source, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
     }
 
+    // Scripts supply a full draft and the save they read. Allocate text IDs
+    // on the live page and commit the retry receipt alongside the edit.
+    async updateText(revision: string, page: string, text: string) {
+        if (typeof text === 'string' && text.length > MAX_TEXT_UNITS) throw new PageTextError(413, 'Text too long')
+        checkText(text)
+        const receipt = bytes(Vault.id(encode([revision, page, text])))
+        for (let attempt = 0; ; attempt++) {
+            await this.pull()
+            const parent = this.head(this.library)
+            const stale = new PageTextError(409, 'Page changed. Read the page again')
+            if (!parent) throw stale
+            let check
+            try { check = this.index.text_request(parent, revision, page, receipt) }
+            catch { throw stale }
+            const { doc, before, key, source } = await this.nativePage(parent, page)
+            const current = { revision: parent, text: pageText(doc) }
+            if (!check) return current
+            const base = revision === parent ? { doc, source } : await this.nativePage(revision, page)
+            if (!samePaper(source, base.source)) throw stale
+            for (const at of check) {
+                const prior = await this.pageSource(at, page).catch(() => { throw stale })
+                if (!samePaper(source, prior)) throw stale
+            }
+            if (before && !sameBytes(before, doc.serialize())) throw new PageTextError(422, 'Unsupported native page')
+            if (!editPageText(base.doc, doc, text, bytesToUuidLE(bytes(this.library)))) return current
+            const after = doc.serialize()
+            const result = pageText(parseTextPage(after))
+            if (result !== pageText(doc) || revision === parent && result !== text)
+                throw new PageTextError(422, 'Native text did not round-trip')
+            const previous = await this.read(parent, 'api/text')
+            if (this.head(this.library) !== parent) {
+                if (attempt < 2) continue
+                throw stale
+            }
+            const changes = new Changes()
+            changes.put(key, before, after)
+            changes.put('api/text', previous, receipt)
+            const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
+            const id = Vault.id(sealed)
+            try {
+                await this.send(id, sealed, [this.library, parent], undefined, true)
+                return { revision: id, text: result }
+            } catch (error) {
+                if (attempt >= 2 || (error as { status?: number })?.status !== 409) throw error
+            }
+        }
+    }
+
     async saveText(parent: string, page: string, draft: string) {
         checkText(draft)
         return (await this.edit(() => this.savePage(parent, page, draft))).revision
@@ -1268,8 +1320,7 @@ export class Notebook {
         }
         const versions = this.index.page_saves(parent, page)
         const paper = await this.pageSource(parent, page)
-        const matchesPaper = (other?: PageSource) => paper?.docType === other?.docType &&
-            paper?.fileIndex === other?.fileIndex && paper?.pdfId === other?.pdfId
+        const matchesPaper = (other?: PageSource) => samePaper(paper, other)
         if (!versions[0] || paper && versions[0] !== parent && !matchesPaper(await this.pageSource(versions[0], page))) {
             versions.unshift(parent)
         }

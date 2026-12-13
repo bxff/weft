@@ -464,7 +464,7 @@ fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     crate::store::read_stable(&file, MAX_PAGE_BYTES, Some(stamp))
 }
 
-// Browser shapes stay in the encrypted journal. Verify their bytes before
+// Browser shapes and script receipts stay in the encrypted journal. Verify their bytes before
 // adopting the revision, but only project native files into Xochitl.
 fn native_keys<'a>(
     log: &Journal,
@@ -473,7 +473,9 @@ fn native_keys<'a>(
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
     for key in keys {
-        if key == "origin/point" || key.strip_suffix("/overlay").is_some_and(uuid) {
+        if matches!(key, "origin/point" | "api/text")
+            || key.strip_suffix("/overlay").is_some_and(uuid)
+        {
             log.read(tip, key)?;
         } else {
             native.insert(key);

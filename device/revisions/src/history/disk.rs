@@ -526,7 +526,7 @@ impl Journal {
                 .history
                 .path(&d.source)
                 .take_while(|(id, _)| *id != origin)
-                .any(|(_, e)| e.header.action == Action::Restore)
+                .any(|(id, _)| self.history.restored.contains_key(id))
         {
             return Err(stale());
         }

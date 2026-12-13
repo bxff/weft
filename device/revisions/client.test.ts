@@ -1373,6 +1373,46 @@ test('a PDF gains its first annotation without changing the source or following 
     }
 })
 
+test('two scripts can save from one revision and retry after a restore', async () => {
+    const relay = startCloud({ port: 0, encryptedSync: true })
+    const key = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const token = relay.store.mintApiKey('u', 'script', true).key
+    const open = () => Notebook.open(key, async () => token, new MemoryStorage())
+    const a = await open(), b = await open(), reader = await open()
+    try {
+        const id = crypto.randomUUID(), page = crypto.randomUUID()
+        const root = await a.stage(key.library, 'new', blankNotebook(id, 'Trip', '', page))
+        await a.publish(root)
+        await Promise.all([a.updateText(root, page, 'A'), b.updateText(root, page, 'B')])
+        const merged = await reader.updateText(root, page, 'B')
+        expect([...merged.text].sort()).toEqual(['A', 'B'])
+        const fork = await reader.stage(draft, merged.revision, new Changes(), Action.Replica)
+        await reader.publish(fork)
+        const reset = await reader.stageRestore(draft, fork, root, page)
+        await reader.publish(reset)
+        expect(await reader.sync(key.library)).toEqual([])
+        const restored = reader.head(key.library)!
+        expect(await a.updateText(root, page, 'A')).toEqual({ revision: restored, text: '' })
+        await expect(b.updateText(root, page, 'C')).rejects.toMatchObject({ status: 409 })
+        // The same offline writer can continue from its own restore.
+        const next = new Changes()
+        const ink = page + '/ink'
+        next.put(ink, await reader.read(reset, ink), await reader.read(merged.revision, ink))
+        await reader.publish(await reader.stage(draft, reset, next))
+        expect(await reader.sync(key.library)).toEqual([])
+        const fresh = await b.updateText(reader.head(key.library)!, page, 'C')
+        expect(fresh.text).toBe('C')
+        expect(await a.updateText(fresh.revision, page, 'C')).toEqual(fresh)
+        expect(a.versions(fresh.revision, page)).toHaveLength(6)
+    } finally {
+        a.close()
+        b.close()
+        reader.close()
+        relay.stop()
+        relay.store.close()
+    }
+})
+
 test('offline text writers keep distinct authors and preserve the native ink', async () => {
     const relay = startCloud({ port: 0, db: ':memory:', encryptedSync: true })
     const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
