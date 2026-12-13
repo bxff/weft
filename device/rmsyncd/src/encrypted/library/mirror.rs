@@ -54,9 +54,9 @@ impl Directory {
         let mut trashed = BTreeSet::new();
         let mut captured = false;
         let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
-            if !native.metadata && native.markers.is_empty() {
+            if !native.metadata && native.markers.is_empty() && restore::absent(&root.join(doc))? {
                 let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
-                if tagged && native.payload {
+                if tagged && native.backing {
                     return Err(invalid());
                 }
                 return Ok(tagged);
@@ -402,13 +402,19 @@ fn trash_files(
     for ext in &native.markers {
         add(&mut markers, ext.clone(), root.join(format!("{doc}.{ext}")))?;
     }
-    // Keep a stock marker privately even after the rest of the item
-    // disappeared. A partial backing file is still an uncaptured save.
+    // Stock can leave a directory of pages after moving a book to Trash.
+    // Keep the bytes privately. Only an actual marker proves deletion.
     if !native.metadata {
-        if native.markers.is_empty() || native.payload {
+        if native.backing || !native.siblings.is_empty() {
             return Err(invalid());
         }
-        return Ok(Some((markers, true)));
+        let mut files = scan_pages(Files::new(), root, doc)?;
+        if files.is_empty() && markers.is_empty() {
+            return Err(invalid());
+        }
+        let deleted = !markers.is_empty();
+        files.extend(markers);
+        return Ok(Some((files, deleted)));
     }
     let path = root.join(format!("{doc}.metadata"));
     let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
@@ -465,7 +471,7 @@ fn trash_files(
 #[derive(Default, PartialEq, Eq)]
 struct Native {
     metadata: bool,
-    payload: bool,
+    backing: bool,
     blocked: bool,
     siblings: Files,
     markers: BTreeSet<String>,
@@ -485,8 +491,8 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             files.markers.insert(marker.into());
             continue;
         }
-        files.payload |=
-            name.strip_suffix(".thumbnails") != Some(doc) || !entry.file_type()?.is_dir();
+        files.backing |= name != doc
+            && (name.strip_suffix(".thumbnails") != Some(doc) || !entry.file_type()?.is_dir());
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
@@ -679,6 +685,27 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
             .any(|id| log.matches_entry(id, &format!("{page}/ink"), bytes)));
     }
     assert!(!live.path().join(doc).join(format!("{doc}.rm")).exists());
+    // After a move to Trash, stock can leave only the page directory.
+    for ext in ["metadata", "content"] {
+        fs::remove_file(live.path().join(format!("{doc}.{ext}")))?;
+    }
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    let (_, saved) = dir
+        .local_history("trash", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, &format!("{page}/ink"), b"revised")));
+    fs::write(ink.with_extension("rm.remote"), b"pending")?;
+    assert!(dir
+        .mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+        .await
+        .is_err());
     Ok(())
 }
 
