@@ -226,6 +226,28 @@ impl History {
         self.background(tip).map(|file| hex::encode(file.digest))
     }
 
+    pub fn pdf_pages(&self, tip: &str, bytes: &[u8]) -> Result<String, &'static str> {
+        if self.background(tip).is_none() || self.version(tip, "content") != hash(Some(bytes)) {
+            return Err(STALE);
+        }
+        let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        if doc["fileType"] != "pdf" {
+            return Err(INVALID);
+        }
+        let files = self.keys(tip);
+        let pages = crate::catalogue::layout(&doc)
+            .ok_or(INVALID)?
+            .into_iter()
+            .map(|(id, index)| {
+                let marked = ["ink", "overlay"]
+                    .iter()
+                    .any(|k| files.contains(format!("{id}/{k}").as_str()));
+                (id, (index >= 0).then_some(index), marked)
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&pages).map_err(|_| INVALID)
+    }
+
     pub fn source_parts(&self, tip: &str, key: &str) -> Vec<String> {
         if !matches!(key, "pdf" | "epub") {
             return Vec::new();

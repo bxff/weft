@@ -9,9 +9,9 @@ function pageSize(page: PDFPageProxy) {
     return { w, h, scale }
 }
 
-export async function paintPage(page: PDFPageProxy, signal: AbortSignal, failed?: Promise<never>): Promise<PaperImage> {
+export async function paintPage(page: PDFPageProxy, signal: AbortSignal, preview = false): Promise<PaperImage> {
     const { w, h, scale } = pageSize(page)
-    const viewport = page.getViewport({ scale })
+    const viewport = page.getViewport({ scale: preview ? Math.min(scale, 320 / Math.max(w, h)) : scale })
     const canvas = document.createElement('canvas')
     canvas.width = viewport.width
     canvas.height = viewport.height
@@ -19,9 +19,9 @@ export async function paintPage(page: PDFPageProxy, signal: AbortSignal, failed?
     const cancel = () => paint.cancel()
     signal.addEventListener('abort', cancel, { once: true })
     try {
-        await (failed ? Promise.race([paint.promise, failed]) : paint.promise)
+        await paint.promise
         signal.throwIfAborted()
-        const data = canvas.toDataURL('image/jpeg', 0.85)
+        const data = preview ? canvas.toDataURL() : canvas.toDataURL('image/jpeg', 0.85)
         if (data === 'data:,') throw Error('Could not draw PDF page')
         return { data, w, h }
     } finally {
@@ -38,8 +38,8 @@ async function openPdf(read: () => Promise<Uint8Array | undefined>, signal: Abor
     return pdfjs.getDocument({ data, verbosity: 0 })
 }
 
-export async function inspectPdf(file: File, signal: AbortSignal) {
-    const task = await openPdf(async () => new Uint8Array(await file.arrayBuffer()), signal)
+export async function inspectPdf(file: File | (() => Promise<Uint8Array | undefined>), signal: AbortSignal, review = false) {
+    const task = await openPdf(file instanceof File ? async () => new Uint8Array(await file.arrayBuffer()) : file, signal)
     const close = () => task.destroy().catch(() => {})
     signal.addEventListener('abort', close, { once: true })
     try {
@@ -53,12 +53,14 @@ export async function inspectPdf(file: File, signal: AbortSignal) {
             const { w, h } = pageSize(await pdf.getPage(i))
             if (i === 1) landscape = w > h
         }
-        return { count, landscape }
+        return { count, landscape, pdf }
     } catch {
         return
     } finally {
-        signal.removeEventListener('abort', close)
-        if (!signal.aborted) await close()
+        if (!review) {
+            signal.removeEventListener('abort', close)
+            if (!signal.aborted) await close()
+        }
     }
 }
 

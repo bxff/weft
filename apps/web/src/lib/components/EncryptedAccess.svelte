@@ -5,6 +5,7 @@
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
+    import PdfRevision from './PdfRevision.svelte'
     import Editor from '../Editor.svelte'
     import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
@@ -36,7 +37,7 @@
     })
     const cards = $derived([...entries.values()].map(card))
     const path = $derived(folderPath(folder, cards))
-    let editing = $state.raw<{ kind: 'move' | 'rename'; item: Item }>()
+    let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise'; item: Item }>()
     let lock: HTMLButtonElement | undefined = $state()
     function dismiss() {
         const id = editing?.item.document
@@ -102,7 +103,7 @@
         if ((!canvas && !library) || preview || managing || !access.current()) return
         timer = setTimeout(() => {
             timer = undefined
-            if (background || busy || !access.current() || document.hidden || !navigator.onLine) return schedule()
+            if (background || busy || editing?.kind === 'revise' || !access.current() || document.hidden || !navigator.onLine) return schedule()
             const stop = new AbortController()
             const task = poll(stop.signal).finally(() => {
                 if (background?.stop !== stop) return
@@ -630,6 +631,12 @@
                                     <DropdownMenu.Portal>
                                         <DropdownMenu.Content class="wf-library-card-menu" align="end" sideOffset={1}>
                                             {#if item.kind === 'pdf'}
+                                                <DropdownMenu.Item onSelect={() => {
+                                                    background?.stop.abort()
+                                                    editing = { kind: 'revise', item }
+                                                }}>
+                                                    <FileText size={16} /> Revise PDF
+                                                </DropdownMenu.Item>
                                                 <DropdownMenu.Item onSelect={() => void run({ original: item })}>
                                                     <Download size={16} /> Download original PDF
                                                 </DropdownMenu.Item>
@@ -661,7 +668,9 @@
                 </div>
             {/if}
         {/if}
-        {#if editing}
+        {#if editing?.kind === 'revise' && library}
+            <PdfRevision {library} {access} original={card(editing.item)} close={() => { list(); dismiss() }} />
+        {:else if editing && editing.kind !== 'revise'}
             {@const item = editing.item}
             <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} docs={cards} root="My files" {busy} {error}
                 close={dismiss} lock={access.lock} rename={name => run({ item, patch: { name } })} move={parent => run({ item, patch: { parent } })} />

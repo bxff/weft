@@ -77,46 +77,79 @@ function firstPage(document: string, name: string, parent: string, page: string,
     if (typeof document !== 'string' || !uuid.test(document) || typeof name !== 'string' ||
         typeof page !== 'string' || typeof parent !== 'string' || parent === 'trash' || document.toLowerCase() === parent.toLowerCase())
         throw Error('Invalid notebook')
+    const pages = media?.pdfPages
+        ? Array.from({ length: media.pdfPages }, (_, fileIndex) => ({ id: crypto.randomUUID(), fileIndex }))
+        : [{ id: page }]
     const [metadata, content] = decode(new_catalogue(encode({
         name: name.trim(), parent, createdTime: Date.now(), pdfPages: media?.pdfPages, orientation: media?.landscape ? 'landscape' : 'portrait',
-        pages: media?.pdfPages ? Array.from({ length: media.pdfPages }, (_, fileIndex) => ({ id: crypto.randomUUID(), fileIndex })) : [{ id: page }],
+        pages,
     })))
     const changes = new Changes()
     if (!media) changes.put('document', undefined, new TextEncoder().encode(document))
     changes.put('metadata', undefined, encode(metadata))
     changes.put('content', undefined, encode(content))
     if (!media) changes.put(page + '/ink', undefined, RmDocument.empty(crypto.randomUUID()).serialize())
-    return { changes, metadata: JSON.stringify(metadata) }
+    return { changes, pages, metadata: JSON.stringify(metadata) }
 }
 
 const pieceSize = 16 * 1024 * 1024
-type Media = { file: Blob; pdfPages?: number; landscape?: boolean }
+type PdfCopy = { source: string; revision: string; destinations: (number | null)[] }
+type Media = { file: Blob; pdfPages?: number; landscape?: boolean; copy?: PdfCopy }
+const annotations = Symbol()
 type NewBook = { entry: Entry; initial: Upload[]; parts: Uint8Array[] }
 const transfer = Symbol()
 
-async function prepareBook(key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
+async function prepareBook(library: Library, key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
     const page = crypto.randomUUID()
     const count = media?.pdfPages
-    const { changes, metadata } = firstPage(document, name, parent, page, media)
+    const { changes, metadata, pages } = firstPage(document, name, parent, page, media)
     const history = new History(vaultFor(key))
     const parts: Uint8Array[] = []
     const branch = key.library
     try {
         if (media) {
-            const { file } = media
-            const field = count ? 'pdf' : page + '/ink'
-            // As on the tablet, a source up to 32 MiB keeps one logical
-            // filename. Above that size each piece gets a separate slot.
-            const split = file.size > pieceSize * 2
-            for (let offset = 0; offset < file.size; offset += pieceSize) {
-                signal.throwIfAborted()
-                const chunk = new Changes()
-                if (!offset) chunk.put('document', undefined, new TextEncoder().encode(document))
-                const data = new Uint8Array(await file.slice(split ? offset : 0, offset + pieceSize).arrayBuffer())
-                const before = !split && offset ? data.subarray(0, offset) : undefined
-                chunk.put(split && offset ? field + '.' + offset / pieceSize : field, before, data)
-                parts.push(history.import_part(branch, chunk))
+            const { file, copy } = media
+            let batch = new Changes(), size = 0
+            const flush = () => {
+                if (parts.length >= 12) throw Error('Too many annotations for one import')
+                parts.push(history.import_part(branch, batch))
+                batch = new Changes()
+                size = 0
             }
+            const put = (key: string, data: Uint8Array) => {
+                if (size && size + data.length > pieceSize) flush()
+                // A logical file may span two packets. The second is an
+                // append to the same file, just as on the tablet.
+                const before = data.length > pieceSize ? data.subarray(0, pieceSize) : undefined
+                if (before) {
+                    batch.put(key, undefined, before)
+                    flush()
+                }
+                batch.put(key, before, data)
+                size += data.length - (before?.length ?? 0)
+            }
+            try {
+                batch.put('document', undefined, new TextEncoder().encode(document))
+                const field = count ? 'pdf' : page + '/ink'
+                // Sources above the journal's 32 MiB file limit use numbered pieces.
+                const step = file.size > pieceSize * 2 ? pieceSize : file.size
+                for (let offset = 0; offset < file.size; offset += step) {
+                    signal.throwIfAborted()
+                    put(offset ? field + '.' + offset / step : field,
+                        new Uint8Array(await file.slice(offset, offset + step).arrayBuffer()))
+                }
+                if (copy) {
+                    const { book } = await library.open(copy.source, 'online', signal)
+                    try {
+                        for await (const [key, bytes] of book[annotations](copy, pages)) {
+                            signal.throwIfAborted()
+                            put(key, bytes)
+                        }
+                        changes.put('api/pdf', undefined, encode(copy))
+                    } finally { book.close() }
+                }
+                if (size) flush()
+            } finally { batch.free() }
             parts.push(history.import_part(branch, changes))
         }
         const packet = media ? history.finish_import(branch) : history.prepare(branch, 'new', Action.Edit, '', changes)
@@ -341,10 +374,11 @@ export class Library {
         return this.#create(kind, name, parent, document)
     }
 
-    async importPdf(name: string, parent: string, document: string, file: Blob, pages: number, landscape = false) {
+    async importPdf(name: string, parent: string, document: string, file: Blob, pages: number, landscape = false, copy?: PdfCopy) {
         if (!Number.isSafeInteger(pages) || pages < 1 || pages > 650 || file.size > 8 * pieceSize ||
             !(await file.slice(0, 1024).text()).includes('%PDF-')) throw Error('Invalid PDF')
-        return this.#create('pdf', name, parent, document, { file, pdfPages: pages, landscape })
+        const plan = copy && { source: copy.source, revision: copy.revision, destinations: [...copy.destinations] }
+        return this.#create('pdf', name, parent, document, { file, pdfPages: pages, landscape, ...plan && { copy: plan } })
     }
 
     async importPage(name: string, parent: string, document: string, file: Blob) {
@@ -373,7 +407,7 @@ export class Library {
         try {
             let first: string | undefined
             for (const row of book.trace()) if (row.action === 'Edit') { first = row.revision; break }
-            if (!first) return false
+            if (!first || !sameBytes(await book.read(first, 'api/pdf') ?? null, media.copy ? encode(media.copy) : null)) return false
             const content = decode((await book.read(first, 'content'))!)
             if (media.pdfPages && (media.pdfPages !== content.pageCount ||
                 (content.orientation === 'landscape') !== !!media.landscape)) return false
@@ -410,14 +444,21 @@ export class Library {
                     createdTime: now, lastModified: now, new: false, pinned: false, source: '' }) }
             } else {
                 if (!prepared) {
-                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape])
+                    const identity = JSON.stringify([document, name, parent, media?.pdfPages, media?.landscape, media?.copy])
                     const retry = media && this.#imports.get(media.file)
                     prepared = retry?.identity === identity ? retry.prepared
-                        : await prepareBook(newNotebookKey(relay), document, name, parent, lifetime, media)
+                        : await prepareBook(this, newNotebookKey(relay), document, name, parent, lifetime, media)
                     if (media) {
                         this.#imports.set(media.file, { identity, prepared })
                         await Notebook[transfer](prepared, relay, token, lifetime)
                     }
+                }
+                // A retry may reuse the encrypted parts, never its earlier
+                // view of the original. A confirmed import was handled above.
+                if (media?.copy) {
+                    const { book } = await this.open(media.copy.source, 'online', lifetime)
+                    try { await book.pdfPages(media.copy.revision) }
+                    finally { book.close() }
                 }
                 entry = prepared.entry
             }
@@ -1239,15 +1280,23 @@ export class Notebook {
         return id
     }
 
+    private async *pageFiles(parent: string, source: string, page: string) {
+        const [ink, overlay] = await Promise.all([
+            this.read(source, page + '/ink'), this.read(source, page + '/overlay'),
+        ])
+        const images = this.index.check_page(parent, source, page, ink, overlay)
+        if (ink) yield ['ink', ink] as const
+        if (overlay) yield ['overlay', overlay] as const
+        for (const name of images) {
+            const image = await this.read(source, page + '/' + name)
+            if (!image || !valid_image(name, image)) throw 'Missing page image'
+            yield [name, image] as const
+        }
+    }
+
     private async checkBindings(parent: string, source: string, pages: string[]) {
         for (const page of pages) {
-            const [ink, overlay] = await Promise.all([
-                this.read(source, page + '/ink'), this.read(source, page + '/overlay'),
-            ])
-            for (const name of this.index.check_page(parent, source, page, ink, overlay)) {
-                const image = await this.read(source, page + '/' + name)
-                if (!image || !valid_image(name, image)) throw 'Missing page image'
-            }
+            for await (const _ of this.pageFiles(parent, source, page)) { /* verify each referenced file */ }
         }
     }
 
@@ -1700,6 +1749,28 @@ export class Notebook {
         changes.put('content', before, after)
         if (add) changes.put(add + '/ink', undefined, RmDocument.empty(actor).serialize())
         return this.recordEdit(parent, changes)
+    }
+
+    async pdfPages(tip: string) {
+        const writer = await this.checkEditor()
+        if (tip !== this.head(this.library) || writer && this.index.needs_merge(writer) || (await this.pending()).length)
+            throw Error('Sync the original PDF before copying its notes')
+        const rows: [string, number | null, boolean][] = JSON.parse(this.index.pdf_pages(tip, (await this.read(tip, 'content'))!))
+        return rows.map(([id, fileIndex, marked]) => ({ id, fileIndex, marked }))
+    }
+
+    // Only read the reviewed revision. Never transplant the old PDF's page
+    // indices or replace the original when the new file changes pagination.
+    async *[annotations]({ revision: tip, destinations }: PdfCopy, pages: { id: string }[]) {
+        const original = await this.pdfPages(tip)
+        const chosen = destinations.filter(n => n !== null)
+        if (original.length !== destinations.length || chosen.some(i => !Number.isSafeInteger(i) || !pages[i]) ||
+            new Set(chosen).size !== chosen.length) throw Error('Invalid PDF page mapping')
+        for (const [i, target] of destinations.entries()) {
+            if (target === null || !original[i]!.marked) continue
+            for await (const [name, bytes] of this.pageFiles('new', tip, original[i]!.id))
+                yield [pages[target]!.id + '/' + name, bytes] as const
+        }
     }
 
     async pages(tip: string) {

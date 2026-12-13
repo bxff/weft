@@ -112,7 +112,7 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
 
 // Source documents and v1 notebooks can be read without granting the
 // v2 notebook editor permission to rewrite their page lists.
-fn layout(content: &Value) -> Option<Vec<(&str, i64)>> {
+pub(crate) fn layout(content: &Value) -> Option<Vec<(&str, i64)>> {
     if !matches!(content["fileType"].as_str()?, "notebook" | "pdf" | "epub") {
         return None;
     }

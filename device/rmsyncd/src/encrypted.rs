@@ -655,7 +655,7 @@ fn native_keys<'a>(
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
     for key in keys {
-        if matches!(key, "origin/point" | "api/text")
+        if matches!(key, "origin/point" | "api/text" | "api/pdf")
             || key.strip_suffix("/overlay").is_some_and(uuid)
         {
             log.read(tip, key)?;
