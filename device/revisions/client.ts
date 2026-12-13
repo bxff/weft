@@ -518,10 +518,10 @@ export class Library {
         if (!entry || !book.head(entry.library)) throw Error('Wrong notebook')
         this.#guard(document)
         await book.viewed()
-        if (!this.#availability?.free || this.#current.key !== key || this.#unavailable[entry.library] || book.editorUpdate()) return
+        if (!this.#availability?.free || this.#current.key !== key || this.#unavailable[entry.library]) return
         const marker = visitKey(key) + entry.library
         await store.set(marker, encode(crypto.randomUUID()))
-        if (!offline) await this.#renew(entry, book)
+        if (!offline && !book.editorUpdate()) await this.#renew(entry, book)
     }
 
     async #renew(entry: NonNullable<Entry['book']>, book: Notebook, signal?: AbortSignal) {
@@ -529,7 +529,7 @@ export class Library {
         const marker = visitKey(key) + entry.library
         const viewed = await store.get(marker)
         const tip = book.head(entry.library)
-        if (!viewed || !tip || this.#unavailable[entry.library] || book.editorUpdate() ||
+        if (!viewed || !tip || !book.hasRevision(tip) || this.#unavailable[entry.library] ||
             (await book.pending()).length || await store.get('outbox/' + key.relay + '/api/encrypted/' + entry.library)) return
         await this.#checkWindow({ open: [entry.library, entry.revision, tip] }, signal, [marker, viewed])
     }
@@ -1111,12 +1111,14 @@ export class Library {
                     continue
                 }
                 if (active?.document === document && (!writing || sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip())))) {
-                    if (reading) await this.#renew(book, active.book, signal)
+                    if (reading && !active.book.editorUpdate()) await this.#renew(book, active.book, signal)
                     continue
                 }
                 const opened = await this.open(document, 'online', signal)
                 try {
                     if (writing) await opened.book.exchangeEditor(undefined, signal)
+                    // A closed tab has no canvas to refresh. Its visit can
+                    // finish once the verified live version is on disk.
                     if (reading) await this.#renew(book, opened.book, signal)
                 } finally { opened.book.close() }
             } catch {
@@ -1301,7 +1303,7 @@ export class Library {
                 updated ??= await recover()
                 for (const [i, document] of documents.entries()) {
                     this.#current
-                    const { book } = await updated.open(document)
+                    const { book } = await updated.#open(document)
                     try {
                         const id = markers[i]![3]
                         if (!book.covers(id, id)) throw Error('Missing key change')
@@ -1384,6 +1386,7 @@ export class Notebook {
     private signal?: AbortSignal
     private exchanging = false
     private delivered?: string
+    private heldEditor: string | undefined
 
     private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
         this.library = credential.library
@@ -1924,6 +1927,10 @@ export class Notebook {
                 })
                 if (outcome === 'committed') this.delivered = tip
             }
+            // Keep the writer through an in-flight gesture. Only an idle
+            // editor may switch to live after its exact tip is held.
+            const observed = this.head(this.editorId)
+            this.heldEditor = observed && held.includes(observed) ? observed : undefined
             return held
         } finally {
             this.exchanging = false
@@ -1935,7 +1942,7 @@ export class Notebook {
     editorUpdate() {
         const live = this.head(this.library)
         const observed = this.head(this.editorId)
-        if (observed !== this.tips.get(this.editorId)) return live
+        if (observed !== this.tips.get(this.editorId) || observed && observed === this.heldEditor) return live
         if (observed) return this.index.adoption_target(this.editorId)
         return this.displayed && this.displayed !== live ? live : undefined
     }
@@ -1945,6 +1952,38 @@ export class Notebook {
     adoptEditor(parent: string, target: string) {
         return this.withEditor(() => this.write(async () => {
             if (!target || parent !== this.editorTip() || target !== this.editorUpdate()) throw Error('Page changed')
+            const held = this.heldEditor
+            if (held && this.head(this.editorId) === held && this.index.is_confirmed(held)) {
+                // The confirmed replica remains in History. Release only the
+                // editor pointer, never another tab's more recent save.
+                const cursor = this.cursor!
+                const result = await this.store.commitSave?.({
+                    strict: true, expected: [encode(held), cursor],
+                    checkpoint: [[this.prefix + 'editor', null], [this.prefix + 'cursor', cursor]],
+                    writes: [['outbox/' + this.url, null]],
+                    mayWrite: () => !this.closed && !this.signal?.aborted,
+                })
+                if (result !== 'committed') {
+                    // A sibling tab may already have released this writer.
+                    const [raw, saved] = await this.store.getPair(this.prefix + 'editor', this.prefix + 'cursor')
+                    if (result !== 'conflict' || !sameBytes(saved, cursor)) throw Error('Sync your changes in the other tab')
+                    if (raw) {
+                        // A replacement author may have synced before this tab woke.
+                        const peer = await this.savedEditor()
+                        if (!peer || peer.writer === this.editorId || !this.index.is_replica(peer.writer) ||
+                            this.head(peer.writer) !== peer.tip || !this.index.is_confirmed(peer.tip) ||
+                            this.index.needs_merge(peer.tip)) throw Error('Sync your changes in the other tab')
+                        this.tips.delete(this.editorId)
+                        this.editorId = peer.writer
+                        this.tips.set(peer.writer, peer.tip)
+                        return peer.tip
+                    }
+                }
+                this.tips.delete(this.editorId)
+                this.editorId = crypto.randomUUID().replaceAll('-', '')
+                this.displayed = target
+                return target
+            }
             const writer = await this.checkEditor(true)
             if (!writer) {
                 this.displayed = target

@@ -111,7 +111,7 @@
                 form.append(grant)
                 document.body.append(form)
                 try { form.submit() } finally { form.remove() }
-                status = 'Export started. You’ll need your .weft-key file to open the archive.'
+                status = 'Export started.'
             } else if (response.status === 409) {
                 error = 'The relay is busy with another export. Try again shortly.'
             } else {
@@ -143,8 +143,9 @@
         </div>
         {#if enabled}
             <p class="wf-account-description">
-                The export includes your archived notebooks.
-                Back up your tablet separately for notebooks and edits that haven’t synced.
+                To open your export, save the matching .weft-key file from
+                <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
+                Back up unsynced notebooks and edits on your tablet separately.
             </p>
         {/if}
         {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
@@ -164,8 +165,9 @@
         onclose={clearConfirmation}>
         <h3 id="account-delete-title">Delete your hosted account?</h3>
         <p id="account-delete-description">
-            This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
-            and in backups may remain.
+            This permanently deletes your hosted account, synced notebooks and the key saved in this browser.
+            Keep the .weft-key file for each export. A recovery code alone can’t open it.
+            Copies on your tablet, in other browsers and in backups may remain.
         </p>
         <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
             <label class="block">

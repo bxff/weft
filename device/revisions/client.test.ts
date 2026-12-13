@@ -1666,6 +1666,65 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
     } finally { owner.close(); relay.stop() }
 })
 
+test('a foreground visit renews Free once, even if the tab closed offline', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    let opens = 0, requests = 0
+    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+        requests++
+        const url = new URL(req.url)
+        if (url.searchParams.has('window')) {
+            if ((await req.json() as { open?: string[] }).open) opens++
+            return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: false, capacity: false })
+        }
+        const res = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
+        const headers = new Headers(res.headers)
+        headers.set('x-weft-window', '1')
+        return new Response(res.body, { status: res.status, headers })
+    } })
+    const url = 'http://127.0.0.1:' + proxy.port
+    const key = relay.store.mintApiKey('u', 'test').key, token = async () => key
+    const owner = await Library.create(url, token, new MemoryStorage())
+    try {
+        const doc = await owner.createItem('notebook', 'Notes')
+        const peer = await Library.recover(owner.keyFile, url, token, new MemoryStorage())
+        for (const [client, text] of [[owner, 'original'], [peer, 'updated']] as const) {
+            const { book, tip } = await client.open(doc)
+            await book.saveText(tip, (await book.pages(tip))[0]!, text)
+            await book.syncEditor()
+            book.close()
+        }
+        await owner.refresh()
+        const again = await owner.open(doc)
+        expect(again.book.editorUpdate()).toBeTruthy()
+        await owner.markOpened(doc, again.book)
+        expect(opens).toBe(0)
+        await again.book.syncEditor()
+        await again.book.exchangeEditor()
+        expect(again.book.editorUpdate()).toBeFalsy()
+        for (let i = 0; i < 2; i++) await owner.resumeEdits(new AbortController().signal, again)
+        expect(opens).toBe(1)
+        again.book.close()
+
+        const { book } = await peer.open(doc)
+        await book.syncEditor()
+        const tip = book.editorTip()
+        await book.saveText(tip, (await book.pages(tip))[0]!, 'while away')
+        await book.syncEditor()
+        book.close()
+        const cached = await owner.open(doc, 'local')
+        await owner.markOpened(doc, cached.book, true)
+        cached.book.close()
+        await owner.refresh()
+        const signal = new AbortController().signal
+        await owner.resumeEdits(signal)
+        expect(opens).toBe(2)
+        const done = requests
+        await owner.resumeEdits(signal)
+        expect(requests).toBe(done)
+        peer.close()
+    } finally { owner.close(); relay.stop(); proxy.stop() }
+})
+
 test('pausing a folder stops stale uploads and keeps the pending save and child choices', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     const url = 'http://127.0.0.1:' + relay.port
@@ -2088,8 +2147,9 @@ test('a new browser can restore a save from the middle of an offline edit sessio
     const relay = startCloud({ port: 0, testLocal: true })
     const key = newNotebookKey('http://127.0.0.1:' + relay.port)
     const { key: token } = relay.store.mintApiKey('u', 'history')
-    const open = () => Notebook.open(key, async () => token, new MemoryStorage())
-    const writer = await open(), reader = await open()
+    const disk = new MemoryStorage()
+    const open = (store = disk) => Notebook.open(key, async () => token, store)
+    const writer = await open(), reader = await open(new MemoryStorage())
     try {
         const page = crypto.randomUUID(), live = key.library
         const seed = new Changes()
@@ -2118,6 +2178,7 @@ test('a new browser can restore a save from the middle of an offline edit sessio
         const { parent, versions } = await reader.editorHistory(page)
         expect(versions).toEqual([writer.versions(parent, page)[0]!, ...saves.slice(0, -1).reverse(), root])
         await expect(reader.stageRestore(live, parent, saves[7]!, 'another')).rejects.toBe('Revision does not follow this history')
+        const earlier = await open()
         const held = await writer.saveText(writer.editorTip(), page, 'unsynced')
         await writer.publish(held)
         await reader.pull()
@@ -2141,6 +2202,39 @@ test('a new browser can restore a save from the middle of an offline edit sessio
         expect(await reader.text(restored, page)).toBe('Note 6')
         expect(await reader.text(parent, page)).toBe('Note 13')
         expect(await reader.syncEditor()).toEqual([held])
+        const sibling = await open(), asleep = await open()
+        const author = writer.editorAuthor
+        expect(await writer.exchangeEditor()).toEqual([held])
+        expect(writer.editorTip()).toBe(held)
+        const target = writer.editorUpdate()!
+        expect(target).toBe(writer.head(live)!)
+        await writer.adoptEditor(held, target)
+        expect(writer.editorAuthor).not.toBe(author)
+        expect(await writer.text(writer.editorTip(), page)).toBe('Note 6')
+        await expect(sibling.saveText(held, page, 'old tab')).rejects.toThrow()
+        expect(await sibling.syncEditor()).toEqual([held])
+        expect(sibling.editorTip()).toBe(target)
+        sibling.close()
+        expect(await earlier.syncEditor()).toEqual([held])
+        expect(earlier.editorTip()).toBe(target)
+        earlier.close()
+        const reopened = await open()
+        expect(reopened.editorTip()).toBe(target)
+        await reopened.saveText(target, page, 'post-restore')
+        await expect(asleep.syncEditor()).rejects.toThrow()
+        expect((await reopened.pending()).length).toBeGreaterThan(0)
+        const active = reopened.editorAuthor
+        expect(await reopened.syncEditor()).toEqual([held])
+        expect(await reopened.syncEditor()).toEqual([held])
+        expect(reopened.editorAuthor).toBe(active)
+        expect(await asleep.syncEditor()).toEqual([held])
+        expect(asleep.editorAuthor).toBe(active)
+        expect(await asleep.text(asleep.editorTip(), page)).toBe('post-restore')
+        asleep.close()
+        expect(await reopened.text(reopened.head(live)!, page)).toBe('post-restore')
+        expect((await reopened.editorHistory(page, [held])).separate).toEqual([held])
+        expect(await reopened.text(held, page)).toBe('unsynced')
+        reopened.close()
     } finally {
         writer.close()
         reader.close()
@@ -2452,7 +2546,8 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         rewind.put('content', await b.read(retired, 'content'), await b.read(last, 'content'))
         await expect(b.stage(live, retired, rewind, Action.Restore, last)).rejects.toBe('Revision does not follow this history')
         await expect(b.saveText(b.editorTip(), page, 'hidden')).rejects.toThrow('Page was retired')
-        expect(await a.syncEditor()).toEqual([offline])
+        // The gesture is still active. Exchange without installing a new canvas.
+        expect(await a.exchangeEditor()).toEqual([offline])
         await expect(a.stage(live, retired, new Changes(), Action.Merge, offline))
             .rejects.toBe('Concurrent page retirement')
         await expect(a.editorHistory(page)).rejects.toThrow('no longer')
@@ -2492,6 +2587,8 @@ test('a saved replacement key opens the same history after a lost reply', async 
         const disk = new MemoryStorage()
         const library = await Library.create(relay, auth, disk)
         const doc = await library.createItem('notebook', 'Practice')
+        const paused = await library.createItem('notebook', 'Paused')
+        await library.setSync(paused, false)
         const old = library.keyFile
         const tablet = library.tabletProfile('che_' + '73'.repeat(32))
         const offline = new MemoryStorage()
@@ -2524,6 +2621,7 @@ test('a saved replacement key opens the same history after a lost reply', async 
         const current = await change.activate(change.keyFile, async saved => { expect(saved).toBe(change.keyFile) })
         expect(writes).toBe(1)
         expect(current.keyFile).toBe(change.keyFile)
+        await expect(current.open(paused)).rejects.toMatchObject({ status: 423 })
         const renewed = current.renewTablet(JSON.stringify(tablet))
         expect(renewed.sync).toEqual(tablet.sync)
         expect(renewed.directory.from).toBe(tablet.directory.from)
