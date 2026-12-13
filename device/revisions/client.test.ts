@@ -1002,7 +1002,8 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         clock.put('metadata', undefined, latest)
         incoming.put('metadata', latest, older)
         const pages = encode(JSON.stringify({ fileType: 'notebook', pages: [page] }))
-        const more = encode(JSON.stringify({ fileType: 'notebook', pages: [page, crypto.randomUUID()] }))
+        const layout = { fileType: 'notebook', pages: [page, crypto.randomUUID()] }
+        const more = encode(JSON.stringify(layout))
         clock.put('content', undefined, pages)
         incoming.put('content', pages, more)
         const anchor = await book.stage(main, book.head(main)!, clock)
@@ -1014,6 +1015,20 @@ test('a tablet undo removes its own stroke after a concurrent browser save', asy
         expect(await book.read(observed, 'metadata')).toEqual(older)
         expect(await book.read(book.head(main)!, 'metadata')).toEqual(latest)
         expect(await book.read(book.head(main)!, 'content')).toEqual(more)
+
+        const sharedView = book.head(main)!
+        const view = async (writer: string, size: string, action: Action) => {
+            const changes = new Changes()
+            const bytes = encode(JSON.stringify({ ...layout, sizeInBytes: size }))
+            changes.put('content', more, bytes)
+            const id = await book.stage(writer, sharedView, changes, action)
+            await book.publish(id)
+            return bytes
+        }
+        await view('08'.repeat(16), '1', Action.Mirror)
+        const published = await view(main, '2', Action.Edit)
+        expect(await book.sync(main)).toEqual([late])
+        expect(await book.read(book.head(main)!, 'content')).toEqual(published)
     } finally {
         book.close()
         cloud.stop()

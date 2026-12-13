@@ -913,7 +913,13 @@ impl History {
         // Old receipts replay exactly. New resolutions can only name
         // files the draft changed, even within a single page.
         let check = proposal && !files.is_empty();
-        if check && files.contains_key("content") {
+        if check
+            && files.get("content").is_some_and(|f| {
+                f.value.is_none()
+                    || f.value != self.version(parent, "content")
+                    || f.value == self.version(&base, "content")
+            })
+        {
             return Err("A merge cannot replace the catalogue");
         }
         for key in files.keys() {
@@ -931,6 +937,10 @@ impl History {
             let explicit = files.keys().any(|k| page(k) == group);
             let mut resolved = explicit;
             // A validated rename or move is independent of the page list.
+            let layout = group.is_empty()
+                && keys
+                    .iter()
+                    .all(|k| matches!(k.as_str(), "metadata" | "content"));
             let mut catalogue_only = group.is_empty();
             // Keys sort ink before overlay. An overlay resolution is valid
             // only alongside a three-way merge of that same page's ink.
@@ -955,10 +965,10 @@ impl History {
                 drafted |= prior != incoming;
                 different |= local != incoming;
                 let diverged = prior != incoming && incoming != local;
-                if key == "metadata" || key.ends_with("/ink") {
-                    can_resolve = (key == "metadata" || !group.is_empty())
-                        && (!excluded.contains(group)
-                            || observed && key == "metadata" && prior == local)
+                if matches!(key.as_str(), "metadata" | "content") || key.ends_with("/ink") {
+                    can_resolve = (layout
+                        || !group.is_empty() && !excluded.contains(group)
+                        || observed && key == "metadata" && prior == local)
                         && prior.is_some()
                         && local.is_some()
                         && incoming.is_some()
@@ -969,7 +979,7 @@ impl History {
                     if check && !diverged {
                         return Err(INVALID);
                     }
-                    if (replica || check && key == "metadata")
+                    if (replica || check && matches!(key.as_str(), "metadata" | "content"))
                         && (!can_resolve || prior == local && !observed || result.value.is_none())
                     {
                         return Err(INVALID);
@@ -1399,7 +1409,18 @@ impl History {
         } else if incoming == prior {
             (parent, source)
         } else {
-            return Err("Overlapping edits");
+            // A merge can acknowledge a second view of the same notebook.
+            // It must keep the published catalogue, even on a delayed retry.
+            let Some(bytes) = content else {
+                return Ok(vec![source.to_owned(), parent.to_owned()]);
+            };
+            if hash(Some(&bytes)) != incoming
+                || hash(original.as_deref()) != local
+                || !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
+            {
+                return Err("Overlapping edits");
+            }
+            return Ok(vec![]);
         };
         let mut required = BTreeSet::new();
         for (key, file) in self.latest_since(edits, &base) {

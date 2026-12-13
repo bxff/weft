@@ -365,7 +365,9 @@ pub fn revise(
     next.extend(tombstones);
     cp["pages"] = next.into();
     content["pageCount"] = pages.len().into();
-    content["coverPageNumber"] = cover.unwrap_or(0).into();
+    if content["coverPageNumber"] != -1 {
+        content["coverPageNumber"] = cover.unwrap_or(0).into();
+    }
     Some(content)
 }
 
@@ -408,8 +410,169 @@ pub struct PageChanges {
     pub retired: HashSet<String>,
 }
 
+fn pen_setting(key: &str) -> bool {
+    if matches!(
+        key,
+        "LastPen" | "SecondaryPen" | "LastActiveTool" | "LastEraserTool"
+    ) {
+        return true;
+    }
+    let Some(tool) = key
+        .strip_prefix("Last")
+        .or_else(|| key.strip_prefix("Secondary"))
+    else {
+        return false;
+    };
+    ["Color", "Size", "ColorCode"].iter().any(|suffix| {
+        matches!(
+            tool.strip_suffix(suffix),
+            Some(
+                "Ballpoint"
+                    | "Ballpointv2"
+                    | "Calligraphy"
+                    | "EraseSection"
+                    | "Eraser"
+                    | "Finelinerv2"
+                    | "Highlighterv2"
+                    | "Markerv2"
+                    | "Paintbrushv2"
+                    | "Pencil"
+                    | "Pencilv2"
+                    | "SelectionTool"
+                    | "ShadingMarker"
+                    | "SharpPencilv2"
+            )
+        )
+    })
+}
+
+// Author numbers are local to a catalogue. Compare structural registers by
+// author UUID and clock. A scroll position or pen preset can change without
+// changing any page. Keep the original bytes in the writer's history.
+fn structure(mut doc: Value) -> Option<Value> {
+    let order = document_order(&doc)?;
+    if let Some(cover) = doc.get("coverPageNumber") {
+        if !(-1..order.len() as i64).contains(&cover.as_i64()?) {
+            return None;
+        }
+    }
+    if doc
+        .get("pageCount")
+        .is_some_and(|n| n.as_u64() != Some(order.len() as u64))
+    {
+        return None;
+    }
+    let root = doc.as_object_mut()?;
+    if let Some(size) = root.remove("sizeInBytes") {
+        timestamp(&size)?;
+    }
+    if let Some(extra) = root.get_mut("extraMetadata") {
+        extra
+            .as_object_mut()?
+            .retain(|k, v| !v.is_string() || !pen_setting(k));
+        if extra.as_object()?.is_empty() {
+            root.remove("extraMetadata");
+        }
+    }
+    if doc["formatVersion"] != 2 {
+        return Some(doc);
+    }
+    let group = doc.get_mut("cPages")?.as_object_mut()?;
+    let registry = group.remove("uuids")?;
+    if group
+        .keys()
+        .any(|k| !matches!(k.as_str(), "original" | "lastOpened" | "pages"))
+    {
+        return None;
+    }
+    let rows = registry.as_array()?;
+    if rows
+        .iter()
+        .any(|r| r.as_object().is_none_or(|m| m.len() != 2))
+    {
+        return None;
+    }
+    let (authors, ids) = authors(rows)?;
+    let mut names = authors.keys().collect::<Vec<_>>();
+    names.sort_unstable();
+    group.insert("uuids".into(), json!(names));
+    let slots: HashMap<_, _> = authors
+        .into_iter()
+        .map(|(uuid, slot)| (slot, uuid))
+        .collect();
+    let normalize = |r: &mut Value| {
+        let (slot, n) = revision(r)?;
+        if r["timestamp"] != format!("{slot}:{n}")
+            || n >= 1 << 48
+            || r.as_object()?.len() != 2
+            || r.get("value").is_none()
+        {
+            return None;
+        }
+        if slot != 0 {
+            r["timestamp"] = format!("{}:{n}", slots.get(&slot)?).into();
+        }
+        Some(())
+    };
+    if let Some(r) = group.get_mut("original") {
+        normalize(r)?;
+    }
+    if let Some(mut opened) = group.remove("lastOpened") {
+        normalize(&mut opened)?;
+        let id = opened["value"].as_str()?;
+        if !id.is_empty() && !uuid(id) {
+            return None;
+        }
+    }
+    let pages = group.get_mut("pages")?.as_array_mut()?;
+    clock(pages, &ids, true)?;
+    for p in &mut *pages {
+        let fields = p.as_object_mut()?;
+        if fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "id" | "idx"
+                    | "template"
+                    | "deleted"
+                    | "redir"
+                    | "modifed"
+                    | "scrollTime"
+                    | "verticalScroll"
+            )
+        }) {
+            return None;
+        }
+        for key in ["idx", "template", "deleted", "redir"] {
+            if let Some(r) = fields.get_mut(key) {
+                normalize(r)?;
+            }
+        }
+        if let Some(modified) = fields.remove("modifed") {
+            timestamp(&modified)?;
+        }
+        if let Some(mut time) = fields.remove("scrollTime") {
+            normalize(&mut time)?;
+            time["value"].as_str()?;
+        }
+        if let Some(mut offset) = fields.remove("verticalScroll") {
+            normalize(&mut offset)?;
+            offset["value"].as_f64()?;
+        }
+    }
+    pages.sort_unstable_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+    Some(doc)
+}
+
+pub(crate) fn same_catalogue(a: &[u8], b: &[u8]) -> bool {
+    let parse = |v| serde_json::from_slice(v).ok().and_then(structure);
+    parse(a).zip(parse(b)).is_some_and(|(a, b)| a == b)
+}
+
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
+    if same_catalogue(prior, next) {
+        return Some(PageChanges::default());
+    }
     let mut old: Value = serde_json::from_slice(prior).ok()?;
     let mut new: Value = serde_json::from_slice(next).ok()?;
     let cover = |v: &Value| {
@@ -419,12 +582,16 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
         {
             return None;
         }
+        if v["coverPageNumber"] == -1 {
+            return Some(String::new());
+        }
         let index = v.get("coverPageNumber").map_or(Some(0), Value::as_u64)?;
         ids.get(usize::try_from(index).ok()?).cloned()
     };
     let old_cover = cover(&old)?;
     // Once the old cover is retired a subsequent reorder can move its successor.
-    if cover(&new)? != old_cover && live_order(&new)?.contains(&old_cover) {
+    if cover(&new)? != old_cover && (old_cover.is_empty() || live_order(&new)?.contains(&old_cover))
+    {
         return None;
     }
     let (_, prior_slots) = authors(old["cPages"]["uuids"].as_array()?)?;
@@ -824,18 +991,32 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
         &actor
     )
     .is_err());
-    let swapped = reorder_pages(&original, vec![b.clone(), a.clone()], &actor).unwrap();
+    let mut last = initial.clone();
+    last["coverPageNumber"] = json!(-1);
+    let order = vec![b.clone(), a.clone()];
+    let dynamic = reorder_pages(last.to_string().as_bytes(), order.clone(), &actor).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&dynamic).unwrap()["coverPageNumber"],
+        -1
+    );
+    let swapped = reorder_pages(&original, order, &actor).unwrap();
     let back = reorder_pages(&swapped, vec![a, b], &actor).unwrap();
     assert!(check_catalogue(&original, &back).is_some());
     let next: Value = serde_json::from_slice(&swapped).unwrap();
     assert_eq!(next["coverPageNumber"], 1);
     assert_eq!(next["cPages"]["pages"][2], initial["cPages"]["pages"][2]);
+    let mut view = next.clone();
+    view["extraMetadata"] = json!({"LastPen":"marker"});
+    assert!(same_catalogue(&swapped, view.to_string().as_bytes()));
+    view["extraMetadata"] = json!({"LastCustomIdentity":"other"});
+    assert!(!same_catalogue(&swapped, view.to_string().as_bytes()));
     let mut extra = next.clone();
     extra["cPages"]["uuids"]
         .as_array_mut()
         .unwrap()
         .push(json!({"first":initial["cPages"]["pages"][0]["id"],"second":65535}));
     assert!(check_catalogue(&original, extra.to_string().as_bytes()).is_none());
+    assert!(!same_catalogue(&swapped, extra.to_string().as_bytes()));
     for (path, value) in [
         ("/coverPageNumber", json!(0)),
         ("/cPages/uuids/0/second", json!(2)),

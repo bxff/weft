@@ -1026,6 +1026,10 @@ export class Notebook {
                 if (key.endsWith('/overlay')) continue
                 const [prior, incoming, current] = await triple(key)
                 if (!prior || !incoming || !current) throw Error('Incomplete revision')
+                if (key === 'content') {
+                    changes.resolve(key, current, current)
+                    continue
+                }
                 if (key === 'metadata') {
                     changes.resolve_metadata(prior, incoming, current)
                     continue

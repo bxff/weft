@@ -718,7 +718,9 @@ impl Relay {
             let read = |tip: &str| log.read(tip, &key)?.ok_or_else(invalid);
             let base = h.merge_base(&source).map_err(io::Error::other)?;
             let live = read(&parent)?;
-            if key == "metadata" {
+            if key == "content" {
+                changes.resolve(key.clone(), live.clone(), live)
+            } else if key == "metadata" {
                 changes.resolve_metadata(&read(&base)?, &read(&source)?, live)
             } else {
                 let conflict = || io::Error::other("Overlapping edits");

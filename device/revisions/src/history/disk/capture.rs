@@ -77,10 +77,14 @@ impl Journal {
     /// Keep the actual tablet bytes when registering independently edited
     /// pages or reading positions against the same native snapshot.
     pub fn independent_file(&self, pin: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
-        if key == "metadata" {
-            return Ok(self
-                .read_entry(pin, key)?
-                .is_some_and(|before| crate::catalogue::independent_metadata(&before, bytes)));
+        if matches!(key, "metadata" | "content") {
+            return Ok(self.read_entry(pin, key)?.is_some_and(|before| {
+                if key == "metadata" {
+                    crate::catalogue::independent_metadata(&before, bytes)
+                } else {
+                    crate::catalogue::same_catalogue(&before, bytes)
+                }
+            }));
         }
         Ok(native_ink(key)
             && crate::ink::framed(bytes)
