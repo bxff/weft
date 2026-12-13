@@ -97,13 +97,20 @@ impl Slots {
     }
 
     fn key(&self, data: &mut &[u8], code: u8) -> Option<Key> {
+        let (key, missing) = self.stamp(data, code)?;
+        missing.is_none().then_some(key)
+    }
+
+    // An older tablet could drop the author of a stroke or image timestamp.
+    // Keep the original slot, never applying this exception to a real link.
+    fn stamp(&self, data: &mut &[u8], code: u8) -> Option<(Key, Option<u8>)> {
         if code != 0 {
             tag(data, code)?;
         }
         let slot = *data.split_off_first()?;
         let mapped = self.0[slot as usize];
-        require(slot == 0 || mapped != 0)?;
-        Some((mapped, var(data)?))
+        let missing = (slot != 0 && mapped == 0).then_some(slot);
+        Some(((missing.unwrap_or(mapped), var(data)?), missing))
     }
 }
 
@@ -222,8 +229,12 @@ struct Item<'a> {
     value: Value<'a>,
 }
 
+// Missing timestamp slot and the mapped origin of an older image placement.
+type Unbound = (u8, Key);
+
 impl<'a> Item<'a> {
-    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<Self> {
+    fn read(header: Header, mut b: &'a [u8], s: &Slots) -> Option<(Self, Option<Unbound>)> {
+        let mut unbound = None;
         let parent = s.key(&mut b, 0x1f)?;
         let links = Links::read(&mut b, s)?;
         let kind = header[3];
@@ -239,12 +250,13 @@ impl<'a> Item<'a> {
                 require(node != END && node != ROOT && node != parent)?;
                 Value::Group(node)
             } else if kind == 15 {
-                Value::Image(Placement::read(&mut val, s)?)
+                Value::Image(Placement::read(&mut val, s, &mut unbound)?)
             } else {
                 let start = val;
                 pen_payload(&mut val, header[2], true)?;
                 let pen = &start[..start.len() - val.len()];
-                let time = s.key(&mut val, 0x6f)?;
+                let (time, missing) = s.stamp(&mut val, 0x6f)?;
+                unbound = missing.map(|slot| (slot, END));
                 let moved = if val.first() == Some(&0x7f) {
                     Some(s.key(&mut val, 0x7f)?)
                 } else {
@@ -263,12 +275,13 @@ impl<'a> Item<'a> {
         } else {
             Value::Opaque(b)
         };
-        Some(Self {
+        let item = Self {
             header,
             parent,
             links,
             value,
-        })
+        };
+        Some((item, unbound))
     }
     fn write(&self, w: &mut Writer) {
         w.frame(&self.header, |w| {
@@ -321,6 +334,7 @@ pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<(
     let slots = Slots::new(&table, &table)?;
     let prior = Page::read(parent, &Slots::new(&authors(parent)?, &table)?)?;
     let installed = Page::read(target, &slots)?;
+    require(installed.same_unbound(&prior))?;
     let occupied = prior.input_ranges(&[&installed.items])?;
     installed.distinct(shared_ranges(&installed.items, &[&prior.items])?)?;
     let mut target = target.strip_prefix(HEADER)?;
@@ -335,12 +349,14 @@ pub(crate) fn erased_new(parent: &[u8], target: &[u8], after: &[u8]) -> Option<(
         }
         require(kind == 5 && original[4..8] == current[4..8])?;
         let header = original[4..8].try_into().ok()?;
-        let stroke = Item::read(header, body, &slots)?;
+        let (stroke, None) = Item::read(header, body, &slots)? else {
+            return None;
+        };
         require(
             matches!(stroke.value, Value::Line(..))
                 && stroke.links.id.0 != 0
                 && covering(&occupied, stroke.links.id).is_none()
-                && Item::read(header, new, &slots)? == stroke.erase(header),
+                && Item::read(header, new, &slots)? == (stroke.erase(header), None),
         )?;
         seen = true;
     }
@@ -697,9 +713,18 @@ struct Page<'a> {
     text: Option<Text<'a>>,
     images: Vec<Registry<'a>>,
     items: Items<'a>,
+    unbound: BTreeMap<Key, Unbound>,
 }
 
 impl<'a> Page<'a> {
+    fn same_unbound(&self, other: &Self) -> bool {
+        self.unbound == other.unbound
+            && self
+                .unbound
+                .keys()
+                .all(|id| self.items[id] == other.items[id])
+    }
+
     fn read(bytes: &'a [u8], s: &Slots) -> Option<Self> {
         let mut page = Self::default();
         let mut remaining = MAX_RECORDS;
@@ -771,13 +796,18 @@ impl<'a> Page<'a> {
                     Record::Images(page.images.len() - 1)
                 }
                 3..=6 | 8 | 15 => {
-                    let item = Item::read(header, b, s)?;
+                    let (item, missing) = Item::read(header, b, s)?;
                     let id = item.links.id;
                     require(page.items.insert(id, item).is_none())?;
                     if kind == 3 {
                         page.opaque.push(Opaque::Glyph(item));
                     }
-                    Record::Item(id)
+                    if let Some(stamp) = missing {
+                        page.unbound.insert(id, stamp);
+                        Record::Raw(raw)
+                    } else {
+                        Record::Item(id)
+                    }
                 }
                 0 => {
                     let key = s.key(&mut b, 0x1f)?;
@@ -893,6 +923,8 @@ pub(crate) fn merge_recording(
     let head = authors(live)?;
     let mut table = head.clone();
     table.insert(0, [0; 16]);
+    let live = Page::read(live, &Slots::new(&head, &table)?)?;
+    let reserved: BTreeSet<_> = live.unbound.values().map(|v| v.0).collect();
     let names: BTreeSet<_> = previous
         .values()
         .chain(local.values())
@@ -901,13 +933,13 @@ pub(crate) fn merge_recording(
         .collect();
     for name in names.into_iter().map(uuid) {
         if !table.values().any(|v| *v == name) {
-            let free = (1..=255).find(|k| !table.contains_key(k))?;
+            let free = (1..=255).find(|k| !table.contains_key(k) && !reserved.contains(k))?;
             table.insert(free, name);
         }
     }
     let mut base = Page::read(base, &Slots::new(&previous, &table)?)?;
     let mut local = Page::read(incoming, &Slots::new(&local, &table)?)?;
-    let live = Page::read(live, &Slots::new(&head, &table)?)?;
+    require(live.same_unbound(&base) && live.same_unbound(&local))?;
     clones::align(&mut base, &mut local, &live, &mut table, origin, aliases)?;
     let result = scene::merge(base, local, live, &table, origin, verified)?;
     result.write(&head, &table, size)

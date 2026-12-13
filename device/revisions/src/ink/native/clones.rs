@@ -152,7 +152,8 @@ pub(super) fn align<'a>(
     require(bare)?;
     for page in [&*base, &*local, live].into_iter().chain(proof.as_ref()) {
         require(
-            page.text.is_none()
+            page.unbound.is_empty()
+                && page.text.is_none()
                 && page.images.is_empty()
                 && page
                     .opaque

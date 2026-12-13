@@ -375,6 +375,29 @@ function addImage(doc: RmDocument, author: string, uuid: string, register = true
     }, { authorUuid: author })
 }
 
+test('unassigned timestamps stay on the original strokes and photos', () => {
+    const initial = RmDocument.empty(owner)
+    const pen = initial.appendLine(line(10), { authorUuid: owner })
+    const photo = addImage(initial, owner, localImage)
+    const missing = crdtId(2, 99)
+    pen.line!.timestamp = missing
+    photo.image!.uuid.timestamp = photo.image!.timestamp = missing
+    photo.extraValueData = Uint8Array.of(0x5f, 1, 7)
+    const { base, local, head } = branches(initial)
+    local.appendLine(line(20), { authorUuid: tablet })
+    head.appendLine(line(30), { authorUuid: relay })
+    const assets = [`${localImage}.png`]
+    expect(resolve(base, local, head)).toBeUndefined()
+    const result = resolve(base, local, head, true, assets)!
+    const merged = RmDocument.parse(result)
+    expect(live(merged)).toHaveLength(3)
+    expect(live(merged)[0]).toEqual(pen)
+    expect(merged.blocks.find(b => b.type === 'sceneImageItem')).toEqual(photo)
+    expect(merged.blocks.some(b => b.type === 'authorIds' && b.authors.has(2))).toBe(false)
+    live(local)[0]!.line!.timestamp = crdtId(2, 100)
+    expect(resolve(base, local, head, true, assets)).toBeUndefined()
+})
+
 test('independently verified new native image retains both branches and is repeatable', () => {
     const { base, local, head } = branches()
     addImage(local, tablet, localImage)

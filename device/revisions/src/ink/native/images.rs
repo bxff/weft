@@ -28,7 +28,7 @@ pub(in crate::ink) fn bindings(ink: &[u8]) -> Option<Vec<String>> {
         if kind == 14 {
             page.images
                 .push(Registry::read(header, body, s, &mut remaining)?);
-        } else if let Value::Image(p) = Item::read(header, body, s)?.value {
+        } else if let Value::Image(p) = Item::read(header, body, s)?.0.value {
             referenced.insert(p.id);
         }
     }
@@ -130,23 +130,29 @@ pub(super) struct Placement<'a> {
 }
 
 impl<'a> Placement<'a> {
-    pub(super) fn read(b: &mut &'a [u8], s: &Slots) -> Option<Self> {
+    pub(super) fn read(b: &mut &'a [u8], s: &Slots, unbound: &mut Option<Unbound>) -> Option<Self> {
         tag(b, 7)?;
-        let r = bytes(b, 0x1c, s)?;
-        let Field::Raw(raw) = r.value else {
-            return None;
-        };
-        let id = raw[5..].try_into().ok()?;
-        let time = s.key(b, 0x2f)?;
+        let mut reg = sub(b, 0x1c)?;
+        let (stamp, missing) = s.stamp(&mut reg, 0x1f)?;
+        let id = sub(&mut reg, 0x2c)?.try_into().ok()?;
+        let (time, other) = s.stamp(b, 0x2f)?;
+        require(reg.is_empty() && missing == other)?;
         let geometry = *b;
         sub(b, 0x3c)?;
         sub(b, 0x4c)?;
-        Some(Self {
-            stamp: r.stamp,
+        let item = Self {
+            stamp,
             id,
             time,
-            geometry,
-        })
+            geometry: &geometry[..geometry.len() - b.len()],
+        };
+        if let Some(slot) = missing {
+            let origin = s.key(b, 0x5f)?;
+            require(origin.0 != 0 && id != [0; 16])?;
+            item.verify()?;
+            *unbound = Some((slot, origin));
+        }
+        Some(item)
     }
     pub(super) fn write(&self, w: &mut Writer) {
         w.data.push(7);
@@ -276,7 +282,17 @@ impl<'a> Page<'a> {
             )?;
             p.verify()?;
         }
-        if placed.is_empty()
+        // An unbound image can only keep the same verified registration.
+        let mut pinned = self
+            .unbound
+            .keys()
+            .filter_map(|id| match self.items[id].value {
+                Value::Image(p) => Some(p.id),
+                _ => None,
+            })
+            .peekable();
+        if pinned.peek().is_none()
+            && placed.is_empty()
             && erased.is_empty()
             && (local.images == self.images || local.images == base.images)
         {
@@ -286,6 +302,14 @@ impl<'a> Page<'a> {
         let old = base.registry()?;
         let live = self.registry()?;
         let incoming = local.registry()?;
+        for id in pinned {
+            let binding = old.get(&id)?;
+            require(
+                incoming.get(&id) == Some(binding)
+                    && live.get(&id) == Some(binding)
+                    && verified.contains(binding.2.name),
+            )?;
+        }
         require(old.keys().all(|id| incoming.contains_key(id)))?;
         for (i, block) in local.images.iter().enumerate() {
             if block.entries.is_empty() || !block.extra.is_empty() {
