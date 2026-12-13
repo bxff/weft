@@ -406,7 +406,7 @@ pub fn parse_config(path: &Path, bytes: &[u8]) -> std::io::Result<CloudConfig> {
 
 /// Identity of the cloud a state file was built against: hash(url|token).
 /// Hashed so the token never sits in the state file in the clear.
-fn cloud_identity(config: &CloudConfig) -> String {
+pub fn cloud_identity(config: &CloudConfig) -> String {
     crate::store::sha256_hex(format!("{}|{}", config.url, config.token).as_bytes())
 }
 

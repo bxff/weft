@@ -135,6 +135,28 @@ impl Key {
         Ok((vault, sync.connect(&self.library, Some(self.from.clone()))?))
     }
 
+    // An unpaired tablet publishes every unknown notebook. Before changing
+    // services, read the imported directory into a temporary, empty journal.
+    pub(super) async fn check_import(
+        self,
+        sync: &relay::Connection,
+        live: &Path,
+        pin: &str,
+    ) -> io::Result<()> {
+        if self.from != pin {
+            return Err(invalid());
+        }
+        let temp = tempfile::tempdir()?;
+        let live = live.canonicalize()?;
+        let mut dir = self.open(sync, &temp.path().canonicalize()?, &live)?;
+        dir.relay.bootstrap(&dir.journal, pin).await?;
+        let (head, entries) = dir.entries(pin)?;
+        if head != pin {
+            return Err(invalid());
+        }
+        discover::check_import(live, &entries)
+    }
+
     pub(super) fn open(
         self,
         sync: &relay::Connection,

@@ -142,6 +142,7 @@ const flags = (() => {
                 cloud: { type: 'string' },
                 token: { type: 'string' },
                 profile: { type: 'string' },
+                'from-v1': { type: 'string' },
                 release: { type: 'string' },
                 notebook: { type: 'string' },
                 source: { type: 'string' },
@@ -306,6 +307,7 @@ const AUTO_REINSTALL = !flags['no-auto-reinstall']
 // --cloud + --token: connect the tablet to a weft account in the same pass.
 const CLOUD = flags.cloud?.replace(/\/+$/, '')
 const TOKEN = flags.token
+const migration = flags['from-v1']
 
 // An older daemon ignores the check flag and would start its normal service.
 // Match an emitted receipt. The compiler can inline a flag comparison
@@ -475,11 +477,13 @@ if [ "$encrypted" = 1 ] || [ "${flags.profile ? 1 : 0}" = 1 ]; then
     set -- ${flags.profile ? incoming : installed}
     if [ -e ${installed} ] || [ -L ${installed} ]; then
         set -- "$@" --cloud-config ${installed}
-    elif [ "$encrypted" = 1 ]; then
+    elif [ "$encrypted" = 1 ] || [ -e ${INSTALL_DIR}/cloud-state.json ] || [ -L ${INSTALL_DIR}/cloud-state.json ]; then
         echo 'Restore the original profile for this tablet history.' >&2
         exit 1
     fi
-    result=$(${binary} --check-encrypted-profile "$@")
+${migration ? `    test "$encrypted" = 0
+    set -- "$@" --from-v1 ${migration} --xochitl-dir /home/root/.local/share/remarkable/xochitl
+` : ''}    result=$(${binary} --check-encrypted-profile "$@")
     test "$result" = weft-encrypted-profile=v1
 fi
 stock_mask=$(systemctl is-enabled rm-sync.service 2>/dev/null) || :
@@ -595,7 +599,9 @@ if [ "$stock_active" = failed ]; then
     systemctl reset-failed rm-sync.service
 fi
 
-files_changed=1
+${migration ? `weft_attempted=1
+systemctl stop weft.service
+` : ''}files_changed=1
 rm -f ${INSTALL_DIR}/rmsyncd
 mv ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
 chmod +x ${INSTALL_DIR}/rmsyncd
@@ -1130,6 +1136,10 @@ async function restoreDuplicate(): Promise<void> {
     console.log(`Checkpoint ${preview.checkpoint}. To apply, replace --dry-run with --checkpoint followed by this digest.`)
 }
 
+if (migration !== undefined && (command !== 'setup' || !flags.profile || !/^[a-f0-9]{64}$/.test(migration))) {
+    console.error('Use weft setup --profile tablet.json --from-v1 REVISION with the revision printed by the importer.')
+    process.exit(1)
+}
 if (flags.profile !== undefined && command !== 'setup') {
     console.error('Use weft setup --profile tablet.json.')
     process.exit(1)
@@ -1164,7 +1174,7 @@ switch (command) {
         catch (e) { console.error(e instanceof Error ? e.message : 'Duplicate recovery failed'); process.exitCode = 1 }
         break
     default:
-        console.log('usage: weft <setup [--profile tablet.json] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--profile tablet.json [--from-v1 REVISION]] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2] [--cloud URL --token chd_...]|doctor|uninstall|link|restore-notebook|restore-duplicate> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)

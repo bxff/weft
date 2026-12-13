@@ -43,19 +43,86 @@ fn parent(meta: &serde_json::Value) -> Option<&str> {
     meta["parent"].as_str().filter(|p| *p != "trash")
 }
 
+fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
+    let files = inventory(root, doc)?;
+    let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
+    weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
+        .map_err(io::Error::other)?;
+    Ok(content["fileType"].as_str().ok_or_else(invalid)?.into())
+}
+
+fn documents(root: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>> {
+    Ok(fs::read_dir(root)?.filter_map(|file| {
+        file.map(|f| {
+            f.file_name()
+                .to_str()?
+                .strip_suffix(".metadata")
+                .filter(|id| uuid(id))
+                .map(str::to_owned)
+        })
+        .transpose()
+    }))
+}
+
+pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
+    let store = Store::new(root);
+    let root = &store.xochitl_dir;
+    let generation = || FileStamp::from_metadata(&root.metadata()?).ok_or_else(invalid);
+    let before = generation()?;
+    let mut visible = BTreeSet::from([""]);
+    let mut expected = BTreeMap::new();
+    for entry in entries {
+        let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+        if meta["deleted"] != true && visible.contains(meta["parent"].as_str().ok_or_else(invalid)?)
+        {
+            let item = Listing::read(&meta).ok_or_else(invalid)?;
+            if entry.book.is_none() {
+                visible.insert(&entry.document);
+            }
+            expected.insert(
+                &entry.document,
+                (item, entry.book.as_ref().map(|b| b.kind.as_str())),
+            );
+        }
+    }
+    if expected.is_empty() {
+        return Err(invalid());
+    }
+    for doc in documents(root)? {
+        let doc = doc?;
+        let meta: serde_json::Value =
+            serde_json::from_slice(&read(&root.join(format!("{doc}.metadata")))?)?;
+        if meta["deleted"] == true
+            || store
+                .parent_trashed(&doc, meta["parent"].as_str().ok_or_else(invalid)?)
+                .ok_or_else(invalid)?
+        {
+            continue;
+        }
+        let (listing, kind) = expected.remove(&doc).ok_or_else(invalid)?;
+        let actual = match meta["type"].as_str() {
+            Some("CollectionType") => None,
+            Some("DocumentType") => Some(book_kind(root, &doc)?),
+            _ => return Err(invalid()),
+        };
+        if Listing::read(&meta).as_ref() != Some(&listing) || kind != actual.as_deref() {
+            return Err(invalid());
+        }
+    }
+    if !expected.is_empty() || generation()? != before {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl Pending {
     fn new(store: &Store, doc: &str) -> io::Result<Self> {
-        let root = &store.xochitl_dir;
-        let files = inventory(root, doc)?;
-        let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
-        weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
-            .map_err(io::Error::other)?;
-        let kind = content["fileType"].as_str().ok_or_else(invalid)?;
+        let kind = book_kind(&store.xochitl_dir, doc)?;
         let random = || Vault::generate_key().map_err(io::Error::other);
         Ok(Self {
             library: hex::encode(&random()?[..16]),
             key: hex::encode(random()?),
-            kind: kind.into(),
+            kind,
             stock: store.stock_owns_index,
             stock_files: Files::new(),
             log: None,
@@ -313,21 +380,14 @@ impl Directory {
                 .iter()
                 .map(|entry| entry.document.to_ascii_lowercase()),
         );
-        for file in fs::read_dir(&state.store.xochitl_dir)? {
-            let name = file?.file_name();
-            let Some(doc) = name
-                .to_str()
-                .and_then(|n| n.strip_suffix(".metadata"))
-                .filter(|id| uuid(id))
-            else {
-                continue;
-            };
-            if !seen.insert(doc.to_ascii_lowercase()) || stock.is_some_and(|f| !f(doc)) {
+        for doc in documents(&state.store.xochitl_dir)? {
+            let doc = doc?;
+            if !seen.insert(doc.to_ascii_lowercase()) || stock.is_some_and(|f| !f(&doc)) {
                 continue;
             }
             // Xochitl can publish metadata before a book's backing files.
             // A partial entry is retried on the next pass.
-            match self.discover(doc.into(), &state.store) {
+            match self.discover(doc, &state.store) {
                 Ok(Some(folder)) => additions.push(folder),
                 Err(e) => eprintln!("Encrypted discovery pending: {e}"),
                 _ => (),

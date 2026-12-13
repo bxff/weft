@@ -202,12 +202,15 @@ fn check_books(encrypted: &[Enrollment], sync: Option<&relay::Connection>) -> io
 }
 
 pub fn read_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
-    const MAX: u64 = 1 << 20;
+    read_private_path(path, 1 << 20)
+}
+
+fn read_private_path(path: &Path, limit: u64) -> io::Result<(File, Vec<u8>)> {
     let path = std::path::absolute(path)?;
     let parent =
         crate::native_capture::directory(&path.parent().ok_or_else(invalid)?.canonicalize()?)?;
-    let file = regular_file(&parent, path.file_name().ok_or_else(invalid)?, MAX)?;
-    let bytes = crate::store::read_stable(&file, MAX, None)?;
+    let file = regular_file(&parent, path.file_name().ok_or_else(invalid)?, limit)?;
+    let bytes = crate::store::read_stable(&file, limit, None)?;
     Ok((file, bytes))
 }
 
@@ -264,10 +267,46 @@ fn extends_key(new: &str, old: &str) -> bool {
         .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-pub fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
+pub async fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
     match args {
         [flag, staged] if flag == "--check-encrypted-profile" => {
             identity(staged)?;
+        }
+        [flag, staged, config, previous, from, pin, root, live]
+            if flag == "--check-encrypted-profile"
+                && config == "--cloud-config"
+                && from == "--from-v1"
+                && root == "--xochitl-dir" =>
+        {
+            let path = Path::new(previous);
+            let (_, old) = read_config(path)?;
+            let legacy = crate::cloud::parse_config(path, &old)?;
+            if !legacy
+                .token
+                .strip_prefix("chd_")
+                .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(invalid());
+            }
+            #[derive(Deserialize)]
+            struct Previous {
+                cloud_identity: String,
+            }
+            let (_, state) = read_private_path(&path.with_file_name("cloud-state.json"), 64 << 20)?;
+            if crate::cloud::config_object::<Previous>(&state)?.cloud_identity
+                != crate::cloud::cloud_identity(&legacy)
+            {
+                return Err(invalid());
+            }
+            let (file, bytes) = read_config(Path::new(staged))?;
+            require_private(&file, "Private notebook configuration required")?;
+            let Profile::Directory { directory, sync } = crate::cloud::config_object(&bytes)?
+            else {
+                return Err(invalid());
+            };
+            directory
+                .check_import(&sync, Path::new(live), pin.to_str().ok_or_else(invalid)?)
+                .await?;
         }
         [flag, staged, config, previous]
             if flag == "--check-encrypted-profile" && config == "--cloud-config" =>

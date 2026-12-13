@@ -192,7 +192,7 @@ async fn main() {
         let flag = arg.as_encoded_bytes();
         flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")
     }) {
-        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).is_err() {
+        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).await.is_err() {
             eprintln!("Invalid encrypted profile or a different tablet pairing");
             std::process::exit(78);
         }

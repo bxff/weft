@@ -19,7 +19,7 @@ git archive 7c2d9ea9f4714e1befe1afede3132214aac8bebc | tar -x -C "$WEFT_LEGACY_R
 
 Set `WEFT_SNAPSHOT` to the database file, `WEFT_ACCOUNT` to the owner’s account ID and `WEFT_RELAY` to the destination origin. Set `WEFT_CACHE` to a new directory and `WEFT_KEY_FILE` to a new file outside it. Pick private paths for both.
 
-If a source or page is missing, set `WEFT_TABLET` to a matching copy of the tablet’s notebook folder. EPUBs need this copy because the relay kept the rendered PDF. Resolve sync exclusions and retrieve any tablet-only notebooks before converting.
+If you’ll upgrade an existing tablet, set `WEFT_TABLET` to a frozen copy of its notebook folder. You also need this copy if a source or page is missing. EPUBs need this copy because the relay kept the rendered PDF. Resolve sync exclusions and retrieve any tablet-only notebooks before converting.
 
 ```sh
 unset WEFT_API_KEY
@@ -39,5 +39,16 @@ device/target/release/examples/bridge --publish-initial
 ```
 
 The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. Open the library with the new key file on a second client and check a few pages and their history.
+
+## Switch an existing tablet
+
+Before editing anything, open the imported library and choose **Add tablet**. Save the profile. Use the revision printed by the importer and the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
+
+```sh
+bun apps/cli/src/cli.ts setup --profile tablet.json --from-v1 "$REVISION" --no-auto-reinstall
+bun apps/cli/src/cli.ts doctor
+```
+
+Setup checks the revision, names, folders and document types against the tablet before stopping sync. If the check fails, keep the original installation and compare the frozen copies. Stay online until `doctor` reports that offline history is ready. Keep this tablet’s profile for future upgrades.
 
 The old relay and its backups still contain readable data. Keep the old writers stopped during the switch.

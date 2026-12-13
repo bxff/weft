@@ -1185,6 +1185,23 @@ test('one library key follows new books and their independent saves', async () =
             // Another tablet already has the exact page from registration.
             child.kill()
             await child.exited
+            const old = join(root, 'v1'), prior = join(old, 'cloud.json'), tokenV1 = 'chd_' + 'a'.repeat(32)
+            mkdirSync(old)
+            writeFileSync(prior, JSON.stringify({ url, token: tokenV1 }))
+            const migrate = (pin = profile.directory.from) => Bun.spawn([daemon, '--check-encrypted-profile',
+                config, '--cloud-config', prior, '--from-v1', pin, '--xochitl-dir', live], { stderr: 'pipe' }).exited
+            expect(await migrate()).toBe(78)
+            const identity = new Bun.CryptoHasher('sha256').update(url + '|' + tokenV1).digest('hex')
+            const state = join(old, 'cloud-state.json')
+            writeFileSync(state, JSON.stringify([identity]))
+            expect(await migrate()).toBe(78)
+            writeFileSync(state, JSON.stringify({ cloud_identity: identity }))
+            expect(await migrate('0'.repeat(64))).toBe(78)
+            expect(await migrate()).toBe(0)
+            const extra = join(live, crypto.randomUUID() + '.metadata')
+            cpSync(published, extra)
+            expect(await migrate()).toBe(78)
+            rmSync(extra)
             writeFileSync(pageFile, blank!)
             writeFileSync(config, JSON.stringify(stale.tabletProfile(device)))
             child = start()
