@@ -315,15 +315,26 @@ impl Journal {
     }
 
     pub fn packet(&self, id: &str) -> io::Result<Vec<u8>> {
+        self.read_slot(id, &mut None)
+    }
+
+    fn read_slot(&self, id: &str, pack: &mut Option<(usize, Vec<u8>)>) -> io::Result<Vec<u8>> {
         let slot = self
             .history
             .entries
             .get_index_of(id)
             .ok_or_else(|| io::Error::other(STALE))?;
+        let group = slot / GROUP;
+        if pack.as_ref().is_some_and(|(n, _)| *n != group) {
+            *pack = None;
+        }
         let bytes = if let Some(path) = self.batches.get(&slot) {
             read_packet(path)?
-        } else if let Some(path) = self.packs.get(&(slot / GROUP)) {
-            unpack(&read_pack(path)?)?[slot % GROUP].to_vec()
+        } else if let Some(path) = self.packs.get(&group) {
+            if pack.is_none() {
+                *pack = Some((group, read_pack(path)?));
+            }
+            unpack(&pack.as_ref().unwrap().1)?[slot % GROUP].to_vec()
         } else {
             read_packet(&self.path(slot, id))?
         };
@@ -373,8 +384,11 @@ impl Journal {
         if let Some(bytes) = cache.as_ref().and_then(|path| read_packet(path).ok()) {
             reader.resume(&self.history, &bytes);
         }
+        // Nearby deltas often share a pack. Reuse one pack only for
+        // this replay so later reads still see changes on disk.
+        let mut pack = None;
         while let Some(id) = reader.next_id() {
-            let packet = self.packet(&id)?;
+            let packet = self.read_slot(&id, &mut pack)?;
             if let Some(bytes) = reader
                 .step(&self.history, &packet)
                 .map_err(io::Error::other)?

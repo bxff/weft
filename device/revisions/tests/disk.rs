@@ -232,12 +232,19 @@ fn one_checkpoint_serves_a_lineage_without_crossing_branches() {
         assert_eq!(Vault::id(&log.packet(id).unwrap()), *id);
     }
     assert!(log.ids().eq(&ids));
-    drop(log);
+    read(&log, 32);
     let pack = fs::read_dir(dir.path())
         .unwrap()
         .flatten()
         .find(|e| e.file_name().to_string_lossy().contains(".+"))
         .unwrap();
+    // Corrupt only the last packet between replays, preserving framing.
+    let mut bytes = fs::read(pack.path()).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(pack.path(), bytes).unwrap();
+    assert!(log.packet(&ids[31]).is_err());
+    assert!(log.read(&ids[31], "p/ink").is_err());
+    drop(log);
     fs::write(pack.path(), b"truncated").unwrap();
     assert!(reopen().is_err());
 }
