@@ -1,4 +1,6 @@
-# Weft
+<p>
+  <a href="https://weft.page/"><img src="./apps/web/static/weft.svg" alt="Weft" width="72" height="72"></a>
+</p>
 
 Edit reMarkable notebooks in [tldraw](https://tldraw.dev). Draw on the tablet, make changes in your browser and pick up where you left off on either device.
 
@@ -10,4 +12,4 @@ This preview encrypts notebooks on your devices. Keep your recovery key somewher
 
 **Upgrading an existing relay?** [Import a backup](./tools/migrate/README.md) into a new database. Use the browser, relay and tablet companion from the same checkout.
 
-[MIT License](./LICENSE) · [tldraw licensing](https://tldraw.dev/community/license) · [Noto fonts](./apps/web/static/licenses/noto.txt)
+Weft’s source is under the [MIT License](./LICENSE).

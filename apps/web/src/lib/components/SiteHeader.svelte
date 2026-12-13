@@ -6,7 +6,9 @@
 </script>
 
 <header class="wf-topbar">
-    <a href="/" class="wf-wordmark select-none">weft</a>
+    <a href="/" class="wf-wordmark select-none">
+        <img src="/weft.svg" alt="weft" width="38" height="38" />
+    </a>
     <nav class="wf-topnav">
         <a href="/docs" class="wf-nav">Docs</a>
         <a href="/install" class="wf-nav">Setup</a>

@@ -251,13 +251,9 @@
    ANSI-colored syntax tokens. Used by landing + docs + app chrome.
    ========================================================================= */
 @layer components {
-    /* the wordmark, set in the running font (no logo mark) */
-    .wf-wordmark {
-        font-size: 1.75rem;
-        line-height: 2.5rem; /* tangram: leading-10 */
-        font-weight: 400;
-        letter-spacing: normal;
-        color: var(--gray-f);
+    .wf-wordmark img {
+        display: block;
+        filter: drop-shadow(0 1px 1px #0002) drop-shadow(0 2px 4px #0002);
     }
     /* body link — the one blue accent */
     .wf-link {
