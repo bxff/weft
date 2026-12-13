@@ -134,7 +134,7 @@ Set `PUBLIC_CLOUD_URL` to the HTTPS relay origin in `apps/web/.env` or the front
 
 Run `bun run --cwd apps/web build` and publish `apps/web/build`. Serve `/library` from `/library.html` and keep client routes such as `/login` and `/settings/keys` reachable. Rebuild after changing public settings.
 
-For Cloudflare Pages, set `PUBLIC_CLOUD_URL`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_PAGES_PROJECT` before running `bash scripts/deploy-cf.sh`. Use local Wrangler authentication or a secret supplied outside Git.
+For Cloudflare Pages, set `PUBLIC_CLOUD_URL`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_PAGES_PROJECT` before running `bash scripts/deploy-cf.sh`. The script checks that the relay accepts the encrypted client before it publishes. Sign in with Wrangler or supply a token outside Git.
 
 ### Build the relay container separately
 

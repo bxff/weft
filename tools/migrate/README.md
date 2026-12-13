@@ -45,6 +45,8 @@ Some older browser shapes refer to strokes that have since been erased on the ta
 
 Save the printed revision ID as `REVISION`. Back up the key file, its `.originals` companion and the cache. The key opens the new library. The second file unlocks a local archive of the original page records, edits, checkpoints and drafts, including retired pages.
 
+If a synced page or image differs on the tablet, the archive keeps the tablet copy in `tablet_files`. Compare it with the relay copy before switching. Keep the frozen folder for excluded notebooks, unlisted pages and other native files.
+
 To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bun --no-env-file --no-install tools/migrate/index.ts --extract-originals`. The output contains readable JSON lines with binary fields in base64.
 
 ## Publish

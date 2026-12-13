@@ -3,7 +3,7 @@ import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync 
 import { join, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { init } from '../../device/revisions/client'
-import { catalogue, checkAccount, directory, file, type Reader } from './catalogue'
+import { catalogue, checkAccount, directory, file, tabletOriginals, type Reader } from './catalogue'
 import { digest, Invalid, json } from './history'
 import { prepare, save } from './library'
 
@@ -99,8 +99,18 @@ async function main() {
     const db: Reader & { close(): void } = new CloudStore(snapshot, { readOnly: true })
     try {
         checkAccount(db, user)
+        function* frames() {
+            yield* originals(snapshot, user, readStoredOp)
+            if (!process.env.WEFT_TABLET) return
+            let count = 0
+            for (const { bytes, ...row } of tabletOriginals(db, user, snapshot, process.env.WEFT_TABLET)) {
+                count++
+                yield { kind: 2, bytes: json({ table: 'tablet_files', row: { ...row, bytes: { base64: bytes.toString('base64') } } }) }
+            }
+            if (count) console.error(`Kept ${count} separate tablet files in the local originals. Review them before switching.`)
+        }
         async function* library() {
-            const capsule = writeCapsule(...args, originals(snapshot, user, readStoredOp))
+            const capsule = writeCapsule(...args, frames())
             verify(capsule)
             save(archive, json(capsule))
             yield* catalogue(db, user, snapshot, process.env.WEFT_TABLET)

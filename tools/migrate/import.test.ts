@@ -10,7 +10,7 @@ import { History, Vault, new_catalogue } from '../../device/target/revisions/wef
 import { startCloud } from '../../apps/cloud/src/server'
 import { json, record } from './history'
 import { prepare } from './library'
-import { catalogue } from './catalogue'
+import { catalogue, tabletOriginals } from './catalogue'
 
 async function reader() {
     if (!process.env.WEFT_LEGACY_ROOT) throw Error('Set WEFT_LEGACY_ROOT to the pinned release checkout')
@@ -28,13 +28,16 @@ test('the offline copy includes retired pages from just one owner', async () => 
     const doc = crypto.randomUUID(), page = crypto.randomUUID(), retired = crypto.randomUUID()
     const run = (mode: string, input = snapshot) => Bun.spawn([process.execPath, '--no-env-file', '--no-install',
         'tools/migrate/index.ts', mode], { env: {
-        WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: input, WEFT_ACCOUNT: 'owner', WEFT_OUTPUT: output,
+        WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: input, WEFT_ACCOUNT: 'owner', WEFT_OUTPUT: output, WEFT_TABLET: dir,
         WEFT_RELAY: 'https://relay.invalid', WEFT_CACHE: cache, WEFT_KEY_FILE: key,
     }, stdout: 'ignore', stderr: 'pipe' }).exited
     try {
         const source = new CloudStore(live)
         const ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
         const checkpoint = encodeSnapshot(ink, { shapes: [] })
+        const different = RmDocument.empty(crypto.randomUUID()).serialize()
+        mkdirSync(join(dir, doc))
+        writeFileSync(join(dir, doc, page + '.rm'), different)
         const wire = Buffer.from(JSON.stringify({ op: 'earlier', data: 'a'.repeat(512) }))
         try {
             source.putDocuments('owner', JSON.stringify({ documents: [
@@ -59,6 +62,8 @@ test('the offline copy includes retired pages from just one owner', async () => 
         expect((await Bun.file(key).json()).revision).toMatch(/^[a-f0-9]{64}$/)
         expect(await run('--extract-originals')).toBe(0)
         const rows = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line).row)
+        expect(rows.find(r => r.file === page + '.rm')?.bytes.base64).toBe(Buffer.from(different).toString('base64'))
+        expect(rows.find(r => r.page === page && !r.file)?.bytes.base64).toBe(Buffer.from(ink).toString('base64'))
         const older = rows.filter(r => r.page === retired)
         expect(older.map(r => (r.bytes ?? r.op).base64).sort()).toEqual([
             Buffer.from(checkpoint).toString('base64'), wire.toString('base64'),
@@ -140,6 +145,10 @@ test('offline history preserves checkpoint identity, reverted photos and page te
         await expect(readHistory()).rejects.toThrow('Incomplete or damaged page history')
         source.putAsset('owner', document, page, filename, image)
         source.revertToSnapshot('owner', document, page, snapshots[0]!)
+        writeFileSync(photo, Uint8Array.of(2))
+        expect([...tabletOriginals(source, 'owner', snapshot, dir)].map(row => row.file)).toContain(filename)
+        writeFileSync(photo, image)
+        expect([...tabletOriginals(source, 'owner', snapshot, dir)].map(row => row.file)).not.toContain(filename)
         const rows = (await readHistory()).map(row => Object.fromEntries(JSON.parse(row).map(
             ([name, data]: [string, string]) => [name, Buffer.from(data, 'base64')])))
         expect(rows.shift()!['page-' + page + '/name'].toString()).toBe('Introduction')
@@ -186,7 +195,9 @@ test('private tablet files never fill a gap in a direct or inherited exclusion',
         expect(() => Array.from(child!.book!.history)).toThrow('excluded item')
         const saved = RmDocument.empty(crypto.randomUUID()).serialize()
         db.putPage('owner', doc, page, '', saved, 'tablet')
+        expect([...tabletOriginals(db, 'owner', snapshot, dir)]).toEqual([])
         db.setSyncExclusions('owner', [folder, doc])
+        expect([...tabletOriginals(db, 'owner', snapshot, dir)]).toEqual([])
         const direct = (await read())[0]!
         expect(direct.excluded).toBe(true)
         expect(JSON.parse(direct.metadata).lastOpened).toBe(String(db.webOpens('owner')[0].at))

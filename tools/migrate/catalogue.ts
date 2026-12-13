@@ -2,6 +2,7 @@ import { Database } from 'bun:sqlite'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
+import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { digest, history, Invalid, json, record, type PageReader } from './history'
 import { pageNameFile } from '../../device/revisions/client'
 import type { Item } from './library'
@@ -103,6 +104,34 @@ function selection(db: Reader, user: string, snapshot: string, docs: Entry[]) {
         } finally { source.close() }
     }
     return { direct, held }
+}
+
+// A later tablet enrollment may capture independent ink, but the frozen copy
+// must also survive offline. Keep differences local, never choose a winner.
+export function* tabletOriginals(db: Reader, user: string, snapshot: string, tablet: string) {
+    const root = directory(tablet)
+    const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
+    const { held } = selection(db, user, snapshot, docs)
+    for (const { id: doc, pages } of docs) {
+        if (held.has(doc) || !uuid.test(doc)) continue
+        for (const { id: page } of pages ?? []) {
+            if (!uuid.test(page)) throw new Invalid('Invalid page')
+            const path = file(root, join(doc, page + '.rm'))
+            if (!path) continue
+            const ink = readFileSync(path)
+            const head = db.readRecoveryPage(user, doc, page, null, null)?.body
+            if (head && digest(ink) !== head.nativeSha256)
+                yield { doc, page, file: page + '.rm', bytes: ink }
+            for (const name of recoveryPage(ink).images) {
+                if (!valid_asset_filename(name)) throw new Invalid('Invalid image name')
+                const image = file(root, join(doc, page, name))
+                if (!image) continue
+                const bytes = readFileSync(image)
+                const saved = db.getAsset(user, doc, page, name)
+                if (!saved || digest(saved) !== digest(bytes)) yield { doc, page, file: name, bytes }
+            }
+        }
+    }
 }
 
 async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
