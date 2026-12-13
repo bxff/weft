@@ -1,4 +1,4 @@
-<p align="center">
+<p>
   <a href="https://weft.page/"><img src="./apps/web/static/weft.svg" alt="Weft" width="72" height="72"></a>
 </p>
 
