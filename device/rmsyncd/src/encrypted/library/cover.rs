@@ -175,7 +175,7 @@ impl Directory {
         let mut jobs = vec![];
         // One background request at a time. Walk the library in bounded
         // batches and leave the normal edit transfer slots free.
-        for _ in 0..live.len().min(8) {
+        for _ in 0..live.len().min(48) {
             let doc = &live[self.covers.next % live.len()];
             self.covers.next = (self.covers.next + 1) % live.len();
             let Some(Some(book)) = self.opened.get(doc) else {

@@ -1019,16 +1019,17 @@ fn start(
                         "notebook"
                     };
                     eprintln!("Encrypted {operation} pending: {e}");
+                    let _ = tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
+                } else {
+                    signal.received.notified().await;
                 }
-                let _ =
-                    tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
             }
         };
         tokio::join!(biased; exchange, local);
     })
 }
 
-pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
+pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching: bool) {
     let mut events = state.events.subscribe();
     let registry = Registry::default();
     let state = state.clone();
@@ -1056,21 +1057,39 @@ pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState) {
         }
     }
     tokio::spawn(async move {
+        use crate::watch::Change;
         use tokio::sync::broadcast::error::RecvError;
+        // A missed event cannot strand a save, even with a busy editor.
+        let mut scan = tokio::time::interval(Duration::from_secs(if watching { 60 } else { 5 }));
+        scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        scan.tick().await;
         loop {
-            match events.recv().await {
-                Ok((doc, _)) => {
-                    let clients = registry.lock().unwrap();
-                    if let Some((_, signal)) = clients.get(&doc).or_else(|| clients.get("")) {
-                        signal.received.notify_one();
-                    }
-                }
-                Err(RecvError::Lagged(_)) => {
-                    for (_, signal) in registry.lock().unwrap().values() {
+            let next = tokio::select! {
+                event = events.recv() => event,
+                _ = scan.tick() => Ok(Change::Rescan),
+            };
+            let clients = registry.lock().unwrap();
+            match next {
+                Ok(Change::Rescan) | Err(RecvError::Lagged(_)) => {
+                    for (_, signal) in clients.values() {
                         signal.received.notify_one();
                     }
                 }
                 Err(RecvError::Closed) => return,
+                Ok(change) => {
+                    if let Change::Book(doc) = change {
+                        if let Some((_, signal)) = clients.get(&doc) {
+                            if !signal.hidden() {
+                                signal.received.notify_one();
+                                continue;
+                            }
+                        }
+                    }
+                    // The directory also records unlisted and private saves.
+                    if let Some((_, root)) = clients.get("") {
+                        root.received.notify_one();
+                    }
+                }
             }
         }
     });
@@ -1140,6 +1159,7 @@ mod tests {
         spawn(
             enrolled,
             &test_state(Store::new(root.path().canonicalize()?)),
+            false,
         );
         tokio::time::timeout(Duration::from_secs(3), async {
             while log.lock().unwrap().ids().len() == 0 {

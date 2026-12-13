@@ -67,8 +67,14 @@ impl Signal {
         self.ready.load(Ordering::Acquire)
     }
 
-    pub fn report(&self, log: &Journal) {
-        *self.tips.lock().unwrap() = log.history().frontier();
+    pub fn report(&self, log: &Journal) -> bool {
+        let next = log.history().frontier();
+        let mut tips = self.tips.lock().unwrap();
+        if *tips == next {
+            return false;
+        }
+        *tips = next;
+        true
     }
 }
 
@@ -153,7 +159,12 @@ pub(super) async fn run(
         if result.is_ok() {
             signal.ready.store(true, Ordering::Release);
         }
-        signal.report(&journal.lock().unwrap());
+        if signal.report(&journal.lock().unwrap()) {
+            // Publish a new title or hand a revision to the stock worker.
+            if let Some(root) = &root {
+                root.received.notify_one();
+            }
+        }
         // One writer may be held while another reached the live journal.
         signal.received.notify_one();
         active = match result {

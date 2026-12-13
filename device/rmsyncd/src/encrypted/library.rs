@@ -303,10 +303,14 @@ impl Directory {
                         signal.wake.notify_one();
                     }
                 }
-                let delay = if pull || self.enrolling() == 0 && self.renewing.is_empty() {
+                let delay = if pull {
                     5
-                } else {
+                } else if self.enrolling() != 0 || !self.renewing.is_empty() {
                     1
+                } else if self.relay.window_enabled() {
+                    10
+                } else {
+                    30
                 };
                 tokio::select! {
                     _ = signal.wake.notified() => pull = true,

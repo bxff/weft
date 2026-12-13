@@ -467,7 +467,7 @@ impl Peer {
         let front = editor.dbus.as_ref().expect("paired editor bus").connection();
         let events = editor.events.clone();
         self.clone().run(front.clone(), move || {
-            let _ = events.send((String::new(), None));
+            let _ = events.send(crate::watch::Change::Directory);
         });
         crate::server::AppState {
             store: crate::store::Store::new(self.library.working.clone()).with_stock_index(),

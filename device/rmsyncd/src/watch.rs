@@ -1,141 +1,118 @@
-//! Xochitl saves through a temporary file. Coalesce the resulting events
-//! before notifying sync which notebook or page changed.
-
-use notify::{Event, EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-pub(crate) use weft_revisions::catalogue::uuid as is_uuid;
-
+//! Xochitl saves through temporary files. Wake the affected notebook once
+//! per burst. The writer rechecks the complete save before publishing it.
 use crate::server::AppState;
+use crate::store::valid_asset_filename;
+use notify::{Event, EventKind, RecursiveMode, Watcher};
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+use weft_revisions::catalogue::uuid;
 
-const DEBOUNCE: Duration = Duration::from_millis(250);
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Change {
+    Book(String),
+    Directory,
+    Rescan,
+}
 
-pub fn start(state: AppState) -> notify::Result<notify::RecommendedWatcher> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
-
+pub fn start(state: &AppState) -> notify::Result<notify::RecommendedWatcher> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let root = state.store.xochitl_dir.canonicalize()?;
+    let watched = root.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-        let Ok(event) = res else { return };
-        if !matches!(
-            event.kind,
-            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any
-        ) {
+        let Some(event) = res.ok().filter(|e| !e.need_rescan()) else {
+            let _ = tx.send(Change::Rescan);
+            return;
+        };
+        if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
         for path in event.paths {
-            match path.extension().and_then(|e| e.to_str()) {
-                Some("rm") | Some("metadata") | Some("content") => {
-                    let _ = tx.send(path);
+            if let Some(change) = changed(&watched, &path) {
+                if path.extension().is_some_and(|ext| ext == "metadata") {
+                    let _ = tx.send(Change::Directory);
                 }
-                _ => {}
+                let _ = tx.send(change);
             }
         }
     })?;
-    let root = state.store.xochitl_dir.canonicalize()?;
     watcher.watch(&root, RecursiveMode::Recursive)?;
-
-    // One owner for the debounce map. Writes during a probe wait in rx.
+    let events = state.events.clone();
     tokio::spawn(async move {
-        let mut pending = HashMap::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                path = rx.recv() => {
-                    let Some(path) = path else { return };
-                    pending.insert(path, Instant::now());
+        while let Some(first) = rx.recv().await {
+            let mut batch = HashSet::from([first]);
+            let delay = tokio::time::sleep(Duration::from_millis(250));
+            tokio::pin!(delay);
+            loop {
+                tokio::select! {
+                    _ = &mut delay => break,
+                    Some(next) = rx.recv() => { batch.insert(next); }
                 }
-                _ = tick.tick(), if !pending.is_empty() => {
-                    pending.retain(|path, stamp| {
-                        if stamp.elapsed() < DEBOUNCE { return true; }
-                        *stamp = Instant::now();
-                        !emit_change(&state, &root, path)
-                    });
-                }
+            }
+            for change in batch {
+                let _ = events.send(change);
             }
         }
     });
-
     Ok(watcher)
 }
 
-/// Returns true when the event is fully handled (or permanently skippable);
-/// false means a transient failure the debounce loop should retry.
-fn emit_change(state: &AppState, root: &Path, path: &Path) -> bool {
-    if path.parent() == Some(root) {
-        if matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("metadata" | "content")
-        ) {
-            if let Some(doc) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| is_uuid(s))
-            {
-                let _ = state.events.send((doc.to_owned(), None));
-            }
-        }
-        return true;
-    }
-    let Some((doc, page)) = doc_page_of(root, path) else {
-        return true;
+fn changed(root: &Path, path: &Path) -> Option<Change> {
+    let mut parts = path.strip_prefix(root).ok()?.iter();
+    let head = parts.next()?.to_str()?;
+    let Some(next) = parts.next() else {
+        let (doc, ext) = head.rsplit_once('.')?;
+        return (uuid(doc) && matches!(ext, "metadata" | "content" | "pagedata" | "pdf" | "epub"))
+            .then(|| Change::Book(doc.into()));
     };
-    // The encrypted writer reads and verifies the complete save.
-    match std::fs::metadata(path) {
-        Ok(_) => {}
-        // page deleted: nothing to emit
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-        // mid-rename / transient: retry
-        Err(_) => return false,
+    let next = next.to_str()?;
+    if let Some(image) = parts.next() {
+        return (uuid(head)
+            && uuid(next)
+            && valid_asset_filename(image.to_str()?)
+            && parts.next().is_none())
+        .then(|| Change::Book(head.into()));
     }
-    let _ = state.events.send((doc, Some(page)));
-    true
-}
-
-fn doc_page_of(root: &Path, path: &Path) -> Option<(String, String)> {
-    let rel = path.strip_prefix(root).ok()?;
-    let mut parts = rel.components();
-    let doc = parts.next()?.as_os_str().to_str()?.to_string();
-    let file = parts.next()?.as_os_str().to_str()?;
-    if parts.next().is_some() {
-        return None;
+    if head.strip_suffix(".thumbnails").is_some_and(uuid)
+        && next.strip_suffix(".png").is_some_and(uuid)
+    {
+        return Some(Change::Directory);
     }
-    let page = file.strip_suffix(".rm")?.to_string();
-    // real xochitl page files only: both ids must be UUIDs (rejects temp files)
-    if !is_uuid(&doc) || !is_uuid(&page) {
-        return None;
-    }
-    Some((doc, page))
+    (uuid(head) && next.strip_suffix(".rm").is_some_and(uuid)).then(|| Change::Book(head.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ROOT: &str = "/store";
-
-    fn dp(rel: &str) -> Option<(String, String)> {
-        doc_page_of(Path::new(ROOT), &Path::new(ROOT).join(rel))
-    }
-
     #[test]
-    fn doc_page_of_accepts_only_uuid_pairs() {
+    fn only_native_files_wake_a_writer() {
+        let root = Path::new("/store");
+        let check = |rel: String| changed(root, &root.join(rel));
         let doc = "11111111-1111-4111-a111-111111111111";
         let page = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        for file in [
+            format!("{doc}/{page}.rm"),
+            format!("{doc}/{page}/image.jpg"),
+            format!("{doc}.pdf"),
+            format!("{doc}.metadata"),
+        ] {
+            assert_eq!(check(file), Some(Change::Book(doc.into())));
+        }
         assert_eq!(
-            dp(&format!("{doc}/{page}.rm")),
-            Some((doc.into(), page.into()))
+            check(format!("{doc}.thumbnails/{page}.png")),
+            Some(Change::Directory)
         );
-
-        // temp files and non-uuid names
-        assert_eq!(dp(&format!("{doc}/.weft-tmp-{page}.rm")), None);
-        assert_eq!(dp(&format!(".tmp/{page}.rm")), None);
-        assert_eq!(dp(&format!("{doc}/notes.rm")), None);
-        assert_eq!(dp(&format!("{doc}/{page}X.rm")), None); // 37 chars
-        assert_eq!(dp("not-a-uuid/also-not.rm"), None);
-        // wrong nesting / extension
-        assert_eq!(dp(&format!("{doc}/sub/{page}.rm")), None);
-        assert_eq!(dp(&format!("{doc}/{page}.json")), None);
-        assert_eq!(dp(&format!("{page}.rm")), None);
+        for file in [
+            format!("{doc}/.weft-tmp-{page}.rm"),
+            format!("{doc}/notes.rm"),
+            format!("{doc}/{page}X.rm"),
+            format!("invalid/{page}.rm"),
+            format!("{doc}/sub/{page}.rm"),
+            format!("{doc}/{page}.json"),
+            format!("{page}.rm"),
+        ] {
+            assert_eq!(check(file), None);
+        }
     }
 }

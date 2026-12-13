@@ -376,7 +376,7 @@ async fn main() {
         model,
     };
 
-    let _watcher = match watch::start(state.clone()) {
+    let watcher = match watch::start(&state) {
         Ok(w) => Some(w),
         Err(e) => {
             eprintln!("watch: failed to start ({e}); change events disabled");
@@ -387,11 +387,12 @@ async fn main() {
     let offline = enrollment.as_ref().and_then(encrypted::EnrollmentSet::offline_history);
     if let Some(books) = enrollment {
         let tablet = state.clone();
+        let watching = watcher.is_some();
         tokio::spawn(async move {
             while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-            encrypted::spawn(books, &tablet);
+            encrypted::spawn(books, &tablet, watching);
         });
     }
 

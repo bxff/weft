@@ -11,8 +11,7 @@ use crate::{encrypted::OfflineHistory, store::Store};
 pub struct AppState {
     pub store: Store,
     pub dbus: Option<crate::dbus::Bus>,
-    /// Local notebook ID and, for a native page save, its page ID.
-    pub events: broadcast::Sender<(String, Option<String>)>,
+    pub events: broadcast::Sender<crate::watch::Change>,
     pub firmware: String,
     pub model: String,
 }
