@@ -19,6 +19,7 @@ pub(super) struct Signal {
     paused: AtomicBool,
     hidden: AtomicBool,
     pub(super) recording: AtomicBool,
+    pub(super) oversized: AtomicBool,
     pub(super) held: AtomicBool,
     tips: Mutex<Vec<String>>,
 }
@@ -33,6 +34,7 @@ impl Signal {
             paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
+            oversized: AtomicBool::new(false),
             held: AtomicBool::new(false),
             tips: Mutex::new(log.history().frontier()),
         })

@@ -84,9 +84,8 @@ impl Notebook {
         } else {
             marker_pin(&folder, &marker)?
         };
-        if !h.live_contains(&self.library, &tip)
+        if !h.live_range(&self.library, registered, &tip)
             || h.head(writer).is_none() && !h.is_confirmed(&tip) && !(deferred && tip == registered)
-            || h.revisions_since(&tip, Some(registered.into())).is_err()
         {
             return Err(invalid());
         }

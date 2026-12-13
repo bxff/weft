@@ -78,8 +78,12 @@ type Writers = Vec<std::sync::Weak<relay::Signal>>;
 
 #[derive(Default)]
 struct Progress {
-    writers: Option<Writers>,
+    writers: Writers,
+    scanned: bool,
     stock_pending: bool,
+    // The editor and stopped stock copy are scanned independently.
+    skipped: [usize; 2],
+    oversized: [usize; 2],
 }
 
 #[derive(Default, Clone)]
@@ -90,14 +94,22 @@ impl OfflineHistory {
         use std::sync::atomic::Ordering::Acquire;
         let progress = self.0.lock().unwrap();
         let mut waiting = 0usize;
-        health["historyPending"] = serde_json::json!(progress.writers.as_ref().map(|writers| {
-            let mut pending = writers.len();
-            for signal in writers.iter().filter_map(std::sync::Weak::upgrade) {
-                pending -= usize::from(signal.recording.load(Acquire));
+        let mut oversized = progress.oversized.iter().sum::<usize>();
+        health["historyPending"] = serde_json::json!(progress.scanned.then(|| {
+            let mut pending = progress.writers.len() + progress.skipped.iter().sum::<usize>();
+            for signal in progress.writers.iter().filter_map(std::sync::Weak::upgrade) {
+                if signal.recording.load(Acquire) {
+                    pending -= 1;
+                } else {
+                    oversized += usize::from(signal.oversized.load(Acquire));
+                }
                 waiting += usize::from(signal.held.load(Acquire));
             }
             pending
         }));
+        if oversized > 0 {
+            health["sourceOversized"] = oversized.into();
+        }
         if waiting != 0 {
             health["mergePending"] = waiting.into();
         }
@@ -506,22 +518,14 @@ impl Enrollment {
         let routes = || journal.ids().filter_map(|id| journal.route(id));
         if let Some(r) = joining {
             if let Some((_, pin)) = routes().find(|(b, _)| *b == r.writer) {
-                if !journal.history().live_contains(&library, pin)
-                    || journal
-                        .history()
-                        .revisions_since(pin, r.from.clone())
-                        .is_err()
-                    || (!nested && Some(pin) != r.from.as_deref())
+                let registered = r.from.as_deref().ok_or_else(invalid)?;
+                if !journal.history().live_range(&library, registered, pin)
+                    || !nested && pin != registered
                 {
                     return Err(invalid());
                 }
                 if nested {
-                    verify_member(
-                        &journal,
-                        r.from.as_deref().unwrap(),
-                        &document,
-                        kind.as_deref(),
-                    )?;
+                    verify_member(&journal, registered, &document, kind.as_deref())?;
                 }
                 r.from = Some(pin.to_owned());
             }
@@ -568,6 +572,12 @@ fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::
 
 fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
     let meta = path.symlink_metadata()?;
+    if matches!(key.as_str(), "pdf" | "epub") && meta.is_file() && meta.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "PDF or EPUB exceeds 128 MiB",
+        ));
+    }
     // A standalone capture must also fit a fresh tablet's asset limit.
     if !meta.is_file()
         || meta.len() > MAX_ASSET_BYTES && key.rsplit('/').next().is_some_and(valid_asset_filename)
@@ -981,6 +991,10 @@ fn start(
                     book.update(copy).await.map(drop)
                 };
                 let result = step.await;
+                signal.oversized.store(
+                    result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
+                    std::sync::atomic::Ordering::Release,
+                );
                 signal.recording.store(
                     pin.is_none() && result.is_ok() && !signal.hidden(),
                     std::sync::atomic::Ordering::Release,

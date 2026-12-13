@@ -899,6 +899,11 @@ function showHistory(result: string) {
     try { state = JSON.parse(result) }
     catch { return }
     const pending = state?.historyPending
+    const oversized = state?.sourceOversized
+    if (Number.isSafeInteger(oversized) && oversized > 0) {
+        console.log(`${oversized} ${oversized === 1 ? 'file exceeds' : 'files exceed'} the 128 MiB limit for PDFs and EPUBs.`)
+        console.log('Weft can’t save new edits to these files. Back up the originals and annotations separately.')
+    }
     const held = state?.mergePending
     if (Number.isSafeInteger(held) && held > 0) {
         console.log(`Edits are waiting to merge in ${held} ${held === 1 ? 'notebook' : 'notebooks'}.`)
@@ -908,7 +913,7 @@ function showHistory(result: string) {
     if (pending === 0) return console.log('Offline history is ready for registered notebooks.')
     console.log(pending === null ? 'Checking the library.' :
         `Offline history is pending for ${pending} ${pending === 1 ? 'notebook' : 'notebooks'}.`)
-    console.log('Stay connected and check again with weft doctor.')
+    if (pending === null || pending !== oversized) console.log('Stay connected and check again with weft doctor.')
 }
 
 function doctor(): void {

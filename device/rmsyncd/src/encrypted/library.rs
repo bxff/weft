@@ -598,7 +598,7 @@ impl Directory {
                 books.push(entry);
             }
         }
-        self.offline.0.lock().unwrap().writers = Some(writers);
+        self.offline.0.lock().unwrap().writers = writers;
         for doc in unseen {
             if let Some(job) = self.renewing.remove(&doc) {
                 job.abort();

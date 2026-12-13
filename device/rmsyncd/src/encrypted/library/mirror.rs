@@ -235,7 +235,14 @@ impl Directory {
             local.remove(doc);
             match action {
                 Ok(installed) => changed |= installed,
-                Err(e) => result = Err(e),
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::FileTooLarge {
+                        let mut progress = self.offline.0.lock().unwrap();
+                        progress.skipped[1] += 1;
+                        progress.oversized[1] += 1;
+                    }
+                    result = Err(e);
+                }
             }
         }
         result?;
@@ -663,6 +670,10 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
             format!(r#"{{"fileType":"pdf","pages":["{page}"]}}"#),
         )
     };
+    let history = directory.offline.clone();
+    let mut before = serde_json::json!({});
+    history.report(&mut before);
+    assert!(before["historyPending"].is_null());
     let mut pass = async || {
         let mut added = Vec::new();
         directory
@@ -672,7 +683,24 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
         Ok::<_, io::Error>(())
     };
     create("12345678-0000-4000-a000-000000000001")?;
+    let source = fs::OpenOptions::new().write(true).open(&pdf)?;
+    source.set_len(MAX_SOURCE_BYTES + 1)?;
+    assert!(pass().await.is_err());
+    assert!(reg.lock().unwrap().is_empty());
+    let mut health = serde_json::json!({});
+    history.report(&mut health);
+    assert_eq!(health["historyPending"], 1);
+    assert_eq!(health["sourceOversized"], 1);
+    assert_eq!(source.metadata()?.len(), MAX_SOURCE_BYTES + 1);
+    source.set_len(MAX_SOURCE_BYTES)?;
+    inventory(live.path(), doc)?;
+    drop(source);
+    create("12345678-0000-4000-a000-000000000001")?;
     pass().await?;
+    let mut health = serde_json::json!({});
+    history.report(&mut health);
+    assert_eq!(health["historyPending"], 0);
+    assert!(health.get("sourceOversized").is_none());
     fs::write(&remote, fs::read(&meta)?)?;
     assert!(pass().await.is_err());
     fs::remove_file(remote)?;
@@ -692,12 +720,8 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
         let log = &mut *log.lock().unwrap();
         for id in log.ids().cloned().collect::<Vec<_>>() {
             let (branch, parent) = log.route(&id).unwrap();
-            log.receive(
-                &id,
-                &log.packet(&id)?,
-                &branch.to_owned(),
-                &parent.to_owned(),
-            )?;
+            let route = (branch.to_owned(), parent.to_owned());
+            log.receive(&id, &log.packet(&id)?, &route.0, &route.1)?;
         }
     }
     let mut added = vec![];

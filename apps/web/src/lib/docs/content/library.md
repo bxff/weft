@@ -42,6 +42,8 @@ Open the destination folder and choose **Import PDF or .rm** while online.
 
 If an import pauses, keep the tab open, reconnect and choose **Retry import**.
 
+PDFs and EPUBs over 128 MiB stay on the tablet. Weft can’t back up new annotations on those files. Run `weft doctor` over USB to check for them.
+
 ## Download the original PDF
 
 Choose **Download original PDF** from the PDF’s menu to get the file without your Weft annotations.

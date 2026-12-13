@@ -394,6 +394,8 @@ impl Directory {
         ready: &mut Vec<Entry>,
     ) -> io::Result<Vec<String>> {
         let mut captured = Vec::new();
+        let mut skipped = 0;
+        let mut oversized = 0;
         if state.store.stock_owns_index != stock.is_some() {
             return Err(invalid());
         }
@@ -441,7 +443,11 @@ impl Directory {
             // A partial entry is retried on the next pass.
             match self.discover(doc, &state.store) {
                 Ok(Some(folder)) => additions.push(folder),
-                Err(e) => eprintln!("Encrypted discovery pending: {e}"),
+                Err(e) => {
+                    skipped += 1;
+                    oversized += usize::from(e.kind() == io::ErrorKind::FileTooLarge);
+                    eprintln!("Encrypted discovery pending: {e}");
+                }
                 _ => (),
             }
         }
@@ -494,6 +500,8 @@ impl Directory {
                 if let Err(e) =
                     pending.capture_stock(doc, &writer, state, registry, &|| active(doc))
                 {
+                    skipped += 1;
+                    oversized += usize::from(e.kind() == io::ErrorKind::FileTooLarge);
                     eprintln!("Encrypted paired registration pending: {e}");
                     continue;
                 }
@@ -501,6 +509,17 @@ impl Directory {
             // Follow a competing registration only after a verified handoff.
             if registered.contains(&doc.to_ascii_lowercase()) {
                 continue;
+            }
+            // A persisted writer can predate the source check. Count only
+            // uncaptured local state, not a completed save awaiting the relay.
+            if !pending.stock {
+                use std::sync::atomic::Ordering::Acquire;
+                let clients = registry.lock().unwrap();
+                let signal = clients.get(doc).filter(|(scope, _)| *scope == pending.library);
+                if signal.is_none_or(|(_, s)| !s.recording.load(Acquire)) {
+                    skipped += 1;
+                    oversized += usize::from(signal.is_some_and(|(_, s)| s.oversized.load(Acquire)));
+                }
             }
             // Waiting for a directory write or a photo doesn't make the
             // already recorded generation unsafe for the next stock pass.
@@ -515,6 +534,13 @@ impl Directory {
                 }
                 _ => (),
             }
+        }
+        {
+            let mut progress = self.offline.0.lock().unwrap();
+            let side = usize::from(stock.is_some());
+            progress.scanned = true;
+            progress.skipped[side] = skipped;
+            progress.oversized[side] = oversized;
         }
         if additions.is_empty() {
             return Ok(captured);
