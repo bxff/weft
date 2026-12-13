@@ -432,6 +432,8 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
+        } else if name.strip_suffix(".content.remote") == Some(doc) {
+            files.blocked |= add(&mut files.siblings, "content".into(), entry.path()).is_err();
         } else {
             files.blocked |= name.ends_with(".remote");
         }

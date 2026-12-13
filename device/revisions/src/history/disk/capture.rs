@@ -129,32 +129,37 @@ impl Journal {
         let pages = crate::catalogue::document_pages(&current).map_err(io::Error::other)?;
         if h.background(&primary) != h.background(&live)
             || keys.clone().any(|key| {
-                key != "metadata" && (!native_ink(key) || !pages.iter().any(|p| p == page(key)))
+                !matches!(key, "metadata" | "content")
+                    && (!native_ink(key) || !pages.iter().any(|p| p == page(key)))
             })
         {
             return Err(stale());
         }
-        crate::catalogue::same_background(
-            &current,
-            &content(&live)?,
-            keys.clone().filter(|&k| native_ink(k)).map(page),
-        )
-        .map_err(io::Error::other)?;
+        let published = content(&live)?;
+        let ink = keys.clone().filter(|&k| native_ink(k)).map(page);
+        crate::catalogue::same_background(&current, &published, ink.clone())
+            .map_err(io::Error::other)?;
         // A restart can leave just a subset of the already merged pages.
         // Compare before adopting, or replay would upload them again.
         let mut inputs = Vec::new();
         let mut saved = true;
         for key in keys {
             let bytes = read(key)?;
-            // A rename or move may land after the sidecar was accepted.
-            // Its original anchor, rather than today's title, proves a retry.
-            if key == "metadata" {
+            if key == "content" {
+                crate::catalogue::same_background(&published, &bytes, ink.clone())
+                    .map_err(io::Error::other)?;
+            }
+            // A move or reorder can land after we accepted the sidecar.
+            // Check the original publication before retrying a saved edit.
+            if matches!(key, "metadata" | "content") {
                 let value = hash(Some(&bytes));
-                let original = h
+                let saved_edits = h
                     .path(last)
                     .take_while(|(_, e)| e.header.branch == writer)
-                    .filter(|(_, e)| e.header.action == Action::Edit)
-                    .chain(h.path(&live))
+                    .filter(|(_, e)| e.header.action == Action::Edit);
+                let original = h
+                    .path(&live)
+                    .chain(saved_edits)
                     .find(|(_, e)| e.files.get(key).is_some_and(|f| f.value == value));
                 if let Some((id, _)) = original {
                     let (_, anchor) = h.origin(id).map_err(io::Error::other)?;
@@ -166,7 +171,11 @@ impl Journal {
                     }
                 }
             }
-            if !self.independent_file(&live, key, &bytes)? {
+            let reorder = key == "content"
+                && current == published
+                && crate::catalogue::check_catalogue(&current, &bytes)
+                    .is_some_and(|c| c.added.is_empty() && c.retired.is_empty());
+            if !reorder && !self.independent_file(&live, key, &bytes)? {
                 return Err(stale());
             }
             saved &= self.verify_entry(last, key, &bytes)?;

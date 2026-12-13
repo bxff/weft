@@ -572,6 +572,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     let id = "01234567-89ab-cdef-0123-456789abcdef";
     let key = format!("{id}/ink");
     let content = format!(r#"{{"fileType":"notebook","pages":["{id}"]}}"#);
+    let view = format!(r#"{{"fileType":"notebook","pages":["{id}"],"sizeInBytes":"10249"}}"#);
     let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
     let png = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
     let confirm = |log: &mut Journal| {
@@ -591,9 +592,11 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     let observe = |log: &mut Journal, body: Vec<u8>, image: &[u8]| {
         log.capture_siblings(
             &stock,
-            std::iter::once(key.as_str()),
+            ["content", key.as_str()].into_iter(),
             |k| {
-                Ok(if k == key {
+                Ok(if k == "content" {
+                    view.as_bytes().to_vec()
+                } else if k == key {
                     body.clone()
                 } else {
                     assert_eq!(k, asset);
@@ -643,6 +646,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     assert_eq!(observe(&mut log, edited.data, &png)?, Merged(tip.clone()));
     assert_eq!(log.ids().len(), rows);
     assert_eq!(log.read(&tip, &asset)?, Some(png));
+    assert_eq!(log.read(&tip, "content")?, Some(view.into_bytes()));
     let page = log.read(&tip, &key)?.unwrap();
     assert_eq!(crate::ink::images(&page).unwrap().len(), 1);
     assert_eq!(live_lines(&page).unwrap().len(), 1);
