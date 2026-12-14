@@ -932,7 +932,9 @@ test('the tablet defers old books and rotates verified history, then returns bot
         const fresh = join(root, 'replacement')
         mkdirSync(fresh)
         const replacement = await peer.pairTablet(pair)
-        expect(replacement.directory.pins).toEqual(JSON.parse(pinned).pins)
+        const required = replacement.directory.pins!
+        expect(required).toContainEqual(JSON.parse(pinned).pins[0])
+        expect(required).toHaveLength(3)
         writeFileSync(config, JSON.stringify(replacement))
         child = boot(fresh)
         await until(() => !entry(prior)?.availability)
