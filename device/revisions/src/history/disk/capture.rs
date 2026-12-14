@@ -95,6 +95,8 @@ impl Journal {
 
     /// First enrollment can extend a verified snapshot, never remove files.
     /// Accept only added pages, first annotations and their bound images.
+    /// A missing page (NotFound) or photo on a listed sheet can be in
+    /// transit. WouldBlock still requires verification of every present file.
     pub fn enrollment_additions(
         &self,
         pin: &str,
@@ -124,6 +126,8 @@ impl Journal {
             changes.added
         };
         let mut extra = added.clone();
+        let mut missing_ink = BTreeSet::new();
+        let mut missing_image = false;
         let affected: BTreeSet<_> = added.iter().map(|key| page(key)).collect();
         for page in pages.iter().filter(|p| affected.contains(p.as_str())) {
             let ink = format!("{page}/ink");
@@ -133,13 +137,27 @@ impl Journal {
             {
                 return Ok(false);
             }
-            let Some(images) = crate::ink::images(&read(&ink)?) else {
+            let bytes = match read(&ink) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && e.raw_os_error().is_none()
+                        && !added.contains(ink.as_str()) =>
+                {
+                    missing_ink.insert(page.as_str());
+                    continue;
+                }
+                result => result?,
+            };
+            let Some(images) = crate::ink::images(&bytes) else {
                 return Ok(false);
             };
             for name in images {
                 let asset = format!("{page}/{name}");
-                if !extra.remove(asset.as_str()) && self.history.version(pin, &asset).is_none() {
+                if !photo(&asset) {
                     return Ok(false);
+                }
+                if !extra.remove(asset.as_str()) && self.history.version(pin, &asset).is_none() {
+                    missing_image = true;
                 }
             }
         }
@@ -149,7 +167,17 @@ impl Journal {
             .history
             .tip(&self.history.live)
             .ok_or_else(|| io::Error::other(STALE))?;
-        Ok(extra.is_empty() && !added.iter().any(|key| self.history.ever_saved(tip, key)))
+        if added.iter().any(|key| self.history.ever_saved(tip, key))
+            || extra
+                .iter()
+                .any(|key| !photo(key) || !missing_ink.contains(page(key)))
+        {
+            return Ok(false);
+        }
+        if missing_image || !missing_ink.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(true)
     }
 
     /// Keep the page left by stock sync as an independent observation.
@@ -395,6 +423,17 @@ impl Journal {
         Ok(())
     }
 
+    /// Each chunk belongs to the same installed PDF or EPUB. Only a verified
+    /// delivery can change the paper under a tablet's annotations.
+    pub fn pinned_source(&self, pin: &str, key: &str) -> bool {
+        let source = source::logical(key);
+        matches!(source, "pdf" | "epub")
+            && self
+                .history
+                .version(pin, source)
+                .is_some_and(|f| f.len != 0)
+    }
+
     fn stage(
         &mut self,
         branch: &str,
@@ -425,21 +464,15 @@ impl Journal {
             {
                 continue;
             }
-            // A tablet can redownload an older original after adopting a
-            // replacement. A file scan cannot prove its ink belongs to that
-            // paper. Only a verified delivery may change a writer's source.
-            let source = source::logical(&key);
-            if matches!(source, "pdf" | "epub")
+            if self.pinned_source(base, &key)
                 && self
                     .history
                     .heads
                     .get(branch)
                     .is_some_and(|b| b.kind.fork() && b.name.is_none())
-                && self
-                    .history
-                    .version(base, source)
-                    .is_some_and(|f| f.len != 0)
             {
+                // A stale source must not mask a later file or read error.
+                inputs.try_for_each(|file| file.map(drop))?;
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "Tablet source differs from the installed original",
@@ -865,6 +898,18 @@ fn a_restarted_tablet_cannot_restore_an_old_source_under_new_ink() -> io::Result
             .capture(&writer, [Ok((key.into(), b"first".to_vec()))], || Ok(()))
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let damaged = [
+            Ok((key.into(), b"first".to_vec())),
+            Err(io::ErrorKind::InvalidData.into()),
+        ];
+        assert_eq!(
+            log.capture(&writer, damaged, || Ok(())).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        for part in ["1", "7", "parts"] {
+            assert!(log.pinned_source(&adopted, &format!("{key}.{part}")));
+        }
+        assert!(!log.pinned_source(&adopted, &ink));
         log.capture(&writer, [Ok((key.into(), b"second".to_vec()))], || Ok(()))?;
         assert_eq!(log.history.head(&writer).as_ref(), Some(&adopted));
         assert_eq!(log.read(&adopted, key)?.unwrap(), b"second");

@@ -3,11 +3,6 @@
 //! existing journal and connection.
 use super::*;
 
-// A partial download is safe to archive. A failed OS lock is not.
-fn incomplete(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::WouldBlock && error.raw_os_error().is_none()
-}
-
 impl Directory {
     #[cfg(target_os = "linux")]
     pub(super) async fn project(
@@ -52,10 +47,10 @@ impl Directory {
         store: &crate::store::Store,
         local: &mut BTreeMap<String, Native>,
         current: &dyn Fn() -> bool,
-    ) -> io::Result<BTreeSet<String>> {
+    ) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
         let root = &store.xochitl_dir;
         let mut inactive = BTreeSet::new();
-        let mut empty = Vec::new();
+        let mut empty = BTreeSet::new();
         let mut trashed = BTreeSet::new();
         let mut captured = false;
         let mut inspect = |doc: &str, native: &Native| -> io::Result<()> {
@@ -75,7 +70,10 @@ impl Directory {
             match scan()? {
                 Stock::Active => return Ok(()),
                 Stock::Partial | Stock::Excluded => (),
-                Stock::Empty => empty.push(doc.to_owned()),
+                Stock::Empty => {
+                    empty.insert(doc.to_owned());
+                    return Ok(());
+                }
                 Stock::Trash(files) => {
                     if !current() {
                         return Err(invalid());
@@ -113,10 +111,10 @@ impl Directory {
             local.get(doc).is_none_or(|f| !f.metadata)
         })?;
         self.trash[1].retain(|doc, _| trashed.contains(doc));
-        for doc in trashed.into_iter().chain(empty) {
-            local.remove(&doc);
+        for doc in trashed.iter().chain(&empty) {
+            local.remove(doc);
         }
-        Ok(inactive)
+        Ok((inactive, empty))
     }
 
     pub(super) async fn mirror(
@@ -132,9 +130,9 @@ impl Directory {
             return Err(invalid());
         }
         let root = &state.store.xochitl_dir;
-        let (mut local, inactive) = tokio::task::block_in_place(|| {
+        let (mut local, inactive, empty) = tokio::task::block_in_place(|| {
             let mut files = documents(root)?;
-            let inactive = self.inspect_stock(&state.store, &mut files, current)?;
+            let (inactive, empty) = self.inspect_stock(&state.store, &mut files, current)?;
             let allowed = |doc: &str| {
                 current()
                     && !inactive.contains(doc)
@@ -150,7 +148,7 @@ impl Directory {
                 }
             }
             self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
-            Ok::<_, io::Error>((files, inactive))
+            Ok::<_, io::Error>((files, inactive, empty))
         })?;
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
@@ -210,6 +208,26 @@ impl Directory {
                     wake: &signal.wake,
                     deliver: baseline,
                 };
+                if empty.contains(doc) {
+                    // Stock can clear a partial download but leave its directory.
+                    // Only a first install may claim it. Never remove children.
+                    let joined = book
+                        .journal
+                        .lock()
+                        .unwrap()
+                        .history()
+                        .head(&writer)
+                        .is_some();
+                    if !baseline || joined {
+                        continue;
+                    }
+                    copy.verify()?;
+                    match fs::remove_dir(root.join(doc)) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
                 match book.project(doc, copy, files, deferred).await {
                     Err(e) if files.is_some() && incomplete(&e) => continue,
                     result => result,
@@ -1185,11 +1203,11 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..8 {
+    for stage in 0..9 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
-        if stage >= 6 {
+        if matches!(stage, 6 | 7) {
             // Stock clears an incomplete download, with or without excluded
             // metadata. Neither should suppress the first install on restart.
             let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
@@ -1214,8 +1232,8 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             fs::remove_file(remote)?;
             if stage == 7 {
                 fs::remove_file(root.join(format!("{doc}.metadata")))?;
+                fs::remove_dir(root.join(doc))?;
             }
-            fs::remove_dir(root.join(doc))?;
         }
         let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
         let scope = "01".repeat(16);
@@ -1257,7 +1275,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(!log.history().replica_tips().unwrap().is_empty());
-        } else if stage < 6 {
+        } else if !matches!(stage, 6 | 7) {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -1298,11 +1316,27 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
-        if stage >= 6 {
-            assert!(
-                dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await?
-            );
+        let scan = async |dir: &mut Directory, baseline| {
+            dir.mirror(
+                &entries,
+                &reg,
+                &stock,
+                &|| true,
+                baseline,
+                (&sync, &mut vec![]),
+            )
+            .await
+        };
+        if matches!(stage, 6 | 7) {
+            if stage == 6 {
+                // Stock gets its first pass. An empty sheet directory still
+                // counts as a child and must not be removed by enrollment.
+                assert!(!scan(&mut dir, false).await?);
+                fs::create_dir(folder.join(page))?;
+                assert!(!scan(&mut dir, true).await?);
+                fs::remove_dir(folder.join(page))?;
+            }
+            assert!(scan(&mut dir, true).await?);
             assert_eq!(
                 fs::read(root.join(format!("{doc}.metadata")))?,
                 metadata.as_bytes()
@@ -1317,13 +1351,75 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             )));
             continue;
         }
+        if stage == 8 {
+            // First annotation on a sparse PDF. Stock can deliver the photo
+            // and its native placement (ink/native/tests.rs::photo) separately.
+            let name = "de000000-0000-4000-a000-000000000001.png";
+            let png = include_bytes!("../../../../../fixtures/test-photo.png");
+            let placement = hex::decode(concat!(
+                "72654d61726b61626c65202e6c696e65732066696c652c2076657273696f6e3d36202020202020202020203100000000",
+                "000009020c13000000100101010101010101010101010101010101000c13000000100202020202020202020202020202",
+                "0202020007000000000101001f010121013100190000000000010a140100000024000000003400000000440000000054",
+                "0000000010000000000101011f000b2f000031014c030000001f00011c000000000102021f00012c0a0000001f00002c",
+                "0200000000013c050000001f0000210123000000000102021f000b2c110000001f000c2c0900000007014c6179657220",
+                "313c050000001f000021011a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b610000",
+                "000003030e1c5c000000010c56000000000000de00000040a0000000000000011c320000001f020e2c2a000000280164",
+                "653030303030302d303030302d343030302d613030302d3030303030303030303030312e706e672c0a0000001f020e2c",
+                "0200000011009b0000000002020f1f000b2f020f3f00004f000054000000006c85000000071c180000001f020e2c1000",
+                "0000000000de00000040a0000000000000012f020f3c4100000010000000000000964300000000000000000000484300",
+                "0096430000803f0000000000004843000016440000803f0000803f0000000000001644000000000000803f4c19000000",
+                "06000000000100000002000000020000000300000000000000",
+            )).unwrap();
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::create_dir_all(folder.join(second))?;
+            let photo = folder.join(second).join(name);
+            let page_file = folder.join(format!("{second}.rm"));
+            fs::write(&photo, b"not a photo")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::write(&photo, png)?;
+            let unknown = folder.join(doc);
+            fs::rename(folder.join(second), &unknown)?;
+            assert!(scan(&mut dir, true).await.is_err()); // Unknown sheet.
+            fs::rename(unknown, folder.join(second))?;
+            fs::write(&page_file, ink)?;
+            assert!(scan(&mut dir, true).await.is_err()); // Existing page does not reference the file.
+            fs::remove_file(&page_file)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            fs::remove_file(&photo)?;
+            fs::write(&page_file, &placement)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            fs::write(&photo, png)?;
+            scan(&mut dir, true).await?;
+            let log = log.lock().unwrap();
+            let tip = log.history().head(&writer).unwrap();
+            assert!(log.matches_entry(&tip, &format!("{second}/{name}"), png));
+            assert!(log.matches_entry(&tip, &format!("{second}/ink"), &placement));
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("{second}/{name}"),
+                png
+            )));
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("{second}/ink"),
+                &placement
+            )));
+            continue;
+        }
         if stage == 5 {
             fs::write(root.join(format!("{doc}.metadata")), metadata)?;
             fs::write(root.join(format!("{doc}.content")), content)?;
-            assert!(
-                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await?
-            );
+            assert!(!scan(&mut dir, true).await?);
             assert!(log.lock().unwrap().history().head(&writer).is_none());
             let (_, saved) = dir
                 .local_history("stock-partial", &dir.relay.writer, doc, true)?
@@ -1335,16 +1431,10 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             // waiting, but one outside the pinned catalogue must still fail.
             let unknown = folder.join(format!("{doc}.rm"));
             fs::write(&unknown, ink)?;
-            assert!(dir
-                .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                .await
-                .is_err());
+            assert!(scan(&mut dir, true).await.is_err());
             assert_eq!(fs::read(&unknown)?, ink);
             fs::rename(unknown, folder.join(format!("{second}.rm")))?;
-            assert!(
-                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await?
-            );
+            assert!(!scan(&mut dir, true).await?);
             assert!(log.lock().unwrap().history().head(&writer).is_none());
             let (_, saved) = dir
                 .local_history("stock-partial", &dir.relay.writer, doc, true)?
@@ -1354,8 +1444,29 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 .any(|id| saved.matches_entry(id, &format!("{second}/ink"), ink)));
             drop(saved);
             fs::write(folder.join(format!("{page}.rm")), ink)?;
-            dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                .await?;
+            // Even a same-size replacement must stay private before the
+            // first join. It cannot excuse another unidentified file.
+            let path = root.join(format!("{doc}.pdf"));
+            let stale = b"%PDF-1.6\n%%EOF";
+            fs::remove_file(&path)?;
+            assert!(!scan(&mut dir, true).await?);
+            fs::write(&path, stale)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", stale)
+                && saved.matches_entry(id, &format!("{page}/ink"), ink)));
+            drop(saved);
+            let unknown = folder.join(format!("{doc}.rm"));
+            fs::write(&unknown, ink)?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(unknown)?;
+            fs::write(&path, pdf)?;
+            scan(&mut dir, true).await?;
             let tip = log.lock().unwrap().history().head(&writer).unwrap();
             for id in [page, second] {
                 assert!(log
@@ -1366,10 +1477,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             // Cloud can return a stale PDF without rolling back its ink.
             let stale = b"%PDF-1.7 stale";
             fs::write(root.join(format!("{doc}.pdf")), stale)?;
-            assert!(
-                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await?
-            );
+            assert!(!scan(&mut dir, true).await?);
             assert_eq!(
                 log.lock().unwrap().history().head(&writer).as_ref(),
                 Some(&tip)
@@ -1384,8 +1492,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             let updated = metadata.replace("12", "15");
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
             fs::write(root.join(format!("{doc}.metadata")), &updated)?;
-            dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                .await?;
+            scan(&mut dir, true).await?;
             let log = log.lock().unwrap();
             let resumed = log.history().head(&writer).unwrap();
             assert!(log.matches_entry(&resumed, "metadata", updated.as_bytes()));
@@ -1395,33 +1502,16 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         if stage >= 3 {
             // An unpublished editor change or only the first downloaded file
             // should defer this installation without blocking the stock worker.
-            assert!(
-                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await?
-            );
+            assert!(!scan(&mut dir, true).await?);
             assert!(!root.join(format!("{doc}.metadata")).exists());
             if stage == 4 {
                 fs::create_dir(&folder)?;
                 fs::write(folder.join("unrecognized"), b"keep")?;
-                assert!(dir
-                    .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
-                    .await
-                    .is_err());
+                assert!(scan(&mut dir, true).await.is_err());
             }
             continue;
         }
-        let mut pass = async || {
-            dir.mirror(
-                &entries,
-                &reg,
-                &stock,
-                &|| true,
-                false,
-                (&sync, &mut vec![]),
-            )
-            .await
-        };
-        assert!(pass().await?);
+        assert!(scan(&mut dir, false).await?);
         assert_eq!(
             fs::read(root.join(format!("{doc}.metadata")))?,
             metadata.as_bytes()
@@ -1433,9 +1523,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         ] {
             let path = root.join(format!("{doc}.{part}"));
             fs::remove_file(&path)?;
-            assert!(!pass().await?);
+            assert!(!scan(&mut dir, false).await?);
             fs::write(&path, bytes)?;
-            assert!(!pass().await?);
+            assert!(!scan(&mut dir, false).await?);
         }
         let path = root.join(format!("{doc}.metadata.remote"));
         // A PDF's first annotation can arrive before any local .rm exists.
@@ -1443,7 +1533,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         for time in ["13", "14", "14"] {
             let remote = metadata.replace("12", time);
             fs::write(&path, &remote)?;
-            assert!(!pass().await?);
+            assert!(!scan(&mut dir, false).await?);
             let log = log.lock().unwrap();
             let tip = log
                 .history()

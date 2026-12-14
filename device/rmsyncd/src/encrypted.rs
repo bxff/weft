@@ -640,13 +640,24 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
     Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
 }
 
+// A partial download is safe to archive. A failed OS lock is not.
+fn incomplete(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock && error.raw_os_error().is_none()
+}
+
+enum Snapshot {
+    Exact,
+    Editor,
+    Stock,
+}
+
 // Keep one set of candidates across the complete capture. A tablet with
 // yesterday's ink and today's metadata may match neither revision.
 fn matching_snapshot<'a>(
     log: &Journal,
     pins: Vec<(&'a str, BTreeSet<&str>, bool)>,
     inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
-    allow_independent: bool,
+    mode: Snapshot,
 ) -> io::Result<(&'a str, Vec<String>)> {
     let mut candidates = pins
         .into_iter()
@@ -655,9 +666,13 @@ fn matching_snapshot<'a>(
     for item in inputs {
         let (key, bytes) = item?;
         for i in (0..candidates.len()).rev() {
-            let (pin, added, _, independent) = &mut candidates[i];
+            let (pin, added, partial, independent) = &mut candidates[i];
             if !log.verify_entry(pin, &key, &bytes)? {
-                if allow_independent
+                if matches!(mode, Snapshot::Stock) && log.pinned_source(pin, &key) {
+                    // Keep checking every other file. A complete match at
+                    // another pin still wins over a partial stock download.
+                    *partial = true;
+                } else if !matches!(mode, Snapshot::Exact)
                     && (added.contains(key.as_str())
                         || log.independent_file(pin, &key, &bytes)?
                         || key == "metadata" && log.enrollment_metadata(pin, &bytes)?)
@@ -683,7 +698,13 @@ fn matching_snapshot<'a>(
 }
 
 fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
-    matching_snapshot(log, vec![(pin, BTreeSet::new(), false)], inputs, false).map(drop)
+    matching_snapshot(
+        log,
+        vec![(pin, BTreeSet::new(), false)],
+        inputs,
+        Snapshot::Exact,
+    )
+    .map(drop)
 }
 
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
@@ -941,7 +962,7 @@ impl Notebook {
                 // A sparse PDF is complete without ink, but the registered
                 // copy can have an annotation still in transit. Check every
                 // present byte before allowing stock to fetch missing files.
-                let partial = !expected.is_subset(&keys);
+                let mut partial = !expected.is_subset(&keys);
                 if partial && local.stock.is_none() {
                     continue;
                 }
@@ -949,21 +970,36 @@ impl Notebook {
                 // additions even while the missing files prevent enrollment.
                 let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
                 if !added.is_empty() {
-                    if self.kind.is_none()
-                        || !journal.enrollment_additions(pin, &added, |key| {
-                            let (path, stamp) = files.get(key).ok_or_else(invalid)?;
-                            read_stamped(path, stamp)
-                        })?
-                    {
+                    if self.kind.is_none() {
                         continue;
+                    }
+                    match journal.enrollment_additions(pin, &added, |key| {
+                        let (path, stamp) = files.get(key).ok_or(io::ErrorKind::NotFound)?;
+                        read_stamped(path, stamp)
+                    }) {
+                        Ok(true) => (),
+                        Ok(false) => continue,
+                        Err(e) if incomplete(&e) => {
+                            if local.stock.is_none() {
+                                continue;
+                            }
+                            partial = true;
+                        }
+                        Err(e) => return Err(e),
                     }
                     // The new pages and their checked catalogue travel together.
                     added.insert("content");
                 }
                 pins.push((pin, added, partial));
             }
-            let (selected, independent) =
-                matching_snapshot(&journal, pins, inputs, self.kind.is_some())?;
+            let mode = if self.kind.is_none() {
+                Snapshot::Exact
+            } else if local.stock.is_some() {
+                Snapshot::Stock
+            } else {
+                Snapshot::Editor
+            };
+            let (selected, independent) = matching_snapshot(&journal, pins, inputs, mode)?;
             candidates.selected = selected.to_owned();
             let selected = candidates.selected.as_str();
             verify()?;
