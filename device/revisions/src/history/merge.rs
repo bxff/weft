@@ -17,6 +17,7 @@ pub struct PageMerge {
     retry: Option<([u8; 32], bool)>,
     aliases: Vec<ink::Portable>,
     needs_original: bool,
+    undo: bool,
     result: Option<Vec<u8>>,
     observation: Option<ink::Observation>,
 }
@@ -28,6 +29,7 @@ impl History {
         parent: &str,
         source: &str,
         group: &str,
+        undo: bool,
     ) -> bool {
         let versions = |suffix: &str| {
             let key = format!("{group}/{suffix}");
@@ -42,7 +44,7 @@ impl History {
         };
         let new_ink = a != b && b != c;
         let new_shape = old != draft && draft != live;
-        new_ink || new_shape
+        new_ink || new_shape || undo
     }
 }
 
@@ -102,7 +104,7 @@ impl History {
                 // strokes. Only the merge with that object's parent can fix it.
                 self.base_at(source, parent).is_ok_and(|base| {
                     self.version(&base, &format!("{group}/overlay")) == hash(Some(&shapes))
-                        && self.projected_change(&base, parent, source, group)
+                        && self.projected_change(&base, parent, source, group, false)
                 })
             } else {
                 overlay::reconcile_overlay(bytes, bytes, &shapes).as_ref() == Some(&shapes)
@@ -210,7 +212,7 @@ impl History {
         let mut retry = None;
         let mut aliases = Vec::new();
         let mut needs_original = false;
-        let mut result = if observation.is_some() || quick.is_some() {
+        let result = if observation.is_some() || quick.is_some() {
             quick
         } else {
             let branch = &self.entries[source].header.branch;
@@ -274,28 +276,17 @@ impl History {
         };
         // A stock copy may publish a stroke before the writer's offline
         // Undo. Compare only live additions absent from the current draft.
+        let mut undo = false;
         if prior != live
             && draft != live
             && result.is_some()
             && aliases.is_empty()
             && self.heads[&self.entries[source].header.branch].kind == Action::Replica
             && self.file_saves_since(source, &base, &key).nth(1).is_some()
-            && self.observed_ink(parent, &key)
+            && self.observed_ink(parent, self.origin(source)?.1, &key)
         {
-            let saves = replaced_saves(source, &base)?;
-            if !saves.is_empty() {
-                let merged = result.as_deref().ok_or(OVERLAP)?;
-                let page =
-                    ink::observe_from(&prior, &prior, merged).filter(|page| page.matches(merged));
-                if let Some(mut page) = page.filter(|_| overlays == [None; 3]) {
-                    page.exclude(&draft).ok_or(OVERLAP)?;
-                    check = saves;
-                    observation = Some(page);
-                    result = None;
-                } else if prior == draft {
-                    return Err(OVERLAP);
-                }
-            }
+            check = replaced_saves(source, &base)?;
+            undo = !check.is_empty();
         }
         Ok(PageMerge {
             key,
@@ -308,7 +299,10 @@ impl History {
             retry,
             aliases,
             needs_original,
-            baseline: (retry.is_some() || overlays[0].is_some() && overlays[0] != overlays[1])
+            undo,
+            baseline: (undo
+                || retry.is_some()
+                || overlays[0].is_some() && overlays[0] != overlays[1])
                 .then_some(prior),
             result,
             observation,
@@ -325,6 +319,17 @@ impl PageMerge {
     pub fn check(&mut self, previous: &[u8]) -> Result<(), &'static str> {
         if hash(Some(previous)) != self.check.last().map(|(_, print)| *print) {
             return Err(STALE);
+        }
+        if self.undo {
+            ink::offline_undo(
+                self.baseline.as_deref().ok_or(STALE)?,
+                &self.draft,
+                previous,
+                self.result.as_mut().ok_or(STALE)?,
+            )
+            .ok_or(OVERLAP)?;
+            self.check.pop();
+            return Ok(());
         }
         if let Some((scope, raw)) = self.retry {
             let origin = ink::Origin::Replica {

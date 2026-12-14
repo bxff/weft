@@ -404,6 +404,52 @@ pub(crate) fn unused_aliases(ink: &[u8], aliases: &[Portable]) -> Option<()> {
     }))
 }
 
+// A stock copy can publish a pen between a tablet's offline save and
+// Undo. A later unrelated save may have reordered the page. Compare the
+// actual records, including their authors and origins, not their positions.
+pub(crate) fn offline_undo(
+    base: &[u8],
+    draft: &[u8],
+    previous: &[u8],
+    merged: &mut Vec<u8>,
+) -> Option<()> {
+    let table = authors(merged)?;
+    let mut page = Page::read(merged, &Slots::new(&table, &table)?)?;
+    let aligned = |bytes: &[u8]| {
+        // Undo can remove an author from the table entirely. Extra slots
+        // are local to this comparison and never written to the page.
+        let names = authors(bytes)?;
+        let mut target = table.clone();
+        for name in names.values() {
+            if !table.values().any(|n| n == name) {
+                let slot = (1..=255).find(|s| !target.contains_key(s))?;
+                target.insert(slot, *name);
+            }
+        }
+        Slots::new(&names, &target)
+    };
+    let occupied = |bytes: &[u8]| ranges(&Page::read(bytes, &aligned(bytes)?)?.items);
+    let (base, draft) = (occupied(base)?, occupied(draft)?);
+    let saved = Page::read(previous, &aligned(previous)?)?;
+    let mut changed = false;
+    for (&id, line) in &mut page.items {
+        if matches!(line.value, Value::Line(..))
+            && id.0 != 0
+            && covering(&base, id).is_none()
+            && covering(&draft, id).is_none()
+            && saved.items.get(&id) == Some(line)
+        {
+            require(!page.unbound.contains_key(&id) && !saved.unbound.contains_key(&id))?;
+            *line = line.erase(line.header);
+            changed = true;
+        }
+    }
+    if changed {
+        *merged = page.write(&table, &table, merged.len())?;
+    }
+    Some(())
+}
+
 pub(crate) type Moves<T = Portable> = HashMap<T, (T, [f64; 2])>;
 
 // A move must be a new line naming a single, explicitly erased predecessor.
@@ -442,18 +488,37 @@ impl Page<'_> {
             return Some(moves);
         }
         let occupied = ranges(&old.items)?;
+        // A second move can still name the original pen. Only an
+        // unambiguous incarnation in the same layer can stand in for it.
+        let mut lineage = HashMap::new();
+        for (&id, item) in &old.items {
+            if let Value::Line(_, _, Some(origin)) = item.value {
+                lineage
+                    .entry((origin, item.parent))
+                    .and_modify(|prior| *prior = None)
+                    .or_insert(Some(id));
+            }
+        }
         let mut seen = HashSet::new();
         for (&id, line) in &self.items {
             let Value::Line((b, attr), time, Some(from)) = line.value else {
                 continue;
             };
+            let from = match old.items.get(&from).map(|i| i.value) {
+                Some(Value::Line(..)) => from,
+                Some(Value::Empty) if old.items.get(&from) == self.items.get(&from) => {
+                    let Some(&Some(prior)) = lineage.get(&(from, line.parent)) else {
+                        continue;
+                    };
+                    prior
+                }
+                _ => continue,
+            };
             if !seen.insert(from) {
                 moves.remove(&from);
                 continue;
             }
-            let Some(prior) = old.items.get(&from) else {
-                continue;
-            };
+            let prior = &old.items[&from];
             let Value::Line((a, previous), stamp, _) = prior.value else {
                 continue;
             };

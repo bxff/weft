@@ -944,12 +944,11 @@ impl History {
         }
     }
 
-    fn observed_ink(&self, parent: &str, key: &str) -> bool {
-        self.path(parent)
-            .find(|(_, e)| e.files.contains_key(key))
-            .is_some_and(|(_, e)| {
-                e.header.action == Action::Merge && self.observed(&e.header.source)
-            })
+    fn observed_ink(&self, parent: &str, fork: &str, key: &str) -> bool {
+        self.file_saves_since(parent, fork, key).any(|id| {
+            let h = &self.entries[id].header;
+            h.action == Action::Merge && self.observed(&h.source)
+        })
     }
 
     // A merge refers to the frozen draft. Peers derive the same file links
@@ -1067,11 +1066,28 @@ impl History {
                 return Err("Archived history cannot replace a live page");
             }
             let explicit = files.keys().any(|k| page(k) == group);
+            // A replica can draw a pen and Undo it offline while stock
+            // publishes the intermediate page. Even a zero net change
+            // needs to reconcile both ink and its browser objects.
+            let undo = self.heads[&self.entries[source].header.branch].kind == Action::Replica
+                && keys.iter().any(|key| {
+                    if !native_ink(key)
+                        || !replaced.contains(key)
+                        || !(proposal || files.contains_key(*key))
+                    {
+                        return false;
+                    }
+                    let prior = self.version(&base, key);
+                    prior.is_some()
+                        && prior == self.version(source, key)
+                        && prior != self.version(parent, key)
+                        && self.observed_ink(parent, fork, key)
+                });
             // An overlay owns native strokes. If one changes independently,
             // resolve the pair once, including an ink-only edit on a tablet.
             let projected = proposal
                 && crate::catalogue::uuid(group)
-                && self.projected_change(&base, parent, source, group);
+                && self.projected_change(&base, parent, source, group, undo);
             if projected {
                 if restored.contains(group) {
                     return Err("Draft predates a page restore");
@@ -1118,17 +1134,7 @@ impl History {
                     && prior != incoming
                     && incoming != local;
                 edited |= prior != local || observed;
-                // A writer may have added and physically undone the exact
-                // stroke already published by a stock copy. A zero net
-                // change still needs a decision against the new live page.
-                let undo = (proposal || files.contains_key(key))
-                    && prior == incoming
-                    && prior != local
-                    && prior.is_some()
-                    && native_ink(key)
-                    && replaced.contains(key)
-                    && self.heads[&self.entries[source].header.branch].kind == Action::Replica
-                    && self.observed_ink(parent, key);
+                let undo = undo && native_ink(key);
                 drafted |= prior != incoming || undo;
                 different |= local != incoming;
                 let diverged = (prior != incoming || undo) && incoming != local;

@@ -128,6 +128,24 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             );
             assert_eq!(s["renderRevision"], "");
             assert_eq!(reconcile_overlay(&bytes, &bytes, &result).unwrap(), result);
+            // Xochitl retains the first moveId even if Weft synced in between.
+            let mut pen = data.to_vec();
+            pen[30..34].copy_from_slice(&482f32.to_le_bytes());
+            for clock in [16, 17] {
+                let mut item = next.items[&(2, clock)];
+                next.items.insert((2, clock), item.erase(item.header));
+                let id = (2, clock + 2);
+                item.links.id = id;
+                item.links.left = (2, id.1 - 1);
+                item.value = Value::Line((&pen, None), id, Some((1, clock - 2)));
+                next.items.insert(id, item);
+                next.order.push(Record::Item(id));
+            }
+            let twice = next.write(&table, &table, 0).unwrap();
+            assert_eq!(
+                reconcile_overlay(&bytes, &twice, &result),
+                reconcile_overlay(&original, &twice, overlay)
+            );
             let mut linked: serde_json::Value = serde_json::from_slice(overlay).unwrap();
             let mut arrow = linked["shapes"][0].clone();
             arrow["shapeId"] = "b".into();
@@ -877,7 +895,13 @@ fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
 #[test]
 fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
     use crate::{Journal, Vault};
-    for additional in [true, false] {
+    for (additional, overlay, intervening) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+    ] {
         for (observed, first) in [(false, false), (false, true), (true, false), (true, true)] {
             let dir = tempfile::tempdir()?;
             let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
@@ -894,6 +918,13 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             };
             let blank = page(2);
             save(&mut log, &live, &blank)?;
+            if overlay {
+                log.capture(
+                    &live,
+                    [Ok((format!("{id}/overlay"), br#"{"shapes":[]}"#.to_vec()))],
+                    || Ok(()),
+                )?;
+            }
             if observed {
                 log.fork_mirror(&writer, None)?;
             } else {
@@ -915,6 +946,16 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             stroke(&mut early, (2, 15), (2, 14), 1, false);
             save(&mut log, &stock, &early)?;
             merge(&mut log, &stock)?;
+            if intervening {
+                let mut page = Writer {
+                    data: log
+                        .read(&log.history().head(&live).unwrap(), &key)?
+                        .unwrap(),
+                    ..Default::default()
+                };
+                stroke(&mut page, (1, 17), (2, 15), 3, false);
+                save(&mut log, &live, &page)?;
+            }
             if !first {
                 merge(&mut log, &writer)?;
             }
@@ -926,6 +967,7 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             assert_eq!(lines.contains_key(&([2; 16], 14)), observed);
             assert!(lines.contains_key(&([2; 16], 15)));
             assert_eq!(lines.contains_key(&([1; 16], 16)), additional);
+            assert_eq!(lines.contains_key(&([1; 16], 17)), intervening);
         }
     }
     Ok(())
