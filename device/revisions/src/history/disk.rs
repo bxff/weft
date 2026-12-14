@@ -1216,6 +1216,29 @@ fn restart_keeps_confirmed_tips_separate_from_offline_edits() {
 
 #[cfg(all(test, feature = "relay"))]
 #[test]
+fn adoption_includes_files_inherited_from_an_offline_tab() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let (live, a, b) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let root = save(&mut log, &live, ROOT, Action::Edit, ("name", b"A"));
+    let first = save(&mut log, &a, &root, Action::Replica, ("name", b"B"));
+    let back = save(&mut log, &a, &first, Action::Edit, ("name", b"A"));
+    let other = save(&mut log, &b, &first, Action::Replica, ("text", b"note"));
+    for tip in [back, other] {
+        let (_, packet) = log.prepare_merge(&tip)?.unwrap();
+        log.append(&Vault::id(&packet), &packet)?;
+    }
+    let saved = log.delivery(&b, false)?.unwrap();
+    log.append(&Vault::id(&saved.sealed), &saved.sealed)?;
+    let tip = log.history.head(&b).unwrap();
+    assert_eq!(log.read(&tip, "name")?, Some(b"A".to_vec()));
+    assert_eq!(log.read(&tip, "text")?, Some(b"note".to_vec()));
+    assert!(log.delivery(&b, false)?.is_none());
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
 fn confirmed_edits_still_need_a_merge_after_the_receipt_pull() {
     let dir = tempfile::tempdir().unwrap();
     let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap()).unwrap();

@@ -912,8 +912,15 @@ impl History {
         (restored || imported || !files.is_empty()).then_some((header, files))
     }
 
+    // A tab can inherit unpublished files from another tab. Only a live
+    // revision or its installation on a writer replaces the entire view.
+    fn since_install(&self, tip: &str) -> impl Iterator<Item = (&str, &Entry)> {
+        self.path(tip)
+            .take_while(|(_, e)| e.header.branch != self.live && e.header.action != Action::Adopt)
+    }
+
     fn adopt(&self, h: &Header) -> Result<(Files, bool), &'static str> {
-        let (start, live) = self.origin(&h.parent)?;
+        let (_, live) = self.origin(&h.parent)?;
         let previous = &self.entries[&h.parent];
         if h.source == live
             || !self.path(&h.source).any(|(id, _)| id == live)
@@ -924,16 +931,15 @@ impl History {
         }
         let mut files = Files::new();
         let mut restored = false;
-        for (tip, stop) in [(&h.parent, start), (&h.source, live)] {
-            for (id, entry) in self.path(tip).take_while(|(id, _)| *id != stop) {
-                restored |= entry.header.branch == self.live && self.restored.contains_key(id);
-                for key in entry.files.keys() {
-                    files.entry(key.clone()).or_insert_with(|| File {
-                        value: self.version(&h.source, key),
-                        from_source: true,
-                        appended: false,
-                    });
-                }
+        let published = self.path(&h.source).take_while(|(id, _)| *id != live);
+        for (id, entry) in self.since_install(&h.parent).chain(published) {
+            restored |= self.restored.contains_key(id);
+            for key in entry.files.keys() {
+                files.entry(key.clone()).or_insert_with(|| File {
+                    value: self.version(&h.source, key),
+                    from_source: true,
+                    appended: false,
+                });
             }
         }
         files.retain(|key, file| file.value != self.version(&h.parent, key));
@@ -1808,10 +1814,7 @@ impl History {
         for b in self.heads.values() {
             if b.kind.replica() && self.needs_merge(&b.tip)? {
                 let depth = self
-                    .path(&b.tip)
-                    .take_while(|(_, e)| {
-                        e.header.branch != self.live && e.header.action != Action::Adopt
-                    })
+                    .since_install(&b.tip)
                     .filter(|(_, e)| e.header.action == Action::Replica)
                     .count();
                 tips.push((depth, b.tip.clone()));
