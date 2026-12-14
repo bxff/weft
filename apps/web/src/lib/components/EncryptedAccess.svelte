@@ -1165,7 +1165,8 @@
             {/if}
         {:else if profile}
             <p class="mb-4 text-gray-7">
-                Keep <code>tablet.json</code> private. It contains your library key and a tablet access token. You can also use it to recover your library.
+                Keep <code>tablet.json</code> private. It gives the tablet access to
+                {#if library}your library. Keep a copy for recovery.{:else}this notebook. Save <code>notebook.weft-key</code> for recovery.{/if}
                 <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
             </p>
         {:else if settings && library && account && !access.localOnly}
