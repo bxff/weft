@@ -12,6 +12,13 @@ export class PageTextError extends Error {
     constructor(readonly status: 404 | 409 | 413 | 422, message: string) { super(message) }
 }
 
+export function checkText(draft: string) {
+    if (typeof draft !== 'string' || /[\ud800-\udfff]/u.test(draft))
+        throw new PageTextError(422, 'The text contains an invalid character.')
+    if (draft.length > MAX_TEXT_UNITS)
+        throw new PageTextError(413, 'Paste up to 32,768 characters at a time.')
+}
+
 export function parseTextPage(bytes: Uint8Array) {
     let doc
     try {
@@ -96,7 +103,7 @@ export class TextHistory {
         for (const char of old) {
             const last = removed.at(-1)
             if (kept.has(char.key)) anchor = char.key
-            else if (last?.after === anchor) {
+            else if (last?.after === anchor && last.text.length + char.value.length <= MAX_TEXT_UNITS) {
                 last.text += char.value
                 last.keys.push(char.key)
             } else removed.push({ after: anchor, text: char.value, keys: [char.key] })
@@ -135,7 +142,9 @@ export class TextHistory {
         return {
             formatted,
             deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),
-            inserts: removed.map(c => ({ afterKey: c.after && crdtIdKey(live.get(c.after)!.id), text: c.text })),
+            // A deletion may span several valid pastes. Insert the last
+            // chunk first so each earlier chunk goes beside the same anchor.
+            inserts: [...removed].reverse().map(c => ({ afterKey: c.after && crdtIdKey(live.get(c.after)!.id), text: c.text })),
         }
     }
 }

@@ -598,9 +598,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         <div className="wf-dock" role="document" inert={pageBlocked}>
         {conflictDraft && (
             <div data-testid="device-text-conflict" className="wf-panel">
-                <div role="alert" className="wf-panel-head">Device text changed</div>
+                <div role="alert" className="wf-panel-head">
+                    {conflictDraft.problem ? 'Couldn’t save device text' : 'Device text changed'}
+                </div>
                 <div className="wf-panel-body" style={panelProse}>
-                    <p>Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.</p>
+                    <p>{conflictDraft.problem ?? 'Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.'}</p>
                     <p>This draft isn’t saved on this device. Copy it before closing this tab.</p>
                     <textarea
                         aria-label="Your unsaved device text"
@@ -609,6 +611,9 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
                         onFocus={(event) => event.currentTarget.select()}
                     />
                     <div>
+                        {conflictDraft.editable && (
+                            <button type="button" onClick={() => controller.editDeviceTextDraft()}>Edit draft</button>
+                        )}{' '}
                         <button type="button" onClick={() => void copyConflictDraft()}>
                             {draftCopied ? 'Copied' : 'Copy draft'}
                         </button>{' '}

@@ -1,5 +1,6 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
 import { applyOps, type ApplyResult, type NativeReplacement, type LocalOp } from './apply-ops'
+import { checkText } from './page-text'
 import type { ItemRef, OverlayDocument } from './types'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
@@ -82,8 +83,9 @@ export class OfflineSession {
 
     private validate(op: LocalOp) {
         if (op.type === 'insert-image') throw Error('An image requires its file')
-        if (op.type === 'edit-root-text' && op.create && !this.base.doc.rootTextBlock) {
-            assertNoOpaqueRootText(this.base.doc)
+        if (op.type === 'edit-root-text') {
+            if (op.create && !this.base.doc.rootTextBlock) assertNoOpaqueRootText(this.base.doc)
+            for (const run of op.inserts ?? []) if (run.text !== undefined) checkText(run.text)
         }
     }
 

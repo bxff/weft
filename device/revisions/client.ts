@@ -2,7 +2,7 @@
 // owns the credential and supplies authorization separately for each request.
 import { temporarilyUnavailable } from './offline'
 import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
-import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
+import { checkText, editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
 import { applyOps, hasLayer, sameEditInputs, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
@@ -251,11 +251,6 @@ function decodeTips(value: Uint8Array): string[] {
 
 function samePaper(a?: PageSource, b?: PageSource) {
     return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId
-}
-
-function checkText(draft: string) {
-    if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
-        throw Error('Expected valid Unicode text up to 32,768 characters')
 }
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {

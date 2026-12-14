@@ -64,7 +64,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { TextHistory, pageText, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
+import { TextHistory, pageText, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -160,7 +160,7 @@ function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
     return 'draw'
 }
 
-export type DeviceTextConflict = { text: string; richText: TLRichText }
+export type DeviceTextConflict = { text: string; richText: TLRichText; problem?: string; editable?: boolean }
 type TextProjection = { state: symbol; richText: TLRichText }
 type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null } | { from: TLRichText })
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
@@ -1679,7 +1679,7 @@ export class StudioController {
                 // Input can arrive while the IndexedDB transaction commits.
             } while (!this.disposed && this.hasUnsavedEdits)
         } catch (e) {
-            if (!this.deviceTextConflict) this.saveFailure = Symbol()
+            if (!this.deviceTextConflict && !this.textCommands.length) this.saveFailure = Symbol()
             throw e
         }
     }
@@ -1935,7 +1935,8 @@ export class StudioController {
         // an echo landing between keystrokes teleported the cursor and the
         // next characters landed at position 0 (" EDITEDHello device...").
         // Remember the exact native state behind the shape the user saw.
-        if (this.editor.getEditingShapeId() === id || this.textCommands.length) return
+        // A rejected draft keeps its rich text and the revision it was typed against.
+        if (this.editor.getEditingShapeId() === id || this.textCommands.length || this.deviceTextConflict?.editable) return
         const doc = this.session.document
         const text = doc.tree().rootText
         const block = doc.rootTextBlock
@@ -2021,6 +2022,16 @@ export class StudioController {
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
     }
 
+    editDeviceTextDraft(): void {
+        const draft = this.deviceTextConflict
+        const id = 'shape:device-text' as TLShapeId
+        if (!draft?.editable || !this.editor.getShape(id)) return
+        this.setDeviceTextConflict(null)
+        this.editor.setCurrentTool('select')
+        this.editor.setEditingShape(id)
+        if (this.editor.getEditingShapeId() !== id) this.setDeviceTextConflict(draft)
+    }
+
     useCurrentDeviceText(): void {
         this.setDeviceTextConflict(null)
         this.syncDeviceTextShape()
@@ -2073,7 +2084,7 @@ export class StudioController {
         const lines = richTextToLines(richText)
         const previous = 'from' in command ? command.from : command.base?.richText
         const formatted = !lines.every(plainParagraph) || (!!previous && !richTextToLines(previous).every(plainParagraph))
-        const { result: conflict, saved } = await this.session.applyStableLocalBatch(stage => {
+        const result = await this.session.applyStableLocalBatch(stage => {
             if (this.disposed) return false
             const before = this.session.document
             const current = before.rootTextBlock
@@ -2094,11 +2105,16 @@ export class StudioController {
             }
             this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
             return false
+        }).catch((error: unknown) => {
+            // An invalid edit needs a correction. Retrying only helps if
+            // the local write failed, so leave those errors in the queue.
+            if (!(error instanceof PageTextError)) throw error
+            return error
         })
-        if (saved && previous) this.textHistory.remember(richText, previous, saved, formatted)
-        if (conflict && !this.disposed) {
-            this.setDeviceTextConflict({ richText, text: lines.map(line => line.text).join('\n') })
-        }
+        if (result instanceof PageTextError || result.result) {
+            const issue = result instanceof PageTextError ? { problem: result.message, editable: 'base' in command } : {}
+            this.setDeviceTextConflict({ richText, text: lines.map(line => line.text).join('\n'), ...issue })
+        } else if (result.saved && previous) this.textHistory.remember(richText, previous, result.saved, formatted)
     }
 
     private planDeviceTextContent(current: string, lines: RichLine[], hasText: boolean, keys: () => readonly string[]) {
@@ -2108,7 +2124,7 @@ export class StudioController {
         // Untouched separators keep their paragraph style and anchored ink.
         const currentCp = [...current]
         const positions = keys()
-        if (positions.length !== currentCp.length) throw new Error('Device text position map is out of sync')
+        if (positions.length !== currentCp.length) throw new PageTextError(422, 'Weft couldn’t match this text to the page.')
         const diff = diffCodePoints(currentCp, [...draft])
         const deleteKeys = diff.deletes.map(index => positions[index]!)
         const inserts = diff.inserts.map(ins => ({
@@ -2131,8 +2147,8 @@ export class StudioController {
         if (!after) throw new Error('Missing native text')
         const paras = linearizeRootText(after)
         // TipTap displays one empty paragraph for a native column with no items.
-        if (!paras.length && lines.length === 1 && !lines[0]!.text && plainParagraph(lines[0]!)) return
-        if (paras.length !== lines.length) throw new Error('Could not plan native paragraphs against the pinned edit')
+        if (!paras.length && lines.length === 1 && !lines[0]!.text) return
+        if (paras.length !== lines.length) throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
             if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
@@ -2207,7 +2223,7 @@ export class StudioController {
             }
         }
         const plan = planFormatEdits(after, target)
-        if (!plan) throw new Error('Could not plan native marks against the pinned edit')
+        if (!plan) throw new PageTextError(422, 'Weft couldn’t save this formatting.')
         if (plan.deleteIds.length === 0 && plan.inserts.length === 0) return
         stage({
             type: 'edit-root-text',
