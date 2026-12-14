@@ -2830,7 +2830,7 @@ export class Notebook {
                             if (peer?.fork) authorUuid = this.editorAuthor
                             live = this.head(this.library)!
                             retry = undefined
-                            return { ...view, overlay: view.overlay!, ...(peer && { rebased: true }) }
+                            return { ...view, overlay: view.overlay! }
                         } catch (error) {
                             // Only a failed compare-and-swap proves the gesture wasn't saved.
                             if (!(error instanceof EditorConflict)) throw error
@@ -2935,7 +2935,7 @@ export class Notebook {
             // A no-op can still advance the canvas to another tab's save.
             this.useEditor(join.previous)
         }
-        return { revision, doc: saved, overlay, ...bindings }
+        return { revision, doc: saved, overlay, ...bindings, ...(join && { rebased: parseOverlay(prior) }) }
     }
 
     async pageNames(tip: string, pages?: string[]) {

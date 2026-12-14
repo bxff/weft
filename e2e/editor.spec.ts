@@ -85,11 +85,14 @@ async function replay(page: Page, action: 'Undo' | 'Redo') {
 }
 
 async function saved(page: Page) {
-    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    // Autosync can complete before the local save notice is painted.
+    const sync = button(page, 'Sync')
+    await sync.click()
+    await expect(sync).toBeEnabled()
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
 
-test('undo and redo keep an attached arrow intact after a peer deletes its target', async ({ page, browser }) => {
+for (const absent of [false, true]) test(`restore an attached arrow after its target disappears · ${absent ? 'removed' : 'visible'}`, async ({ page, browser }) => {
     const key = await createLibrary(page)
     await createItem(page, 'Diagram')
     await openNotebook(page, 'Diagram')
@@ -113,6 +116,11 @@ test('undo and redo keep an attached arrow intact after a peer deletes its targe
     await replay(page, 'Redo')
     await saved(page)
     expect(await span()).toBeCloseTo(width, 0)
+    if (absent) {
+        await replay(page, 'Undo')
+        await expect(arrow).toHaveCount(0)
+        await saved(page)
+    }
 
     const peer = await browser.newPage()
     await login(peer)
@@ -124,7 +132,12 @@ test('undo and redo keep an attached arrow intact after a peer deletes its targe
     await peer.close()
     await page.bringToFront()
     await expect(page.locator('.tl-shape[data-shape-type=geo]')).toHaveCount(1, { timeout: 12000 })
+    if (absent) {
+        await replay(page, 'Redo')
+        expect(await span()).toBeCloseTo(width, 0)
+    }
     await replay(page, 'Undo')
+    if (absent) await expect(arrow).toHaveCount(0)
     await replay(page, 'Redo')
     expect(await span()).toBeCloseTo(width, 0)
     await button(page, 'Close').click()
@@ -132,8 +145,7 @@ test('undo and redo keep an attached arrow intact after a peer deletes its targe
     expect(await span()).toBeCloseTo(width, 0)
 })
 
-for (const change of ['text', 'delete'] as const) test('undo and redo a move after a peer ' +
-    (change === 'delete' ? 'deletes the label' : 'edits the label'),
+for (const change of ['text', 'delete', 'move and return'] as const) test('undo and redo a move after a peer edit · ' + change,
     async ({ page, browser }) => {
         const key = await createLibrary(page)
         await createItem(page, 'Labels')
@@ -155,6 +167,16 @@ for (const change of ['text', 'delete'] as const) test('undo and redo a move aft
         await unlock(other, key)
         await openNotebook(other, 'Labels')
         const peer = other.locator('.tl-shape[data-shape-type=text]')
+        if (change === 'move and return') {
+            // Same final text and position as the text-only case. The peer
+            // now owns both. Download all three saves in one exchange.
+            await page.context().setOffline(true)
+            await peer.click()
+            for (const key of ['ArrowLeft', 'ArrowRight']) {
+                await other.keyboard.press('Shift+' + key)
+                await saved(other)
+            }
+        }
         if (change === 'delete') {
             await peer.click()
             await other.keyboard.press('Delete')
@@ -164,7 +186,9 @@ for (const change of ['text', 'delete'] as const) test('undo and redo a move aft
             await other.keyboard.type('Peer')
             await other.keyboard.press('Escape')
             await expect(peer).toContainText('Peer')
+            await saved(other)
         }
+        if (change === 'move and return') await page.context().setOffline(false)
         await page.bringToFront()
         const check = () => change === 'delete' ? expect(label).toHaveCount(0, { timeout: 12000 })
             : expect(label).toContainText('Peer', { timeout: 12000 })
@@ -172,9 +196,10 @@ for (const change of ['text', 'delete'] as const) test('undo and redo a move aft
         await other.close()
         for (const action of ['Undo', 'Redo'] as const) {
             await replay(page, action)
-            if (change === 'text') {
-                await saved(page)
-                expect((await label.boundingBox())!.x).toBeCloseTo(box.x - (action === 'Redo' ? 100 : 0), 0)
+            if (change !== 'delete') {
+                if (change === 'text') await saved(page)
+                const moved = change !== 'text' || action === 'Redo'
+                expect((await label.boundingBox())!.x).toBeCloseTo(box.x - (moved ? 100 : 0), 0)
             }
             await check()
         }

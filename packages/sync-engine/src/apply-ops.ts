@@ -212,6 +212,16 @@ function applyLocalOps(
     const resolve = <T extends LayerRef>(ref: T) =>
         ref.clock > high && ref.authorUuid === opts.plannedAuthor ? { ...ref, authorUuid: opts.authorUuid } : ref
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
+        // The projection is written as one piece. Undo needs the last writer of
+        // each part even when several saves arrive in a single download.
+        if (existing && compareVersion(shape.version, existing.version) > 0) {
+            const { propsVersion, poseVersion, ...next } = shape
+            shape = next
+            if (JSON.stringify(existing.props) === JSON.stringify(shape.props))
+                shape.propsVersion = existing.propsVersion ?? existing.version
+            if (existing.x === shape.x && existing.y === shape.y && existing.rotation === shape.rotation)
+                shape.poseVersion = existing.poseVersion ?? existing.version
+        }
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
     }

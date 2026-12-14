@@ -41,6 +41,9 @@ export interface OverlayShape {
     kind: OverlayShapeKind
     /** Full tldraw props snapshot (semantic source of truth). */
     props: unknown
+    /** An edit to the other field keeps this field's writer. Missing means version. */
+    propsVersion?: OpVersion
+    poseVersion?: OpVersion
     x: number
     y: number
     rotation: number
@@ -83,8 +86,8 @@ export function isPageOverlay(overlay: unknown): overlay is OverlayDocument {
     if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
     if (new Set(overlay.shapes.map(shape => shape?.shapeId)).size !== overlay.shapes.length) return false
     return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
-        (shape.opacityVersion === undefined || version(shape.opacityVersion)) &&
-        (shape.browserIndexVersion === undefined || version(shape.browserIndexVersion)) &&
+        ['propsVersion', 'poseVersion', 'opacityVersion', 'browserIndexVersion'].every(key =>
+            shape[key] === undefined || version(shape[key])) &&
         'props' in shape && Number.isFinite(shape.x) && Number.isFinite(shape.y) && Number.isFinite(shape.rotation) &&
         (shape.state === 'live' || shape.state === 'detached') && version(shape.version) && typeof shape.renderRevision === 'string' &&
         Array.isArray(shape.rendered) && shape.rendered.every(part => record(part) && typeof part.partKey === 'string' &&

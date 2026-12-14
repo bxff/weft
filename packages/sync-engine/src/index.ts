@@ -1,4 +1,4 @@
-export { itemRefKey, type OpVersion, type OverlayShape } from './types'
+export { itemRefKey, type OpVersion, type OverlayDocument, type OverlayShape } from './types'
 export { RefResolver } from './refs'
 export { hasLayer, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type NativeReplacement, type NativePlacement } from './apply-ops'
 export { shapeOpacity } from './ops'

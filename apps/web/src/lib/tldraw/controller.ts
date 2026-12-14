@@ -94,6 +94,7 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
+import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
@@ -113,84 +114,6 @@ function shapeAnchor(shape: TLShape): AnchorOffset {
 }
 
 const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
-// tldraw 5.7.0 implements this history check but omits it from its public types.
-function isReplayingHistory(editor: Editor): boolean {
-    return (editor as Editor & { isReplayingHistory(): boolean }).isReplayingHistory()
-}
-
-// tldraw replays whole records, including fields the local gesture never
-// touched. Apply only its own changes against a still-matching predecessor.
-// In particular, Store.applyDiff would recreate a deleted shape on update.
-function guardHistory(editor: Editor, replayText: (from: TLRichText, to: TLRichText) => void) {
-    const store = editor.store
-    const apply = store.applyDiff
-    // A skipped delete must not authorize the opposite replay to add it back.
-    const skipped = new WeakSet<TLShape>()
-    const pose = ({ x, y, rotation, parentId }: TLShape) => ({ x, y, rotation, parentId })
-    const fields = (shape: TLShape) => ({ type: shape.type, ...pose(shape), props: shape.props, opacity: shape.opacity, index: shape.index })
-    const guarded: typeof apply = (diff, options) => {
-        if (!isReplayingHistory(editor)) return apply.call(store, diff, options)
-        const { added, updated, removed } = diff
-        const preserved = new Set<TLShapeId>()
-        for (const next of Object.values(added)) {
-            if (next.typeName === 'shape' && (skipped.has(next) || editor.getShape(next.id))) {
-                skipped.add(next)
-                preserved.add(next.id)
-                delete added[next.id]
-            }
-        }
-        for (const prior of Object.values(removed)) {
-            if (prior.typeName !== 'shape') continue
-            const live = editor.getShape(prior.id)
-            if (skipped.has(prior) || !live || live.meta.detached || !isEqual(fields(live), fields(prior))) {
-                skipped.add(prior)
-                preserved.add(prior.id)
-                delete removed[prior.id]
-            }
-        }
-        for (const [from, to] of Object.values(updated)) {
-            if (from.typeName !== 'shape' || to.typeName !== 'shape') continue
-            const live = editor.getShape(from.id)
-            if (!live || live.type !== from.type || live.meta.detached) {
-                preserved.add(from.id)
-                delete updated[from.id]
-                continue
-            }
-            // Native geometry has its own anchor and source generation check.
-            if (live.meta.rmBrush) continue
-            // The column is a projection of the native text journal. Once
-            // typing ends, never replace it with an earlier canvas snapshot.
-            if (from.type === 'device-text' && to.type === 'device-text') {
-                if (editor.getEditingShapeId() !== from.id) {
-                    delete updated[from.id]
-                    if (!isEqual(from.props.richText, to.props.richText)) replayText(from.props.richText, to.props.richText)
-                }
-                continue
-            }
-            const target = { ...live }
-            if (!isEqual(pose(from), pose(to)) && isEqual(pose(from), pose(live))) Object.assign(target, pose(to))
-            for (const key of ['props', 'index', 'opacity', 'isLocked'] as const) {
-                if (!isEqual(from[key], to[key]) && isEqual(from[key], live[key])) Object.assign(target, { [key]: to[key] })
-            }
-            if (isEqual(target, live)) delete updated[from.id]
-            else updated[from.id] = [live, target]
-        }
-        // An arrow and its bindings form one edit. Replaying only its
-        // bindings can collapse a surviving arrow onto a deleted endpoint.
-        for (const records of [added, removed]) {
-            for (const binding of Object.values(records)) {
-                if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete records[binding.id]
-            }
-        }
-        for (const [binding] of Object.values(updated)) {
-            if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete updated[binding.id]
-        }
-        apply.call(store, diff, options)
-    }
-    store.applyDiff = guarded
-    return () => { if (store.applyDiff === guarded) store.applyDiff = apply }
-}
-
 // One gesture can update content, opacity and paint order together. Retain
 // the first stroke's metadata until completion and the original edit clocks
 // across projection retries. Native moves use their original geometry instead.
@@ -328,6 +251,7 @@ export class StudioController {
     private deviceTextWork: Promise<void> | null = null
 
     private projectedDeviceText: TextProjection | null = null
+    private readonly canvasHistory = new CanvasHistory()
     private readonly textHistory = new TextHistory()
     private readonly textCommands: TextCommand[] = []
     private deviceTextConflict: DeviceTextConflict | null = null
@@ -343,7 +267,10 @@ export class StudioController {
         if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
         const { notebook } = this.opts
-        this.session = new OfflineSession(notebook.journal, () => this.refreshPage(), notebook.committed)
+        this.session = new OfflineSession(notebook.journal, (before, received) => {
+            this.remote(() => this.canvasHistory.receive(editor, before, received))
+            this.refreshPage()
+        }, notebook.committed)
         // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
         for (const kind of ['url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
             editor.registerExternalContentHandler(kind, null)
@@ -363,7 +290,7 @@ export class StudioController {
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
-        this.releaseHistory = guardHistory(editor, (from, richText) => {
+        this.releaseHistory = guardHistory(editor, this.canvasHistory, (from, richText) => {
             void this.queueText({ from, richText }).catch(() => {})
         })
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
@@ -879,7 +806,7 @@ export class StudioController {
                 index: this.displayIndex(shape),
                 props: browserOverlayProps(shape) as never,
                 opacity: displayOpacity(shape),
-                meta: { weft: true, detached: shape.state === 'detached' },
+                meta: { weft: true, detached: shape.state === 'detached', weftHistory: this.canvasHistory.stamps(shape.shapeId) },
             }))
         const toCreate = defs.filter((d) => !this.editor.getShape(d.id))
         // Skip no-op updates: every device echo re-renders the scene, and
@@ -892,7 +819,8 @@ export class StudioController {
             const live = this.editor.getShape(d.id)
             if (!live) return false
             if (live.opacity !== d.opacity || (d.index !== undefined && live.index !== d.index) ||
-                live.meta.weft !== true || live.meta.detached !== d.meta.detached) return true
+                live.meta.weft !== true || live.meta.detached !== d.meta.detached ||
+                !isEqual(live.meta.weftHistory, d.meta.weftHistory)) return true
             // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
             return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
