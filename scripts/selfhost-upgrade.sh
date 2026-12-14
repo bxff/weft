@@ -164,20 +164,23 @@ health "$old_id" || fail 'existing relay became unhealthy; leaving it alone'
 old_pin="weft-local:before-${old_image#sha256:}"
 docker tag "$old_image" "$old_pin"
 backup=$(mktemp -d "$state/backups/$(date -u +%Y%m%dT%H%M%SZ)-${prior:0:12}.XXXXXXXX")
-mkdir -- "$backup/data"
+mkdir -- "$stage/stopped"
 printf 'old_commit=%s\nold_image=%s\nold_image_pin=%s\nnew_tag=%s\nnew_commit=%s\nvolume=%s\n' "$prior" "$old_image" "$old_pin" "$tag" "$revision" "$volume" > "$backup/release.txt"
 resume_old=1
 docker stop --time 30 "$old_id" >/dev/null
-docker cp "$old_id:/data/." "$backup/data/"
-[[ -s "$backup/data/weft.db" ]] || fail 'backup is missing the database'
-bun -e '
+# Only the private staging directory sees the stopped volume. Publish the
+# same verified capture as a scheduled backup for the offline restore tool.
+docker cp "$old_id:/data/." "$stage/stopped/"
+[[ -s "$stage/stopped/weft.db" ]] || fail 'backup is missing the database'
+(cd "$stage" && bun --no-env-file -e '
     import { Database } from "bun:sqlite";
-    const db = new Database(process.argv.at(-1), { readonly: true });
+    import { publishBackup } from "./apps/cloud/src/backup";
+    const db = new Database("stopped/weft.db", { readwrite: true, create: false });
     const result = db.query("PRAGMA quick_check").all();
-    db.close();
     if (result.length !== 1 || Object.values(result[0])[0] !== "ok") process.exit(1);
-' "$backup/data/weft.db" || fail 'copied SQLite database did not pass quick_check'
-printf 'Stopped-relay backup saved at %s\n' "$backup"
+    console.log("Verified relay capture", publishBackup(db, process.argv.at(-1), 0));
+    db.close();
+' "$backup") || fail 'could not verify the stopped relay backup'
 
 # Leave an explicit boundary before replacing any source or static assets.
 # A new relay may change schema or accept writes: never blindly downgrade it.

@@ -85,10 +85,15 @@ curl --fail --silent --show-error "$WEFT_HEALTH_URL" >/dev/null
 shopt -s nullglob
 backups=(.weft-upgrade/backups/*)
 test "${#backups[@]}" = 1
-test -s "${backups[0]}/data/weft.db"
+captures=("${backups[0]}"/20*/)
+test "${#captures[@]}" = 1
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --no-ledger \
+    --archive "${captures[0]}" --destination "$scratch/restored"
 bun -e '
     import { Database } from "bun:sqlite";
     const db = new Database(process.argv.at(-1), { readonly: true });
     if (!db.query("SELECT 1 FROM encrypted_revisions LIMIT 1").get()) process.exit(1);
-' "${backups[0]}/data/weft.db"
+    for (const table of ["device_tokens","api_keys","library_access"])
+        if (db.query("SELECT 1 FROM " + table + " LIMIT 1").get()) process.exit(1);
+' "$scratch/restored/weft.db"
 test -s "${backups[0]}/web-build/index.html"

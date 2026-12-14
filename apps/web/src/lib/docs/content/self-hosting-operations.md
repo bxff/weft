@@ -21,7 +21,7 @@ git fetch origin tag "$tag" &&
 ```
 
 - **Configuration.** Retain your build environment. If you have extra Compose files for `cloud`, export `WEFT_COMPOSE_OVERRIDES` with their absolute paths separated by colons in the original order. To check through your proxy too, export `WEFT_HEALTH_URL` with the full HTTPS URL of `/api/health`.
-- **Storage.** The helper builds the release, stops the relay, copies `/data` and checks SQLite. Allow space for the build and the copy. It retains the previous image, records the release details and saves the data and previous web build under `.weft-upgrade/backups/`. Protect these copies as you would the live database.
+- **Storage.** Allow space for the build, a temporary copy of `/data` and a verified backup. The helper keeps the previous image. You’ll find the capture, release details and previous web build in `.weft-upgrade/backups/`.
 - **Recovery.** Before activation, a failure prompts the helper to restart the old container if it stopped it. Once activation begins, a failure leaves `.weft-upgrade/activation-pending`. Check the running release and preserve any new writes before deciding how to recover. Review the backup and deployment state before clearing a pending marker or a stale lock.
 
 A successful upgrade leaves Git detached at the verified release. The helper handles the documented named `/data` volume and `/web` bind mount. Follow the release notes for other layouts, external deletion ledgers, Caddy and tablet binaries.
@@ -62,9 +62,9 @@ Copy each finished timestamped directory off-host, including `weft.db`, `encrypt
 
 ### Restore a capture
 
-Stop the old primary and keep public access closed. Use a trusted, complete capture and a fresh destination. Keep the original unchanged. The stopped-volume copy made by the upgrade helper differs from a scheduled capture. For that copy, restore the entire saved `data/` tree to a fresh volume with its original names.
+Stop the relay and keep public access closed. Scheduled and upgrade backups use the same format. Choose the timestamped folder containing `encrypted.sha256` and `weft.db`. Starting the database directly could restore access you’ve since revoked.
 
-For a scheduled capture, set `CAPTURE` to the timestamped directory and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. Weft checks the database and the encrypted history against `encrypted.sha256` before publishing the directory.
+Set `CAPTURE` to that folder and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. It verifies the encrypted history and leaves the original backup untouched.
 
 **Standard Compose install** (no deletion ledger)
 

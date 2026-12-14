@@ -30,11 +30,11 @@ function fixture(t) {
   mkdirSync(join(dir, 'apps/web'), { recursive: true })
   mkdirSync(join(dir, 'apps/cloud/src'), { recursive: true })
   mkdirSync(mock)
-  mkdirSync(join(disk, 'data/weft.db-files'), { recursive: true })
+  mkdirSync(join(disk, 'data'), { recursive: true })
   cpSync(join(repo, 'docker-compose.yml'), join(dir, 'docker-compose.yml'))
   cpSync(join(repo, 'docker-compose.selfhost.yml'), join(dir, 'docker-compose.selfhost.yml'))
   writeFileSync(join(dir, 'apps/cloud/Dockerfile'), 'FROM scratch\n')
-  writeFileSync(join(dir, 'apps/cloud/src/server.ts'), 'export {}\n')
+  cpSync(join(repo, 'apps/cloud/src'), join(dir, 'apps/cloud/src'), { recursive: true })
   writeFileSync(join(dir, 'apps/web/package.json'), '{}\n')
   writeFileSync(join(dir, '.gitignore'), '.env\nbuild/\n.weft-upgrade/\n')
   writeFileSync(join(dir, 'app-revision'), 'old\n')
@@ -58,9 +58,13 @@ function fixture(t) {
   mkdirSync(join(dir, 'apps/web/build'))
   writeFileSync(join(dir, 'apps/web/build/index.html'), '<p>old</p>')
   writeFileSync(join(dir, 'apps/web/.env'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
-  const database = run('bun', ['-e', 'import { Database } from "bun:sqlite"; const db=new Database(process.argv.at(-1));db.exec("CREATE TABLE notes (content text); INSERT INTO notes VALUES (\'keep me\')");db.close()', join(disk, 'data/weft.db')], dir)
+  const database = run('bun', ['--no-env-file', '-e', `
+    import { CloudStore } from './apps/cloud/src/store'
+    const store = new CloudStore(process.argv.at(-1))
+    store.mintApiKey('u', 'old')
+    store.close()
+  `, join(disk, 'data/weft.db')], dir)
   assert.equal(database.status, 0, database.stderr)
-  writeFileSync(join(disk, 'data/weft.db-files/note'), 'bytes')
   const docker = run('which', ['docker'], cwd).stdout.trim()
   writeFileSync(join(mock, 'docker'), `#!/usr/bin/env node
 const fs=require('node:fs'), p=require('node:path'), cp=require('node:child_process');
@@ -152,8 +156,11 @@ test('managed upgrade backs up data, switches exact source and keeps operator se
   assert.equal(readFileSync(join(f.dir, 'apps/web/.env'), 'utf8'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
   assert.equal(f.backups().length, 1)
   const backup = join(f.state, 'backups', f.backups()[0])
-  assert.match(readFileSync(join(backup, 'data/weft.db'), 'utf8'), /^SQLite format 3/)
-  assert.equal(readFileSync(join(backup, 'data/weft.db-files/note'), 'utf8'), 'bytes')
+  const archive = join(backup, readdirSync(backup).find(name => name.startsWith('20')))
+  assert.equal(existsSync(join(backup, 'data')), false)
+  const restored = run('bun', ['--no-env-file', 'apps/cloud/src/restore-backup.ts', '--offline', '--no-ledger',
+    '--archive', archive, '--destination', join(f.state, 'restore')], f.dir)
+  assert.equal(restored.status, 0, restored.stderr)
   assert.equal(readFileSync(join(backup, 'web-build/.old'), 'utf8'), 'prior')
   assert.equal(readFileSync(join(backup, 'web-build/index.html'), 'utf8'), '<p>old</p>')
   assert.equal(existsSync(join(f.state, 'activation-pending')), false)
