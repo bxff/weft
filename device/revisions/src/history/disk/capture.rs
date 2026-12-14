@@ -103,6 +103,24 @@ impl Journal {
         added: &BTreeSet<&str>,
         read: impl Fn(&str) -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
+        // An earlier pin may match after a remote rename. A file already
+        // saved or retired since that pin cannot count as a new addition.
+        let tip = self
+            .history
+            .tip(&self.history.live)
+            .ok_or_else(|| io::Error::other(STALE))?;
+        if added.iter().any(|key| self.history.ever_saved(tip, key)) {
+            return Ok(false);
+        }
+        self.check_additions(pin, added, read)
+    }
+
+    fn check_additions(
+        &self,
+        pin: &str,
+        added: &BTreeSet<&str>,
+        read: impl Fn(&str) -> io::Result<Vec<u8>>,
+    ) -> io::Result<bool> {
         let old = self
             .read(pin, "content")?
             .ok_or_else(|| io::Error::other(INVALID))?;
@@ -161,16 +179,9 @@ impl Journal {
                 }
             }
         }
-        // An earlier pin may match after a remote rename. A file already
-        // saved or retired since that pin cannot count as a new addition.
-        let tip = self
-            .history
-            .tip(&self.history.live)
-            .ok_or_else(|| io::Error::other(STALE))?;
-        if added.iter().any(|key| self.history.ever_saved(tip, key))
-            || extra
-                .iter()
-                .any(|key| !photo(key) || !missing_ink.contains(page(key)))
+        if extra
+            .iter()
+            .any(|key| !photo(key) || !missing_ink.contains(page(key)))
         {
             return Ok(false);
         }
@@ -419,35 +430,57 @@ impl Journal {
             independent.insert(key.clone(), file.clone());
         }
         // Stock can finish downloading a sparse page after our first scan.
-        // Only consume captures that strictly complete the pinned snapshot.
-        // An absent file, intervening edit or different ink is not a receipt.
+        // Strip only exact receipts. Replay edits to other sheets in order.
+        let mut concurrent = Vec::new();
         let mut missing: BTreeSet<_> = target
             .into_keys()
             .filter(|key| !initial.files.contains_key(*key))
             .collect();
         if !missing.is_empty() {
-            if !independent.is_empty()
-                || !prior.enrollment_additions(first, &missing, |key| {
+            // A local annotation on a different sheet survives the download.
+            // Never assemble one sheet from two incomplete versions.
+            let filling: BTreeSet<_> = missing.iter().map(|key| page(key)).collect();
+            if independent.keys().any(|key| filling.contains(page(key)))
+                // This is a replay from the first capture. A later local
+                // merge can already include the exact files checked below.
+                || !prior.check_additions(first, &missing, |key| {
                     self.read_entry(pin, key)?.ok_or_else(stale)
                 })?
             {
                 return Err(stale());
             }
+            let pages = crate::catalogue::document_pages(&read(first, "content")?)
+                .map_err(io::Error::other)?
+                .into_iter()
+                .collect::<BTreeSet<_>>();
             let mut through = 0;
             while !missing.is_empty() {
                 let &(id, files) = source.get(through).ok_or_else(stale)?;
-                for key in files.keys() {
+                let mut changes = Files::new();
+                for (key, file) in files {
                     let bytes = read(id, key)?;
-                    if !missing.remove(key.as_str())
-                        || !valid_addition(key, &bytes)
-                        || !self.verify_entry(pin, key, &bytes)?
-                    {
+                    if !valid_addition(key, &bytes) {
+                        return Err(stale());
+                    }
+                    if missing.remove(key.as_str()) {
+                        if !self.verify_entry(pin, key, &bytes)? {
+                            return Err(stale());
+                        }
+                    } else if pages.contains(page(key)) && !filling.contains(page(key)) {
+                        changes.insert(key.clone(), file.clone());
+                    } else {
                         return Err(stale());
                     }
                 }
+                if !changes.is_empty() {
+                    concurrent.push((id, changes));
+                }
                 through += 1;
             }
-            source.drain(..through);
+            source.splice(
+                ..through,
+                concurrent.iter().map(|(id, changes)| (*id, changes)),
+            );
         }
         let mut kind = h.heads[old].kind;
         if !independent.is_empty() {
@@ -841,7 +874,8 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
     let page = "22222222-0000-2222-0000-222222222222";
     let sheet = format!("{page}/ink");
     let ink = crate::ink::empty_page(page).unwrap();
-    let content = format!(r#"{{"fileType":"pdf","pages":["{page}"]}}"#);
+    let second = "33333333-0000-2222-0000-333333333333";
+    let content = format!(r#"{{"fileType":"pdf","pages":["{page}","{second}"]}}"#);
     let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
     let old = "03".repeat(16);
     let writer = "04".repeat(16);
@@ -936,6 +970,58 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
     assert!(target.matches_entry(&tip, &sheet, &edited));
     target.enroll_from(&other, &merged, &blank, &old)?;
     assert_eq!(target.history.head(&other).unwrap(), tip);
+    // The other tablet can finish downloading A while already holding its
+    // own first annotation on B. Neither save supersedes the other.
+    for (slot, timing) in [
+        ("06", "initial"),
+        ("07", "earlier"),
+        ("08", "together"),
+        ("09", "later"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let ink_b = crate::ink::empty_page(second).unwrap();
+        let b = format!("{second}/ink");
+        let mut pending = seed(
+            tmp.path(),
+            1,
+            paper,
+            (timing == "initial").then_some((&b, &ink_b)),
+        )?;
+        pending.fork_mirror(&old, None)?;
+        let replica = slot.repeat(16);
+        assert!(target
+            .enroll_from(&replica, &merged, &pending, &old)
+            .is_err());
+        let other_sheet = || Ok((b.clone(), ink_b.clone()));
+        if timing == "earlier" {
+            pending.capture(&old, [other_sheet()], || Ok(()))?;
+        }
+        let files = std::iter::once(Ok((sheet.clone(), ink.clone())))
+            .chain((timing == "together").then(other_sheet));
+        pending.capture(&old, files, || Ok(()))?;
+        if timing == "later" {
+            pending.capture(&old, [other_sheet()], || Ok(()))?;
+        }
+        if timing == "initial" {
+            let (_, packet) = pending
+                .prepare_merge(&pending.history.head(&old).unwrap())?
+                .unwrap();
+            pending.append(&Vault::id(&packet), &packet)?;
+        }
+        target.enroll_from(&replica, &merged, &pending, &old)?;
+        let branch = target.history.head(&replica).unwrap();
+        target.enroll_from(&replica, &merged, &pending, &old)?;
+        assert_eq!(target.history.head(&replica).unwrap(), branch);
+        assert!(target.matches_entry(&branch, &sheet, &ink));
+        assert!(target.matches_entry(&branch, &b, &ink_b));
+        if timing == "later" {
+            let (_, packet) = target.prepare_merge(&branch)?.unwrap();
+            let tip = Vault::id(&packet);
+            target.append(&tip, &packet)?;
+            assert!(target.matches_entry(&tip, &sheet, &ink));
+            assert!(target.matches_entry(&tip, &b, &ink_b));
+        }
+    }
     Ok(())
 }
 
