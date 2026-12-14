@@ -158,17 +158,18 @@ for (const change of ['text', 'delete'] as const) test('undo and redo a move aft
         if (change === 'delete') {
             await peer.click()
             await other.keyboard.press('Delete')
+            await expect(peer).toHaveCount(0)
         } else {
             await peer.dblclick()
             await other.keyboard.type('Peer')
             await other.keyboard.press('Escape')
+            await expect(peer).toContainText('Peer')
         }
-        await saved(other)
-        await other.close()
         await page.bringToFront()
         const check = () => change === 'delete' ? expect(label).toHaveCount(0, { timeout: 12000 })
             : expect(label).toContainText('Peer', { timeout: 12000 })
         await check()
+        await other.close()
         for (const action of ['Undo', 'Redo'] as const) {
             await replay(page, action)
             if (change === 'text') {

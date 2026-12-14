@@ -78,9 +78,12 @@ export class TextHistory {
         return this.current.id
     }
 
-    private visible(doc: RmDocument) {
-        return characters(doc, pageText(doc)).flatMap(({ key, id, value }) =>
-            value == null ? [] : [{ key: this.origins.get(key) ?? key, id, value }])
+    private visible(doc: RmDocument, deleted?: Set<string>) {
+        return characters(doc, pageText(doc)).flatMap(({ key, id, value }) => {
+            const origin = this.origins.get(key) ?? key
+            if (value === null) deleted?.add(origin)
+            return value == null ? [] : [{ key: origin, id, value }]
+        })
     }
 
     remember(mark: object, priorMark: object, { before, after }: { before: RmDocument; after: RmDocument }, formatted: boolean) {
@@ -121,10 +124,14 @@ export class TextHistory {
         const change = this.changes.get(from)?.get(to)
         if (!change || (change.formatted && this.observe(doc) !== change.after)) return null
         const { added, removed, formatted } = change
-        const chars = this.visible(doc)
+        // A peer can restore an earlier revision while this editor keeps
+        // its Undo stack. Restore only characters still known to be deleted.
+        const deleted = new Set<string>()
+        const chars = this.visible(doc, deleted)
         const live = new Map(chars.map(c => [c.key, c]))
         if (live.size !== chars.length || added.some(c => live.get(c.key)?.value !== c.value) ||
-            removed.some(c => c.after && !live.has(c.after))) return null
+            removed.some(c => c.after && !live.has(c.after) ||
+                c.keys.some(key => live.has(key) || !deleted.has(key)))) return null
         return {
             formatted,
             deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),

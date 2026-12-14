@@ -50,6 +50,24 @@ function open() {
     return { session, journal, photos, fail: (value: boolean) => { fail = value }, updates: () => updates }
 }
 
+test('Undo cannot restore a deletion after a peer restores the page', () => {
+    const history = new TextHistory()
+    const start = {}, end = {}
+    const original = RmDocument.empty(authorUuid)
+    createRootText(original)
+    insertText(original, null, 'a', { authorUuid })
+    const before = RmDocument.parse(original.serialize())
+    const b = insertText(before, rootTextCharPositions(before.rootTextBlock!.text)[0]!.id, 'bc', { authorUuid })
+    const after = RmDocument.parse(before.serialize())
+    applyOps(after, { shapes: [] }, [{ type: 'edit-root-text', deleteKeys: [crdtIdKey(b)] }], { authorUuid })
+    history.remember(end, start, { before, after }, false)
+    expect(pageText(after)).toBe('ac')
+    expect(history.inverse(end, start, after)?.inserts[0]?.text).toBe('b')
+    expect(history.inverse(end, start, before)).toBeNull()
+    expect(history.inverse(end, start, original)).toBeNull()
+    expect(history.inverse(start, end, before)).toBeNull()
+})
+
 test('Undo and Redo cannot claim a peer’s replacement text or formatting', () => {
     const history = new TextHistory()
     const start = {}, end = {}
