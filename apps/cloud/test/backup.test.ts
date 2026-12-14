@@ -117,8 +117,8 @@ test('Free rotation waits for current proof and restores the original history be
                 limit, n => live.usageTotal('u') + n > limit ? new Response(null, { status: 507 }) : null)
         }
         const items = [[scope, first.id, 'aa'.repeat(16), Date.now() - 51 * 86_400_000, 'seen']]
-        const prove = (send: ReturnType<typeof connect>) => {
-            const nonce = send({ items }).checks![0]![1]
+        const prove = (send: ReturnType<typeof connect>, survey = items) => {
+            const nonce = send({ items: survey }).checks![0]![1]
             const hash = new Bun.CryptoHasher('sha256').update(nonce)
             for (const packet of [first, last].sort((a, b) => a.id.localeCompare(b.id)))
                 hash.update(Buffer.from(packet.id, 'hex')).update(packet.bytes)
@@ -160,6 +160,24 @@ test('Free rotation waits for current proof and restores the original history be
             expect(resume({ items }).checks).toHaveLength(0)
             setSystemTime(opened + 50 * 86_400_000)
             expect(resume({ items }).checks).toHaveLength(1)
+
+            prove(resume)()
+            const holder = device
+            // A second directory registered the same book at a later live pin.
+            const alias = 'cd'.repeat(16)
+            restored.encrypted.append('u', { ...row, library: alias, branch: alias }, () => null)
+            device = restored.deviceId(restored.mintDeviceToken('u', 'replacement'))!
+            const window = new SyncWindow(restored['db'], restored.encrypted, restored.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+            const viaAlias = (body: object) => window.handle('u', device, alias, { head, ...body }, count * 2, () => null)
+            const survey = (pin = last.id) => [[scope, pin, 'bb'.repeat(16), 0, 'seen']]
+            viaAlias({ request: scope, scopes: [scope] })
+            expect(viaAlias({ items: survey() }).status).toEqual([[scope, 'requested']])
+            restored.revokeDeviceToken('u', holder)
+            expect(viaAlias({ items: survey(head) }).status).toEqual([[scope, 'requested']])
+            expect(viaAlias({ items: survey() }).status).toEqual([[scope, 'upload']])
+            expect(prove(viaAlias, survey())().status).toEqual([])
+            expect(restored.encrypted.read('u', scope, first.id)).toEqual(first)
+            expect(restored['db'].query('SELECT root,anchor FROM sync_window').get()).toEqual({ root: directory, anchor: first.id })
         } finally { setSystemTime(); restored.close() }
         fs.renameSync(copy, copy + '.old')
         expect(() => store.backup(dest)).toThrow('Recovery mount changed')

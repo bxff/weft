@@ -34,7 +34,7 @@ const route = (row: Revision<Identifier>) => ({ id: hex(row.id), parent: hex(row
 // One row is the publication, its retry receipt and its position in the feed.
 // Branch names, edit records and content dependencies stay inside the envelope.
 export class EncryptedRevisions {
-  private constructor(private db: Database, private binary: boolean) {}
+  private constructor(private db: Database, readonly binary: boolean) {}
 
   // Existing previews use TEXT keys. Keep one representation per database
   // so a downgraded relay cannot start a second root under a text key.
@@ -347,6 +347,11 @@ export class EncryptedRevisions {
     return Response.json({ error: "Directory changed" }, { status: 409 });
   }
 
+  anchored(user: string, scope: string, anchor: string) {
+    const pin = this.position(user, this.key(scope), anchor);
+    return !!pin && hex(pin.branch) === scope;
+  }
+
   private position(user: string, library: Identifier, id: string) {
     return this.db.query<{ seq: number; branch: Identifier }, Identifier[]>(
       "SELECT seq, branch FROM encrypted_revisions WHERE user_id=? AND library=? AND id=?",
@@ -458,8 +463,8 @@ export class EncryptedRevisions {
       if (directory.startsWith(library + "/") || this.guard(user, directory) ||
           this.head(user, library) !== tip || generation(bytes) !== this.generation(user, scope))
         return Response.json({ error: "Notebook changed" }, { status: 409 });
-      if (this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=? AND id=? AND tip=?")
-        .get(user, scope, id, tip)) return null;
+      if (this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=? AND id=? AND tip=? AND bytes=?")
+        .get(user, scope, id, tip, bytes)) return null;
 
       // The cache must fit without displacing an edit. Charge it only
       // against preview admission, never against the notebook usage meter.
@@ -734,7 +739,8 @@ export class EncryptedRevisions {
     } else if (generation(bytes) !== this.generation(user, scope)) {
       throw Response.json({ error: "Notebook key changed" }, { status: seq > 1 ? 409 : 400 });
     }
-    // A draft starts at an existing revision. Only the first branch creates a root.
+    // A reader bootstraps on the live branch. Drafts must fork an existing revision.
+    if (seq === 1 && branch !== library) return null;
     if (head || seq === 1) {
       if (parent !== (head ?? "new")) return null;
     } else {

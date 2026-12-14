@@ -37,6 +37,8 @@ export class SyncWindow {
     this.free = new Set(env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.split(",").map(s => s.trim()).filter(Boolean));
     if (this.free.has("*")) throw Error("Name each Free account explicitly");
     if (!hosted || env.WEFT_BILLING_PREVIEW === "1" || env.WEFT_CREEM_ENABLED === "1") this.free.clear();
+    if (this.free.size && !log.binary)
+      throw Error("Free sync requires BLOB revision IDs. Remove WEFT_FREE_SYNC_WINDOW_ACCOUNTS for this preview database.");
     if (this.free.size && !source) throw Error("Set WEFT_SYNC_WINDOW_RESTORE before enrolling a Free account");
     this.cap = Number(env.WEFT_FREE_SYNC_CAP_BYTES ?? 1024 ** 3);
     if (this.free.size && (!Number.isSafeInteger(this.cap) || this.cap <= 0)) throw Error("Invalid Free storage limit");
@@ -76,11 +78,6 @@ export class SyncWindow {
       .get(user, key(scope));
   }
 
-  private anchored(user: string, scope: string, anchor: string) {
-    return this.db.query(`SELECT 1 FROM encrypted_revisions
-      WHERE user_id=? AND library=? AND branch=library AND id=?`).get(user, key(scope), key(anchor));
-  }
-
   private member(user: string, root: string, scope: string, anchor: string, opened: number,
                  replica: string | null, action: string, parts: string[] = []) {
     const prior = this.book(user, scope);
@@ -88,7 +85,7 @@ export class SyncWindow {
     // directory. Only its original registration can authorize rotation.
     if (prior) return prior;
     if (!this.free.has(user) || this.staged(user, scope)) return;
-    const exists = this.anchored(user, scope, anchor);
+    const exists = this.log.anchored(user, scope, anchor);
     if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || this.log.head(user, scope))) return;
     // A library is never eligible as a child, including through another registration.
     if (scope === root || this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND root=?").get(user, scope))
@@ -127,7 +124,7 @@ export class SyncWindow {
     for (const row of this.db.query<{ id: Uint8Array; bytes: Uint8Array }, [string, Uint8Array]>(
       "SELECT id, bytes FROM encrypted_revisions WHERE user_id=? AND library=? ORDER BY id"
     ).iterate(user, key(scope))) hash.update(row.id).update(row.bytes);
-    if (hash.digest("hex") !== proof || !this.anchored(user, scope, book.anchor)) throw retry();
+    if (hash.digest("hex") !== proof || !this.log.anchored(user, scope, book.anchor)) throw retry();
     if (state === "returning") {
       // A request allows time to open the returned item. Only a completed
       // editable open can renew its 50 days, even after a successful return.
@@ -164,7 +161,7 @@ export class SyncWindow {
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
         const [scope, anchor, tip] = open;
-        if (this.log.head(user, scope) !== tip || !this.anchored(user, scope, anchor) ||
+        if (this.log.head(user, scope) !== tip || !this.log.anchored(user, scope, anchor) ||
             this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
           throw retry();
         visible.add(scope);
@@ -197,7 +194,7 @@ export class SyncWindow {
           const book = this.member(user, root, scope, anchor, time, replica, action === "open" ? "seen" : action, parts);
           if (!book) continue;
           const renewed = action === "open" && time > book.opened;
-          if (renewed && book.state === "online" && this.anchored(user, scope, anchor)) {
+          if (renewed && book.state === "online" && this.log.anchored(user, scope, anchor)) {
             this.db.run("UPDATE sync_window SET used=max(used,?), opened=? WHERE user_id=? AND library=?",
               [time, time, user, key(scope)]);
             continue;
@@ -209,11 +206,20 @@ export class SyncWindow {
             this.db.run("UPDATE sync_window SET state='requested' WHERE user_id=? AND library=?", [user, key(scope)]);
             continue;
           }
-          if (book.root !== root || book.anchor !== anchor) continue;
+          const original = book.root === root && book.anchor === anchor;
+          if (book.state === "online" && !original) continue;
           if (book.state !== "online") {
             const retired = book.device && !this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? AND id=?")
               .get(user, book.device);
-            if (book.replica !== replica && !(retired && (book.charge || this.anchored(user, scope, anchor)))) continue;
+            // A retired holder's replacement may use a later directory pin.
+            // Check that pin against the archived live branch, then against
+            // the restored copy during proof. Never change the original pin.
+            if (!original) {
+              if (!retired && !(book.state === "returning" && book.device === device)) continue;
+              const history = book.charge ? this.source?.log : this.log;
+              if (!history?.anchored(user, scope, anchor)) continue;
+            }
+            if (book.replica !== replica && !(retired && (book.charge || this.log.anchored(user, scope, anchor)))) continue;
             if (book.state === "requested" || book.state === "tablet" && (renewed || action === "resume" || !free) ||
                 book.state === "returning" && retired) {
               // Reauthentication of an interrupted upload never consumes another slot.

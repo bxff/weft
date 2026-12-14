@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { EncryptedRevisions, REVISION_OVERHEAD } from "../src/encrypted-revisions";
+import { SyncWindow } from "../src/sync-window";
 import { CloudStore } from "../src/store";
 import { provisionLedger, recordDeletion, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -25,6 +26,8 @@ test("a marked encrypted preview continues a branch written with text IDs and em
     const id = digest(packet(1));
     db.run("INSERT INTO encrypted_revisions VALUES ('u', ?, 1, ?, 'new', ?, ?)", [library, main, id, packet(1)]);
     const log = EncryptedRevisions.open(db);
+    expect(() => new SyncWindow(db, log, undefined, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: "u" }, true))
+      .toThrow("Free sync requires BLOB revision IDs");
     const next = { library, branch: main, parent: id, id: digest(packet(2)), bytes: packet(2) };
     expect(log.append("u", next, () => null)).toEqual({ id: next.id, head: next.id });
     expect(log.since("u", library, [id])).toEqual([{ id: next.id, branch: main, parent: id }]);
@@ -44,7 +47,7 @@ test("an encrypted database meters and fences revisions without a plaintext libr
   let store = new CloudStore(file);
   try {
     const bytes = packet(1);
-    const save = { library, branch: main, parent: "new", id: digest(bytes), bytes };
+    const save = { library, branch: library, parent: "new", id: digest(bytes), bytes };
     store.encrypted.append("u", save, () => null);
     const token = store.mintDeviceToken("u", "tablet");
     store.close();
@@ -77,7 +80,7 @@ test("compacted backups preserve forks, check the last packet and replay deletio
     const log = store.encrypted;
     const a = digest(packet(1)), b = digest(packet(2)), c = digest(packet(3));
     for (const user of ["owner", "retired"]) {
-      for (const [n, parent, branch] of [[1, "new", main], [2, a, main], [3, a, draft]] as const) {
+      for (const [n, parent, branch] of [[1, "new", library], [2, a, library], [3, a, draft]] as const) {
         const bytes = packet(n), id = digest(bytes);
         expect(log.append(user, { library, branch, parent, id, bytes }, () => null)).toEqual({ id, head: id });
       }
@@ -124,7 +127,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     server.fetch(new Request("http://localhost/api/encrypted/" + library + query, {
       method: "POST", headers: { authorization: "Bearer " + keys.get(user) }, body: JSON.stringify(have),
     }));
-  const put = (n: number, parent: string, branch = main) =>
+  const put = (n: number, parent: string, branch = library) =>
     request("/" + digest(packet(n)) + "?branch=" + branch, "owner", packet(n), parent);
   const [a, b, c, d] = [1, 2, 3, 4].map(i => digest(packet(i))) as [string, string, string, string];
   try {
@@ -146,17 +149,18 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     }
     expect((await tablet("/api/keys")).status).toBe(401);
     expect((await tablet(feed)).status).toBe(200);
+    expect((await put(1, "new", draft)).status).toBe(409);
     expect((await put(1, b)).status).toBe(409);
     for (const invalid of [Buffer.of(1), Buffer.alloc(65, 2)]) {
-      expect((await request("/" + digest(invalid) + "?branch=" + main, "owner", invalid, "new")).status).toBe(400);
+      expect((await request("/" + digest(invalid) + "?branch=" + library, "owner", invalid, "new")).status).toBe(400);
     }
-    expect((await request("/" + b + "?branch=" + main, "owner", packet(1), "new")).status).toBe(400);
+    expect((await request("/" + b + "?branch=" + library, "owner", packet(1), "new")).status).toBe(400);
     const commit = (rows: unknown[]) => server.fetch(new Request("http://localhost/api/encrypted/commit", {
       method: "POST", headers: { authorization: "Bearer " + keys.get("group") }, body: JSON.stringify(rows),
     }));
     const row = (scope: string, n: number, parent: string) =>
-      [scope, main, parent, digest(packet(n)), packet(n).toString("base64")];
-    const group = [[library, main, "new", a, ""], row(draft, 2, "new"), row(library, 3, a)];
+      [scope, scope, parent, digest(packet(n)), packet(n).toString("base64")];
+    const group = [[library, library, "new", a, ""], row(draft, 2, "new"), row(library, 3, a)];
     const stage = (user: string) => request("/" + a + "?stage=1", user, packet(1), "new");
     expect((await stage("other")).status).toBe(200);
     expect((await commit(group)).status).toBe(409);
@@ -167,7 +171,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     expect(conflict.status).toBe(409);
     expect(conflict.headers.get("access-control-allow-origin")).toBe("*");
     expect(conflict.headers.get("cache-control")).toBe("private, no-store");
-    expect((await commit([...group, [draft, main, b, d, packet(1).toString("base64")]])).status).toBe(400);
+    expect((await commit([...group, [draft, draft, b, d, packet(1).toString("base64")]])).status).toBe(400);
     expect(usage()).toBe(0);
     const headroom = server.store.hasDatabaseHeadroom;
     server.store.hasDatabaseHeadroom = (bytes = 0) => bytes < 1000;
@@ -190,7 +194,7 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     // A retry may repeat the staging request after a committed response was lost.
     expect((await stage("group")).status).toBe(200);
     expect((await commit([[library, draft, "new", a, ""]])).status).toBe(409);
-    expect((await commit([[library, main, b, a, ""]])).status).toBe(409);
+    expect((await commit([[library, library, b, a, ""]])).status).toBe(409);
     expect(await (await commit(group)).json()).toEqual([a, b, c]);
     expect(usage()).toBe(charged);
     expect((await put(1, "new")).status).toBe(200);
@@ -215,12 +219,12 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
       expect((await probe(invalid)).status).toBe(400);
     }
     expect(await (await pull([a])).json()).toEqual([
-      { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft },
+      { id: b, parent: a, branch: library }, { id: c, parent: a, branch: draft },
     ]);
     expect(await (await pull([a], "?inline=2")).json()).toEqual([
-      { id: b, parent: a, branch: main }, { id: c, parent: a, branch: draft, packet: packet(3).toString("base64") },
+      { id: b, parent: a, branch: library }, { id: c, parent: a, branch: draft, packet: packet(3).toString("base64") },
     ]);
-    expect(await (await pull([a, c])).json()).toEqual([{ id: b, parent: a, branch: main }]);
+    expect(await (await pull([a, c])).json()).toEqual([{ id: b, parent: a, branch: library }]);
     expect(await (await pull([b])).json()).toEqual([{ id: c, parent: a, branch: draft }]);
     expect((await pull([a, b])).status).toBe(409);
     expect((await pull([d])).status).toBe(409);
@@ -287,7 +291,7 @@ test("one long writer chain commits together without relaxing limits for mixed b
     const rows = Array.from({ length: 129 }, (_, i) => {
       const bytes = packet(i), id = digest(bytes);
       expect(log.stage("u", library, id, bytes, accept)).toEqual({ id });
-      const row = [library, draft, parent, id, ""];
+      const row = [library, library, parent, id, ""];
       parent = id;
       return row;
     });
@@ -433,6 +437,9 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     expect(new Uint8Array(await cover.arrayBuffer())).toEqual(packet(3));
     const etag = '"' + digest(packet(3)) + '"';
     expect(cover.headers.get("etag")).toBe(etag);
+    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
+    expect((await put()).status).toBe(204);
+    expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(packet(3));
     const cached = { ...client, "if-none-match": etag };
     expect((await get(cached)).status).toBe(204);
     expect((await get({ "x-api-key": store.mintApiKey("other", "reader").key })).status).toBe(404);
