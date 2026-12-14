@@ -164,8 +164,10 @@
     {:else if !account || account.recognized && error && !imported && !recovering}
         <button class="wf-link" onclick={() => resume(recovering)}>Try again</button>
     {:else if access.localOnly || !navigator.onLine}
-        <p>Connect to the internet to set up this browser.</p>
-        <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
+        {#if !access.localOnly}
+            <p>Reconnect to Weft to set up this browser.</p>
+            <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
+        {/if}
     {:else if imported || !account.existing}
         {@const label = imported ? 'Open library' : 'Create library'}
         {#if imported?.deferred}

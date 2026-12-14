@@ -53,7 +53,7 @@
         {:else}
             <p class="setup-note"><strong>Paper Pro</strong> is the tablet tested for this guide. Back up first: enabling Developer Mode erases the tablet.</p>
             <p class="setup-note"><strong>reMarkable 1 or 2:</strong> No Developer Mode or factory reset is required. A backup is recommended, not required. Weft support is experimental and hasn’t been tested on these models (yet).
-                <a href="#connect" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Go to SSH setup</a>.
+                <a href="#prepare" class="wf-link" onclick={() => { legacyTablet = true; backupConfirmed = false }}>Go to SSH setup</a>.
             </p>
         {/if}
         <p class="setup-note"><strong>Paper Pro Move and Paper Pure:</strong> Not yet tested with Weft. Enabling Developer Mode erases these tablets too.</p>
@@ -63,6 +63,9 @@
             Install <a href="https://bun.sh/docs/installation" class="wf-link">Bun</a>
             and make sure OpenSSH is available. <a href="/docs/self-hosting#build-the-tablet-companion" class="wf-link">Build the tablet companion</a>
             from the same checkout you’ll use for setup.
+            {#if legacyTablet}
+                For reMarkable 1 or 2, build for <code>armv7-unknown-linux-musleabihf</code>.
+            {/if}
         </p>
         <p class="my-4">
             Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
@@ -168,11 +171,6 @@
         {/if}
 
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
-        {#if legacyTablet}
-            <p class="mt-2 mb-4">
-                For reMarkable 1 or 2, build the companion for <code>armv7-unknown-linux-musleabihf</code>.
-            </p>
-        {/if}
         <p class="mt-2 mb-4">
             This pauses reMarkable Cloud sync. Run the command from the Weft repository.
             Check the path points to the profile you just saved. Enter the tablet’s SSH password when asked.

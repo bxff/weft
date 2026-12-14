@@ -190,6 +190,35 @@ test('a temporary access outage preserves cached notes without guessing recovery
     await expect(page.getByTestId('recovery-code')).toBeVisible()
 })
 
+test('an expired setup has one reconnect action when online again', async ({ page, context }) => {
+    await page.clock.install({ time: new Date(Date.now() + 29 * 86400000) })
+    await login(page)
+    await expect(button(page, 'Use a recovery code')).toBeVisible()
+    await context.setOffline(true)
+    await page.clock.fastForward(2 * 86400000)
+    await expect(page.getByText('You’re offline.', { exact: false })).toBeVisible()
+    await context.setOffline(false)
+    await expect(page.getByText('Sign in and reopen your library', { exact: false })).toBeVisible()
+    await expect(page.getByText('Connect to the internet', { exact: false })).toHaveCount(0)
+    await expect(button(page, 'Reconnect')).toHaveCount(1)
+})
+
+test('signing out in another tab offline requires sign-in when online again', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Remembered notebook')
+    const other = await context.newPage()
+    await other.goto('/library')
+    await expect(button(other, 'Sign out')).toBeVisible()
+    await context.setOffline(true)
+    await button(other, 'Sign out').click()
+    await expect(page.getByText('Sign in to open your library.')).toBeVisible()
+    await expect(button(page, 'Remembered notebook')).toHaveCount(0)
+    await context.setOffline(false)
+    await expect(button(page, 'Reconnect')).toHaveCount(1)
+    await button(page, 'Reconnect').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
+})
+
 test('an expired session keeps Settings separate from the cached library', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Private notes')
