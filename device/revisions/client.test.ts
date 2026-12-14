@@ -1099,7 +1099,7 @@ test('tablet discovery registers the other notebook while a first page waits for
     }
 }, 45_000)
 
-test('a refused multipart replacement costs nothing and retries after a tablet restart', async () => {
+test('a refused multipart photo costs nothing and retries after a tablet restart', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-parts-')), live = join(root, 'tablet'), config = join(root, 'profile')
     const cloud = startCloud({ port: 0, testLocal: true })
     let refused = false
@@ -1123,11 +1123,11 @@ test('a refused multipart replacement costs nothing and retries after a tablet r
         throw Error('Tablet sync stalled')
     }
     try {
-        const doc = crypto.randomUUID(), path = join(live, doc)
-        mkdirSync(live)
+        const doc = crypto.randomUUID(), path = join(live, doc), page = crypto.randomUUID()
+        mkdirSync(join(path, page), { recursive: true })
         writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
         writeFileSync(path + '.metadata', JSON.stringify({ type: 'DocumentType', parent: '', visibleName: 'Notes' }))
-        writeFileSync(path + '.content', JSON.stringify({ fileType: 'pdf', pages: [crypto.randomUUID()] }))
+        writeFileSync(path + '.content', JSON.stringify({ fileType: 'pdf', pages: [page] }))
         writeFileSync(path + '.pdf', '%PDF-1.7\n%%EOF')
         const log = cloud.store.encrypted, usage = () => cloud.store.usageTotal('user')
         const initial = usage()
@@ -1140,11 +1140,16 @@ test('a refused multipart replacement costs nothing and retries after a tablet r
         const before = usage(), count = log.sequence('user', first.library)
 
         // The first 16 MiB packet fits, but its successor does not.
-        const pdf = new Uint8Array(20 << 20)
-        for (let i = 0; i < pdf.length; i += 65536) crypto.getRandomValues(pdf.subarray(i, i + 65536))
-        pdf.set(encode('%PDF-1.7\n'))
-        pdf.set(encode('%%EOF'), pdf.length - 5)
-        writeFileSync(path + '.pdf', pdf)
+        const assetUuid = crypto.randomUUID(), filename = assetUuid + '.jpg'
+        const sheet = RmDocument.empty(page)
+        applyOps(sheet, { shapes: [] }, [{ type: 'insert-image', assetUuid, filename,
+            vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }], { authorUuid: page })
+        const photo = new Uint8Array(20 << 20)
+        for (let i = 0; i < photo.length; i += 65536) crypto.getRandomValues(photo.subarray(i, i + 65536))
+        photo.set([0xff, 0xd8, 0xff])
+        photo.set([0xff, 0xd9], photo.length - 2)
+        writeFileSync(join(path, page, filename), photo)
+        writeFileSync(join(path, page + '.rm'), sheet.serialize())
         cloud.store.setUserQuota('user', before + (18 << 20))
         child = boot()
         await until(() => refused)
@@ -1158,7 +1163,8 @@ test('a refused multipart replacement costs nothing and retries after a tablet r
         await until(() => log.head('user', first.library) !== first.tip)
         await stop()
         const fresh = await library.open(doc)
-        expect(await fresh.book.read(fresh.tip, 'pdf')).toEqual(pdf)
+        expect(await fresh.book.read(fresh.tip, page + '/' + filename)).toEqual(photo)
+        expect(await fresh.book.read(fresh.tip, page + '/ink')).toEqual(sheet.serialize())
         fresh.book.close()
     } finally {
         await stop()
@@ -2153,10 +2159,11 @@ test('one library key follows new books and their independent saves', async () =
         const mixed = await Notebook.open(foreign, token, new MemoryStorage())
         const directory = new Changes()
         directory.put('directory', undefined, encode('[]'))
-        directory.put('document', undefined, encode(document))
-        const wrong = await mixed.stage(draft, 'new', directory)
+        const wrong = await mixed.stage(foreign.library, 'new', directory)
         await mixed.publish(wrong)
-        const privateTip = await mixed.stage(foreign.library, wrong, new Changes(), Action.Fork)
+        // Only notebooks can fork. Even a valid directory at its first
+        // revision is no longer a directory once it has a second branch.
+        const privateTip = await mixed.stage(draft, wrong, new Changes(), Action.Fork)
         await mixed.publish(privateTip)
         mixed.close()
         await expect(recover(JSON.stringify({ ...foreign, version: 2, revision: wrong }))).rejects.toThrow('Incomplete library')
