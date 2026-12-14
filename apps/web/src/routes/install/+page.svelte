@@ -205,9 +205,9 @@
 
         <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            Keep the tablet awake and online. Open a notebook in <a href="/library" class="wf-link">Library</a>
-            and check that you can see the latest page. Run <code class="wf-icode">bun apps/cli/src/cli.ts doctor</code>
-            to check whether the tablet can save history offline.
+            Keep the tablet awake and on Wi-Fi. Open <a href="/library" class="wf-link">Library</a>
+            to follow the file count. When you see <strong>Tablet synced</strong>, open a notebook and check
+            your latest page. <a class="wf-link" href="/docs/library#free-sync">Why are some files marked Not syncing?</a>
         </p>
 
         <h2 id="firmware-updates" class="setup-step">Automatic firmware updates</h2>

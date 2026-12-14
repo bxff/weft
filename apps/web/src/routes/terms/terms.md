@@ -3,7 +3,7 @@ title: Hosted Terms
 description: Terms for using Weft’s hosted editor and notebook sync service.
 ---
 
-Version of 13 December 2026.
+Version of 14 December 2026.
 
 ## What these terms cover
 
@@ -17,7 +17,13 @@ Your content stays yours. You give me permission to store, process, transmit, an
 
 Hosted Weft is for personal notebooks. Do not use it to store clinical records or regulated client files. Do not access another account without permission, use Weft to upload unlawful content, or deliberately disrupt the service.
 
-If you see [Free sync](/docs/library#free-sync) in My files, a file can stop syncing 50 days after you last opened it, or sooner if you reach your storage limit. Open it on your connected tablet to sync it again. Keep a backup before replacing or resetting your tablet.
+On [Free](/docs/library#free-sync), a file can stop syncing 50 days after you last opened it, or sooner if you reach your storage limit. Open it on your connected tablet to sync it again. Keep a backup before replacing or resetting your tablet.
+
+## Weft+
+
+Weft+ increases your storage limit and removes the 50-day cutoff. Where available, [Settings](/settings#weft-plus) shows the storage allowance and the monthly or annual price. Creem handles payment under its [Buyer Terms](https://www.creem.io/buyer-terms). Review the total and renewal interval at checkout.
+
+Your subscription renews until you cancel. Choose **Manage subscription** in Settings to cancel or check your end date. Once your paid term ends, Free limits apply. If you’re over the limit, new uploads may have to wait for space. Cancel and let the subscription end before deleting your account.
 
 ## Keeping a copy and leaving
 

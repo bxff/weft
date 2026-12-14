@@ -26,7 +26,7 @@ You can also choose **Link another browser** in [Settings](/settings) on a devic
 
 Choose **Settings → Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
 
-Leave the tablet awake and online for the first sync. A notebook appears in the browser after its first complete save. If you later move it to [Trash](/docs/library#trash), you can still read its last synced copy. [Check a save or restore a page](/docs/editing).
+Keep your tablet awake and on Wi-Fi. [Library](/library) shows how many files have synced. **Tablet synced** means Weft has a copy of every file included in this sync. [Files marked **Not syncing**](/docs/library#free-sync) stay on the tablet.
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper Pro Move and Paper Pure are untested.
 
@@ -70,7 +70,7 @@ If your account uses the [Free sync window](/docs/library#free-sync), a notebook
 
 ### Is Weft free? What’s Weft+?
 
-The hosted beta is free. We’re planning Weft+ for larger libraries, with more storage and no 50-day cutoff. The planned price is US$3.99 a month or US$39.99 a year.
+You start on Free. Weft+ gives you more storage and removes the 50-day limit. It costs US$3.99 a month or US$39.99 a year. When subscriptions are available, you’ll see **Upgrade to Weft+** in [Settings](/settings#weft-plus).
 
 <a id="can-i-use-my-own-server"></a>
 

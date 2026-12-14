@@ -37,7 +37,7 @@ If your account uses the 50-day window, choose **Settings → Storage & sync** i
 
 Once the file returns, you have at least five minutes to open it. Opening it starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. Large uploads leave a little space for smaller edits. Once storage is full, new uploads wait.
 
-We’re planning [Weft+](/docs#is-weft-free-what-s-weft) for larger libraries. It will keep your whole library in sync within a higher storage limit, even if you haven’t opened a file in months.
+[Weft+](/docs#is-weft-free-what-s-weft) keeps older files in sync up to the storage limit shown in [Settings](/settings#weft-plus). If you switch back to Free, the 50 days start again. Older files can still move back to the tablet sooner if you need space.
 
 **Before resetting your tablet**, [back up your notes](/docs/editing#download-your-notes). A file or edit that never synced may exist only on the tablet. [reMarkable Cloud](/docs/paired-sync) has its own sync status.
 

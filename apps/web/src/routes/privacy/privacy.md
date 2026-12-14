@@ -21,6 +21,10 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 
+- **Tablet progress.** The relay keeps the latest encrypted progress report from each tablet in memory. It can see when the tablet last reported. Your browser decrypts the file counts.
+
+- **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and, for returning customers, a Creem customer ID. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft sends no notebook data or library keys to Creem.
+
 - **Library access.** Your browser uses your Weft password to open an encrypted copy of your library key. The relay stores that copy, a random salt, browser identifiers and the sign-in methods you’ve set up. If you save a passkey, it stores the public credential ID. The relay never receives your Weft password, recovery code, link code or passkey secret. Anyone with a copy of the encrypted key can try to guess your password. Use a long, unique password.
 
 - **API keys.** The [SDK](/docs/api) reads your key on your computer. It sends the authorization token to Weft and keeps the decryption key local. Revoking a key blocks future requests. It can’t erase copies an app already downloaded.
@@ -48,6 +52,8 @@ Your encrypted notebooks may contain information about someone else. I can’t s
 - **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including encrypted notebook revisions. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the key for those deletion records.
 
 - **Clerk** handles account authentication. If you sign in with Google, **Google** handles that part of sign-in.
+
+- **Creem** handles checkout, renewals and cancellations for Weft+. You enter payment details on Creem’s site. See [Creem’s Privacy Policy](https://www.creem.io/privacy) for how it handles and retains transaction records.
 
 - **tldraw** provides the editor SDK. Its license check sends the editor URL and license and SDK information to tldraw. The URL can include notebook and page identifiers. The license request does not contain notebook text, handwriting, or files.
 
