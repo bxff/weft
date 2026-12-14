@@ -501,7 +501,7 @@ export class EncryptedRevisions {
              total(CASE WHEN user=? THEN length(bytes) + 512 END) AS own FROM temp.uploads
     `).get(user)!;
     if (usage.total + bytes.length > 512 << 20 || usage.own + bytes.length > 260 << 20)
-      return Response.json({ error: "Temporary upload space is full" }, { status: 503 });
+      return Response.json({ error: "Temporary upload space is full", reason: "capacity" }, { status: 503 });
     this.db.run("INSERT INTO temp.uploads VALUES (?,?,?,?,?)", [user, library, id, until, bytes]);
     return { id };
   }
@@ -562,7 +562,15 @@ export class EncryptedRevisions {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     // A key change covers the entire directory in one transaction.
     // The route bounds its encoded size, including all writer receipts.
-    if (!Array.isArray(input) || !input.length || (!rotate && input.length > 128)) return invalid();
+    if (!Array.isArray(input) || !input.length) return invalid();
+    // A first tablet upload can include offline saves made while the
+    // notebook was waiting for a photo. The final row must advance
+    // the same directory head used to stage those packets.
+    const last = input.at(-1);
+    const registration = device && directory && Array.isArray(last) &&
+      typeof last[0] === "string" && typeof last[2] === "string" &&
+      last[0] === last[1] && directory === last[0] + "/" + last[2];
+    if (!rotate && input.length > (registration ? 2048 : 128)) return invalid();
     const records: Stored[] = [];
     const frontiers = new Map<string, string[]>();
     let staged = 0;
@@ -573,7 +581,7 @@ export class EncryptedRevisions {
           !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
       if (!rotate && packet === "") {
-        if (++staged > 12) return invalid();
+        if (!registration && ++staged > 12) return invalid();
         records.push({ library, branch, parent, id, bytes: new Uint8Array() });
         continue;
       }

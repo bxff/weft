@@ -131,6 +131,7 @@ pub(super) struct Directory {
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
+    retry_after: Option<String>,
     templates_due: std::time::Instant,
     covers: cover::Scan,
     renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
@@ -199,6 +200,7 @@ impl Key {
             local,
             moves: folders::Moves::default(),
             window: window::Window::default(),
+            retry_after: None,
             templates_due: std::time::Instant::now(),
             covers: cover::Scan::default(),
             dirty: false,
@@ -281,6 +283,12 @@ impl Directory {
                 let result = self
                     .refresh(&pin, &sync, &state, &registry, batch, pull)
                     .await;
+                if !pull {
+                    self.offline.0.lock().unwrap().refused = result
+                        .as_ref()
+                        .err()
+                        .and_then(relay::StorageLimit::from_error);
+                }
                 match result {
                     Ok(true) => {
                         last_write = std::time::Instant::now();
@@ -405,7 +413,39 @@ impl Directory {
         if batch && !changed && ready < self.enrolling() {
             return Ok(false);
         }
-        entries.extend(additions);
+        // One refused upload must not hold up folder moves or another
+        // registration. Retry individually until the backlog clears.
+        if let Some(after) = &self.retry_after {
+            additions.sort_by_key(|e| (e.book.is_some(), e.document <= *after));
+            let separate = changed || additions.iter().any(|e| e.book.is_none());
+            if separate {
+                additions.retain(|e| e.book.is_none());
+            } else {
+                additions.truncate(1);
+            }
+        }
+        let mut registration = weft_revisions::relay::Registration::default();
+        for entry in additions {
+            if let Some(book) = &entry.book {
+                if !self.local.deferred.contains_key(&book.library) {
+                    let log = self
+                        .local
+                        .books
+                        .get(&entry.document)
+                        .and_then(|p| p.log.as_ref())
+                        .ok_or_else(invalid)?;
+                    self.retry_after = Some(entry.document.clone());
+                    if !self
+                        .relay
+                        .stage_book(&mut registration, &head, log, &entry)
+                        .await?
+                    {
+                        continue;
+                    }
+                }
+            }
+            entries.push(entry);
+        }
         entries.sort_by(|a, b| a.document.cmp(&b.document));
         let sealed = self
             .relay
@@ -415,8 +455,9 @@ impl Directory {
             self.persist_enrollment()?;
         }
         self.relay
-            .publish_directory(&self.journal, head, sealed)
+            .publish_registration(&self.journal, head, sealed, registration)
             .await?;
+        self.retry_after = None;
         Ok(true)
     }
 

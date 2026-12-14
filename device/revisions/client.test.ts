@@ -1005,11 +1005,15 @@ test('tablet discovery registers the other notebook while a first page waits for
     }
     try {
         const history = 'history-' + profile.directory.library + '-' + profile.sync.replica
-        await until(() => readdirSync(root).includes(history) && readdirSync(join(root, history)).some(scope =>
-            /^[a-f0-9]{32}$/.test(scope) && (cloud.store.encrypted.since('user', scope, [])?.length ?? 0) >= 2))
+        const journal = join(root, history)
+        const recorded = () => readdirSync(journal).find(scope => /^[a-f0-9]{32}$/.test(scope) &&
+            readdirSync(join(journal, scope)).some(file => file.startsWith('0000000000000001.')))
+        await until(() => readdirSync(root).includes(history) && !!recorded())
+        const waitingScope = recorded()!
         add(other, RmDocument.empty(page))
         await until(() => listed(other))
         expect(listed(waiting)).toBe(false)
+        expect(cloud.store.encrypted.since('user', waitingScope, [])).toEqual([])
         writeFileSync(join(live, waiting, page, filename), image)
         await until(() => listed(waiting))
         const { book, tip } = await library.open(waiting)

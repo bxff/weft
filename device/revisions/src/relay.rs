@@ -18,6 +18,31 @@ pub mod window;
 
 pub const MAX_TRANSFERS: usize = 4;
 
+/// The relay refused an upload. The client's local disk is unaffected.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageLimit {
+    Quota,
+    Capacity,
+}
+
+impl std::fmt::Display for StorageLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Quota => "account storage limit reached",
+            Self::Capacity => "relay storage full",
+        })
+    }
+}
+
+impl std::error::Error for StorageLimit {}
+
+impl StorageLimit {
+    pub fn from_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
 fn http_client() -> io::Result<Client> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -217,6 +242,39 @@ fn inline(body: &str) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+#[derive(serde::Serialize)]
+struct Upload(String, String, String, String, String);
+
+impl Row<Vec<u8>> {
+    fn local(log: &Journal, id: &str) -> io::Result<Self> {
+        let (branch, parent) = log.route(id).ok_or_else(invalid)?;
+        Ok(Self {
+            id: id.into(),
+            branch: branch.into(),
+            parent: parent.into(),
+            packet: log.packet(id)?,
+        })
+    }
+
+    fn upload(&self, scope: &str) -> Upload {
+        Upload(
+            scope.into(),
+            self.branch.clone(),
+            self.parent.clone(),
+            self.id.clone(),
+            STANDARD.encode(&self.packet),
+        )
+    }
+}
+
+/// First saves and the directory row that makes them reachable commit
+/// together. Large packets wait in temporary relay storage until then.
+#[derive(Default)]
+pub struct Registration {
+    rows: Vec<Upload>,
+    staged_bytes: usize,
+}
+
 /// Validate a relay origin before preparing local keys or making requests.
 pub fn origin(relay: &str) -> io::Result<String> {
     let url = Url::parse(relay).map_err(|_| invalid())?;
@@ -250,7 +308,7 @@ impl Feed {
         for slot in range {
             let pending = disk.with(|log| {
                 let id = &log.ids()[slot];
-                let (branch, parent) = log.route(id).ok_or_else(invalid)?;
+                let (branch, _) = log.route(id).ok_or_else(invalid)?;
                 // Only the originating tablet can have unsent live revisions
                 // before its first fork. Never republish a missing peer entry.
                 initial &= branch == self.live;
@@ -260,12 +318,7 @@ impl Feed {
                 if !writers.contains(&branch) && !initial {
                     return Err(invalid());
                 }
-                Ok(Some(Row {
-                    id: id.clone(),
-                    branch: branch.to_owned(),
-                    parent: parent.to_owned(),
-                    packet: log.packet(id)?,
-                }))
+                Row::local(log, id).map(Some)
             })?;
             let Some(row) = pending else { continue };
             if batch && row.packet.len() <= SMALL {
@@ -283,31 +336,28 @@ impl Feed {
         Ok(initial)
     }
 
-    // Older relays accept one packet at a time. Neither receipt advances
-    // the journal until a pull confirms the resulting chain.
+    async fn commit(&self, rows: &[Upload], directory: Option<&str>) -> io::Result<()> {
+        let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
+        let mut request = self.client.post(url).body(serde_json::to_vec(rows)?);
+        if let Some(head) = directory {
+            request = request.header("x-weft-directory", format!("{}/{head}", self.live));
+        }
+        let ids: Vec<String> =
+            serde_json::from_slice(&self.write(request, 67 * rows.len() + 1).await?)?;
+        if !ids.iter().eq(rows.iter().map(|r| &r.3)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    // Older relays accept ordinary edits one at a time. Never split a
+    // registration, even when the relay doesn't recognize the batch route.
     async fn flush(&self, rows: &mut Vec<Row<Vec<u8>>>) -> io::Result<bool> {
         let group = rows.len() > 1;
         if group {
-            let body: Vec<_> = rows
-                .iter()
-                .map(|r| {
-                    (
-                        &self.live,
-                        &r.branch,
-                        &r.parent,
-                        &r.id,
-                        STANDARD.encode(&r.packet),
-                    )
-                })
-                .collect();
-            let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
-            let request = self.client.post(url).body(serde_json::to_vec(&body)?);
-            match self.write(request, 16 << 10).await {
-                Ok(bytes) => {
-                    let ids: Vec<String> = serde_json::from_slice(&bytes)?;
-                    if !ids.iter().eq(rows.iter().map(|r| &r.id)) {
-                        return Err(invalid());
-                    }
+            let body: Vec<_> = rows.iter().map(|r| r.upload(&self.live)).collect();
+            match self.commit(&body, None).await {
+                Ok(()) => {
                     rows.clear();
                     return Ok(true);
                 }
@@ -347,6 +397,17 @@ impl Feed {
         Ok(self.response(request, limit).await?.0)
     }
 
+    async fn body(response: &mut reqwest::Response, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(disconnected)? {
+            if bytes.len() + chunk.len() > limit {
+                return Err(invalid());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     async fn response(&self, request: RequestBuilder, limit: usize) -> io::Result<(Vec<u8>, bool)> {
         let request = match &self.auth {
             Auth::Device(token) => request.header("x-device-token", token),
@@ -373,6 +434,17 @@ impl Feed {
             }
         }
         if !response.status().is_success() {
+            if matches!(response.status().as_u16(), 503 | 507) {
+                #[derive(Deserialize)]
+                struct Refusal {
+                    reason: StorageLimit,
+                }
+                if let Ok(body) = Self::body(&mut response, 4096).await {
+                    if let Ok(refusal) = serde_json::from_slice::<Refusal>(&body) {
+                        return Err(io::Error::other(refusal.reason));
+                    }
+                }
+            }
             let kind = match response.status().as_u16() {
                 401 | 403 => io::ErrorKind::PermissionDenied,
                 404 => io::ErrorKind::NotFound,
@@ -383,13 +455,7 @@ impl Feed {
             };
             return Err(io::Error::new(kind, response.status().to_string()));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(disconnected)? {
-            if bytes.len() + chunk.len() > limit {
-                return Err(invalid());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = Self::body(&mut response, limit).await?;
         let window = response
             .headers()
             .get("x-weft-window")
@@ -403,11 +469,35 @@ impl Feed {
             .put(format!("{}/{id}?branch={branch}", self.url))
             .header("x-base-revision", parent)
             .body(bytes);
+        self.receipt(request, id).await
+    }
+
+    async fn receipt(&self, request: RequestBuilder, id: &str) -> io::Result<()> {
         let receipt: serde_json::Value = serde_json::from_slice(&self.write(request, 1024).await?)?;
         if receipt["id"] != id {
             return Err(invalid());
         }
         Ok(())
+    }
+
+    async fn stage(
+        &self,
+        scope: &str,
+        mut row: Row<Vec<u8>>,
+        inline: usize,
+        head: &str,
+    ) -> io::Result<Upload> {
+        if row.packet.len() > inline {
+            let base = self.url.strip_suffix(&self.live).unwrap();
+            let request = self
+                .client
+                .put(format!("{base}{scope}/{}?stage=1", row.id))
+                .header("x-weft-directory", format!("{}/{head}", self.live))
+                .header("x-base-revision", &row.parent)
+                .body(std::mem::take(&mut row.packet));
+            self.receipt(request, &row.id).await?;
+        }
+        Ok(row.upload(scope))
     }
 
     async fn pull(&self, mut disk: Storage<'_>, writers: &[&str]) -> io::Result<bool> {
@@ -695,15 +785,87 @@ impl Relay {
         })
     }
 
+    /// Freeze the prefix through the validated live tip. A later pen save
+    /// stays on the local writer until membership is confirmed.
+    pub async fn stage_book(
+        &self,
+        registration: &mut Registration,
+        head: &str,
+        disk: &Mutex<Journal>,
+        entry: &crate::directory::Entry,
+    ) -> io::Result<bool> {
+        let book = entry.book.as_ref().ok_or_else(invalid)?;
+        let tip = entry.indexed.as_ref().unwrap_or(&book.revision);
+        let end = Storage::Tablet(disk).with(|log| {
+            if !log.history().live_range(&book.library, &book.revision, tip) {
+                return Err(invalid());
+            }
+            log.ids()
+                .position(|id| id == tip)
+                .map(|i| i + 1)
+                .ok_or_else(invalid)
+        })?;
+        // A long offline history gets its own transaction. Keep inline
+        // packets and references under the relay's 1 MiB request limit.
+        if !registration.rows.is_empty() && registration.rows.len() + end >= 128 {
+            return Ok(false);
+        }
+        if end >= 2048 {
+            return Err(io::Error::other(
+                "Initial history exceeds the registration limit",
+            ));
+        }
+        let inline = if end >= 128 { (384 << 10) / end } else { SMALL };
+        let mut rows = Vec::with_capacity(end);
+        let mut staged = registration.staged_bytes;
+        for index in 0..end {
+            let row = Storage::Tablet(disk).with(|log| Row::local(log, &log.ids()[index]))?;
+            if row.packet.len() > inline {
+                staged += row.packet.len();
+                if !registration.rows.is_empty() && staged > 192 << 20 {
+                    return Ok(false);
+                }
+            }
+            rows.push(self.feed.stage(&book.library, row, inline, head).await?);
+        }
+        registration.rows.extend(rows);
+        registration.staged_bytes = staged;
+        Ok(true)
+    }
+
     pub async fn publish_directory(
         &mut self,
         disk: &Mutex<Journal>,
         parent: String,
         bytes: Vec<u8>,
     ) -> io::Result<()> {
+        self.publish_registration(disk, parent, bytes, Registration::default())
+            .await
+    }
+
+    pub async fn publish_registration(
+        &mut self,
+        disk: &Mutex<Journal>,
+        parent: String,
+        bytes: Vec<u8>,
+        mut registration: Registration,
+    ) -> io::Result<()> {
         let branch = &self.feed.live;
         let id = Vault::id(&bytes);
-        let result = self.feed.put(&id, branch, &parent, bytes).await;
+        let result = if registration.rows.is_empty() {
+            self.feed.put(&id, branch, &parent, bytes).await
+        } else {
+            let row = Row {
+                id: id.clone(),
+                branch: branch.clone(),
+                parent: parent.clone(),
+                packet: bytes,
+            };
+            registration
+                .rows
+                .push(self.feed.stage(branch, row, SMALL, &parent).await?);
+            self.feed.commit(&registration.rows, Some(&parent)).await
+        };
         self.confirm(disk, &[id], result).await?;
         if !disk.lock().unwrap().history().fully_confirmed() {
             return Err(invalid());

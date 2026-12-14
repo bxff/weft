@@ -904,6 +904,8 @@ function showHistory(result: string) {
         console.log(`${oversized} ${oversized === 1 ? 'file exceeds' : 'files exceed'} the 128 MiB limit for PDFs and EPUBs.`)
         console.log('Weft can’t save new edits to these files. Back up the originals and annotations separately.')
     }
+    if (state?.uploadPaused === 'quota') console.log('Uploads paused. Your Weft storage is full.')
+    if (state?.uploadPaused === 'capacity') console.log('Uploads paused. The Weft server is out of space.')
     const held = state?.mergePending
     if (Number.isSafeInteger(held) && held > 0) {
         console.log(`Edits are waiting to merge in ${held} ${held === 1 ? 'notebook' : 'notebooks'}.`)

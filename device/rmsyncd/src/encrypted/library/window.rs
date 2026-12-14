@@ -47,9 +47,7 @@ impl Window {
         for (doc, (scope, signal)) in &*registry.lock().unwrap() {
             if !doc.is_empty() {
                 let unpublished = local.books.get(doc).is_some_and(|p| p.library == *scope);
-                signal.pause(
-                    self.held(scope) && (!unpublished || local.deferred.contains_key(scope)),
-                );
+                signal.pause(unpublished || self.held(scope));
             }
         }
     }

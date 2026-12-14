@@ -276,7 +276,7 @@ impl Pending {
         Ok(())
     }
 
-    fn candidate(&mut self, doc: &str, deferred: bool) -> io::Result<Option<Entry>> {
+    fn candidate(&mut self, doc: &str) -> io::Result<Option<Entry>> {
         let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
             return Ok(None);
         };
@@ -290,26 +290,29 @@ impl Pending {
             return Ok(None);
         };
         let h = log.history();
-        if !deferred && !h.is_confirmed(first) || !h.live_contains(&self.library, first) {
-            return Ok(None);
-        }
-        // Stock can replace an entire notebook in the next batch. Never
-        // register its previous lifetime while the new copy is still held.
-        if self.stock
-            && h.needs_merge(&h.head(writer).ok_or_else(invalid)?)
-                .map_err(io::Error::other)?
-        {
-            return Ok(None);
-        }
-        let tip = h.head(&self.library).ok_or_else(invalid)?;
-        if !deferred && !h.is_confirmed(&tip) || self.incomplete.as_ref() == Some(&tip) {
-            return Ok(None);
+        if !h.live_contains(&self.library, first) {
+            return Err(invalid());
         }
         verify_member(&log, first, doc, Some(&self.kind))?;
-        // The initial live capture didn't pass through a merge. Keep its
-        // journal recording, but don't advertise a page without its images.
         let first = first.to_owned();
-        check_pages(&mut log, &tip).inspect_err(|_| self.incomplete = Some(tip.clone()))?;
+        let mut tip = h.head(&self.library).ok_or_else(invalid)?;
+        let source = h.head(writer).ok_or_else(invalid)?;
+        if self.incomplete.as_ref() == Some(&source) {
+            return Ok(None);
+        }
+        // Normally the first save is enough. A replacement from stock, a
+        // rename or a late photo must be included before we list this book.
+        let listing = |id| -> io::Result<_> {
+            let metadata = log.read(id, "metadata")?.ok_or_else(invalid)?;
+            Listing::read(&serde_json::from_slice(&metadata)?).ok_or_else(invalid)
+        };
+        if self.stock || self.incomplete.is_some() || listing(&source)? != listing(&tip)? {
+            if let Some((_, bytes)) = log.prepare_merge(&source)? {
+                tip = Vault::id(&bytes);
+                log.append(&tip, &bytes)?;
+            }
+        }
+        check_pages(&mut log, &tip).inspect_err(|_| self.incomplete = Some(source))?;
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
         Ok(Some(Entry {
             document: doc.to_owned(),
@@ -532,8 +535,8 @@ impl Directory {
                 ) {
                     Ok(book) => {
                         pending.log = Some(book.journal.clone());
-                        let paused = self.local.deferred.contains_key(&pending.library);
-                        pending.task = Some(start(book, state, registry, paused));
+                        // Capture locally until the directory and first save commit together.
+                        pending.task = Some(start(book, state, registry, true));
                     }
                     Err(e) => eprintln!("Encrypted capture pending: {e}"),
                 }
@@ -571,8 +574,7 @@ impl Directory {
             if pending.stock && pending.target.is_none() {
                 captured.push(doc.clone());
             }
-            let deferred = self.local.deferred.contains_key(&pending.library);
-            match pending.candidate(doc, deferred) {
+            match pending.candidate(doc) {
                 Ok(Some(entry)) => additions.push(entry),
                 Err(e) => {
                     eprintln!("Encrypted registration pending: {e}");

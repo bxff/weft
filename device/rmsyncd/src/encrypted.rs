@@ -81,6 +81,7 @@ struct Progress {
     writers: Writers,
     scanned: bool,
     stock_pending: bool,
+    refused: Option<relay::StorageLimit>,
     // The editor and stopped stock copy are scanned independently.
     // Key by document so one missing file counts once. A true value means
     // that the source exceeded the tablet's file limit.
@@ -94,6 +95,7 @@ impl OfflineHistory {
     pub(crate) fn report(&self, health: &mut serde_json::Value) {
         use std::sync::atomic::Ordering::Acquire;
         let progress = self.0.lock().unwrap();
+        let mut refused = progress.refused;
         let mut waiting = 0usize;
         let mut pending = BTreeMap::new();
         for (doc, oversized) in progress.skipped.iter().flatten() {
@@ -107,7 +109,13 @@ impl OfflineHistory {
             if !signal.recording.load(Acquire) {
                 *pending.entry(doc).or_default() |= signal.oversized.load(Acquire);
             }
+            if !signal.hidden() {
+                refused = refused.or_else(|| *signal.refused.lock().unwrap());
+            }
             waiting += usize::from(signal.held.load(Acquire));
+        }
+        if let Some(reason) = refused {
+            health["uploadPaused"] = serde_json::json!(reason);
         }
         health["historyPending"] = progress.scanned.then_some(pending.len()).into();
         let oversized = pending.values().filter(|&&large| large).count();

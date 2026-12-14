@@ -772,7 +772,6 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
         directory
             .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
             .await?;
-        assert!(added.is_empty());
         Ok::<_, io::Error>(())
     };
     create("12345678-0000-4000-a000-000000000001")?;
@@ -794,6 +793,8 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     history.report(&mut health);
     assert_eq!(health["historyPending"], 0);
     assert!(health.get("sourceOversized").is_none());
+    // Discovery can prepare the listing, but the child cannot upload on its own.
+    assert!(reg.lock().unwrap()[doc].1.paused());
     fs::write(&remote, fs::read(&meta)?)?;
     assert!(pass().await.is_err());
     fs::remove_file(remote)?;

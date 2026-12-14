@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Notify, Semaphore};
-pub(super) use weft_revisions::relay::{Connection, Relay};
+pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
 // Bound simultaneous downloads on startup without blocking local saves.
 pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
@@ -21,6 +21,7 @@ pub(super) struct Signal {
     pub(super) recording: AtomicBool,
     pub(super) oversized: AtomicBool,
     pub(super) held: AtomicBool,
+    pub(super) refused: Mutex<Option<StorageLimit>>,
     tips: Mutex<Vec<String>>,
 }
 
@@ -36,6 +37,7 @@ impl Signal {
             recording: AtomicBool::new(false),
             oversized: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            refused: Mutex::default(),
             tips: Mutex::new(log.history().frontier()),
         })
     }
@@ -156,6 +158,7 @@ pub(super) async fn run(
                 continue;
             }
         };
+        *signal.refused.lock().unwrap() = result.as_ref().err().and_then(StorageLimit::from_error);
         if result.is_ok() {
             signal.ready.store(true, Ordering::Release);
         }
