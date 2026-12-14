@@ -492,10 +492,13 @@ impl PageMerge {
                 // Two native edits can each change which glyphs the other
                 // would repair. Reconcile the final ink once from their
                 // common shape only if neither editor changed its source.
-                let (page, shapes) = original
-                    .filter(|_| prior != current && derived(&self.live, bytes))
-                    .unwrap_or((&self.live, bytes));
-                let repaired = overlay::reconcile_overlay(page, &ink, shapes).ok_or(PROJECTION)?;
+                let repaired = overlay::reconcile_native(
+                    &self.live,
+                    &ink,
+                    bytes,
+                    original.filter(|_| prior != current),
+                )
+                .ok_or(PROJECTION)?;
                 changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
             } else {
                 let (result, obsolete) = overlay::merge_overlay(

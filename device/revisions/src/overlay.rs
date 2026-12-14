@@ -345,6 +345,52 @@ fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -
 /// a tablet changes part of a shape. A uniform move can keep it editable
 /// when all successor lines are identified.
 pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) -> Option<Vec<u8>> {
+    reconcile_native(current_ink, merged_ink, overlay, None)
+}
+
+// A browser can change opacity, order, or another object between two
+// native edits. Recover only sources whose actual projection, version
+// and deletion history match the tablet's adjustment to the common page.
+fn native_sources(
+    base: &[u8],
+    live: &[u8],
+    old: &[u8],
+    current: &Overlay,
+) -> Option<HashMap<String, Shape>> {
+    let expected = Overlay::read(Some(&reconcile_overlay(base, live, old)?))?;
+    let previous = Overlay::read(Some(old))?;
+    let mut originals = previous.shapes.into_iter();
+    let actual: HashMap<_, _> = current.shapes.iter().map(|s| (&s.id, s)).collect();
+    let mut sources = HashMap::new();
+    // Reconciliation preserves the original order of surviving shapes.
+    for derived in expected.shapes {
+        let mut original = originals.find(|s| s.id == derived.id)?;
+        let Some(shape) = actual.get(&derived.id) else {
+            continue;
+        };
+        if expected.tombstones.get(&derived.id) != current.tombstones.get(&derived.id)
+            || derived.data["version"] != shape.data["version"]
+            || !derived.same_projection(shape)
+            || original.same_projection(&derived)
+        {
+            continue;
+        }
+        metadata(
+            &mut original.data,
+            Some(&shape.data),
+            current.tombstones.get(&derived.id),
+        )?;
+        sources.insert(derived.id, original);
+    }
+    Some(sources)
+}
+
+pub(super) fn reconcile_native(
+    current_ink: &[u8],
+    merged_ink: &[u8],
+    overlay: &[u8],
+    original: Option<(&[u8], &[u8])>,
+) -> Option<Vec<u8>> {
     let mut page = Overlay::read(Some(overlay))?;
     if page.shapes.iter().all(|shape| {
         shape.data["state"] == "live"
@@ -367,9 +413,25 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
             }
         }
     }
+    let mut sources = original
+        .and_then(|(base, old)| native_sources(base, current_ink, old, &page))
+        .unwrap_or_default();
+    let mut ancestor = None;
     let mut moves = None;
     let mut changed = false;
     for mut shape in std::mem::take(&mut page.shapes) {
+        let (current_ink, before, moves) = if let Some(source) = sources.remove(&shape.id) {
+            shape = source;
+            changed = true;
+            let (base, _) = original?;
+            if ancestor.is_none() {
+                ancestor = Some((crate::ink::live_lines(base)?, None));
+            }
+            let (lines, edits) = ancestor.as_mut()?;
+            (base, &*lines, edits)
+        } else {
+            (current_ink, &before, &mut moves)
+        };
         let mut missing = Vec::new();
         shape.projections(|id| {
             if before
@@ -736,4 +798,47 @@ fn shape_order_and_opacity_have_independent_clocks() {
         let (erased, _) = merge_overlay(&[], &[], &[], None, Some(deleted), Some(&merged)).unwrap();
         assert!(Overlay::read(Some(&erased)).unwrap().shapes.is_empty());
     }
+}
+
+#[test]
+fn native_sources_follow_only_the_unchanged_shape_identity() {
+    use serde_json::json;
+    let (base, live, prior) = two_strokes();
+    let derived = reconcile_overlay(&base, &live, prior.as_bytes()).unwrap();
+    let mut page: Value = serde_json::from_slice(&derived).unwrap();
+    let mut other = page["shapes"][0].clone();
+    other["shapeId"] = json!("peer");
+    other["rendered"] = json!([]);
+    other["props"] = json!({"text":"edited"});
+    page["shapes"].as_array_mut().unwrap().insert(0, other);
+    page["shapes"][1]["browserIndex"] = json!("a2");
+    page["shapes"][1]["browserIndexVersion"] = json!({"ts":2, "actor":"c"});
+    let source = |doc: &Value| {
+        let bytes = serde_json::to_vec(doc).unwrap();
+        let current = Overlay::read(Some(&bytes)).unwrap();
+        native_sources(&base, &live, prior.as_bytes(), &current)
+            .unwrap()
+            .remove("a")
+    };
+    let shape = source(&page).unwrap();
+    assert_eq!(shape.data["browserIndex"], "a2");
+    assert_eq!(
+        shape.data["rendered"][0]["items"].as_array().unwrap().len(),
+        2
+    );
+    for (field, value) in [
+        ("props", json!({"text":"changed"})),
+        ("x", json!(5)),
+        ("version", json!({"ts":3,"actor":"c"})),
+        ("shapeId", json!("new")),
+    ] {
+        let mut changed = page.clone();
+        changed["shapes"][1][field] = value;
+        assert!(source(&changed).is_none(), "{field}");
+    }
+    let mut replaced = page.clone();
+    replaced["shapes"][1]["rendered"][0]["items"][0]["clock"] = json!(16);
+    assert!(source(&replaced).is_none());
+    page["tombstones"] = json!({"a":{"ts":0,"actor":"a"}});
+    assert!(source(&page).is_none());
 }

@@ -231,8 +231,12 @@ fn moved_prefix_and_erased_suffix(
     let key = format!("{id}/ink");
     let obj = format!("{id}/overlay");
     let (live, a, b) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
-    let mut prior = None;
-    for (first, second) in [(moved, erased), (erased, moved)] {
+    let c = "04".repeat(16);
+    let mut style = page.clone();
+    style["shapes"][0]["opacityVersion"] = json!({"ts":2,"actor":"c"});
+    style["shapes"][0]["opacity"] = json!(0.5);
+    let mut prior = [None, None];
+    for order in ["ME", "EM", "MEO", "EMO", "OME", "OEM", "MOE", "EOM"] {
         let dir = tempfile::tempdir()?;
         let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
         log.capture(
@@ -243,11 +247,23 @@ fn moved_prefix_and_erased_suffix(
             ],
             || Ok(()),
         )?;
-        for (writer, ink) in [(&a, first), (&b, second)] {
+        for (writer, ink) in [(&a, moved), (&b, erased)] {
             log.fork_writer(writer, None)?;
             log.capture(writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
         }
-        for writer in [&a, &b] {
+        let opacity = order.contains('O');
+        if opacity {
+            log.fork_writer(&c, None)?;
+            log.capture(&c, [Ok((obj.clone(), serde_json::to_vec(&style)?))], || {
+                Ok(())
+            })?;
+        }
+        for action in order.chars() {
+            let writer = match action {
+                'M' => &a,
+                'E' => &b,
+                _ => &c,
+            };
             let tip = log.history().head(writer).unwrap();
             let (_, packet) = log.prepare_merge(&tip)?.unwrap();
             log.append(&Vault::id(&packet), &packet)?;
@@ -265,10 +281,18 @@ fn moved_prefix_and_erased_suffix(
         assert_eq!(shape["rendered"].as_array().unwrap().len(), 1);
         let ink = log.read(&tip, &key)?.unwrap();
         assert_eq!(live_lines(&ink).unwrap().len(), 1);
-        if let Some(previous) = prior {
-            assert_eq!(result, previous);
+        if opacity {
+            assert_eq!(shape["opacity"], 0.5);
+            assert_eq!(
+                shape["opacityVersion"],
+                style["shapes"][0]["opacityVersion"]
+            );
         }
-        prior = Some(result);
+        let saved = &mut prior[usize::from(opacity)];
+        if let Some(previous) = saved {
+            assert_eq!(&result, previous, "{order}");
+        }
+        *saved = Some(result);
     }
     Ok(())
 }
