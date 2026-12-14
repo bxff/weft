@@ -79,23 +79,24 @@ test("large uploads leave room for small saves inside the account quota", async 
   } finally { close(); }
 });
 
-test("batching small offline edits doesn't cost more than sending them separately", async () => {
+for (const writers of [1, 2]) test(`batching small edits from ${writers} writer(s) costs the same as separate saves`, async () => {
   const limit = 1 << 20;
   const { base, headers, write, store, close } = fixture(0, limit);
   try {
     const root = revision(1, "new", limit - 128 * (2048 + 512) - 512);
     expect((await write(root)).status).toBe(200);
-    let parent = root.id;
+    const heads = [root.id, root.id];
     const body = JSON.stringify(Array.from({ length: 128 }, (_, i) => {
-      const row = revision(i + 2, parent, 2048);
-      parent = row.id;
-      return [libraryId, libraryId, row.parent, row.id, row.bytes.toString("base64")];
+      const writer = i % writers;
+      const row = revision(i + 2, heads[writer]!, 2048);
+      heads[writer] = row.id;
+      return [libraryId, writer ? "ab".repeat(16) : libraryId, row.parent, row.id, row.bytes.toString("base64")];
     }));
     const commit = () => fetch(base + "/api/encrypted/commit", { method: "POST", headers: headers("owner"), body });
     expect((await commit()).status).toBe(200);
     expect((await commit()).status).toBe(200);
     expect(store.usageTotal("owner")).toBe(limit);
-    expect((await write(revision(130, parent))).status).toBe(507);
+    expect((await write(revision(130, heads[0]))).status).toBe(507);
   } finally { close(); }
 });
 

@@ -702,11 +702,11 @@ export class EncryptedRevisions {
         if (!seq) throw conflict();
         const { library, branch, parent, id, bytes } = record;
         if (growth) {
-          // A writer flushes up to 128 small edits in one request. Charge
-          // the whole transaction but don't turn that queue into a bulk import.
+          // A paired tablet can flush editor and stock branches together.
+          // Price small edits to one existing notebook alike across writers.
+          // nextSequence checks each branch's parents inside this transaction.
           const smallEdits = !frontiers && access === undefined && records.length <= 128 &&
-            records.every((r, i) => r.library === library && r.branch === branch &&
-              r.parent !== "new" && (!i || r.parent === records[i - 1]!.id) &&
+            records.every(r => r.library === library && r.parent !== "new" &&
               r.bytes.length > 0 && r.bytes.length <= INLINE_BYTES);
           const refused = admit(growth, library, smallEdits);
           if (refused) throw refused;
