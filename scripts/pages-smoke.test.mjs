@@ -36,6 +36,8 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
             else if (scenario === 'stale') res.end(library.replace(sha, 'b'.repeat(40)))
             else if (scenario === 'wrong entry') res.end(library.replace('start.synthetic.js', 'start.stale.js'))
             else res.end(library)
+        } else if (req.url === `/_app/immutable/chunks/missing-${sha}.js` && scenario !== 'missing script') {
+            res.writeHead(404).end()
         } else if (req.headers.origin === `http://${req.headers.host}` &&
             ((req.url === entry && scenario !== 'fallback asset') || (req.url === preload && scenario !== 'fallback chunk'))) {
             res.setHeader('content-type', 'application/javascript')
@@ -72,6 +74,7 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
         assert.match((await verify()).stdout, /loaded 2 startup modules/)
         for (const [failure, message] of [
+            ['missing script', /Expected 404 for missing scripts/],
             ['wrong route', /Wrong deployment or shell at \/library/],
             ['stale', /Wrong deployment or shell at \/library/],
             ['wrong entry', /Wrong app entry references at \/library/],

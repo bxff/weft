@@ -10,11 +10,11 @@ export default defineConfig({
     // wasm-bindgen loads this asset relative to its generated module.
     server: { fs: { allow: ['../../device/target/revisions/weft_revisions_bg.wasm'] } },
     plugins: [tailwindcss(), sveltekit(), {
-        // Rotate the public chunk URLs once. Older browsers may have cached
-        // the Pages HTML fallback as immutable JS for up to a year.
+        // These URLs must postdate the /_app/404.html rollout. During that
+        // rollout some regions still cached the old HTML fallback as JS.
         name: 'weft-pages-chunks',
         apply: 'build',
-        augmentChunkHash: () => process.env.PUBLIC_WEFT_PAGES_ORIGIN ? 'pages-asset-404-v1' : undefined,
+        augmentChunkHash: () => process.env.PUBLIC_WEFT_PAGES_ORIGIN ? 'pages-asset-404-v2' : undefined,
     }, {
         name: 'weft-relative-dynamic-preloads',
         apply: 'build',

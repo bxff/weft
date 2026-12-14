@@ -21,10 +21,14 @@ function entries(html, url) {
     return [...new Set(paths.filter((path) => path.origin === url.origin).map((path) => path.pathname))].sort()
 }
 
-async function request(url, mime, retries = 0) {
+function fetchAsset(url) {
     // Module requests and plain GETs can use different CDN cache entries.
     const headers = url.pathname.endsWith('.js') ? { origin: url.origin } : undefined
-    const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8_000) })
+    return fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8_000) })
+}
+
+async function request(url, mime, retries = 0) {
+    const res = await fetchAsset(url)
     if (res.status !== 200 || !mime.test(res.headers.get('content-type') ?? '')) {
         await res.body?.cancel()
         // Pages and the relay deploy concurrently. The proxy can answer
@@ -96,6 +100,10 @@ if (mode === 'verify') {
                 if (JSON.stringify(live) !== JSON.stringify(paths)) throw new Error(`Wrong app entry references at ${route}`)
                 for (const path of live) modules.add(path)
             }
+            // An edge still serving the old fallback can cache HTML at new script URLs.
+            const missing = await fetchAsset(new URL(`/_app/immutable/chunks/missing-${sha}.js`, origin))
+            await missing.body?.cancel()
+            if (missing.status !== 404) throw new Error(`Expected 404 for missing scripts, got ${missing.status}`)
             await Promise.all([...modules].map(path => request(new URL(path, origin), /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)(?:;|$)/i)))
             console.log(`Verified / and /library on ${sha} and loaded ${modules.size} startup modules`)
             lastError = undefined
