@@ -77,11 +77,12 @@ impl Directory {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 if restore::absent(&folder)? {
-                    let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
-                    if tagged && native.unknown {
+                    if native.unknown {
                         return Err(invalid());
                     }
-                    return Ok(tagged);
+                    // A late sidecar is a new partial download, even when
+                    // an earlier generation has already been archived.
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
             }
             let hidden = self.hidden.contains(doc);
@@ -908,6 +909,23 @@ async fn empty_directory_and_deleted_pdf_do_not_hold_stock() -> io::Result<()> {
         .ids()
         .any(|id| saved.matches_entry(id, "tombstone", b"deleted")
             && saved.matches_entry(id, "pdf", b"original")));
+    drop(saved);
+    // After cleanup, a lone sidecar still needs its own private receipt.
+    fs::remove_dir(root.join(doc))?;
+    fs::remove_file(root.join(format!("{doc}.pdf")))?;
+    fs::remove_file(root.join(format!("{doc}.tombstone")))?;
+    let remote = br#"{"visibleName":"Later"}"#;
+    fs::write(root.join(format!("{doc}.metadata.remote")), remote)?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "remote/metadata", remote)));
     Ok(())
 }
 
