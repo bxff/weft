@@ -5,10 +5,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
-import { applyOps, type ImageMoveOp } from '../src/apply-ops'
+import { applyOps, type ImageMoveOp, type NativeReplacement } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
 import {
     RmDocument,
+    Pen,
+    PenColor,
     readBlocks,
     writeBlocks,
     crdtId,
@@ -127,8 +129,57 @@ describe('move-image', () => {
         expect(live).toHaveLength(2)
         expect(live.map(ref => ref?.clock)).not.toContain(first.clock)
         expect(live.map(ref => ref?.clock)).not.toContain(second.clock)
-        expect(ops.map(op => nativeIds?.get(op))).toEqual(live)
+        // The operations ran top-first. Placements keep their original order.
+        expect(ops.map(op => nativeIds?.get(op))).toEqual([...live].reverse())
         expect(nativeIds?.get(ops[0]!)).not.toEqual(nativeIds?.get(ops[1]!))
+    })
+
+    for (const top of ['image', 'line'] as const) {
+        test(`a photo under another ${top} keeps its depth through move, Undo and copy`, () => {
+            const fixture = imageDoc()
+            let doc = RmDocument.parse(fixture.doc.serialize())
+            const apply = (op: NativeReplacement) => applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR }).nativeIds?.get(op)
+            const photo = () => [...doc.tree().walk()].flatMap(([, value]) => value.kind === 'image' ? [value] : [])[0]!
+            const original = photo()
+            const upper = top === 'image' ? doc.appendImage(original, { authorUuid: AUTHOR }) :
+                doc.appendLine({
+                    kind: 'line', color: PenColor.RED, tool: Pen.FINELINER_2, thicknessScale: 1, startingLength: 0,
+                    moveId: null, timestamp: crdtId(0, 0),
+                    points: [{ x: 0, y: 400, width: 40, speed: 14, pressure: 50, direction: 1 }],
+                }, { authorUuid: AUTHOR })
+            const reopen = () => {
+                doc = RmDocument.parse(doc.serialize())
+                return [...doc.tree().walk()].flatMap(([id, item]) =>
+                    item.kind === 'image' || item.kind === 'line' ? [id.part2] : [])
+            }
+            const vertices = original.vertices.map((v, i) => i % 4 ? v : v + 10)
+            const moved = apply({ type: 'move-image', item: fixture.itemRef, vertices })!
+            expect(reopen()).toEqual([moved.clock, upper.itemId.part2])
+            const source = photo()
+            expect(source.vertices).toEqual(vertices)
+            applyOps(doc, { shapes: [] }, [{ type: 'remove-ink', items: [moved] }], { authorUuid: AUTHOR })
+            expect(reopen()).toEqual([upper.itemId.part2])
+            const restored = apply({ type: 'restore-ink', item: moved, source })!
+            expect(reopen()).toEqual([restored.clock, upper.itemId.part2])
+            expect(doc.appendFrontier(upper.parentId)).toEqual(upper.itemId)
+            const copy = apply({ type: 'copy-ink', item: restored, source })!
+            expect(reopen()).toEqual([restored.clock, upper.itemId.part2, copy.clock])
+        })
+    }
+
+    test('a rewritten file with a different scene neighbour keeps safe append origins', () => {
+        const { doc, itemRef } = imageDoc()
+        const lower = doc.blocks.find(block => block.type === 'sceneImageItem')!
+        const upper = doc.appendImage(lower.image!, { authorUuid: AUTHOR })
+        // The tablet stored the middle placement last, despite its scene position.
+        const middle = doc.appendImage(lower.image!, { authorUuid: AUTHOR })
+        middle.leftId = lower.itemId
+        middle.rightId = upper.itemId
+        const op: ImageMoveOp = { type: 'move-image', item: itemRef, vertices: lower.image!.vertices }
+        applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR })
+        const moved = RmDocument.parse(doc.serialize()).blocks.at(-1) as SceneImageItemBlock
+        expect(moved.leftId).toEqual(middle.itemId)
+        expect(moved.rightId).toEqual(crdtId(0, 0))
     })
 
     test('leaves ambiguous native item references alone', () => {

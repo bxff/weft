@@ -252,7 +252,8 @@ impl<'a> Page<'a> {
                 require(
                     item.header == [0, 2, 2, 15]
                         && id.0 != 0
-                        && links.right == END
+                        // merge_items has verified any interior replacement gap.
+                        && (links.right == END || (!observed && p.time == *id))
                         && (links.left == END || links.left.1 < id.1),
                 )?;
                 p.verify()?;

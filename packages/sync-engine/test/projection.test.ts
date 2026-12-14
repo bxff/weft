@@ -2,7 +2,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { crdtId, RmDocument, type CrdtId } from '@weft/rm-format'
 import { RESERVED_CLOCK_FLOOR } from '../../rm-format/src/crdt-id'
 import { polylineToPoints } from '@weft/rm-ink/pure'
-import { applyOps, type LocalOp } from '../src/apply-ops'
+import { applyOps, sameEditInputs, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
 import { mergeBrowserOrder } from '../src/ops'
 import type { OverlayDocument } from '../src/types'
@@ -204,6 +204,26 @@ describe('per-part incremental re-mint (the 17k-op-page fix, 2026-07-09)', () =>
         expect(overlay.shapes[0]).toMatchObject({ state: 'live' })
         expect(liveKeys(doc)).toHaveLength(2)
     })
+})
+
+test('a native edit follows only a revision with the same owner of the touched stroke', () => {
+    const { doc, overlay } = produce([shapeOp('shape:a'), shapeOp('shape:b')])
+    const [first, other] = overlay.shapes
+    const ref = first!.rendered[0]!.items[0]!
+    const loose = { doc, overlay: { shapes: [] } }
+    const unrelated = { doc, overlay: { shapes: [other!] } }
+    const claimed = { doc, overlay }
+    const detached = { doc, overlay: { shapes: [{ ...first!, state: 'detached' as const }] } }
+    const gestures: LocalOp[] = [
+        { type: 'remove-ink', items: [ref] },
+        { type: 'transform-ink', items: [{ ref, points: [] }] },
+    ]
+    for (const op of gestures) {
+        expect(sameEditInputs(loose, unrelated, [op])).toBe(true)
+        expect(sameEditInputs(loose, claimed, [op])).toBe(false)
+        expect(sameEditInputs(detached, claimed, [op])).toBe(false)
+        expect(sameEditInputs(detached, loose, [op])).toBe(false)
+    }
 })
 
 describe('transform-ink', () => {

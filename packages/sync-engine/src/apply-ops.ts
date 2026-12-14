@@ -18,6 +18,7 @@ import {
     type Line,
     type Image,
     bytesToUuidLE,
+    type SceneImageItemBlock,
     type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
@@ -156,6 +157,15 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
         if (op.type === 'remove-ink') for (const item of op.items) items.add(itemRefKey(item))
         if (op.type === 'transform-ink') for (const item of op.items) items.add(itemRefKey(item.ref))
     }
+    // A peer can claim or release a line without changing its native bytes.
+    // Include both owners before comparing the gesture's inputs.
+    if (items.size) {
+        for (const { overlay } of [before, after]) {
+            for (const shape of overlay.shapes) {
+                if (shape.rendered.some(part => part.items.some(ref => items.has(itemRefKey(ref))))) ids.add(shape.shapeId)
+            }
+        }
+    }
     const objects = (overlay: OverlayDocument) => {
         const shapes = overlay.shapes.filter(s => ids.has(s.shapeId))
         for (const s of shapes) for (const part of s.rendered) for (const item of part.items) items.add(itemRefKey(item))
@@ -207,24 +217,26 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     block.extraValueData = data.getBytes()
 }
 
-// Undo may reuse a gap only when the file and the scene agree on the
+type PaintItem = SceneLineItemBlock | SceneImageItemBlock
+
+// Moves and Undo may reuse a gap only when the file and the scene agree on the
 // neighbours. Otherwise keep the codec's ordinary end-of-layer origins.
-function restoreLineOrder(doc: RmDocument, erased: SceneLineItemBlock, line: SceneLineItemBlock) {
-    if (doc.blocks.at(-1) !== line || erased.deletedLength !== 1) return
+function restorePaintOrder(doc: RmDocument, erased: PaintItem, replacement: PaintItem) {
+    if (doc.blocks.at(-1) !== replacement || erased.deletedLength !== 1) return
     const at = doc.blocks.indexOf(erased)
     const next = doc.blocks.find((item, index) => index > at && 'itemId' in item && 'parentId' in item &&
         crdtIdKey(item.parentId) === crdtIdKey(erased.parentId))
-    if (next === line || next?.type !== 'sceneLineItem' || next.deletedLength > 1) return
+    if (next === replacement || (next?.type !== 'sceneLineItem' && next?.type !== 'sceneImageItem') || next.deletedLength > 1) return
     const left = crdtIdKey(erased.itemId), right = crdtIdKey(next.itemId)
     if (crdtIdKey(next.leftId) !== left && crdtIdKey(erased.rightId) !== right) return
     const ids = doc.tree().get(erased.parentId)?.children.orderedIds().map(crdtIdKey)
     const position = ids?.indexOf(left) ?? -1
     if (position < 0 || ids?.[position + 1] !== right) return
-    line.leftId = erased.itemId
-    line.rightId = next.itemId
+    replacement.leftId = erased.itemId
+    replacement.rightId = next.itemId
     // Preserve the last file-order item for future appends.
     doc.blocks.pop()
-    doc.blocks.splice(at + 1, 0, line)
+    doc.blocks.splice(at + 1, 0, replacement)
 }
 
 function applyLocalOps(
@@ -519,10 +531,8 @@ function applyLocalOps(
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
                     const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
                         : doc.appendImage(source, owner)
-                    if (restored.type === 'sceneLineItem') {
-                        writeInkColor(restored, op.argb)
-                        if (op.type === 'restore-ink' && block.type === 'sceneLineItem') restoreLineOrder(doc, block, restored)
-                    }
+                    if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
+                    if (op.type === 'restore-ink') restorePaintOrder(doc, block, restored)
                     result.nativeIds ??= new Map()
                     result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: restored.itemId.part2 })
                     break
@@ -534,6 +544,7 @@ function applyLocalOps(
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
                 doc.tombstone(block.itemId)
+                restorePaintOrder(doc, block, moved)
                 result.nativeIds ??= new Map()
                 result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break

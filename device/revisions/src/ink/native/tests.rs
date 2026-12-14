@@ -878,9 +878,67 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
         op[69..73].copy_from_slice(&x.to_le_bytes());
         out.data
     };
+    let copy = place(registered.clone(), 2, 16, 0.);
+    // Move the lower photo, or Undo an already published erase. Concurrent
+    // ink stays on top and the next append still sees the correct frontier.
+    for (prior, upper) in [(&copy, (2, 16)), (&live.data, (1, 16))] {
+        let mut hidden = read(prior);
+        hidden
+            .items
+            .insert((2, 15), original.erase(original.header));
+        let hidden = hidden.write(&table, &table, 0).unwrap();
+        let replace = |data: Vec<u8>, left, clock, right| {
+            let bytes = place(data, 2, clock, 30.);
+            let mut page = read(&bytes);
+            let item = page.items.get_mut(&(2, clock.into())).unwrap();
+            item.links.left = left;
+            item.links.right = right;
+            let n = page.order.len();
+            page.order.swap(n - 1, n - 2);
+            page.write(&table, &table, 0).unwrap()
+        };
+        let moved = replace(hidden.clone(), (2, 15), 17, upper);
+        let mut retired = read(&moved);
+        let first = retired.items[&(2, 17)];
+        retired.items.insert((2, 17), first.erase(first.header));
+        let twice = replace(
+            retired.write(&table, &table, 0).unwrap(),
+            (2, 17),
+            18,
+            upper,
+        );
+        for base in [prior, &hidden] {
+            let mut peer = Writer {
+                data: base.clone(),
+                ..Writer::default()
+            };
+            stroke(&mut peer, (1, 19), upper, 0, false);
+            for (edit, depth) in [(&moved, (2, 17)), (&twice, (2, 18))] {
+                for (draft, head) in [(edit, &peer.data), (&peer.data, edit)] {
+                    let merged = merge(base, draft, head, false, &assets).unwrap();
+                    let page = read(&merged);
+                    let visible: Vec<_> = page
+                        .items
+                        .values()
+                        .filter(|item| item.parent == (0, 11) && item.links.deleted == 0)
+                        .map(|item| item.links.id)
+                        .collect();
+                    assert_eq!(visible, [depth, upper, (1, 19)]);
+                    assert_eq!(merge(base, draft, &merged, false, &assets).unwrap(), merged);
+                }
+            }
+            let wrong = replace(hidden.clone(), (2, 15), 17, (1, 19));
+            assert!(merge(base, &wrong, &peer.data, false, &assets).is_none());
+            let mut split = read(&peer.data);
+            let n = split.order.len();
+            split.order.swap(n - 1, n - 2);
+            let split = split.write(&table, &table, 0).unwrap();
+            assert!(merge(base, &moved, &split, false, &assets).is_none());
+            assert!(merge(base, &moved, &peer.data, false, &[]).is_none());
+        }
+    }
     // A browser Undo adds a fresh placement after an erase was published.
     // A sibling with the same asset and geometry is a separate placement.
-    let copy = place(registered.clone(), 2, 16, 0.);
     let restored = place(erased.clone(), 2, 16, 0.);
     let mut removed = read(&copy);
     removed

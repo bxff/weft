@@ -689,6 +689,7 @@ impl<'a> Page<'a> {
         let before = base.input_ranges(&[&local.items, &live.items])?;
         let current = live.input_ranges(&[&base.items, &local.items])?;
         let mut new = Vec::new();
+        let mut gaps = HashMap::<Key, Vec<Key>>::new();
         for (&id, item) in &local.items {
             if base.items.get(&id) == Some(item) {
                 continue;
@@ -742,10 +743,74 @@ impl<'a> Page<'a> {
                 }
             }
             self.items.insert(id, *item);
-            self.order.push(Record::Item(id));
+            let Links { left, right, .. } = item.links;
+            if right != END
+                && (kind == 15
+                    || (kind == 5
+                        && local
+                            .items
+                            .get(&left)
+                            .is_some_and(|old| old.header[3] == 5 && old.links.deleted == 1)))
+            {
+                gaps.entry(right).or_default().push(id);
+            } else {
+                self.order.push(Record::Item(id));
+            }
             new.push(id);
         }
+        if !gaps.is_empty() {
+            self.restore_gaps(local, gaps)?;
+        }
         Some(new)
+    }
+
+    // Browser moves and Undo can replace a tombstone just before its old
+    // neighbour. Keep the file frontier unchanged, even across repeated
+    // offline moves. Never move a peer's record to make a gap fit.
+    fn restore_gaps(&mut self, local: &Self, mut gaps: HashMap<Key, Vec<Key>>) -> Option<()> {
+        let mut last = HashMap::new();
+        let mut before = HashMap::new();
+        for (&id, item) in &local.items {
+            if let Some(previous) = last.insert(item.parent, id) {
+                before.insert(id, previous);
+            }
+        }
+        for (&right, chain) in &gaps {
+            let next = local.items.get(&right)?;
+            require(
+                matches!(next.header[3], 5 | 15)
+                    && next.links.deleted <= 1
+                    && before.get(&right) == chain.last(),
+            )?;
+            for key in chain {
+                let item = &local.items[key];
+                let left = item.links.left;
+                let old = local.items.get(&left)?;
+                require(
+                    before.get(key) == Some(&left)
+                        && old.header[3] == item.header[3]
+                        && old.links.deleted == 1
+                        && next.parent == item.parent
+                        && (next.links.left == left || old.links.right == right)
+                        && self.items.get(&left) == Some(old),
+                )?;
+            }
+        }
+        last.clear();
+        let mut ordered = Vec::with_capacity(self.order.len());
+        for &record in &self.order {
+            if let Record::Item(id) = record {
+                let prev = last.insert(self.items.get(&id)?.parent, id);
+                if let Some(chain) = gaps.remove(&id) {
+                    require(prev == Some(self.items[&chain[0]].links.left))?;
+                    ordered.extend(chain.into_iter().map(Record::Item));
+                }
+            }
+            ordered.push(record);
+        }
+        require(gaps.is_empty())?;
+        self.order = ordered;
+        Some(())
     }
 
     fn keep_edited_layers(
