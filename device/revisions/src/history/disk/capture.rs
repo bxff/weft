@@ -200,6 +200,7 @@ impl Journal {
         &mut self,
         stock: &str,
         keys: impl Iterator<Item = &'a str> + Clone,
+        present: impl Fn(&str) -> bool,
         read: impl Fn(&str) -> io::Result<Vec<u8>>,
         verify: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<SiblingCapture> {
@@ -216,43 +217,75 @@ impl Journal {
         let last = previous.as_deref().unwrap_or(&live);
         let settled =
             h.is_confirmed(&primary) && !h.needs_merge(&primary).map_err(io::Error::other)?;
-        if !h.is_confirmed(&live) {
-            // Publication may be offline. Release the stock generation
-            // only for the exact inputs already in the durable journal.
-            for key in keys {
-                if !self.verify_entry(last, key, &read(key)?)? {
-                    return Ok(Pending);
-                }
-            }
-            verify()?;
-            return Ok(Captured);
-        }
+        let confirmed = h.is_confirmed(&live);
         let pending = previous.is_some() && h.needs_merge(last).map_err(io::Error::other)?;
         let content = |id| self.read(id, "content")?.ok_or_else(stale);
         let current = content(&primary)?;
         let pages = crate::catalogue::document_pages(&current).map_err(io::Error::other)?;
-        if !h.same_sources(&primary, &live)
-            || keys.clone().any(|key| {
-                !matches!(key, "metadata" | "content")
-                    && (!native_ink(key) || !pages.iter().any(|p| p == page(key)))
-            })
-        {
+        let published = content(&live)?;
+        if !h.same_sources(&primary, &live) {
             return Err(stale());
         }
-        let published = content(&live)?;
-        let ink = keys.clone().filter(|&k| native_ink(k)).map(page);
-        crate::catalogue::same_background(&current, &published, ink.clone())
-            .map_err(io::Error::other)?;
+        // Separate known sheets from first ink on a new sheet. The latter
+        // needs proof from the competing catalogue, never a prior use of its ID.
+        let mut added = BTreeSet::new();
+        let mut ink = Vec::new();
+        for key in keys.clone() {
+            if matches!(key, "metadata" | "content") {
+                continue;
+            }
+            if !native_ink(key) {
+                return Err(stale());
+            }
+            let id = page(key);
+            if pages.iter().any(|p| p == id) {
+                ink.push(id);
+            } else if h.ever_saved(&primary, key) || h.ever_saved(&live, key) {
+                return Err(stale());
+            } else {
+                added.insert(id);
+            }
+        }
+        if !added.is_empty() && !keys.clone().any(|k| k == "content") {
+            return Err(stale());
+        }
+        // Stock can still have a valid sheet that live has since retired.
+        // It is safe to keep its bytes privately, never to resurrect it.
+        let shares_pages = |other: &[u8]| match crate::catalogue::same_background(
+            &current,
+            other,
+            ink.iter().copied(),
+        ) {
+            Ok(()) => Ok(true),
+            Err(RETIRED) => Ok(false),
+            Err(e) => Err(io::Error::other(e)),
+        };
+        let detached = !shares_pages(&published)? || !added.is_empty();
         // A restart can leave just a subset of the already merged pages.
         // Compare before adopting, or replay would upload them again.
         let mut inputs = Vec::new();
         let mut saved = true;
-        let mut conflict = false;
+        let mut conflict = detached;
         for key in keys {
             let bytes = read(key)?;
-            if key == "content" {
-                crate::catalogue::same_background(&published, &bytes, ink.clone())
-                    .map_err(io::Error::other)?;
+            if native_ink(key) && detached {
+                if !crate::ink::framed(&bytes) {
+                    return Err(stale());
+                }
+                continue;
+            }
+            if key == "content" && (!shares_pages(&bytes)? || detached) {
+                let change =
+                    crate::catalogue::check_catalogue(&current, &bytes).ok_or_else(stale)?;
+                if !added.iter().all(|id| change.added.contains(*id)) {
+                    return Err(stale());
+                }
+                conflict = true;
+                continue;
+            }
+            // Until publication only previously captured inputs are durable.
+            if !confirmed {
+                conflict |= !self.verify_entry(last, key, &bytes)?;
             }
             // A move or reorder can land after we accepted the sidecar.
             // Check the original publication before retrying a saved edit.
@@ -277,7 +310,14 @@ impl Journal {
                 }
             }
             let first_ink = h.sparse(&live, key) && crate::ink::framed(&bytes);
-            if key == "metadata" {
+            if native_ink(key) && !present(key) && !first_ink {
+                // A sidecar may arrive before its primary. Check the other
+                // sidecars too before allowing another stock pass.
+                if !crate::ink::framed(&bytes) || self.read(&live, key)?.is_none() {
+                    return Err(stale());
+                }
+                conflict = true;
+            } else if key == "metadata" {
                 let prior = self.read(&live, key)?.ok_or_else(stale)?;
                 conflict |=
                     !crate::catalogue::matching_listing(&prior, &bytes).ok_or_else(stale)?;
@@ -298,6 +338,10 @@ impl Journal {
         }
         if conflict {
             return Ok(Pending);
+        }
+        if !confirmed {
+            verify()?;
+            return Ok(Captured);
         }
         if pending {
             // Stock can change a sidecar again while fetching a photo.
@@ -1250,17 +1294,51 @@ fn stock_keeps_a_competing_page_list_private() -> io::Result<()> {
     log.capture(&live, [Ok(("content".into(), base.clone()))], || Ok(()))?;
     log.received_locally(&log.history.head(&live).unwrap())?;
     log.fork_mirror(&stock, None)?;
-    let next = revise_pages(&base, vec![a, b.clone()], &b, Some(b.clone()), None).unwrap();
-    let mut observe = |bytes: &[u8]| {
+    let next = revise_pages(&base, vec![a.clone(), b.clone()], &b, Some(b.clone()), None).unwrap();
+    let key = format!("{b}/ink");
+    let ink = crate::ink::empty_page(&b).unwrap();
+    let mut observe = |catalogue: Option<&[u8]>, page: Option<&[u8]>| {
+        let files: BTreeMap<_, _> = [("content", catalogue), (key.as_str(), page)]
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
         log.capture_siblings(
             &stock,
-            ["content"].into_iter(),
+            files.keys().copied(),
+            |k| k == "content",
+            |k| Ok(files[k].to_vec()),
+            || Ok(()),
+        )
+    };
+    assert_eq!(observe(Some(&next), None)?, SiblingCapture::Pending);
+    assert_eq!(observe(Some(&next), Some(&ink))?, SiblingCapture::Pending);
+    assert!(observe(Some(b"{}"), None).is_err());
+    assert!(observe(Some(&next), Some(b"invalid")).is_err());
+    assert!(observe(Some(&base), Some(&ink)).is_err());
+    assert!(observe(None, Some(&ink)).is_err());
+    assert_eq!(log.ids().len(), 2);
+    let retired = revise_pages(&next, vec![a.clone()], &a, None, Some(b.clone())).unwrap();
+    let stock = "03".repeat(16);
+    log.capture(
+        &live,
+        [Ok(("content".into(), next)), Ok((key.clone(), ink.clone()))],
+        || Ok(()),
+    )?;
+    log.received_locally(&log.history.head(&live).unwrap())?;
+    log.fork_mirror(&stock, None)?;
+    log.capture(&live, [Ok(("content".into(), retired))], || Ok(()))?;
+    log.received_locally(&log.history.head(&live).unwrap())?;
+    let mut sidecar = |bytes: &[u8]| {
+        log.capture_siblings(
+            &stock,
+            [key.as_str()].into_iter(),
+            |_| true,
             |_| Ok(bytes.to_vec()),
             || Ok(()),
         )
     };
-    assert_eq!(observe(&next)?, SiblingCapture::Pending);
-    assert!(observe(b"{}").is_err());
-    assert_eq!(log.ids().len(), 2);
+    assert_eq!(sidecar(&ink)?, SiblingCapture::Pending);
+    assert!(sidecar(b"invalid").is_err());
+
     Ok(())
 }

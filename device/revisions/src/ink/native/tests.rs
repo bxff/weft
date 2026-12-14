@@ -1135,6 +1135,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
         log.capture_siblings(
             &stock,
             ["content", key.as_str()].into_iter(),
+            |_| true,
             |k| {
                 Ok(if k == "content" {
                     view.as_bytes().to_vec()

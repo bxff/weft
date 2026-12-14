@@ -359,23 +359,6 @@ impl Notebook {
         let ready = tokio::task::block_in_place(|| {
             let mut log = self.journal.lock().unwrap();
             let live = log.history().head(&self.library).ok_or_else(invalid)?;
-            // A sidecar may arrive before its primary. Keep it private
-            // until both are available. A first annotation has no primary.
-            let mut missing = false;
-            for (key, (path, stamp)) in files {
-                if !self.stamps.contains_key(key)
-                    && log.history().blank_annotation(&live, key).is_none()
-                {
-                    delivery::checked_item(key, &read_stamped(path, stamp)?)?;
-                    if log.read(&live, key)?.is_none() {
-                        return Err(invalid());
-                    }
-                    missing = true;
-                }
-            }
-            if missing {
-                return Err(pending());
-            }
             let start = log.ids().len();
             if files.contains_key("metadata") {
                 let meta =
@@ -387,6 +370,7 @@ impl Notebook {
             let result = log.capture_siblings(
                 writer,
                 files.keys().map(String::as_str),
+                |key| self.stamps.contains_key(key),
                 |key| {
                     let (path, stamp) = files
                         .get(key)
