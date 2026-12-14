@@ -181,7 +181,7 @@
             <RecoveryCode {code} />
             <label class="block"><input type="checkbox" bind:checked={saved} /> I’ve saved my recovery code</label>
         {:else}
-            <p>Choose a separate password for your notes. Save it in your password manager for when you sign in on a new device.</p>
+            <p>Choose a password to encrypt your notes. You’ll need it the first time you open Weft on a new device.</p>
         {/if}
         {#if hosted && !imported}
             <label class="mt-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the

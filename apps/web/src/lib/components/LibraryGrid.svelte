@@ -193,18 +193,17 @@
                         else if (selecting()) toggle(id)
                         else visit(item)
                     }}>
-                    <span class="folder-icon">
-                        {#if selecting()}{@render check(id)}{:else}<FolderClosed size={18} aria-hidden="true" />{/if}
-                    </span>
+                    <FolderClosed size={20} class="shrink-0" aria-hidden="true" />
                     <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
                     {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
+                    {#if selecting()}{@render check(id)}{/if}
                 </button>
                 {#if item.trashed && item.restoreRevision}
                     <div class="absolute right-2 self-center">{@render menu(item, () => {})}</div>
                 {:else if !selecting() && !readOnly}
                     <button class="bulk-folder-entry" aria-label={'Select ' + item.metadata.visibleName}
                         disabled={busy} onclick={() => start(item)}>{@render check(id)}</button>
-                    <div class="absolute right-1 self-center">{@render menu(item, () => void start(item))}</div>
+                    <div class="absolute right-0 self-center">{@render menu(item, () => void start(item))}</div>
                 {/if}
             </div>
         {/each}
@@ -309,15 +308,13 @@
     .bulk-action:disabled { opacity: 0.5; cursor: not-allowed; }
     .bulk-primary { background: var(--library-control); }
     .bulk-folder-wrap { position: relative; display: grid; min-width: 0; }
-    .bulk-folder { position: relative; width: 100%; padding-inline: 2.5rem 2.75rem; -webkit-touch-callout: none; }
-    .folder-icon { position: absolute; display: grid; inset-inline-start: calc(1.25rem - 1px); top: 50%; transform: translate(-50%, -50%); }
-    .bulk-folder-wrap:has(.bulk-folder-entry:focus-visible) .folder-icon { visibility: hidden; }
+    .bulk-folder { position: relative; width: 100%; gap: .5rem; padding-inline: .55rem 3.875rem; -webkit-touch-callout: none; }
     .bulk-folder-entry {
         position: absolute;
         inset-block: 0;
-        inset-inline-start: 0;
+        inset-inline-end: 2rem;
         display: grid;
-        width: 2.5rem;
+        width: 1.75rem;
         place-items: center;
         border-radius: 8px;
         color: #30342e;
@@ -332,7 +329,6 @@
         pointer-events: auto;
     }
     @media (hover: hover) {
-        .bulk-folder-wrap:hover:has(.bulk-folder-entry) .folder-icon { visibility: hidden; }
         .bulk-folder-wrap:hover .bulk-folder-entry { opacity: 1; pointer-events: auto; }
         .bulk-folder-wrap:has(.bulk-folder-entry:hover) .bulk-folder { background: var(--library-selection); }
     }
@@ -348,6 +344,7 @@
         background: #fff;
         color: #fff;
     }
+    .bulk-folder .bulk-check { position: absolute; inset-inline-end: calc(2.25rem - 1px); top: 50%; transform: translateY(-50%); }
     .wf-library-cover .bulk-check { position: absolute; z-index: 1; top: 0.5rem; right: 0.5rem; }
     .bulk-check[data-checked='true'] { border-color: #34463b; background: #34463b; }
     .wf-library-folder[data-bulk-selected='true'] { border-color: #647469; background: var(--library-selection); }

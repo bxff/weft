@@ -1096,10 +1096,10 @@
         {/if}
     </div>
     {#if policy?.free && (!subject || selected?.availability === 'tablet')}
-        <a class="plus-plan" href="/#pricing" target="_blank" rel="noopener">
+        <a class="plus-plan" href={access.scope.clerkAccount ? '/settings#weft-plus' : '/#pricing'} target="_blank" rel="noopener">
             <span class="flex items-center gap-1 font-semibold">Weft+ <ArrowUpRight size={15} aria-hidden="true" /></span>
             <span>Sync your whole library with more space and no 50-day limit.</span>
-            <span class="text-xs text-(--library-muted)">Coming soon · US$3.99/month or US$39.99/year</span>
+            <span class="text-xs text-(--library-muted)">US$3.99/month or US$39.99/year</span>
         </a>
     {/if}
 </dialog>
@@ -1219,10 +1219,7 @@
     </div>
 {/if}
 {#if managing && library}
-    <section class="wf-library text-sm">
-        <div class="wf-library-toolbar">
-            <h1 class="wf-library-heading">Recovery key</h1>
-        </div>
+    <section class="wf-library wf-content-column text-sm">
         <LibraryKeys {library} account={account!} {download} current={access.signedIn}
             reconnect={async file => {
                 managing = false
@@ -1239,7 +1236,7 @@
             done={() => { managing = false; list(); schedule(0) }} />
     </section>
 {:else if !canvas}
-    <section class="wf-library text-sm" class:wf-content-column={settings && !session}>
+    <section class="wf-library text-sm" class:wf-content-column={settings && !session} class:entry={!library && !session}>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = undefined; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
@@ -1437,6 +1434,7 @@
 {/if}
 
 <style>
+    .entry { max-width: 28rem; margin: clamp(0rem, 7vh, 5rem) auto 2rem; }
     .plus-plan {
         display: grid;
         gap: 4px;

@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { docsUrl } from '$lib/settings'
+    import { apiBase, docsUrl } from '$lib/settings'
     import { currentUserLabel, clerkEnabled, signIn } from '$lib/auth'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -11,9 +11,12 @@
 
     let userLabel = $state<string | null>(null)
     let ready = $state(false)
+    let checkout = $state(false)
 
     onMount(() => {
         if (clerkEnabled()) {
+            void fetch(apiBase() + '/api/health', { credentials: 'omit', redirect: 'error' })
+                .then(r => r.ok && r.json()).then(data => checkout = data?.creemCheckout === true).catch(() => {})
             void currentUserLabel()
                 .then((l) => (userLabel = l), () => (userLabel = null))
                 .finally(() => (ready = true))
@@ -81,19 +84,20 @@
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
-                    <p class="mb-5">The hosted beta is free. Weft+ is planned.</p>
+                    <p class="mb-5">{checkout ? 'Start free. Upgrade anytime in Settings.' : 'The hosted beta is free. Weft+ is planned.'}</p>
                     <div class="pricing-stack">
                         <article class="plan free">
                             <h3>Weft</h3>
                             <p class="price">Free</p>
                             <p>Sync your reMarkable notebooks and PDFs with the browser.</p>
-                            <a class="wf-cta" href="/install">Try the free beta</a>
+                            <a class="wf-cta" href="/install">{checkout ? 'Start free' : 'Try the free beta'}</a>
                         </article>
                         <article class="plan plus">
                             <h3>Weft+</h3>
                             <p class="price">US$3.99 <span>/ month</span></p>
                             <p class="plan-note">or US$39.99 per year</p>
                             <p>Keep your whole library in sync with more storage and no 50-day limit.</p>
+                            {#if checkout}<a class="wf-cta" href="/settings#weft-plus">Upgrade to Weft+</a>{/if}
                         </article>
                         <article class="plan organizations">
                             <h3>Organizations</h3>

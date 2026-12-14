@@ -12,7 +12,7 @@ import { HOSTED_STORAGE_RESERVE, isStorageCapacityError } from "./storage-headro
 import { accountDeletionConfig, startAccountDeletion } from "./account-deletion";
 import { deletionWitnessConfig, WitnessAppendRejected, type DeletionWitness } from "./deletion-witness";
 import { requireWitnessEnrollment, type WitnessSnapshot } from "./offline-restore-ledger";
-import { createBillingPreview, type BillingProvider } from "./billing-preview";
+import { createCreemBilling, type CreemProvider } from "./creem-billing";
 import Negotiator from "negotiator";
 
 const args = process.argv.slice(2);
@@ -109,7 +109,7 @@ type CloudOptions = {
   /** Constructor-only public key for a signed synthetic Clerk session. */
   testClerkJwtKey?: string;
   testAccountDeletionRetryMs?: number;
-  testBillingProvider?: BillingProvider;
+  testCreemProvider?: CreemProvider;
   /** In-process SDK tests may use pre-minted credentials on a random loopback port. */
   testLocal?: boolean;
 };
@@ -150,8 +150,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const providerIssuer = process.env.WEFT_ACCOUNT_PROVIDER_ISSUER;
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!secretKey && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
-  const billingPreview = createBillingPreview(process.env, opts.testBillingProvider);
-  const billingHeaders = { "cache-control": "private, no-store" };
+  const billingHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -164,10 +163,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const CAPACITY_BYTES = envInt("WEFT_CAPACITY_BYTES", 0);
   const store = new CloudStore(dbPath);
   store.guardDeletionLedgerStartup(process.env, prepared?.snapshot);
-  let syncWindow;
+  let syncWindow, creem;
   try {
     store.mount(process.env.WEFT_SYNC_WINDOW_RESTORE);
-    syncWindow = store.syncWindow(!!secretKey && !password);
+    creem = createCreemBilling(process.env, store.creem, user => !stopping && !store.isAccountFenced(user),
+      dbPath !== ":memory:", opts.testCreemProvider);
+    syncWindow = store.syncWindow(!!secretKey && !password, creem);
   }
   catch (error) { store.close(); throw error; }
   // Keep the selected mode stable for the lifetime of this listener.
@@ -296,7 +297,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       },
     );
   };
-  const quotaFor = (uid: string) => syncWindow.limit(uid, store.userQuotaOverride(uid) ?? defaultQuota);
+  const quotaFor = (uid: string) => syncWindow.limit(uid, defaultQuota, store.userQuotaOverride(uid));
   /** Watermark check for a storage-growing write; null = allowed. Runs before
    *  the per-user quota so a capacity refusal reports reason:"capacity", never
    *  misread as the user's own quota. */
@@ -424,6 +425,21 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
     if (req.method === "OPTIONS")
       return new Response(null, { status: 204, headers: CORS });
+    if (path === "/api/creem/webhook" && req.method === "POST") {
+      if (!creem) return json({ error: "not found" }, 404, billingHeaders);
+      const ip = srv.requestIP(req)?.address ?? "unknown";
+      const limited = rateLimited(`billing:${ip}`, 5, 40);
+      if (limited !== null) return rateError(limited);
+      const body = await readBytes(req, 256 * 1024);
+      if ("error" in body) return body.error;
+      try {
+        const status = await creem.event(body.bytes, req.headers.get("creem-signature"));
+        return new Response(null, { status, headers: billingHeaders });
+      } catch {
+        // Do not report upstream payloads, customer details or API errors.
+        return new Response(null, { status: 503, headers: billingHeaders });
+      }
+    }
     if (path === "/api/health") {
       // Advertise the login mode so the web app shows the right door:
       // 'password' = self-host (shared password), else Clerk/hosted.
@@ -437,6 +453,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         encryptedOnly: true,
         libraryAccess: true,
         accountExport,
+        creemBilling: !!creem,
+        creemCheckout: !!creem?.checkoutEnabled,
         accountDeletion: !!deletion?.ready,
       }, 200, { "cache-control": "no-store" });
     }
@@ -472,8 +490,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
 
     const deleteAccount = path === "/api/account" && req.method === "DELETE";
-    const billingStatus = path === "/api/account/billing/status";
-    const billingPath = req.method === "POST" && (billingStatus || path === "/api/account/billing/cancel");
+    const billingPath = req.method === "POST" && /^\/api\/account\/creem\/(status|checkout|portal)$/.exec(path)?.[1];
     const stats = req.method === "GET" && path === "/api/admin/stats";
     const quota = req.method === "PUT" && path === "/api/admin/quota";
     const exportPath = path === "/api/account/export" || path === "/api/account/export/download";
@@ -511,7 +528,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       return json({ error: "not found" }, 404, deletionHeaders);
     }
 
-    if (billingPath && (!billingPreview || req.headers.get("origin") !== billingPreview.origin)) {
+    if (billingPath && (!creem || req.headers.get("origin") !== creem.origin)) {
       return json({ error: "not found" }, 404, billingHeaders);
     }
 
@@ -751,6 +768,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if (!isRecentClerkSession(auth)) return json({ error: "recent-sign-in-required" }, 403, deletionHeaders);
       if (!deletion.ready) return json({ error: "account-deletion-unavailable" }, 503, deletionHeaders);
       req.signal.throwIfAborted();
+      if (store.creem.pending(user)) return json({ error: "resolve-billing-before-deletion" }, 409, deletionHeaders);
       if (!store.isAccountFenced(user)) {
         if (prepared) {
           store.holdAccountDeletion(user);
@@ -775,16 +793,23 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       return new Response(null, { status: 204, headers: { ...CORS, ...deletionHeaders } });
     }
 
-    if (billingPath && billingPreview) {
-      if (auth.via !== "clerk" || auth.clerkAuthorizedParty !== billingPreview.origin ||
-          auth.clerkIssuer !== billingPreview.issuer) return json({ error: "not found" }, 404, billingHeaders);
-      if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
+    if (billingPath && creem) {
+      if (auth.via !== "clerk" || !owner) return json({ error: "not found" }, 404, billingHeaders);
+      if (store.isAccountFenced(user)) return accountClosed();
       try {
-        const state = billingStatus
-          ? await billingPreview.status(user)
-          : await billingPreview.cancelAtPeriodEnd(user, () => !req.signal.aborted && !store.isAccountFenced(user));
-        if (store.isAccountFenced(user)) return json({ error: "account-closed" }, 410, billingHeaders);
-        return json(state, state.plan === "unknown" ? 503 : 200, billingHeaders);
+        if (billingPath === "checkout") {
+          const body = await readJson(req, 128);
+          if ("error" in body) return body.error;
+          const period = (body.value as { period?: unknown } | null)?.period;
+          if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
+          if (store.isAccountFenced(user)) return accountClosed();
+          if (newAccountWatermark() || !store.hasDatabaseHeadroom()) return json({ error: "capacity" }, 503, billingHeaders);
+          const checkout = await creem.checkout(user, period);
+          return json(checkout, checkout.url ? 200 : 409, billingHeaders);
+        }
+        const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);
+        if (store.isAccountFenced(user)) return accountClosed();
+        return json(state, billingPath === "portal" && !("url" in state) ? 409 : 200, billingHeaders);
       } catch {
         return json({ plan: "unknown", checkout: false }, 503, billingHeaders);
       }

@@ -1,7 +1,7 @@
 import { constants, Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { checkAccountTables } from "./account-purge-plan";
+import { billingTables, checkAccountTables } from "./account-purge-plan";
 import { withFullDurability } from "./sqlite-durability";
 
 // One JSON string per writer or private branch. New branches must leave
@@ -203,6 +203,14 @@ export class EncryptedRevisions {
             continue;
           }
           digest.update(JSON.stringify(["cover", row.user_id, hex(row.library), row.tip, row.id]));
+        }
+      }
+      const billing = db.query<{ value: string }, []>("SELECT value FROM config WHERE key='creem_billing_scope'").get();
+      if (billing) {
+        digest.update(JSON.stringify(["creem", billing.value]));
+        for (const table of billingTables) {
+          for (const row of db.query(`SELECT * FROM ${table} ORDER BY 1,2,3`).iterate())
+            digest.update(JSON.stringify([table, row]));
         }
       }
       if (db.query("SELECT 1 FROM sqlite_schema WHERE name='sync_window'").get()) {

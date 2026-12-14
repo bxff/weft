@@ -1,4 +1,5 @@
 <script lang="ts">
+    import RecoveryCode from './RecoveryCode.svelte'
     import { type LibraryAccess, codeKey, newCode } from '$lib/library-access'
     import type { Library } from '../../../../../device/revisions/client'
 
@@ -109,71 +110,86 @@
     }
 </script>
 
-<section aria-label="Recovery key" class="max-w-md text-gray-7">
+<div class="wf-library-toolbar">
+    <h1 class="wf-library-heading">{change ? 'Change library key' : profile ? 'Update your tablet' : 'Recovery key'}</h1>
+    {#if !busy && !uncertain}<button class="wf-nav" onclick={done}>{change ? 'Cancel' : 'Done'}</button>{/if}
+</div>
+
+<div class="wf-settings text-gray-7" aria-busy={busy}>
     <input hidden type="file" accept={change ? '.weft-key' : '.json'} bind:this={picker} onchange={event => {
         const file = event.currentTarget.files?.[0]
         event.currentTarget.value = ''
         if (file && !busy) void choose(file)
     }} />
     {#if change}
-        <p>Changing the library key disconnects other browsers and removes your password, passkey and recovery code. Save this new code and the key file before you switch.</p>
-        <code class="wf-icode my-3 block select-all break-all">{code}</code>
-    {:else if profile}
-        <p>Keep <code>updated-tablet.json</code> private. <a class="wf-link" href="/docs/self-hosting#install-an-updated-profile" target="_blank" rel="noopener">Install it over USB</a> on the same tablet.</p>
-    {:else}
-        {#if rotated}
-            <p role="status">Key changed. Use the new recovery code on your other devices.</p>
-        {:else}
-            <p>Store your recovery key somewhere private. Anyone with this file can read your notebook exports.</p>
-            <p class="mt-3">Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
-        {/if}
-        <p class="mt-3">If tablet access expired, choose <strong>Reconnect tablet</strong>. {#if library.hasChangedKey}After a key change, choose <strong>Update tablet profile</strong>. {/if}Select the last profile installed on that tablet (<code>tablet.json</code> or <code>updated-tablet.json</code>).</p>
-    {/if}
-    <div class="mt-5 flex flex-wrap items-center gap-5">
-        {#if busy}
-            <span role="status">{change ? 'Checking the new key…' : 'Checking the library…'}</span>
-        {:else if change}
-            <button class="wf-link" onclick={() => {
+        <section>
+            <h2>Save your new recovery code</h2>
+            <p>You’ll need this code to open your notes on other devices. Your current password, passkey and recovery code will stop working.</p>
+            <RecoveryCode {code} />
+        </section>
+        <section>
+            <h2>Save and verify your key</h2>
+            <p>Download the new key, then select the file to confirm you have it. Keep your old key for earlier exports.</p>
+            <button class="wf-link" disabled={busy} onclick={() => {
                 download('new-library.weft-key', change!.keyFile)
                 downloaded = true
             }}>Save new key</button>
             {#if downloaded}
-                <button class="wf-link" onclick={() => picker.click()}>Choose key and switch</button>
+                <button class="wf-link ml-4" disabled={busy} onclick={() => picker.click()}>Choose key and switch</button>
             {/if}
-        {:else if profile}
+        </section>
+    {:else if profile}
+        <section>
+            <p>Save <code>updated-tablet.json</code> and <a class="wf-link" href="/docs/self-hosting#install-an-updated-profile" target="_blank" rel="noopener">install it over USB</a> on the same tablet. Keep the file private.</p>
             <button class="wf-link" onclick={() => download('updated-tablet.json', profile)}>Save updated profile</button>
-            <button class="wf-link" onclick={() => profile = ''}>Update another tablet</button>
-        {:else}
-            <button class="wf-link" onclick={() => save()}>Save recovery key</button>
-            <button class="wf-link" onclick={recover}>Recover from a file</button>
-            {#if !rotated && navigator.locks}
-                <button class="wf-link" onclick={prepare}>Change library key</button>
-            {/if}
-            <label class="wf-link cursor-pointer focus-within:underline">
-                Reconnect tablet
-                <input type="file" class="sr-only" accept=".json" onchange={e => {
-                    const file = e.currentTarget.files?.[0]
-                    if (file) reconnect(file)
-                }} />
-            </label>
-            {#if library.hasChangedKey}
-                <button class="wf-link" onclick={() => picker.click()}>Update tablet profile</button>
-            {/if}
+            <button class="wf-link ml-4" onclick={() => profile = ''}>Update another tablet</button>
+        </section>
+    {:else}
+        {#if rotated}
+            <p role="status">Key changed. Sign in on your other devices with the new recovery code. Replace and revoke old <a href="/settings/keys" class="wf-link">API keys</a>.</p>
         {/if}
-        {#if !busy && !uncertain}
-            <button class="wf-nav" onclick={done}>{change ? 'Cancel' : 'Done'}</button>
+        <section>
+            <h2>Notebook exports</h2>
+            <p>Save a key with each export. Anyone with both files can read your notes, so keep them in separate places.</p>
+            <div class="flex flex-wrap gap-x-5 gap-y-3">
+                <button class="wf-link" disabled={busy} onclick={() => save()}>Save recovery key</button>
+                <button class="wf-link" disabled={busy} onclick={recover}>Recover from a file</button>
+            </div>
+            {#if offerHosted}
+                <p>Some notebooks are only on your tablet. You can save a key for the hosted files without verifying every notebook.</p>
+                <button class="wf-link" disabled={busy} onclick={() => save(true)}>Save key for hosted files</button>
+            {/if}
+        </section>
+        <section>
+            <h2>Your tablet</h2>
+            <p>If access expired, reconnect with the last profile you installed on the tablet.{#if library.hasChangedKey} If you changed the library key, update the profile first.{/if}</p>
+            <div class="flex flex-wrap gap-x-5 gap-y-3">
+                <label class="wf-link cursor-pointer focus-within:underline">
+                    Reconnect tablet
+                    <input type="file" class="sr-only" accept=".json" disabled={busy} onchange={e => {
+                        const file = e.currentTarget.files?.[0]
+                        if (file) reconnect(file)
+                    }} />
+                </label>
+                {#if library.hasChangedKey}
+                    <button class="wf-link" disabled={busy} onclick={() => picker.click()}>Update tablet profile</button>
+                {/if}
+            </div>
+        </section>
+        {#if !rotated && navigator.locks}
+            <section>
+                <h2>Replace a lost key</h2>
+                <p>Changing the key protects future edits. You’ll need to reconnect your devices and replace your API keys. Existing copies stay readable with the old key.</p>
+                <button class="wf-link" disabled={busy} onclick={prepare}>Change library key</button>
+            </section>
         {/if}
-    </div>
-    {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
-    {#if offerHosted && !profile}
-        <p class="mt-3">For a partial export, you can save the current key without checking each notebook’s latest edits.
-            <button class="wf-link" disabled={busy} onclick={() => save(true)}>Save key for hosted files</button>
-        </p>
     {/if}
+    {#if busy}<p role="status">{change ? 'Checking the new key…' : 'Checking the library…'}</p>{/if}
+    {#if error}<p role="alert" class="text-red">{error}</p>{/if}
     {#if waiting.length}
         <ul class="my-3 max-h-40 list-disc overflow-auto pl-5 wrap-anywhere">
             {#each waiting as name}<li>{name}</li>{/each}
         </ul>
         <a class="wf-link" href="/docs/self-hosting#change-your-recovery-key" target="_blank" rel="noopener">Missing a tablet or out of space?</a>
     {/if}
-</section>
+</div>

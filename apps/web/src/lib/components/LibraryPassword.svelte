@@ -14,7 +14,7 @@
     }
 </script>
 
-<form class="grid max-w-sm gap-3" onsubmit={event => {
+<form class="grid max-w-md gap-4" onsubmit={event => {
     event.preventDefault()
     if (disabled) return
     match()
@@ -28,7 +28,7 @@
             minlength={create ? 15 : undefined} autocomplete={create ? 'new-password' : 'current-password'} oninput={match} />
     </label>
     {#if create}
-        <p class="text-sm text-gray-6">Use at least 15 characters. Weft can’t reset this password.</p>
+        <p class="-mt-2 text-sm text-gray-6">Use at least 15 characters. Save this password somewhere safe. Weft can’t reset it.</p>
         <label>Confirm password
             <input bind:this={confirm} class="wf-dialog-input" type="password" required maxlength="1024"
                 autocomplete="new-password" oninput={match} />

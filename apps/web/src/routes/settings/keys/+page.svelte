@@ -1,10 +1,9 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import { guardedAccountEmail, signOut } from '$lib/auth'
-    import { clerkPublishableKey } from '$lib/settings'
     import { LibraryAccess } from '$lib/library-access'
     import AccountDataControls from '$lib/components/AccountDataControls.svelte'
-    import WeftPlusBilling from '$lib/components/WeftPlusBilling.svelte'
+    import CreemBilling from '$lib/components/CreemBilling.svelte'
     import { watchAccess, type Access, type AccessEntry } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
@@ -170,8 +169,8 @@
                 <div class="mb-4 grid gap-2">
                     {#if email}<p class="wf-account-identity">{email}</p>{/if}
                     <AccountDataControls />
-                    {#if import.meta.env.PUBLIC_WEFT_BILLING_PREVIEW === '1' && clerkPublishableKey().startsWith('pk_test_')}
-                        <WeftPlusBilling />
+                    {#if account && !account.recognized}
+                        <div class="wf-settings text-sm text-gray-7"><CreemBilling {access} /></div>
                     {/if}
                 </div>
             {/key}

@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 
 // Revision deletion updates the meter, so remove the meter last.
-export const accountTables = ["device_tokens", "api_keys", "encrypted_revisions", "sync_window", "library_access", "encrypted_covers", "user_quotas", "user_usage"] as const;
-const required = [...accountTables.filter(name => name !== "sync_window" && name !== "library_access" && name !== "encrypted_covers"), "config"];
+export const billingTables = ["creem_checkouts", "creem_subscriptions", "creem_invoice_reversals"] as const;
+export const accountTables = ["device_tokens", "api_keys", "encrypted_revisions", "sync_window", "library_access", "encrypted_covers", "user_quotas", ...billingTables, "user_usage"] as const;
+const required = [...accountTables.filter(name => name !== "sync_window" && name !== "library_access" && name !== "encrypted_covers" && !name.startsWith("creem_")), "config"];
 const allowed = new Set([...accountTables, "config", "account_purge_fences", "account_manual_deletions"]);
 
 // Early encrypted-only builds created these unused tables. They can stay in
@@ -23,6 +24,11 @@ export function checkAccountTables(db: Database, initializing = false) {
   const tables = db.query<{ name: string }, []>(
     "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'",
   ).all().map(({ name }) => name);
+  // Encrypted snapshots from before billing have no subscription tables.
+  // A partially lost ledger must never look like a new Free account.
+  if ((billingTables.some(name => tables.includes(name)) || tables.includes("config") &&
+      db.query("SELECT 1 FROM config WHERE key='creem_billing_scope'").get()) &&
+      billingTables.some(name => !tables.includes(name))) throw Error("Incomplete Creem billing ledger");
   for (const name of tables) {
     if (allowed.has(name)) continue;
     if (!emptyTables.has(name)) throw new Error("Relay schema changed; review account purge inventory");
@@ -33,4 +39,5 @@ export function checkAccountTables(db: Database, initializing = false) {
   if (!initializing && required.some(name => !tables.includes(name))) {
     throw new Error("Relay schema changed; review account purge inventory");
   }
+  return accountTables.filter(table => tables.includes(table));
 }

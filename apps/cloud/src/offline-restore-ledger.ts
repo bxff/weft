@@ -296,6 +296,9 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
       // Older captures can contain revoked grants. Keep the encrypted
       // profile in the original archive, never reactivate its old slots.
       forgetRelayGrants(db);
+      // A refund can post after the backup. Preserve the binding and
+      // reversals, but recheck the invoice before restoring paid capacity.
+      db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE paid_until>0");
       db.run("DELETE FROM library_access");
       db.run("DELETE FROM config WHERE key=?", [BACKUP_SERIES]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");

@@ -64,6 +64,8 @@
             }
             if (!current()) return
             if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
+            else if (response.status === 409 && (await response.json().catch(() => null))?.error === 'resolve-billing-before-deletion')
+                deletionMessage = 'Cancel Weft+ or finish your pending checkout in Settings before deleting this account.'
             else deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } catch {
             if (current()) deletionMessage = 'Deletion could not be confirmed. Please try again.'

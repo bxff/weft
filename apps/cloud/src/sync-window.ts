@@ -1,6 +1,9 @@
+import { creemLedger, type StoragePlan } from "./creem-billing";
 import type { Database } from "bun:sqlite";
 import type { Admission, EncryptedRevisions, Recovery } from "./encrypted-revisions";
 import { withFullDurability } from "./sqlite-durability";
+
+export type WindowBilling = { plan(user: string): StoragePlan; plusLimit: number };
 
 const DAY = 86_400_000;
 const WINDOW = 50 * DAY;
@@ -33,33 +36,45 @@ export class SyncWindow {
   private readonly pressure = new Map<string, { scope: string; growth: number; time: number; seq: number }>();
 
   constructor(private db: Database, private log: EncryptedRevisions, private source: Recovery | undefined,
-              env: NodeJS.ProcessEnv, hosted: boolean) {
+              env: NodeJS.ProcessEnv, hosted: boolean, private billing?: WindowBilling) {
     this.free = new Set(env.WEFT_FREE_SYNC_WINDOW_ACCOUNTS?.split(",").map(s => s.trim()).filter(Boolean));
     if (this.free.has("*")) throw Error("Name each Free account explicitly");
-    if (!hosted || env.WEFT_BILLING_PREVIEW === "1" || env.WEFT_CREEM_ENABLED === "1") this.free.clear();
-    if (this.free.size && !log.binary)
+    if (!hosted) this.free.clear();
+    const enabled = this.free.size > 0 || !!billing;
+    if (enabled && !log.binary)
       throw Error("Free sync requires BLOB revision IDs. Remove WEFT_FREE_SYNC_WINDOW_ACCOUNTS for this preview database.");
-    if (this.free.size && !source) throw Error("Set WEFT_SYNC_WINDOW_RESTORE before enrolling a Free account");
+    if (enabled && !source) throw Error("Set WEFT_SYNC_WINDOW_RESTORE before enrolling a Free account");
     this.cap = Number(env.WEFT_FREE_SYNC_CAP_BYTES ?? 1024 ** 3);
-    if (this.free.size && (!Number.isSafeInteger(this.cap) || this.cap <= 0)) throw Error("Invalid Free storage limit");
+    if (enabled && (!Number.isSafeInteger(this.cap) || this.cap <= 0)) throw Error("Invalid Free storage limit");
   }
 
   tracks(user: string) {
-    return this.free.has(user) || !!this.db.query("SELECT 1 FROM sync_window WHERE user_id=?").get(user);
+    return !!this.billing || this.free.has(user) || !!this.db.query("SELECT 1 FROM sync_window WHERE user_id=?").get(user);
   }
 
-  limit(user: string, quota: number) {
-    return this.free.has(user) ? Math.min(quota || this.cap, this.cap) : quota;
+  private plan(user: string) {
+    if (this.billing) return this.billing.plan(user);
+    if (!this.free.has(user)) return;
+    // Disabling billing must not return an existing subscriber to the
+    // manual Free rollout while payment reconciliation is unavailable.
+    return creemLedger(this.db).pending(user) ? "unknown" : "free";
+  }
+
+  limit(user: string, quota: number, override: number | null = null) {
+    const plan = this.plan(user);
+    if (plan === "plus") return override ?? this.billing!.plusLimit;
+    const limit = override ?? quota;
+    return plan ? Math.min(limit || this.cap, this.cap) : limit;
   }
 
   full(user: string) {
     this.pressure.delete(user);
-    if (this.free.has(user)) this.capacity.set(user, Date.now() + 60_000);
+    if (this.plan(user) === "free") this.capacity.set(user, Date.now() + 60_000);
   }
 
   refused(user: string, scope: string, growth: number) {
     this.capacity.delete(user);
-    if (this.free.has(user)) this.pressure.set(user, { scope, growth, time: Date.now(), seq: this.log.sequence(user, scope) });
+    if (this.plan(user) === "free") this.pressure.set(user, { scope, growth, time: Date.now(), seq: this.log.sequence(user, scope) });
   }
 
   private waiting(user: string, limit: number) {
@@ -79,12 +94,13 @@ export class SyncWindow {
   }
 
   private member(user: string, root: string, scope: string, anchor: string, opened: number,
-                 replica: string | null, action: string, parts: string[] = []) {
+                 replica: string | null, action: string, plan: StoragePlan | undefined, parts: string[] = []) {
     const prior = this.book(user, scope);
     // Library.add can register a notebook at a later pin in a second
     // directory. Only its original registration can authorize rotation.
     if (prior) return prior;
-    if (!this.free.has(user) || this.staged(user, scope)) return;
+    // An editable open may have been queued while the account was Free.
+    if (!plan || plan !== "free" && action !== "open" || this.staged(user, scope)) return;
     const exists = this.log.anchored(user, scope, anchor);
     if (!exists && (action !== "defer" || !opened || Date.now() - opened < WINDOW || this.log.head(user, scope))) return;
     // A library is never eligible as a child, including through another registration.
@@ -117,7 +133,7 @@ export class SyncWindow {
     // Staging a directory packet does not move its head. A refused
     // registration may need this very proof to make room for its retry.
     if (expires <= Date.now() || book?.used !== used || book.state !== state || this.log.sequence(user, scope) !== seq ||
-        (state === "returning" ? book.device !== device : !this.free.has(user) || !this.eligible(scope, book, limit, this.waiting(user, limit))) ||
+        (state === "returning" ? book.device !== device : this.plan(user) !== "free" || !this.eligible(scope, book, limit, this.waiting(user, limit))) ||
         this.log.sequence(user, root) !== grant.rootSeq ||
         this.staged(user, scope)) throw retry();
     const hash = new Bun.CryptoHasher("sha256").update(nonce);
@@ -148,7 +164,10 @@ export class SyncWindow {
     const { head, open, request, items, confirm, scopes } = input as Record<string, unknown>;
     if (!id(head, 64) || [open, request, items, confirm].filter(x => x !== undefined).length > 1) throw invalid();
     if (scopes !== undefined && (!Array.isArray(scopes) || scopes.length > 8192 || scopes.some(scope => !id(scope)))) throw invalid();
-    const free = this.free.has(user);
+    const plan = this.plan(user);
+    // Unknown keeps Free limits and existing copies in place. Only a
+    // verified upgrade can start recalling cold books automatically.
+    const free = plan === "free" || plan === "unknown";
     if (!this.tracks(user)) return {};
     for (const [nonce, grant] of this.proofs) if (grant.expires <= Date.now()) this.proofs.delete(nonce);
     return withFullDurability(this.db, () => this.db.transaction(() => {
@@ -162,7 +181,7 @@ export class SyncWindow {
         if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
         const [scope, anchor, tip] = open;
         if (this.log.head(user, scope) !== tip || !this.log.anchored(user, scope, anchor) ||
-            this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
+            this.member(user, root, scope, anchor, 0, null, "open", plan)?.state !== "online")
           throw retry();
         visible.add(scope);
         this.db.run("UPDATE sync_window SET used=max(used+1,?) WHERE user_id=? AND library=?", [Date.now(), user, key(scope)]);
@@ -191,7 +210,7 @@ export class SyncWindow {
           visible.add(scope);
           const time = opened <= Date.now() + DAY ? opened : 0;
           // The first survey can describe a tablet's existing reading position.
-          const book = this.member(user, root, scope, anchor, time, replica, action === "open" ? "seen" : action, parts);
+          const book = this.member(user, root, scope, anchor, time, replica, action === "open" ? "seen" : action, plan, parts);
           if (!book) continue;
           const renewed = action === "open" && time > book.opened;
           if (renewed && book.state === "online" && this.log.anchored(user, scope, anchor)) {
@@ -270,7 +289,7 @@ export class SyncWindow {
         for (const { scope, replica, book, opened } of candidates.sort((a, b) =>
           rank(a.scope) - rank(b.scope) || Number(b.book.state === "returning") - Number(a.book.state === "returning")
             || a.book.used - b.book.used)) {
-          if (book.state === "online" && (!free || !this.eligible(scope, book, limit, need))) continue;
+          if (book.state === "online" && (plan !== "free" || !this.eligible(scope, book, limit, need))) continue;
           const seq = this.log.sequence(user, scope);
           if (!seq || this.staged(user, scope) || book.state === "online" && this.source?.log.sequence(user, scope) !== seq)
             continue;

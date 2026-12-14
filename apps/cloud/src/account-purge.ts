@@ -1,3 +1,4 @@
+import { creemLedger } from "./creem-billing";
 import type { Database } from "bun:sqlite";
 import { withFullDurability } from "./sqlite-durability";
 import { accountTables, checkAccountTables } from "./account-purge-plan";
@@ -12,6 +13,7 @@ function installAccountWriteFence(db: Database, table: string): void {
 }
 
 export function initAccountPurge(db: Database): void {
+  creemLedger(db).initialize();
   db.transaction(() => {
     db.run(`CREATE TABLE IF NOT EXISTS account_purge_fences (
       user_id TEXT PRIMARY KEY, fenced_at INTEGER NOT NULL
@@ -58,9 +60,9 @@ export function isAccountFenced(db: Database, userId: string): boolean {
 export function stageAccountPurge(db: Database, userId: string, providerTag?: string): void {
   if (!userId) throw new Error("Account ID is required");
   durableAccountWrite(db, () => {
-    checkAccountTables(db);
+    const tables = checkAccountTables(db);
     if (!isAccountFenced(db, userId)) {
-      for (const table of accountTables) {
+      for (const table of tables) {
         // A compatible migration may have run since this connection opened.
         installAccountWriteFence(db, table);
         db.run(`DELETE FROM ${table} WHERE user_id=?`, [userId]);

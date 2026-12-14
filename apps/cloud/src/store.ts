@@ -4,7 +4,8 @@ import { pathToFileURL } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { EncryptedRevisions, REVISION_OVERHEAD, type Recovery } from "./encrypted-revisions";
 import { hasStorageHeadroom } from "./storage-headroom";
-import { SyncWindow } from "./sync-window";
+import { creemLedger } from "./creem-billing";
+import { SyncWindow, type WindowBilling } from "./sync-window";
 import { BACKUP_SERIES, publishBackup } from "./backup";
 import { guardDeletionLedgerStartup, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY, type WitnessSnapshot } from "./offline-restore-ledger";
 import { durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge } from "./account-purge";
@@ -28,6 +29,7 @@ export class CloudStore {
   private readonly deletionHolds = new Set<string>();
   private storageReserve = 0;
   readonly encrypted: EncryptedRevisions;
+  readonly creem: ReturnType<typeof creemLedger>;
   recovery?: Recovery;
 
   constructor(path = ":memory:") {
@@ -46,6 +48,7 @@ export class CloudStore {
         this.db.run("PRAGMA mmap_size = 268435456");
       }
       this.initAccounts();
+      this.creem = creemLedger(this.db);
       initAccountPurge(this.db);
     } catch (error) {
       this.db.close();
@@ -154,8 +157,8 @@ export class CloudStore {
     }
   }
 
-  syncWindow(hosted: boolean) {
-    return new SyncWindow(this.db, this.encrypted, this.recovery, process.env, hosted);
+  syncWindow(hosted: boolean, billing?: WindowBilling) {
+    return new SyncWindow(this.db, this.encrypted, this.recovery, process.env, hosted, billing);
   }
 
   close(): void {

@@ -26,6 +26,10 @@ test("purge is atomic, survives reopen and fences only the exact owner", () => {
       store.mintApiKey(user, "script");
       store.mintDeviceToken(user, "device");
       store.setUserQuota(user, 2048);
+      store.creem.reserve(user, "month");
+      store.creem.publish({ id: "sub_" + user, user_id: user, customer: "cust_" + user, period: "month",
+        updated: 1, status: "canceled", paid_until: 0 }, undefined, () => true,
+        { id: "tran_" + user, periodStart: 1, reversed: true });
     }
     const rows = (user: string) => accountTables.map(table =>
       !!store["db"].query(`SELECT 1 FROM ${table} WHERE user_id=?`).get(user));

@@ -2,6 +2,7 @@
     import type { Access } from '$lib/keys'
     import { signOut } from '$lib/auth'
     import LibraryPassword from './LibraryPassword.svelte'
+    import CreemBilling from './CreemBilling.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
     import { type LibraryAccess, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
 
@@ -86,13 +87,14 @@
     }
 </script>
 
-<div class="text-gray-7">
+<div class="wf-settings text-gray-7">
     <section>
         <h2>Account</h2>
         {#if identity}<p>{identity}</p>{/if}
         <a class="wf-link" href="/settings/keys">Devices and API keys</a>
         <button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>
     </section>
+    {#if access.scope.clerkAccount}<CreemBilling {access} />{/if}
     <section>
         <h2>Your tablet</h2>
         <p>Connect your reMarkable to sync notebooks with Weft.</p>
@@ -138,11 +140,3 @@
         <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
     </section>
 </div>
-
-<style>
-    section { padding-block: 1.5rem; }
-    section:first-child { padding-top: 0; }
-    section + section { border-top: 1px solid var(--gray-2); }
-    h2 { color: var(--gray-f); font-size: 1.35rem; }
-    p { margin-block: .5rem .85rem; line-height: 1.55; }
-</style>
