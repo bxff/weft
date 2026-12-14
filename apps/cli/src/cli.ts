@@ -988,7 +988,7 @@ function uninstall(): void {
 }
 
 if (migration !== undefined && (command !== 'setup' || !flags.profile || !/^[a-f0-9]{64}$/.test(migration))) {
-    console.error('Use weft setup --profile tablet.json --from-v1 REVISION with the revision printed by the importer.')
+    console.error('Use weft setup --profile tablet.json --from-v1 REVISION with directory.from from the new tablet profile.')
     process.exit(1)
 }
 if (flags.profile !== undefined && command !== 'setup') {

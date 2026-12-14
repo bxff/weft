@@ -49,7 +49,7 @@
             <p role="alert">Couldn’t save the last edit in this browser. Keep this tab open and try again.</p>
             <button class="wf-link" onclick={() => select(incoming)}>Retry save</button>
         {/if}
-        <main hidden={!!leaving} inert={!!leaving}>
+        <main class:wf-content-column={!access} hidden={!!leaving} inert={!!leaving}>
             {#if access}
                 {#key access.signal}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
             {:else if ready && reconnect}

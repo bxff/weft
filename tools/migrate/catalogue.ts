@@ -119,8 +119,47 @@ function check(doc: Entry, content: Uint8Array, native: boolean, count: number |
     return { data, ids }
 }
 
-export async function* catalogue(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
-    try { yield* inventory(db, user, snapshot, tablet) }
+// Enrollment compares the actual v1/v2 catalogue and native clocks. Reuse
+// these only for the exact saved PDF, never to supply a missing page or ink.
+function trashCatalogue(db: Reader, user: string, doc: Entry, root: string, hash: string, count: number, parent: string) {
+    const { id, pages } = doc
+    const source = file(root, id + '.pdf'), path = file(root, id + '.content'), meta = file(root, id + '.metadata')
+    if (!source || !path || !meta || digest(readFileSync(source)) !== hash) return
+    const listing = JSON.parse(text.decode(readFileSync(meta)))
+    if (listing.type !== 'DocumentType' || listing.visibleName !== doc.name ||
+        listing.parent !== 'trash' && listing.deleted !== true) return
+    const content = readFileSync(path)
+    const { data } = check(doc, content, false, count, () => true)
+    const annotated = (value: unknown) => value != null && (!Array.isArray(value) || value.length > 0)
+    if (data.pageCount !== undefined && data.pageCount !== pages.length ||
+        data.formatVersion === 2 && (data.cPages.pages.length !== pages.length || data.pages?.length) ||
+        annotated(data.tags) || annotated(data.pageTags) || annotated(listing.tags)) return
+    if (data.formatVersion === 2) {
+        const rows = data.cPages.pages
+        if (pages.some((p, i) => rows[i].id !== p.id ||
+            (rows[i].template?.value || 'Blank') !== (p.template || 'Blank'))) return
+    }
+    for (const { id: page } of pages) {
+        const ink = file(root, join(id, page + '.rm'))
+        const head = db.readRecoveryPage(user, id, page, null, null)?.body
+        if (head ? !ink || digest(readFileSync(ink)) !== head.nativeSha256 : ink) return
+    }
+    const layout = file(root, id + '.pagedata')
+    const pageData = layout ? readFileSync(layout) : undefined
+    if (pageData) {
+        const rows = text.decode(pageData).split(/\r?\n/)
+        if (rows.at(-1) === '') rows.pop()
+        if (rows.length > pages.length || rows.some((line, i) => line && line !== (pages[i]!.template || 'Blank'))) return
+    }
+    listing.parent = parent
+    if (listing.deleted === true) delete listing.deleted
+    return { metadata: JSON.stringify(listing), content, pageData }
+}
+
+type TabletUpgrade = { archive?: string | undefined; pause?: string | undefined }
+
+export async function* catalogue(db: Reader, user: string, snapshot: string, tablet?: string, browser = false, upgrade?: TabletUpgrade): AsyncGenerator<Item> {
+    try { yield* inventory(db, user, snapshot, tablet, browser, upgrade) }
     catch (e) { throw e instanceof Invalid ? e : new Invalid('Unreadable backup catalogue') }
 }
 
@@ -203,27 +242,57 @@ export function* tabletOriginals(db: Reader, user: string, snapshot: string, tab
     }
 }
 
-async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
+async function* inventory(db: Reader, user: string, snapshot: string, tablet?: string, browser = false, upgrade?: TabletUpgrade): AsyncGenerator<Item> {
+    if (browser && tablet) throw new Invalid('Unset WEFT_TABLET for browser-only recovery')
     checkAccount(db, user)
     const frozen = tablet && directory(tablet)
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
     const { direct, held, trashed } = selection(db, user, snapshot, docs)
     const opens = new Map(db.webOpens(user).map(row => [row.doc, row]))
     const resident = new Set(db.residentSources(user))
+    if (upgrade) {
+        if (!frozen || browser) throw new Invalid('A tablet upgrade requires a frozen tablet')
+        const { archive, pause } = upgrade
+        const selected = (id: string) => docs.filter(d => d.id === id && d.type === 'pdf' && !held.has(id))
+        if (archive) {
+            const [marker, extra] = selected(archive)
+            if (!uuid.test(archive) || !marker || extra || !marker.deleted && marker.parent !== 'trash' ||
+                marker.pages?.length !== 1 || marker.pages[0]?.name || marker.importedPdfSha256 ||
+                marker.importedPdfPageCount || resident.has(archive) || direct.has(archive))
+                throw new Invalid('Expected one deleted PDF marker with no source')
+            console.error('Keeping one empty PDF marker in the local originals only. Keep the tablet Trash backup.')
+        }
+        if (pause) {
+            const [doc, extra] = selected(pause)
+            if (!uuid.test(pause) || !doc || extra || trashed.has(pause) ||
+                ['', '.metadata', '.content', '.pdf', '.epub', '.pagedata'].some(ext =>
+                    lstatSync(join(frozen, pause + ext), { throwIfNoEntry: false })))
+                throw new Invalid('Expected a relay-only PDF missing from the tablet')
+            direct.add(pause)
+            console.error('One relay-only PDF is paused. Resume it in Settings after tablet setup.')
+        }
+    }
     // v1 synced a rendering of an EPUB. Reading the tablet original in
     // Trash could include edits the owner never elected to sync.
-    if (docs.some(doc => trashed.has(doc.id) && !held.has(doc.id) &&
-        (doc.type === 'epub' || doc.type === 'pdf' && (!doc.pdfPageMapVerified || !resident.has(doc.id)))))
+    if (!browser && docs.some(doc => trashed.has(doc.id) && !held.has(doc.id) &&
+        (doc.type === 'epub' || doc.type === 'pdf' && !upgrade && (!doc.pdfPageMapVerified || !resident.has(doc.id)))))
         throw new Invalid('Restore the EPUBs and PDFs in Trash on the old tablet, sync them and make a new backup before importing.')
     if (!docs.some(doc => !trashed.has(doc.id)))
         throw new Invalid('Restore an item from Trash or create a folder on the old tablet, sync it and take a new backup before importing.')
     const files = resident.size ? directory(snapshot + '-files') : undefined
     let available: Set<string> | undefined
-    for (const doc of docs) {
+    for (const original of docs) {
+        // V1's browser displayed the saved PDF rendering for both source types.
+        // No EPUB bytes exist in this snapshot. Never label the PDF as an EPUB.
+        const doc = browser && original.type === 'epub' ? { ...original, type: 'pdf' as const } : original
         const { id, type, pages = type === 'folder' ? [] : undefined, name, createdTime = doc.lastModified ?? 0 } = doc
         if (typeof id !== 'string' || !uuid.test(id) || !['folder', 'notebook', 'pdf', 'epub'].includes(type) ||
             !name || typeof name !== 'string' || !Array.isArray(pages) || pages.some(p => typeof p.id !== 'string' || !uuid.test(p.id)))
             throw new Invalid('Invalid document')
+        if (id === upgrade?.archive) continue
+        const savedPdf = type === 'pdf' && (browser || !!upgrade && (id === upgrade.pause || trashed.has(id) && !held.has(id)))
+        if (savedPdf && upgrade && pages.some(p => p.fileIndex === undefined))
+            throw new Invalid('A saved PDF requires an explicit source index on every sheet')
         const folder = type === 'folder', nativeType = folder ? 'CollectionType' : 'DocumentType'
         // Preserve earlier relay history, never a newer private tablet edit.
         const excluded = held.has(id)
@@ -280,13 +349,32 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             throw new Invalid('Tablet PDF differs from the snapshot')
         const source = type === 'epub' ? file(root, id + '.epub') : pdf
         if (type !== 'notebook' && !source) throw new Invalid(excluded ? incomplete : 'Original source required')
-        const pdfPages = pdf ? (doc.importedPdfSha256 && doc.importedPdfPageCount || await pageCount(pdf)) : undefined
+        const pdfPages = pdf ? (!savedPdf && doc.importedPdfSha256 && doc.importedPdfPageCount || await pageCount(pdf)) : undefined
+        if (savedPdf) {
+            // V1 selected the sheet by fileIndex alone. Missing means a note
+            // with no background. Never substitute the row number.
+            if (!pdfPages || doc.importedPdfPageCount !== undefined && doc.importedPdfPageCount !== pdfPages ||
+                !pages.some(p => p.fileIndex !== undefined) ||
+                pages.some(p => p.fileIndex === undefined
+                    ? !!p.template && p.template !== 'Blank'
+                    : !Number.isSafeInteger(p.fileIndex) || p.fileIndex < 0 || p.fileIndex >= pdfPages))
+                throw new Invalid('Cannot reproduce the saved browser page map')
+        }
+        let restored: ReturnType<typeof trashCatalogue>
+        if (upgrade && savedPdf && trashed.has(id) && frozen && src && pdfPages) {
+            try { restored = trashCatalogue(db, user, doc, frozen, src.etag, pdfPages, parent) }
+            catch { /* A private or incomplete tablet copy cannot replace the saved relay version. */ }
+            if (!restored) console.error('A Trash PDF differs on the tablet. Its saved copy may not reattach when restored.')
+        }
         const native = file(root, id + '.content')
         let content: Uint8Array
-        if (native) {
+        if (restored) {
+            content = restored.content
+            metadata = restored.metadata
+        } else if (native) {
             content = readFileSync(native)
         } else {
-            if (type === 'epub' || type === 'pdf' && !doc.pdfPageMapVerified) throw new Invalid(excluded ? incomplete : 'Original catalogue required')
+            if (type === 'epub' || type === 'pdf' && !savedPdf && !doc.pdfPageMapVerified) throw new Invalid(excluded ? incomplete : 'Original catalogue required')
             const [base, body] = JSON.parse(text.decode(new_catalogue(json({ ...doc, parent, createdTime, pdfPages }))))
             if (last >= 0) body.cPages.lastOpened.value = pages[last]!.id
             body.coverPageNumber = index(doc.coverPage)
@@ -306,12 +394,13 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             catalogue.cPages.lastOpened.value = pages[webPage]!.id
             content = json(catalogue)
         }
-        const data = file(root, id + '.pagedata')
+        const layout = file(root, id + '.pagedata')
+        const data = restored?.pageData ?? (layout && readFileSync(layout))
         function* saves(pages: Entry['pages']) {
             try {
                 const names = pages.flatMap(p => p.name === undefined ? [] : [pageNameFile(p.id, p.name)])
                 if (names.length) yield record(names)
-                if (data) yield record([['pagedata', readFileSync(data)]])
+                if (data) yield record([['pagedata', data]])
                 for (const { id: page } of pages) {
                     const path = file(root, join(id, page + '.rm'))
                     const fallback = path ? readFileSync(path) : type === 'notebook' ? undefined : 'sparse'

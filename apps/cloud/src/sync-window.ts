@@ -63,6 +63,8 @@ export class SyncWindow {
   limit(user: string, quota: number, override: number | null = null) {
     const plan = this.plan(user);
     if (plan === "plus") return override ?? this.billing!.plusLimit;
+    // A named storage allowance survives Free enrollment. The 50-day window still applies.
+    if (override && override > this.cap) return override;
     const limit = override ?? quota;
     return plan ? Math.min(limit || this.cap, this.cap) : limit;
   }

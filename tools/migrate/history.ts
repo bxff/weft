@@ -99,6 +99,9 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
 
     let previous: Page | undefined, lines: Set<string> | undefined
     function save(point: Point | null, state: Page, fromTablet = false) {
+        // Early v1 clients wrote tldraw's own name for a pen stroke.
+        for (const shape of state.overlay.shapes)
+            if (String(shape.kind) === 'draw') shape.kind = 'draw-native'
         if (!isPageOverlay(state.overlay)) throw Error('Invalid overlay')
         const native = recoveryPage(state.rm, state.overlay.shapes.some(s => s.rendered.length))
         lines = native.lines

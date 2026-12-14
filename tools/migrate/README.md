@@ -64,6 +64,34 @@ The old relay kept the latest photo for each filename. If someone replaced a pho
 
 To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bun --no-env-file --no-install tools/migrate/index.ts --extract-originals`. The output contains readable JSON lines with binary fields in base64.
 
+### Upgrade a frozen tablet with synced PDFs in Trash
+
+With a complete frozen tablet inventory, use `--prepare-tablet-upgrade` in place of `--prepare` to retain synced PDFs in Trash. Each sheet must have an explicit source index within the verified relay PDF. Keep both the tablet backup and the local originals. The importer does not read tablet Trash. An old EPUB still needs the normal restoration procedure.
+
+If reconciliation finds either of these exceptions, set only the matching variable to the exact document UUID before preparing.
+
+- `WEFT_ARCHIVE_EMPTY_TRASH_PDF` keeps one deleted, single-sheet PDF marker with no relay source or saved content in the encrypted local originals only. It will be absent from the new browser Trash. Its private tablet files stay on the tablet.
+- `WEFT_PAUSE_RELAY_PDF` temporarily pauses one verified PDF absent from the tablet. After the companion confirms the active inventory, resume that PDF in **Settings → Storage & sync** and verify it opens on the tablet.
+
+Check both the tablet status in the browser and the output of `weft doctor`. A tablet Trash marker can make a saved Trash item preview-only in the browser. Restore the original on the tablet first. If the tablet still has metadata without a catalogue, resolve the incomplete files before switching.
+
+### Recover a browser view without a tablet
+
+When the old tablet is unavailable, you can recover the last synced browser view from the relay backup alone. Keep the original backups. Follow the same account, deletion, quota and backup checks. Synced PDFs in Trash may stay there for this recovery.
+
+Use this command in place of `--prepare` only for a browser recovery.
+
+```sh
+unset WEFT_API_KEY WEFT_API_KEY_FILE WEFT_TABLET
+bun --no-env-file --no-install tools/migrate/index.ts --prepare-browser-view
+```
+
+The old browser used each sheet’s zero-based `fileIndex` in its saved PDF. The importer keeps document IDs, page IDs, order, synced notes and Trash. An inserted sheet without an index has no PDF background. A rendered EPUB becomes a static PDF with its original name. The old relay did not store the reflowable EPUB.
+
+Recovery stops on a missing source, an out-of-range index, a document with no mapped sheets or an inserted sheet whose paper template the PDF editor cannot display. Examine the original source and several annotated sheets after publishing.
+
+**Do not use this copy to upgrade an existing tablet.** The recovered catalogue lacks the tablet’s native editing history. A tablet with the same IDs may still hold different content or the original EPUB. If that tablet becomes available, keep it separate and compare both copies before choosing a recovery path.
+
 ## Publish
 
 Sign in as the destination owner before creating a library. In **Access → Import an existing library**, choose the library key file you just saved. Name the import, choose **Create API key**, then **Save as file**. Keep both files private. The bridge needs only the API key to publish.
@@ -77,11 +105,62 @@ device/target/release/examples/bridge --publish-initial
 
 The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and set a Weft password. Revoke the import key in **Access**. Check a few pages and their history on a second client.
 
-## Switch an existing tablet
+## Optional hosted password upgrade
 
-Before editing anything, open the imported library and choose **Add tablet**. Save the profile outside your checkout. Use the revision printed by the importer and the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
+On hosted Weft, use the steps below in place of **Recover from a file**. Keep public access closed during import. Start from a verified,
+deletion-replayed snapshot. Use the same Clerk instance, issuer and user ID for each
+account. Publish each complete library to that owner, compare the printed revision
+and revoke the temporary credential. Do not offer an empty new library for an owner
+whose conversion failed. Check storage for the encrypted history, rotation and reserve.
+
+Stop the relay. Unset `WEFT_API_KEY_FILE`. Set `WEFT_KEY_FILE` back to the original library key for this owner. Create a dedicated absolute directory with mode 0700, owned by the
+relay user, outside the database, static assets and backup rotation. Configure
+`WEFT_LIBRARY_UPGRADE_DIR`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and
+`WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Set `WEFT_LIBRARY_UPGRADE_RELAY` to the public
+relay origin if it differs from the web origin. For each owner install a single
+0600 file named `<Clerk user ID>.json` containing the exact issuer, user ID and
+original generated library key. Run as the relay user in a private shell.
 
 ```sh
+bun --no-env-file -e '
+  import { writeFileSync } from "node:fs"
+  const { WEFT_ACCOUNT: user, WEFT_ACCOUNT_PROVIDER_ISSUER: issuer,
+    WEFT_KEY_FILE: path, WEFT_LIBRARY_UPGRADE_DIR: dir } = process.env
+  if (!dir || !issuer || !path || !/^user_[A-Za-z0-9_-]+$/.test(user ?? "")) throw Error("Check the owner and paths")
+  const file = await Bun.file(path).json()
+  writeFileSync(dir + "/" + user + ".json", JSON.stringify({ user, issuer, file }), { flag: "wx", mode: 0o600 })'
+```
+
+Keep the originals archive and its companion separate. Never include transfer
+files in snapshots, logs or backups. Remove other copies of the temporary library
+key after verifying staging. Keep the current transfer directory mounted read-write
+on a single relay, including across restores. Preserve the empty `.used` receipts. Their names contain the library ID and a hash binding the owner to that library. Startup requires each matching rotation or a recorded deletion of that owner.
+Once an owner finishes setup, take a fresh backup. Reverting the deployment to v1 would lose the new keys and any subsequent edits. A receipt proves the first rotation only. Check the latest revision before restoring a backup.
+
+A recently signed-in owner chooses a Weft password locally. Keep the browser online
+while it verifies each notebook and rotates all keys. After a quota refusal the owner can retry. If the connection drops, reload
+and use the chosen password if prompted.
+
+The relay writes a `.used` receipt before committing rotation and removes the
+transfer file afterwards. If both survive a crash, the relay refuses to start.
+Keep both files and stop the service. Compare the database with the latest verified
+journal. If enrollment and rotation committed, remove only the corresponding
+transfer file. If the original import is still at its verified initial revision
+and you can rule out a rollback, remove only the premature receipt and retry.
+Never reinstate a consumed key from backup.
+
+Have each owner save their verified recovery key after setup. After a restore, sign-in
+methods are cleared and a saved key or previously registered browser is necessary.
+Keep the original tablet backup until encrypted enrollment and native files have been checked.
+
+## Switch an existing tablet
+
+If you use paired sync, [switch to Weft alone](https://weft.page/docs/paired-sync#return-to-weft-alone) first. Keep the paired copy until you have verified the new installation.
+
+Before editing anything, open the imported library and choose **Add tablet**. Save the profile outside your checkout. Use the revision from the **new** profile. A hosted password upgrade changes it, so the revision printed by the importer will no longer match. Use the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
+
+```sh
+REVISION=$(bun --no-env-file -e 'console.log((await Bun.file(process.argv[1]).json()).directory.from)' ~/Downloads/tablet.json)
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --from-v1 "$REVISION" --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor
 ```
@@ -94,7 +173,7 @@ Keep the old relay stopped. Open the library on a second device. Check the folde
 
 Restore an encrypted backup on an isolated host and open it with the saved key. If you accept account deletions, [replay the deletion ledger](../../docs/account-deletion-recovery.md#restore-a-backup) before starting the restored relay.
 
-Before the first new edit, you can roll back by stopping the new clients and relay and returning to the frozen installation. Once someone edits the imported library, use its encrypted backups for recovery. The old relay can’t read those edits.
+You can return to the frozen installation only before anyone has set up a password, linked a new device or made an encrypted edit. After that, recover from the encrypted deployment. The old relay can’t read the new keys or edits.
 
 After verifying every account, retire the old database, its files and any recovery capsules. Keep earlier backups private until they expire. They can contain readable notes.
 

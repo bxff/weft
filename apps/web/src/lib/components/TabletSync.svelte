@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { CloudCheck, RefreshCw, Tablet } from '@lucide/svelte'
+    import { CloudCheck, RefreshCw } from '@lucide/svelte'
     import type { Library, TabletSyncStatus } from '../../../../../device/revisions/client'
     import type { Access } from '$lib/keys'
 
@@ -44,35 +44,43 @@
     <div role="status" class="mb-5 space-y-2 text-[13px] text-(--library-muted)">
         {#each reports as { device, phase, confirmed, scanned, pending }, i (device)}
             {@const name = reports.length > 1 ? 'Tablet ' + (i + 1) : 'Tablet'}
-            <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
-                {#if phase === 'waiting'}
-                    <Tablet size={16} /> {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
-                    Keep your tablet awake and on Wi-Fi.
-                {:else if phase === 'oversized'}
-                    <Tablet size={16} /> {name} ·
-                    {#if scanned}{confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.{/if}
-                    A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
-                    <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
-                {:else if phase === 'synced'}
-                    <CloudCheck size={16} /> {name} synced · {confirmed} {confirmed === 1 ? 'file' : 'files'}
-                {:else if phase === 'disconnected'}
-                    <Tablet size={16} /> {name} offline{pending ? ' · ' + pending + ' waiting to sync' : ''}
-                {:else if phase === 'empty'}
-                    <CloudCheck size={16} /> {name} connected · No files to sync
+            <div class="flex items-start gap-2">
+                {#if phase === 'synced' || phase === 'empty'}
+                    <CloudCheck size={16} class="mt-0.5 shrink-0" />
+                {:else if phase === 'checking' || phase === 'syncing'}
+                    <RefreshCw size={16} class="mt-0.5 shrink-0" />
                 {:else}
-                    <RefreshCw size={14} />
-                    {#if phase === 'syncing'}
-                        {name} syncing · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'}
-                        <progress aria-label="Files synced" value={confirmed} max={scanned}></progress>
-                    {:else}
-                        {name} connected · Checking files…
-                    {/if}
-                    <span>Keep your tablet awake and on Wi-Fi.</span>
+                    {@render tablet()}
                 {/if}
+                <div>
+                    {#if phase === 'waiting'}
+                        {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
+                        Keep it awake and on Wi-Fi.
+                    {:else if phase === 'oversized'}
+                        {name} ·
+                        {#if scanned}{confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.{/if}
+                        A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
+                        <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
+                    {:else if phase === 'synced'}
+                        {name} synced · {confirmed} {confirmed === 1 ? 'file' : 'files'}
+                    {:else if phase === 'disconnected'}
+                        {name} offline{pending ? ' · ' + pending + ' waiting to sync' : ''}
+                    {:else if phase === 'empty'}
+                        {name} connected · No files to sync
+                    {:else}
+                        {#if phase === 'syncing'}
+                            {name} syncing · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'}
+                            <progress aria-label="Files synced" value={confirmed} max={scanned}></progress>
+                        {:else}
+                            {name} connected · Checking files…
+                        {/if}
+                        Keep your tablet awake and on Wi-Fi.
+                    {/if}
+                </div>
             </div>
         {:else}
-            <div class="flex items-center gap-2">
-                <Tablet size={16} />
+            <div class="flex items-start gap-2">
+                {@render tablet()}
                 Can’t check tablet sync right now.
             </div>
         {/each}
@@ -81,8 +89,18 @@
     <p class="text-gray-7">Create a notebook or add your tablet in Settings.</p>
 {/if}
 
+{#snippet tablet()}
+    <svg aria-hidden="true" class="mt-0.5 shrink-0" width="16" height="16" viewBox="0 0 16 16"
+        fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="1" y="1.5" width="10.5" height="13" rx="1.25" />
+        <path d="M3.25 2v12M14.5 2.5v8.75l-.5 1.5" />
+    </svg>
+{/snippet}
+
 <style>
     progress {
+        margin-inline: 0.25rem;
+        vertical-align: middle;
         width: 6rem;
         height: 4px;
         appearance: none;

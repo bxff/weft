@@ -38,9 +38,15 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper 
 
 You can keep your Connect subscription. Paper Pro users can try [experimental paired sync](/docs/paired-sync). The standard installation pauses reMarkable Cloud, so new edits won’t appear in reMarkable’s apps unless you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
+### I already used Weft. What happens to my notes?
+
+Sign in to [Library](/library) with the same account. Under **Protect your existing notes**, choose a Weft password. Keep the tab open while your browser checks your library and changes its keys. Then save a recovery code in [Settings](/settings).
+
+The transfer includes edits that reached Weft. Keep the original tablet files and [upgrade the companion](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) before making more edits.
+
 ### Who can read my notes?
 
-In this release, the web editor and tablet companion encrypt your notebooks on your device before upload. Older installations can still hold readable copies until you [migrate](/docs/self-hosting) and retire their backups. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
+Your browser and tablet encrypt new edits before upload. Weft can read notes imported from the old service until you set up your password. Older backups may still contain readable copies. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
 
 Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 

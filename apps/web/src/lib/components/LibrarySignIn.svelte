@@ -49,9 +49,12 @@
         return opened
     }
 
+    // Svelte teardown can see the previous reactive value of imported
+    // when ready() unmounts this form in the same update.
+    let handedOff = false
     onMount(() => {
         void resume(recovering)
-        return () => imported?.library.close()
+        return () => { if (!handedOff) imported?.library.close() }
     })
 
     async function resume(manual = false) {
@@ -83,9 +86,21 @@
                 : method === 'recovery' ? await codeKey(code) : await passkey(access, identity || 'Weft')
             if (!access.signedIn()) return
             prepared = true
-            if (imported) {
+            if (account.upgrading) {
+                if (method !== 'password') throw Error()
+                const { file, ticket } = await account.transfer()
+                const previous = await recover(file, true)
+                if ('book' in previous) { previous.book.close(); throw Error() }
+                try {
+                    const rotation = await previous.prepareRotation(async updated => ({
+                        ...await account!.prepare(updated, 'password', key), ticket,
+                    }))
+                    opened = await rotation.activate(rotation.keyFile, updated => account!.confirm(updated))
+                } finally { previous.close() }
+            } else if (imported) {
                 await account.prepare(imported.file, method, key, false)
                 opened = imported.library
+                handedOff = true
                 imported = undefined
             } else {
                 const { scope, token } = access
@@ -100,6 +115,8 @@
             const { status, capacity } = cause as { status?: number; capacity?: boolean }
             error = !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
                 : 'Couldn’t set up encryption in this browser. Try again.'
+                : account.upgrading && status === 403 ? 'Sign out and sign back in to confirm this upgrade.'
+                : account.upgrading && status === 507 ? 'There isn’t enough space to finish the upgrade. Contact support. Your existing notes are unchanged.'
                 : capacity ? 'This Weft server is at capacity. Try again later.'
                 : status === 507 ? 'There isn’t enough storage to create a library.'
                 : 'Couldn’t confirm setup. Check your connection and try again.'
@@ -160,7 +177,7 @@
 
 <div class="max-w-md text-sm leading-relaxed text-gray-7">
     {#if busy}
-        <p role="status">Opening your library…</p>
+        <p role="status">{account?.upgrading ? 'Checking and securing your existing notebooks. Keep this tab open.' : 'Opening your library…'}</p>
     {:else if !account || account.recognized && error && !imported && !recovering}
         <button class="wf-link" onclick={() => resume(recovering)}>Try again</button>
     {:else if access.localOnly || !navigator.onLine}
@@ -168,6 +185,17 @@
             <p>Reconnect to Weft to set up this browser.</p>
             <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
         {/if}
+    {:else if account.upgrading}
+        <h2 class="mb-2 text-lg font-semibold">Protect your existing notes</h2>
+        <p>Choose a Weft password to open your notebooks on new devices. This browser will download and verify your library. Large libraries can take a few minutes.</p>
+        {#if hosted}
+            <label class="mt-3 block"><input type="checkbox" required bind:checked={accepted} /> I agree to the
+                <a href="/terms" class="wf-link" target="_blank" rel="noopener">Hosted Terms</a>.
+            </label>
+        {/if}
+        <div class="mt-4">
+            <LibraryPassword {identity} label="Secure my notes" create disabled={needConsent} submit={value => setup('password', value)} />
+        </div>
     {:else if imported || !account.existing}
         {@const label = imported ? 'Open library' : 'Create library'}
         {#if imported?.deferred}
@@ -247,7 +275,7 @@
     {:else if !settings}
         <p>Finish setting up your existing library in <a class="wf-link" href="/settings">Settings</a>.</p>
     {/if}
-    {#if settings && account && !imported && !busy}
+    {#if settings && account && !account.upgrading && !imported && !busy}
         {#if account.canRestoreHere}
             <p>This browser has a key for your library. Verify it to set up sign-in again.</p>
             <button class="wf-link mt-2" onclick={() => choose()}>Use this browser’s key</button>

@@ -1242,7 +1242,7 @@
             done={() => { managing = false; list(); schedule(0) }} />
     </section>
 {:else if !canvas}
-    <section class="wf-library text-sm" class:wf-content-column={settings && !session} class:entry={!library && !session}>
+    <section class="wf-library wf-content-column text-sm" class:entry={!library && !session}>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = undefined; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>

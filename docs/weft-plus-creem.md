@@ -4,7 +4,14 @@ Clerk identifies the account. Creem handles checkout and recurring payments. The
 
 ## Configure a test store
 
-Use a separate Clerk test instance, Creem test store, HTTPS site and relay database. Create two recurring products without trials at US$3.99 monthly and US$39.99 annually. The relay checks both amounts. Register `POST /api/creem/webhook` for [checkout, subscription, refund and dispute events](https://docs.creem.io/code/webhooks).
+Use a separate Clerk test instance, Creem test store, HTTPS site and relay database. Create two recurring products without trials at US$3.99 monthly and US$39.99 annually. The relay checks both amounts. Use a store key that can read products, checkouts, customers, subscriptions and transactions, create checkouts and open the customer portal. Weft does not issue refunds or edit products.
+
+Register a [webhook](https://docs.creem.io/code/webhooks) at `https://YOUR_RELAY/api/creem/webhook` for these events.
+
+- `checkout.completed`, `refund.created`, `dispute.created`
+- `subscription.active`, `subscription.paid`, `subscription.update`, `subscription.trialing`
+- `subscription.scheduled_cancel`, `subscription.canceled`, `subscription.expired`
+- `subscription.past_due`, `subscription.unpaid`, `subscription.paused`
 
 Set these values in the relay environment. Keep the API key and webhook secret out of the web build.
 
@@ -17,15 +24,16 @@ Set these values in the relay environment. Keep the API key and webhook secret o
 | `WEFT_CREEM_PLUS_CREATED_BYTES` | Paid allowance in bytes, above the Free limit |
 | `WEFT_CREEM_CHECKOUT_ENABLED` | `1` to accept new subscriptions |
 
-Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Mount an [independent verified restore](account-deletion-recovery.md) at `WEFT_SYNC_WINDOW_RESTORE`. Refresh it from a verified backup while the relay is stopped. Preserve every archived revision when you replace the snapshot.
+Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Mount an [independent verified restore](account-deletion-recovery.md) at `WEFT_SYNC_WINDOW_RESTORE`. Set `WEFT_SYNC_WINDOW_REFRESH=1` to [refresh the recovery copy](account-deletion-recovery.md#refresh-the-free-recovery-copy) after scheduled backups.
 
-Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it.
+Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it. An explicit per-account allowance takes precedence on both plans. Weft hides checkout while a library transfer is pending or a subscription would leave the allowance unchanged.
 
 ## Check a subscription
 
 1. In **Settings → Plan**, choose a period and complete a test checkout. Refresh the plan. Check that **Storage & sync** shows the paid limit. A second account should still show Free.
 2. Replay the signed event, then cancel through [Manage subscription](https://docs.creem.io/features/customer-portal). Check the end date. Test expiry and a refunded payment separately. Confirm that a downgraded account above its allowance can still read its existing notes.
-3. Before accepting payments, switch to a separate live database and matching production credentials and products. Set `WEFT_CAPACITY_BYTES` high enough for the paid allowance to fit below 85% of capacity.
+3. For live sales, use the production database, live credentials and live products. Set `WEFT_CAPACITY_BYTES` high enough for the paid allowance to fit below 85% of capacity.
+4. Keep `WEFT_CREEM_CHECKOUT_ENABLED=0` until [Creem approves the store](https://docs.creem.io/merchant-of-record/account-reviews/account-reviews). Verify that Creem can deliver a signed test event to the live webhook. Then set it to `1`, restart the relay and check **Settings → Plan** with an eligible Free account.
 
 To pause sales, turn off checkout only. Keep the webhook and customer portal running. After a database restore, [reconcile purchases](account-deletion-recovery.md#reconcile-hosted-billing) before reopening the relay.
 

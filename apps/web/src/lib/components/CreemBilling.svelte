@@ -9,7 +9,7 @@
     } = $props()
     type Period = 'month' | 'annual'
     type Plan = { plusLimit: number } & (
-        { plan: 'free'; checkout: boolean; pendingPeriod?: Period } |
+        { plan: 'free'; checkout: boolean; pendingPeriod?: Period; paymentDue?: boolean } |
         { plan: 'plus'; period: Period; paidThrough: number; ending: boolean }
     )
     let plan = $state<Plan>()
@@ -82,6 +82,8 @@
             {#if plan.plan === 'plus'}
                 <p>Weft+ · {plan.period === 'month' ? 'Monthly' : 'Annual'} · {capacity}</p>
                 <p>{plan.ending ? 'Your subscription ends' : 'Your next renewal is'} on {new Date(plan.paidThrough).toLocaleDateString(undefined, { dateStyle: 'long' })}.</p>
+            {:else if plan.paymentDue}
+                <p>Weft+ renewal payment is overdue. Free storage limits apply until payment succeeds. Choose Manage subscription to update your payment method.</p>
             {:else if plan.pendingPeriod}
                 {@const pending = plan.pendingPeriod}
                 <p>Free · Your {pending === 'month' ? 'monthly' : 'annual'} Weft+ checkout is pending.</p>

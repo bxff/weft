@@ -3,7 +3,7 @@ title: Hosted Terms
 description: Terms for using Weft’s hosted editor and notebook sync service.
 ---
 
-Version of 14 December 2026.
+Version of 15 December 2026.
 
 ## What these terms cover
 
@@ -27,7 +27,7 @@ Your subscription renews until you cancel. Choose **Manage subscription** in Set
 
 ## Keeping a copy and leaving
 
-Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Your devices encrypt your notes before upload. Keep your Weft password, passkey, recovery codes and exported key files private. I can’t recover your notes if you lose access on all your devices and have no way to decrypt your backup.
+Hosted Weft is in beta. Sync may be delayed or incomplete, so keep your tablet originals or an independent copy of important material. Your devices encrypt new notes and edits before upload. If you used Weft before encrypted sync, Weft can read the notes it transfers until you set up your password. Older backups may still contain readable copies. See the [Privacy Notice](/privacy#information-we-use). Keep your Weft password, passkey, recovery codes and exported key files private. I can’t recover your notes if you lose access on all your devices and have no way to decrypt your backup.
 
 Before closing your account, check your backup. If **Export** is available in [Access](/settings/keys), you can [download and verify your encrypted history](/docs/editing#download-your-notes). **Delete account** closes your hosted account and removes its synced library. Your tablet originals stay on the tablet. Disconnecting the tablet alone leaves your hosted account open. If the button is unavailable, you can request deletion by email. The [Privacy Notice](/privacy) has contact details and explains what may remain in backups.
 

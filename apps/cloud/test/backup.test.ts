@@ -106,9 +106,10 @@ test('Free rotation waits for current proof and restores the original history be
         const row = revision(9), head = row.id
         store.encrypted.append('u', { ...row, library: directory, branch: directory }, () => null)
         const base = store.usageTotal('u')
-        const first = seedRevision(store, 'u', 1), last = seedRevision(store, 'u', 2, first.id)
+        const first = seedRevision(store, 'u', 1)
+        const old = store.backup(dest), copy = join(root, 'independent.db')
+        const last = seedRevision(store, 'u', 2, first.id)
         const scope = first.library, count = store.usageTotal('u')
-        const old = store.backup(dest), copy = join(old, 'independent.db')
         cpSync(join(old, 'weft.db'), copy)
         const connect = (live: CloudStore) => {
             live.mount(copy)
@@ -125,6 +126,16 @@ test('Free rotation waits for current proof and restores the original history be
             return () => send({ confirm: [nonce, hash.digest('hex')] })
         }
         const send = connect(store)
+        expect(send({ items }).checks).toEqual([])
+        const recent = store.backup(dest)
+        const hashFile = join(recent, 'encrypted.sha256')
+        const valid = fs.readFileSync(hashFile)
+        fs.writeFileSync(hashFile, '0'.repeat(64))
+        expect(() => store.refreshRecovery(recent)).toThrow('differs from the backup')
+        expect(store.recovery!.log.read('u', scope, first.id)).toEqual(first)
+        expect(send({ items }).checks).toEqual([])
+        fs.writeFileSync(hashFile, valid)
+        store.refreshRecovery(recent)
         const stale = prove(send)
         store.encrypted.stage('u', scope, row.id, row.bytes, () => null)
         expect(stale).toThrow()
@@ -135,6 +146,9 @@ test('Free rotation waits for current proof and restores the original history be
         expect(store.encrypted.read('u', scope, last.id)).toBeNull()
         expect([...store.encrypted.export('u', store.recovery)].filter(r => r.library === scope)).toEqual([first, last])
         const saved = store.backup(dest)
+        // An older verified archive cannot replace a copy that holds more ink.
+        expect(() => store.refreshRecovery(old)).toThrow('Recovery mismatch')
+        store.refreshRecovery(saved)
         store.pruneBackups(dest, 1, saved)
         const restored = restoreBackup(saved, join(root, 'restored'))
         try {

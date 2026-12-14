@@ -2,7 +2,7 @@ import { expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { CloudStore } from "../src/store";
 import { createHmac, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provisionLedger, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
@@ -75,8 +75,8 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
   const fakeProvider: CreemProvider = async (path, body) => {
     calls.push({ path, body });
     if (faults.providerDown || faults.transactionDown && path.startsWith("transactions?")) throw new Error("fixture provider is offline");
-    if (path.startsWith("products?")) {
-      const id = path.split("=")[1];
+    if (/^products\/prod_(monthly|annual)$/.test(path)) {
+      const id = path.split("/")[1];
       const monthly = id === "prod_monthly";
       return { id, mode: "test", status: "active", currency: "USD", price: faults.wrongPrice ? 1 : monthly ? 399 : 3999,
         billing_type: "recurring", billing_period: monthly ? "every-month" : "every-year" };
@@ -93,7 +93,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
       if (faults.lostCheckout) { faults.lostCheckout = false; throw new Error("fixture lost checkout response"); }
       return checkouts.get(id)!;
     }
-    if (path.startsWith("checkouts?")) return checkouts.get(path.split("=")[1]!);
+    if (path.startsWith("checkouts?")) return { ...checkouts.get(path.split("=")[1]!), checkout_url: undefined };
     if (path.startsWith("subscriptions?")) return { ...sub };
     if (path.startsWith("transactions?")) return { ...tx };
     if (path === "customers/billing") return { customer_portal_link: "https://creem.io/portal/fixture-only" };
@@ -186,14 +186,16 @@ test("checkout requires Clerk origin and exact planned product; retry is one dur
       expect(await response.json()).toEqual({ pendingPeriod: "month" });
     };
     await wrongPeriod(); // No remote ID yet.
-    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+    const created = await f.request("checkout", { period: "month" });
+    expect(created.status).toBe(200);
     const repeats = f.calls.filter(c => c.path === "checkouts").map(c => c.body);
     expect(repeats).toHaveLength(2);
     expect(repeats[0]).toEqual(repeats[1]);
     expect(f.requests.size).toBe(1);
+    f.restart();
     await wrongPeriod(); // Known remote checkout.
-    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
-    expect(f.requests.size).toBe(1);
+    expect(await (await f.request("checkout", { period: "month" })).json()).toEqual(await created.json());
+    expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(2);
     const checkout = f.checkouts.get("ch_fixture_1")!;
     checkout.status = "expired";
     expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "annual" });
@@ -614,7 +616,7 @@ test("a restored relay cannot infer Free or offer another checkout before reconc
     // Restore only a separately verified binding. Payment still comes from Creem.
     const db = new Database(restored);
     try {
-      db.run("INSERT INTO creem_checkouts VALUES (?, ?, 'month', ?)", [String(completed.request_id), owner, completed.id]);
+      db.run("INSERT INTO creem_checkouts(id,user_id,period,remote_id) VALUES (?, ?, 'month', ?)", [String(completed.request_id), owner, completed.id]);
       db.run("DELETE FROM config WHERE key='creem_restore_pending'");
     } finally { db.close(); }
     f.restart(restored);
@@ -736,3 +738,92 @@ test("recover a lost checkout response while sales stay paused", async () => {
     } finally { f.close(); }
   }
 }, 20_000);
+
+test("an administrative quota that cannot increase on Plus blocks checkout", async () => {
+  const f = fixture();
+  try {
+    f.store.setUserQuota(owner, free);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    expect(f.calls).toHaveLength(0);
+    f.store.setUserQuota(owner, null);
+    expect((await f.request("checkout", { period: "month" })).status).toBe(200);
+  } finally { f.close(); }
+});
+
+test("a pending checkout without a usable link stays visible without a resume action", async () => {
+  const f = fixture();
+  try {
+    f.faults.lostCheckout = true;
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(503);
+    const pending = f.store.creem.checkoutFor(owner)!;
+    const id = f.requests.get(pending.id)!;
+    f.store.creem.attachCheckout(pending.id, id);
+    expect(await (await f.request("status")).json()).toMatchObject({ pendingPeriod: "annual", checkout: false });
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(1);
+    f.checkouts.get(id)!.status = "expired";
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: true });
+  } finally { f.close(); }
+});
+
+test("a failed renewal offers payment recovery and the next paid invoice restores Plus", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    await f.event("checkout.completed", f.complete());
+    setSystemTime(f.end + 1);
+    for (const status of ["past_due", "unpaid"]) {
+      f.sub.updated_at = Date.now();
+      f.sub.status = status;
+      expect((await f.event("subscription." + status, f.sub)).status).toBe(204);
+      expect(await (await f.request("status")).json()).toMatchObject({
+        plan: "free", usage: { limit: free }, paymentDue: true, manage: true, checkout: false,
+      });
+      expect(f.store.creem.plan(owner)).toBe("unknown");
+    }
+    f.sub.status = "active";
+    f.tx.id = f.sub.last_transaction_id = "tran_retry";
+    f.tx.period_start = f.end;
+    f.tx.period_end = f.sub.current_period_end_date = f.end + 86400_000;
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", usage: { limit: plus } });
+  } finally { setSystemTime(); f.close(); }
+});
+
+test("an imported library above the Free cap can claim its password under its own allowance", async () => {
+  // Two encrypted revisions exceed the ordinary cap. A claim adds two rotation markers.
+  const f = fixture({ WEFT_FREE_SYNC_CAP_BYTES: "1024", WEFT_LIBRARY_UPGRADE_DIR: undefined });
+  try {
+    const dir = join(f.dir, "upgrades");
+    mkdirSync(dir, { mode: 0o700 });
+    const file = { version: 2, relay: origin, library: f.root, key: "ff".repeat(32), revision: f.head.id };
+    writeFileSync(join(dir, owner + ".json"), JSON.stringify({ user: owner, issuer, file }), { mode: 0o600 });
+    const limit = 10240;
+    f.store.setUserQuota(owner, limit);
+    process.env.WEFT_LIBRARY_UPGRADE_DIR = dir;
+    f.restart();
+    f.store.setUserQuota(owner, null);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false });
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    f.store.setUserQuota(owner, limit);
+    const { ticket } = await (await f.raw("/api/account/upgrade", "POST", "null")).json();
+    const rows = [f.child, { ...f.head, library: f.root }].map((row, i) => {
+      const bytes = Buffer.alloc(65, 7 + i);
+      bytes[0] = 2;
+      return [row.library, row.library, row.id, new Bun.CryptoHasher("sha256").update(bytes).digest("hex"),
+        bytes.toString("base64"), [row.id]];
+    });
+    const access = { root: f.root, anchor: rows[1]![3], before: null, ticket,
+      envelope: JSON.stringify(["A".repeat(128), { password: "A".repeat(80), salt: "A".repeat(22) + "==" }]) };
+    expect(f.store.usageTotal(owner)).toBeGreaterThan(1024);
+    expect((await f.raw("/api/encrypted/rotate", "POST", JSON.stringify({ rows, access }))).status).toBe(200);
+    f.restart();
+    expect((await (await f.raw("/api/account/library", "POST", "null")).json()).envelope).toBe(access.envelope);
+    expect(f.store.encrypted.read(owner, libraryId, f.child.id)).toEqual(f.child);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "free", checkout: false, usage: { limit } });
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    expect(f.calls).toHaveLength(0);
+    expect(await (await f.request("status", undefined, auth(stranger))).json()).toMatchObject({ usage: { limit: 1024 } });
+  } finally { f.close(); }
+});

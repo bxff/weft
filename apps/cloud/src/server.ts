@@ -1,4 +1,5 @@
 /** Encrypted notebook relay. Configure either WEFT_PASSWORD or CLERK_SECRET_KEY. */
+import { libraryUpgrades } from "./library-upgrades";
 import { CloudStore } from "./store";
 import {
   apiKeyOf,
@@ -169,6 +170,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   let syncWindow, creem;
   try {
     store.mount(process.env.WEFT_SYNC_WINDOW_RESTORE);
+    store.upgrades = libraryUpgrades(store, process.env, dbPath, staticDir);
     creem = createCreemBilling(process.env, store.creem, user => !stopping && !store.isAccountFenced(user),
       dbPath !== ":memory:", opts.testCreemProvider);
     syncWindow = store.syncWindow(!!secretKey && !password, creem);
@@ -192,6 +194,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       try {
         const published = store.backup(backupDir);
         store.pruneBackups(backupDir, keep, published);
+        if (!activeExports.size && process.env.WEFT_SYNC_WINDOW_REFRESH === "1") {
+          try { store.refreshRecovery(published); }
+          catch (e) { console.error("weft-cloud: could not refresh the Free recovery copy:", e); }
+        }
       } catch (e) {
         console.error("weft-cloud: backup failed:", e);
       }
@@ -504,12 +510,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         : /^\/app\/[a-f0-9-]{36}\/[a-f0-9-]{36}\/?$/i.test(path) ? "#" + path.slice(1).replace(/\/$/, "") : "";
       return new Response(null, { status: 302, headers: { location: "/library" + legacy, "referrer-policy": "no-referrer" } });
     }
+    const upgrade = store.upgrades && req.method === "POST" && path === "/api/account/upgrade";
     const access = req.method === "POST" && path === "/api/account/library";
     const issueDevice = req.method === "POST" && path === "/api/pair/encrypted";
     const issueKey = req.method === "POST" && path === "/api/keys/encrypted";
     const revoke = req.method === "DELETE" && /^\/api\/(keys|devices)\/([a-zA-Z0-9-]+)$/.exec(path);
     if (path === "/ws" || path.startsWith("/api/") && !path.startsWith("/api/encrypted/") &&
-        !deleteAccount && !billingPath && !stats && !quota && !access && !issueDevice && !issueKey && !revoke &&
+        !deleteAccount && !billingPath && !stats && !quota && !upgrade && !access && !issueDevice && !issueKey && !revoke &&
         !(req.method === "POST" && exportPath) &&
         !(req.method === "GET" && (path === "/api/keys" || path === "/api/devices"))) {
       return json({ error: "not found" }, 404);
@@ -591,6 +598,19 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       : auth.via === "clerk" && auth.clerkOwner && accountOrigin && providerIssuer &&
         origin === accountOrigin && auth.clerkAuthorizedParty === accountOrigin && auth.clerkIssuer === providerIssuer;
     const canEnroll = (auth.via === "selfhost" || auth.via === "clerk" && auth.clerkOwner) && (!accountOrigin || owner);
+    const pending = store.upgrades?.pending(user);
+    const locked = () => json({ error: "Finish upgrading this library" }, 409, deletionHeaders);
+    if (upgrade) {
+      const headers = { "cache-control": "private, no-store", "access-control-allow-origin": accountOrigin! };
+      if (!owner || auth.via !== "clerk" || !isRecentClerkSession(auth))
+        return json({ error: "recent-sign-in-required" }, 403, headers);
+      if (!pending) return locked();
+      return json(store.upgrades!.transfer(user), 200, headers);
+    }
+    if (pending && (issueKey || issueDevice || path.startsWith("/api/encrypted/") &&
+        (auth.via !== "clerk" || !auth.clerkOwner || auth.clerkIssuer !== providerIssuer ||
+         auth.clerkAuthorizedParty !== accountOrigin || req.method === "PUT" || path === "/api/encrypted/commit")))
+      return locked();
     if (access) {
       const headers = { "cache-control": "private, no-store" };
       if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, headers);
@@ -599,7 +619,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       if ((await authenticate(req, store, credentials))?.userId !== user) return json({ error: "unauthorized" }, 401);
       if (store.isAccountFenced(user)) return accountClosed();
       const usage = { bytes: store.usageTotal(user), limit: quotaFor(user) };
-      if (input.value === null) return json({ ...store.encrypted.access(user), usage }, 200, headers);
+      if (input.value === null) return json({ ...store.encrypted.access(user), usage,
+        ...store.upgrades?.pending(user) && { upgrade: true } }, 200, headers);
+      if (pending) return locked();
       if (!store.hasDatabaseHeadroom(JSON.stringify(input.value).length)) return physicalCapacityPause();
       const result = respondToAdmission(() => store.encrypted.enroll(user, input.value));
       return result instanceof Response ? json({ error: "Could not update access" }, result.status, headers) : json({ ...result, usage }, 200, headers);
@@ -703,6 +725,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
         const have = body.value;
         if (windowRequest) {
+          if (pending && Object.keys(have ?? {}).some(k => k !== "head" && k !== "scopes")) return locked();
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
             (n, scope) => storageGuard(user, scope, n, { useReserve: true })));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
@@ -716,9 +739,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             return json({ error: "unauthorized" }, 401);
           if (store.isAccountFenced(user)) return accountClosed();
           const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
+          if (pending && (!rotate || !store.upgrades?.pending(user))) return locked();
           const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
             (n, scope, smallEdits = false) => storageGuard(user, scope, n, { accessBytes, useReserve: smallEdits }),
-            rotate, device, enrollment, directory));
+            rotate, device, enrollment, directory, pending ? store.upgrades!.commit(user, enrollment) : undefined));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {
@@ -835,6 +859,13 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (billingPath && creem) {
       if (auth.via !== "clerk" || !owner) return json({ error: "not found" }, 404, billingHeaders);
       if (store.isAccountFenced(user)) return accountClosed();
+      // Explicit administrative limits also apply on Plus. Don't sell a
+      // larger allowance when the effective limit would stay the same.
+      const larger = () => {
+        if (pending) return false;
+        const limit = store.userQuotaOverride(user) ?? creem.plusLimit;
+        return !limit || limit > quotaFor(user);
+      };
       try {
         if (billingPath === "checkout") {
           const body = await readJson(req, 128);
@@ -843,13 +874,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
           if (store.isAccountFenced(user)) return accountClosed();
           if (newAccountWatermark() || !store.hasDatabaseHeadroom()) return json({ error: "capacity" }, 503, billingHeaders);
+          if (!larger()) return json({ error: "plan-unavailable" }, 409, billingHeaders);
           const checkout = await creem.checkout(user, period);
           return json(checkout, checkout.url ? 200 : 409, billingHeaders);
         }
         const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);
         if (store.isAccountFenced(user)) return accountClosed();
         // Status can settle a checkout after Settings loaded its account record.
-        if ("plan" in state) return json({ ...state, plusLimit: store.userQuotaOverride(user) ?? creem.plusLimit,
+        if ("plan" in state) return json({ ...state, ...state.plan === "free" && !larger() && { checkout: false },
+          plusLimit: store.userQuotaOverride(user) ?? creem.plusLimit,
           usage: { bytes: store.usageTotal(user), limit: quotaFor(user) } }, 200, billingHeaders);
         return json(state, "url" in state ? 200 : 409, billingHeaders);
       } catch {

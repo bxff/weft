@@ -64,7 +64,15 @@ export CLOUD_DB=/path/to/fresh-restore/relay.db
 export WEFT_SYNC_WINDOW_RESTORE=/independent/free-restore/relay.db
 ```
 
-Keep the independent database unchanged while the relay runs. Never point both settings at the same file. If startup reports a missing recovery snapshot, a deployment mismatch or mismatched history, keep public access closed. Check the mounts and repeat the verified restore to a fresh destination. Preserve the archive and the sync window records.
+Never point both settings at the same file. If startup reports a missing recovery snapshot, a deployment mismatch or mismatched history, keep public access closed. Check the mounts and repeat the verified restore to a fresh destination. Preserve the archive and the sync window records.
+
+### Refresh the Free recovery copy
+
+A notebook can leave active storage only when the tablet and recovery copy match its latest history. By default, stop the relay before replacing the read-only restore with a fresh one.
+
+For automatic refresh, mount a dedicated writable directory for the read-only file, outside both primary storage and backup rotation. Set `WEFT_BACKUP_DIR`, `WEFT_SYNC_WINDOW_RESTORE` and `WEFT_SYNC_WINDOW_REFRESH=1`. The directory must support hard links and atomic rename. Leave it under the relay’s sole control.
+
+After each scheduled backup the relay checks a separate copy against the deployment, backup checksum and every archived notebook. It replaces the recovery file only after verification. An active account export postpones this until the next backup. If the log reports a changed recovery mount, stop the service. Keep any `.window-*/previous.db` left by a failed rollback. Restore a verified copy that covers every archived notebook before restarting.
 
 ### Reconcile hosted billing
 

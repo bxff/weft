@@ -51,6 +51,8 @@ Drag a file or folder onto another folder in [Library](/library). You can also c
 
 To move several items together, choose **Select items** from the same menu. Select the files and folders, then choose **Move**. Folders keep their contents. Files marked **Not syncing** need to return from the tablet before you can select them.
 
+Moving a notebook on the tablet, even offline, keeps its editable labels and history. Weft follows the notebook’s ID when the folder changes. If you move a single page to a different notebook on the tablet, its handwriting goes with it. The original notebook keeps the page’s Weft history and editable shapes.
+
 A move can sync alongside a rename. If two devices move the same item to different folders, the first move the library accepts stays visible. Check the destination before trying again.
 
 ## Import a file

@@ -131,6 +131,10 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 expect(calls).toBe(1)
                 await page.goto('/library')
                 await expect(page.getByText(/Waiting for your tablet/)).toBeVisible()
+                const column = (await page.locator('.wf-library-toolbar').boundingBox())!
+                const width = page.viewportSize()!.width
+                expect(column.width).toBeCloseTo(Math.min(width - 32, 760), 0)
+                expect(column.x).toBeCloseTo((width - column.width) / 2, 0)
                 return profile
             } finally {
                 await context.close()
