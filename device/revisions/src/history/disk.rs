@@ -1956,21 +1956,23 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
         j.submission(&id, &bytes)?;
         j.append(&id, &bytes)
     };
-    // Both writers initially own slot 1. The join assigns slot 2 to the second.
-    let writers = [(&first, &b, &c, "1:9"), (&second, &c, &b, "2:9")];
-    for (retire, (writer, own, other, timestamp)) in [false, true]
-        .into_iter()
-        .flat_map(|retire| writers.map(|w| (retire, w)))
-    {
-        let dir = tempfile::tempdir()?;
-        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
-        let mut log = open()?;
+    let join = |log: &mut Journal,
+                time: Option<&str>,
+                version: bool,
+                reverse: bool|
+     -> io::Result<String> {
         log.capture(
             &live,
-            [Ok(("content".into(), base.clone())), meta("10", 0), ink(&a)],
+            [
+                Ok(("document".into(), a.as_bytes().to_vec())),
+                Ok(("content".into(), base.clone())),
+                meta("10", 0),
+                ink(&a),
+            ],
             || Ok(()),
         )?;
-        for (branch, id) in [(&first, &b), (&second, &c)] {
+        let root = log.history.head(&live).unwrap();
+        for (branch, id, turn) in [(&first, &b, time), (&second, &c, Some("12"))] {
             log.fork_writer(branch, None)?;
             let next = revise_pages(
                 &base,
@@ -1980,18 +1982,95 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
                 None,
             )
             .unwrap();
-            // The browser adds a page. The tablet also opens its new page.
-            if branch == &second {
+            if let Some(clock) = turn {
                 let mut doc: Value = serde_json::from_slice(&next)?;
                 doc["cPages"]["lastOpened"] = json!({"timestamp":"1:8","value":id});
                 let content = Ok(("content".into(), serde_json::to_vec(&doc)?));
-                log.capture(branch, [content, meta("12", 1), ink(id)], || Ok(()))?;
+                let mut listing = meta(clock, 1)?;
+                if version && branch == &first {
+                    let mut value: Value = serde_json::from_slice(&listing.1)?;
+                    value["version"] = 2.into();
+                    listing.1 = serde_json::to_vec(&value)?;
+                }
+                log.capture(branch, [content, Ok(listing), ink(id)], || Ok(()))?;
             } else {
                 log.capture(branch, [Ok(("content".into(), next)), ink(id)], || Ok(()))?;
             }
         }
-        merge(&mut log, &first)?;
-        merge(&mut log, &second)?;
+        for branch in if reverse {
+            [&second, &first]
+        } else {
+            [&first, &second]
+        } {
+            merge(log, branch)?;
+        }
+        Ok(root)
+    };
+    // One writer opens C. Its slot can change even if the other only adds B.
+    // On an exact tie retain the page selected by the live catalogue.
+    for (time, version) in [
+        (None, false),
+        (Some("11"), false),
+        (Some("13"), false),
+        (Some("12"), false),
+        (Some("12"), true),
+    ] {
+        for reverse in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+            let root = join(&mut open()?, time, version, reverse)?;
+            let mut log = open()?;
+            let tip = log.history.head(&live).unwrap();
+            let content = log.read(&tip, "content")?.unwrap();
+            let listing: Value = serde_json::from_slice(&log.read(&tip, "metadata")?.unwrap())?;
+            let doc: Value = serde_json::from_slice(&content)?;
+            let pages = document_pages(&content).unwrap();
+            let slot = listing["lastOpenedPage"].as_u64().unwrap() as usize;
+            assert_eq!(pages, [a.clone(), b.clone(), c.clone()]);
+            assert_eq!(doc["cPages"]["lastOpened"]["value"], pages[slot]);
+            let on_b = time == Some("13") || time == Some("12") && !reverse;
+            assert_eq!(slot, if on_b { 1 } else { 2 });
+            for writer in [&first, &second] {
+                let delivery = log.delivery(writer, false)?.unwrap();
+                let prior = log.read(&delivery.parent, "content")?.unwrap();
+                assert!(log
+                    .installation_pages(&delivery, &prior, &content)
+                    .is_some());
+            }
+            // A fresh tablet can enroll against the exact joined snapshot.
+            log.history.confirm(&tip);
+            let files = || {
+                log.keys(&tip)
+                    .into_iter()
+                    .map(|k| Ok((k.to_owned(), log.read(&tip, k)?.unwrap())))
+            };
+            assert_eq!(
+                log.enrollment_point(&root, &tip, files())?,
+                Some(tip.as_str())
+            );
+            let replacement = tempfile::tempdir()?;
+            let mut prior =
+                Journal::open(replacement.path(), Vault::new(&[4; 16], &[5; 32]).unwrap())?;
+            prior.capture(&"04".repeat(16), files(), || Ok(()))?;
+            let writer = "05".repeat(16);
+            prior.fork_writer(&writer, None)?;
+            log.enroll_from(&writer, &root, &tip, &prior, &writer)?;
+            let installed = log.history.head(&writer).unwrap();
+            for key in ["content", "metadata"] {
+                assert_eq!(log.read(&installed, key)?, log.read(&tip, key)?);
+            }
+        }
+    }
+    // Both writers initially own slot 1. The join assigns slot 2 to the second.
+    let writers = [(&first, &b, &c, "1:9"), (&second, &c, &b, "2:9")];
+    for (retire, (writer, own, other, timestamp)) in [false, true]
+        .into_iter()
+        .flat_map(|retire| writers.map(|w| (retire, w)))
+    {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        join(&mut log, None, false, false)?;
         let draft = log.history.head(writer).unwrap();
         let prior = log.read(&draft, "content")?.unwrap();
         let mut doc: Value = serde_json::from_slice(&prior)?;

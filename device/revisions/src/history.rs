@@ -218,6 +218,8 @@ pub struct Changes(
     #[serde(skip)] BTreeMap<String, (String, String)>,
     // The selected reading clock and the metadata needed to remap its slot.
     #[serde(skip)] Option<crate::catalogue::Reading>,
+    // The catalogue itself changed the slot of an inherited cursor.
+    #[serde(skip)] bool,
 );
 
 impl Changes {
@@ -319,13 +321,15 @@ impl Changes {
             if let Some((pages, remap)) = reading.align(chosen, draft, live) {
                 aligned = Some(pages);
                 if let Some(slot) = remap {
-                    let bytes = self
-                        .apply("metadata", Some(reading.live.clone()))?
-                        .ok_or(INVALID)?;
+                    let mut bytes = reading.live.clone();
+                    if let Ok(i) = self.index("metadata") {
+                        bytes = self.0.remove(i).1.apply(Some(bytes))?.ok_or(INVALID)?;
+                    } else {
+                        self.4 = true;
+                    }
                     let mut meta: serde_json::Value =
                         serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
                     meta["lastOpenedPage"] = slot.into();
-                    self.0.remove(self.index("metadata").map_err(|_| INVALID)?);
                     self.resolve(
                         "metadata".into(),
                         reading.live,
@@ -347,6 +351,10 @@ impl Changes {
         live: Vec<u8>,
         changed: u8,
     ) -> Result<(), &'static str> {
+        if draft == base || draft == live {
+            self.3 = crate::catalogue::Reading::inherited(live);
+            return Ok(());
+        }
         let merged =
             crate::catalogue::merge_metadata(base, draft, &live, changed).ok_or(OVERLAP)?;
         self.patch("metadata".into(), Some(&live), Some(&merged), true)?;
@@ -1112,6 +1120,8 @@ impl History {
         if check && files.get("content").is_some_and(|f| f.value.is_none()) {
             return Err("A merge cannot replace the catalogue");
         }
+        // The only extra metadata allowed is the verified page-slot change.
+        let remapped = files.contains_key("content") && verified.is_some_and(|c| c.4);
         let verified = |group: &str| {
             verified
                 .and_then(|c| c.2.get(group))
@@ -1121,6 +1131,7 @@ impl History {
             let group = groups.get(page(key)).ok_or(INVALID)?;
             if check
                 && !group.contains(key)
+                && !(key == "metadata" && remapped)
                 && !(matches!(key.strip_prefix(page(key)), Some("/ink" | "/overlay"))
                     && verified(page(key)))
             {
@@ -1265,6 +1276,9 @@ impl History {
                     continue;
                 }
                 if let Some(result) = files.get_mut(key) {
+                    if remapped && key == "metadata" && !diverged && result.value.is_some() {
+                        continue;
+                    }
                     if check && !diverged {
                         return Err(INVALID);
                     }
@@ -2159,10 +2173,18 @@ impl History {
         }
         // Resolve the reading clock before its page register. Catalogue
         // keys still precede ink, regardless of byte order.
-        if inputs.first().is_some_and(|k| k == "content")
-            && inputs.get(1).is_some_and(|k| k == "metadata")
-        {
-            inputs.swap(0, 1);
+        if inputs.first().is_some_and(|k| k == "content") {
+            if inputs.get(1).is_some_and(|k| k == "metadata") {
+                inputs.swap(0, 1);
+            } else if !changes.0.iter().any(|(key, _)| key == "metadata")
+                && [parent, source, &self.merge_base(source)?]
+                    .iter()
+                    .all(|id| self.version(id, "metadata").is_some())
+            {
+                // A joined page can move the live cursor even when the
+                // incoming writer never changed metadata.
+                inputs.insert(0, "metadata".into());
+            }
         }
         changes.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(inputs)
@@ -2335,6 +2357,7 @@ impl History {
                 // a staged proposal must not run a second merge.
                 let h = &packet.header;
                 if h.action == Action::Merge {
+                    packet.changes.4 = packet.changes.index("content").is_ok();
                     for (key, _) in &packet.changes.0 {
                         if let Some(group) = key.strip_suffix("/overlay") {
                             if packet.changes.index(&format!("{group}/ink")).is_ok() {

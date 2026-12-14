@@ -1278,17 +1278,28 @@ pub fn changed_fields(before: &[u8], after: &[u8]) -> Result<u8, &'static str> {
 // the writer whose reading location won, even when a join moved that page.
 pub(crate) struct Reading {
     pub live: Vec<u8>,
-    draft: bool,
+    // On a tie keep the catalogue’s own cursor.
+    draft: Option<bool>,
     slot: Option<i64>,
 }
 
 impl Reading {
+    // The live page may move even if the other writer never turned a page.
+    pub fn inherited(live: Vec<u8>) -> Option<Self> {
+        let (_, slot) = reading(&serde_json::from_slice(&live).ok()?)?;
+        Some(Self {
+            live,
+            draft: None,
+            slot,
+        })
+    }
+
     pub fn selected(draft: &[u8], live: Vec<u8>, merged: &[u8]) -> Option<Self> {
         let location = |bytes| reading(&serde_json::from_slice(bytes).ok()?);
         let (a, b, winner) = (location(draft)?, location(&live)?, location(merged)?);
-        (a != b && (winner == a || winner == b)).then_some(Self {
+        (winner == a || winner == b).then_some(Self {
             live,
-            draft: winner == a,
+            draft: (a != b).then_some(winner == a),
             slot: winner.1,
         })
     }
@@ -1299,7 +1310,11 @@ impl Reading {
         draft: &[u8],
         live: &[u8],
     ) -> Option<(Vec<u8>, Option<usize>)> {
-        let from = if self.draft { draft } else { live };
+        let from = if self.draft == Some(true) {
+            draft
+        } else {
+            live
+        };
         if from == chosen {
             return None;
         }
@@ -1315,6 +1330,12 @@ impl Reading {
                 return None;
             }
             remap = (slot != old).then_some(slot);
+        }
+        // Tied metadata or an inherited cursor can only correct a shifted
+        // slot, never replace a page turn chosen by the catalogue.
+        if self.draft.is_none() {
+            return (remap.is_some() && result["cPages"]["lastOpened"]["value"] == id)
+                .then(|| (chosen.to_vec(), remap));
         }
         translate_view(&mut source, &result)?;
         result["cPages"]["lastOpened"] = source["cPages"]["lastOpened"].take();
