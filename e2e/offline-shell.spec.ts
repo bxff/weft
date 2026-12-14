@@ -3,23 +3,28 @@ import { expect } from '@playwright/test'
 import { onePagePdf } from './pdf-fixture'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
-test('a waiting notebook update asks users to finish their edits and close Weft', async ({ page }) => {
-    await page.goto('/login')
-    await page.evaluate(async () => {
-        await navigator.serviceWorker.register('/service-worker.js?previous')
-        await navigator.serviceWorker.ready
-    })
+test('an offline update leaves the open editor and its pending edit in place', async ({ page, context }) => {
     await createLibrary(page)
-    await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.ready).waiting)).toBe(true)
-    const notice = page.getByText(/close all Weft tabs/)
-    await expect(notice).toBeVisible()
     await createItem(page, 'Updating')
     await openNotebook(page, 'Updating')
-    await page.reload()
-    await expect(page.locator('.tl-canvas')).toBeVisible()
-    // A full-screen canvas can cover a notice that still passes toBeVisible().
-    await notice.click({ trial: true })
-    expect(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toContain('?previous')
+    await page.evaluate(async () => { await navigator.serviceWorker.ready })
+    await context.setOffline(true)
+    await addText(page, 'Still editing')
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    await context.route('**/api/**', route => route.abort())
+    await context.setOffline(false)
+    const opened = await page.evaluate(async () => {
+        await navigator.serviceWorker.register('/service-worker.js?next')
+        return performance.timeOrigin
+    })
+    await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toContain('?next')
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(opened)
+    await context.setOffline(true)
+    const next = await context.newPage()
+    await next.goto(page.url())
+    for (const tab of [page, next]) {
+        await expect(tab.locator('.tl-shape[data-shape-type=text]')).toContainText('Still editing')
+    }
 })
 
 test('a saved edit survives an offline reload and reaches another browser from the library', async ({ browser, context, page }) => {
