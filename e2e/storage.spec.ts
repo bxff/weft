@@ -57,10 +57,12 @@ for (const operation of ['set', 'delete', 'commitSave'] as const) {
             const abortFinished = new Promise<void>((resolve) => { aborted = resolve })
             IDBDatabase.prototype.transaction = function (...args: Parameters<typeof original>) {
                 const tx = original.apply(this, args)
-                tx.addEventListener('success', () => {
+                tx.addEventListener('success', event => {
+                    // Abort after the outbox write, not on the initial checkpoint read.
+                    if (operation === 'commitSave' && (event.target as IDBRequest).result !== 'outbox/page') return
                     requestSucceeded = true
                     tx.abort()
-                }, { once: true, capture: true })
+                }, { capture: true })
                 tx.addEventListener('abort', aborted, { once: true })
                 return tx
             } as typeof original
@@ -79,9 +81,11 @@ for (const operation of ['set', 'delete', 'commitSave'] as const) {
                 await abortFinished
                 IDBDatabase.prototype.transaction = original
             }
-            return { requestSucceeded, error, saved: Array.from((await storage.get('page:test'))!), pending: await storage.keys('outbox/') }
+            const reopened = new (storage.constructor as typeof IdbStorage)('weft-encrypted/test')
+            return { requestSucceeded, error, saved: Array.from((await reopened.get('page:test'))!),
+                keys: await reopened.keys('page:'), pending: await reopened.keys('outbox/') }
         }, operation)
-        expect(result).toEqual({ requestSucceeded: true, error: 'AbortError', saved: [7], pending: [] })
+        expect(result).toEqual({ requestSucceeded: true, error: 'AbortError', saved: [7], keys: ['page:test'], pending: [] })
     })
 }
 
