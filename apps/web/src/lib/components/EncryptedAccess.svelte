@@ -56,7 +56,7 @@
         return n.toLocaleString() + ' bytes'
     })
     const limited = $derived(policy?.capacity ? 'Weft is out of server space. Try again later.'
-        : policy?.paused ? 'Sync paused at the ' + allowance + ' limit. Connect your tablet so Weft can make room.' : '')
+        : policy?.paused ? 'An upload needs more space. Keep your tablet online so Weft can make room.' : '')
 
     let syncPage: string | undefined
     async function showSync(item?: Item, page?: string) {
@@ -325,7 +325,8 @@
                 if (status === 'Synced with Weft.') status = ''
                 return true
             }
-            if (editor?.idleNotebook()) status = 'Sync paused. Weft will retry.'
+            if (editor?.idleNotebook()) status = (cause as { status?: number })?.status === 507
+                ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
         }
     }
 

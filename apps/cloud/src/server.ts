@@ -341,12 +341,15 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     const limit = quotaFor(uid);
     if (!limit) return null;
     const usage = store.usageTotal(uid);
-    if (usage + incoming <= limit) return null;
-    syncWindow.refused(uid, scope, pending);
+    // Leave space inside the quota for small saves and their receipts.
+    // Use the entire transaction size, even if the last row is tiny.
+    const reserve = pending > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
+    if (usage + incoming + reserve <= limit) return null;
+    syncWindow.refused(uid, scope, pending + reserve);
     counters.quota507++;
     // A rejected group rolls back its earlier rows, including their usage.
     return json({ error: "storage quota exceeded", reason: "quota", class: "created",
-      usage: usage - (pending - incoming), limit }, 507);
+      usage: usage - (pending - incoming), limit, reserved: reserve }, 507);
   };
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }

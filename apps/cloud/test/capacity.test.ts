@@ -60,6 +60,23 @@ test("80% blocks new owners, 85% blocks growth, retries and reads still work", a
   } finally { close(); }
 });
 
+test("large uploads leave room for small saves inside the account quota", async () => {
+  const limit = 1 << 20, spare = Math.floor(limit / 100);
+  const { write, store, close } = fixture(0, limit);
+  try {
+    const bulk = revision(1, "new", limit - spare - 512);
+    const full = await write(revision(2, "new", bulk.bytes.length + 1));
+    expect(full.status).toBe(507);
+    expect(await full.json()).toMatchObject({ reason: "quota", usage: 0, limit, reserved: spare });
+    expect((await write(bulk)).status).toBe(200);
+    const edit = revision(3, bulk.id, spare - 512);
+    expect((await write(edit)).status).toBe(200);
+    expect((await write(revision(4, edit.id))).status).toBe(507);
+    expect(store.usageTotal("owner")).toBe(limit);
+    expect((await write(bulk)).status).toBe(200);
+  } finally { close(); }
+});
+
 test("physical capacity guard checks the DB and WAL directory, leaving prior revisions available", async () => {
   const { write, read, db, store, close } = fixture(1_000_000);
   const raw = fs.statfsSync(db, { bigint: true });
