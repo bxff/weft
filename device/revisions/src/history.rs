@@ -8,6 +8,22 @@ use lz4_flex::block;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const OVERLAP: &str = "Overlapping edits";
+pub(crate) const RETIRED: &str = "Concurrent page retirement";
+pub(crate) const RESTORED: &str = "Draft predates a page restore";
+pub(crate) const MISSING_IMAGE: &str = "Missing page image";
+pub(crate) const PROJECTION: &str = "Conflicting shape projections";
+
+/// Only local merge decisions can hold a writer. Relay failures and
+/// unreadable revisions must propagate so the caller knows to retry.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn merge_conflict(reason: &str) -> bool {
+    matches!(
+        reason,
+        OVERLAP | RETIRED | RESTORED | MISSING_IMAGE | PROJECTION
+    )
+}
+
 const ROOT: &str = "new";
 const STALE: &str = "Revision does not follow this history";
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -259,8 +275,7 @@ impl Changes {
     ) -> Result<Vec<u8>, &'static str> {
         let patch = &self.0[self.index(&format!("{group}/ink")).map_err(|_| INVALID)?].1;
         let next = patch.apply(Some(ink.clone()))?.ok_or(INVALID)?;
-        let updated = overlay::reconcile_overlay(&ink, &next, overlay)
-            .ok_or("Conflicting shape projections")?;
+        let updated = overlay::reconcile_overlay(&ink, &next, overlay).ok_or(PROJECTION)?;
         self.patch(
             format!("{group}/overlay"),
             Some(overlay),
@@ -286,7 +301,7 @@ impl Changes {
             None if live == base && crate::catalogue::check_catalogue(live, draft).is_some() => {
                 draft
             }
-            None => return Err("Overlapping edits"),
+            None => return Err(OVERLAP),
         };
         self.patch("content".into(), Some(live), Some(chosen), true)?;
         self.1 = hash(Some(base)).zip(hash(Some(draft)));
@@ -300,8 +315,8 @@ impl Changes {
         live: Vec<u8>,
         changed: u8,
     ) -> Result<(), &'static str> {
-        let merged = crate::catalogue::merge_metadata(base, draft, &live, changed)
-            .ok_or("Overlapping edits")?;
+        let merged =
+            crate::catalogue::merge_metadata(base, draft, &live, changed).ok_or(OVERLAP)?;
         self.resolve("metadata".into(), live, merged)
     }
 
@@ -992,7 +1007,7 @@ impl History {
                             && file.value != self.version(replacement, key)
                     })
                 {
-                    return Err("Overlapping edits");
+                    return Err(OVERLAP);
                 }
             }
         }
@@ -1003,7 +1018,7 @@ impl History {
             && !self.on_branch(&self.entries[source].header.branch, start)
             && self.needs_merge(start)?
         {
-            return Err("Overlapping edits");
+            return Err(OVERLAP);
         }
         let mut groups = BTreeMap::new();
         let mut replaced = BTreeSet::new();
@@ -1114,7 +1129,7 @@ impl History {
                 && self.projected_change(&base, parent, source, group, undo);
             if projected {
                 if restored.contains(group) {
-                    return Err("Draft predates a page restore");
+                    return Err(RESTORED);
                 }
                 if excluded.contains(group)
                     && (mirror
@@ -1122,7 +1137,7 @@ impl History {
                             .iter()
                             .any(|key| self.version(&base, key) != self.version(parent, key)))
                 {
-                    return Err("Overlapping edits");
+                    return Err(OVERLAP);
                 }
                 if !verified(group) {
                     overlaps.push(format!("{group}/ink"));
@@ -1200,7 +1215,7 @@ impl History {
                             .is_some_and(|f| f.value == incoming)
                         {
                             if restored_after {
-                                return Err("Draft predates a page restore");
+                                return Err(RESTORED);
                             }
                             duplicate = image;
                         }
@@ -1233,7 +1248,7 @@ impl History {
                         && result.value != local
                         && self.replayed_metadata(parent, source)
                     {
-                        return Err("Overlapping edits");
+                        return Err(OVERLAP);
                     }
                     // A byte-identical resolution can reuse the source's
                     // verified checkpoint rather than replaying both paths.
@@ -1246,14 +1261,14 @@ impl History {
                     continue;
                 }
                 if proposal && incoming.is_none() && (native_ink(key) || key == "content") {
-                    return Err("Overlapping edits");
+                    return Err(OVERLAP);
                 }
                 if restored.contains(group) {
-                    return Err("Draft predates a page restore");
+                    return Err(RESTORED);
                 }
                 if prior != local || observed {
                     if !can_resolve {
-                        return Err("Overlapping edits");
+                        return Err(OVERLAP);
                     }
                     // Receiving a whole prior page again after an adoption
                     // cannot reverse a restore. Record the receipt unchanged.
@@ -1287,7 +1302,7 @@ impl History {
                 && !resolved
                 && ((edited && !catalogue_only) || restored.contains(group))
             {
-                return Err("Overlapping edits");
+                return Err(OVERLAP);
             }
         }
         Ok(overlaps)
@@ -1585,7 +1600,7 @@ impl History {
                 .integrate(&h.parent, &h.source, &mut files, proposal, Some(changes))?
                 .is_empty()
         {
-            return Err("Overlapping edits");
+            return Err(OVERLAP);
         }
         Ok(files)
     }
@@ -1857,13 +1872,11 @@ impl History {
         };
         let listed = |bytes: &[u8], mut required: BTreeSet<&str>| {
             if !required.is_empty() {
-                for id in
-                    crate::catalogue::document_pages(bytes).map_err(|_| "Overlapping edits")?
-                {
+                for id in crate::catalogue::document_pages(bytes).map_err(|_| OVERLAP)? {
                     required.remove(id.as_str());
                 }
             }
-            required.is_empty().then_some(()).ok_or("Overlapping edits")
+            required.is_empty().then_some(()).ok_or(OVERLAP)
         };
         // Page-only histories may receive their first catalogue from either
         // side. All changes must fit the sole list we can publish.
@@ -1902,7 +1915,7 @@ impl History {
                 || hash(original.as_deref()) != local
                 || !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
             {
-                return Err("Overlapping edits");
+                return Err(OVERLAP);
             }
             listed(&bytes, changed(source, parent))?;
             return Ok(vec![]);
@@ -1942,14 +1955,14 @@ impl History {
             // A view with fewer author slots keeps the live catalogue.
             let changes = crate::catalogue::check_catalogue(old, &bytes)
                 .or_else(|| crate::catalogue::same_catalogue(old, &bytes).then(Default::default))
-                .ok_or("Overlapping edits")?;
+                .ok_or(OVERLAP)?;
             for page in changes.added {
                 let key = format!("{page}/ink");
                 if self.version(parent, &key).is_some()
                     || self.version(&base, &key).is_some()
                     || self.version(source, &key).is_none()
                 {
-                    return Err("Overlapping edits");
+                    return Err(OVERLAP);
                 }
             }
             let mut incoming_pages = changed(source, parent);

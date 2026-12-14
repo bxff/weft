@@ -660,7 +660,7 @@ impl Journal {
                     .read(source, &format!("{page}/{name}"))?
                     .is_some_and(|bytes| crate::catalogue::valid_image(&name, &bytes))
                 {
-                    return Err(io::Error::other("Missing page image"));
+                    return Err(io::Error::other(MISSING_IMAGE));
                 }
             }
         }
@@ -673,10 +673,7 @@ impl Journal {
                 .check_pages(parent, source, bytes, prior)
                 .map_err(io::Error::other)
         };
-        let read = |id, key| {
-            self.read(id, key)?
-                .ok_or_else(|| io::Error::other("Overlapping edits"))
-        };
+        let read = |id, key| self.read(id, key)?.ok_or_else(|| io::Error::other(OVERLAP));
         let inputs = check(None, None)?;
         let pages = self
             .history

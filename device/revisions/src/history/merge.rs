@@ -2,8 +2,6 @@
 //! history selects the predecessor, admissible images and older Undo checks.
 use super::*;
 
-const OVERLAP: &str = "Overlapping edits";
-
 // Omitted pens leave no mark to merge. An explicit erase of an offline
 // addition must be witnessed before the scene can apply the tombstone.
 enum Undo {
@@ -132,11 +130,11 @@ impl History {
                 overlay::reconcile_overlay(bytes, bytes, &shapes).as_ref() == Some(&shapes)
             };
             if !valid {
-                return Err("Conflicting shape projections");
+                return Err(PROJECTION);
             }
         }
         let mut changed = Vec::new();
-        for name in ink::images(bytes).ok_or("Missing page image")? {
+        for name in ink::images(bytes).ok_or(MISSING_IMAGE)? {
             let key = format!("{group}/{name}");
             let photo = self.version(source, &key);
             if !crate::catalogue::valid_asset_filename(&name)
@@ -144,7 +142,7 @@ impl History {
                     (1..=crate::catalogue::MAX_ASSET_BYTES).contains(&u64::from(f.len))
                 })
             {
-                return Err("Missing page image");
+                return Err(MISSING_IMAGE);
             }
             if self.version(parent, &key) != photo {
                 changed.push(name);
@@ -477,7 +475,6 @@ impl PageMerge {
             return Err(OVERLAP);
         }
         if prior.is_some() || incoming.is_some() || current.is_some() {
-            let conflict = "Conflicting shape projections";
             let overlay = format!("{}/overlay", page(&self.key));
             // A native save may include metadata adjusted for the file the
             // tablet saw. Apply that adjustment to the resolved ink instead.
@@ -492,7 +489,7 @@ impl PageMerge {
                     });
             if let Some(bytes) = current.as_ref().filter(|_| derived) {
                 let repaired =
-                    overlay::reconcile_overlay(&self.live, &ink, bytes).ok_or(conflict)?;
+                    overlay::reconcile_overlay(&self.live, &ink, bytes).ok_or(PROJECTION)?;
                 changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
             } else {
                 let (result, obsolete) = overlay::merge_overlay(
@@ -503,9 +500,9 @@ impl PageMerge {
                     incoming.as_deref(),
                     current.as_deref(),
                 )
-                .ok_or(conflict)?;
+                .ok_or(PROJECTION)?;
                 if !obsolete.is_empty() {
-                    ink::retire_lines(&mut ink, obsolete).ok_or(conflict)?;
+                    ink::retire_lines(&mut ink, obsolete).ok_or(PROJECTION)?;
                 }
                 changes.patch(overlay, current.as_deref(), Some(&result), true)?;
             }

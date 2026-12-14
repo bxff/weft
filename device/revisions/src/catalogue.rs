@@ -192,27 +192,27 @@ pub(crate) fn same_background<'a>(
     after: &[u8],
     pages: impl Iterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
-    const CONFLICT: &str = "Overlapping edits";
-    let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).map_err(|_| CONFLICT);
+    let parse =
+        |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).map_err(|_| crate::history::OVERLAP);
     let old = parse(before)?;
     let new = parse(after)?;
     let a = layout(&old)
-        .ok_or(CONFLICT)?
+        .ok_or(crate::history::OVERLAP)?
         .into_iter()
         .collect::<HashMap<_, _>>();
     let b = layout(&new)
-        .ok_or(CONFLICT)?
+        .ok_or(crate::history::OVERLAP)?
         .into_iter()
         .collect::<HashMap<_, _>>();
     for id in pages {
         let Some(index) = b.get(id) else {
-            return Err("Concurrent page retirement");
+            return Err(crate::history::RETIRED);
         };
         if !a.contains_key(id)
             || old["fileType"] != new["fileType"]
             || (new["fileType"] != "notebook" && a.get(id) != Some(index))
         {
-            return Err(CONFLICT);
+            return Err(crate::history::OVERLAP);
         }
     }
     Ok(())
@@ -653,7 +653,7 @@ fn compare_views(
         return Ok(None);
     };
     if !authors.is_subset(&other) && !(a == b && other.is_subset(&authors)) {
-        return Err("Overlapping edits");
+        return Err(crate::history::OVERLAP);
     }
     Ok((a == b).then(|| authors.len().cmp(&other.len())))
 }
@@ -880,7 +880,7 @@ pub fn independent_move(
     pages: &[u8],
 ) -> Result<(), &'static str> {
     if metadata_parent(prior, next).is_none() || check_catalogue(old, pages).is_none() {
-        return Err("Overlapping edits");
+        return Err(crate::history::OVERLAP);
     }
     Ok(())
 }

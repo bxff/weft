@@ -6,7 +6,7 @@ import { validPlacement } from '../../packages/sync-engine/src/image-publication
 import { applyOps, hasLayer, sameEditInputs, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
-import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
+import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, independent_move, changed_fields, valid_image, merge_conflict } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
 
 export { init, Action, Changes, IdbStorage, MemoryStorage }
@@ -233,7 +233,6 @@ function receiptId(header: Uint8Array): string {
     return id
 }
 
-class NativeConflict extends Error {}
 class EditorConflict extends Error {}
 type EditorTip = { writer: string; tip: string }
 type CanvasSave = { previous: EditorTip[]; writer: string; parent: string; fork?: true }
@@ -262,8 +261,8 @@ function parseOverlay(data?: Uint8Array): OverlayDocument {
     if (!data) return { shapes: [] }
     let overlay: unknown
     try { overlay = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data)) }
-    catch { throw new NativeConflict('Invalid page overlay') }
-    if (!isPageOverlay(overlay)) throw new NativeConflict('Invalid page overlay')
+    catch { throw Error('Invalid page overlay') }
+    if (!isPageOverlay(overlay)) throw Error('Invalid page overlay')
     return overlay
 }
 
@@ -2206,7 +2205,11 @@ export class Notebook {
     private async route(id: string, sealed: Uint8Array) {
         const route = this.index.routing(id, sealed, true)
         const [, parent, source, ...pages] = route
-        if (!parent || !source || !pages.length) return route
+        if (!parent || !source) return route
+        if (!pages.length) {
+            await this.checkPages(parent, source)
+            return route
+        }
         const current = await this.read(parent, 'content'), earlier = await this.read(source, 'content')
         await this.checkBindings(parent, source, pages)
         this.index.check_restore(parent, source, pages, current, earlier)
@@ -2363,7 +2366,6 @@ export class Notebook {
             }
         } catch (error) {
             changes.free()
-            if (error === 'Conflicting shape projections') throw new NativeConflict(error)
             throw error
         }
         return changes
@@ -2387,12 +2389,13 @@ export class Notebook {
                 let changes
                 try {
                     changes = await this.merge(parent, source)
+                    if (!changes) break
+                    await this.checkPages(parent, source)
                 } catch (error) {
-                    if (!(error instanceof NativeConflict) && error !== 'Overlapping edits' &&
-                        error !== 'Draft predates a page restore') throw error
+                    changes?.free()
+                    if (typeof error !== 'string' || !merge_conflict(error)) throw error
                     changes = null
                 }
-                if (changes === undefined) break
                 // Another pull can finish while native page bytes are loading.
                 if (this.installing) await this.pulls
                 if (parent !== this.head(live)) {
@@ -2407,14 +2410,9 @@ export class Notebook {
                 }
                 const sealed = this.index.prepare(live, parent, Action.Merge, source, changes)
                 try {
-                    await this.send(Vault.id(sealed), sealed, [live, parent, source], signal)
+                    await this.send(Vault.id(sealed), sealed, [live, parent], signal)
                     break
                 } catch (error) {
-                    if (error === 'Concurrent page retirement' || error === 'Overlapping edits' ||
-                        error === 'Missing page image' || error === 'Conflicting shape projections') {
-                        held.push(source)
-                        break
-                    }
                     if (retry || (error as { status?: number })?.status !== 409) throw error
                     await this.pull(true, signal)
                 }
@@ -2457,8 +2455,7 @@ export class Notebook {
         if (!local) await this.store.delete(this.prefix + 'pending/' + id)
     }
 
-    private async send(id: string, sealed: Uint8Array, [branch, parent, source]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload[]) {
-        if (parent && source) await this.checkPages(parent, source)
+    private async send(id: string, sealed: Uint8Array, [branch, parent]: string[], signal?: AbortSignal, verifyLostReply = false, initial?: Upload[]) {
         if (parent && this.unsent.has(parent)) throw Error('Publish the draft first')
         try {
             if (initial) await this.commit([...initial, upload(this.library, branch!, parent!, id, sealed)], signal)

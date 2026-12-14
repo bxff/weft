@@ -1040,6 +1040,43 @@ test('tablet discovery registers the other notebook while a first page waits for
     }
 }, 45_000)
 
+test('page reads gate staged and automatic merges, receipt failures retry', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const live = profile.library, page = crypto.randomUUID()
+    const book = await Notebook.open(profile, async () => key, new MemoryStorage())
+    try {
+        const root = await book.stage(live, 'new', blankNotebook(crypto.randomUUID(), 'Ink', '', page))
+        await book.publish(root)
+        const { doc } = await book.page(root, page)
+        const before = doc.serialize(), changes = new Changes()
+        draw(doc, 10)
+        changes.put(page + '/ink', before, doc.serialize())
+        const source = await book.stage(draft, root, changes, Action.Replica)
+        await book.publish(source)
+        const staged = (await book.stageMerge(live, root, source))!
+        const read = book.read.bind(book)
+        book.read = async () => { throw Error('Missing local revision') }
+        await expect(book.publish(staged)).rejects.toThrow('Missing local revision')
+        await expect(book.sync(live)).rejects.toThrow('Missing local revision')
+        book.read = read
+        expect(book.head(live)).toBe(root)
+
+        // A receipt failure cannot retroactively turn a published merge into a held draft.
+        const pull = book.pull.bind(book)
+        let calls = 0
+        book.pull = async (...args) => {
+            if (++calls === 2) throw 'Overlapping edits'
+            return pull(...args)
+        }
+        await expect(book.sync(live)).rejects.toBe('Overlapping edits')
+        expect(await book.sync(live)).toEqual([])
+        expect(book.mergeBase(source)).toBe(source)
+        expect(await book.read(book.head(live)!, page + '/ink')).toEqual(doc.serialize())
+    } finally { book.close(); cloud.stop() }
+})
+
 test('a page waits for its image without losing the earlier save', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const { key } = cloud.store.mintApiKey('user', 'script')

@@ -968,14 +968,8 @@ impl Relay {
                 Ok(Some(pair)) => pair,
                 Ok(None) => continue,
                 Err(e)
-                    if matches!(
-                        e.to_string().as_str(),
-                        "Overlapping edits"
-                            | "Missing page image"
-                            | "Conflicting shape projections"
-                            | "Concurrent page retirement"
-                            | "Draft predates a page restore"
-                    ) =>
+                    if e.kind() == io::ErrorKind::Other
+                        && crate::history::merge_conflict(&e.to_string()) =>
                 {
                     held.push(tip);
                     continue;
