@@ -23,6 +23,7 @@ pub(crate) struct Key {
 }
 
 struct OpenBook {
+    task: Option<tokio::task::JoinHandle<()>>,
     key: Book,
     journal: Arc<Mutex<Journal>>,
     indexed: Arc<Mutex<Option<String>>>,
@@ -38,6 +39,7 @@ struct OpenBook {
 impl OpenBook {
     fn new(key: &Book, journal: &Arc<Mutex<Journal>>) -> Self {
         Self {
+            task: None,
             key: key.clone(),
             journal: journal.clone(),
             indexed: Arc::default(),
@@ -128,6 +130,7 @@ pub(super) struct Directory {
     pins: Option<weft_revisions::Pins>,
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
+    reopening: BTreeMap<String, Book>,
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
@@ -214,6 +217,7 @@ impl Key {
             paired: None,
             relay,
             opened: BTreeMap::new(),
+            reopening: BTreeMap::new(),
             renewing: BTreeMap::new(),
         })
     }
@@ -343,6 +347,31 @@ impl Directory {
     ) -> io::Result<bool> {
         let (head, mut entries) = self.entries(pin)?;
         let view = weft_revisions::directory::visibility(&entries).map_err(io::Error::other)?;
+        // A book registered in another directory can rotate independently.
+        // Stop its old writer before exposing the new head. Enrollment will
+        // verify the rotation and resume offline saves from the same journal.
+        for entry in &entries {
+            let doc = &entry.document;
+            let Some(book) = &entry.book else { continue };
+            if self
+                .opened
+                .get(doc)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| p.key != *book)
+            {
+                let prior = self.opened.remove(doc).flatten().ok_or_else(invalid)?;
+                if let Some(task) = prior.task {
+                    task.abort();
+                    let _ = task.await;
+                }
+                registry.lock().unwrap().remove(doc);
+                self.reopening.insert(doc.clone(), book.clone());
+            } else if let Some(pin) = self.reopening.get_mut(doc) {
+                if pin.key != book.key {
+                    pin.key.clone_from(&book.key);
+                }
+            }
+        }
         self.no_install = view.trash;
         let excluded = view.excluded;
         #[cfg(target_os = "linux")]
@@ -478,14 +507,27 @@ impl Directory {
         }
         // A rename may change metadata. It may never substitute the keys of
         // an enrolled writer or reuse a book's scope for another document.
-        let mut remaining = self.opened.len();
+        let mut remaining = self.opened.len() + self.reopening.len();
         for entry in &entries {
-            if let Some(prior) = self.opened.get(&entry.document) {
-                if prior.as_ref().map(|p| &p.key) != entry.book.as_ref() {
-                    return Err(invalid());
+            let prior = self
+                .opened
+                .get(&entry.document)
+                .map(|p| p.as_ref().map(|p| &p.key))
+                .or_else(|| self.reopening.get(&entry.document).map(Some));
+            let Some(prior) = prior else { continue };
+            match (prior, entry.book.as_ref()) {
+                (None, None) => (),
+                (Some(a), Some(b))
+                    if a.library == b.library
+                        && a.kind == b.kind
+                        && a.revision == b.revision
+                        && (a.key == b.key || extends_key(&b.key, &a.key)) =>
+                {
+                    ()
                 }
-                remaining -= 1;
+                _ => return Err(invalid()),
             }
+            remaining -= 1;
         }
         if remaining != 0 {
             return Err(invalid());
@@ -710,6 +752,7 @@ impl Directory {
                             self.local.books.remove(&entry.document);
                             self.dirty = true;
                         }
+                        self.reopening.remove(&entry.document);
                         self.opened.insert(entry.document.clone(), open);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
@@ -846,7 +889,9 @@ impl Directory {
                     // reply can coincide with another client's key change.
                     local.stop().await;
                 } else if let Some(log) = &local.log {
-                    return Ok(Some(OpenBook::new(book, log)));
+                    let mut open = OpenBook::new(book, log);
+                    open.task = local.task.take();
+                    return Ok(Some(open));
                 }
             }
         }
@@ -920,10 +965,15 @@ impl Directory {
                     self.persist_enrollment()?;
                 }
             }
-            let open = OpenBook::new(book, &child.journal);
+            let mut open = OpenBook::new(book, &child.journal);
             open.indexed.lock().unwrap().clone_from(&entry.indexed);
             child.indexed = Some(open.indexed.clone());
-            start(child, state, registry, deferred || self.window.may_defer());
+            open.task = Some(start(
+                child,
+                state,
+                registry,
+                deferred || self.window.may_defer(),
+            ));
             return Ok(Some(open));
         }
 
@@ -995,4 +1045,100 @@ fn registration_retries_rotate_across_editor_and_stock() {
     retry_registration(&mut next, false, &after);
     assert_eq!(next.len(), 1);
     assert!(next[0].book.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let sync = Arc::new(serde_json::from_value::<relay::Connection>(
+        serde_json::json!({
+            "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+        }),
+    )?);
+    let mut dir = Key {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        from: "c".repeat(64),
+        pins: None,
+    }
+    .open(
+        &sync,
+        &tmp.path().canonicalize()?,
+        &live.path().canonicalize()?,
+    )?;
+    let state = AppState {
+        store: crate::store::Store::new(live.path().canonicalize()?),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+    };
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let folder = "00000000-1111-2222-3333-444444444445";
+    let scope = "01".repeat(16);
+    let path = dir.path.join(&scope);
+    Home::Library(&dir.home).prepare(&path)?;
+    let key = "02".repeat(32);
+    let mut log = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
+    let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+    log.capture(
+        &scope,
+        [Ok(("metadata".into(), metadata.as_bytes().to_vec()))],
+        || Ok(()),
+    )?;
+    let revision = log.history().head(&scope).unwrap();
+    log.receive(&revision, &log.packet(&revision)?, &scope, "new")?;
+    let next = log.history().next_key(&key).unwrap();
+    let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, false);
+    log.fork_writer(&writer, None)?;
+    log.capture(
+        &writer,
+        [Ok((
+            "metadata".into(),
+            metadata.replace("Book", "Local").into_bytes(),
+        ))],
+        || Ok(()),
+    )?;
+    let pending = log.history().head(&writer).unwrap();
+    let prior = Book {
+        library: scope.clone(),
+        key: key.clone(),
+        revision,
+        kind: "notebook".into(),
+    };
+    let log = Arc::new(Mutex::new(log));
+    let mut open = OpenBook::new(&prior, &log);
+    open.task = Some(tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(log);
+    }));
+    dir.opened.insert(doc.into(), Some(open));
+
+    let entries = serde_json::to_vec(&serde_json::json!([
+        {"document": doc, "metadata": metadata, "book": Book {key: next.clone(), ..prior}},
+        {"document": folder, "metadata": r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#}
+    ]))?;
+    let root = dir.journal.get_mut().unwrap();
+    root.capture(&dir.library, [Ok(("directory".into(), entries))], || Ok(()))?;
+    let pin = root.history().head(&dir.library).unwrap();
+    root.receive(&pin, &root.packet(&pin)?, &dir.library, "new")?;
+    dir.refresh(&pin, &sync, &state, &Registry::default(), false, true)
+        .await?;
+    assert!(live.path().join(format!("{folder}.metadata")).exists());
+    assert_eq!(dir.reopening[doc].key, next);
+    // Even while waiting for proof, never accept a different registration.
+    dir.reopening.get_mut(doc).unwrap().revision = "f".repeat(64);
+    assert!(dir.entries(&pin).is_err());
+    let saved = Journal::open(&path, Vault::from_hex(&scope, &next).unwrap())?;
+    assert!(saved.awaiting_key());
+    assert!(saved.history().on_branch(&writer, &pending));
+    drop(saved);
+    // The old journal is still readable until the verified exchange.
+    let saved = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
+    assert_eq!(
+        saved.read(&pending, "metadata")?.unwrap(),
+        metadata.replace("Book", "Local").as_bytes()
+    );
+    Ok(())
 }

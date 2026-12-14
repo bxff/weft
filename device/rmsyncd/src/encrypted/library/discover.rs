@@ -17,7 +17,7 @@ pub(super) struct Pending {
     #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
     #[serde(skip)]
-    task: Option<tokio::task::JoinHandle<()>>,
+    pub(super) task: Option<tokio::task::JoinHandle<()>>,
     // Keep the key to the original captures after switching to another scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<Book>,
