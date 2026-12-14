@@ -2920,14 +2920,14 @@ export class Notebook {
         if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
         if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
         let revision = parent
-        if (next || !sameBytes(originalPage, after)) {
+        const inkChanged = !sameBytes(originalPage, after)
+        if (next || inkChanged) {
             const changes = new Changes()
             changes.put(key, before, after)
-            if (next) changes.put(shapes, prior, next)
-            else if (prior && before) {
-                next = changes.project(page, before, prior)
-                if (overlay) overlay = parseOverlay(next)
-            }
+            if (inkChanged && prior && before) {
+                const projected = changes.project(page, before, prior, next)
+                if (overlay) overlay = parseOverlay(projected)
+            } else if (next) changes.put(shapes, prior, next)
             if (asset) changes.put(asset, undefined, photo)
             revision = join ? await this.append(join.writer, parent, changes,
                 join.fork ? Action.Replica : Action.Edit, '', join.previous) : await this.recordEdit(parent, changes)

@@ -230,13 +230,23 @@ fn moved_prefix_and_erased_suffix(
     let id = "01234567-89ab-cdef-0123-456789abcdef";
     let key = format!("{id}/ink");
     let obj = format!("{id}/overlay");
-    let (live, a, b) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
-    let c = "04".repeat(16);
-    let mut style = page.clone();
-    style["shapes"][0]["opacityVersion"] = json!({"ts":2,"actor":"c"});
-    style["shapes"][0]["opacity"] = json!(0.5);
-    let mut prior = [None, None];
-    for order in ["ME", "EM", "MEO", "EMO", "OME", "OEM", "MOE", "EOM"] {
+    let live = "01".repeat(16);
+    let writers = ["02".repeat(16), "03".repeat(16), "04".repeat(16)];
+    let mut both = read(moved);
+    let last = both.items[&(1, 15)];
+    both.items.insert((1, 15), last.erase(last.header));
+    let table = authors(moved).unwrap();
+    let both = both.write(&table, &table, 0).unwrap();
+
+    // M moves "a", E erases "b", B captures both together, O changes
+    // presentation. A slash separates independent writers in delivery
+    // order. Consecutive letters are local saves on the same writer.
+    let mut results = std::collections::HashMap::new();
+    for order in [
+        "B", "ME", "EM", "M/E", "E/M", "B/O", "O/B", "BO", "OB", "M/E/O", "M/EO", "ME/O", "MEO",
+        "M/O/E", "M/OE", "MO/E", "MOE", "O/M/E", "O/ME", "OM/E", "OME", "E/M/O", "E/MO", "EM/O",
+        "EMO", "E/O/M", "E/OM", "EO/M", "EOM", "O/E/M", "O/EM", "OE/M", "OEM",
+    ] {
         let dir = tempfile::tempdir()?;
         let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
         log.capture(
@@ -247,32 +257,70 @@ fn moved_prefix_and_erased_suffix(
             ],
             || Ok(()),
         )?;
-        for (writer, ink) in [(&a, moved), (&b, erased)] {
+        let mut tips = Vec::new();
+        let mut attached = false;
+        for (writer, group) in writers.iter().zip(order.split('/')) {
             log.fork_writer(writer, None)?;
-            log.capture(writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
+            let (mut translated, mut trimmed) = (false, false);
+            for change in group.chars() {
+                if change == 'O' {
+                    let tip = log.history().head(writer).unwrap();
+                    let mut style: Value = serde_json::from_slice(&log.read(&tip, &obj)?.unwrap())?;
+                    let shape = &mut style["shapes"][0];
+                    shape["opacityVersion"] = json!({"ts":2,"actor":"c"});
+                    shape["opacity"] = json!(0.5);
+                    shape["browserIndexVersion"] = json!({"ts":3,"actor":"c"});
+                    shape["browserIndex"] = json!("a2");
+                    log.capture(
+                        writer,
+                        [Ok((obj.clone(), serde_json::to_vec(&style)?))],
+                        || Ok(()),
+                    )?;
+                    continue;
+                }
+                // After a prior local erase, moving "a" translates the
+                // entire surviving label. A partial move stays detached.
+                attached |= trimmed && change == 'M';
+                translated |= change == 'M' || change == 'B';
+                trimmed |= change == 'E' || change == 'B';
+                let ink = if translated && trimmed {
+                    &both[..]
+                } else if translated {
+                    moved
+                } else {
+                    erased
+                };
+                log.capture(writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
+                if trimmed {
+                    let tip = log.history().head(writer).unwrap();
+                    let local: Value = serde_json::from_slice(&log.read(&tip, &obj)?.unwrap())?;
+                    assert_eq!(
+                        local["shapes"][0]["props"]["richText"]["content"][0]["content"][0]["text"],
+                        "a",
+                        "{order}"
+                    );
+                }
+            }
+            tips.push(log.history().head(writer).unwrap());
         }
-        let opacity = order.contains('O');
-        if opacity {
-            log.fork_writer(&c, None)?;
-            log.capture(&c, [Ok((obj.clone(), serde_json::to_vec(&style)?))], || {
-                Ok(())
-            })?;
-        }
-        for action in order.chars() {
-            let writer = match action {
-                'M' => &a,
-                'E' => &b,
-                _ => &c,
-            };
-            let tip = log.history().head(writer).unwrap();
-            let (_, packet) = log.prepare_merge(&tip)?.unwrap();
+        drop(log);
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        for tip in tips {
+            let (_, packet) = log
+                .prepare_merge(&tip)
+                .unwrap_or_else(|e| panic!("{order}: {e}"))
+                .unwrap();
             log.append(&Vault::id(&packet), &packet)?;
         }
         let tip = log.history().head(&live).unwrap();
         let result = log.read(&tip, &obj)?.unwrap();
         let doc: Value = serde_json::from_slice(&result)?;
         let shape = &doc["shapes"][0];
-        assert_eq!(shape["state"], "detached");
+        assert_eq!(
+            shape["state"],
+            if attached { "live" } else { "detached" },
+            "{order}"
+        );
         assert_eq!(
             shape["props"]["richText"]["content"][0]["content"][0]["text"],
             "a"
@@ -281,18 +329,28 @@ fn moved_prefix_and_erased_suffix(
         assert_eq!(shape["rendered"].as_array().unwrap().len(), 1);
         let ink = log.read(&tip, &key)?.unwrap();
         assert_eq!(live_lines(&ink).unwrap().len(), 1);
-        if opacity {
+        let styled = order.contains('O');
+        if styled {
             assert_eq!(shape["opacity"], 0.5);
-            assert_eq!(
-                shape["opacityVersion"],
-                style["shapes"][0]["opacityVersion"]
-            );
+            assert_eq!(shape["opacityVersion"], json!({"ts":2,"actor":"c"}));
+            assert_eq!(shape["browserIndex"], "a2");
+            assert_eq!(shape["browserIndexVersion"], json!({"ts":3,"actor":"c"}));
         }
-        let saved = &mut prior[usize::from(opacity)];
-        if let Some(previous) = saved {
-            assert_eq!(&result, previous, "{order}");
-        }
-        *saved = Some(result);
+        assert_eq!(
+            shape["x"].as_f64(),
+            Some(if attached { 145. } else { 1. }),
+            "{order}"
+        );
+        // A directly published overlay keeps the writer's JSON key order.
+        let result = if attached {
+            serde_json::to_vec(&doc)?
+        } else {
+            result
+        };
+        let previous = results
+            .entry((styled, attached))
+            .or_insert_with(|| result.clone());
+        assert_eq!(&result, previous, "{order}");
     }
     Ok(())
 }

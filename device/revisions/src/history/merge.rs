@@ -476,45 +476,18 @@ impl PageMerge {
         }
         if prior.is_some() || incoming.is_some() || current.is_some() {
             let overlay = format!("{}/overlay", page(&self.key));
-            // A native save may include metadata adjusted for the file the
-            // tablet saw. Apply that adjustment to the resolved ink instead.
-            let original = self.baseline.as_deref().zip(prior.as_deref());
-            let derived = |page: &[u8], shapes: &[u8]| {
-                original.is_some_and(|(base, old)| {
-                    overlay::reconcile_overlay(base, page, old).as_deref() == Some(shapes)
-                })
-            };
-            let native = prior == incoming
-                || incoming
-                    .as_deref()
-                    .is_some_and(|new| derived(&self.draft, new));
-            if let Some(bytes) = current.as_ref().filter(|_| native) {
-                // Two native edits can each change which glyphs the other
-                // would repair. Reconcile the final ink once from their
-                // common shape only if neither editor changed its source.
-                let repaired = overlay::reconcile_native(
-                    &self.live,
-                    &ink,
-                    bytes,
-                    original.filter(|_| prior != current),
-                )
-                .ok_or(PROJECTION)?;
-                changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
-            } else {
-                let (result, obsolete) = overlay::merge_overlay(
-                    &self.live,
-                    &self.draft,
-                    &ink,
-                    prior.as_deref(),
-                    incoming.as_deref(),
-                    current.as_deref(),
-                )
-                .ok_or(PROJECTION)?;
-                if !obsolete.is_empty() {
-                    ink::retire_lines(&mut ink, obsolete).ok_or(PROJECTION)?;
-                }
-                changes.patch(overlay, current.as_deref(), Some(&result), true)?;
+            let (result, obsolete) = overlay::merge_overlay(
+                self.baseline.as_deref(),
+                &self.live,
+                &self.draft,
+                &ink,
+                [prior.as_deref(), incoming.as_deref(), current.as_deref()],
+            )
+            .ok_or(PROJECTION)?;
+            if !obsolete.is_empty() {
+                ink::retire_lines(&mut ink, obsolete).ok_or(PROJECTION)?;
             }
+            changes.patch(overlay, current.as_deref(), Some(&result), true)?;
         }
         changes.2.insert(page(&self.key).to_owned(), self.tips);
         changes.resolve(self.key, self.live, ink)

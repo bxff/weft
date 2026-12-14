@@ -272,10 +272,12 @@ impl Changes {
         group: &str,
         ink: Vec<u8>,
         overlay: &[u8],
+        edited: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, &'static str> {
         let patch = &self.0[self.index(&format!("{group}/ink")).map_err(|_| INVALID)?].1;
         let next = patch.apply(Some(ink.clone()))?.ok_or(INVALID)?;
-        let updated = overlay::reconcile_overlay(&ink, &next, overlay).ok_or(PROJECTION)?;
+        let updated =
+            overlay::reconcile_edit(&ink, &next, overlay, edited.as_deref()).ok_or(PROJECTION)?;
         self.patch(
             format!("{group}/overlay"),
             Some(overlay),

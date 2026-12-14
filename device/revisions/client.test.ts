@@ -3002,6 +3002,40 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
     } finally { cloud.stop() }
 })
 
+test('a detached label follows a multi-selection erase and a peer erase in either order', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    try {
+        for (const first of [true, false]) {
+            const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const open = () => Notebook.open(profile, async () => key, new MemoryStorage(), undefined, 'online')
+            const a = await open(), page = crypto.randomUUID()
+            const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Book', '', page))
+            await a.publish(root)
+            const label = canvasLabel('label')
+            const richText = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'abcd' }] }] }
+            const parts = [0, 1, 2, 3].map(i => ({ partKey: 'glyph:' + i, strokes: canvasLabel('', 'text', 10 + i * 20).parts[0]!.strokes }))
+            await a.saveOps(root, page, [{ ...label, parts, shape: { ...label.shape, props: { richText } } }, canvasLabel('other')])
+            const view = await a.page(a.editorTip(), page)
+            const erase = (i: number) => ({ type: 'remove-ink' as const, items: view.overlay.shapes[0]!.rendered[i]!.items })
+            await a.saveOps(a.editorTip(), page, [erase(1)])
+            expect(await a.syncEditor()).toEqual([])
+            const b = await open()
+            await a.saveOps(a.editorTip(), page, [erase(3), { type: 'remove-shape', shapeId: 'other', version: { actor: 'a', ts: 3 } }])
+            await b.saveOps(b.editorTip(), page, [erase(2)])
+            for (const book of first ? [a, b] : [b, a]) {
+                expect(await book.syncEditor()).toEqual([])
+                book.close()
+            }
+            const reader = await open()
+            const { doc, overlay } = await reader.page(reader.editorTip(), page)
+            expect(overlay.shapes).toMatchObject([{ shapeId: 'label', props: { richText: { content: [{ content: [{ text: 'a' }] }] } } }])
+            expect(auditOverlay(doc, overlay)).toEqual([])
+            reader.close()
+        }
+    } finally { cloud.stop() }
+})
+
 test('a tablet drag, a new label and an opacity change agree in any delivery order', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     const { key } = relay.store.mintApiKey('user', 'script')
