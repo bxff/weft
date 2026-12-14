@@ -1,35 +1,12 @@
 use super::*;
 use crate::ink::{merge_scene as merge, observe_from};
 
-// The standard first layer and pen payload as written by RmDocument.empty
-// and appendLine. Feed both the narrow and full readers the same bytes.
 fn page(writer: u8) -> Writer {
-    let mut w = Writer::default();
-    w.data.extend(HEADER);
-    w.frame(&[0, 0, 0, 9], |w| {
-        w.var(if writer == 0 { 1 } else { 2 });
-        for (slot, author) in [(1, 1), (2, writer)] {
-            if author != 0 {
-                w.sub(12, |w| {
-                    w.data.push(16);
-                    w.data.extend([author; 16]);
-                    w.data.extend([slot, 0]);
-                })
-            }
-        }
-    });
-    w.data.extend(
-        hex::decode(concat!(
-        "07000000000101001f010121013100",
-        "190000000000010a14010000002400000000340000000044000000005400000000",
-        "10000000000101011f000b2f000031014c030000001f0001",
-        "1c000000000102021f00012c0a0000001f00002c0200000000013c050000001f00002101",
-        "23000000000102021f000b2c110000001f000c2c0900000007014c6179657220313c050000001f00002101",
-        "1a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b"
-    ))
-        .unwrap(),
-    );
-    w
+    let mut names = vec![[1; 16]];
+    if writer != 0 {
+        names.push([writer; 16]);
+    }
+    blank(&names)
 }
 
 fn stroke(w: &mut Writer, id: Key, left: Key, color: u8, deleted: bool) {

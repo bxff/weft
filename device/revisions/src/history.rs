@@ -1164,7 +1164,7 @@ impl History {
                         || layout
                         || !group.is_empty() && !excluded.contains(group)
                         || observed && key == "metadata" && prior == local)
-                        && prior.is_some()
+                        && (prior.is_some() || self.sparse(&base, key))
                         && local.is_some()
                         && incoming.is_some()
                         && (prior != local || observed)

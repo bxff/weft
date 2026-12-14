@@ -614,7 +614,7 @@ impl Journal {
                         &parent,
                         source,
                         key.clone(),
-                        read(&base, &key)?,
+                        self.read(&base, &key)?,
                         draft,
                         read(&parent, &key)?,
                     )

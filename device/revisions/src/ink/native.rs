@@ -166,6 +166,41 @@ impl Writer {
     }
 }
 
+// Same v6 empty layer as RmDocument.empty. Source pages have no .rm
+// until the first annotation. Every reader uses the page ID for its author.
+pub(crate) fn empty_page(page: &str) -> Option<Vec<u8>> {
+    let mut id = [0; 16];
+    hex::decode_to_slice(page.replace('-', ""), &mut id).ok()?;
+    Some(blank(&[uuid(id)]).data)
+}
+
+fn blank(names: &[Uuid]) -> Writer {
+    let mut w = Writer::default();
+    w.data.extend(HEADER);
+    w.frame(&[0, 0, 0, 9], |w| {
+        w.var(names.len() as u64);
+        for (i, name) in names.iter().enumerate() {
+            w.sub(12, |w| {
+                w.data.push(16);
+                w.data.extend(name);
+                w.data.extend([i as u8 + 1, 0]);
+            })
+        }
+    });
+    w.data.extend(
+        hex::decode(concat!(
+        "07000000000101001f010121013100",
+        "190000000000010a14010000002400000000340000000044000000005400000000",
+        "10000000000101011f000b2f000031014c030000001f0001",
+        "1c000000000102021f00012c0a0000001f00002c0200000000013c050000001f00002101",
+        "23000000000102021f000b2c110000001f000c2c0900000007014c6179657220313c050000001f00002101",
+        "1a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b"
+    ))
+        .unwrap(),
+    );
+    w
+}
+
 // The desktop reader can drop ink or reject the page if a new author
 // table precedes the original one. Extend the first table in place.
 pub(super) fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {

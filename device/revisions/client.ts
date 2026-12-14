@@ -2278,8 +2278,9 @@ export class Notebook {
             ])
             for (const key of inputs) {
                 const [prior, incoming, current] = await triple(key)
-                if (!prior || !incoming || !current) throw Error('Incomplete revision')
+                if (!incoming || !current) throw Error('Incomplete revision')
                 if (key === 'content' || key === 'metadata') {
+                    if (!prior) throw Error('Incomplete revision')
                     if (key === 'content') changes.resolve_catalogue(prior, incoming, current)
                     else {
                         let changed = 0
@@ -2517,8 +2518,9 @@ export class Notebook {
         const before = await this.read(tip, key)
         // Source pages are sparse until their first annotation. A missing
         // file in a notebook or a previously saved page is never a blank.
-        if (!before && (!info.source || this.index.ever_saved(tip, key))) throw Error('Missing native page')
-        return { key, before, ...info, doc: before ? parseTextPage(before) : RmDocument.empty(page) }
+        const ink = before ?? (info.source && this.index.blank_annotation(tip, key))
+        if (!ink) throw Error('Missing native page')
+        return { key, before, ...info, doc: parseTextPage(ink) }
     }
 
     async text(tip: string, page: string) {

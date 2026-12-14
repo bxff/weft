@@ -30,6 +30,17 @@ pub struct PageMerge {
 }
 
 impl History {
+    // check_pages verifies membership before merging. A missing revision
+    // can only mean blank on a source document that never had page bytes.
+    pub(super) fn sparse(&self, tip: &str, key: &str) -> bool {
+        native_ink(key)
+            && self.version(tip, "content").is_some()
+            && (self.background(tip).is_some()
+                || self.version(tip, "epub").is_some()
+                || self.version(tip, "epub.parts").is_some_and(|v| v.len > 0))
+            && !self.ever_saved(tip, key)
+    }
+
     pub(super) fn projected_change(
         &self,
         base: &str,
@@ -46,10 +57,13 @@ impl History {
         if live.is_none() && draft.is_none() {
             return false;
         }
-        let [Some(a), Some(b), Some(c)] = versions("ink") else {
+        let [a, Some(b), Some(c)] = versions("ink") else {
             return false;
         };
-        let new_ink = a != b && b != c;
+        if a.is_none() && !self.sparse(base, &format!("{group}/ink")) {
+            return false;
+        }
+        let new_ink = a != Some(b) && b != c;
         let new_shape = old != draft && draft != live;
         new_ink || new_shape || undo
     }
@@ -151,12 +165,17 @@ impl History {
             .collect()
     }
 
+    pub fn blank_annotation(&self, tip: &str, key: &str) -> Option<Vec<u8>> {
+        self.sparse(tip, key).then_some(())?;
+        ink::empty_page(page(key))
+    }
+
     pub fn page_merge(
         &self,
         parent: &str,
         source: &str,
         key: String,
-        prior: Vec<u8>,
+        prior: Option<Vec<u8>>,
         draft: Vec<u8>,
         live: Vec<u8>,
     ) -> Result<PageMerge, &'static str> {
@@ -165,10 +184,14 @@ impl History {
         let overlay = format!("{group}/overlay");
         let ids = [&*base, source, parent];
         if ids.map(|id| self.version(id, &key))
-            != [&prior, &draft, &live].map(|bytes| hash(Some(bytes)))
+            != [prior.as_deref(), Some(&draft), Some(&live)].map(hash)
         {
             return Err(STALE);
         }
+        let prior = match prior {
+            Some(bytes) => bytes,
+            None => self.blank_annotation(&base, &key).ok_or(OVERLAP)?,
+        };
         let overlays = ids.map(|id| self.version(id, &overlay));
         let observed = self.observed(source) && prior != draft && draft != live;
         let mut check = Vec::new();
