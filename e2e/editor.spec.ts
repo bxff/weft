@@ -355,14 +355,28 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await openNotebook(page, 'Dot')
     await page.evaluate(() => {
         let items: ClipboardItem[] = []
+        let denied = true
         Object.defineProperty(navigator, 'clipboard', { value: {
-            write: async (next: ClipboardItem[]) => { items = next },
+            write: async (next: ClipboardItem[]) => {
+                if (denied) {
+                    denied = false
+                    document.body.dataset.refused = 'cut'
+                    throw new DOMException('Clipboard unavailable', 'NotAllowedError')
+                }
+                items = next
+            },
             read: async () => items,
         } })
     })
     const send = (type: string) => page.evaluate(name => document.dispatchEvent(
         new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
     const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(ink).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await send('cut')
+    await expect(page.locator('body')).toHaveAttribute('data-refused', 'cut')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Dot')
     await expect(ink).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
     await publish(page, () => send('cut'))
