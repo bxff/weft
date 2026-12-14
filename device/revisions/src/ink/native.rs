@@ -666,7 +666,7 @@ impl Page<'_> {
 // first within one pen and then across all pens that belong to the shape.
 #[derive(Clone, Copy)]
 pub(crate) struct Shift {
-    bounds: [(f64, f64); 2],
+    pub(crate) bounds: [(f64, f64); 2],
     pub(crate) delta: [f64; 2],
 }
 

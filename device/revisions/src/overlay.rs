@@ -13,6 +13,9 @@ struct Shape {
     props: Box<RawValue>,
     #[serde(flatten)]
     data: Value,
+    // Only a verified whole-object move supplies these bounds.
+    #[serde(skip)]
+    translated: Option<[(f64, f64); 2]>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -221,6 +224,15 @@ impl Shape {
         if detached {
             self.data["state"] = "detached".into();
         }
+        // Several moves can round differently from a single translation.
+        // Accept only positions that reproduce every native point.
+        if let Some(bounds) = self.translated {
+            for (axis, (lo, hi)) in ["x", "y"].into_iter().zip(bounds) {
+                if (lo..=hi).contains(&actual.data[axis].as_f64()?) {
+                    self.data[axis] = actual.data[axis].clone();
+                }
+            }
+        }
         self.same_source(actual).then_some(detached)
     }
 
@@ -296,10 +308,14 @@ impl Shape {
         if let Some(shift) = shift {
             if uniform {
                 // Match RM_SCALE in packages/rm-ink/src/pen.ts.
-                for (axis, delta) in ["x", "y"].into_iter().zip(shift.delta) {
-                    let at = self.data[axis].as_f64()? + delta * (144. / 226.);
-                    self.data[axis] = coordinate(at)?;
+                let mut bounds = shift.bounds;
+                for (i, axis) in ["x", "y"].into_iter().enumerate() {
+                    let origin = self.data[axis].as_f64()?;
+                    let at = |delta: f64| origin + delta * (144. / 226.);
+                    self.data[axis] = coordinate(at(shift.delta[i]))?;
+                    bounds[i] = (at(bounds[i].0), at(bounds[i].1));
                 }
+                self.translated = Some(bounds);
                 return Some(());
             }
         }

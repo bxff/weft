@@ -144,6 +144,39 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
                 reconcile_overlay(&bytes, &twice, &result),
                 reconcile_overlay(&original, &twice, overlay)
             );
+            // Two captures of the same translation can round the browser
+            // coordinate differently from a single capture.
+            let mut initial: serde_json::Value = serde_json::from_slice(overlay).unwrap();
+            initial["shapes"][0]["x"] = 0.04.into();
+            let initial = serde_json::to_vec(&initial).unwrap();
+            let first = reconcile_overlay(&original, &bytes, &initial).unwrap();
+            let steps = reconcile_overlay(&bytes, &twice, &first).unwrap();
+            let once = reconcile_overlay(&original, &twice, &initial).unwrap();
+            assert_ne!(steps, once);
+            let compatible = |other: &[u8]| {
+                crate::overlay::merge_overlay(
+                    Some(&original),
+                    &twice,
+                    &twice,
+                    &twice,
+                    [Some(&initial), Some(other), Some(&once)],
+                )
+                .is_some()
+            };
+            assert!(compatible(&steps));
+            for (field, edit) in [
+                ("x", 288.041.into()),
+                ("rotation", 1e-10.into()),
+                ("poseVersion", serde_json::json!({"ts":2,"actor":"other"})),
+                ("props", serde_json::json!({"text":"other"})),
+            ] {
+                let mut edited: serde_json::Value = serde_json::from_slice(&steps).unwrap();
+                edited["shapes"][0][field] = edit;
+                assert!(
+                    !compatible(&serde_json::to_vec(&edited).unwrap()),
+                    "{field}"
+                );
+            }
             let erased = erased.write(&table, &table, 0).unwrap();
             for observed in [false, true] {
                 for (a, b) in [(&twice, &erased), (&erased, &twice)] {
