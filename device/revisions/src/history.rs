@@ -436,12 +436,12 @@ impl Header {
     }
 }
 
-/// Carry a single writer's unconfirmed suffix across a key change. Only
-/// consecutive saves can be relinked. Confirmed IDs are never replaced.
+/// Carry local drafts across a key change. Two browser writers can fork
+/// at an unconfirmed save. Re-encrypt their shared prefix exactly once.
 #[derive(Default)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct DraftReplay {
-    last: Option<(String, String, usize)>,
+    replacements: BTreeMap<String, (String, usize)>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -449,6 +449,10 @@ impl DraftReplay {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn replacement(&self, id: &str) -> Option<String> {
+        self.replacements.get(id).map(|(next, _)| next.clone())
     }
 
     pub fn reseal(
@@ -461,7 +465,7 @@ impl DraftReplay {
         if !history.current_key() || history.contains(id) {
             return Err(STALE);
         }
-        if generation == history.rotations.len() && self.last.is_none() {
+        if generation == history.rotations.len() {
             return Ok(None);
         }
         let cut = *history.rotations.get(generation).ok_or(STALE)?;
@@ -473,18 +477,14 @@ impl DraftReplay {
         {
             return Err(STALE);
         }
-        if let Some((prior, replacement, epoch)) = &self.last {
-            if *prior != h.parent
-                || *epoch != generation
-                || !history
-                    .entries
-                    .get(replacement)
-                    .is_some_and(|e| e.header.branch == h.branch)
-            {
+        if let Some((replacement, epoch)) = self.replacements.get(&h.parent) {
+            // The ordinary history validation checks the writer and fork
+            // relationship again before installing the new packet.
+            if *epoch != generation || !history.contains(replacement) {
                 return Err(STALE);
             }
             // The last piece of a large file is also its publication source.
-            if h.action == Action::Edit && h.source == *prior {
+            if h.action == Action::Edit && h.source == h.parent {
                 h.source.clone_from(replacement);
             } else if !h.dependency().is_empty() && !known(h.dependency()) {
                 return Err(STALE);
@@ -494,7 +494,8 @@ impl DraftReplay {
             return Err(STALE);
         }
         let next = history.seal(packet)?;
-        self.last = Some((id.to_owned(), Vault::id(&next), generation));
+        self.replacements
+            .insert(id.to_owned(), (Vault::id(&next), generation));
         Ok(Some(next))
     }
 }
@@ -872,20 +873,24 @@ impl History {
         Ok(start.to_owned())
     }
 
-    // Where this writer last took its complete contents from the live branch.
+    // The save this writer started from, and the live version it saw.
+    // A second tab may have opened an unconfirmed first-tab revision.
     fn origin<'a>(&'a self, tip: &'a str) -> Result<(&'a str, &'a str), &'static str> {
-        self.path(tip)
-            .find_map(|(id, entry)| {
-                let h = &entry.header;
-                if h.action == Action::Adopt {
-                    Some((id, h.source.as_str()))
-                } else if h.branch == self.live {
-                    Some((id, id))
-                } else {
-                    None
-                }
-            })
-            .ok_or(STALE)
+        let writer = &self.revision(tip).ok_or(STALE)?.header.branch;
+        let mut start = None;
+        for (id, entry) in self.path(tip) {
+            let h = &entry.header;
+            if &h.branch != writer {
+                start.get_or_insert(id);
+            }
+            if h.action == Action::Adopt {
+                return Ok((start.unwrap_or(id), &h.source));
+            }
+            if h.branch == self.live {
+                return Ok((start.unwrap_or(id), id));
+            }
+        }
+        Err(STALE)
     }
 
     fn adoption(&self, writer: &str) -> Option<(Header, Files)> {
@@ -981,6 +986,14 @@ impl History {
             }
         }
         let (start, fork) = self.origin(source)?;
+        // Only the changes after the fork belong to this writer. Publish
+        // the inherited edits first, even when another peer finishes sync.
+        if start != fork
+            && !self.on_branch(&self.entries[source].header.branch, start)
+            && self.needs_merge(start)?
+        {
+            return Err("Overlapping edits");
+        }
         let mut groups = BTreeMap::new();
         let mut replaced = BTreeSet::new();
         for (_, entry) in self.path(source).take_while(|(id, _)| *id != base) {
@@ -1475,7 +1488,12 @@ impl History {
                         && h.source.len() <= 256
                         && !h.source.chars().any(char::is_control))
                     && !self.heads.contains_key(&h.branch)
-                    && self.on_branch(&self.live, &h.parent)
+                    && (self.on_branch(&self.live, &h.parent)
+                        || h.action == Action::Replica
+                            && !changes.is_empty()
+                            && self.revision(&h.parent).is_some_and(|e| {
+                                self.heads[&e.header.branch].kind == Action::Replica
+                            }))
             }
             Action::Rotate => {
                 live && follows
@@ -1649,13 +1667,6 @@ impl History {
         self.tip(branch).filter(|_| self.current_key()).cloned()
     }
 
-    /// The live revision an editor actually opened. A later merge may
-    /// have incorporated its edits without that editor seeing the result.
-    #[cfg(target_arch = "wasm32")]
-    pub fn editor_origin(&self, tip: &str) -> Result<String, &'static str> {
-        self.origin(tip).map(|(_, live)| live.to_owned())
-    }
-
     // Merging and adopting are both durable, even after a live restore.
     pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
         self.base_at(source, self.tip(&self.live).ok_or(STALE)?)
@@ -1796,11 +1807,18 @@ impl History {
         let mut tips = Vec::new();
         for b in self.heads.values() {
             if b.kind.replica() && self.needs_merge(&b.tip)? {
-                tips.push(b.tip.clone());
+                let depth = self
+                    .path(&b.tip)
+                    .take_while(|(_, e)| {
+                        e.header.branch != self.live && e.header.action != Action::Adopt
+                    })
+                    .filter(|(_, e)| e.header.action == Action::Replica)
+                    .count();
+                tips.push((depth, b.tip.clone()));
             }
         }
         tips.sort_unstable();
-        Ok(tips)
+        Ok(tips.into_iter().map(|(_, id)| id).collect())
     }
 
     /// A catalogue can retire a page without deleting its native file.
@@ -2136,8 +2154,8 @@ impl History {
                 return Err("A merge cannot replace the catalogue");
             }
         }
-        // A replica's first stroke can finish after a pull. validate() still
-        // requires its parent to be an authenticated live revision.
+        // The first stroke can finish after a pull. Keep the exact editor
+        // parent and let validate() check the branch relationship.
         let live = self.tip(&self.live);
         if action == Action::Part
             || action == Action::Edit && !source.is_empty()
