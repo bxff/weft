@@ -308,7 +308,7 @@ export type TabletStatus = 'tablet' | 'requested' | 'returning'
 export type TabletSyncStatus = {
     device: string
     ageMs?: number
-    phase: 'waiting' | 'checking' | 'syncing' | 'synced' | 'empty' | 'disconnected'
+    phase: 'waiting' | 'checking' | 'syncing' | 'oversized' | 'synced' | 'empty' | 'disconnected'
     scanned?: number
     confirmed?: number
     pending?: number
@@ -504,12 +504,12 @@ export class Library {
                     result.push({ device, phase: 'waiting' })
                     continue
                 }
-                if (data.length !== 9 || data[0]! > 1) continue
+                if (data.length !== 9 || data[0]! > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
                 const scanned = view.getUint32(1), pending = view.getUint32(5)
-                if (pending > scanned) continue
+                if (pending > scanned || data[0] === 2 && !pending) continue
                 const phase = ageMs > 150_000 ? 'disconnected' : !data[0] ? 'checking'
-                    : pending ? 'syncing' : scanned ? 'synced' : 'empty'
+                    : data[0] === 2 ? 'oversized' : pending ? 'syncing' : scanned ? 'synced' : 'empty'
                 result.push({ device, ageMs, phase, ...(data[0] && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result

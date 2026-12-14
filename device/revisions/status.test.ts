@@ -83,7 +83,15 @@ test('only current tablet grants can publish encrypted, library-specific status'
         expect(await library.tabletStatus()).toHaveLength(1)
         expect(await publish(second, vault.seal(Kind.TabletStatus, new Uint8Array(9)))).toBe(204)
         expect((await library.tabletStatus()).map(s => s.phase).sort()).toEqual(['checking', 'syncing'])
+        body[0] = 2
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect((await library.tabletStatus()).find(s => s.device === device)).toMatchObject({
+            phase: 'oversized', scanned: 3, pending: 1, confirmed: 2,
+        })
         body[8] = 0
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect((await library.tabletStatus()).find(s => s.device === device)).toBeUndefined()
+        body[0] = 1
         expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
         const latest = () => library.tabletStatus().then(rows => rows.find(s => s.device === device))
         expect((await latest())?.phase).toBe('synced')

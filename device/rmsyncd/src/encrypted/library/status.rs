@@ -8,6 +8,7 @@ use tokio::sync::watch;
 struct Counts {
     scanned: u32,
     pending: u32,
+    oversized: bool,
 }
 
 pub(super) struct Reports {
@@ -42,7 +43,7 @@ impl Reports {
                 }) {
                     let mut body = [0u8; 9];
                     if let Some(counts) = next {
-                        body[0] = 1;
+                        body[0] = if counts.oversized { 2 } else { 1 };
                         body[1..5].copy_from_slice(&counts.scanned.to_be_bytes());
                         body[5..].copy_from_slice(&counts.pending.to_be_bytes());
                     }
@@ -119,10 +120,20 @@ impl Directory {
         if pending.is_empty() && (publishing || self.local.waiting() || !self.renewing.is_empty()) {
             return self.status.checking();
         }
+        // Only report a size refusal for a file included in these counts.
+        let oversized = pending.iter().any(|&doc| {
+            progress.skipped.iter().any(|s| s.get(doc) == Some(&true))
+                || progress
+                    .writers
+                    .get(doc)
+                    .and_then(|writer| writer.upgrade())
+                    .is_some_and(|s| s.oversized.load(std::sync::atomic::Ordering::Acquire))
+        });
         let pending = pending.len() as u32;
         self.status.latest.send_replace(Some(Counts {
             scanned: confirmed + pending,
             pending,
+            oversized,
         }));
     }
 }

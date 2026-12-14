@@ -48,6 +48,10 @@
                 {#if phase === 'waiting'}
                     <Tablet size={16} /> {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
                     Keep your tablet awake and on Wi-Fi.
+                {:else if phase === 'oversized'}
+                    <Tablet size={16} /> {name} · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.
+                    A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
+                    <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
                 {:else if phase === 'synced'}
                     <CloudCheck size={16} /> {name} synced · {confirmed} {confirmed === 1 ? 'file' : 'files'}
                 {:else if phase === 'disconnected'}
@@ -57,7 +61,7 @@
                 {:else}
                     <RefreshCw size={14} />
                     {#if phase === 'syncing'}
-                        {name} syncing · {confirmed} of {scanned} files
+                        {name} syncing · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'}
                         <progress aria-label="Files synced" value={confirmed} max={scanned}></progress>
                     {:else}
                         {name} connected · Checking files…
