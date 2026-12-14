@@ -4,10 +4,9 @@ mod current;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, io, path::Path};
-use tokio::sync::Mutex;
 use zbus::{connection::Builder, interface};
 
 const SERVICE: &str = "no.remarkable.sync";
@@ -151,7 +150,7 @@ fn member_matches(node: roxmltree::Node<'_, '_>, kind: &str, name: &str, types: 
 
 #[derive(Clone)]
 pub struct Bus {
-    conn: Arc<zbus::Connection>,
+    conn: zbus::Connection,
     profile: Profile,
 }
 
@@ -161,14 +160,11 @@ impl Bus {
     }
 }
 
-pub struct Synchronizer {
-    conn: Option<Arc<zbus::Connection>>,
-    pending_doc_id: Arc<Mutex<Option<String>>>,
-    pending_paths: Arc<Mutex<Vec<String>>>,
-}
+type PendingReload = Option<(String, Vec<String>)>;
 
-fn uuid_to_bytes(uuid: &str) -> Vec<u8> {
-    uuid.as_bytes().to_vec()
+#[derive(Default)]
+pub struct Synchronizer {
+    pending: Arc<Mutex<PendingReload>>,
 }
 
 #[interface(name = "no.remarkable.sync.Synchronizer")]
@@ -200,50 +196,34 @@ impl Synchronizer {
 
     /// Called by xochitl when it wants a sync pass.
     #[zbus(name = "execute")]
-    fn execute(&mut self, base_path: &str, _request: ExecuteRequest) {
+    fn execute(&mut self, base_path: &str, _request: ExecuteRequest, #[zbus(connection)] conn: &zbus::Connection) {
         eprintln!("dbus <- execute({base_path})");
-        if let Some(conn) = &self.conn {
-            let conn = conn.clone();
-            let pending = self.pending_doc_id.clone();
-            let paths_arc = self.pending_paths.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let doc_id = pending.lock().await.take();
-                if let Some(doc_id) = doc_id {
-                    let paths = paths_arc.lock().await.clone();
-                    if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &paths).await {
-                        eprintln!("dbus x execute emit error: {e}");
-                    }
-                } else {
-                    let _ = emit_empty_sync(&conn).await;
+        let conn = conn.clone();
+        let pending = self.pending.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let reload = pending.lock().unwrap().take();
+            if let Some((doc_id, paths)) = reload {
+                if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &paths).await {
+                    eprintln!("dbus x execute emit error: {e}");
                 }
-            });
-        }
+            } else {
+                let _ = emit_empty_sync(&conn).await;
+            }
+        });
     }
 
-    /// External reload trigger from the cloud pull-apply paths (cloud.rs).
     #[zbus(name = "triggerReload")]
-    fn trigger_reload(&mut self, doc_id: &str, changed_paths: Vec<String>) {
+    fn trigger_reload(&mut self, doc_id: &str, changed_paths: Vec<String>, #[zbus(connection)] conn: &zbus::Connection) {
         eprintln!("dbus <- triggerReload({doc_id}, {changed_paths:?})");
-        {
-            let pending = self.pending_doc_id.clone();
-            let paths_arc = self.pending_paths.clone();
-            let doc = doc_id.to_string();
-            let paths = changed_paths.clone();
-            tokio::spawn(async move {
-                *pending.lock().await = Some(doc);
-                *paths_arc.lock().await = paths;
-            });
-        }
-        if let Some(conn) = &self.conn {
-            let conn = conn.clone();
-            let doc_id = doc_id.to_string();
-            tokio::spawn(async move {
-                if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &changed_paths).await {
-                    eprintln!("dbus x triggerReload emit error: {e}");
-                }
-            });
-        }
+        *self.pending.lock().unwrap() = Some((doc_id.to_owned(), changed_paths.clone()));
+        let conn = conn.clone();
+        let doc_id = doc_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = emit_full_sync_sequence(&conn, &doc_id, &changed_paths).await {
+                eprintln!("dbus x triggerReload emit error: {e}");
+            }
+        });
     }
 
     // Signal declarations: required for Qt introspection-based signal wiring.
@@ -316,7 +296,7 @@ pub(crate) async fn start_paired(peer: Arc<crate::paired::Peer>) -> zbus::Result
 
 async fn start_current(builder: Builder<'_>, service: current::Synchronizer) -> zbus::Result<Bus> {
     let conn = builder.serve_at(PATH, service)?.build().await?;
-    Ok(Bus { conn: Arc::new(conn), profile: Profile::Current })
+    Ok(Bus { conn, profile: Profile::Current })
 }
 
 async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
@@ -325,20 +305,7 @@ async fn start_on(builder: Builder<'_>, profile: Profile) -> zbus::Result<Bus> {
         return start_current(builder, current::Synchronizer::default()).await;
     }
 
-    let sync = Synchronizer {
-        conn: None,
-        pending_doc_id: Arc::new(Mutex::new(None)),
-        pending_paths: Arc::new(Mutex::new(vec![])),
-    };
-    let conn = builder.serve_at(PATH, sync)?.build().await?;
-    let conn = Arc::new(conn);
-    {
-        let iface = conn
-            .object_server()
-            .interface::<_, Synchronizer>(PATH)
-            .await?;
-        iface.get_mut().await.conn = Some(conn.clone());
-    }
+    let conn = builder.serve_at(PATH, Synchronizer::default())?.build().await?;
     Ok(Bus { conn, profile })
 }
 
@@ -362,32 +329,18 @@ async fn emit_full_sync_sequence(
     doc_id: &str,
     changed_paths: &[String],
 ) -> zbus::Result<()> {
-    let iface = conn
-        .object_server()
-        .interface::<_, Synchronizer>(PATH)
-        .await?;
-    let ctxt = iface.signal_context();
+    let ctxt = &zbus::SignalContext::new(conn, PATH)?;
 
-    Synchronizer::is_syncing_changed(ctxt, true).await?;
-    Synchronizer::sync_progress_changed(ctxt, (1, 0, 0.0, 0, 0, 1)).await?;
-    Synchronizer::is_syncing_changed(ctxt, true).await?;
-    Synchronizer::sync_progress_changed(ctxt, (1, 0, 0.0, 0, 0, 2)).await?;
-    Synchronizer::is_syncing_changed(ctxt, true).await?;
-    Synchronizer::sync_progress_changed(ctxt, (1, 0, 0.0, 0, 0, 3)).await?;
-    Synchronizer::is_syncing_changed(ctxt, true).await?;
-    Synchronizer::sync_progress_changed(ctxt, (1, 0, 0.0, 0, 0, 4)).await?;
+    for step in 1..=4 {
+        Synchronizer::is_syncing_changed(ctxt, true).await?;
+        Synchronizer::sync_progress_changed(ctxt, (1, 0, 0.0, 0, 0, step)).await?;
+    }
     Synchronizer::sync_progress_changed(ctxt, (1, 0, 1.0, 1, 0, 4)).await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    let id_bytes: (Vec<u8>,) = (uuid_to_bytes(doc_id),);
-    let mut path_list: Vec<Vec<u8>> = vec![uuid_to_bytes(doc_id)];
-    for p in changed_paths {
-        path_list.push(p.as_bytes().to_vec());
-    }
-    let paths_arg: (Vec<Vec<u8>>,) = (path_list,);
-    let empty: (Vec<Vec<u8>>,) = (vec![],);
-
-    Synchronizer::document_finished(ctxt, id_bytes, paths_arg, empty.clone()).await?;
+    let id = doc_id.as_bytes().to_vec();
+    let paths = std::iter::once(id.clone()).chain(changed_paths.iter().map(|p| p.as_bytes().to_vec())).collect();
+    Synchronizer::document_finished(ctxt, (id,), (paths,), (vec![],)).await?;
     eprintln!("dbus -> documentFinished({doc_id}, {changed_paths:?})");
 
     Synchronizer::sync_progress_changed(ctxt, (1, 0, 1.0, 1, 1, 4)).await?;
@@ -397,20 +350,13 @@ async fn emit_full_sync_sequence(
     Synchronizer::sync_progress_changed(ctxt, (1, 0, 1.0, 1, 1, 0)).await?;
     Synchronizer::finished(ctxt, (true, false)).await?;
     Synchronizer::is_syncing_changed(ctxt, false).await?;
-    Synchronizer::paths_deleted(ctxt, empty).await?;
-    Ok(())
+    Synchronizer::paths_deleted(ctxt, (vec![],)).await
 }
 
 async fn emit_empty_sync(conn: &zbus::Connection) -> zbus::Result<()> {
-    let iface = conn
-        .object_server()
-        .interface::<_, Synchronizer>(PATH)
-        .await?;
-    let ctxt = iface.signal_context();
-    let empty: (Vec<Vec<u8>>,) = (vec![],);
+    let ctxt = &zbus::SignalContext::new(conn, PATH)?;
     Synchronizer::is_syncing_changed(ctxt, true).await?;
     Synchronizer::is_syncing_changed(ctxt, false).await?;
     Synchronizer::finished(ctxt, (true, false)).await?;
-    Synchronizer::paths_deleted(ctxt, empty).await?;
-    Ok(())
+    Synchronizer::paths_deleted(ctxt, (vec![],)).await
 }

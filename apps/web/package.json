@@ -5,9 +5,9 @@
   "private": true,
   "description": "Static SvelteKit frontend and tldraw editor, backed by the Weft relay.",
   "scripts": {
-    "dev": "vite dev",
-    "build": "vite build",
-    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
+    "dev": "sh ../../device/revisions/build.sh && vite dev",
+    "build": "sh ../../device/revisions/build.sh && svelte-kit sync && vite build",
+    "check": "sh ../../device/revisions/build.sh && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
     "@clerk/clerk-js": "^6.16.1",
@@ -24,6 +24,7 @@
     "bits-ui": "^2.18.1",
     "clsx": "^2.1.1",
     "gray-matter": "^4.0.3",
+    "hash-wasm": "4.13.0",
     "lucide-react": "1.21.0",
     "marked": "^18.0.5",
     "opentype.js": "^2.0.0",

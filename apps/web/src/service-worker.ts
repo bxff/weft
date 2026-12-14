@@ -1,16 +1,18 @@
 /// <reference lib="webworker" />
 import { base, build, files, version } from '$service-worker'
+import { legacyPlace } from './lib/library-link'
 
 const worker = self as unknown as ServiceWorkerGlobalScope
 const cachePrefix = `weft-shell:${worker.registration.scope}:`
 const cacheName = cachePrefix + version
-const shell = `${base}/app/shell/shell.html`
-const cleanShell = `${base}/app/shell/shell`
+const shell = `${base}/library.html`
+const cleanShell = `${base}/library`
 const environment = `${base}/_app/env.js`
 const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
 const manifestPath = `${base}/_app/offline-notebook.json`
 const stagedHeader = 'x-weft-notebook-staged'
 const activationHeader = 'x-weft-notebook-activated'
+const readersHeader = 'x-weft-notebook-versioned-readers'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
@@ -119,6 +121,8 @@ worker.addEventListener('install', (event) => {
             headers.set(stagedHeader, '1')
             const pinned = source.replaceAll(`"${environment}"`, `"${environment}${offlineEnvironmentQuery}"`)
             await cache.put(shell, new Response(pinned, { headers }))
+            // Activate only a complete build. Never reload an open editor.
+            await worker.skipWaiting()
         } catch (error) {
             // Reinstalling a previously served artifact must not destroy
             // its existing offline files when this attempt is interrupted.
@@ -128,53 +132,54 @@ worker.addEventListener('install', (event) => {
     })())
 })
 
-async function isUsablePredecessor(cacheName: string): Promise<boolean> {
-    const lookup = (path: string) => caches.match(path, { cacheName })
-    const html = await lookup(shell)
-    if (!html || !await lookup(environment)) return false
-    if (html.headers.get(stagedHeader) === '1') return true
-    // Before staging existed, the browser warmed a visited editor itself.
-    // Do not retain a downloaded shell that never finished its boot preloads.
-    const source = await html.text()
-    const preloads = Array.from(source.matchAll(/href="([^"]+)"/g), match => match[1]!)
-        .filter(path => path.startsWith(`${base}/_app/immutable/`))
-    return ['start', 'app'].every(entry => preloads.some(path =>
-        path.startsWith(`${base}/_app/immutable/entry/${entry}.`))) &&
-        (await Promise.all(preloads.map(lookup))).every(Boolean)
-}
+// A running editor can still lazy-load its own hashed modules after an
+// update. Keep the previous release, plus any older build still in use.
+const reader = (id: string) => `${shell}?open=${encodeURIComponent(id)}`
+const legacyShell = `${base}/app/shell/shell.html`
 
-worker.addEventListener('activate', (event) => {
+worker.addEventListener('activate', event => {
     event.waitUntil((async () => {
-        // CacheStorage keys are in creation order. While this worker was
-        // waiting, a still newer worker may have started staging its cache.
-        // Retire predecessors only, never that newer worker's files.
-        const keys = (await caches.keys()).filter(key => key.startsWith(cachePrefix))
-        const current = keys.indexOf(cacheName)
-        if (current !== -1) {
-            const shells = await Promise.all(keys.map(cacheName => caches.match(shell, { cacheName })))
-            const activationOrder = shells.map(response => Number(response?.headers.get(activationHeader)) || 0)
-            const currentShell = shells[current]
-            if (currentShell) {
-                const headers = new Headers(currentShell.headers)
-                headers.set(activationHeader, String(Math.max(...activationOrder) + 1))
-                await (await caches.open(cacheName)).put(shell, new Response(currentShell.body, { headers }))
-            }
+        const builds = await Promise.all((await caches.keys()).filter(key => key.startsWith(cachePrefix)).map(async key => {
+            const html = await caches.match(shell, { cacheName: key }) ?? await caches.match(legacyShell, { cacheName: key })
+            return { key, html, order: Number(html?.headers.get(activationHeader)) || 0 }
+        }))
+        const html = builds.find(b => b.key === cacheName)?.html
+        if (!html) throw new Error('Missing offline notebook shell')
+        const headers = new Headers(html.headers)
+        headers.set(activationHeader, String(Math.max(...builds.map(b => b.order)) + 1))
+        headers.set(readersHeader, '1')
+        await (await caches.open(cacheName)).put(shell, new Response(html.body, { headers }))
 
-            // After a rollback the immediately prior active artifact need
-            // not be the last one physically created. For completed caches,
-            // prefer its durable activation order. Pre-staging caches use
-            // creation order, and later in-progress caches remain untouched.
-            const predecessors = keys.slice(0, current).map((key, index) => ({ key, order: activationOrder[index]! })).reverse()
-                .sort((a, b) => b.order - a.order)
-            let keptUsable = false
-            for (const { key } of predecessors) {
-                if (!keptUsable && await isUsablePredecessor(key)) keptUsable = true
-                else await caches.delete(key)
-            }
+        // Activation order survives a rollback. Leave partial installs alone.
+        const older = builds.filter(b => b.key !== cacheName && b.order).sort((a, b) => b.order - a.order)
+        const clients = await worker.clients.matchAll({ includeUncontrolled: true })
+        // Older tabs cannot report a build on controllerchange. Pin their
+        // predecessor once, even if they have not loaded the editor yet.
+        // A rollback must not give the same tab another fallback each time.
+        const previous = older[0]
+        if (previous && !previous.html?.headers.has(readersHeader)) {
+            const cache = await caches.open(previous.key)
+            await Promise.all(clients.map(async client => {
+                const path = reader(client.id)
+                if (!await caches.match(path)) await cache.put(path, new Response(''))
+            }))
+        }
+        for (const { key } of older.slice(1)) {
+            const users = await Promise.all(clients.map(c => caches.match(reader(c.id), { cacheName: key })))
+            if (!users.some(Boolean)) await caches.delete(key)
         }
         await worker.clients.claim()
     })())
 })
+
+async function earlierAsset(path: string, request: Request) {
+    for (const key of await caches.keys()) {
+        if (!key.startsWith(cachePrefix) || key === cacheName) continue
+        const asset = await caches.match(path, { cacheName: key })
+        if (asset) return asset
+    }
+    return fetch(request)
+}
 
 async function cached(path: string): Promise<Response | undefined> {
     return (await caches.open(cacheName)).match(path)
@@ -202,8 +207,18 @@ async function cacheAsset(path: string, alreadyRequested = false): Promise<Respo
 
 let warmQueue = Promise.resolve()
 worker.addEventListener('message', (event) => {
-    const message = event.data as { type?: unknown; paths?: unknown } | null
+    const message = event.data as { type?: unknown; version?: unknown; paths?: unknown } | null
     if (message?.type !== 'cache-notebook-assets' || !Array.isArray(message.paths)) return
+    if (typeof message.version === 'string' && message.version !== version) {
+        const client = event.source
+        const previous = cachePrefix + message.version
+        if (client && 'id' in client) event.waitUntil((async () => {
+            if ((await caches.keys()).includes(previous)) {
+                await (await caches.open(previous)).put(reader(client.id), new Response(''))
+            }
+        })())
+        return
+    }
     const paths = [...new Set(message.paths.filter((path): path is string =>
         typeof path === 'string' && publicAssets.has(path),
     ))]
@@ -222,23 +237,31 @@ worker.addEventListener('fetch', (event) => {
     const url = new URL(request.url)
     if (request.method !== 'GET' || url.origin !== worker.location.origin) return
 
-    if (request.mode === 'navigate' && url.pathname.startsWith(`${base}/app/`) &&
-        /^\/app\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\/?$/.test(url.pathname.slice(base.length))) {
-        // A worker-forwarded reload can lose the navigation headers that
-        // the relay uses to distinguish notebook routes from asset requests.
-        // This public shell serves the same notebook route in either case.
+    if (request.mode === 'navigate' && (url.pathname.startsWith('/app/') || url.pathname === cleanShell)) {
+        const hash = legacyPlace(url)
+        if (hash) return event.respondWith(Response.redirect(new URL(cleanShell + hash, url)))
+    }
+    const start = url.pathname === base + '/'
+    if (request.mode === 'navigate' && (start || url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
         event.respondWith((async () => {
+            // Keep the online home page. When the installed app starts
+            // offline, boot the cached shell at its real SvelteKit route.
+            const fallback = async () => {
+                const html = await cached(shell)
+                return start && html ? Response.redirect(new URL(cleanShell, url)) : html
+            }
             try {
                 const response = await fetch(request)
                 // A relay or proxy may still answer during a release outage.
                 if (response.status !== 404 && response.status < 500) return response
-                return (await cached(shell)) ?? response
+                return (await fallback()) ?? response
             } catch {
-                return (await cached(shell)) ?? Response.error()
+                return (await fallback()) ?? Response.error()
             }
         })())
-    } else if (url.pathname === environment && url.search === offlineEnvironmentQuery) {
-        event.respondWith(cached(environment).then(response => response ?? Response.error()))
+    } else if (url.pathname === environment && url.searchParams.has('weft-offline')) {
+        const pinned = cachePrefix + url.searchParams.get('weft-offline')
+        event.respondWith(caches.match(environment, { cacheName: pinned }).then(response => response ?? Response.error()))
     } else if (!url.search && url.pathname === environment) {
         // An online navigation may load a newer HTML build while the old
         // worker is still active. Never inject that old worker's environment
@@ -246,8 +269,10 @@ worker.addEventListener('fetch', (event) => {
         event.respondWith(fetchPublicFile(environment).catch(async () => (await cached(environment)) ?? Response.error()))
     } else if (!url.search && (isRendererWorker(url.pathname) || notesModules.has(url.pathname))) {
         // Only the install manifest may cache the verified renderer binaries.
-        event.respondWith(cached(url.pathname).then(response => response ?? fetch(request)))
+        event.respondWith(cached(url.pathname).then(response => response ?? earlierAsset(url.pathname, request)))
     } else if (!url.search && publicAssets.has(url.pathname)) {
         event.respondWith(cacheAsset(url.pathname).catch(() => fetch(request)))
+    } else if (!url.search && (url.pathname.startsWith(`${base}/_app/immutable/`) || url.pathname.startsWith(notesModuleDirectory))) {
+        event.respondWith(earlierAsset(url.pathname, request))
     }
 })

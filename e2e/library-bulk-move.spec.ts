@@ -1,356 +1,423 @@
-import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test'
+import { expect, type Browser, type Page, type Route } from '@playwright/test'
+import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
+import { colorPagesPdf } from './pdf-fixture'
 
-type Item = { id: string; name: string; type: 'folder' | 'notebook' | 'pdf'; parent: string; pages: { id: string }[]; lastModified: number }
+const tools = (page: Page) => page.getByRole('group', { name: 'Selection tools' })
+const menu = (page: Page, name: string) => page.getByRole('menuitem', { name, exact: true })
+const commit = '**/api/encrypted/commit'
 
-async function fixture(request: APIRequestContext, context: BrowserContext, origin: string, archiveName = 'Archive') {
-    const user = 'bulk-library-' + crypto.randomUUID()
-    const headers = { authorization: 'Bearer dev:' + user }
-    const item = (name: string, type: Item['type'], parent = ''): Item => ({
-        id: crypto.randomUUID(), name, type, parent, lastModified: Date.now(),
-        pages: type === 'folder' ? [] : [{ id: crypto.randomUUID() }],
+async function peer(browser: Browser, code: string) {
+    const other = await browser.newPage()
+    await login(other)
+    await unlock(other, code)
+    return other
+}
+
+function trackWrites(page: Page) {
+    const writes: string[] = []
+    page.on('request', req => {
+        const path = new URL(req.url()).pathname
+        if (req.method() === 'PUT' || ['/api/documents', '/api/library/move', '/api/encrypted/commit'].includes(path))
+            writes.push(path)
     })
-    const source = item('Fieldwork', 'folder')
-    const child = item('Survey sheets', 'folder', source.id)
-    const archive = item(archiveName, 'folder')
-    const destination = item('2026', 'folder', archive.id)
-    const notebook = item('Field notebook', 'notebook')
-    const reference = item('Site plan', 'pdf')
-    const nestedNotebook = item('Measurements', 'notebook', child.id)
-    const untouched = item('Daily notes', 'notebook')
-    const documents = [source, child, archive, destination, notebook, reference, nestedNotebook, untouched]
-    expect((await request.put('/api/documents', { headers, data: { documents } })).ok()).toBe(true)
-    await context.addInitScript(({ origin, user }) => {
-        localStorage.setItem('weft-server-url', origin)
-        localStorage.setItem('weft-clerk-pk', '')
-        if (!localStorage.getItem('weft-dev-user')) localStorage.setItem('weft-dev-user', user)
-    }, { origin, user })
-    async function parents() {
-        const response = await request.get('/api/documents', { headers })
-        expect(response.ok()).toBe(true)
-        return Object.fromEntries((await response.json()).documents.map((doc: Item) => [doc.id, doc.parent]))
-    }
-    return { source, child, archive, destination, notebook, reference, nestedNotebook, untouched, headers, parents }
+    return writes
 }
 
 async function begin(page: Page, name: string) {
-    await page.goto('/library')
-    const select = page.getByRole('button', { name: `Actions for ${name}` })
-    await select.click()
-    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
-    const tools = page.getByRole('group', { name: 'Selection tools' })
-    return { select, tools, move: tools.getByRole('button', { name: 'Move', exact: true }) }
+    const trigger = button(page, 'Actions for ' + name)
+    await trigger.press('Enter')
+    await menu(page, 'Select items').click()
+    await expect(tools(page).getByRole('status')).toHaveText('1 selected')
+    return trigger
 }
 
-const named = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+async function choose(page: Page, count: number, ...folders: string[]) {
+    await tools(page).getByRole('button', { name: 'Move', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: 'Move ' + count + ' items' })
+    for (const name of folders) await dialog.getByRole('button', { name, exact: true }).click()
+    return dialog
+}
 
-const libraryGeometry = (page: Page) => page.locator([
-    '.wf-library-folder', '.wf-library-folder-name', '.wf-library-card', '.wf-library-card-title',
+const geometry = (page: Page) => page.locator([
+    '.wf-library-folder', '.bulk-folder', '.wf-library-folder-name', '.wf-library-card', '.wf-library-card-title',
     '.wf-library-card-meta', '.wf-library-card-meta > span',
 ].join(',')).evaluateAll(nodes => nodes.map(node => {
     const { x, y, width, height } = node.getBoundingClientRect()
     return [x + scrollX, y + scrollY, width, height]
 }))
 
-test('selecting again after a successful move keeps the grid in place until navigation', async ({
-    request, context, page, baseURL,
-}) => {
-    const fx = await fixture(request, context, baseURL!)
-    const { tools, move } = await begin(page, fx.notebook.name)
-    await move.click()
-    const dialog = page.getByRole('dialog', { name: 'Move 1 item' })
-    await dialog.getByRole('button', { name: fx.archive.name }).click()
-    await dialog.getByRole('button', { name: 'Move here' }).click()
-    const feedback = page.getByRole('status').filter({ hasText: 'Moved 1 item to Archive.' })
-    await expect(feedback).toBeVisible()
-    const folder = named(page, fx.source.name)
-    await folder.hover()
-    const before = await libraryGeometry(page)
-    await named(page, `Select ${fx.source.name}`).click()
-    await expect(tools).toBeVisible()
-    expect(await libraryGeometry(page)).toEqual(before)
-    await tools.getByRole('button', { name: 'Done' }).click()
-    await expect(tools).toHaveCount(0)
-    expect(await libraryGeometry(page)).toEqual(before)
-    await folder.click()
-    await expect(page).toHaveURL(new RegExp(`[?]folder=${fx.source.id}$`))
-    await expect(feedback).toHaveCount(0)
+test('notebook links open the scoped book in a new tab unless selecting', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Field notebook')
+    const link = page.getByRole('link', { name: 'Field notebook', exact: true })
+    await expect(link).toHaveAttribute('href', /^\/library#[a-f0-9]{32}\/app\/[a-f0-9-]{36}$/)
+    const destination = await link.getAttribute('href')
+    const [other] = await Promise.all([context.waitForEvent('page'), link.click({ button: 'middle' })])
+    await expect(other.locator('.tl-canvas')).toBeVisible()
+    expect(other.url()).toContain(destination + '/')
+    await other.close()
+    await begin(page, 'Field notebook')
+    await expect(link).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await button(page, 'Done').click()
+    await link.click()
+    await expect(page.locator('.tl-canvas')).toBeVisible()
+    expect(page.url()).toContain(destination + '/')
 })
 
-test('losing the last selection on refresh keeps keyboard navigation in the visible grid', async ({
-    request, context, page, baseURL,
-}) => {
-    await page.setViewportSize({ width: 768, height: 540 })
-    const fx = await fixture(request, context, baseURL!)
-    const documents = Array.from({ length: 24 }, (_, index) => ({
-        ...fx.untouched, id: crypto.randomUUID(), name: `Extra ${index}`, pages: [{ id: crypto.randomUUID() }],
-    }))
-    expect((await request.put('/api/documents', { headers: fx.headers, data: { documents } })).ok()).toBe(true)
-    const { tools } = await begin(page, fx.notebook.name)
-    await expect(tools.getByRole('button', { name: 'Done' })).toBeFocused()
-    await page.evaluate(() => window.scrollTo(0, 539))
-    const scrolled = await page.evaluate(() => scrollY)
-    expect(scrolled).toBeGreaterThan(0)
-    const move = await request.post('/api/library/move', {
-        headers: fx.headers, data: { ids: [fx.notebook.id], source: '', destination: fx.archive.id },
+test('another tab refreshes last opened, modified order and synced size without changing membership', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Earlier')
+    await createItem(page, 'Later')
+    const titles = page.locator('.wf-library-card-title')
+    await expect(titles).toHaveText(['Later', 'Earlier'])
+    const sort = async (name: string) => {
+        await button(page, 'Sort documents').click()
+        await page.getByRole('menuitemradio', { name }).click()
+    }
+    await sort('Last opened')
+    const caption = page.locator('.wf-library-card').filter({ hasText: 'Earlier' }).locator('.wf-library-card-caption')
+    await expect(titles).toHaveText(['Later', 'Earlier'])
+    const other = await context.newPage()
+    await other.goto('/library')
+    await openNotebook(other, 'Earlier')
+    await expect(titles).toHaveText(['Earlier', 'Later'])
+    await sort('Last modified')
+    await expect(titles).toHaveText(['Later', 'Earlier'])
+    await addText(other, 'First edit')
+    await expect(titles).toHaveText(['Earlier', 'Later'])
+    await expect(other.getByText('Synced with Weft.')).toBeVisible()
+    await sort('Synced size')
+    await expect(caption).toBeVisible()
+    const before = await caption.innerText()
+    await addText(other, 'More writing')
+    await expect(caption).not.toHaveText(before)
+    await other.close()
+})
+
+test('moves a folder, notebook and PDF in one encrypted batch and keeps descendants in place', async ({ page, browser }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Fieldwork', 'folder')
+    await button(page, 'Fieldwork').click()
+    await createItem(page, 'Survey sheets', 'folder')
+    await button(page, 'Survey sheets').click()
+    await createItem(page, 'Measurements')
+    await button(page, 'Back to Library').click()
+    await createItem(page, 'Archive', 'folder')
+    await button(page, 'Archive').click()
+    await createItem(page, '2026', 'folder')
+    await button(page, 'Back to Library').click()
+    await createItem(page, 'Daily notes')
+    await createItem(page, 'Field notebook')
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Site plan.pdf', mimeType: 'application/pdf', buffer: colorPagesPdf(['0 0 1']),
     })
-    expect(move.ok()).toBe(true)
-    await page.evaluate(() => window.dispatchEvent(new Event('online')))
-    await expect(tools).toHaveCount(0)
-    await expect(page.locator('.wf-library-card-link:focus')).toBeInViewport()
-    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
-    await page.keyboard.press('Tab')
-    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
-})
-
-test('selects folders, notebooks and a PDF; moves them together without flattening descendants', async ({
-    request, context, page, baseURL,
-}) => {
-    const fx = await fixture(request, context, baseURL!)
-    const { select, tools, move } = await begin(page, fx.untouched.name)
-    await tools.getByRole('button', { name: 'Select all' }).click()
-    await expect(tools.getByRole('status')).toHaveText('5 selected')
-    await tools.getByRole('button', { name: 'Deselect all' }).click()
-    await expect(tools).toHaveCount(0)
-    await select.click()
-    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
-    await named(page, fx.source.name).press('Space')
-    await named(page, fx.untouched.name).click()
-    await named(page, fx.notebook.name).click()
-    await named(page, fx.reference.name).click()
-    await expect(named(page, fx.source.name)).toHaveAttribute('aria-pressed', 'true')
-    await expect(named(page, fx.notebook.name)).toHaveAttribute('aria-pressed', 'true')
-    await expect(named(page, fx.reference.name)).toHaveAttribute('aria-pressed', 'true')
-    await expect(tools.getByRole('status')).toHaveText('3 selected')
-    await expect(page).toHaveURL(/\/library$/)
-    if (process.env.WEFT_BULK_SCREENSHOT) {
-        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/selection.png`, animations: 'disabled' })
-    }
-
-    await move.click()
-    const dialog = page.getByRole('dialog', { name: 'Move 3 items' })
-    const moveHere = dialog.getByRole('button', { name: 'Move here' })
-    await expect(dialog.getByRole('button', { name: fx.source.name })).toBeDisabled()
-    await expect(moveHere).toBeDisabled()
+    await expect(button(page, 'Site plan')).toBeEnabled()
+    const normal = page.getByRole('group', { name: 'Library tools' })
+    await expect(normal).toBeVisible()
+    const before = await normal.boundingBox()
+    const trigger = await begin(page, 'Daily notes')
+    expect(await normal.boundingBox()).toEqual(before)
+    await button(page, 'Select all').click()
+    await expect(tools(page).getByRole('status')).toHaveText('5 selected')
+    await button(page, 'Deselect all').click()
+    await expect(tools(page)).toHaveCount(0)
+    await expect(trigger).toBeFocused()
+    await begin(page, 'Daily notes')
+    await button(page, 'Fieldwork').press('Space')
+    await button(page, 'Daily notes').click()
+    await button(page, 'Field notebook').click()
+    await button(page, 'Site plan').click()
+    const moved = ['Fieldwork', 'Site plan', 'Field notebook']
+    for (const name of moved) await expect(button(page, name)).toHaveAttribute('aria-pressed', 'true')
+    const dialog = await choose(page, 3)
+    await expect(dialog.getByRole('button', { name: 'Fieldwork' })).toBeDisabled()
+    await expect(button(page, 'Move here')).toBeDisabled()
     await page.keyboard.press('Escape')
+    await expect(button(page, 'Move')).toBeFocused()
+    await expect(tools(page).getByRole('status')).toHaveText('3 selected')
+    await choose(page, 3)
+    await button(page, 'Cancel').click()
     await expect(dialog).toBeHidden()
-    await expect(move).toBeFocused()
-    await expect(tools.getByRole('status')).toHaveText('3 selected')
-
-    await move.click()
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await expect(dialog).toBeHidden()
-
-    await move.click()
-    await dialog.getByRole('button', { name: fx.archive.name }).click()
-    await dialog.getByRole('button', { name: fx.destination.name }).click()
-    if (process.env.WEFT_BULK_SCREENSHOT) {
-        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/destination.png`, animations: 'disabled' })
-    }
-    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/library/move' && r.request().method() === 'POST')
-    await moveHere.click()
+    await choose(page, 3, 'Archive', '2026')
+    const writes = trackWrites(page)
+    const response = page.waitForResponse(commit)
+    await button(page, 'Move here').click()
     const batch = await response
     expect(batch.ok()).toBe(true)
-    const payload = batch.request().postDataJSON()
-    expect({ ...payload, ids: payload.ids.sort() }).toEqual({
-        ids: [fx.source.id, fx.notebook.id, fx.reference.id].sort(), source: '', destination: fx.destination.id,
-    })
-    await expect(dialog).toBeHidden()
-    await expect(page.getByRole('status').filter({ hasText: 'Moved 3 items to 2026.' })).toBeVisible()
-    await expect(select).toBeFocused()
-    expect(await fx.parents()).toMatchObject({
-        [fx.source.id]: fx.destination.id,
-        [fx.notebook.id]: fx.destination.id,
-        [fx.reference.id]: fx.destination.id,
-        [fx.child.id]: fx.source.id,
-        [fx.nestedNotebook.id]: fx.child.id,
-        [fx.untouched.id]: '',
-    })
-    await page.reload()
-    await named(page, fx.archive.name).click()
-    await named(page, fx.destination.name).click()
-    await expect(named(page, fx.source.name)).toBeVisible()
-    await expect(page.getByRole('link', { name: fx.notebook.name, exact: true })).toBeVisible()
+    const rows = batch.request().postDataJSON()
+    expect(JSON.stringify(rows)).not.toMatch(/Fieldwork|Site plan|Field notebook|Archive/)
+    expect(rows).toHaveLength(3) // Two notebook histories and their shared directory.
+    expect(new Set(rows.map(([scope]: string[]) => scope)).size).toBe(3)
+    const feedback = page.getByRole('status').filter({ hasText: 'Moved 3 items to 2026.' })
+    await expect(feedback).toBeVisible()
+    await expect(trigger).toBeFocused()
+    expect(writes).toEqual(['/api/encrypted/commit'])
+
+    const grid = await geometry(page)
+    await button(page, 'Archive').hover()
+    await button(page, 'Select Archive').click()
+    expect(await geometry(page)).toEqual(grid)
+    await button(page, 'Done').click()
+    expect(await geometry(page)).toEqual(grid)
+    await button(page, 'Archive').click()
+    await expect(feedback).toHaveCount(0)
+
+    // Read back from an independent browser that has no local revisions.
+    const other = await peer(browser, code)
+    await expect(button(other, 'Daily notes')).toBeVisible()
+    for (const name of moved) await expect(button(other, name)).toHaveCount(0)
+    await button(other, 'Archive').click()
+    await button(other, '2026').click()
+    for (const name of moved) await expect(button(other, name)).toBeVisible()
+    await button(other, 'Fieldwork').click()
+    await button(other, 'Survey sheets').click()
+    await expect(button(other, 'Measurements')).toBeVisible()
+    await other.close()
 })
 
-test('reports when an item moves elsewhere after the relay commits the batch', async ({ request, context, page, baseURL }) => {
-    const fx = await fixture(request, context, baseURL!)
-    const { move } = await begin(page, fx.notebook.name)
-    await named(page, fx.reference.name).click()
-    await page.route('**/api/library/move', async route => {
-        const response = await route.fetch()
-        expect(response.ok()).toBe(true)
-        const elsewhere = await request.post('/api/library/move', {
-            headers: fx.headers, data: { ids: [fx.reference.id], source: fx.archive.id, destination: fx.source.id },
+async function pair(page: Page) {
+    const code = await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    await createItem(page, 'Alpha')
+    await createItem(page, 'Beta')
+    await begin(page, 'Alpha')
+    await button(page, 'Beta').click()
+    await choose(page, 2, 'Archive')
+    return code
+}
+
+test('failed encrypted batch cannot fall back to separate writes', async ({ page, browser }) => {
+    const code = await pair(page)
+    const writes = trackWrites(page)
+    await page.route(commit, route => route.fulfill({ status: 404 }))
+    await button(page, 'Move here').click()
+    await expect(page.getByRole('dialog').getByRole('alert')).toContainText('confirm the move')
+    expect(writes).toEqual(['/api/encrypted/commit'])
+    const other = await peer(browser, code)
+    for (const name of ['Alpha', 'Beta']) await expect(button(other, name)).toBeVisible()
+    await button(other, 'Archive').click()
+    await expect(other.locator('.wf-library-card')).toHaveCount(0)
+    await other.close()
+})
+
+for (const after of [false, true]) {
+    test(after ? 'reports an item moved again before the receipt arrives' : 'rejects the whole batch on a stale source',
+        async ({ page, browser }) => {
+            const code = await pair(page)
+            let intercept!: (route: Route) => void
+            const pending = new Promise<Route>(resolve => intercept = resolve)
+            await page.route(commit, intercept, { times: 1 })
+            await button(page, 'Move here').click()
+            const route = await pending
+            const response = after ? await route.fetch() : undefined
+            await expect(button(page, 'Cancel')).toBeDisabled()
+            await page.keyboard.press('Escape')
+            await expect(page.getByRole('dialog')).toBeVisible()
+
+            const other = await peer(browser, code)
+            if (after) await button(other, 'Archive').click()
+            await button(other, 'Actions for Beta').click()
+            await menu(other, 'Move').click()
+            await other.getByRole('dialog').getByRole('button', { name: after ? 'Library' : 'Archive' }).click()
+            await button(other, 'Move here').click()
+            await expect(other.getByRole('dialog')).toBeHidden()
+            await expect(button(other, 'Beta')).toHaveCount(0)
+            if (response) {
+                expect(response.ok()).toBe(true)
+                await route.fulfill({ response })
+                await expect(page.getByRole('alert')).toContainText('Only 1 of 2 items are in Archive.')
+            } else {
+                await route.continue()
+                await expect(page.getByRole('dialog').getByRole('alert')).toContainText('selection changed')
+            }
+            await other.reload()
+            if (after) await button(other, 'Back to Library').click()
+            await expect(button(other, after ? 'Beta' : 'Alpha')).toBeVisible()
+            await button(other, 'Archive').click()
+            await expect(button(other, after ? 'Alpha' : 'Beta')).toBeVisible()
+            await other.close()
         })
-        expect(elsewhere.ok()).toBe(true)
-        await route.fulfill({ response })
-    })
-    await move.click()
-    const dialog = page.getByRole('dialog', { name: 'Move 2 items' })
-    await dialog.getByRole('button', { name: fx.archive.name }).click()
-    await dialog.getByRole('button', { name: 'Move here' }).click()
-    await expect(page.getByRole('alert').filter({ hasText: 'Only 1 of 2 items are in Archive.' })).toBeVisible()
-    expect(Object.values(await fx.parents()).filter(parent => parent === fx.archive.id)).toHaveLength(2)
-})
+}
 
-test('rejects the whole batch when a selected item has left the source', async ({
-    request, context, page, baseURL,
-}) => {
-    const fx = await fixture(request, context, baseURL!)
-    const { move } = await begin(page, fx.notebook.name)
-    await named(page, fx.reference.name).click()
-    await move.click()
-    const dialog = page.getByRole('dialog', { name: 'Move 2 items' })
-    await dialog.getByRole('button', { name: fx.archive.name }).click()
-    expect((await request.put('/api/documents', {
-        headers: fx.headers,
-        data: { documents: [{ ...fx.reference, parent: fx.source.id, lastModified: Date.now() }] },
-    })).ok()).toBe(true)
-    await dialog.getByRole('button', { name: 'Move here' }).click()
-    await expect(dialog.getByRole('alert')).toHaveText(/no longer in this folder/)
-    expect(await fx.parents()).toMatchObject({ [fx.reference.id]: fx.source.id, [fx.notebook.id]: '' })
-})
-
-
-test('adds selection through existing menus without replacing or moving normal controls', async ({
-    request, context, page, baseURL,
-}) => {
-    const fx = await fixture(request, context, baseURL!)
-    await page.goto('/library')
-    const normalTools = page.getByRole('group', { name: 'Library tools' })
-    const selectionTools = page.getByRole('group', { name: 'Selection tools' })
-    const card = page.getByRole('link', { name: fx.notebook.name, exact: true })
-    const cardActions = page.getByRole('button', { name: `Actions for ${fx.notebook.name}` })
-    await expect(card).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Select', exact: true })).toHaveCount(0)
-    const toolsBefore = await normalTools.boundingBox()
-    const cardBefore = await card.boundingBox()
-    if (process.env.WEFT_BULK_SCREENSHOT) {
-        await page.screenshot({ path: `${process.env.WEFT_BULK_SCREENSHOT}/normal.png`, animations: 'disabled' })
-    }
-    await cardActions.press('Enter')
-    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
-    await expect(selectionTools.getByRole('status')).toHaveText('1 selected')
-    await expect(named(page, fx.notebook.name)).toHaveAttribute('aria-pressed', 'true')
-    expect(await normalTools.boundingBox()).toEqual(toolsBefore)
-    await selectionTools.getByRole('button', { name: 'Done' }).click()
-    await expect(cardActions).toBeFocused()
-    await expect(selectionTools).toHaveCount(0)
-    expect(await normalTools.boundingBox()).toEqual(toolsBefore)
-    expect(await card.boundingBox()).toEqual(cardBefore)
-})
-
-
-test('clearing selection keeps folder icons, rows, captions and scroll position stable', async ({
-    request, context, page, baseURL,
-}) => {
+test('clearing selection keeps checks, rows, captions and scroll position stable', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 480 })
-    const fx = await fixture(request, context, baseURL!, 'Weft paired sync check')
-    await page.goto('/library')
-    const folder = named(page, fx.archive.name)
-    const entry = named(page, `Select ${fx.archive.name}`)
-    const tools = page.getByRole('group', { name: 'Selection tools' })
-    const cards = page.locator('.wf-library-card')
-    await expect(cards).toHaveCount(3)
+    await createLibrary(page)
+    const wrapped = 'Weft paired sync check'
+    for (const name of ['Fieldwork', wrapped]) await createItem(page, name, 'folder')
+    for (const name of ['Daily notes', 'Field notebook', 'Measurements']) await createItem(page, name)
     await page.evaluate(() => document.fonts.ready)
-    const normal = await libraryGeometry(page)
-    await folder.hover()
+    const normal = await geometry(page)
+    for (const name of ['Fieldwork', wrapped]) {
+        const folder = button(page, name)
+        const entry = button(page, 'Select ' + name)
+        await folder.hover()
+        await expect(entry).toHaveCSS('opacity', '1')
+        const label = (await folder.locator('.wf-library-folder-name').boundingBox())!
+        const box = (await entry.boundingBox())!
+        expect(label.x + label.width <= box.x || box.x + box.width <= label.x).toBe(true)
+    }
+    const folder = button(page, wrapped)
+    const entry = button(page, 'Select ' + wrapped)
     const icon = await entry.locator('.bulk-check').boundingBox()
+    const folderIcon = folder.locator('svg').first()
+    const start = await folderIcon.boundingBox()
+    expect(icon!.x).toBeGreaterThan(start!.x + start!.width)
     await entry.click()
-    await expect(tools).toBeVisible()
+    await expect(folder).toHaveAttribute('aria-pressed', 'true')
     expect(await folder.locator('.bulk-check').boundingBox()).toEqual(icon)
-    expect(await libraryGeometry(page)).toEqual(normal)
+    expect(await folderIcon.boundingBox()).toEqual(start)
+    expect(await geometry(page)).toEqual(normal)
     await page.mouse.move(0, 0)
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
-    const scrolled = await page.evaluate(() => scrollY)
+    const scrolled = await page.evaluate(() => { window.scrollTo(0, document.body.scrollHeight); return scrollY })
     expect(scrolled).toBeGreaterThan(0)
-    await tools.getByRole('button', { name: 'Done' }).click()
-    await expect(tools).toHaveCount(0)
+    await button(page, 'Done').click()
     await expect(folder).toBeFocused()
     await expect(entry).toHaveCSS('opacity', '0')
     await expect(page.locator('[data-bulk-selected="true"]')).toHaveCount(0)
     expect(await page.evaluate(() => scrollY)).toBe(scrolled)
-    expect(await libraryGeometry(page)).toEqual(normal)
+    expect(await geometry(page)).toEqual(normal)
 
-    await cards.last().getByRole('button', { name: /^Actions for / }).click()
-    await page.getByRole('menuitem', { name: 'Select items', exact: true }).click()
-    await expect(tools).toBeVisible()
+    const last = page.locator('.wf-library-card').last()
+    await last.getByRole('button', { name: /^Actions for / }).click()
+    await menu(page, 'Select items').click()
+    await expect(tools(page)).toBeVisible()
     expect(await page.evaluate(() => scrollY)).toBe(scrolled)
-    await cards.last().getByRole('button', { pressed: true }).click()
-    await expect(tools).toHaveCount(0)
-
+    await last.getByRole('button', { pressed: true }).click()
+    await expect(tools(page)).toHaveCount(0)
     await folder.hover()
     await entry.click()
     await folder.click()
-    await expect(tools).toHaveCount(0)
-    await expect(page).toHaveURL(/\/library$/)
-    const link = page.getByRole('link', { name: fx.notebook.name, exact: true })
-    await expect(link).toHaveAttribute('href', `/app/${fx.notebook.id}/${fx.notebook.pages[0].id}`)
-    expect(await libraryGeometry(page)).toEqual(normal)
+    await expect(tools(page)).toHaveCount(0)
+    expect(await geometry(page)).toEqual(normal)
 })
 
-test('folder selection controls fit beside both short and wrapped names', async ({ request, context, page, baseURL }) => {
-    await page.setViewportSize({ width: 390, height: 844 })
-    const fx = await fixture(request, context, baseURL!, 'Weft paired sync check')
-    await page.goto('/library')
-    for (const folder of [fx.source, fx.archive]) {
-        const tile = named(page, folder.name)
-        await tile.hover()
-        const select = named(page, `Select ${folder.name}`)
-        await expect(select).toHaveCSS('opacity', '1')
-        const [tileBox, nameBox, checkBox] = await Promise.all([
-            tile.boundingBox(), tile.locator('.wf-library-folder-name').boundingBox(), select.boundingBox(),
-        ])
-        expect(checkBox!.y).toBeCloseTo(tileBox!.y, 1)
-        expect(checkBox!.height).toBeCloseTo(tileBox!.height, 1)
-        expect(nameBox!.x + nameBox!.width).toBeLessThanOrEqual(checkBox!.x)
-    }
-    await named(page, `Select ${fx.archive.name}`).click()
-    await expect(named(page, fx.archive.name)).toHaveAttribute('aria-pressed', 'true')
+test('losing the last selected card on refresh keeps keyboard focus in the visible grid', async ({ page, browser }) => {
+    await page.setViewportSize({ width: 768, height: 540 })
+    const code = await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    for (let i = 0; i < 12; i++) await createItem(page, 'Extra ' + i)
+    await createItem(page, 'Field notebook')
+    const other = await peer(browser, code)
+    await begin(page, 'Field notebook')
+    await expect(button(page, 'Done')).toBeFocused()
+    // Leave only the first row’s captions in the viewport.
+    const scrolled = await page.locator('.wf-library-card-link').first().evaluate(link => {
+        window.scrollBy(0, link.getBoundingClientRect().bottom + 16)
+        return scrollY
+    })
+    expect(scrolled).toBeGreaterThan(0)
+    await button(other, 'Field notebook').dragTo(button(other, 'Archive'))
+    await expect(button(other, 'Field notebook')).toHaveCount(0)
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect(tools(page)).toHaveCount(0)
+    await expect(page.locator('.wf-library-card-link:focus')).toBeInViewport()
+    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
+    await page.keyboard.press('Tab')
+    expect(await page.evaluate(() => scrollY)).toBe(scrolled)
+    await other.close()
 })
 
 test.describe('folder selection on touch', () => {
     test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } })
 
-    test('touch and hold selects a folder without navigating or deselecting on release', async ({
-        request, context, page, baseURL,
-    }) => {
-        const fx = await fixture(request, context, baseURL!)
-        await page.goto('/library')
-        const folder = named(page, fx.source.name)
-        await expect(folder).toBeVisible()
-        const actual = await folder.boundingBox()
-        if (!actual) throw Error('Folder is not displayed')
+    test('touch and hold selects a folder, releasing keeps it selected and a later tap opens it', async ({ page, context }) => {
+        await createLibrary(page)
+        await createItem(page, 'Fieldwork', 'folder')
+        const folder = button(page, 'Fieldwork')
+        const { x, y, width, height } = (await folder.boundingBox())!
         const cdp = await context.newCDPSession(page)
-        await cdp.send('Input.dispatchTouchEvent', {
-            type: 'touchStart', touchPoints: [{ x: actual.x + 24, y: actual.y + actual.height / 2 }],
-        })
-        const tools = page.getByRole('group', { name: 'Selection tools' })
-        await expect(tools.getByRole('status')).toHaveText('1 selected')
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] })
+        await expect(tools(page).getByRole('status')).toHaveText('1 selected')
         await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-        await expect(tools.getByRole('status')).toHaveText('1 selected')
-        await expect(page).toHaveURL(/\/library$/)
-        await tools.getByRole('button', { name: 'Done' }).tap()
+        await expect(folder).toHaveAttribute('aria-pressed', 'true')
+        await button(page, 'Done').tap()
         await folder.tap()
-        await expect(page).toHaveURL(new RegExp(`[?]folder=${fx.source.id}$`))
+        await expect(button(page, 'Back to Library')).toBeVisible()
     })
 })
 
-
-test('older relay does not fall back to the full document-list PUT', async ({ request, context, page, baseURL }) => {
-    const fx = await fixture(request, context, baseURL!)
-    const { move } = await begin(page, fx.notebook.name)
-    let legacyWrites = 0
-    await page.route('**/api/documents', route => {
-        if (route.request().method() === 'PUT') legacyWrites++
-        return route.continue()
+test('Select all skips notebooks that are still on the tablet', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Archive', 'folder')
+    await createItem(page, 'Field notebook')
+    await createItem(page, 'Daily notes')
+    // Keep the real encrypted relay. Only the tablet availability changes.
+    await page.route('**/api/encrypted/**', async route => {
+        const req = route.request()
+        if (new URL(req.url()).searchParams.has('window')) {
+            const { scopes } = req.postDataJSON()
+            return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
+                status: scopes.length ? [[scopes[0], 'tablet']] : [] }, headers: { 'x-weft-window': '1' } })
+        }
+        const response = await route.fetch()
+        await route.fulfill({ response, headers: { ...response.headers(), 'x-weft-window': '1' } })
     })
-    await page.route('**/api/library/move', route => route.fulfill({ status: 404, body: 'not found' }))
-    await move.click()
-    const dialog = page.getByRole('dialog', { name: 'Move 1 item' })
-    await dialog.getByRole('button', { name: fx.archive.name }).click()
-    await dialog.getByRole('button', { name: 'Move here' }).click()
-    await expect(dialog.getByRole('alert')).toHaveText(/Update it to use this action/)
-    expect(legacyWrites).toBe(0)
-    expect(await fx.parents()).toMatchObject({ [fx.notebook.id]: '' })
+    await page.reload()
+    const held = page.locator('.wf-library-card').filter({ hasText: 'Not syncing' })
+    await expect(held).toHaveCount(1)
+    await button(page, 'Archive').hover()
+    await button(page, 'Select Archive').click()
+    await button(page, 'Select all').click()
+    await expect(tools(page).getByRole('status')).toHaveText('2 selected')
+    await expect(held.locator('.wf-library-card-link')).toBeDisabled()
+    await page.goto('/settings')
+    await button(page, 'Advanced recovery').click()
+    await button(page, 'Save recovery key').click()
+    const partial = button(page, 'Save key for hosted files')
+    await expect(partial).toBeVisible()
+    const download = page.waitForEvent('download')
+    await partial.click()
+    expect((await download).suggestedFilename()).toBe('hosted-library.weft-key')
+})
+
+test('a pending local edit names the paused notebook before a verified key export', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Local journal')
+    await openNotebook(page, 'Local journal')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await context.setOffline(true)
+    await addText(page, 'Not sent yet')
+    await button(page, 'Close').click()
+    await expect(button(page, 'Local journal')).toBeVisible()
+    const other = await peer(browser, code)
+    await other.goto('/settings')
+    await button(other, 'Storage & sync').click()
+    const sync = other.getByRole('checkbox', { name: 'Sync Local journal' })
+    await sync.click()
+    await expect(sync).not.toBeChecked()
+    await other.close()
+
+    const writes = trackWrites(page)
+    await context.setOffline(false)
+    await expect(page.getByText('Edits to “Local journal”', { exact: false })).toBeVisible()
+    await page.goto('/settings')
+    await button(page, 'Advanced recovery').click()
+    await button(page, 'Save recovery key').click()
+    await expect(page.getByRole('alert')).toContainText('Resume sync for “Local journal”')
+    expect(writes).toEqual([])
+})
+
+test('Settings keeps a paused notebook in the same folder when sync resumes', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Work', 'folder')
+    await button(page, 'Work').click()
+    await createItem(page, 'Journal')
+    await page.goto('/settings')
+    await button(page, 'Storage & sync').click()
+    const sync = page.getByRole('dialog', { name: 'Storage & sync' })
+    await expect(sync.getByText(/used$/)).toBeVisible()
+    await sync.getByRole('button', { name: 'Work' }).click()
+    const choice = sync.getByRole('checkbox', { name: 'Sync Journal' })
+    await choice.click()
+    await expect(choice).not.toBeChecked()
+    await page.reload()
+    await button(page, 'Storage & sync').click()
+    await sync.getByRole('button', { name: 'Work' }).click()
+    await expect(choice).not.toBeChecked()
+    await choice.click()
+    await expect(choice).toBeChecked()
+    await page.goto('/library')
+    await button(page, 'Work').click()
+    await expect(button(page, 'Journal')).toBeVisible()
 })

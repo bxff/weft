@@ -1,27 +1,26 @@
-import { applyPaperProView, type PaperProView } from './page-camera'
 /**
- * Binds a tldraw Editor to an OfflineSession. View->engine: store changes
- * project to ink and apply as LocalOps. Engine->view: ViewPatches mutate the
- * editor. Programmatic editor writes go through mergeRemoteChanges (see remote).
+ * Binds a tldraw Editor to an OfflineSession. Store changes project to
+ * ink and apply as LocalOps. Journal refreshes use mergeRemoteChanges.
  */
 
 import { readViewerInkArgb, paperProMaskColor, supportsPaperProInk, type NativeStroke } from '@weft/rm-ink/paper-pro'
 
-import { getAuthToken, guardedBearer, guardedPageScope, hostedAccountRequest, libraryViewScope, watchGuardedPageScope, type GuardedPageScope } from '../auth'
-import { libraryCacheScope, readCachedDocumentList } from '../library-cache'
-import { apiBase, connection, isManagedHosted } from '../settings'
 import {
     AssetRecordType,
     createShapeId,
     DefaultFontFamilies,
+    defaultHandleExternalTldrawContent,
     getDisplayValues,
     isShapeId,
+    isEqual,
     Mat,
     T,
     getIndexBelow,
     getIndicesBetween,
     isPageId,
     type IndexKey,
+    type TLContent,
+    type TLInstance,
     type TLAssetId,
     type TLImageShape,
     type TLShapePartial,
@@ -35,21 +34,22 @@ import {
 } from 'tldraw'
 import {
     OfflineSession,
+    hasLayer,
     itemRefKey,
     layerIdToRef,
     shapeOpacity,
-    type DocumentInfo,
+    type InkTransform,
+    type ItemRef,
     type LayerRef,
-    type HeldImage,
-    type SyncStatus,
     type LocalOp,
     type OpVersion,
     type OverlayShape,
-    type Transport,
-    type ViewPatch,
 } from '@weft/sync-engine'
 import {
     drawShapeToInk,
+    decodeRmPointData,
+    readRmPointData,
+    penToBrush,
     lineToDrawShape,
     textToGlyphParts,
     wrappedLineCount,
@@ -67,7 +67,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { nativeTextPlanBasis, RefResolver, type ImageMoveOp } from '@weft/sync-engine'
+import { TextHistory, pageText, requireTextLayout, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -79,8 +79,8 @@ import {
     Pen,
     PenColor,
     type Line,
+    type Image,
     type Text,
-    writeBlocks,
 } from '@weft/rm-format'
 import {
     nodeKindForParagraph,
@@ -92,7 +92,7 @@ import {
     type RichLine,
 } from './device-text-richtext'
 import { arrowRecordProps, restoreArrowLinks, unpackArrowProps } from './arrow-persistence'
-import { textFromNode, eraseRichTextGlyphs, canonicalRichText } from './richtext-plain'
+import { textFromNode, canonicalRichText } from './richtext-plain'
 import {
     nativeTextFontSpecs,
     canvasMeasure,
@@ -101,34 +101,16 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
-import { LabelDrafts, type LabelDraftState } from './label-drafts'
-import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
+import { imageTexture, imageVertices } from './image-texture'
+import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
+import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
-import { adoptOrphanAuthor, cachedDocuments, ensureUniqueAuthorUuid, isCurrentTransport, transport, uuidv4 } from '../transport'
-import { fetchDataUrl, seedAssetBytes } from '../authedAsset'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
-import { decodeRmPointData } from '@weft/rm-ink'
-import { guardedReplicaStorage, idb as storage } from '../idb'
-import {
-    clearReplicaInUse,
-    primaryLockName,
-    replicaLockKey,
-    scheduleScopedReplicaSweep,
-    useReplica,
-    markReplicaInUse,
-    noteReplicaClosed,
-    noteReplicaOpened,
-} from '../replicaSweep'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
-
-function sameBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
-    if (!a || !b) return !a && !b
-    return a.length === b.length && a.every((byte, i) => byte === b[i])
-}
 
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
@@ -139,42 +121,93 @@ function shapeAnchor(shape: TLShape): AnchorOffset {
 }
 
 const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
-// tldraw 5.6.1 implements this history check but omits it from its public types.
-function isReplayingHistory(editor: Editor): boolean {
-    return (editor as Editor & { isReplayingHistory(): boolean }).isReplayingHistory()
+// One gesture can update content, opacity and paint order together. Retain
+// the first stroke's metadata until completion and the original edit clocks
+// across projection retries. Native moves use their original geometry instead.
+type OverlayEdit = {
+    kind: 'overlay'
+    version: OpVersion
+    layer: LayerRef | null
+    projection: 'metadata' | 'drawing' | 'content' | 'deferred'
+    index?: IndexKey
+    opacity?: { opacity: number; opacityVersion: OpVersion }
+    repaint?: boolean
 }
+type InkGesture = { kind: 'ink'; before: TLDrawShape | null; layer: LayerRef | null }
+type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | InkGesture
+type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Gesture | undefined }
 
 const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
 const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note'])
 
-/** Overlay kind -> tldraw shape type (only 'draw-native' differs). */
-function overlayShapeType(kind: OverlayShape['kind']): TLShape['type'] {
-    return kind === 'draw-native' ? 'draw' : kind
+function penStyle({ rmTool, rmPenColor, rmThicknessScale, rmBrush }: TLShape['meta']) {
+    if (typeof rmTool === 'number' && Object.hasOwn(Pen, rmTool) && penToBrush(rmTool) === rmBrush &&
+        typeof rmPenColor === 'number' && Object.hasOwn(PenColor, rmPenColor) &&
+        typeof rmThicknessScale === 'number' && Number.isFinite(rmThicknessScale)) {
+        return { tool: rmTool, color: rmPenColor, thicknessScale: rmThicknessScale }
+    }
 }
 
-export type DeviceTextConflict = { text: string; richText: TLRichText; saved: boolean }
+// Cut must never delete a selection that this editor cannot paste.
+export function canPaste({ assets, shapes }: TLContent) {
+    return !assets.length && shapes.every(shape => {
+        if (shape.meta.detached) return false
+        if (!shape.meta.rmBrush) return shape.type === 'group' || SYNCABLE.has(shape.type)
+        return shape.type === 'draw' && penStyle(shape.meta) && typeof shape.meta.rmPointData === 'string' &&
+            readRmPointData(shape.meta.rmPointData)
+    })
+}
+
+function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
+    if (kind !== 'draw-native') return kind
+    // Earlier highlights shared the draw tag but have no pen-only style fields.
+    if (props && typeof props === 'object' && 'segments' in props &&
+        !('dash' in props || 'fill' in props || 'isClosed' in props)) return 'highlight'
+    return 'draw'
+}
+
+export type DeviceTextConflict = { text: string; richText: TLRichText; problem?: string; editable?: boolean }
+type TextProjection = { state: symbol; richText: TLRichText }
+type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null } | { from: TLRichText })
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
 
-export type NotebookReplica = {
-    readonly account: GuardedPageScope
-    readonly guardedSaves: boolean
-    readonly signal: AbortSignal
+function plainParagraph(line: RichLine) {
+    return line.kind === 'paragraph' && (line.deviceStyle === null || line.deviceStyle === 0 || line.deviceStyle === 1) &&
+        line.indentLevel === undefined && line.segments.every(segment => !segment.bold && !segment.italic)
+}
+
+export interface NotebookPage {
+    tools?: {
+        saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
+    } | undefined
+    camera?: import('./page-camera').PageCamera | undefined
+    templates?: {
+        current: string
+        load(): Promise<Uint8Array | undefined>
+        pick(name: string): void
+        changed?: (name: string) => void
+        refresh?: () => void
+    } | undefined
+    preview?: boolean | 'fit'
+    paper?: import('../pdf-render').PaperImage | undefined
+    journal: import('@weft/sync-engine').PageJournal & {
+        source?: import('../../../../../device/revisions/client').PageSource | undefined
+    }
+    current(): boolean
+    asset(name: string): Promise<Uint8Array | undefined>
+    status(message: 'saving' | 'saved' | { error: string }): void
+    ready?(): void
+    committed?(revision: string): void
+    pendingText?(text: string, final?: boolean): Promise<void>
+    hiddenShapes?(shapes: OverlayShape[]): void
+    editingText?(active: boolean): void
 }
 
 export interface ControllerOptions {
-    transport: Transport
-    replica?: NotebookReplica & { revoke: () => void }
-    requireFreshBootstrap?: boolean
-    docId: string
-    pageId: string
+    notebook: NotebookPage
     clientId: string
-    authorUuid: string
-    fontUrl?: string
-    onLabelDrafts?: (state: LabelDraftState) => void
-    onStatus?: (status: SyncStatus |
-        { state: 'saving-locally'; ops: number } |
-        { state: 'local-save-failed' | 'text-save-failed'; detail: string }) => void
-    onPageAvailable?: () => void
+    fonts: ProjectionFontLoader
+    onHiddenText?: (hidden: boolean) => void
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
@@ -182,37 +215,15 @@ export const PAPER_PRO_SCREEN_WIDTH = 1620
 const PAPER_PRO_SCREEN_HEIGHT = 2160
 const LEGACY_NOTEBOOK_WIDTH = 1404
 const LEGACY_NOTEBOOK_HEIGHT = 1872
-const PAPER_PRO_TEMPLATE_SIZE = [PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT] as const
-const LEGACY_TEMPLATE_SIZE = [LEGACY_NOTEBOOK_WIDTH, LEGACY_NOTEBOOK_HEIGHT] as const
-
 export interface PageGeometry {
     /** Writable page rect in tldraw page-space px. */
     x: number
     y: number
     w: number
     h: number
-    /** Portrait dimensions exposed to native template expressions, in ink units. */
-    templateSize: readonly [width: number, height: number]
     /** Paper Pro centered-x convention. */
     centered: boolean
-}
-
-export interface PageMeta {
-    docType: 'notebook' | 'pdf' | 'epub' | 'folder'
-    template: string | null
-    fileIndex: number | null
-    pages: { id: string }[]
-    /** PDF page rect in ink space (EVIDENCE E13). */
-    zoom: {
-        centerX: number
-        pageWidth: number
-        pageHeight: number
-    } | null
-}
-
-/** An inserted note belongs to the document but has no source PDF page. */
-export function pdfSourcePageIndex({ docType, fileIndex }: PageMeta): number | null {
-    return docType === 'pdf' || docType === 'epub' ? fileIndex : null
+    templateSize?: [number, number]
 }
 
 /** EVIDENCE E17: ink units per PDF point (exact on Quran customZoom axes). */
@@ -229,124 +240,18 @@ function sameNativeLine(a: Line, b: Line): boolean {
         })
 }
 
-const PUBLICATION_COALESCE_MS = 180
+const EDIT_DEBOUNCE_MS = 180
 const RETRY_TEXT_PROJECTION = Symbol('retry-text-projection')
 
-const closingReplicas = new Map<string, Promise<void>>()
-
 export class StudioController {
-    private heldImageState: { jobs: HeldImage[]; legacy: boolean } = { jobs: [], legacy: false }
-    private heldImageListeners = new Set<(jobs: HeldImage[], legacy: boolean) => void>()
-    private imageOwner: string | null = null
-    private imageRelay = ''
-    private imageOwnerBinding?: Promise<void>
-
-    get interruptedImageRecovery(): 'enabled' | 'secure-connection-required' | 'disabled' {
-        if (isManagedHosted() && import.meta.env.PUBLIC_HOSTED_IMAGE_RECOVERY !== '1') return 'disabled'
-        return globalThis.crypto?.subtle && globalThis.navigator?.locks ? 'enabled' : 'secure-connection-required'
-    }
-
-    private imageTransportCurrent(): boolean {
-        return !this.disposed && this.imageRelay === apiBase() &&
-            (this.opts.replica ? this.replicaScopeCurrent() : isCurrentTransport(this.opts.transport))
-    }
-
-    private currentImageScope(): string | null {
-        return this.imageTransportCurrent() && this.imageOwner === libraryCacheScope()
-            ? this.imageOwner : null
-    }
-
-    private canReadImagePage(documents: DocumentInfo[]): boolean {
-        return documents.some(doc => doc.id === this.opts.docId && doc.parent !== 'trash' &&
-            doc.pages?.some(page => page.id === this.opts.pageId))
-    }
-
-    private async bindImageOwner(): Promise<void> {
-        const scope = libraryCacheScope()
-        const active = () => this.imageTransportCurrent()
-        if (!scope || this.imageOwner !== null || !active()) return
-        this.imageOwnerBinding ??= (async () => {
-            // A cold Clerk session can finish loading after the offline editor
-            // opens. Use its exact bearer to verify ownership before pinning it.
-            const account = await hostedAccountRequest()
-            if (!account || !active() || !account.stillCurrent() || scope !== libraryCacheScope(account.token)) return
-            const response = await fetch(`${account.relay}/api/documents`, {
-                cache: 'no-store',
-                headers: { authorization: `Bearer ${account.token}` },
-                signal: AbortSignal.any([this.replicaUse.signal, AbortSignal.timeout(20_000)]),
-            })
-            if (!response.ok) return
-            const { documents } = await response.json() as { documents: DocumentInfo[] }
-            if (!active() || this.imageOwner !== null || !account.stillCurrent() ||
-                scope !== libraryCacheScope() || (this.photoOwner !== null && this.photoOwner !== scope) ||
-                !this.canReadImagePage(documents)) return
-            this.imageOwner = this.photoOwner = scope
-            const session = this.session ?? await this.sessionOpening
-            if (!session || !active() || scope !== this.currentImageScope()) return
-            // A pull that started before binding could report synced without
-            // recording authority for this account's photo journal.
-            if (this.interruptedImageRecovery === 'enabled' && !session.imagePlacementAuthority) {
-                await session.reconcile()
-            } else {
-                void session.reconcile()
-            }
-        })().catch(() => {}).finally(() => { this.imageOwnerBinding = undefined })
-        await this.imageOwnerBinding
-    }
-
-    watchHeldImages(fn: (jobs: HeldImage[], legacy: boolean) => void): () => void {
-        this.heldImageListeners.add(fn)
-        fn(this.heldImageState.jobs, this.heldImageState.legacy)
-        return () => { this.heldImageListeners.delete(fn) }
-    }
-
-    private async verifyHeldImageAccess(): Promise<() => boolean> {
-        const current = () => this.currentImageScope() !== null
-        if (!current()) throw new Error('Connect with the original account and relay.')
-        // Never use the offline/cached manifest to authorize download or discard.
-        const docs = await this.opts.transport.listDocuments()
-        if (!current() || !this.canReadImagePage(docs)) throw new Error('The relay could not verify access to this page.')
-        return current
-    }
-
-    async downloadHeldImage(id: string) {
-        const current = await this.verifyHeldImageAccess()
-        const { photo, name, sha256 } = await this.session.heldImageOriginal(id)
-        if (!crypto.subtle) throw new Error('A secure browser connection is needed to verify this download.')
-        const bytes = Uint8Array.from(photo)
-        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
-            n => n.toString(16).padStart(2, '0')).join('')
-        if (!current() || sha256 !== digest) throw new Error('The original photo bytes could not be verified.')
-        return { name, blob: new Blob([bytes], { type: name.endsWith('.png') ? 'image/png' : 'image/jpeg' }) }
-    }
-
-    async discardHeldImage(id: string) {
-        const current = await this.verifyHeldImageAccess()
-        if (current()) await this.session.removeHeldImage(id)
-    }
     private session!: OfflineSession
-    private sessionOpening?: Promise<OfflineSession>
-    private replicaMarkedInUse = false
-    private replicaSweepScope?: { storage: typeof storage; owner: string; current: () => boolean }
-    /** PDF page size in points, reported by pdf.js once the file loads. */
-    pdfPtSize: { w: number; h: number } | null = null
     private editor!: Editor
     private readonly fonts: ProjectionFontLoader
-    pageMeta: PageMeta = {
-        docType: 'notebook',
-        template: null,
-        fileIndex: null,
-        pages: [],
-        zoom: null,
-    }
     /** tablet ink: itemRefKey -> tldraw shape id */
     private inkShapes = new Map<string, TLShapeId>()
     private completedDrawUnsub: (() => void) | undefined
     private drawStagePending = false
     private drawSaveFailed = false
-    private readonly loadingProjectionFonts = new Set<ProjectionFontKey>()
-    private labelDrafts?: LabelDrafts
-    private lastSessionStatus: SyncStatus = { state: 'synced' }
     private debounce: ReturnType<typeof setTimeout> | null = null
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
      *  never fires on a disposed controller. */
@@ -355,19 +260,12 @@ export class StudioController {
     private activeLayer: LayerRef | null = null
     /** UI subscription for layer list changes */
     onLayersChanged: (() => void) | null = null
-    /** UI subscription for late-arriving page metadata (background doclist). */
+    /** Refresh the page size after journal and text updates. */
     onMetaChanged: (() => void) | null = null
-    private pendingShapeIds = new Set<string>()
-    private deferredTextProjection = new Set<string>()
-    private readonly deferredOpacityRepaints = new Set<string>()
-    private readonly pendingOpacityWrites = new Map<string, { opacity: number; opacityVersion: OpVersion }>()
-    private pendingBrowserOrder = new Map<string, IndexKey>()
-    private orderOnlyShapeIds = new Set<string>()
+    private pending = new Map<TLShapeId, ShapeEdit>()
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
-    private pendingImageMoves = new Set<TLShapeId>()
-    private pendingDeletes = new Map<string, OpVersion>()
-    private pendingShapeVersions = new Map<string, { stamp: OpVersion; revision?: string }>()
+    private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -376,319 +274,67 @@ export class StudioController {
     /** Anchor offset (ink units) each rendered ink shape was placed with —
      *  renderInkItems shifts the shape by the DELTA when the text reflows. */
     private inkShapeOff = new Map<string, { dx: number; dy: number }>()
-    /** Tablet-ink strokes the user moved/resized in the editor; flush bakes
-     *  the transform into the doc (tombstone + re-add with moveId). */
-    private pendingInkTransforms = new Map<string, TLDrawShape | null>()
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
     private saveFailure: symbol | null = null
     private pendingCommands = new Set<Promise<void>>()
-    private renderAfterRetry = new Set<() => void>()
     private deviceTextWork: Promise<void> | null = null
-    private renderedDeviceText: {
-        richText: ReturnType<typeof paragraphsToRichText>
-        nativeBasis: string
-        anchorBasis: Extract<LocalOp, { type: 'edit-root-text' }>
-    } | null = null
-    private projectedDeviceText: { native: Uint8Array; richText: TLRichText; typedBasis?: string } | null = null
-    private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText']; guardedBasis: StudioController['renderedDeviceText'] } | null = null
-    private deviceTextConflict: DeviceTextConflict & { key: string | null } | null = null
+
+    private projectedDeviceText: TextProjection | null = null
+    private textMark: string | undefined
+    private readonly canvasHistory = new CanvasHistory()
+    private readonly textHistory = new TextHistory()
+    private readonly textCommands: TextCommand[] = []
+    private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
-    private deviceTextScope: string | null = null
-    /** Editor store listener unsubscribe. The editor outlives the controller,
-     *  so this must be removed on dispose or dead controllers keep reacting to
-     *  the next page's edits. */
+    private releaseHistory?: () => void
+    private canvasGuardUnsub?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
-    /** Releases this page's cross-tab cache-primary lock; null when another tab
-     *  holds it or Web Locks is unavailable. */
-    private readonly replicaUse = new AbortController()
-    private pageLockRelease: (() => void) | null = null
-    /** Unsubscribe for doc.list.changed (live template/meta refresh). */
-    private photoOwner: string | null = null
-    private assetUnsub: (() => void) | null = null
-    private docListUnsub: (() => void) | null = null
-
-    private replicaScopeBlocked = false
-    private replicaScopeCurrent(): boolean {
-        const replica = this.opts.replica
-        return !replica || (!this.replicaScopeBlocked && !replica.signal.aborted &&
-            replica.account.key === guardedPageScope()?.key)
-    }
-
     constructor(private readonly opts: ControllerOptions) {
-        this.fonts = new ProjectionFontLoader(opts.fontUrl)
-    }
-
-    /**
-     * Cache-primary election: every tab edits (own author identity); the lock
-     * only decides which session maintains the shared IndexedDB bootstrap cache
-     * and adopts orphaned pending queues. Non-blocking: if another tab holds it,
-     * queue a request so this session is promoted when that tab closes. Browsers
-     * without Web Locks act as primary.
-     */
-    private async electCachePrimary(): Promise<boolean> {
-        const locks = (globalThis.navigator as Navigator | undefined)?.locks
-        if (!locks) return true
-        const name = primaryLockName(this.replicaKey)
-        const immediate = await new Promise<boolean>((resolve) => {
-            locks
-                .request(name, { ifAvailable: true }, (lock) => {
-                    if (!lock || this.disposed) {
-                        resolve(false)
-                        return
-                    }
-                    return new Promise<void>((release) => {
-                        this.pageLockRelease = release
-                        resolve(true)
-                    })
-                })
-                .catch(() => resolve(true)) // a locks failure must never block
-        })
-        if (immediate || this.disposed) return immediate
-        // queue for promotion when the current primary's tab goes away
-        void locks
-            .request(name, { signal: this.replicaUse.signal }, (lock) => {
-                if (!lock) return
-                return new Promise<void>((release) => {
-                    if (this.disposed) {
-                        release()
-                        return
-                    }
-                    this.pageLockRelease = release
-                    void this.session?.promoteToCachePrimary()
-                })
-            })
-            .catch(() => {})
-        return false
-    }
-
-    /** Fold a doclist into pageMeta (this doc's type, template, pdf index). */
-    private adoptDocs(
-        docs: Awaited<ReturnType<ControllerOptions['transport']['listDocuments']>>,
-    ): void {
-        try {
-            const doc = docs.find((d) => d.id === this.opts.docId)
-            const page = doc?.pages.find((p) => p.id === this.opts.pageId) as
-                | { id: string; template?: string; fileIndex?: number }
-                | undefined
-            if (doc) {
-                this.pageMeta = {
-                    docType: doc.type,
-                    template: page?.template ?? null,
-                    fileIndex: page?.fileIndex ?? null,
-                    pages: doc.pages,
-                    zoom: doc.zoom ?? null,
-                }
-            }
-        } catch {
-            // metadata is best-effort
-        }
-    }
-
-    private get replicaKey(): string {
-        return replicaLockKey(`${this.opts.docId}/${this.opts.pageId}`, this.opts.replica?.account.key)
+        this.fonts = opts.fonts
     }
 
     async start(editor: Editor): Promise<boolean> {
-        const closing = closingReplicas.get(this.replicaKey)
-        if (closing) await closing
-        if (this.disposed || !this.replicaScopeCurrent()) return false
-        const t0 = performance.now()
-        const lap = (label: string) =>
-            console.debug(`weft:open ${label} +${(performance.now() - t0).toFixed(0)}ms`)
-        // boot time before the editor started, measured from the route's nav
-        // mark when present (raw performance.now() is time since the tab opened).
-        const navAt = (window as unknown as { __weftNavAt?: number }).__weftNavAt
-        console.debug(
-            `weft:open start@ ${(navAt !== undefined ? t0 - navAt : t0).toFixed(0)}ms after nav`,
-        )
+        if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
-        this.imageRelay = apiBase()
-        this.imageOwner = this.photoOwner = libraryCacheScope()
-        const scope = this.opts.replica?.account.key
-        const guardedSaves = this.opts.replica?.guardedSaves ?? false
-        const pageStorage = scope === undefined ? storage : guardedReplicaStorage(scope)
-        if (scope !== undefined) {
-            this.replicaSweepScope = { storage: pageStorage, owner: scope, current: () => this.replicaScopeCurrent() }
-            const fence = () => {
-                if (!this.replicaScopeBlocked && !this.replicaScopeCurrent()) {
-                    this.replicaScopeBlocked = true
-                    this.opts.replica?.revoke()
-                    for (const pending of this.loadingNativeImages.values()) pending.abort()
-                }
-            }
-            watchGuardedPageScope(fence, this.replicaUse.signal)
-            fence()
+        const { notebook } = this.opts
+        this.session = new OfflineSession(notebook.journal, (before, received, remapped) => {
+            if (remapped?.size) this.remapProvisionalInk(remapped)
+            this.remote(() => this.canvasHistory.receive(editor, before, received))
+            this.refreshPage()
+        }, notebook.committed)
+        // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
+        for (const kind of ['url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
+            editor.registerExternalContentHandler(kind, null)
         }
-        // Device + document metadata (geometry convention, template, pdf index).
-        // Not awaited: the session opens from the local replica and needs no
-        // network. The cached doclist is adopted synchronously (template/pdf rect
-        // right from the first frame); the fresh fetch lands in the background.
-        this.adoptDocs(readCachedDocumentList() ?? [])
-        lap('meta-cache')
-        // Use the same authenticated metadata source as the notebook header.
-        // Page reads and writes still use the account-bound session transport.
-        const metadataSource = this.opts.replica ? transport() : this.opts.transport
-        const loadDocs = () => {
-            if (this.disposed || !this.replicaScopeCurrent()) return
-            void cachedDocuments(metadataSource).then((docs) => {
-                if (this.disposed || !this.replicaScopeCurrent()) return
-                this.adoptDocs(docs)
-                if (this.imageOwner === null) void this.bindImageOwner()
-                if (this.session) this.onMetaChanged?.()
-                lap('doclist (background)')
-            }).catch(() => {})
-        }
-        void this.opts.transport.health().then(() => {
-            if (this.disposed || !this.replicaScopeCurrent()) return
-            if (this.session) this.onMetaChanged?.()
-        }).catch(() => {})
-        loadDocs()
-        // Template and page metadata follow the tablet's doc-list events.
-        const sub = metadataSource as { subscribeDocList?: (h: () => void) => () => void }
-        this.docListUnsub = sub.subscribeDocList?.(loadDocs) ?? null
-        const assets = this.opts.transport as {
-            subscribePageAssets?: (handler: (event?: { doc: string; page: string; file: string }) => void) => () => void
-        }
-        this.assetUnsub = assets.subscribePageAssets?.((event) => {
-            if (this.disposed || !this.replicaScopeCurrent() ||
-                (event && (event.doc !== this.opts.docId || event.page !== this.opts.pageId))) return
-            for (const [id, file] of this.nativeImageFiles) {
-                if (!event || event.file === file) this.loadNativeImage(id, file, true)
-            }
-        }) ?? null
-        // mark in-use synchronously so a concurrent app-start sweep can never
-        // delete the replica we are about to open
-        try {
-            await useReplica(this.replicaKey, this.replicaUse.signal)
-        } catch (error) {
-            if (this.disposed || !this.replicaScopeCurrent()) return false
-            throw error
-        }
-        if (this.disposed || !this.replicaScopeCurrent()) return false
-        markReplicaInUse(this.opts.docId, this.opts.pageId, scope)
-        this.replicaMarkedInUse = true
-        void noteReplicaOpened(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
-        if (this.replicaSweepScope) void scheduleScopedReplicaSweep(this.replicaSweepScope)
-        if (!this.opts.requireFreshBootstrap) void this.recordWebOpen()
-        // per-tab author (a duplicated tab mints a fresh identity) + cache-
-        // primary election
-        const [author, cachePrimary] = await Promise.all([
-            ensureUniqueAuthorUuid(),
-            this.electCachePrimary(),
-        ])
-        if (this.disposed || !this.replicaScopeCurrent()) return false
-        const primaryAtOpen = cachePrimary || this.pageLockRelease !== null
-        const openedRelay = connection().cloudUrl
-        const labelOwner = guardedPageScope()?.key
-        if (labelOwner && (scope === undefined || scope === labelOwner)) {
-            let activeOwner = true
-            watchGuardedPageScope(() => {
-                if (guardedPageScope()?.key !== labelOwner) {
-                    activeOwner = false
-                    this.opts.onLabelDrafts?.('none')
-                }
-            }, this.replicaUse.signal)
-            const page = [this.opts.docId, this.opts.pageId].map(encodeURIComponent).join('/')
-            this.labelDrafts = new LabelDrafts(storage, `label-drafts/${labelOwner}/${page}/`, uuidv4(),
-                () => activeOwner && !this.disposed && guardedPageScope()?.key === labelOwner && this.replicaScopeCurrent(),
-                state => this.opts.onLabelDrafts?.(state))
-            void this.labelDrafts.open().catch(() => { if (this.labelDrafts?.isCurrent()) this.opts.onLabelDrafts?.('failed') })
-        }
-        this.deviceTextScope = libraryViewScope()
-        this.sessionOpening = OfflineSession.open(
-            pageStorage,
-            this.opts.transport,
-            this.opts.docId,
-            this.opts.pageId,
-            {
-                clientId: this.opts.clientId,
-                authorUuid: author,
-                // history timeline label; CRDT identity stays authorUuid
-                historyAuthor: 'web',
-                guardedSaves,
-                requireFreshBootstrap: this.opts.requireFreshBootstrap,
-                ...(!guardedSaves && this.opts.replica?.account.clerkAccount && {
-                    snapshotRecoveryScope: () => this.snapshotRecoveryScope(),
-                    ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && {
-                        scopedExactSaveScope: () => this.snapshotRecoveryScope() ? libraryViewScope() : null,
-                    }),
-                }),
-                ...(guardedSaves && { canApplyGuardedRepair: (shape: OverlayShape) => this.canApplyGuardedRepair(shape) }),
-                ...(this.interruptedImageRecovery === 'enabled' && {
-                    imageStorage: storage,
-                    imagePublicationScope: () => this.currentImageScope(),
-                    imagePublicationBearerAllowed: bearer => {
-                        const scope = this.currentImageScope()
-                        return !!bearer && scope !== null && scope === libraryCacheScope(bearer)
-                    },
-                    onHeldImages: (jobs: HeldImage[], legacy: boolean) => {
-                        if (this.disposed || !this.replicaScopeCurrent()) return
-                        const current = this.imageOwner === null || this.currentImageScope() !== null
-                        this.heldImageState = current ? { jobs, legacy } : { jobs: [], legacy: false }
-                        const state = this.heldImageState
-                        for (const listener of this.heldImageListeners) listener(state.jobs, state.legacy)
-                    },
-                }),
-                cachePrimary: primaryAtOpen,
-                adoptOrphanAuthor,
-                ordinarySnapshotScope: () => this.ordinarySnapshotScope(openedRelay),
-                eraseEvidenceScope: () => {
-                    if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== openedRelay) return null
-                    const current = libraryViewScope()
-                    return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
-                },
-                onPatch: (patch) => this.onPatches([patch]),
-                onPatchBatch: (patches) => this.onPatches(patches),
-                onStatus: (status) => {
-                    if (!this.replicaScopeCurrent()) return
-                    this.lastSessionStatus = status
-                    if (!this.disposed && !this.drawStagePending && !this.drawSaveFailed && !this.deviceTextSaveFailed) this.opts.onStatus?.(status)
-                },
-                onPageAvailable: () => {
-                    if (this.disposed || !this.replicaScopeCurrent()) return
-                    this.opts.onPageAvailable?.()
-                    // The projection font is for future text edits. A cold
-                    // drawing takes the network ahead of this warm-up.
-                    void this.ensureFont()
-                },
-            },
-        )
-        const session = await this.sessionOpening
-        lap('session-open')
-        // A closing controller already waits for this session and drains it.
-        if (this.disposed) return false
-        if (!this.replicaScopeCurrent()) {
-            session.dispose()
-            return false
-        }
-        this.session = session
-        if (!primaryAtOpen && this.pageLockRelease) void this.session.promoteToCachePrimary()
-        if (this.deviceTextScope) {
-            await this.restoreDeviceTextConflict()
-        } else if (scope === undefined) {
-            // The editor may have opened from a local cache while Clerk was
-            // still initializing. Pin the first confirmed owner before reading
-            // any conflict that belongs to that account.
-            void getAuthToken().then(bearer => {
-                if (!bearer || this.disposed || connection().cloudUrl !== openedRelay) return
-                this.deviceTextScope = libraryViewScope(bearer)
-                if (this.deviceTextScope) return this.restoreDeviceTextConflict()
-            }).catch(() => {})
-        }
-        if (this.disposed) return false
-        if (!this.replicaScopeCurrent()) {
-            session.dispose()
-            return false
-        }
+        editor.registerExternalAssetHandler('url', null)
+        editor.registerExternalAssetHandler('file', null)
+        editor.registerExternalContentHandler('tldraw', async input => {
+            if (canPaste(input.content)) await defaultHandleExternalTldrawContent(editor, input)
+        })
+        const drawFont = this.ensureFont()
         this.registerImageDrop()
+        // Select All bypasses the SDK visibility callback. Keep canvas
+        // operations off hidden layers and the page's single text column.
+        // The text tool and double-click edit it through editingShapeId.
+        this.canvasGuardUnsub = editor.sideEffects.registerBeforeChangeHandler('instance_page_state', (prev, next) => {
+            const selectedShapeIds = prev.selectedShapeIds === next.selectedShapeIds
+                ? next.selectedShapeIds : this.canvasTargets(next.selectedShapeIds)
+            const erasingShapeIds = prev.erasingShapeIds === next.erasingShapeIds
+                ? next.erasingShapeIds : this.canvasTargets(next.erasingShapeIds)
+            return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
+                ? next : { ...next, selectedShapeIds, erasingShapeIds }
+        })
         this.renderInitial()
-        lap('render')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
+        this.releaseHistory = guardHistory(editor, this.canvasHistory, (from, richText) => {
+            if (this.deviceTextConflict?.richText === from) return
+            void this.queueText({ from, richText }).catch(() => {})
+        })
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
                 if (source !== 'user' || !isReplayingHistory(this.editor) || !previous.meta.rmBrush) return next
@@ -719,6 +365,9 @@ export class StudioController {
         )
         this.storeUnsub = this.editor.store.listen(
             ({ changes }) => {
+                // Discard may roll back a draft, never a later canvas gesture.
+                if (this.textMark && (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
+                    Object.keys(changes.updated).some(id => id !== 'shape:device-text'))) this.textMark = undefined
                 for (const record of Object.values(changes.added)) {
                     this.noteChange(record as TLShape)
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
@@ -742,9 +391,12 @@ export class StudioController {
                     }
                 }
                 for (const record of Object.values(changes.removed)) {
-                    const shape = record as TLShape
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
-                    if (shape.typeName === 'shape') this.pendingDeletes.set(shape.id, this.shapeEditVersion(shape.id))
+                    if (record.typeName !== 'shape') continue
+                    const prior = this.pending.get(record.id)
+                    if (prior?.kind !== 'delete') {
+                        this.pending.set(record.id, { kind: 'delete', version: this.shapeEditVersion(record.id), interrupted: prior })
+                    }
                 }
                 this.schedule()
             },
@@ -759,20 +411,20 @@ export class StudioController {
             if (!this.hasOnlyFreshCompletedDraws()) return
             if (this.debounce) clearTimeout(this.debounce)
             this.drawStagePending = true
-            this.opts.onStatus?.({ state: 'saving-locally', ops: this.session.pendingCount })
+            this.opts.notebook.status('saving')
             void this.flush(true).catch(() => {})
         }
         this.editor.on('event', completeDraw)
         this.completedDrawUnsub = () => this.editor.off('event', completeDraw)
-        return true
+        // The first offline text edit needs the font and its outline parser.
+        if (!notebook.preview) await drawFont
+        return !this.disposed && notebook.current()
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
-        if (!this.pendingShapeIds.size || this.pendingDeletes.size ||
-            this.pendingImageMoves.size || this.pendingInkTransforms.size ||
-            [...this.pendingOpacityWrites.keys()].some(id => !this.pendingShapeIds.has(id))) return false
-        return [...this.pendingShapeIds].every(id => {
-            const shape = this.editor.getShape(id as TLShapeId)
+        return this.pending.size > 0 && [...this.pending].every(([id, edit]) => {
+            if (edit.kind !== 'overlay') return false
+            const shape = this.editor.getShape(id)
             return shape?.type === 'draw' && (shape as TLDrawShape).props.isComplete &&
                 !shape.meta.rmBrush && !this.projectedShapeIds.has(id)
         })
@@ -787,13 +439,12 @@ export class StudioController {
         this.editor.store.mergeRemoteChanges(fn)
     }
 
-    /** Item keys rendered by attached overlay shapes. A detached shape no
-     *  longer owns its ink: surviving device strokes render as raw ink, and
-     *  re-attach reclaims them via pruneInkShapes. */
+    /** Only a readable detached shape releases its surviving ink for editing.
+     *  Erasing an unreadable shape's last stroke would retire its saved record. */
     private ownedItemKeys(): Set<string> {
         const owned = new Set<string>()
         for (const s of this.session.currentOverlay.shapes) {
-            if (s.state === 'detached' || !this.canRenderOverlayShape(s)) continue
+            if (s.state === 'detached' && this.canRenderOverlayShape(s)) continue
             for (const part of s.rendered) for (const i of part.items) owned.add(itemRefKey(i))
         }
         return owned
@@ -815,7 +466,7 @@ export class StudioController {
         }
         const toDelete: TLShapeId[] = []
         for (const [key, id] of this.inkShapes) {
-            if (!loose.has(key) && !this.pendingImageMoves.has(id)) {
+            if (!loose.has(key) && this.pending.get(id)?.kind !== 'image') {
                 toDelete.push(id)
                 this.dropInkBinding(key)
             }
@@ -838,8 +489,9 @@ export class StudioController {
 
     private missingProjectionFonts(): Set<ProjectionFontKey> {
         const missing = new Set<ProjectionFontKey>()
-        for (const id of this.pendingShapeIds) {
-            const shape = this.editor.getShape(id as TLShapeId)
+        for (const [id, edit] of this.pending) {
+            if (edit.kind !== 'overlay' || edit.projection === 'drawing' || edit.projection === 'metadata') continue
+            const shape = this.editor.getShape(id)
             if (!shape) continue
             for (const key of projectionKeys(shape)) {
                 if (!this.fonts.get(key)) missing.add(key)
@@ -869,6 +521,7 @@ export class StudioController {
             // re-projection replaced the surviving device strokes; their
             // loose-ink shapes (rendered while detached) must not linger
             this.pruneInkShapes()
+            if (this.hasHiddenLayers) this.applyLayerVisibility()
         })))
     }
 
@@ -889,114 +542,38 @@ export class StudioController {
     dispose(): void {
         if (this.disposed) return
         this.disposed = true
-        this.renderAfterRetry.clear()
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
+        this.releaseHistory?.()
+        this.canvasGuardUnsub?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
         this.storeUnsub = null
         this.completedDrawUnsub?.()
         this.completedDrawUnsub = undefined
-        this.assetUnsub?.()
         for (const loading of this.loadingNativeImages.values()) loading.abort()
-        this.docListUnsub?.()
-        this.docListUnsub = null
         this.onMetaChanged = null
         this.onLayersChanged = null
         if (this.debounce) clearTimeout(this.debounce)
         if (this.retryTimer) clearTimeout(this.retryTimer)
-        const opening = this.sessionOpening
-        const release = () => {
-            this.pageLockRelease?.()
-            this.pageLockRelease = null
-            this.replicaUse.abort()
-            if (this.replicaMarkedInUse) {
-                clearReplicaInUse(this.opts.docId, this.opts.pageId, this.replicaSweepScope?.owner)
-                void noteReplicaClosed(this.opts.docId, this.opts.pageId, this.replicaSweepScope)
-            }
+        void this.session?.disposeAndDrainLocalWrites()
+    }
+
+    async exportRmBytes() {
+        if (!this.session) return
+        try {
+            await this.saveBeforeNavigation()
+            if (!this.disposed && this.opts.notebook.current()) return this.session.document.serialize()
+        } catch {
+            if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t save the current page for download.' })
         }
-        const localWrites = this.session?.disposeAndDrainLocalWrites() ??
-            opening?.then(session => session.disposeAndDrainLocalWrites(), () => {})
-        if (!localWrites) {
-            release()
-            return
-        }
-        const closing = localWrites.finally(() => {
-            release()
-            if (closingReplicas.get(this.replicaKey) === closing) closingReplicas.delete(this.replicaKey)
-        })
-        closingReplicas.set(this.replicaKey, closing)
-    }
-
-    /** The page's native reMarkable v6 (.rm) bytes: the live view (tablet ink
-     *  plus local edits projected to ink), round-trippable onto a device.
-     *  Null before the session has opened. */
-    exportRmBytes(): Uint8Array | null {
-        if (!this.session) return null
-        return this.session.document.serialize()
-    }
-
-    get canDownloadLabelDrafts(): boolean {
-        return this.labelDrafts?.isCurrent() === true
-    }
-
-    async exportLabelDrafts(): Promise<Uint8Array | null> {
-        return await this.labelDrafts?.download() ?? null
-    }
-
-    private labelBaseline(id: string): string {
-        const overlay = this.session.currentOverlay
-        const shape = overlay.shapes.find(record => record.shapeId === id)
-        return JSON.stringify([this.session.relayViewAuthority, shape?.version, shape?.renderRevision, shape?.state, overlay.tombstones?.[id]])
-    }
-
-    get hasGuardedOutbox(): boolean {
-        return !this.disposed && this.replicaScopeCurrent() && !!this.session?.pendingCount &&
-            (this.opts.replica?.guardedSaves === true || this.session.hasScopedLayerOutbox ||
-                this.session.hasScopedTypedOutbox || this.session.hasScopedTextOutbox ||
-                this.session.hasOrdinarySnapshotOutbox)
-    }
-
-    async exportGuardedOutbox(): Promise<Uint8Array | null> {
-        if (!this.hasGuardedOutbox) return null
-        const bytes = await this.session.readGuardedOutbox()
-        return this.hasGuardedOutbox ? bytes : null
-    }
-
-    private snapshotRecoveryScope(): string | null {
-        const replica = this.opts.replica
-        return replica && !replica.guardedSaves && replica.account.clerkAccount &&
-            !this.disposed && this.replicaScopeCurrent() ? replica.account.key : null
-    }
-
-    private ordinarySnapshotScope(relay = this.imageRelay): string | null {
-        if (this.disposed || !this.replicaScopeCurrent() || connection().cloudUrl !== relay ||
-            (!this.opts.replica && !isCurrentTransport(this.opts.transport))) return null
-        const current = libraryViewScope()
-        return this.deviceTextScope === null || this.deviceTextScope === current ? current : null
-    }
-
-    get canRecoverLocalSnapshots(): boolean {
-        return this.snapshotRecoveryScope() !== null || this.ordinarySnapshotScope() !== null
-    }
-
-    async localSnapshotDrafts() {
-        return this.canRecoverLocalSnapshots && this.session ? this.session.localSnapshotDrafts() : []
-    }
-
-    async exportLocalSnapshotDraft(id: string): Promise<Uint8Array | null> {
-        return this.canRecoverLocalSnapshots && this.session ? this.session.readLocalSnapshotDraft(id) : null
-    }
-
-    async exportLocalSnapshotDraftQueue(id: string): Promise<Uint8Array | null> {
-        return this.canRecoverLocalSnapshots && this.session ? this.session.readLocalSnapshotDraftQueue(id) : null
     }
 
     private readonly overlayPropsChecks = new Map<TLShape['type'], (props: object) => boolean>()
 
     private canRenderOverlayShape(shape: OverlayShape): boolean {
-        const type = overlayShapeType(shape.kind) as TLShape['type']
+        const type = overlayShapeType(shape)
         if (typeof shape.shapeId !== 'string' || !isShapeId(shape.shapeId) ||
             shape.shapeId === 'shape:device-text' || !this.editor.hasShapeUtil(type) ||
             ![shape.x, shape.y, shape.rotation].every(Number.isFinite) ||
@@ -1022,58 +599,13 @@ export class StudioController {
         return check(type === 'arrow' ? unpackArrowProps(shape.props).props : shape.props)
     }
 
-    get hasUnreadableShapes(): boolean {
-        return this.session?.currentOverlay.shapes.some(shape => !this.canRenderOverlayShape(shape)) ?? false
+    private unreadableShapes() {
+        const shapes = this.session.currentOverlay.shapes.filter(shape => !this.canRenderOverlayShape(shape))
+        this.opts.notebook.hiddenShapes?.(shapes)
+        return new Set(shapes.map(s => s.shapeId))
     }
 
-    exportUnreadableShapes(): Uint8Array | null {
-        const shapes = this.session?.currentOverlay.shapes.filter(shape => !this.canRenderOverlayShape(shape))
-        return shapes?.length ? new TextEncoder().encode(JSON.stringify({ shapes })) : null
-    }
-
-    private confirmedOpenSent = false
-
-    /** Called once the canvas can be edited from a freshly fetched checkpoint. */
-    recordConfirmedOpen(): void {
-        if (!this.opts.requireFreshBootstrap || this.confirmedOpenSent) return
-        this.confirmedOpenSent = true
-        void this.recordWebOpen(true)
-    }
-
-    /** Fire-and-forget open ping. Offline/errors are fine: recency is an
-     *  optimization, and the next online open records itself. */
-    private async recordWebOpen(current = false): Promise<void> {
-        try {
-            const replica = this.opts.replica
-            let relay: string
-            let headers: Record<string, string>
-            if (replica) {
-                relay = replica.account.relay
-                const bearer = await guardedBearer(replica.account)
-                if (!bearer || this.disposed || !this.replicaScopeCurrent()) return
-                headers = { authorization: `Bearer ${bearer}` }
-            } else if (current) {
-                relay = apiBase()
-                const scope = this.deviceTextScope
-                const bearer = await getAuthToken()
-                if (!scope || !bearer || this.disposed || relay !== apiBase() ||
-                    libraryViewScope() !== scope || libraryViewScope(bearer) !== scope) return
-                headers = { authorization: `Bearer ${bearer}` }
-            } else {
-                const { authHeaders } = await import('../authedAsset')
-                relay = apiBase()
-                headers = await authHeaders(relay)
-            }
-            await fetch(`${relay}/api/documents/${this.opts.docId}/open`, {
-                method: 'POST',
-                headers: { ...headers, 'content-type': 'application/json' },
-                body: JSON.stringify({ page: this.opts.pageId, ...(current && { current: true }) }),
-                signal: replica?.signal,
-            })
-        } catch {
-            // best-effort
-        }
-    }
+    private centered?: boolean
 
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
@@ -1120,7 +652,7 @@ export class StudioController {
         try {
             const cacheKey = `${this.session.viewKey}|f${this.layoutGen}`
             if (this.textBottomCache?.key !== cacheKey) {
-                const text = this.session.document.tree().rootText
+                const text = this.session.visibleText
                 let bottom = -Infinity
                 if (text) {
                     const paragraphs = linearizeRootText(text)
@@ -1133,22 +665,17 @@ export class StudioController {
         } catch {
             // no DOM (tests) or layout failure: ink/image extents stand alone
         }
-        if (pdfSourcePageIndex(this.pageMeta) !== null) {
-            // PDF page rect in ink units is MediaBox * 227/72, horizontally
-            // centered, top at y=0. (customZoom* fields are viewport state,
-            // placeholder defaults on bestFit docs.)
+
+        const { paper, journal } = this.opts.notebook
+        if (journal.source && journal.source.fileIndex !== null) {
+            const { zoom } = journal.source
+            const wInk = paper ? paper.w * PDF_INK_PER_PT : (zoom?.pageWidth ?? 1404)
+            const hPage = paper ? paper.h * PDF_INK_PER_PT : (zoom?.pageHeight ?? 1872)
             const s = RM_SCALE
-            const zoom = this.pageMeta.zoom
-            const wInk = this.pdfPtSize
-                ? this.pdfPtSize.w * PDF_INK_PER_PT
-                : (zoom?.pageWidth ?? 1404)
-            const hPage = this.pdfPtSize
-                ? this.pdfPtSize.h * PDF_INK_PER_PT
-                : (zoom?.pageHeight ?? 1872)
             const hRm = Math.max(hPage, Number.isFinite(maxY) ? maxY + 60 : 0)
             const w = wInk * s
             const x = (-wInk / 2) * s
-            return { x, y: 0, w, h: hRm * s, templateSize: LEGACY_TEMPLATE_SIZE, centered: true }
+            return { x, y: 0, w, h: hRm * s, centered: true }
         }
         // Stock Xochitl shows the long side of the stored portrait paper as
         // the writable width on centered notebooks. The 1620-wide viewport
@@ -1157,24 +684,13 @@ export class StudioController {
         // right-only or empty page uses the newer centered coordinates.
         const rootTextPosX = this.session.document.tree().rootText?.posX
         if (rootTextPosX !== undefined && rootTextPosX < minX) minX = rootTextPosX
-        const cacheKey = `weft-centered:${this.opts.docId}/${this.opts.pageId}`
-        let centered: boolean
-        if (isPaperProScene || Number.isFinite(minX)) {
-            centered = isPaperProScene || minX < -50
-            try {
-                localStorage.setItem(cacheKey, centered ? '1' : '0')
-            } catch {
-                /* storage full/blocked: cache is best-effort */
-            }
-        } else {
-            let cached: string | null = null
-            try {
-                cached = localStorage.getItem(cacheKey)
-            } catch {
-                /* ignore */
-            }
-            centered = cached !== null ? cached === '1' : true
-        }
+        // Erasing the last mark removes our only clue on a classic page.
+        // Keep its coordinate system alongside the encrypted view, even at fit zoom.
+        const view = this.opts.notebook.camera
+        const prior = this.centered ?? view?.centered ?? true
+        const centered = isPaperProScene || (Number.isFinite(minX) ? minX < -50 : prior)
+        if (prior !== centered) void view?.save({ centered }).catch(() => {})
+        this.centered = centered
         const wRm = centered
             ? (isPaperProScene ? PAPER_PRO_SCREEN_HEIGHT : LEGACY_NOTEBOOK_HEIGHT)
             : LEGACY_NOTEBOOK_WIDTH
@@ -1189,8 +705,9 @@ export class StudioController {
             y: 0,
             w: wRm * s,
             h: hRm * s,
-            templateSize: isPaperProScene ? PAPER_PRO_TEMPLATE_SIZE : LEGACY_TEMPLATE_SIZE,
             centered,
+            templateSize: isPaperProScene ? [PAPER_PRO_SCREEN_WIDTH, PAPER_PRO_SCREEN_HEIGHT]
+                : [LEGACY_NOTEBOOK_WIDTH, LEGACY_NOTEBOOK_HEIGHT],
         }
     }
 
@@ -1207,7 +724,7 @@ export class StudioController {
      *  device text, or there is no FontFaceSet (tests). */
     private readonly settlingDeviceFonts = new Set<string>()
     private async settleDeviceFonts(): Promise<void> {
-        const text = this.session?.document.tree().rootText
+        const text = this.session?.visibleText
         if (!text || typeof document === 'undefined' || !document.fonts) return
         const specs = [...nativeTextFontSpecs(linearizeRootText(text))]
             .filter(spec => !this.settlingDeviceFonts.has(spec) && !document.fonts.check(spec))
@@ -1217,7 +734,7 @@ export class StudioController {
         for (const spec of specs) this.settlingDeviceFonts.delete(spec)
         if (loaded.every((r) => r.status === 'rejected')) return
         // A missing optional face must not suppress reflow for the ones that did load.
-        if (this.disposed || !this.session || !this.replicaScopeCurrent()) return
+        if (this.disposed || !this.session || !this.opts.notebook.current()) return
         if (!this.session.document.tree().rootText) return // nothing to re-lay out
         this.layoutGen++
         this.requestSceneRebuild()
@@ -1234,7 +751,7 @@ export class StudioController {
         // Drain its listeners now, and don't yield between this check and the
         // wipe: moves/deletes still need their original native ink bindings.
         this.editor.store._flushHistory()
-        if (this.hasQueuedShapeEdits) return false
+        if (this.pending.size > 0) return false
         this.sceneRebuildPending = false
         this.refreshTextLayout()
         this.syncDeviceTextShape()
@@ -1248,20 +765,14 @@ export class StudioController {
 
     private hideUnreadableShapes(ids: TLShapeId[]): void {
         if (!ids.length) return
-        // An old projection can be locked. It must leave the view before
-        // painting its raw tablet ink, regardless of local edit permissions.
+        // Remote changes can supersede even a locally locked projection.
         this.editor.run(() => this.editor.deleteShapes(ids), { ignoreShapeLock: true, history: 'ignore' })
     }
 
-    /** Adopt new session state (snapshot supersede / re-bootstrap) in place:
-     *  update existing shapes, delete only what left the doc. Avoids the
-     *  clear-all + full rebuild that flashed the whole canvas on every device
-     *  echo (device-text pages snapshot on each tablet save). renderSceneShapes
-     *  creates new/changed shapes; at first open the editor is empty so this is
-     *  a full create. */
+    /** Reconcile in place so a new revision preserves selection and undo history. */
     private reconcileToSessionState(): void {
         const overlay = this.session.currentOverlay
-        const unreadable = new Set(overlay.shapes.filter(s => !this.canRenderOverlayShape(s)).map(s => s.shapeId))
+        const unreadable = this.unreadableShapes()
         const wantOverlay = new Set(overlay.shapes.filter(s => !unreadable.has(s.shapeId)).map(s => s.shapeId))
         const excluded = this.ownedItemKeys()
         const doc = this.session.document
@@ -1283,18 +794,20 @@ export class StudioController {
             // an un-flushed local edit lives only in the editor until its
             // debounce projects it: never wipe it. The device-text shape is
             // owned by syncDeviceTextShape, not here.
-            if (this.hasUnprojectedShape(s.id) || s.id === ('shape:device-text' as TLShapeId)) continue
+            if (s.id === ('shape:device-text' as TLShapeId)) continue
             const inkKey = inkIdToKey.get(s.id)
             if (inkKey !== undefined) {
                 // tablet ink whose item left the doc (erase / re-key), except an
                 // rm-image being moved/resized now: leave it under the pointer
                 // until the flush can resolve its exact source.
-                if (!wantInk.has(inkKey) && !this.pendingImageMoves.has(s.id)) toDelete.push(s.id)
+                if (!wantInk.has(inkKey) && this.pending.get(s.id)?.kind !== 'image') {
+                    if (excluded.has(inkKey)) toHide.push(s.id)
+                    else toDelete.push(s.id)
+                }
                 continue
             }
-            // a stroke being drawn now is neither pending (enqueues on
-            // isComplete) nor in the overlay; deleting it chops the stroke
-            // under the pen (echoes land every 1-2s while drawing).
+            if (this.pending.has(s.id)) continue
+            // The first stroke event may not have reached our listener yet.
             if (
                 (s.type === 'draw' || s.type === 'highlight') &&
                 !(s as TLDrawShape).props.isComplete
@@ -1317,18 +830,18 @@ export class StudioController {
         // keep inkShapes consistent with the new doc for renderInkItems' has()
         // (spare a mid-move rm-image's binding for the same reason as above)
         for (const [key, id] of [...this.inkShapes]) {
-            if (!wantInk.has(key) && !this.pendingImageMoves.has(id)) this.dropInkBinding(key)
+            if (!wantInk.has(key) && this.pending.get(id)?.kind !== 'image') this.dropInkBinding(key)
         }
         this.remote(() => {
             if (toDelete.length) this.editor.deleteShapes(toDelete)
             this.hideUnreadableShapes(toHide)
-            this.renderSceneShapes()
+            this.renderSceneShapes(unreadable)
         })
     }
 
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
-    private renderSceneShapes(): void {
+    private renderSceneShapes(unreadable = this.unreadableShapes()): void {
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
@@ -1342,16 +855,16 @@ export class StudioController {
         //    preserved it in the editor, and overwriting it with session state
         //    would clobber the pending edit before the debounce projects it.
         const defs = overlay.shapes
-            .filter(shape => this.canRenderOverlayShape(shape) && !this.deferOpacityWhilePending(shape.shapeId))
+            .filter(shape => !unreadable.has(shape.shapeId) && !this.deferOpacityWhilePending(shape.shapeId))
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
-                type: overlayShapeType(shape.kind),
+                type: overlayShapeType(shape),
                 // Snapshot reconciliation already treats stored poses as page-relative.
                 ...this.displayOverlayPose(shape, 'page'),
                 index: this.displayIndex(shape),
                 props: browserOverlayProps(shape) as never,
                 opacity: displayOpacity(shape),
-                meta: { weft: true, detached: shape.state === 'detached' },
+                meta: { weft: true, detached: shape.state === 'detached', weftHistory: this.canvasHistory.stamps(shape.shapeId) },
             }))
         const toCreate = defs.filter((d) => !this.editor.getShape(d.id))
         // Skip no-op updates: every device echo re-renders the scene, and
@@ -1364,7 +877,8 @@ export class StudioController {
             const live = this.editor.getShape(d.id)
             if (!live) return false
             if (live.opacity !== d.opacity || (d.index !== undefined && live.index !== d.index) ||
-                live.meta.weft !== true || live.meta.detached !== d.meta.detached) return true
+                live.meta.weft !== true || live.meta.detached !== d.meta.detached ||
+                !isEqual(live.meta.weftHistory, d.meta.weftHistory)) return true
             // A tablet move changes the accepted pose independently of the hash.
             const desired = Mat.Translate(d.x, d.y).rotate(d.rotation)
             return !sameTransform(this.editor.getShapeLocalTransform(live), desired) ||
@@ -1386,7 +900,7 @@ export class StudioController {
     private restoreOverlayArrowLinks(): void {
         for (const shape of this.session.currentOverlay.shapes) {
             const id = shape.shapeId as TLShapeId
-            if (shape.kind === 'arrow' && shape.state === 'live' && !this.hasUnprojectedShape(id) &&
+            if (shape.kind === 'arrow' && shape.state === 'live' && !this.pending.has(id) &&
                 shape.props && typeof shape.props === 'object') {
                 restoreArrowLinks(this.editor, id, shape.props)
             }
@@ -1435,28 +949,27 @@ export class StudioController {
         const indices = [...orderWrites.values()]
         const persisted = new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
         for (const [shapeId, { accepted, displayed }] of this.browserOrderTies) {
-            if (orderWrites.has(shapeId) || this.pendingBrowserOrder.has(shapeId) ||
+            if (orderWrites.has(shapeId) || this.pending.has(shapeId as TLShapeId) ||
                 !indices.some(index => index > accepted && index < displayed)) continue
             const stored = persisted.get(shapeId)
             const live = this.editor.getShape(shapeId as TLShapeId)
             if (stored?.browserIndex !== accepted || !live || live.index !== displayed || !isPageId(live.parentId)) continue
-            const version = this.browserOrderVersion(stored)
-            if (version) ops.push({ type: 'set-browser-index', shapeId, from: accepted, index: displayed, version })
+            ops.push({ type: 'set-browser-index', shapeId, from: accepted, index: displayed, version: this.shapeEditVersion(shapeId) })
         }
     }
 
     /** SDK keys can coincide on concurrent writers. Resolve only the display
      * keys, with a stable tie-break and without changing native records. */
     private applyBrowserOrderTies(): void {
-        this.browserOrderNeedsRefresh = this.pendingShapeIds.size > 0 || this.pendingDeletes.size > 0
+        this.browserOrderNeedsRefresh = this.pending.size > 0
         const keys = new Map<IndexKey, TLShape[]>()
         const bounds = new Set<IndexKey>()
         const acceptedIds = new Set<string>()
         const retained = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
-        const pendingSlots = [...this.pendingBrowserOrder.values()]
+        const pendingSlots = [...this.pending.values()].flatMap(edit => edit.kind === 'overlay' && edit.index ? [edit.index] : [])
         let differs = false
         for (const { shapeId, browserIndex } of this.session.currentOverlay.shapes) {
-            if (this.pendingShapeIds.has(shapeId) || this.pendingDeletes.has(shapeId)) {
+            if (this.pending.has(shapeId as TLShapeId)) {
                 const tie = this.browserOrderTies.get(shapeId)
                 if (tie) retained.set(shapeId, tie)
                 continue
@@ -1564,24 +1077,29 @@ export class StudioController {
     }
 
     private readonly inkLineSources = new Map<string, Line>()
-    private readonly inkImageQuads = new Map<string, readonly number[]>()
-
-    applyPaperProView(view: PaperProView) {
-        applyPaperProView(this.editor, view, window.devicePixelRatio)
-    }
+    private readonly inkImageSources = new Map<string, Image>()
 
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
     private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }
 
-    hasPageMetadata(meta: PageMeta): boolean {
-        return meta.pages.some(page => page.id === this.opts.pageId)
+    private nativeColors(document: OfflineSession['document']) {
+        if (this.paintColors?.document !== document) {
+            const values = new Map<string, number | undefined>()
+            const resolver = new RefResolver(document)
+            for (const b of document.blocks) {
+                if (b.type !== 'sceneLineItem' || !b.line || !b.extraValueData.length) continue
+                const ref = resolver.toRef(b.itemId)
+                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
+            }
+            this.paintColors = { document, values }
+        }
+        return this.paintColors.values
     }
 
-    hasBlankInkPage(meta = this.pageMeta): boolean {
-        return this.hasPageMetadata(meta) && pdfSourcePageIndex(meta) === null &&
-            (!meta.template || meta.template === 'Blank')
+    hasBlankInkPage(): boolean {
+        return this.opts.notebook.journal.source?.fileIndex == null
     }
 
     /** Original native records for an ordered ink layer beneath ordinary shapes. */
@@ -1593,22 +1111,13 @@ export class StudioController {
         if (!this.session || this.disposed) return
         const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
         const document = this.session.document
-        if (this.paintColors?.document !== document) {
-            const values = new Map<string, number | undefined>()
-            const resolver = new RefResolver(document)
-            for (const b of document.blocks) {
-                if (b.type !== 'sceneLineItem' || b.line?.color !== PenColor.HIGHLIGHT) continue
-                const ref = resolver.toRef(b.itemId)
-                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
-            }
-            this.paintColors = { document, values }
-        }
+        const colors = this.nativeColors(document)
         const strokes: NativeStroke[] = []
         let aboveInk = false
         let textBelow = false
         let firstInk: TLShapeId | undefined
         for (const shape of this.editor.getCurrentPageShapesSorted()) {
-            if (!shape.opacity) continue
+            if (!shape.opacity || this.isLayerHidden(shape.id)) continue
             const key = keys.get(shape.id)
             const line = key && this.inkLineSources.get(key)
             if (!line) {
@@ -1631,7 +1140,7 @@ export class StudioController {
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
-            const argb = this.paintColors.values.get(key)
+            const argb = colors.get(key)
             if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
             let origin = this.nativePaintBounds.get(line)
@@ -1681,7 +1190,30 @@ export class StudioController {
         this.inkShapes.delete(key)
         this.inkShapeOff.delete(key)
         this.inkLineSources.delete(key)
-        this.inkImageQuads.delete(key)
+        this.inkImageSources.delete(key)
+    }
+
+    // A multi-selection can shift by one clock. Remove all old bindings
+    // before installing any replacements, including those kept for Undo.
+    private remapProvisionalInk(remapped: ReadonlyMap<string, ItemRef>): void {
+        const move = <T>(bindings: Map<string, T>) => {
+            const shifted = new Map<string, T>()
+            for (const [key, target] of remapped) {
+                const value = bindings.get(key)
+                if (value === undefined) continue
+                bindings.delete(key)
+                shifted.set(itemRefKey(target), value)
+            }
+            for (const [key, value] of shifted) bindings.set(key, value)
+        }
+        move(this.inkShapes)
+        move(this.inkShapeOff)
+        move(this.inkLineSources)
+        move(this.inkImageSources)
+        for (const erased of this.erased.values()) {
+            const item = remapped.get(itemRefKey(erased.placement.item))
+            if (item) erased.placement = { ...erased.placement, item }
+        }
     }
 
     private retainNativeGeometry(previous: TLShape, next: TLShape): TLShape {
@@ -1691,13 +1223,13 @@ export class StudioController {
         const meta = { ...next.meta, rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry }
         if (previous.type === 'draw' && next.type === 'draw') {
             const { segments, scale, scaleX, scaleY } = previous.props
-            const { rmPointData, rmColor, rmThicknessScale } = previous.meta
+            const { rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor, rmArgb = null } = previous.meta
             return { ...next, ...geometry, props: { ...next.props, segments, scale, scaleX, scaleY },
-                meta: { ...meta, rmPointData, rmColor, rmThicknessScale } }
+                meta: { ...meta, rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor, rmArgb } }
         }
         if (previous.type === 'image' && next.type === 'image') {
-            const { assetId, w, h } = previous.props
-            return { ...next, ...geometry, props: { ...next.props, assetId, w, h },
+            const { assetId, w, h, crop, flipX, flipY } = previous.props
+            return { ...next, ...geometry, props: { ...next.props, assetId, w, h, crop, flipX, flipY },
                 meta: { ...meta, weftNativeImageUuid: previous.meta.weftNativeImageUuid } }
         }
         return next
@@ -1716,10 +1248,13 @@ export class StudioController {
         }
     }
 
-    private renderInkItems(excluded: Set<string>): void {
+    private readonly insertingPhotos = new Set<string>()
+
+    private renderInkItems(excluded: Set<string>, localPhoto?: string): void {
         const _t = performance.now()
         const doc = this.session.document
         const resolver = new RefResolver(doc)
+        const colors = this.nativeColors(doc)
         const anchorOff = this.anchorOffsetByItem()
         // DOCUMENT (CRDT) order, not file order: xochitl lays the file out
         // grouped by (author, clock) — a storage convention — but renders the
@@ -1732,7 +1267,7 @@ export class StudioController {
             key: string
             offset: AnchorOffset
             line: Line | undefined
-            imageQuad?: readonly number[]
+            image?: Image
         }[] = []
         const gaps: { start: number; end: number; upper: IndexKey }[] = []
         let pendingStart = 0
@@ -1745,6 +1280,7 @@ export class StudioController {
             const key = itemRefKey(ref)
             if (excluded.has(key)) continue
             const off = anchorOff.get(crdtIdKey(itemId)) ?? NO_ANCHOR
+            const rmArgb = colors.get(key) ?? null
             const existing = this.inkShapes.get(key)
             if (existing !== undefined) {
                 const live = this.editor.getShape(existing)
@@ -1753,11 +1289,12 @@ export class StudioController {
                     gaps.push({ start: pendingStart, end: records.length, upper: live.index })
                     pendingStart = records.length
                 }
+                if (localPhoto) continue
                 const prev = this.inkShapeOff.get(key) ?? NO_ANCHOR
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
-                    (!lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
-                if (selected?.has(existing) || this.pendingInkTransforms.has(existing) || this.pendingImageMoves.has(existing)) {
+                    (live.meta.rmArgb !== rmArgb || !lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
+                if (selected?.has(existing) || this.pending.has(existing)) {
                     if (lineChanged || prev.dx !== off.dx || prev.dy !== off.dy || item.kind === 'image') {
                         this.pendingAnchorReflow = true
                         this.schedule()
@@ -1774,9 +1311,10 @@ export class StudioController {
                         ? this.createNativeImageAsset(item.filename, geometry?.w ?? live.props.w, geometry?.h ?? live.props.h)
                         : live.props.assetId
                     const uuid = bytesToUuidLE(item.uuid.value)
+                    const texture = imageTexture(item.vertices) ?? { crop: null, flipX: false, flipY: false }
                     const geometryChanged = geometry && (live.x !== geometry.x || live.y !== geometry.y ||
                         live.rotation !== geometry.rotation || live.props.w !== geometry.w || live.props.h !== geometry.h)
-                    const previousQuad = this.inkImageQuads.get(key)
+                    const previousQuad = this.inkImageSources.get(key)?.vertices
                     // Native files store quad coordinates as float32. Compare
                     // the source, not rounding differences in SDK geometry.
                     const sourceGeometryChanged = previousQuad && (previousQuad.length !== item.vertices.length ||
@@ -1784,12 +1322,12 @@ export class StudioController {
                     if (assetId !== live.props.assetId || live.meta.weftNativeImageUuid !== uuid ||
                         prev.dx !== off.dx || prev.dy !== off.dy || geometryChanged || sourceGeometryChanged) {
                         const { w, h, ...position } = geometry ?? { w: live.props.w, h: live.props.h }
-                        change = { id: existing, type: 'image', ...position, props: { w, h, assetId },
+                        change = { id: existing, type: 'image', ...position, props: { w, h, assetId, ...texture },
                             meta: { ...live.meta, weftNativeImageUuid: uuid, weftAnchorX: off.dx, weftAnchorY: off.dy,
                                 ...(sourceGeometryChanged &&
                                     { weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 }) } }
                     }
-                    this.inkImageQuads.set(key, item.vertices)
+                    this.inkImageSources.set(key, item)
                     if (assetId && item.filename) this.loadNativeImage(assetId, item.filename)
                 } else if (lineChanged) {
                     const points = this.nativePointsInParent(item.points, off, live)
@@ -1798,7 +1336,7 @@ export class StudioController {
                     })) })
                     if (record) change = { ...record, rotation: 0,
                         props: { ...record.props, scaleX: 1, scaleY: 1 },
-                        meta: { ...live.meta, ...record.meta, weftAnchorX: off.dx, weftAnchorY: off.dy,
+                        meta: { ...live.meta, ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy,
                             weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 } }
                 } else if (prev.dx !== off.dx || prev.dy !== off.dy) {
                     change = { id: existing, type: live.type, ...this.shiftForAnchor(live, prev, off) }
@@ -1807,19 +1345,23 @@ export class StudioController {
                 if (item.kind === 'line') this.inkLineSources.set(key, item)
                 continue
             }
+            // A rebase may refresh the page before the local commit returns.
+            // Leave this one placement for its own user-sourced Undo step.
+            if (localPhoto ? item.kind !== 'image' || item.filename !== localPhoto :
+                item.kind === 'image' && item.filename && this.insertingPhotos.has(item.filename)) continue
             const id = createShapeId()
             const record = item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
             if (!record) continue
             if (record.type === 'draw') {
                 record.x += off.dx * RM_SCALE
                 record.y += off.dy * RM_SCALE
-                record.meta = { ...record.meta, weftAnchorX: off.dx, weftAnchorY: off.dy }
+                record.meta = { ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy }
             }
             // Imported geometry is already in page space. Avoid SDK auto-parenting
             // to a local frame or focused group when a remote item arrives.
             record.parentId = page
             records.push({ shape: record, key, offset: off, line: item.kind === 'line' ? item : undefined,
-                ...(item.kind === 'image' && { imageQuad: item.vertices }) })
+                ...(item.kind === 'image' && { image: item }) })
         }
         console.debug(
             `weft:render ink-walk ${records.length} recs ${moves.length} moves +${(performance.now() - _t).toFixed(0)}ms`,
@@ -1848,6 +1390,7 @@ export class StudioController {
         if (records.length) {
             const shapes = records.map(({ shape }) => shape)
             const room = this.editor.options.maxShapesPerPage - this.editor.getCurrentPageShapeIds().size
+            if (localPhoto) this.editor.markHistoryStoppingPoint('insert photo')
             this.editor.createShapes(shapes)
             if (room > 0 && shapes.length > room) {
                 // The SDK rejects oversized batches atomically. Before the mixed
@@ -1858,12 +1401,12 @@ export class StudioController {
 
             const created = this.editor.getCurrentPageShapeIds()
             const unusedAssets: TLAssetId[] = []
-            for (const { shape, key, offset, line, imageQuad } of records) {
+            for (const { shape, key, offset, line, image } of records) {
                 if (created.has(shape.id)) {
                     this.inkShapes.set(key, shape.id)
                     this.inkShapeOff.set(key, offset)
                     if (line) this.inkLineSources.set(key, line)
-                    if (imageQuad) this.inkImageQuads.set(key, imageQuad)
+                    if (image) this.inkImageSources.set(key, image)
                 } else if (shape.type === 'image' && shape.props?.assetId) {
                     unusedAssets.push(shape.props.assetId)
                 }
@@ -1883,7 +1426,7 @@ export class StudioController {
             }
         }
         console.debug(`weft:render ink-createShapes +${(performance.now() - _c).toFixed(0)}ms`)
-        this.syncDeviceTextShape()
+        if (!localPhoto) this.syncDeviceTextShape()
     }
 
     private nativePointsInParent(
@@ -1917,11 +1460,6 @@ export class StudioController {
         return { x: top!.x, y: top!.y, rotation: Math.atan2(dy, dx), w, h }
     }
 
-    /**
-     * Embedded image (E26): placement quad in ink units, pixel bytes served
-     * from the page's asset dir by the daemon. Read-only in tldraw for now
-     * (meta.rmBrush keeps it out of local-edit projection).
-     */
     private imageRecord(
         id: TLShapeId,
         item: { filename: string | null; vertices: number[]; uuid: { value: Uint8Array } },
@@ -1941,7 +1479,7 @@ export class StudioController {
             id,
             type: 'image',
             ...position,
-            props: { assetId, w, h },
+            props: { assetId, w, h, ...imageTexture(item.vertices) },
             meta: { rmBrush: 'rm-image', weftNativeImageUuid: bytesToUuidLE(item.uuid.value),
                 weftAnchorX: anchorOff?.dx ?? 0, weftAnchorY: anchorOff?.dy ?? 0 },
         }
@@ -1949,12 +1487,7 @@ export class StudioController {
 
     private createNativeImageAsset(filename: string, w: number, h: number): TLAssetId {
         const mime = /\.jpe?g$/i.test(filename) ? 'image/jpeg' : 'image/png'
-        // Load the asset through the API with auth as a DATA url; a bare URL
-        // would 401 in cloud mode and hit the wrong origin (it must use
-        // apiBase, not a relative path), and a blob: URL is rejected by
-        // tldraw's image-asset src validator ("invalid protocol") which crashes
-        // the editor. The shape is created now; the asset src is filled in when
-        // the authed fetch resolves so the image appears once ready.
+        // tldraw accepts a data URL. Replace the placeholder once the journal decrypts the asset.
         const assetId = AssetRecordType.createId()
         this.editor.createAssets([
             {
@@ -1982,10 +1515,7 @@ export class StudioController {
     private readonly loadingNativeImages = new Map<TLAssetId, AbortController>()
 
     private loadNativeImage(id: TLAssetId, filename: string, refresh = false): void {
-        if (!this.replicaScopeCurrent()) return
-        const scope = libraryCacheScope()
-        if (this.photoOwner && this.photoOwner !== scope) return
-        this.photoOwner ??= scope
+        if (!this.opts.notebook.current()) return
         const asset = this.editor.getAsset(id)
         if (asset?.type !== 'image' || asset.props.name !== filename) {
             this.nativeImageFiles.delete(id)
@@ -1997,133 +1527,144 @@ export class StudioController {
         this.nativeImageFiles.set(id, filename)
         const loading = new AbortController()
         this.loadingNativeImages.set(id, loading)
-        const path = `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`
         const install = (url: string | null) => {
-            if (this.disposed || !this.replicaScopeCurrent() || loading.signal.aborted || !url) return
+            if (this.disposed || !this.opts.notebook.current() || loading.signal.aborted || !url) return
             const live = this.editor.getAsset(id)
             if (live?.type === 'image' && live.props.name === filename && live.props.src !== url) {
-                this.remote(() => this.editor.updateAssets([{ ...live, props: { ...live.props, src: url } }]))
+                // An authenticated image may finish loading in a read-only preview.
+                this.remote(() => this.editor.store.put([{ ...live, props: { ...live.props, src: url } }]))
             }
         }
-        void fetchDataUrl(path, asset.props.mimeType ?? 'image/png', (url) => {
-            // A refresh keeps the already-visible image until validation succeeds.
-            const live = this.editor.getAsset(id)
-            if (live?.type === 'image' && live.props.src === EMPTY_PHOTO_SRC) install(url)
-        }, loading.signal).then(install).finally(() => {
+        void this.notebookImage(this.opts.notebook, filename).then(install).catch(() => {
+            if (!this.disposed && !loading.signal.aborted) this.opts.notebook.status({ error: 'Couldn’t load an image.' })
+        }).finally(() => {
             if (this.loadingNativeImages.get(id) === loading) this.loadingNativeImages.delete(id)
+        })
+    }
+
+    private async notebookImage(notebook: NotebookPage, name: string): Promise<string> {
+        if (!/^[a-z0-9_-]{1,128}\.(png|jpe?g)$/i.test(name)) throw Error()
+        const data = await notebook.asset(name)
+        if (!data) throw Error()
+        const blob = new Blob([data.slice()], { type: /\.png$/i.test(name) ? 'image/png' : 'image/jpeg' })
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader()
+            reader.onload = () => resolve(reader.result as string)
+            reader.onerror = () => reject(reader.error)
+            reader.readAsDataURL(blob)
         })
     }
 
     // ----- local edits -> engine -----
 
+    private editOverlay(id: TLShapeId): OverlayEdit {
+        const prior = this.pending.get(id)
+        const version = this.shapeEditVersion(id)
+        if (prior?.kind === 'overlay') {
+            prior.version = version
+            return prior
+        }
+        const edit: OverlayEdit = { kind: 'overlay', version, layer: this.activeLayer, projection: 'metadata' }
+        this.pending.set(id, edit)
+        return edit
+    }
+
     private queueArrow(id: TLShapeId): void {
         const arrow = this.editor.getShape(id)
-        if (arrow?.type !== 'arrow' || arrow.meta.detached) return
-        this.orderOnlyShapeIds.delete(id)
-        this.pendingShapeIds.add(id)
-        this.pendingShapeVersions.set(id, this.captureShapeEdit(id))
+        if (arrow?.type === 'arrow' && !arrow.meta.detached) this.editOverlay(id).projection = 'content'
+    }
+
+    private queueInk(id: TLShapeId, before: TLDrawShape | null): void {
+        const edit = this.pending.get(id)
+        // A pasted stroke belongs to the layer selected at the gesture.
+        // A later group transform needs the full pose but keeps that layer.
+        if (edit?.kind !== 'ink') this.pending.set(id, { kind: 'ink', before, layer: this.activeLayer })
+        else if (!before) edit.before = null
     }
 
     private noteChange(record: TLShape, before?: TLShape): void {
         if (record.typeName !== 'shape') return
-        const canceledDelete = this.pendingDeletes.delete(record.id)
-        if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
-            record.rotation === before.rotation && record.parentId === before.parentId) {
-            if (record.type === 'draw' && before.type === 'draw' &&
-                record.props.segments === before.props.segments && record.props.scaleX === before.props.scaleX &&
-                record.props.scaleY === before.props.scaleY) return
-            if (record.type === 'image' && before.type === 'image' &&
-                record.props.w === before.props.w && record.props.h === before.props.h) return
+        const prior = this.pending.get(record.id)
+        if (prior?.kind === 'delete') {
+            // Undo before the erase flushes resumes any earlier gesture.
+            if (prior.interrupted) this.pending.set(record.id, prior.interrupted)
+            else this.pending.delete(record.id)
         }
-        if (
-            record.type === 'image' &&
-            (record.meta as { rmBrush?: string })?.rmBrush === 'rm-image'
-        ) {
-            // Restoring a deletion that never reached the document keeps the
-            // original native item. A real move already in the queue still runs.
-            if (!before && canceledDelete) return
-            this.pendingImageMoves.add(record.id)
+        if (record.meta.rmBrush && !before) {
+            if (prior?.kind === 'delete') return
+            const erased = this.erased.get(record.id)
+            if (erased) this.pending.set(record.id, erased.interrupted ?? { kind: 'restore' })
+            else if (record.meta.weftCopyOf) {
+                if (record.type === 'image') this.pending.set(record.id, { kind: 'image' })
+                else this.queueInk(record.id, null)
+            }
             return
         }
-        // A FRAME is a true clipping container: its children are frame-local, so
-        // moving/rotating/resizing the frame updates ONLY the frame record and
-        // the children never re-fire — their tablet strokes would stay put while
-        // the frame moves. Re-enqueue the frame's syncable descendants so their
-        // projection (which composes the frame transform) refreshes. (Groups do
-        // NOT need this: tldraw bakes a group transform into the child records,
-        // which re-fire on their own — device-verified in projection-fidelity.)
-        if (record.type === 'frame') {
+        if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
+            record.rotation === before.rotation && record.parentId === before.parentId) {
+            if (sameNativeShapeGeometry(before, record)) return
+        }
+        if (record.meta.rmBrush) {
+            if (record.type === 'image' && record.meta.rmBrush === 'rm-image') {
+                this.pending.set(record.id, { kind: 'image' })
+            } else if (record.type === 'draw') {
+                this.queueInk(record.id, before?.type === 'draw' ? before : null)
+            }
+            return
+        }
+        // Containers can move without a change to any child record. We
+        // store page coordinates, so reproject leaves through the new parent.
+        if (record.type === 'group' || record.type === 'frame') {
+            if (!before || (record.x === before.x && record.y === before.y &&
+                record.rotation === before.rotation && record.parentId === before.parentId)) return
             for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
-                const d = this.editor.getShape(id)
-                if (d && SYNCABLE.has(d.type) && !(d.meta as { rmBrush?: string })?.rmBrush) {
-                    this.pendingShapeIds.add(d.id)
-                    this.pendingShapeVersions.set(d.id, this.captureShapeEdit(d.id))
-                }
+                const child = this.editor.getShape(id)
+                if (!child || child.meta.detached) continue
+                if (child.meta.rmBrush) {
+                    if (child.type === 'image') this.pending.set(id, { kind: 'image' })
+                    else this.queueInk(id, null)
+                } else if (SYNCABLE.has(child.type)) this.editOverlay(id).projection = 'content'
             }
             return
         }
         if (!SYNCABLE.has(record.type)) return
-        if ((record.meta as { rmBrush?: string })?.rmBrush) {
-            // tablet ink is engine-owned EXCEPT a user move/resize/rotate:
-            // bake that transform back into the doc on the next flush
-            if (record.type === 'draw' && !this.pendingInkTransforms.has(record.id)) {
-                this.pendingInkTransforms.set(record.id, before?.type === 'draw' ? before : null)
-            }
-            return
-        }
         // a detached shape is FROZEN: re-projecting it would re-render stale
         // props over the tablet's diverged ink and push erased strokes back
         // to the device. Only an explicit RE-ATTACH re-projects it.
         if ((record.meta as { detached?: boolean })?.detached) return
         // Store user intent before any display mask or asynchronous projection.
+        const edit = this.editOverlay(record.id)
         if (!before || before.opacity !== record.opacity) {
-            this.pendingOpacityWrites.set(record.id, { opacity: record.opacity, opacityVersion: this.version() })
+            edit.opacity = { opacity: record.opacity, opacityVersion: edit.version }
         }
-        // freehand shapes (draw, highlight) only sync once the stroke is done
-        if (
-            (record.type === 'draw' || record.type === 'highlight') &&
-            !(record as TLDrawShape).props.isComplete
-        )
+        if (isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)) {
+            edit.index = record.index
+        }
+        if ((record.type === 'draw' || record.type === 'highlight') && !(record as TLDrawShape).props.isComplete) {
+            edit.projection = 'drawing'
             return
-        const changedOrder = isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)
-        if (changedOrder) this.pendingBrowserOrder.set(record.id, record.index)
-        const checkProjection = changedOrder || this.orderOnlyShapeIds.has(record.id)
-        if (checkProjection) {
-            const sameProjection = before && before.parentId === record.parentId && before.type === record.type &&
-                before.x === record.x && before.y === record.y && before.rotation === record.rotation &&
-                before.opacity === record.opacity &&
-                (before.props === record.props || JSON.stringify(before.props) === JSON.stringify(record.props))
-            if (!sameProjection) this.orderOnlyShapeIds.delete(record.id)
-            else if (changedOrder && !this.pendingShapeIds.has(record.id)) this.orderOnlyShapeIds.add(record.id)
         }
-        this.pendingShapeIds.add(record.id)
-        this.pendingShapeVersions.set(record.id, this.captureShapeEdit(record.id))
-        if (this.labelDrafts && (!this.projectionReady(record) || this.labelDrafts.active(record.id))) {
-            this.labelDrafts.capture(record, this.labelBaseline(record.id))
-        }
+        // A metadata change never cancels an earlier content projection.
+        if (edit.projection === 'metadata' && (edit.index || edit.opacity) && before &&
+            before.parentId === record.parentId && before.type === record.type && before.x === record.x &&
+            before.y === record.y && before.rotation === record.rotation && isEqual(before.props, record.props)) return
+        edit.projection = 'content'
     }
 
     private schedule(): void {
         if (this.debounce) clearTimeout(this.debounce)
-        // Coalesces a burst of edits into one /ops POST. Kept short so the
-        // web->tablet handoff is snappy; the daemon no longer adds a fixed
-        // coalesce lead on top (it pulls the first edit immediately).
-        this.debounce = setTimeout(() => void this.flush().catch(() => {}), PUBLICATION_COALESCE_MS)
-    }
-
-    private hasUnprojectedShape(shapeId: string): boolean {
-        return this.pendingShapeIds.has(shapeId) || this.pendingDeletes.has(shapeId)
+        // A burst of edits shares a single journal revision.
+        this.debounce = setTimeout(() => void this.flush().catch(() => {}), EDIT_DEBOUNCE_MS)
     }
 
     private deferOpacityWhilePending(id: string): boolean {
-        if (!this.hasUnprojectedShape(id)) return false
-        this.deferredOpacityRepaints.add(id)
-        return true
+        const edit = this.pending.get(id as TLShapeId)
+        if (edit?.kind === 'overlay') edit.repaint = true
+        return edit?.kind === 'overlay' || edit?.kind === 'delete'
     }
 
-    private get hasQueuedShapeEdits(): boolean {
-        return this.pendingShapeIds.size > 0 || this.pendingDeletes.size > 0 ||
-            this.pendingImageMoves.size > 0 || this.pendingInkTransforms.size > 0
+    private get hasDeferredText(): boolean {
+        return [...this.pending.values()].some(edit => edit.kind === 'overlay' && edit.projection === 'deferred')
     }
 
     private trackCommand(work: Promise<void>): Promise<void> {
@@ -2132,37 +1673,23 @@ export class StudioController {
         return work
     }
 
-    private async applyLocal(ops: LocalOp[], render?: () => void, beforeEnqueue?: () => void, publishDelayMs = 0): Promise<void> {
+    private async applyLocal(ops: LocalOp[], render?: () => void): Promise<void> {
         if (this.disposed) return
-        const failedDraw = this.drawSaveFailed ? this.saveFailure : null
+        const failure = this.saveFailure
         try {
-            await this.session.apply(ops, beforeEnqueue, publishDelayMs)
+            await this.session.apply(ops, () => {
+                if (!this.disposed) render?.()
+            })
         } catch (error) {
             if (!this.disposed) {
                 this.saveFailure = Symbol()
-                if (render) this.renderAfterRetry.add(render)
-                if (this.drawStagePending) {
-                    this.drawSaveFailed = true
-                    this.opts.onStatus?.({ state: 'local-save-failed', detail: String(error) })
-                } else {
-                    this.opts.onStatus?.({ state: 'error', detail: String(error) })
-                }
+                if (this.drawStagePending) this.drawSaveFailed = true
+                this.opts.notebook.status({ error: 'Couldn’t save edits.' })
             }
-            // OfflineSession has already queued the ops. Retrying persistence
-            // must write that queue, never apply the same command twice.
             throw error
         }
-        if (!this.disposed) {
-            // A committed apply persists the entire current pending queue, so
-            // it also covers the exact failed stroke still in that queue.
-            if (failedDraw && failedDraw === this.saveFailure) {
-                this.clearSaveFailure(failedDraw)
-                for (const retryRender of this.renderAfterRetry) {
-                    if (this.renderAfterRetry.delete(retryRender)) retryRender()
-                }
-            }
-            render?.()
-        }
+        // The journal writes the whole queue, including any previous failure.
+        if (!this.disposed && failure) this.clearSaveFailure(failure)
     }
 
     private clearSaveFailure(failure: symbol | null): void {
@@ -2170,8 +1697,14 @@ export class StudioController {
         this.saveFailure = null
         if (this.drawSaveFailed) {
             this.drawSaveFailed = false
-            if (!this.drawStagePending) this.opts.onStatus?.(this.lastSessionStatus)
+            if (!this.drawStagePending) this.opts.notebook.status('saved')
         }
+    }
+
+    get idleNotebook() {
+        if (!this.opts.notebook.preview && !this.disposed && this.initialCameraReady.get() &&
+            !this.editor.inputs.getIsPointing() && !this.hasUnsavedEdits && !this.session.pendingCount) return this.session
+        return undefined
     }
 
     completeNavigationGesture(): void {
@@ -2192,9 +1725,18 @@ export class StudioController {
         // tldraw batches store listeners until the next animation frame.
         // Navigation must observe edits made in the same event as the click.
         this.editor?.store._flushHistory()
-        return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== null ||
-            (!!this.deviceTextConflict && !this.deviceTextConflict.saved) || !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
-            !!this.flushing || this.hasQueuedShapeEdits
+        return !!this.editor?.getEditingShapeId() || this.textCommands.length > 0 ||
+            !!this.deviceTextConflict || !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
+            !!this.flushing || this.pending.size > 0
+    }
+
+    private deferredLabels() {
+        return [...this.pending].flatMap(([id, edit]) => {
+            if (edit.kind !== 'overlay' || edit.projection !== 'deferred') return []
+            const shape = this.editor.getShape(id)
+            const text = shape && extractPlainText(shape.props as { richText?: unknown; text?: string })
+            return text ? [{ id, edit, shape, text }] : []
+        })
     }
 
     /** Keep the outgoing editor alive until its completed edits reach local storage. */
@@ -2206,34 +1748,39 @@ export class StudioController {
                 if (this.editor.getEditingShapeId()) this.editor.setEditingShape(null)
                 this.editor.store._flushHistory()
                 if (this.debounce) clearTimeout(this.debounce)
-                if (this.deviceTextWork) await this.deviceTextWork
-                if (this.deviceTextConflict && !this.deviceTextConflict.saved) throw new Error('Copy your text draft before leaving')
-                if (this.deviceTextDraft) await this.queueDeviceTextDraft(this.deviceTextDraft)
-                if (this.deviceTextConflict && !this.deviceTextConflict.saved) throw new Error('Copy your text draft before leaving')
+                if (this.textCommands.length || this.deviceTextWork) await this.flushText()
+                if (this.deviceTextConflict && this.opts.notebook.current()) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
-                // Background projection can defer a missing face. On an
-                // explicit navigation retry, let that face finish loading
-                // before deciding whether the editor can leave.
-                await Promise.all([...this.missingProjectionFonts()].map(key => this.ensureFont(key)))
                 await this.flush()
                 if (this.disposed) return
+                // A sign-out hides the editor before draining it. The owner
+                // can no longer correct rejected text in that tab.
+                const { notebook } = this.opts
+                if (!notebook.current() && notebook.pendingText && (this.deviceTextConflict || this.hasDeferredText)) {
+                    const draft = this.deviceTextConflict
+                    const labels = this.deferredLabels().filter(l => l.shape?.type === 'text')
+                    const text = [draft?.text, ...labels.map(l => l.text)].filter(Boolean).join('\n\n')
+                    if (text) await notebook.pendingText(text, true)
+                    if (draft && this.deviceTextConflict === draft) this.setDeviceTextConflict(null)
+                    for (const { id, edit, shape } of labels) {
+                        if (this.pending.get(id) === edit && this.editor.getShape(id) === shape) this.pending.delete(id)
+                    }
+                }
                 const missingFont = this.missingProjectionFonts().size > 0
-                const gestureInProgress = this.pendingInkTransforms.size > 0 && this.editor.inputs.getIsPointing()
-                if (missingFont || this.deferredTextProjection.size || gestureInProgress) throw new Error('Some edits could not be projected yet')
+                const gestureInProgress = [...this.pending.values()].some(edit =>
+                    edit.kind === 'overlay' ? edit.projection === 'drawing' :
+                        (edit.kind === 'ink' || edit.kind === 'image') && this.editor.inputs.getIsPointing())
+                if (missingFont || this.hasDeferredText || gestureInProgress) throw new Error('Some edits could not be projected yet')
                 const failure = this.saveFailure
-                const renders = [...this.renderAfterRetry]
                 await this.session.savePending()
                 if (this.disposed) return
                 this.clearSaveFailure(failure)
-                for (const render of renders) {
-                    if (this.renderAfterRetry.delete(render)) render()
-                }
                 this.rebuildSceneWhenIdle()
                 this.finishDrawStageIfDrained()
                 // Input can arrive while the IndexedDB transaction commits.
             } while (!this.disposed && this.hasUnsavedEdits)
         } catch (e) {
-            if (!this.deviceTextConflict) this.saveFailure = Symbol()
+            if (!this.deviceTextConflict && !this.textCommands.length) this.saveFailure = Symbol()
             throw e
         }
     }
@@ -2242,12 +1789,12 @@ export class StudioController {
         if (this.flushing) return this.flushing.then(
             () => this.flush(stageDraw),
             (error) => {
-                if (stageDraw && !this.disposed && this.hasQueuedShapeEdits) this.schedule()
+                if (stageDraw && !this.disposed && this.pending.size > 0) this.schedule()
                 throw error
             },
         )
         if (stageDraw && !this.hasOnlyFreshCompletedDraws()) {
-            if (this.hasQueuedShapeEdits) this.schedule()
+            if (this.pending.size > 0) this.schedule()
             return Promise.resolve()
         }
         const work = this.flushBatch(stageDraw)
@@ -2266,149 +1813,104 @@ export class StudioController {
         // if mixed work joins while a prior write commits. A resolved fast
         // path is not a durability signal. Only a successful drain is.
         if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
-            this.flushing || this.hasQueuedShapeEdits) return
+            this.flushing || this.pending.size > 0) return
         this.drawStagePending = false
-        this.opts.onStatus?.(this.lastSessionStatus)
+        this.opts.notebook.status('saved')
     }
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
         if (this.disposed) return
-        const missingFonts = this.missingProjectionFonts()
-        if (missingFonts.size) {
-            for (const key of missingFonts) {
-                if (this.loadingProjectionFonts.has(key)) continue
-                this.loadingProjectionFonts.add(key)
-                void this.ensureFont(key).then(font => {
-                    this.loadingProjectionFonts.delete(key)
-                    if (font && !this.disposed) this.schedule()
-                })
-            }
+        // A pending refresh can fire between pointer-up and the next frame.
+        if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
+        const missing = this.missingProjectionFonts()
+        if (missing.size) {
+            await Promise.all([...missing].map(key => this.ensureFont(key)))
+            if (this.disposed) return
         }
         const ops: LocalOp[] = []
 
-        for (const [shapeId, version] of this.pendingDeletes) {
-            this.labelDrafts?.confirmed(shapeId, this.labelDrafts.active(shapeId))
-            this.deferredOpacityRepaints.delete(shapeId)
-            this.pendingShapeIds.delete(shapeId)
-            this.deferredTextProjection.delete(shapeId)
-            this.pendingShapeVersions.delete(shapeId)
-            this.pendingOpacityWrites.delete(shapeId)
-            this.pendingBrowserOrder.delete(shapeId)
-            this.orderOnlyShapeIds.delete(shapeId)
-            // overlay shape?
-            if (this.session.currentOverlay.shapes.some((s) => s.shapeId === shapeId)) {
-                ops.push({ type: 'remove-shape', shapeId, version })
-                continue
-            }
-            // tablet ink?
-            const entry = [...this.inkShapes.entries()].find(([, id]) => id === shapeId)
-            if (entry) {
-                const [key] = entry
-                this.dropInkBinding(key)
-                const [authorUuid, clock] = splitKey(key)
-                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }] })
+        // Detach the batch before any journal await. New gestures always
+        // enter a fresh queue. Deferred edits keep all their fields.
+        const batch = this.pending
+        this.pending = new Map()
+        const overlay = new Map<TLShapeId, OverlayEdit>()
+        const replacements = new Map<TLShapeId, NativeReplacement>()
+        const inkMoves = new Map<TLShapeId, InkGesture>()
+        let deleting = false
+        let moving = false
+        for (const [id, edit] of batch) {
+            if (edit.kind === 'delete') {
+                deleting = true
+                if (this.session.currentOverlay.shapes.some(s => s.shapeId === id)) {
+                    ops.push({ type: 'remove-shape', shapeId: id, version: edit.version })
+                }
+            } else if (edit.kind === 'overlay') {
+                if (edit.projection === 'drawing') this.pending.set(id, edit)
+                else overlay.set(id, edit)
+            } else if (this.editor.getShape(id)) {
+                // A move and its erase can share a save. Bake the restored
+                // pose into one replacement, just as for an ordinary move.
+                if (this.editor.inputs.getIsPointing()) {
+                    this.pending.set(id, edit)
+                    moving = true
+                } else if (edit.kind === 'restore') {
+                    const erased = this.erased.get(id)
+                    if (erased) replacements.set(id, erased.placement)
+                } else if (edit.kind === 'ink') inkMoves.set(id, edit)
+                else {
+                    const op = this.projectImageMove(id)
+                    if (op) replacements.set(id, op)
+                }
             }
         }
-        this.pendingDeletes.clear()
-
-        // Wait for the end of a native gesture before capturing its geometry.
-        // Reflow may have arrived while the SDK still held its start positions.
-        const imageMoves = new Map<string, ImageMoveOp>()
-        let inkTransformKeys: string[] = []
-        if (!this.editor.inputs.getIsPointing()) {
-            for (const shapeId of this.pendingImageMoves) {
-                const op = this.projectImageMove(shapeId)
-                if (!op) continue
-                ops.push(op)
-                imageMoves.set(shapeId, op)
-            }
-            this.pendingImageMoves.clear()
-            inkTransformKeys = this.projectInkTransforms(ops)
-            this.pendingInkTransforms.clear()
-        } else if (this.pendingInkTransforms.size || this.pendingImageMoves.size) {
-            // Release need not produce a store change of its own.
-            this.schedule()
-        }
-
-        // Snapshot the queue after any pending font load so projection uses
-        // current editor records.
-        const batch = this.pendingShapeIds
-        this.pendingShapeIds = new Set()
-        const versions = this.pendingShapeVersions
-        this.pendingShapeVersions = new Map()
-        const opacityBatch = new Map<string, { opacity: number; opacityVersion: OpVersion }>()
-        for (const id of batch) {
-            const write = this.pendingOpacityWrites.get(id)
-            if (write) opacityBatch.set(id, write)
-            this.pendingOpacityWrites.delete(id)
-        }
-        const orderBatch = new Map(this.pendingBrowserOrder)
-        const orderOnly = this.orderOnlyShapeIds
-        this.orderOnlyShapeIds = new Set()
-        const orders = orderBatch.size > 0
-            ? new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape])) : undefined
-        let retries = 0
+        if (moving) this.schedule() // pointer release may emit no store change
+        const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
+        for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
+        if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
         const projected: string[] = []
-        const readyDrafts: { id: string; op: LocalOp; draft: NonNullable<ReturnType<LabelDrafts['active']>> }[] = []
-        for (const shapeId of this.projectionOrder(batch)) {
-            const shape = this.editor.getShape(shapeId as TLShapeId)
-            this.deferredTextProjection.delete(shapeId)
-            if (!shape) continue
-            const opacityWrite = opacityBatch.get(shapeId)
-            const captured = versions.get(shapeId) ?? this.captureShapeEdit(shapeId)
-            const editVersion = this.projectionVersion(shapeId, captured)
-            // noteChange skips detached shapes at ENQUEUE time, but a detach
-            // arriving inside the debounce window slips past it — projecting
-            // then re-renders stale props over the tablet's diverged ink and
-            // silently re-attaches (the D8 hazard the skip exists for).
-            if ((shape.meta as { detached?: boolean })?.detached) continue
-            const index = orderBatch.get(shapeId)
-            const captureOrder = index === shape.index && this.pendingBrowserOrder.get(shapeId) === index
-            const stored = orders?.get(shapeId)
-            const orderVersion = captureOrder && isPageId(shape.parentId) ? this.browserOrderVersion(stored) : undefined
-            if (orderOnly.has(shapeId) && !opacityWrite) {
-                if (stored && orderVersion && index !== undefined && stored.browserIndex !== index) {
-                    ops.push({ type: 'set-browser-index', shapeId, index, version: orderVersion })
+        let orders: Map<string, OverlayShape> | undefined
+        for (const shapeId of this.projectionOrder(overlay)) {
+            const shape = this.editor.getShape(shapeId)
+            // A tablet detach can arrive between capture and projection.
+            if (!shape || shape.meta.detached) continue
+            const edit = overlay.get(shapeId)!
+            const { index, version, opacity } = edit
+            const orderVersion = index === shape.index && isPageId(shape.parentId) ? version : undefined
+            if (edit.projection === 'metadata') {
+                if (opacity) ops.push({ type: 'set-opacity', shapeId, opacity: opacity.opacity, version: opacity.opacityVersion })
+                if (orderVersion && index !== undefined) {
+                    orders ??= new Map(this.session.currentOverlay.shapes.map(s => [s.shapeId, s]))
+                    const stored = orders.get(shapeId)
+                    if (stored && stored.browserIndex !== index) ops.push({ type: 'set-browser-index', shapeId, index, version })
                 }
                 continue
             }
-            const draft = this.labelDrafts?.active(shapeId)
-            if (draft && (!this.labelDrafts?.isCurrent() || draft.shape !== shape || this.labelBaseline(shapeId) !== draft.baseline)) continue
             const op = this.projectionReady(shape)
-                ? this.projectShape(shape, orderVersion, opacityWrite, editVersion)
+                ? this.projectShape(shape, orderVersion, opacity, version, edit.layer)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
-                if (this.labelDrafts) this.labelDrafts.capture(shape, this.labelBaseline(shapeId))
-                this.deferredTextProjection.add(shapeId)
-                this.pendingShapeIds.add(shapeId)
-                this.pendingShapeVersions.set(shapeId, captured)
-                if (opacityWrite && !this.pendingOpacityWrites.has(shapeId)) this.pendingOpacityWrites.set(shapeId, opacityWrite)
-                retries++
-                continue
-            }
-            if (op && draft) readyDrafts.push({ id: shapeId, op, draft })
-            else if (op) {
+                edit.projection = 'deferred'
+                this.pending.set(shapeId, edit)
+            } else if (op) {
                 ops.push(op)
                 projected.push(shapeId)
             }
         }
-        if (retries > 0) {
+        if (this.hasDeferredText) {
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
+            const text = this.deferredLabels().map(label => label.text).join('\n\n')
+            if (text) await this.opts.notebook.pendingText?.(text)
         }
 
-        for (const id of batch) {
-            if (!this.pendingShapeIds.has(id) && this.pendingBrowserOrder.get(id) === orderBatch.get(id)) {
-                this.pendingBrowserOrder.delete(id)
-            }
-        }
         if (ops.length && !this.disposed) {
             const orderChanged = ops.some(op => op.type === 'set-browser-index' ||
                 (op.type === 'upsert-shape' && op.shape.browserIndex !== undefined))
             if (orderChanged) this.collectSplitBrowserTies(ops)
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
-                if (imageMoves.size) this.rebindMovedImages(imageMoves)
+                if (transforms.length) this.rebindTransformedInk(transforms)
+                if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 const wonByPeer = ops.some(op => {
@@ -2421,76 +1923,68 @@ export class StudioController {
                         (winner.ts === submitted.ts && winner.actor > submitted.actor))
                 })
                 if (wonByPeer) this.reconcileToSessionState()
+                else if (this.hasHiddenLayers) this.applyLayerVisibility()
+                else for (const op of ops) {
+                    // Avoid walking the page on every stroke when all layers are visible.
+                    if (op.type === 'upsert-shape' && op.layer) this.overlayLayers.set(op.shape.shapeId, op.layer)
+                }
                 // The local gesture may introduce or dissolve a paint-index
                 // tie. Our own echo won't request a repaint.
                 if (orderChanged || this.browserOrderNeedsRefresh || this.browserOrderTies.size > 0) {
                     this.remote(() => this.applyBrowserOrderTies())
                 }
-                if (inkTransformKeys.length > 0) this.rebindTransformedInk(inkTransformKeys)
-            }, undefined, stageDraw ? PUBLICATION_COALESCE_MS : 0)
+            })
         }
-        // A held label cannot prevent other shapes from being durably enqueued.
-        // Recheck inside the engine's serialized write, after any competing pull.
-        for (const { id, op, draft } of readyDrafts) {
-            if (op.type !== 'upsert-shape') continue
-            const authority = this.session.relayViewAuthority
-            const stale = new Error('Label draft changed before enqueue')
-            try {
-                await this.session.apply([op], () => {
-                    if (!this.labelDrafts?.isCurrent() || this.labelDrafts.active(id) !== draft ||
-                        this.editor.getShape(id as TLShapeId) !== draft.shape || this.labelBaseline(id) !== draft.baseline) throw stale
-                })
-            } catch (error) {
-                if (error !== stale && !this.disposed) this.opts.onStatus?.({ state: 'error', detail: String(error) })
-                continue
-            }
-            if (this.disposed) break
-            const winner = this.session.currentOverlay.shapes.find(shape => shape.shapeId === id)
-            if (winner?.version.ts === op.shape.version.ts && winner.version.actor === op.shape.version.actor &&
-                winner.renderRevision === op.shape.renderRevision) {
-                // A newer edit can arrive while this tab's first projection is committing.
-                // Advance its guard only from that exact predecessor on this relay.
-                const latest = this.labelDrafts?.active(id)
-                if (authority === this.session.relayViewAuthority && winner.state === 'live' &&
-                    latest?.shape === this.editor.getShape(id as TLShapeId) &&
-                    this.labelDrafts?.rebaseAfterConfirmed(id, draft, this.labelBaseline(id))) {
-                    this.schedule()
-                }
-                this.labelDrafts?.confirmed(id, draft)
-                this.projectedShapeIds.add(id)
-            }
-        }
-        if (!this.disposed && this.deferredOpacityRepaints.size) this.applyDeferredOpacity(batch)
+        if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
+        if (!this.disposed) this.applyDeferredOpacity(overlay)
         if (!this.disposed && this.pendingAnchorReflow) {
             if (this.editor.inputs.getIsPointing()) {
                 this.schedule()
             } else {
+                // Another drag may have landed while this batch was saving.
+                this.editor.store._flushHistory()
                 this.pendingAnchorReflow = false
                 this.refreshTextLayout()
             }
         }
     }
 
-    private applyDeferredOpacity(batch: ReadonlySet<string>): void {
-        // A peer patch skipped during a local edit may not be sent again.
-        this.editor.store._flushHistory()
-        const ready: string[] = []
-        for (const id of batch) {
-            if (!this.deferredOpacityRepaints.has(id) || this.hasUnprojectedShape(id) || this.pendingDeletes.has(id)) continue
-            this.deferredOpacityRepaints.delete(id)
-            ready.push(id)
+    /** A tombstone no longer carries a value. Keep the original samples
+     * or placement for Undo on this canvas. */
+    private eraseNative(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]): void {
+        const doc = this.session.document
+        const resolver = new RefResolver(doc)
+        for (const [id, source] of doc.tree().walk()) {
+            if (source.kind !== 'image' && source.kind !== 'line') continue
+            const item = resolver.toRef(id)
+            if (!item) continue
+            const key = itemRefKey(item)
+            const shape = this.inkShapes.get(key)
+            const edit = shape && batch.get(shape)
+            if (!shape || edit?.kind !== 'delete') continue
+            this.erased.set(shape, {
+                placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
+                interrupted: edit.interrupted,
+            })
+            this.dropInkBinding(key)
+            ops.push({ type: 'remove-ink', items: [item] })
         }
+    }
+
+    private applyDeferredOpacity(batch: ReadonlyMap<TLShapeId, OverlayEdit>): void {
+        // A peer patch skipped during a local edit may not be sent again.
+        const deferred = [...batch].flatMap(([id, edit]) => edit.repaint ? [id] : [])
+        if (!deferred.length) return
+        this.editor.store._flushHistory()
+        const ready = deferred.filter(id => !this.deferOpacityWhilePending(id))
         if (!ready.length) return
         const accepted = new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
         const updates: { id: TLShapeId; type: string; opacity: number }[] = []
         for (const id of ready) {
             const winner = accepted.get(id)
-            const live = this.editor.getShape(id as TLShapeId)
-            if (!winner || !live || live.type !== overlayShapeType(winner.kind)) continue
-            const masked = this.layerMaskedShapes.has(live.id)
-            const shown = displayOpacity(winner)
-            if (masked) this.layerMaskedShapes.set(live.id, shown)
-            const opacity = masked ? 0 : shown
+            const live = this.editor.getShape(id)
+            if (!winner || !live || live.type !== overlayShapeType(winner)) continue
+            const opacity = displayOpacity(winner)
             if (live.opacity !== opacity) updates.push({ id: live.id, type: live.type, opacity })
         }
         if (updates.length) {
@@ -2498,14 +1992,6 @@ export class StudioController {
         }
     }
 
-    /** Device typed text (RootText), linearized for the read-only overlay. */
-    /**
-     * Apply a device typed-text edit (the page's text COLUMN): create /
-     * insert / delete / restyle, minted under our author identity through
-     * the text CRDT. Publishes via the snapshot path (no op form yet); the
-     * anchored ink reflows on the next render because anchor offsets are
-     * recomputed from the updated text.
-     */
     editRootText(edit: RootTextEdit): Promise<void> {
         return this.trackCommand(this.applyRootText(edit))
     }
@@ -2520,31 +2006,21 @@ export class StudioController {
         await this.flush()
     }
 
-    private async applyRootText(
-        edit: Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>,
-        basis?: Extract<LocalOp, { type: 'edit-root-text' }>,
-        beforeEnqueue?: () => void,
-    ): Promise<void> {
+    private async applyRootText(edit: RootTextEdit): Promise<void> {
+        await this.prepareRootTextEdit()
         if (this.disposed) return
-        const op = this.session.captureRootTextEdit({ type: 'edit-root-text', ...edit }, basis)
-        try {
-            await this.prepareRootTextEdit()
-            if (this.disposed) return
-            await this.applyLocal([op], () => {
-                this.requestSceneRebuild()
-                void this.settleDeviceFonts()
-                this.onMetaChanged?.()
-            }, beforeEnqueue)
-        } finally {
-            this.session.releaseCapturedRootText(op)
-        }
+        await this.applyLocal([{ type: 'edit-root-text', ...edit }], () => {
+            this.requestSceneRebuild()
+            void this.settleDeviceFonts()
+            this.onMetaChanged?.()
+        })
     }
 
     /** Ordered live char id keys of the root text — the positional map the
      *  device-text commit diff aligns against the editor string (one entry
      *  per visible code point). */
     rootTextPositions(): { key: string }[] {
-        const text = this.session.document.tree().rootText
+        const text = this.session.visibleText
         if (!text) return []
         return rootTextCharPositions(text)
             .filter((c) => !c.deleted)
@@ -2561,13 +2037,13 @@ export class StudioController {
         // an echo landing between keystrokes teleported the cursor and the
         // next characters landed at position 0 (" EDITEDHello device...").
         // Remember the exact native state behind the shape the user saw.
-        if (this.editor.getEditingShapeId() === id || (this.renderedDeviceText && this.deviceTextDraft)) return
+        // A rejected draft keeps its rich text and the revision it was typed against.
+        if (this.editor.getEditingShapeId() === id || this.textCommands.length || this.deviceTextConflict?.editable) return
         const doc = this.session.document
-        const text = doc.tree().rootText
+        const text = this.session.visibleText
+        this.opts.onHiddenText?.(!this.session.canEditText)
         const block = doc.rootTextBlock
         const existing = this.editor.getShape(id)
-        if (this.renderedDeviceText) this.session.releaseCapturedRootText(this.renderedDeviceText.anchorBasis)
-        this.renderedDeviceText = null
         if (!text || !block) {
             this.projectedDeviceText = null
             if (existing) this.remote(() => this.editor.deleteShapes([id]))
@@ -2575,14 +2051,6 @@ export class StudioController {
         }
         const paragraphs = linearizeRootText(text)
         const richText = paragraphsToRichText(paragraphs)
-        if (import.meta.env.PUBLIC_GUARDED_SAVES === '1') {
-            this.renderedDeviceText = {
-                richText,
-                nativeBasis: this.nativeTextSignature(),
-                anchorBasis: this.session.captureRootTextBasis(rootTextCharPositions(text)
-                    .filter(char => !char.deleted).map(char => crdtIdKey(char.id))),
-            }
-        }
         const measure = canvasMeasure()
         const layout = layoutText(paragraphs, text.width, measure)
         // per-LINE hit boxes (shape-space px): the shape is clickable on its
@@ -2641,26 +2109,15 @@ export class StudioController {
                 this.editor.createShape({ ...record, parentId, index } as never)
             }
         })
-        // Pending ops can mutate the working block in place. Retain its bytes,
-        // not a reference that would change under an open editor.
-        this.projectedDeviceText = { native: writeBlocks([block]), richText,
-            ...(import.meta.env.PUBLIC_SCOPED_EXACT_SAVES === '1' && this.snapshotRecoveryScope() &&
-                { typedBasis: nativeTextPlanBasis(doc) }) }
+        const shape = this.editor.getShape(id)
+        this.projectedDeviceText = {
+            state: this.textHistory.observe(doc),
+            richText: shape?.type === 'device-text' ? shape.props.richText : richText,
+        }
     }
 
     get canEditDeviceText(): boolean {
-        return !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
-    }
-
-    private ownsDeviceTextConflicts(): boolean {
-        return this.replicaScopeCurrent() && this.deviceTextScope !== null &&
-            this.deviceTextScope === libraryViewScope()
-    }
-
-    private deviceTextConflictPrefix(): string | null {
-        if (!this.deviceTextScope) return null
-        const page = [this.opts.docId, this.opts.pageId].map(encodeURIComponent).join('/')
-        return `device-text-draft/${this.deviceTextScope}/${page}/`
+        return !!this.session?.canEditText && !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
@@ -2668,75 +2125,28 @@ export class StudioController {
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
     }
 
-    private async restoreDeviceTextConflict(replacing: StudioController['deviceTextConflict'] = null): Promise<void> {
-        const prefix = this.deviceTextConflictPrefix()
-        try {
-            for (const key of prefix && this.ownsDeviceTextConflicts() ? await storage.keys(prefix) : []) {
-                if (this.disposed || !this.ownsDeviceTextConflicts()) return
-                const bytes = await storage.get(key)
-                if (!bytes) continue
-                try {
-                    const richText = JSON.parse(new TextDecoder().decode(bytes)) as TLRichText
-                    const text = richTextToLines(richText).map((line) => line.text).join('\n')
-                    if (this.disposed || !this.ownsDeviceTextConflicts() || this.deviceTextConflict !== replacing) return
-                    this.setDeviceTextConflict({ text, richText, key, saved: true })
-                    return
-                } catch {
-                    // Preserve unreadable bytes; continue looking for a valid draft.
-                }
-            }
-        } catch {
-            // An unavailable cache is not a valid draft to display.
-        }
-        if (!this.disposed && this.replicaScopeCurrent() && replacing &&
-            this.deviceTextConflict === replacing && (!prefix || this.ownsDeviceTextConflicts())) {
-            this.setDeviceTextConflict(null)
-        }
+    startDeviceTextEdit() {
+        this.textMark = this.editor.markHistoryStoppingPoint('reMarkable text')
     }
 
-    private async preserveDeviceTextConflict(richText: TLRichText, text: string): Promise<void> {
-        const prefix = this.deviceTextConflictPrefix()
-        let key: string | null = null
-        if (prefix) {
-            try {
-                const destination = prefix + uuidv4()
-                await storage.set(destination, new TextEncoder().encode(JSON.stringify(richText)))
-                key = destination
-            } catch {
-                // Do not promise survival when the browser rejected the draft write.
-            }
-        }
-        // A completed write still belongs to the original owner even if
-        // the account changed while IndexedDB was committing it.
-        if (!this.disposed && (!prefix || this.ownsDeviceTextConflicts())) {
-            this.setDeviceTextConflict({ text, richText, key, saved: key !== null })
-        }
+    editDeviceTextDraft(): void {
+        const draft = this.deviceTextConflict
+        const id = 'shape:device-text' as TLShapeId
+        const base = this.projectedDeviceText
+        if (!draft?.editable || !base || !this.editor.getShape(id)) return
+        this.setDeviceTextConflict(null)
+        this.editor.setCurrentTool('select')
+        // Re-enter from the original projection. Undo of the corrected edit
+        // must return there, even if the user drew between attempts.
+        this.remote(() => this.editor.updateShape({ id, type: 'device-text', props: { richText: base.richText } }))
+        this.editor.setEditingShape(id)
+        if (this.editor.getEditingShapeId() !== id) this.setDeviceTextConflict(draft)
+        else this.editor.updateShape({ id, type: 'device-text', props: { richText: draft.richText } })
     }
 
-    async useCurrentDeviceText(): Promise<void> {
-        const conflict = this.deviceTextConflict
-        if (!conflict) return
-        if (conflict.key) {
-            const prefix = this.deviceTextConflictPrefix()
-            if (!prefix || !this.ownsDeviceTextConflicts() || !conflict.key.startsWith(prefix)) return
-            await storage.delete(conflict.key)
-        }
-        if (this.disposed || this.deviceTextConflict !== conflict) return
-        await this.restoreDeviceTextConflict(conflict)
-        if (!this.disposed) this.syncDeviceTextShape()
-    }
-
-    private nativeTextSignature(): string {
-        return nativeTextPlanBasis(this.session.document)
-    }
-
-    private nativeTextFence(): () => void {
-        const expected = this.nativeTextSignature()
-        return () => {
-            if (this.nativeTextSignature() !== expected) {
-                throw new Error('This text changed while you were editing. The local draft is still open.')
-            }
-        }
+    useCurrentDeviceText(): void {
+        this.setDeviceTextConflict(null)
+        this.syncDeviceTextShape()
     }
 
     /** Commit a finished device-text edit (tldraw's TipTap doc): flatten to
@@ -2744,241 +2154,95 @@ export class StudioController {
      *  paragraph styles where the user changed a node KIND. */
     commitDeviceText(richText: TLRichText): Promise<void> {
         if (!this.canEditDeviceText) return this.deviceTextWork ?? Promise.resolve()
-        return this.queueDeviceTextDraft({ richText, base: this.projectedDeviceText, guardedBasis: this.renderedDeviceText })
+        return this.queueText({ richText, base: this.projectedDeviceText })
     }
 
-    private queueDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
-        this.deviceTextDraft = draft
-        const work = this.commitDeviceTextDraft(draft)
-        this.deviceTextWork = work
-        void work.finally(() => {
-            if (this.deviceTextWork === work) this.deviceTextWork = null
-        }).catch(() => {})
-        return work
+    // The canvas moves its history cursor synchronously. Keep every command
+    // until the corresponding local save finishes, including back-to-back Undo.
+    private queueText(command: TextCommand) {
+        this.textCommands.push(command)
+        return this.flushText()
     }
 
-    private async commitDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
+    private flushText(): Promise<void> {
+        return this.deviceTextWork ??= this.drainText().finally(() => { this.deviceTextWork = null })
+    }
+
+    private async drainText(): Promise<void> {
         try {
-            const lines = richTextToLines(draft.richText)
-            if (draft.guardedBasis) {
-                await this.commitGuardedDeviceText(lines, draft.guardedBasis)
-            } else {
-                const renderedTextBasis = draft.base?.typedBasis
-                const exactBasis = this.session.exactTypedSaveBasis
-                const typedBasis = exactBasis && renderedTextBasis === this.nativeTextSignature() ? exactBasis : undefined
+            while (this.textCommands.length && !this.disposed) {
                 await this.prepareRootTextEdit()
                 if (this.disposed) return
-                const conflict = await this.session.applyStableLocalBatch((stage) => {
-                    if (this.disposed) return false
-                    const current = this.session.document.rootTextBlock
-                    if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined) ||
-                        (renderedTextBasis !== undefined && renderedTextBasis !== this.nativeTextSignature())) {
-                        // Leaving an unchanged editor should simply show the peer edit.
-                        return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
-                    }
-                    this.stageDeviceText(lines, (edit) => stage({ type: 'edit-root-text', ...edit }))
-                    return false
-                }, renderedTextBasis === undefined ? undefined : {
-                    renderedBasis: renderedTextBasis,
-                    ...(typedBasis && { exactBasis: typedBasis }),
-                })
-                if (conflict) await this.preserveDeviceTextConflict(draft.richText, lines.map((line) => line.text).join('\n'))
+                await this.saveText(this.textCommands[0]!)
+                this.textCommands.shift()
             }
         } catch (error) {
             this.deviceTextSaveFailed = true
-            if (!this.disposed) this.opts.onStatus?.({ state: 'text-save-failed', detail: String(error) })
+            if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t save text.' })
             throw error
         }
-        if (this.deviceTextDraft === draft) this.deviceTextDraft = null
+        if (this.disposed) return
         if (this.deviceTextSaveFailed) {
             this.deviceTextSaveFailed = false
-            if (!this.disposed) this.opts.onStatus?.(this.lastSessionStatus)
+            this.opts.notebook.status('saved')
         }
-        if (!this.disposed) {
-            this.requestSceneRebuild()
-            void this.settleDeviceFonts()
-            this.onMetaChanged?.()
-        }
+        this.requestSceneRebuild()
+        void this.settleDeviceFonts()
+        this.onMetaChanged?.()
     }
 
-    private stageDeviceText(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
-        try {
-            const draft = lines.map((l) => l.text).join('\n')
-            const text = this.session.document.tree().rootText
-            const current = text
-                ? linearizeRootText(text)
-                      .map((p) => p.spans.map((sp) => sp.text).join(''))
-                      .join('\n')
-                : ''
-            if (draft !== current || !text) {
-                const positions = text
-                    ? this.rootTextPositions()
-                    : ([] as { key: string }[])
-                // positions has one entry per VISIBLE code point of `current`
-                // (including the '\n' separators). Compare in code points, not
-                // UTF-16 units, so an emoji/astral char doesn't desync the map
-                // and drop the edit (#79). `current`'s only '\n' are separators.
-                const currentCp = [...current]
-                if (text && positions.length !== currentCp.length) {
-                    throw new Error('Device text position map is out of sync')
+    private async saveText(command: TextCommand) {
+        const { richText } = command
+        const lines = richTextToLines(richText)
+        const previous = 'from' in command ? command.from : command.base?.richText
+        const formatted = !lines.every(plainParagraph) || (!!previous && !richTextToLines(previous).every(plainParagraph))
+        const result = await this.session.applyStableLocalBatch(stage => {
+            if (this.disposed) return false
+            const before = this.session.document
+            requireTextLayout(before)
+            const current = before.rootTextBlock
+            if ('from' in command) {
+                const inverse = this.textHistory.inverse(command.from, richText, before)
+                if (!inverse) return false
+                const { deleteKeys, inserts } = inverse
+                if (deleteKeys.length || inserts.length) stage({ type: 'edit-root-text', deleteKeys, inserts })
+                if (!inverse.formatted) return false
+            } else {
+                const { base } = command
+                if (base ? base.state !== this.textHistory.observe(before) : !!current) {
+                    return !base || !isEqual(lines, richTextToLines(base.richText))
                 }
-                // Multi-region diff (Myers): touch ONLY the code points that
-                // changed, leaving untouched '\n' separators matched so their
-                // paragraph style + anchored ink survive an edit that spans two
-                // non-adjacent lines (#78). Each insert anchors after a
-                // surviving code point (never one being deleted).
-                const diff = diffCodePoints(currentCp, [...draft])
-                const deleteKeys = diff.deletes.map((i) => positions[i]!.key)
-                const inserts = diff.inserts.map((ins) => ({
-                    afterKey: ins.after >= 0 ? positions[ins.after]!.key : null,
-                    text: ins.text,
-                }))
-                stage({
-                    ...(text ? {} : { create: {} }),
-                    ...(inserts.length ? { inserts } : {}),
-                    ...(deleteKeys.length ? { deleteKeys } : {}),
-                })
+                const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
+                    () => this.rootTextPositions().map(p => p.key))
+                if (edit) stage({ type: 'edit-root-text', ...edit })
             }
-            // style pass: apply only where the node KIND differs from the
-            // stored style's kind. The deviceStyle attr (the style the node
-            // was BUILT from, carried through TipTap edits) breaks ties so
-            // BOLD/CHECKBOX/CHECKED survive splits and reorders.
-            const after = this.session.document.tree().rootText
-            if (!after) return
-            const paras = linearizeRootText(after)
-            const anchors: string[] = [crdtIdKey(END_MARKER)]
-            for (const c of rootTextCharPositions(after)) {
-                if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
+            this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
+            return false
+        }).catch((error: unknown) => {
+            // An invalid edit needs a correction. Retrying only helps if
+            // the local write failed, so leave those errors in the queue.
+            if (!(error instanceof PageTextError)) throw error
+            return error
+        })
+        if (result instanceof PageTextError || result.result) {
+            const issue = result instanceof PageTextError ? { problem: result.message, editable: 'base' in command } : {}
+            this.setDeviceTextConflict({ richText, text: lines.map(line => line.text).join('\n'), ...issue })
+            if ('base' in command && !this.disposed) {
+                this.editor.store._flushHistory()
+                if (this.textMark) this.editor.bailToMark(this.textMark)
             }
-            // xochitl keys EACH paragraph's style to its opener id, which can be
-            // a TOMBSTONED char (restyle-then-retype leaves the old style on the
-            // dead opener — a first-char for para 0, a '\n' for later ones). A
-            // stale style on that shadow OVERRIDES the anchor the web writes to,
-            // so the device renders the wrong style forever even though our own
-            // read agrees with our write (no kind-diff fires). Reconcile every
-            // paragraph's shadow anchors to its target style (device-probed
-            // 2026-07-10/12, PROBE-v1..v4 / PROBE-nonfirst / PROBE-npfix).
-            const shadowsByPara = paragraphStyleShadows(after)
-            const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
-            for (let i = 0; i < Math.min(lines.length, paras.length); i++) {
-                const line = lines[i]!
-                const old = line.deviceStyle ?? paras[i]!.style
-                const prior = paras[i]!
-                const priorKind = nodeKindForParagraph(prior)
-                const bullet = line.kind === 'bullet' || line.kind === 'bullet2'
-                const priorDepth = listDepthForParagraph(prior, priorKind)
-                const sameStyle = priorKind === line.kind && (!bullet || priorDepth === line.listDepth)
-                const nativeList = (priorKind === 'bullet' || priorKind === 'bullet2') &&
-                    isNativeIndentedPlain(prior.style, prior.indentLevel)
-                const deeperBullet = bullet && (line.listDepth ?? 0) >= 2
-                const write = (sameStyle && nativeList) || deeperBullet
-                    ? { value: nativeList ? prior.style : 1 }
-                    : styleForNodeKind(line.kind, old)
-                const extra = write.extra ? [...write.extra] : undefined
-                // Numbered lists ignore a carried bullet depth, but leaving it on
-                // an explicitly unlisted paragraph would turn it back into a bullet.
-                const unlisting = line.kind === 'paragraph' && priorDepth !== undefined &&
-                    prior.indentLevel !== undefined
-                const indent = bullet && !sameStyle
-                    ? deeperBullet ? line.listDepth : null
-                    : unlisting ? null : undefined
-                if (!sameStyle) {
-                    styles.push([anchors[i]!, write.value, extra, indent])
-                }
-                // Reconcile this paragraph's shadow anchors. Fires independent of
-                // the kind-diff above, since the device can disagree with our
-                // anchor read while our model looks self-consistent.
-                for (const key of shadowsByPara.get(i) ?? []) {
-                    const cur = after.styles.get(key)
-                    // compare VALUE and the style EXTRA (size/indent): H2/H3 are
-                    // value 1 + a size extra, so a shadow already at value 1
-                    // (plain) still needs the extra or it renders as plain.
-                    const curExtra = cur?.extra
-                    const expected = paragraphStyleWriteExtra(curExtra, write.extra, indent)
-                    const differs =
-                        !cur ||
-                        cur.value !== write.value ||
-                        (curExtra?.length ?? 0) !== (expected?.length ?? 0) ||
-                        (expected?.some((b, j) => b !== curExtra![j]) ?? false)
-                    if (differs) styles.push([key, write.value, extra, indent])
-                }
-            }
-            if (styles.length) stage({ styles })
-            // marks pass: reconcile inline bold/italic (rm format codes 1-4)
-            this.stageDeviceTextMarks(lines, stage)
-        } catch (err) {
-            console.error('weft: device-text commit failed:', err)
-            throw err
-        }
+        } else if (result.saved && previous) this.textHistory.remember(richText, previous, result.saved, formatted)
+        this.textMark = undefined
     }
 
-    /** Stage the mark changes on the same local transaction as the draft. */
-    private stageDeviceTextMarks(lines: RichLine[], stage: (edit: RootTextEdit) => void): void {
-        const text = this.session.document.tree().rootText
-        if (!text) return
-        const marks = this.planDeviceInlineMarks(text, lines, false)
-        if (marks) stage(marks)
-    }
-
-    private async commitGuardedDeviceText(
-        lines: RichLine[],
-        basis: NonNullable<StudioController['renderedDeviceText']>,
-    ): Promise<void> {
-        const before = richTextToLines(basis.richText)
-        const current = before.map(line => line.text).join('\n')
-        const concurrent = basis.nativeBasis !== this.nativeTextSignature()
-        const plain = (lines: RichLine[]) => lines.every(line => line.kind === 'paragraph' &&
-            (line.deviceStyle === null || line.deviceStyle === 0 || line.deviceStyle === 1) &&
-            line.indentLevel === undefined && line.segments.every(segment => !segment.bold && !segment.italic))
-        const compatible = plain(before) && plain(lines) && before.length === lines.length
-        if (concurrent && JSON.stringify(before) === JSON.stringify(lines)) return
-        if (concurrent && !compatible) {
-            throw new Error('This text changed on the tablet while you were editing. The local draft was kept.')
-        }
-        const edit = this.planDeviceTextContent(current, basis.anchorBasis.deleteKeys!, lines,
-            !!this.session.document.rootTextBlock)
-        // A compatible plain change doesn't replace tablet paragraph or
-        // inline styles, and needs no extra planning clone.
-        if (compatible) {
-            if (edit) await this.applyRootText(edit, basis.anchorBasis)
-            return
-        }
-        const fence = this.nativeTextFence()
-        const plan = this.session.planRootText((doc, add) => {
-            if (edit) add({ type: 'edit-root-text', ...edit }, basis.anchorBasis)
-            const text = doc.rootTextBlock?.text
-            if (!text || linearizeRootText(text).length !== lines.length) {
-                throw new Error('Could not plan native paragraphs against the pinned edit')
-            }
-            const styles = this.planDeviceParagraphStyles(text, lines)
-            if (styles.length) add({ type: 'edit-root-text', styles })
-            const marks = this.planDeviceInlineMarks(text, lines, true)
-            if (marks) add({ type: 'edit-root-text', ...marks })
-        }, basis.anchorBasis)
-        if (!plan.length) return
-        try {
-            if (this.debounce) clearTimeout(this.debounce)
-            await this.ensureFont()
-            if (this.disposed) return
-            this.editor.store._flushHistory()
-            await this.flush()
-            if (this.disposed) return
-            await this.applyLocal(plan, () => {
-                this.requestSceneRebuild()
-                this.onMetaChanged?.()
-            }, fence)
-        } finally {
-            for (const edit of plan) this.session.releaseCapturedRootText(edit)
-        }
-    }
-
-    private planDeviceTextContent(current: string, positions: readonly string[], lines: RichLine[], hasText: boolean) {
+    private planDeviceTextContent(current: string, lines: RichLine[], hasText: boolean, keys: () => readonly string[]) {
         const draft = lines.map(line => line.text).join('\n')
         if (draft === current && hasText) return null
         // Native IDs are indexed by code points, including newline separators.
         // Untouched separators keep their paragraph style and anchored ink.
         const currentCp = [...current]
-        if (positions.length !== currentCp.length) throw new Error('Device text position map is out of sync')
+        const positions = keys()
+        if (positions.length !== currentCp.length) throw new PageTextError(422, 'Weft couldn’t match this text to the page.')
         const diff = diffCodePoints(currentCp, [...draft])
         const deleteKeys = diff.deletes.map(index => positions[index]!)
         const inserts = diff.inserts.map(ins => ({
@@ -2992,11 +2256,17 @@ export class StudioController {
         }
     }
 
-    private planDeviceParagraphStyles(
-        after: Text,
+    // Use the paragraph openers and character IDs after the text edit.
+    private stageDeviceFormatting(
+        after: Text | undefined,
         lines: RichLine[],
+        stage: (edit: Extract<LocalOp, { type: 'edit-root-text' }>) => void,
     ) {
+        if (!after) throw new Error('Missing native text')
         const paras = linearizeRootText(after)
+        // TipTap displays one empty paragraph for a native column with no items.
+        if (!paras.length && lines.length === 1 && !lines[0]!.text) return
+        if (paras.length !== lines.length) throw new PageTextError(422, 'Weft couldn’t save this paragraph layout.')
         const anchors: string[] = [crdtIdKey(END_MARKER)]
         for (const c of rootTextCharPositions(after)) {
             if (c.offset === -1 && !c.deleted) anchors.push(crdtIdKey(c.id))
@@ -3011,7 +2281,7 @@ export class StudioController {
         // 2026-07-10/12, PROBE-v1..v4 / PROBE-nonfirst / PROBE-npfix).
         const shadowsByPara = paragraphStyleShadows(after)
         const styles: NonNullable<Extract<LocalOp, { type: 'edit-root-text' }>['styles']> = []
-        for (let i = 0; i < Math.min(lines.length, paras.length); i++) {
+        for (let i = 0; i < lines.length; i++) {
             const line = lines[i]!
             const old = line.deviceStyle ?? paras[i]!.style
             const prior = paras[i]!
@@ -3056,14 +2326,9 @@ export class StudioController {
                 if (differs) styles.push(styleEdit(key))
             }
         }
-        return styles
-    }
+        if (styles.length) stage({ type: 'edit-root-text', styles })
 
-    private planDeviceInlineMarks(
-        text: Text,
-        lines: RichLine[],
-        strict: boolean,
-    ) {
+        // Inline marks refer to the same character IDs as paragraph styles.
         const target: { bold: boolean; italic: boolean }[] = []
         for (const line of lines) {
             for (const seg of line.segments) {
@@ -3075,14 +2340,11 @@ export class StudioController {
                 }
             }
         }
-        const plan = planFormatEdits(text, target)
-        if (!plan) {
-            if (strict) throw new Error('Could not plan native marks against the pinned edit')
-            console.error('weft: mark reconcile skipped (text diff not settled)')
-            return
-        }
+        const plan = planFormatEdits(after, target)
+        if (!plan) throw new PageTextError(422, 'Weft couldn’t save this formatting.')
         if (plan.deleteIds.length === 0 && plan.inserts.length === 0) return
-        const edits = {
+        stage({
+            type: 'edit-root-text',
             ...(plan.deleteIds.length
                 ? { deleteKeys: plan.deleteIds.map((id) => crdtIdKey(id)) }
                 : {}),
@@ -3094,8 +2356,7 @@ export class StudioController {
                       })),
                   }
                 : {}),
-        }
-        return edits
+        })
     }
 
     // ----- layers -----
@@ -3134,12 +2395,16 @@ export class StudioController {
     }
 
     setActiveLayer(ref: LayerRef): void {
+        this.editor.store._flushHistory()
         this.activeLayer = ref
         this.onLayersChanged?.()
     }
 
     async createLayer(label: string): Promise<void> {
-        await this.trackCommand(this.applyLocal([{ type: 'create-layer', label }], () => this.onLayersChanged?.()))
+        await this.trackCommand(this.applyLocal([{ type: 'create-layer', label }], () => {
+            this.applyLayerVisibility()
+            this.onLayersChanged?.()
+        }))
     }
 
     async setLayerVisible(ref: LayerRef, visible: boolean): Promise<void> {
@@ -3149,23 +2414,69 @@ export class StudioController {
         }))
     }
 
-    private layerMaskedShapes = new Map<TLShapeId, number>()
+    private hasHiddenLayers = false
+    private readonly overlayLayers = new Map<string, LayerRef>()
+    private readonly hiddenShapes = atom<ReadonlySet<TLShapeId>>('Hidden notebook shapes', new Set())
+
+    isLayerHidden(id: TLShapeId): boolean {
+        return this.hiddenShapes.get().has(id)
+    }
+
+    private canvasTargets(ids: TLShapeId[]): TLShapeId[] {
+        const hidden = this.hiddenShapes.get()
+        if (!hidden.size && !ids.includes('shape:device-text' as TLShapeId)) return ids
+        const allowed = ids.filter(id => {
+            if (id === 'shape:device-text' || hidden.has(id)) return false
+            if (!hidden.size) return true
+            if (this.editor.getShape(id)?.type !== 'group') return true
+            for (const child of this.editor.getShapeAndDescendantIds([id])) {
+                if (this.isLayerHidden(child)) return false
+            }
+            return true
+        })
+        return allowed.length === ids.length ? ids : allowed
+    }
+
+    private setHiddenShapes(ids: Set<TLShapeId>): void {
+        const previous = this.hiddenShapes.get()
+        if (previous.size === ids.size && [...ids].every(id => previous.has(id))) return
+        this.hiddenShapes.set(ids)
+        // Visibility is display state. Leave the stored opacity, bindings and
+        // Undo history untouched, including for an edit waiting to be saved.
+        if (ids.size) this.editor.run(() => {
+            this.editor.setSelectedShapes(this.canvasTargets(this.editor.getSelectedShapeIds()))
+            this.editor.setErasingShapes(this.canvasTargets(this.editor.getErasingShapeIds()))
+        }, { history: 'ignore' })
+        this.onPaperProInkImported?.()
+    }
 
     /** Hide/show every editor shape according to its layer's visibility. */
     private applyLayerVisibility(): void {
         const doc = this.session.document
-        const hidden = new Set(
-            doc
-                .layers()
-                .filter((l) => !l.visible)
-                .map((l) => crdtIdKey(l.nodeId)),
-        )
-        // Use live group links to expand hidden layers to every descendant.
-        const children = hidden.size ? new Map<string, string[]>() : undefined
+        const layers = doc.layers()
+        this.hasHiddenLayers = layers.some(layer => !layer.visible)
+        if (!this.hasHiddenLayers && layers.length < 2) {
+            this.overlayLayers.clear()
+            return this.setHiddenShapes(new Set())
+        }
+        // Resolve each native group to its containing layer once for the page.
+        const owners = new Map(layers.map(layer => [crdtIdKey(layer.nodeId), {
+            ref: layerIdToRef(doc, layer.nodeId), visible: layer.visible,
+        }]))
+        // Only new drawings follow the active layer. Keep the user's
+        // selection unless it is hidden and another layer can accept ink.
+        if (this.hasHiddenLayers) {
+            const active = this.activeLayer
+            const roots = [...owners.values()]
+            const selected = active ? roots.find(({ ref }) =>
+                ref.authorUuid === active.authorUuid && ref.clock === active.clock) : roots[0]
+            if (!selected?.visible) this.activeLayer = roots.find(layer => layer.visible)?.ref ?? active
+        }
+        const children = new Map<string, string[]>()
         const parentOf = new Map<string, string>()
         const resolver = new RefResolver(doc)
         for (const block of doc.blocks) {
-            if (children && block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
+            if (block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
                 const parent = crdtIdKey(block.parentId)
                 const group = crdtIdKey(block.nodeId)
                 const siblings = children.get(parent)
@@ -3183,58 +2494,35 @@ export class StudioController {
                 parentOf.set(itemRefKey(ref), crdtIdKey(block.parentId))
             }
         }
-        if (children) {
-            const pending = [...hidden]
-            while (pending.length) {
-                const parent = pending.pop()!
-                for (const group of children.get(parent) ?? []) {
-                    if (hidden.has(group)) continue
-                    hidden.add(group)
-                    pending.push(group)
-                }
+        const pending = [...owners.keys()]
+        while (pending.length) {
+            const parent = pending.pop()!
+            for (const group of children.get(parent) ?? []) {
+                if (owners.has(group)) continue
+                owners.set(group, owners.get(parent)!)
+                pending.push(group)
             }
         }
-        this.remote(() => {
-            const updates: { id: TLShapeId; type: string; opacity: number }[] = []
-            const maskedShapes = new Map<TLShapeId, number>()
-            const apply = (shapeId: TLShapeId, itemKey: string | undefined, shown = 1) => {
-                if (!itemKey) return
-                const parent = parentOf.get(itemKey)
-                if (!parent) return
-                const shape = this.editor.getShape(shapeId)
-                if (!shape) return
-                // Keep the editor's unsent value through an unrelated peer repaint,
-                // including a hide/show before the edit reaches the overlay.
-                const visibleOpacity = this.deferOpacityWhilePending(shapeId)
-                    ? (shape.opacity === 0 ? this.layerMaskedShapes.get(shapeId) ?? 0 : shape.opacity)
-                    : shown
-                const masked = hidden.has(parent)
-                if (masked) maskedShapes.set(shapeId, visibleOpacity)
-                const want = masked ? 0 : visibleOpacity
-                if (shape.opacity !== want) {
-                    updates.push({ id: shape.id, type: shape.type, opacity: want })
-                }
+        const masked = new Set<TLShapeId>()
+        const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
+        for (const [key, id] of this.inkShapes) {
+            if (layerOf(key)?.visible === false) masked.add(id)
+        }
+        // An overlay edit can replace all of its native parts together.
+        for (const shape of this.session.currentOverlay.shapes) {
+            // Refresh live placements, leaving erased shapes for local Undo.
+            this.overlayLayers.delete(shape.shapeId)
+            for (const part of shape.rendered) for (const item of part.items) {
+                const owner = layerOf(itemRefKey(item))
+                if (!owner) continue
+                if (!this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
+                if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
             }
-            for (const [itemKey, shapeId] of this.inkShapes) apply(shapeId, itemKey)
-            for (const overlayShape of this.session.currentOverlay.shapes) {
-                const firstItem = overlayShape.rendered[0]?.items[0]
-                apply(
-                    overlayShape.shapeId as TLShapeId,
-                    firstItem ? itemRefKey(firstItem) : undefined,
-                    displayOpacity(overlayShape),
-                )
-            }
-            this.layerMaskedShapes = maskedShapes
-            if (updates.length) {
-                this.editor.run(() => this.editor.updateShapes(updates as never), { ignoreShapeLock: true })
-            }
-        })
+        }
+        this.setHiddenShapes(masked)
     }
 
-    /**
-     * Stage a dropped or pasted PNG/JPEG and its intended native placement
-     * together when the browser supports restart recovery.
-     */
+    /** The image bytes and placement commit in one notebook revision. */
     private registerImageDrop(): void {
         type FilesContent = {
             type: 'files'
@@ -3254,10 +2542,8 @@ export class StudioController {
             const { x, y } = center
             const target = this.listLayers().find((layer) => layer.active)
             const insert = async () => {
-                if (this.imageOwnerBinding) await this.imageOwnerBinding
-                else if (this.imageOwner === null) await this.bindImageOwner()
-                const scope = this.currentImageScope()
-                const ownerIsCurrent = () => !!scope && scope === this.currentImageScope()
+                const notebook = this.opts.notebook
+                const ownerIsCurrent = () => !this.disposed && notebook.current()
                 const checkTarget = () => {
                     if (!ownerIsCurrent()) throw new Error('The notebook account changed')
                     const layers = this.listLayers()
@@ -3265,34 +2551,17 @@ export class StudioController {
                         throw new Error('The original layer is no longer available')
                     }
                 }
-                const placementAuthority = this.session.imagePlacementAuthority ?? ''
                 const ext = file.type === 'image/jpeg' ? 'jpg' : 'png'
-                const assetUuid = uuidv4()
+                const assetUuid = crypto.randomUUID()
                 const filename = `${assetUuid}.${ext}`
-                let width: number
-                let height: number
-                let placementAssetHash: string | undefined
-                let bytes: Uint8Array
-                try {
-                    if (this.imageOwner === null) throw new Error('Connect to verify the notebook account before saving a photo')
-                    checkTarget()
-                    const buffer = await file.arrayBuffer()
-                    bytes = new Uint8Array(buffer)
-                    if (this.interruptedImageRecovery === 'enabled') {
-                        placementAssetHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', buffer)),
-                            n => n.toString(16).padStart(2, '0')).join('')
-                    }
-                    const bitmap = await createImageBitmap(file)
-                    ;({ width, height } = bitmap)
-                    bitmap.close()
-                    checkTarget()
-                } catch (error) {
-                    if (!this.disposed) this.opts.onStatus?.({
-                        state: 'error',
-                        detail: `Image was not inserted: ${String(error)}. Paste or drop it again to retry.`,
-                    })
-                    throw error
-                }
+                if (file.size > 20 * 1024 * 1024) throw Error('Photo exceeds 20 MiB')
+                checkTarget()
+                const buffer = await file.arrayBuffer()
+                const bytes = new Uint8Array(buffer)
+                const bitmap = await createImageBitmap(file)
+                const { width, height } = bitmap
+                bitmap.close()
+                checkTarget()
 
                 // Natural pixels as ink units, capped to a sane page footprint.
                 const scale = Math.min(1, 900 / Math.max(width, height))
@@ -3307,47 +2576,42 @@ export class StudioController {
                     ...(target ? { layer: target.ref } : {}),
                     vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
                 }
+                this.insertingPhotos.add(filename)
                 try {
-                    if (placementAssetHash) {
-                        await this.session.stageImagePlacement({ ...placement, placementAuthority, placementAssetHash }, bytes)
-                    } else {
-                        // Keep the existing upload until the browser and relay can recover it.
-                        await this.opts.transport.putAsset(this.opts.docId, this.opts.pageId, filename, bytes, ownerIsCurrent)
-                        await seedAssetBytes(
-                            `/api/documents/${this.opts.docId}/pages/${this.opts.pageId}/assets/${encodeURIComponent(filename)}`,
-                            bytes,
-                            scope,
-                        )
-                        checkTarget()
-                        await this.applyLocal([placement], () => {
-                            this.remote(() => this.renderInkItems(this.ownedItemKeys()))
-                        })
+                    await this.session.insertJournalImage(placement, bytes)
+                    if (ownerIsCurrent()) {
+                        this.renderInkItems(this.ownedItemKeys(), filename)
+                        if (this.hasHiddenLayers) this.applyLayerVisibility()
                     }
-                } catch (error) {
-                    if (!this.disposed) this.opts.onStatus?.({
-                        state: 'error',
-                        detail: placementAssetHash ? String(error) : `Image was not inserted: ${String(error)}. Paste or drop it again to retry.`,
-                    })
-                    throw error
+                } finally {
+                    this.insertingPhotos.delete(filename)
                 }
             }
-            // Departure must see the command before its first asynchronous
-            // stage. The canvas handler has no caller to surface rejections.
-            return this.trackCommand(insert()).catch(() => {})
+            return this.trackCommand(insert()).catch(() => {
+                if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t add this image. Paste or drop it again to retry.' })
+            })
         })
     }
 
     /** Project a dragged/resized/rotated rm-image shape to a move-image op. */
-    private projectImageMove(shapeId: string): ImageMoveOp | null {
-        const shape = this.editor.getShape(shapeId as TLShapeId)
+    private projectImageMove(shapeId: TLShapeId): NativeReplacement | null {
+        const shape = this.editor.getShape(shapeId)
         if (!shape || shape.type !== 'image') return null
-        const entry = [...this.inkShapes.entries()].find(([, id]) => id === shape.id)
-        if (!entry) return null
-        const [key] = entry
-        const [authorUuid, clock] = splitKey(key)
-        const props = shape.props as { w: number; h: number }
+        // Undo and Duplicate can share one flush. The source may still
+        // be a tombstone, but only the original gets its old paint slot.
+        const entries = [...this.inkShapes]
+        const live = entries.find(([, id]) => id === shapeId)
+        const restore = this.erased.get(shapeId)?.placement
+        const copy = shape.meta.weftCopyOf
+        const origin = !live && !restore && typeof copy === 'string' && isShapeId(copy) ? copy : undefined
+        const erased = restore ?? (origin && this.erased.get(origin)?.placement)
+        const entry = live ?? (origin && entries.find(([, id]) => id === origin))
+        const item = erased?.item ?? (entry && itemFromKey(entry[0]))
+        const source = erased?.source ?? (entry && this.inkImageSources.get(entry[0]))
+        if (!item || source?.kind !== 'image') return null
+        const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
-        const off = this.inkShapeOff.get(key) ?? NO_ANCHOR
+        const off = (live && this.inkShapeOff.get(live[0])) ?? shapeAnchor(shape)
         const corners = mapToRmSpace(
             [
                 { x: 0, y: 0 },
@@ -3358,37 +2622,50 @@ export class StudioController {
             { x: shape.x, y: shape.y, rotation: shape.rotation,
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
-        const uv = [
-            [0, 0],
-            [1, 0],
-            [1, 1],
-            [0, 1],
-        ]
-        const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
-        return { type: 'move-image', item: { authorUuid, clock }, vertices }
+        const vertices = imageVertices(source.vertices, corners, props)
+        if (live) return { type: 'move-image', item, vertices }
+        return { type: restore ? 'restore-ink' : 'copy-ink', item, source: { ...source, vertices } }
     }
 
-    /** Keep the editor shape (and its Undo history) bound to the exact
-     * replacement minted for its move. One asset may have many placements. */
-    private rebindMovedImages(moves: ReadonlyMap<string, ImageMoveOp>): void {
+    /** Keep the exact replacement bound to its editor ID and Undo history.
+     * One asset may have many placements. Never borrow a sibling's ID. */
+    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
         let needsRefresh = false
-        for (const [shapeId, op] of moves) {
-            const oldKey = itemRefKey(op.item)
-            const replacement = this.session.imageMoveTarget(op)
-            const newKey = replacement && itemRefKey(replacement)
-            const boundShape = this.inkShapes.get(oldKey)
-            if (!newKey || boundShape !== shapeId || this.inkShapes.has(newKey)) {
-                needsRefresh = true
-                continue
+        for (const [id, op] of replacements) {
+            const replacement = this.session.nativeTarget(op)
+            const key = replacement && itemRefKey(replacement)
+            if (op.type !== 'move-image') {
+                this.erased.delete(id)
+                if (!key || this.inkShapes.has(key)) {
+                    this.remote(() => this.editor.deleteShape(id))
+                    continue
+                }
+                const shape = this.editor.getShape(id)
+                if (shape) {
+                    this.inkShapeOff.set(key, shapeAnchor(shape))
+                    // The new placement now has its own native identity.
+                    if (shape.meta.weftCopyOf) this.remote(() => {
+                        const meta = { ...shape.meta }
+                        delete meta.weftCopyOf
+                        this.editor.store.put([{ ...shape, meta }])
+                    })
+                }
+                if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
+                else this.inkImageSources.set(key, op.source)
+            } else {
+                const oldKey = itemRefKey(op.item)
+                if (!key || this.inkShapes.has(key) || this.inkShapes.get(oldKey) !== id) {
+                    needsRefresh = true
+                    continue
+                }
+                const off = this.inkShapeOff.get(oldKey)
+                const image = this.inkImageSources.get(oldKey)
+                this.dropInkBinding(oldKey)
+                if (off) this.inkShapeOff.set(key, off)
+                if (image) this.inkImageSources.set(key, { ...image, vertices: op.vertices })
             }
-            const off = this.inkShapeOff.get(oldKey)
-            this.dropInkBinding(oldKey)
-            this.inkShapes.set(newKey, boundShape)
-            this.inkImageQuads.set(newKey, op.vertices)
-            if (off) this.inkShapeOff.set(newKey, off)
+            this.inkShapes.set(key, id)
         }
-        // If the source disappeared, render the current document without
-        // borrowing a shape ID from some other placement of the same photo.
         if (needsRefresh) this.reconcileToSessionState()
     }
 
@@ -3396,9 +2673,11 @@ export class StudioController {
      *  transform-ink op replaces each touched item's points with its current
      *  on-canvas geometry (ink units, anchor offset removed; widths from the
      *  ORIGINAL per-point meta so repeated bakes never compound). Returns the
-     *  old item keys for post-apply rebinding. */
-    private projectInkTransforms(ops: LocalOp[]): string[] {
-        if (this.pendingInkTransforms.size === 0) return []
+     *  operations for post-apply rebinding. */
+    private projectInkTransforms(
+        ops: LocalOp[], moves: ReadonlyMap<TLShapeId, InkGesture>, placements: Map<TLShapeId, NativeReplacement>,
+    ): InkTransform[] {
+        if (!moves.size) return []
         const doc = this.session.document
         const resolver = new RefResolver(doc)
         const keyByShape = new Map<string, string>()
@@ -3410,20 +2689,21 @@ export class StudioController {
         const referenced = new Set<string>()
         for (const sh of this.session.currentOverlay.shapes)
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
-        const items: Extract<LocalOp, { type: 'transform-ink' }>['items'] = []
-        const keys: string[] = []
-        for (const [shapeId, before] of this.pendingInkTransforms) {
-            const shape = this.editor.getShape(shapeId as TLShapeId)
+        const items: InkTransform[] = []
+        for (const shapeId of this.projectionOrder(moves)) {
+            const { before, layer } = moves.get(shapeId)!
+            const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
-            if (!key || referenced.has(key)) continue
-            const [authorUuid, clock] = splitKey(key)
-            const id = resolver.toId({ authorUuid, clock })
+            const restore = this.erased.get(shapeId)?.placement
+            if (key && referenced.has(key)) continue
+            const ref = key ? itemFromKey(key) : null
+            const id = ref && resolver.toId(ref)
             const block = id ? doc.findLineItem(id) : null
-            if (!block || block.deletedLength > 0 || !block.line) continue
+            if (key && (!block?.line || block.deletedLength > 0)) continue
             // Portable replay can represent a plain v2 block exactly.
             // Other native records still use the existing transform path.
-            if (before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
+            if (key && ref && block?.line && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
                 sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
                 block.extraData.length === 0 && block.extraValueData.length === 0) {
                 const dx = shape.x - before.x
@@ -3435,7 +2715,7 @@ export class StudioController {
                         y: (parent.b * dx + parent.d * dy) / RM_SCALE,
                     }
                     items.push({
-                        ref: { authorUuid, clock },
+                        ref,
                         // Older clients can still replay a queued move via the
                         // baked-point form if the browser build is rolled back.
                         points: block.line.points.map(point => ({
@@ -3445,7 +2725,6 @@ export class StudioController {
                         })),
                         translation,
                     })
-                    keys.push(key)
                 }
                 continue
             }
@@ -3458,13 +2737,14 @@ export class StudioController {
             } catch {
                 continue
             }
-            if (rel.length < 2) continue
+            if (!rel.length) continue
             const xf = this.editor.getShapePageTransform(shape)
-            const off = this.inkShapeOff.get(key) ?? { dx: 0, dy: 0 }
+            const off = key ? this.inkShapeOff.get(key) : restore && shapeAnchor(shape)
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
-            const orig = block.line.points
+            const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
+            if (!orig.length) continue
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
                 const base = orig[Math.min(i, orig.length - 1)]!
@@ -3479,36 +2759,47 @@ export class StudioController {
                               width: Math.max(1, Math.round(src.width * wScale)),
                           }
                         : { width: Math.max(1, Math.round(base.width * wScale)) }),
-                    x: abs.x / RM_SCALE - off.dx,
-                    y: abs.y / RM_SCALE - off.dy,
+                    x: abs.x / RM_SCALE - (off?.dx ?? 0),
+                    y: abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
             })
-            items.push({ ref: { authorUuid, clock }, points })
-            keys.push(key)
+            if (key && ref) {
+                items.push({ ref, points })
+            } else if (restore?.source.kind === 'line') {
+                placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
+            } else if (shape.meta.weftCopyOf) {
+                // Clipboard data outlives the original page, author slots and anchors.
+                const pen = penStyle(shape.meta)
+                const argb = shape.meta.rmArgb
+                if (pen) placements.set(shapeId, {
+                    type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
+                    ...(layer && { layer }),
+                    source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
+                })
+            }
         }
         if (items.length) ops.push({ type: 'transform-ink', items })
-        return keys
+        return items
     }
 
-    /** After a transform-ink apply, the items were re-keyed (tombstone +
-     *  re-add with moveId): rebind the live editor shapes to the new keys so
-     *  the next reconcile keeps them instead of delete/recreate. */
-    private rebindTransformedInk(oldKeys: string[]): void {
-        const wanted = new Set(oldKeys)
+    /** Bind the exact allocation, even when a fork remapped the move's source. */
+    private rebindTransformedInk(items: InkTransform[]): void {
+        const wanted = new Map<string, string>()
+        for (const item of items) {
+            const target = this.session.nativeTarget(item)
+            if (target) wanted.set(itemRefKey(target), itemRefKey(item.ref))
+        }
         const doc = this.session.document
         const resolver = new RefResolver(doc)
         for (const block of doc.blocks) {
-            if (block.type !== 'sceneLineItem' || block.deletedLength > 0 || !block.line?.moveId)
-                continue
-            const oldRef = resolver.toRef(block.line.moveId)
-            if (!oldRef) continue
-            const oldKey = itemRefKey(oldRef)
-            if (!wanted.has(oldKey)) continue
+            if (block.type !== 'sceneLineItem' || block.deletedLength > 0 || !block.line?.moveId) continue
+            const ref = resolver.toRef(block.itemId)
+            if (!ref) continue
+            const newKey = itemRefKey(ref)
+            const oldKey = wanted.get(newKey)
+            if (!oldKey) continue
             const shapeId = this.inkShapes.get(oldKey)
             if (shapeId === undefined) continue
-            const newRef = resolver.toRef(block.itemId)
-            if (!newRef) continue
-            const newKey = itemRefKey(newRef)
             const off = this.inkShapeOff.get(oldKey)
             this.dropInkBinding(oldKey)
             this.inkShapes.set(newKey, shapeId)
@@ -3517,73 +2808,37 @@ export class StudioController {
         }
     }
 
-    /** Wall-clock LWW version for an edit (D7): ts = client wall-clock now,
-     *  actor = this client's id. Stamped at edit-capture so the edit-time
-     *  timestamp — not a later apply/rebase time — decides same-id conflicts. */
-    private version(): OpVersion {
-        return { ts: Date.now(), actor: this.opts.clientId }
-    }
-
-    /** Capture content order before debounce and projection; a leaping peer
-     * clock affects only edits to the same browser shape. */
+    // A local gesture follows every write to this shape that the browser
+    // has seen. Other shapes and the time spent rendering do not affect it.
     private shapeEditVersion(id: string): OpVersion {
         const overlay = this.session?.currentOverlay
-        const accepted = overlay?.shapes.find(shape => shape.shapeId === id)?.version?.ts
-        const deleted = overlay?.tombstones?.[id]?.ts
-        const prior = Math.max(accepted ?? 0, deleted ?? 0, this.issuedShapeVersions.get(id) ?? 0)
+        const shape = overlay?.shapes.find(s => s.shapeId === id)
+        const prior = Math.max(shape?.version.ts ?? 0, shape?.opacityVersion?.ts ?? 0,
+            shape?.browserIndexVersion?.ts ?? 0, overlay?.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
         const ts = Math.max(Date.now(), Number.isSafeInteger(prior + 1) ? prior + 1 : 0)
         this.issuedShapeVersions.set(id, ts)
         return { ts, actor: this.opts.clientId }
-    }
-
-    private captureShapeEdit(id: string): { stamp: OpVersion; revision?: string } {
-        return {
-            stamp: this.shapeEditVersion(id),
-            revision: this.session?.currentOverlay.shapes.find(shape => shape.shapeId === id)?.renderRevision,
-        }
-    }
-
-    private projectionVersion(id: string, captured: { stamp: OpVersion; revision?: string }): OpVersion {
-        const accepted = this.session.currentOverlay.shapes.find(shape => shape.shapeId === id)
-        // Opacity and ordering can advance the carrier operation while the
-        // projected content stays unchanged. Preserve those writes alongside
-        // this edit, but never restamp an edit over a changed projection.
-        if (captured.revision && accepted?.renderRevision === captured.revision &&
-            accepted.version?.ts >= captured.stamp.ts && Number.isSafeInteger(accepted.version.ts + 1)) {
-            return { ...captured.stamp, ts: accepted.version.ts + 1 }
-        }
-        return captured.stamp
-    }
-
-    private browserOrderVersion(stored: OverlayShape | undefined): OpVersion | undefined {
-        const version = this.version()
-        const seen = (stored?.browserIndexVersion ?? stored?.version)?.ts
-        if (seen !== undefined && seen >= version.ts) {
-            if (!Number.isSafeInteger(seen + 1)) return
-            version.ts = seen + 1
-        }
-        return version
     }
 
     private storedOpacity(shapeId: string): number {
         return shapeOpacity(this.session.currentOverlay.shapes.find(shape => shape.shapeId === shapeId)?.opacity) ?? 1
     }
 
-    private projectionOrder(batch: Set<string>): Iterable<string> {
-        if (batch.size < 2) return batch
-        const fresh = new Set(batch)
+    private projectionOrder(batch: ReadonlyMap<TLShapeId, unknown>): Iterable<TLShapeId> {
+        if (batch.size < 2) return batch.keys()
+        const fresh = new Set<string>(batch.keys())
         for (const shape of this.session.currentOverlay.shapes) fresh.delete(shape.shapeId)
-        if (fresh.size < 2) return batch
+        if (fresh.size < 2) return batch.keys()
 
         // New strokes append to the native layer. The SDK's event order can
         // differ from its paint order, especially when duplicating groups.
         const ordered = this.editor.getCurrentPageShapesSorted()
             .filter((shape) => fresh.has(shape.id))
             .map((shape) => shape.id)
-        if (ordered.length < 2) return batch
+        if (ordered.length < 2) return batch.keys()
         const reordered = new Set<string>(ordered)
         let next = 0
-        return Array.from(batch, (id) => reordered.has(id) ? ordered[next++]! : id)
+        return Array.from(batch.keys(), (id) => reordered.has(id) ? ordered[next++]! : id)
     }
 
     private projectShape(
@@ -3591,16 +2846,16 @@ export class StudioController {
         orderVersion?: OpVersion,
         opacityWrite?: { opacity: number; opacityVersion: OpVersion },
         version = this.shapeEditVersion(shape.id),
+        target = this.activeLayer,
     ): LocalOp | null | typeof RETRY_TEXT_PROJECTION {
-        const previous = shape.type === 'arrow'
-            ? this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id)?.props
-            : undefined
+        const kind = shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind']
+        const prior = this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id && record.kind === kind)
         const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
-            kind: shape.type as OverlayShape['kind'],
+            kind,
             props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
-                previous && typeof previous === 'object' ? previous : undefined) : shape.props,
+                prior?.props && typeof prior.props === 'object' ? prior.props : undefined) : shape.props,
             x: page?.e ?? shape.x,
             y: page?.f ?? shape.y,
             rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,
@@ -3610,7 +2865,19 @@ export class StudioController {
             renderRevision: hashOf(shape, this.editor),
             version,
         }
+        // Capture both writers before a rebase. A replica applying this edit
+        // may have a different predecessor, even with identical visible fields.
+        const sameProps = prior && isEqual(prior.props, base.props)
+        const samePose = prior && prior.x === base.x && prior.y === base.y && prior.rotation === base.rotation
+        if (sameProps && samePose && !orderVersion && !opacityWrite && prior.state === 'live' &&
+            prior.coordinateSpace === base.coordinateSpace && prior.renderRevision === base.renderRevision) return null
+        base.propsVersion = sameProps ? prior.propsVersion ?? prior.version : version
+        base.poseVersion = samePose ? prior.poseVersion ?? prior.version : version
 
+        // The selected layer is for new shapes. A move or a bound arrow
+        // redraw must keep the original placement, even after a page switch.
+        const existing = prior || this.session.currentOverlay.tombstones?.[shape.id]
+        const layer = this.overlayLayers.get(shape.id) ?? (existing ? undefined : target)
         switch (shape.type) {
             case 'draw': {
                 const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper(shape))
@@ -3632,14 +2899,14 @@ export class StudioController {
                             partKey: `contour:${i}`,
                             strokes: [stroke],
                         })),
-                        ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                        ...(layer && { layer }),
                     }
                 }
                 return {
                     type: 'upsert-shape',
-                    shape: { ...base, kind: 'draw-native' },
+                    shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'highlight': {
@@ -3659,9 +2926,9 @@ export class StudioController {
                 for (const p of ink.points) p.width = Math.round(p.width * 3.2)
                 return {
                     type: 'upsert-shape',
-                    shape: { ...base, kind: 'draw-native' },
+                    shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'text': {
@@ -3712,7 +2979,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'geo':
@@ -3749,7 +3016,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'note': {
@@ -3773,7 +3040,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             default:
@@ -4235,236 +3502,17 @@ export class StudioController {
 
     // ----- engine -> view -----
 
-    private onPatches(patches: readonly ViewPatch[]): void {
-        // a reconcile already in flight when the page was switched away can
-        // resolve after dispose(); the editor is shared and persistent, so a
-        // dead session must never paint its page onto whatever page is shown now.
-        if (this.disposed || !this.replicaScopeCurrent()) return
-        // A peer update can land before the SDK delivers this frame's user
-        // changes. Record those edits before resolving their display gaps.
-        if (this.opts.replica?.guardedSaves || this.browserOrderTies.size) this.editor.store._flushHistory()
-        let inkChanged = false
-        let visibilityChanged = false
-        let orderChanged = false
-        const replacements = new Map<string, OverlayShape>()
-        for (const patch of patches) {
-            if (patch.type === 'shape-upserted') replacements.set(patch.shape.shapeId, patch.shape)
-            else if (patch.type === 'shape-removed') replacements.delete(patch.shapeId)
-        }
-        const paintInk = () => {
-            if (!inkChanged) return
-            inkChanged = false
-            this.renderInkItems(this.ownedItemKeys())
-        }
-        const applyPatch = (patch: ViewPatch) => {
-            switch (patch.type) {
-                case 'ink-added': {
-                    inkChanged = visibilityChanged = true
-                    break
-                }
-                case 'ink-removed': {
-                    const toDelete: TLShapeId[] = []
-                    for (const ref of patch.items) {
-                        const id = this.inkShapes.get(itemRefKey(ref))
-                        if (!id) continue
-                        // an rm-image being moved/resized right now: the device
-                        // re-keyed its item, but deleting the shape would drop
-                        // the user's drag before its exact source can be resolved on flush
-                        if (this.pendingImageMoves.has(id)) continue
-                        toDelete.push(id)
-                        this.dropInkBinding(itemRefKey(ref))
-                    }
-                    if (toDelete.length) this.editor.deleteShapes(toDelete)
-                    break
-                }
-                case 'shape-edited': {
-                    if (patch.edit.kind === 'text-truncate-glyphs') {
-                        void this.repairText(patch.shapeId, patch.edit.removedGlyphIndices)
-                    }
-                    break
-                }
-                case 'shape-removed': {
-                    // tablet deleted or MOVED all of this shape's ink: the
-                    // editable shape dissolves; moved ink (if any) arrives
-                    // separately as foreign strokes via ink-added/render.
-                    // EXCEPT mid-edit: an un-flushed local edit is newer than
-                    // the removal — deleting under the drag both breaks the
-                    // gesture and discards the edit; the flush re-projects
-                    // and LWW settles it (same rule as shape-upserted).
-                    if (this.hasUnprojectedShape(patch.shapeId)) break
-                    const removed = this.editor.getShape(patch.shapeId as TLShapeId)
-                    const replacement = replacements.get(patch.shapeId)
-                    // A peer can replace its own ink and upsert the same shape in
-                    // one batch. Update it in place to keep its live local parent.
-                    if (replacement?.coordinateSpace === 'page' && removed?.type === overlayShapeType(replacement.kind)) break
-                    if (removed) this.editor.deleteShape(removed.id)
-                    orderChanged ||= this.browserOrderTies.size > 0
-                    break
-                }
-                case 'shape-moved': {
-                    // tablet block-moved the shape's ink: follow it (deltas
-                    // are ink units; overlay x/y were already shifted engine-
-                    // side, this mirrors it onto the live editor shape)
-                    const movedShape = this.editor.getShape(patch.shapeId as TLShapeId)
-                    if (movedShape && !this.pendingShapeIds.has(movedShape.id)) {
-                        const { dx, dy } = patch
-                        const inverse = isPageId(movedShape.parentId) ? undefined :
-                            Mat.Inverse(this.editor.getShapeParentTransform(movedShape))
-                        this.editor.updateShape({
-                            id: movedShape.id,
-                            type: movedShape.type,
-                            x: movedShape.x + (inverse ? inverse.a * dx + inverse.c * dy : dx) * RM_SCALE,
-                            y: movedShape.y + (inverse ? inverse.b * dx + inverse.d * dy : dy) * RM_SCALE,
-                        })
-                    }
-                    break
-                }
-                case 'shape-detached': {
-                    const shape = this.editor.getShape(patch.shapeId as TLShapeId)
-                    if (shape) {
-                        // GHOST the stale shape: the tablet's diverged ink now
-                        // renders alongside it, and both at full opacity read
-                        // as a broken double-render (owner screenshot). The
-                        // faded shape shows what RE-ATTACH would restore; the
-                        // crisp ink is the device truth.
-                        this.editor.updateShape({
-                            id: shape.id,
-                            type: shape.type,
-                            opacity: this.storedOpacity(shape.id) * DETACHED_OPACITY,
-                            meta: { ...shape.meta, detached: true },
-                        })
-                    }
-                    // the shape no longer owns its ink: render the surviving
-                    // device strokes crisp (the ghost alone reads as blank)
-                    inkChanged = visibilityChanged = true
-                    break
-                }
-                case 'shape-upserted': {
-                    if (!this.canRenderOverlayShape(patch.shape)) {
-                        const id = patch.shape.shapeId
-                        if (typeof id === 'string' && isShapeId(id) && id !== 'shape:device-text' &&
-                            !this.pendingShapeIds.has(id)) {
-                            const live = this.editor.getShape(id)
-                            if (live && !live.meta.rmBrush && (live.meta.weft === true || this.projectedShapeIds.has(id))) {
-                                this.hideUnreadableShapes([id])
-                            }
-                        }
-                        // Keep the record in the session and show its tablet
-                        // ink even though this editor cannot show the shape.
-                        inkChanged = visibilityChanged = true
-                        break
-                    }
-                    // Keep new semantic shapes above the newly imported native ink.
-                    paintInk()
-                    visibilityChanged = true
-                    // a foreign weft client added/updated a semantic shape
-                    // (op-mode overlay merge). Its rendered ink may already be
-                    // on the canvas as loose ink (a prior ink-added in the same
-                    // batch landed before overlay ownership) — reclaim it so the
-                    // native shape doesn't double-render.
-                    for (const part of patch.shape.rendered) {
-                        for (const ref of part.items) {
-                            const k = itemRefKey(ref)
-                            const loose = this.inkShapes.get(k)
-                            if (loose) {
-                                this.editor.deleteShapes([loose])
-                                this.dropInkBinding(k)
-                            }
-                        }
-                    }
-                    // an un-flushed local edit (mid-drag/resize) must not be
-                    // snapped back to the foreign state — our projection flushes
-                    // in <200ms and LWW resolves the conflict by version
-                    if (this.deferOpacityWhilePending(patch.shape.shapeId)) {
-                        break
-                    }
-                    const def = {
-                        id: patch.shape.shapeId as TLShapeId,
-                        type: overlayShapeType(patch.shape.kind),
-                        ...this.displayOverlayPose(patch.shape),
-                        index: this.displayIndex(patch.shape),
-                        props: browserOverlayProps(patch.shape) as never,
-                        opacity: displayOpacity(patch.shape),
-                        meta: { weft: true, detached: patch.shape.state === 'detached' },
-                    }
-                    if (this.editor.getShape(def.id)) this.editor.updateShape(def)
-                    else this.editor.createShape(def)
-                    break
-                }
-                case 'document-replaced': {
-                    // op-mode bootstrap / re-bootstrap: the whole base was
-                    // replaced (snapshot reconstruct). Reconcile the editor to
-                    // the new state INCREMENTALLY — update in place, delete only
-                    // what left the doc — instead of clear-all + rebuild, which
-                    // flashed the entire canvas on every device echo (device-text
-                    // pages snapshot on each tablet save). Un-flushed local edits
-                    // are preserved (pendingShapeIds is honored in the reconcile
-                    // and in renderSceneShapes).
-                    this.reconcileToSessionState()
-                    // On a cold open the base can supply the native paper size
-                    // after the editor has painted the provisional page.
-                    this.onMetaChanged?.()
-                    void this.settleDeviceFonts()
-                    for (const [id, file] of this.nativeImageFiles) this.loadNativeImage(id, file, true)
-                    break
-                }
-            }
-        }
-        this.editor.run(() => this.remote(() => {
-            for (const patch of patches) {
-                if (patch.type === 'shape-upserted') {
-                    orderChanged ||= patch.shape.browserIndex !== undefined || this.browserOrderTies.size > 0
-                }
-                applyPatch(patch)
-            }
-            if (patches.some(patch => patch.type === 'shape-upserted')) this.restoreOverlayArrowLinks()
-            paintInk()
-            if (orderChanged) this.applyBrowserOrderTies()
-            if (visibilityChanged) this.applyLayerVisibility()
-        }), { history: 'ignore' })
-    }
-
-    private canApplyGuardedRepair(basis: OverlayShape): boolean {
-        if (this.disposed || !this.session || !this.replicaScopeCurrent()) return false
-        // The SDK listener is frame-batched. An edit can be visible before
-        // pendingShapeIds is populated, or before the engine can stage it.
+    private refreshPage(): void {
+        if (this.disposed || !this.opts.notebook.current()) return
+        if (this.activeLayer && !hasLayer(this.session.document, this.activeLayer)) this.activeLayer = null
         this.editor.store._flushHistory()
-        if (this.hasUnprojectedShape(basis.shapeId) || this.editor.getEditingShapeId() === basis.shapeId) return false
-        const live = this.editor.getShape(basis.shapeId as TLShapeId)
-        const props = browserOverlayProps(basis) as { richText?: unknown } | null
-        return live?.type === 'text' && props?.richText !== undefined &&
-            JSON.stringify(canonicalRichText(live.props.richText)) === JSON.stringify(canonicalRichText(props.richText))
-    }
-
-    /** ABCD -> ABC: apply the inverse edit to the live text shape. */
-    private async repairText(shapeId: string, removedGlyphIndices: number[]): Promise<void> {
-        const shape = this.editor.getShape(shapeId as TLShapeId)
-        if (!shape || shape.type !== 'text') return
-        const editVersion = this.pendingShapeVersions.get(shapeId)?.stamp ?? this.shapeEditVersion(shapeId)
-        const richText = eraseRichTextGlyphs(shape.props.richText, removedGlyphIndices)
-        if (richText === shape.props.richText) return
-        this.remote(() => {
-            this.editor.updateShape({
-                id: shape.id,
-                type: 'text',
-                props: { richText },
-            })
-        })
-        // Re-project the repaired text so the overlay/projection converge.
-        const updated = this.editor.getShape(shapeId as TLShapeId)
-        if (updated) {
-            if (!this.projectionReady(updated)) {
-                if (!(await this.ensureShapeFonts(updated)) || this.disposed || this.editor.getShape(updated.id) !== updated) return
-            }
-            const op = this.projectShape(updated, undefined, undefined, editVersion)
-            if (op === RETRY_TEXT_PROJECTION) {
-                this.pendingShapeIds.add(updated.id)
-                if (!this.pendingShapeVersions.has(updated.id)) {
-                    this.pendingShapeVersions.set(updated.id, { stamp: editVersion })
-                }
-                this.schedule()
-            } else if (op) await this.session.apply([op])
-        }
+        this.editor.run(() => this.remote(() => {
+            this.reconcileToSessionState()
+            this.onMetaChanged?.()
+            this.onLayersChanged?.()
+            void this.settleDeviceFonts()
+            for (const [id, file] of this.nativeImageFiles) this.loadNativeImage(id, file, true)
+        }), { history: 'ignore' })
     }
 }
 
@@ -4496,7 +3544,9 @@ function sameTransform(a: Mat, b: Mat): boolean {
 
 function sameNativeShapeGeometry(before: TLShape, after: TLShape): boolean {
     if (before.type === 'image' && after.type === 'image') {
-        return before.props.w === after.props.w && before.props.h === after.props.h
+        return before.props.w === after.props.w && before.props.h === after.props.h &&
+            before.props.flipX === after.props.flipX && before.props.flipY === after.props.flipY &&
+            isEqual(before.props.crop, after.props.crop)
     }
     if (before.type === 'draw' && after.type === 'draw') {
         return before.props.segments === after.props.segments &&
@@ -4505,9 +3555,9 @@ function sameNativeShapeGeometry(before: TLShape, after: TLShape): boolean {
     return false
 }
 
-function splitKey(key: string): [string, number] {
+function itemFromKey(key: string) {
     const idx = key.lastIndexOf(':')
-    return [key.slice(0, idx), Number(key.slice(idx + 1))]
+    return { authorUuid: key.slice(0, idx), clock: Number(key.slice(idx + 1)) }
 }
 
 function colorOf(shape: TLShape): string {

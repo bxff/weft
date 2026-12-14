@@ -32,6 +32,17 @@ async function request(url, mime) {
     return contents
 }
 
+if (process.argv[2] === 'relay') {
+    const url = new URL(process.argv[3].replace(/\/+$/, '') + '/api/health')
+    const health = JSON.parse(await request(url, /application\/json/))
+    const modes = process.argv[4] === '--hosted' ? ['clerk'] : ['clerk', 'password']
+    if (health.daemon !== 'weft-cloud' || health.encryptedOnly !== true ||
+        health.libraryAccess !== true || !modes.includes(health.authMode)) {
+        throw new Error('Upgrade the relay to support encrypted library access before publishing the editor.')
+    }
+    process.exit(0)
+}
+
 const [mode, build, sha, origin = 'https://weft.page', once] = process.argv.slice(2)
 if ((once !== undefined && once !== '--once') || !['stamp', 'verify'].includes(mode) || !build || !/^[0-9a-f]{40}$/.test(sha ?? '')) {
     throw new Error('Usage: node scripts/pages-smoke.mjs <stamp|verify> BUILD_DIR DEPLOY_SHA [ORIGIN] [--once]')

@@ -3,11 +3,10 @@
  *  - Clerk (publishable key set): lazy @clerk/clerk-js, short-lived session JWT.
  *  - Self-host (key unset): shared WEFT_PASSWORD exchanged at /api/login for a
  *    cached HS256 session JWT sent as the bearer.
- *  - Dev: `dev:<user>` against a CLOUD_DEV_USER=1 server, the CI path.
  */
+import { clearBrowserAccess } from './trusted-browser'
 import { clerkPublishableKey, connection, watchRelayChange } from './settings'
 
-const DEV_KEY = 'weft-dev-user'
 const LEGACY_SELFHOST_JWT_KEY = 'weft-selfhost-jwt'
 const selfHostSessionKey = (relay: string) => `weft-selfhost-jwt/${encodeURIComponent(relay)}`
 let pendingSelfHostLogin: AbortController | undefined
@@ -45,14 +44,10 @@ export function clerkEnabled(): boolean {
     return clerkPublishableKey().length > 0
 }
 
-export function devUser(): string {
-    return localStorage.getItem(DEV_KEY) ?? ''
-}
-
 // --- Self-host password session ---
 
 /** Cached self-host session JWT (from /api/login), or null when signed out. */
-export function selfHostJwt(): string | null {
+function selfHostJwt(): string | null {
     return localStorage.getItem(selfHostSessionKey(connection().cloudUrl))
 }
 
@@ -68,7 +63,7 @@ export async function selfHostLogin(password: string): Promise<void> {
     const cancel = () => attempt.abort()
     watchRelayChange(cancel, signal)
     window.addEventListener('storage', (event) => {
-        if (event.key === 'weft-clerk-pk' || event.key === DEV_KEY || event.key === key) cancel()
+        if (event.key === 'weft-clerk-pk' || event.key === key) cancel()
     }, { signal })
     try {
         const r = await fetch(`${relay}/api/login`, {
@@ -86,7 +81,6 @@ export async function selfHostLogin(password: string): Promise<void> {
         localStorage.setItem(key, token)
         // The old key has no recorded issuer and cannot be safely migrated.
         localStorage.removeItem(LEGACY_SELFHOST_JWT_KEY)
-        localStorage.removeItem(DEV_KEY)
         notifyAccountSelection()
     } catch (error) {
         if (signal.aborted) throw new Error('The account or relay changed during sign-in')
@@ -295,12 +289,7 @@ export async function getAuthToken(): Promise<string | null> {
         }
         return value
     }
-    // Real self-host session takes precedence; the CI dev token is only a
-    // fallback, so a stale dev-user value can't lock out a self-host user.
-    const jwt = selfHostJwt()
-    if (jwt) return jwt
-    const user = devUser()
-    return user ? `dev:${user}` : null
+    return selfHostJwt()
 }
 
 /** Pin a sensitive operation to the currently selected account and relay,
@@ -319,7 +308,7 @@ export async function hostedAccountRequest() {
 }
 
 /** Scope local preferences without refreshing credentials or storing them. */
-export function localPreferenceOwner(): string | null {
+function localPreferenceOwner(): string | null {
     if (clerkEnabled()) {
         const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
         const selection = localStorage.getItem(key)
@@ -328,9 +317,7 @@ export function localPreferenceOwner(): string | null {
         if (selection !== null && id !== clerkSelectionSubject(selection)) return null
         return typeof id === 'string' && id ? `clerk:${id}` : null
     }
-    if (selfHostJwt()) return 'self-hosted'
-    const user = devUser()
-    return user ? `dev:${user}` : null
+    return selfHostJwt() ? 'self-hosted' : null
 }
 
 export type GuardedPageScope = {
@@ -340,10 +327,34 @@ export type GuardedPageScope = {
     readonly key: string
 }
 
+export function selfHostExpiry() {
+    const exp = tokenClaims(selfHostJwt() ?? '')?.exp
+    return typeof exp === 'number' ? exp * 1000 : 0
+}
+
 /** No legacy or unattributed offline data is read into a guarded session. */
 export function guardedPageScope(): GuardedPageScope | null {
     const owner = localPreferenceOwner()
-    if (!owner) return null
+    return owner ? pageScope(owner) : null
+}
+
+// Select a local encrypted database after closing the last tab. A selection
+// never supplies a credential. Only a remembered browser can open it offline.
+export function offlineLibraryScope(): GuardedPageScope | null {
+    const provider = clerkPublishableKey()
+    if (!provider) {
+        const claims = tokenClaims(selfHostJwt() ?? '')
+        return claims?.sub === 'self' && typeof claims.exp === 'number' ? pageScope('self-hosted') : null
+    }
+    const account = localStorage.getItem(clerkAccountKey(connection().cloudUrl, provider))
+    const subject = clerkSelectionSubject(account)
+    const clerk = activeClerk()
+    const saved = storedClerkToken()
+    if (!subject || clerk && clerk.user?.id !== subject || saved && clerkBearerAccount(saved.value) !== account) return null
+    return pageScope('clerk:' + subject)
+}
+
+function pageScope(owner: string): GuardedPageScope | null {
     const relay = connection().cloudUrl
     const provider = clerkPublishableKey()
     const account = provider ? localStorage.getItem(clerkAccountKey(relay, provider)) : null
@@ -354,7 +365,7 @@ export function guardedPageScope(): GuardedPageScope | null {
 
 /** React even to provider callbacks and writes in this document (storage events
  * only reach other documents). Subscription and abort lifetime belong to the view. */
-export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal): void {
+export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal, localOnly = false): void {
     if (signal.aborted) return
     watchRelayChange(onChange, signal)
     window.addEventListener('storage', onChange, { signal })
@@ -370,7 +381,7 @@ export function watchGuardedPageScope(onChange: () => void, signal: AbortSignal)
     if (provider) {
         const clerk = activeClerk()
         if (clerk) listen(clerk)
-        else void ensureClerk().then(listen).catch(() => {})
+        else if (!localOnly) void ensureClerk().then(listen).catch(() => {})
     }
 }
 
@@ -387,9 +398,7 @@ export async function guardedBearer(scope: GuardedPageScope): Promise<string | n
     // Compare the bearer actually returned, not just the selected account
     // before/after an asynchronous refresh.
     if (scope.clerkAccount) return clerkBearerAccount(token) === scope.clerkAccount ? token : null
-    const owner = token.startsWith('dev:') ? token
-        : tokenClaims(token)?.sub === 'self' ? 'self-hosted' : null
-    return owner === scope.owner ? token : null
+    return tokenClaims(token)?.sub === 'self' && token === selfHostJwt() ? token : null
 }
 
 /** Read the identity used for local selection. The relay still validates the token. */
@@ -399,47 +408,12 @@ function clerkBearerAccount(token: string): string | null {
     return JSON.stringify(['clerk', claims.iss, claims.sub])
 }
 
-/** Identity for the library's local view, not an authorization decision.
- * An expired bearer alone cannot open a cold library. Once Clerk has confirmed
- * the same account, its previous issuer selection can identify the cache while
- * a fresh bearer is still on its way. A supplied bearer must match exactly. */
-export function libraryViewScope(bearer?: string): string | null {
-    const relay = connection().cloudUrl
-    const key = clerkPublishableKey()
-    if (key) {
-        const selection = localStorage.getItem(clerkAccountKey(relay, key))
-        const token = selectedClerkToken()
-        const account = token && validClerkClaims(token.value) ? clerkBearerAccount(token.value) : null
-        const user = activeClerk()?.user?.id
-        const selected = account === selection || (user && user === clerkSelectionSubject(selection))
-            ? selection : null
-        if (!selected || (bearer !== undefined &&
-            (!validClerkClaims(bearer) || clerkBearerAccount(bearer) !== selected))) return null
-        // The old owner-only key did not identify the Clerk tenant. A hosted
-        // upgrade fills the new namespace on the first successful responses,
-        // never imports the old entries. Browser storage isolates app origins.
-        return encodeURIComponent(JSON.stringify([relay, key, selected]))
-    }
-    const token = selfHostJwt()
-    const user = devUser()
-    const owner = token ? 'self-hosted' : user ? `dev:${user}` : null
-    if (bearer !== undefined && bearer !== (token ?? (user ? `dev:${user}` : null))) return null
-    return owner ? encodeURIComponent(JSON.stringify([relay, owner])) : null
-}
-
-/** A display label only after the provider and current cache selection agree. */
-export function libraryUserLabel(scope: string | null): string | null {
-    if (!scope || scope !== libraryViewScope()) return null
-    if (!clerkEnabled()) return selfHostJwt() ? 'self-hosted' : devUser() || null
-    const user = activeClerk()?.user
-    return user?.primaryEmailAddress?.emailAddress ?? user?.username ?? user?.id ?? null
-}
-
 function clerkSelectionSubject(selection: string | null): string | null {
     if (!selection) return null
     try {
         const parts: unknown = JSON.parse(selection)
-        return Array.isArray(parts) && parts[0] === 'clerk' && typeof parts[2] === 'string' ? parts[2] : null
+        return Array.isArray(parts) && parts.length === 3 && parts[0] === 'clerk' &&
+            typeof parts[1] === 'string' && parts[1] && typeof parts[2] === 'string' ? parts[2] : null
     } catch {
         return null
     }
@@ -453,16 +427,6 @@ function tokenClaims(token: string): { sub?: unknown; iss?: unknown; exp?: unkno
     }
 }
 
-/** Distinguish a revoked account from an offline tab with an expired token. */
-export function isKnownSignedOut(): boolean {
-    if (!clerkEnabled()) return !selfHostJwt() && !devUser()
-    const clerk = activeClerk()
-    const selection = localStorage.getItem(clerkAccountKey(connection().cloudUrl, clerkPublishableKey()))
-    const former = clerk?.user?.id ?? tokenClaims(storedClerkToken()?.value ?? '')?.sub
-    return selection === '' || (selection !== null && typeof former === 'string' && former !== clerkSelectionSubject(selection)) ||
-        (clerk?.user === null && clerk.session === null)
-}
-
 /** Display label for the signed-in identity, or null when signed out. */
 export async function currentUserLabel(): Promise<string | null> {
     if (clerkEnabled()) {
@@ -471,8 +435,7 @@ export async function currentUserLabel(): Promise<string | null> {
         if (!u) return null
         return u.primaryEmailAddress?.emailAddress ?? u.username ?? u.id
     }
-    if (selfHostJwt()) return 'self-hosted'
-    return devUser() || null
+    return selfHostJwt() ? 'self-hosted' : null
 }
 
 export async function signIn(returnPath?: string): Promise<void> {
@@ -495,6 +458,8 @@ export async function signIn(returnPath?: string): Promise<void> {
 }
 
 export async function signOut(): Promise<void> {
+    const scope = guardedPageScope() ?? offlineLibraryScope()
+    const drop = scope && typeof indexedDB !== 'undefined' ? clearBrowserAccess(scope.key) : undefined
     pendingSelfHostLogin?.abort()
     const selfHostSession = selfHostSessionKey(connection().cloudUrl)
     clerkSignOutGeneration++
@@ -502,7 +467,8 @@ export async function signOut(): Promise<void> {
         const key = clerkAccountKey(connection().cloudUrl, clerkPublishableKey())
         forgetClerkSignIn(key)
         const owner = activeClerk()?.user?.id
-        if (selectedClerkToken() || (owner && clerkSelectionSubject(localStorage.getItem(key)) === owner)) {
+        if (selectedClerkToken() || owner && clerkSelectionSubject(localStorage.getItem(key)) === owner ||
+            !activeClerk() && !storedClerkToken() && offlineLibraryScope()) {
             localStorage.setItem(key, '')
             notifyAccountSelection()
         }
@@ -516,15 +482,6 @@ export async function signOut(): Promise<void> {
     } catch {
         // best-effort
     }
-    // Tear down the live WebSocket + transport singleton: it authed once at
-    // connect, so leaving it open keeps streaming this user's events to a
-    // signed-out browser under the old identity.
-    try {
-        const { resetTransport } = await import('./transport')
-        resetTransport()
-    } catch {
-        // best-effort, a failed teardown must not block the rest of sign-out
-    }
     if (clerkEnabled()) {
         clearCachedToken()
         if (tokenRefresher !== null) {
@@ -532,11 +489,11 @@ export async function signOut(): Promise<void> {
             tokenRefresher = null
         }
         const clerk = await ensureClerk()
-        await clerk?.signOut()
+        try { await drop } finally { await clerk?.signOut() }
     } else {
-        localStorage.removeItem(DEV_KEY)
         localStorage.removeItem(selfHostSession)
         localStorage.removeItem(LEGACY_SELFHOST_JWT_KEY)
-        notifyAccountSelection()
+        // The listener can navigate to /login immediately, interrupting IndexedDB.
+        try { await drop } finally { notifyAccountSelection() }
     }
 }

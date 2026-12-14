@@ -1,6 +1,5 @@
 import { expect, test } from 'bun:test'
 import { RmDocument, TaggedBlockWriter, crdtId, createRootText, insertText, mergeRootTextInto } from '@weft/rm-format'
-import { diffToOps, mergeForSnapshot } from '../src/bridge'
 
 const BASE_AUTHOR = '00000001-0000-4000-a000-000000000001'
 const OTHER_AUTHOR = '00000100-0000-4000-a000-000000000001'
@@ -32,25 +31,25 @@ test('uses the current width and reserves its timestamp while preserving the com
     expect(insertText(doc, null, 'A', { authorUuid: OTHER_AUTHOR })).toEqual(crdtId(3, 102))
 })
 
-test('width-only changes require snapshot fallback, including a timestamp-only update', () => {
-    const base = page(BASE_AUTHOR, 936, 100)
-    expect(diffToOps(base, page(BASE_AUTHOR, 700, 101))).toEqual({ complete: false, ops: [] })
-    expect(diffToOps(base, page(BASE_AUTHOR, 936, 101))).toEqual({ complete: false, ops: [] })
-})
+function mergeWidths(base: Uint8Array, incoming: Uint8Array) {
+    const doc = RmDocument.parse(base)
+    mergeRootTextInto(doc, RmDocument.parse(incoming))
+    return doc.serialize()
+}
 
-test('snapshot merge keeps the winning width and remaps its author', () => {
+test('native merge keeps the winning width and remaps its author', () => {
     const base = page(BASE_AUTHOR, 936, 100)
     const other = page(OTHER_AUTHOR, 700, 101)
-    const doc = RmDocument.parse(mergeForSnapshot(base, other))
+    const doc = RmDocument.parse(mergeWidths(base, other))
     expect(doc.tree().rootText).toMatchObject({ width: 700, posX: -350, posY: 234 })
     expect(doc.authorTable().get(2)).toBe(OTHER_AUTHOR)
     expect(doc.maxClock()).toBe(101)
-    expect(mergeForSnapshot(base, page(OTHER_AUTHOR, 800, 99))).toEqual(base)
+    expect(mergeWidths(base, page(OTHER_AUTHOR, 800, 99))).toEqual(base)
 })
 
-test('snapshot merge remaps width even when the destination has no root text', () => {
+test('native merge remaps width even when the destination has no root text', () => {
     const base = RmDocument.empty(BASE_AUTHOR).serialize()
-    const doc = RmDocument.parse(mergeForSnapshot(base, page(OTHER_AUTHOR, 700, 101)))
+    const doc = RmDocument.parse(mergeWidths(base, page(OTHER_AUTHOR, 700, 101)))
     expect(doc.tree().rootText).toMatchObject({ width: 700, posX: -410, posY: 250 })
     expect(doc.authorTable().get(2)).toBe(OTHER_AUTHOR)
     expect(doc.maxClock()).toBe(101)
@@ -58,7 +57,7 @@ test('snapshot merge remaps width even when the destination has no root text', (
 
 test('width changes preserve the destination extension bytes', () => {
     const base = page(BASE_AUTHOR, 936, 100)
-    const doc = RmDocument.parse(mergeForSnapshot(base, page(OTHER_AUTHOR, 700, 101)))
+    const doc = RmDocument.parse(mergeWidths(base, page(OTHER_AUTHOR, 700, 101)))
     const root = doc.blocks.find(block => block.type === 'rootText')!
     expect(root.widthData?.register).toEqual({
         timestamp: crdtId(2, 101),
@@ -72,15 +71,15 @@ test('width changes preserve the destination extension bytes', () => {
 test('equal-clock width writes compare UUID bytes rather than local slots', () => {
     const higher = page(OTHER_AUTHOR, 700, 101)
     const lower = page(BASE_AUTHOR, 800, 101)
-    expect(mergeForSnapshot(higher, lower)).toEqual(higher)
-    const result = RmDocument.parse(mergeForSnapshot(lower, higher))
+    expect(mergeWidths(higher, lower)).toEqual(higher)
+    const result = RmDocument.parse(mergeWidths(lower, higher))
     expect(result.tree().rootText?.width).toBe(700)
     expect(result.authorTable().get(2)).toBe(OTHER_AUTHOR)
 })
 
 test('a newer timestamp for the same width keeps the stored origin', () => {
     const base = page(BASE_AUTHOR, 700, 100)
-    const result = RmDocument.parse(mergeForSnapshot(base, page(OTHER_AUTHOR, 700, 101)))
+    const result = RmDocument.parse(mergeWidths(base, page(OTHER_AUTHOR, 700, 101)))
     expect(result.tree().rootText).toMatchObject({ width: 700, posX: -410, posY: 250 })
     expect(result.maxClock()).toBe(101)
 })
@@ -96,7 +95,7 @@ test('a zero registered width keeps the serialized legacy width on parse', () =>
 test('an unresolved width author does not prevent importing text or replace the destination width', () => {
     const base = page(BASE_AUTHOR, 936, 100)
     const other = page(OTHER_AUTHOR, 700, 101, 2, 'preserve this text')
-    const result = RmDocument.parse(mergeForSnapshot(base, other))
+    const result = RmDocument.parse(mergeWidths(base, other))
     const root = result.blocks.find(block => block.type === 'rootText')!
     expect(root.textItems.map(item => item.value)).toContain('preserve this text')
     expect(root.text.width).toBe(936)
@@ -106,7 +105,7 @@ test('an unresolved width author does not prevent importing text or replace the 
 test('adopting a root from an unresolved width author keeps the width with no foreign stamp', () => {
     const base = RmDocument.empty(BASE_AUTHOR).serialize()
     const other = page(OTHER_AUTHOR, 700, 101, 2, 'preserve this text')
-    const result = RmDocument.parse(mergeForSnapshot(base, other))
+    const result = RmDocument.parse(mergeWidths(base, other))
     const root = result.blocks.find(block => block.type === 'rootText')!
     expect(root.textItems.map(item => item.value)).toContain('preserve this text')
     expect(root.text.width).toBe(700)
@@ -153,7 +152,7 @@ test('partial width registers use defaults and preserve their field omissions', 
 
 test('a different width with the same author and timestamp wins when merged as incoming', () => {
     const base = page(BASE_AUTHOR, 700, 101)
-    const doc = RmDocument.parse(mergeForSnapshot(base, page(BASE_AUTHOR, 800, 101)))
+    const doc = RmDocument.parse(mergeWidths(base, page(BASE_AUTHOR, 800, 101)))
     expect(doc.tree().rootText).toMatchObject({ width: 800, posX: -400, posY: 234 })
     expect(doc.authorTable().size).toBe(1)
 })
@@ -162,7 +161,7 @@ test('a winning width cannot replace a destination implicit author table', () =>
     const implicit = RmDocument.parse(page(BASE_AUTHOR, 936, 100, 1, 'base text'))
     implicit.blocks.shift()
     const baseline = implicit.serialize()
-    expect(() => mergeForSnapshot(baseline, page(OTHER_AUTHOR, 700, 101))).toThrow('unresolved author')
+    expect(() => mergeWidths(baseline, page(OTHER_AUTHOR, 700, 101))).toThrow('unresolved author')
     expect(implicit.serialize()).toEqual(baseline)
 })
 
@@ -197,7 +196,7 @@ test('importing a width author does not claim an unresolved incoming text slot',
     const base = RmDocument.parse(page(BASE_AUTHOR, 936, 100))
     const other = RmDocument.parse(page(OTHER_AUTHOR, 700, 101, 1, 'unresolved text'))
     other.blocks.find(block => block.type === 'rootText')!.textItems[0]!.itemId = crdtId(2, 50)
-    const result = RmDocument.parse(mergeForSnapshot(base.serialize(), other.serialize()))
+    const result = RmDocument.parse(mergeWidths(base.serialize(), other.serialize()))
     const root = result.blocks.find(block => block.type === 'rootText')!
     expect(root.textItems[0]?.itemId.part1).toBe(2)
     expect(result.authorTable().has(2)).toBe(false)

@@ -242,9 +242,21 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
     const stroke = opts.stroke ?? '#c4c4c4'
     const textColor = opts.textColor ?? '#9a9a9a'
     const parts: string[] = []
+    // Custom tablet files can contain nested repeats, tiny strides and large
+    // expressions. Bound both expansion work and the resulting image.
+    let budget = 8 * 1024 * 1024
+    function spend(cost = 32) {
+        budget -= cost
+        if (budget < 0) throw Error('Template too large')
+    }
+    function emit(part: string) {
+        spend(part.length)
+        parts.push(part)
+    }
 
     const renderItem = (item: TemplateItem, originX: number, originY: number, rowLimit = fillHeight): void => {
         try {
+            spend()
             switch (item.type) {
                 case 'text': {
                     if (!item.position || !item.text) return
@@ -264,7 +276,7 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                     else vars.set('textWidth', prevTW)
                     if (prevTH === undefined) vars.delete('textHeight')
                     else vars.set('textHeight', prevTH)
-                    parts.push(
+                    emit(
                         `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" font-size="${size}" fill="${textColor}" font-family="sans-serif">${esc(item.text)}</text>`,
                     )
                     return
@@ -273,6 +285,7 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                     if (!item.data) return
                     const d: string[] = []
                     for (const token of item.data) {
+                        spend(typeof token === 'string' ? token.length + 8 : 8)
                         if (typeof token === 'string' && /^[A-Za-z]$/.test(token)) {
                             d.push(token)
                         } else {
@@ -296,13 +309,13 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                         && item.strokeDashArray.every(n => Number.isFinite(n) && n > 0)
                         ? ` stroke-dasharray="${item.strokeDashArray.join(' ')}"`
                         : ''
-                    parts.push(
+                    emit(
                         `<path d="${d.join(' ')}" fill="${fill}" stroke="${esc(outline)}" stroke-width="${Number.isFinite(width) && width >= 0 ? width : 2}"${dash}${transform}/>`,
                     )
                     return
                 }
                 case 'group': {
-                    if (!item.boundingBox || !item.children) return
+                    if (!item.boundingBox || !item.children?.length) return
                     const bx = originX + evalTemplateExpr(item.boundingBox.x, vars)
                     const by = originY + evalTemplateExpr(item.boundingBox.y, vars)
                     const bh = evalTemplateExpr(item.boundingBox.height, vars)
@@ -330,12 +343,12 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                         if (rows === 'down' || rows === 'infinite') {
                             // Nested rows repeat within their parent cell. Only
                             // their anchors are bounded, so a rule may overhang.
-                            for (let y = by; y < rowLimit; y += bh) ys.push(y)
+                            for (let y = by; y < rowLimit; y += bh, spend()) ys.push(y)
                         } else if (rows === 'up') {
-                            for (let y = by; y > -bh; y -= bh) ys.push(y)
+                            for (let y = by; y > -bh; y -= bh, spend()) ys.push(y)
                         } else {
                             const n = countOf(rows)
-                            for (let i = 0; i < n; i++) ys.push(by + i * bh)
+                            for (let i = 0; i < n; i++, spend()) ys.push(by + i * bh)
                         }
                     }
                     if (ys.length === 0) ys.push(by)
@@ -351,12 +364,12 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                             const startX = cols === 'infinite' && bx > vxLeft
                                 ? bx - Math.ceil((bx - vxLeft) / bw) * bw
                                 : bx
-                            for (let x = startX; x < vxRight; x += bw) xs.push(x)
+                            for (let x = startX; x < vxRight; x += bw, spend()) xs.push(x)
                         } else if (cols === 'left') {
-                            for (let x = bx; x > vxLeft - bw; x -= bw) xs.push(x)
+                            for (let x = bx; x > vxLeft - bw; x -= bw, spend()) xs.push(x)
                         } else {
                             const n = countOf(cols)
-                            for (let i = 0; i < n; i++) xs.push(bx + i * bw)
+                            for (let i = 0; i < n; i++, spend()) xs.push(bx + i * bw)
                         }
                     }
                     if (xs.length === 0) xs.push(bx)
@@ -376,6 +389,7 @@ export function renderTemplateSvg(template: RmTemplate, opts: TemplateRenderOpti
                     return // unknown item types are skipped
             }
         } catch (e) {
+            if (budget < 0) throw e
             // an item with unresolved vars is skipped, not fatal
             opts.onSkip?.(`item ${item.type}`, String(e))
         }

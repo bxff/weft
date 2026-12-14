@@ -1,311 +1,235 @@
-import { expect, test } from '@playwright/test'
-import type { Editor } from 'tldraw'
+import { readFile } from 'node:fs/promises'
+import { randomFillSync } from 'node:crypto'
+import { expect } from '@playwright/test'
+import { onePagePdf } from './pdf-fixture'
+import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
-const DOC = '11111111-1111-4111-a111-111111111111'
-const AUTH = { authorization: 'Bearer dev:e2e' }
-const FONT = '/fonts/ShantellSans.ttf'
-const STYLED_FONT = '/fonts/projection/WeftOverlayMonoBoldItalic.woff'
-
-type ProjectionWindow = Window & {
-    __weftEditor: Editor
-    __weftController: { flush(): Promise<void>; schedule(): void }
-    __projectionReady?: () => void
-}
-
-test('a visited notebook reloads with the whole browser offline and retains its first label', async ({ context, page, request, baseURL }) => {
-    const pageId = crypto.randomUUID()
-    const url = `/app/${DOC}/${pageId}`
-    const endpoint = `/api/documents/${DOC}/pages/${pageId}/overlay`
-    await context.addInitScript(({ origin, font }) => {
-        localStorage.setItem('weft-server-url', origin)
-        localStorage.setItem('weft-dev-user', 'e2e')
-        localStorage.setItem('weft-clerk-pk', '')
-        if (sessionStorage.getItem('hold-projection-font')) {
-            sessionStorage.removeItem('hold-projection-font')
-            const fetch = window.fetch.bind(window)
-            window.fetch = async (input, init) => {
-                if (input === font) await new Promise<void>((resolve) => {
-                    (window as ProjectionWindow).__projectionReady = resolve
-                })
-                return fetch(input, init)
-            }
-        }
-    }, { origin: baseURL!, font: STYLED_FONT })
-    const saved = async () => {
-        const response = await request.get(endpoint, { headers: AUTH })
-        expect(response.ok()).toBe(true)
-        return (await response.json()).shapes as { shapeId: string; rendered: { partKey: string; items: unknown[] }[] }[]
-    }
-    const visible = () => page.evaluate(() => (window as ProjectionWindow).__weftEditor?.getCurrentPageShapes().length)
-    const synced = () => expect(page.getByTestId('sync-status')).toHaveText('synced', { timeout: 30_000 })
-
-    await page.goto(url)
-    await synced()
-    await page.waitForFunction(() => !!navigator.serviceWorker.controller, undefined, { timeout: 5_000 })
-    await synced()
-    await page.evaluate(() => {
-        (window as ProjectionWindow).__weftEditor.createShape({ type: 'geo', x: 80, y: 80 })
-    })
-    await expect.poll(async () => (await saved()).length).toBe(1)
-    await synced()
-
-    await page.evaluate(() => sessionStorage.setItem('hold-projection-font', '1'))
-    const protocol = await context.newCDPSession(page)
-    await protocol.send('Network.clearBrowserCache')
-    await protocol.detach()
+test('an offline update leaves the open editor and its pending edit in place', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Updating')
+    await openNotebook(page, 'Updating')
+    await page.evaluate(async () => { await navigator.serviceWorker.ready })
     await context.setOffline(true)
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(page.getByTestId('sync-status')).toHaveText('offline')
-    await expect.poll(visible).toBe(1)
-    await page.evaluate(() => {
-        const editor = (window as ProjectionWindow).__weftEditor
-        editor.createShape({ type: 'geo', x: 120, y: 120, props: { font: 'mono', richText: {
-            type: 'doc', content: [{ type: 'paragraph', content: [
-                { type: 'text', text: 'Pen', marks: [{ type: 'bold' }, { type: 'italic' }] },
-            ] }],
-        } } })
-    })
-    await page.waitForFunction(() => !!(window as ProjectionWindow).__projectionReady)
-    await expect(page.getByTestId('sync-status')).toHaveText('label draft saved')
-    await page.evaluate(() => (window as ProjectionWindow).__projectionReady!())
-    await expect(page.getByTestId('sync-status')).toHaveText('offline')
-    expect(await saved()).toHaveLength(1)
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(page.getByTestId('sync-status')).toHaveText('offline')
-    await expect.poll(visible).toBe(2)
-
-    const cached = await page.evaluate(async () => {
-        const keys = (await caches.keys()).filter((key) => key.startsWith('weft-shell:'))
-        return (await Promise.all(keys.map(async (key) => (await (await caches.open(key)).keys()).map((r) =>
-            new URL(r.url).pathname,
-        )))).flat()
-    })
-    expect(cached).toContain('/app/shell/shell.html')
-    expect(cached).toContain(FONT)
-    expect(cached).toContain(STYLED_FONT)
-    expect(cached).toContain('/fonts/rm/NotoSans-Regular.woff2')
-    expect(cached.every((path) => path === '/app/shell/shell.html' || path === '/_app/env.js' ||
-        path.startsWith('/_app/immutable/') || path.startsWith('/fonts/'))).toBe(true)
-
+    await addText(page, 'Still editing')
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    await context.route('**/api/**', route => route.abort())
     await context.setOffline(false)
-    await synced()
-    const shapes = await saved()
-    expect(shapes).toHaveLength(2)
-    expect(shapes.some((shape) => shape.rendered.some((part) => part.partKey.startsWith('label:') && part.items.length))).toBe(true)
-
+    const opened = await page.evaluate(async () => {
+        await navigator.serviceWorker.register('/service-worker.js?next')
+        return performance.timeOrigin
+    })
+    await expect.poll(() => page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toContain('?next')
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(opened)
     await context.setOffline(true)
-    const unused = await context.newPage()
-    await unused.goto(`/app/${DOC}/${crypto.randomUUID()}`)
-    await expect(unused.getByText('This page is unavailable offline.')).toBeVisible()
-    await expect(unused.locator('[inert]').filter({ has: unused.locator('.tl-canvas') })).toHaveCount(1)
-    await unused.close()
-
+    const next = await context.newPage()
+    await next.goto(page.url())
+    for (const tab of [page, next]) {
+        await expect(tab.locator('.tl-shape[data-shape-type=text]')).toContainText('Still editing')
+    }
 })
 
+test('a saved edit survives an offline reload and reaches another browser from the library', async ({ browser, context, page }) => {
+    await page.addInitScript(() => {
+        navigator.storage.persist = async () => { sessionStorage.setItem('requested-storage', 'yes'); return false }
+    })
+    const key = await createLibrary(page)
+    await createItem(page, 'Offline notebook')
+    await openNotebook(page, 'Offline notebook')
+    await page.evaluate(async () => { await navigator.serviceWorker.ready })
+    await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
 
-for (const checkpoint of [false, true]) {
-    test(`an interrupted first operation tail cannot cache an incomplete page (checkpoint: ${checkpoint})`, async ({ context, page, request, baseURL }) => {
-        const pageId = crypto.randomUUID()
-        const endpoint = `/api/documents/${DOC}/pages/${pageId}`
-        if (checkpoint) {
-            const { RmDocument } = await import('../packages/rm-format/src/index')
-            const { encodeSnapshot } = await import('../packages/sync-engine/src/snapshot')
-            const snapshot = Buffer.from(encodeSnapshot(RmDocument.empty(crypto.randomUUID()).serialize(), { shapes: [] }))
-            expect((await request.put(endpoint + '/snapshot', { headers: AUTH, data: snapshot })).ok()).toBe(true)
-        }
-        const op = {
-            op: 'upsert-object', id: 'shape:from-relay', objType: 'geo',
-            props: { geo: 'rectangle', w: 150, h: 100 },
-            transform: { x: 100, y: 200, rotation: 0 },
-            rendered: [], version: { ts: Date.now(), actor: 'peer' },
-        }
-        expect((await request.post(endpoint + '/ops', {
-            headers: AUTH,
-            data: {
-                ops: (checkpoint ? [op, { ...op, id: 'shape:second-from-relay' }] : [op])
-                    .map((entry) => Buffer.from(JSON.stringify(entry)).toString('base64')),
-            },
-        })).ok()).toBe(true)
-        expect((await request.get(endpoint + '/snapshot', { headers: AUTH })).status()).toBe(checkpoint ? 200 : 204)
+    await context.setOffline(true)
+    await addText(page, 'Written offline')
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    // A page link should reopen the same offline page directly.
+    await page.reload()
+    await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Written offline')
+    await button(page, 'Close').click()
+    await expect(button(page, 'Offline notebook')).toBeVisible()
+    const upload = page.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
+    await context.setOffline(false)
+    await upload
+    await expect(page.getByText('Edits saved on this device.', { exact: false })).toBeHidden()
 
-        await context.addInitScript((origin) => {
-            localStorage.setItem('weft-server-url', origin)
-            localStorage.setItem('weft-dev-user', 'e2e')
-            localStorage.setItem('weft-clerk-pk', '')
-        }, baseURL!)
-        await page.goto(`/app/${DOC}/${crypto.randomUUID()}`)
-        await expect(page.getByTestId('sync-status')).toHaveText('synced')
-        await page.waitForFunction(() => !!navigator.serviceWorker.controller)
+    const other = await browser.newPage()
+    await login(other)
+    await unlock(other, key)
+    await openNotebook(other, 'Offline notebook')
+    await expect(other.locator('.tl-shape[data-shape-type=text]')).toContainText('Written offline')
+    await other.close()
+    const cached = await page.evaluate(async () =>
+        (await Promise.all((await caches.keys()).map(async id => (await caches.open(id)).keys()))).flat().map(req => new URL(req.url).pathname))
+    expect(cached.some(path => path.includes('weft_revisions') && path.endsWith('.wasm'))).toBe(true)
+    expect(await page.evaluate(() => sessionStorage.getItem('requested-storage'))).toBeNull()
+    expect(cached.every(path => !path.startsWith('/api/'))).toBe(true)
+})
 
-        const partial = await context.newPage()
-        const blockedTail = Promise.withResolvers<void>()
-        const failTail = Promise.withResolvers<void>()
-        const tail = '**' + endpoint + '/ops?*'
-        await partial.route(tail, async (route) => {
-            if (checkpoint && new URL(route.request().url()).searchParams.get('since') === '0') {
-                const response = await route.fetch()
-                const body = await response.json()
-                await route.fulfill({ response, json: { ...body, ops: body.ops.slice(0, 1) } })
-                return
-            }
-            blockedTail.resolve()
-            await failTail.promise
-            await route.abort('connectionfailed')
-        })
-        const inactiveCanvas = partial.locator('[inert]').filter({ has: partial.locator('.tl-canvas') })
-        try {
-            await partial.goto(`/app/${DOC}/${pageId}`)
-            await blockedTail.promise
-            await expect(partial.getByRole('status').filter({ hasText: 'Opening this page' })).toHaveCount(1)
-            await expect(inactiveCanvas).toHaveCount(1)
-        } finally {
-            failTail.resolve()
-        }
-        const unavailable = partial.getByText('This page is unavailable offline.')
-        await expect(unavailable).toBeVisible()
-
-        await partial.unroute(tail)
+for (const otherBook of ['Open', 'Other']) {
+    test(`a second tab saves ${otherBook} offline and closes while the first notebook is open`, async ({ browser, context, page }) => {
+        const key = await createLibrary(page)
+        await createItem(page, 'Open')
+        await openNotebook(page, 'Open')
+        const second = await context.newPage()
+        await second.goto('/library')
+        await expect(button(second, 'Sort documents')).toBeVisible()
+        if (otherBook === 'Other') await createItem(second, otherBook)
+        await openNotebook(second, otherBook)
         await context.setOffline(true)
-        await partial.reload({ waitUntil: 'domcontentloaded' })
-        await expect(unavailable).toBeVisible()
-        await expect(inactiveCanvas).toHaveCount(1)
-
+        await addText(second, 'Saved in the closed tab')
+        await expect(second.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+        await second.close()
+        await page.bringToFront()
+        const upload = page.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
         await context.setOffline(false)
-        await partial.evaluate(async () => {
-            const controller = (window as Window & {
-                __weftController?: { session: { reconcile(): Promise<void> } }
-            }).__weftController!
-            await controller.session.reconcile()
-        })
-        await expect(partial.getByTestId('sync-status')).toHaveText('synced')
-        await expect(inactiveCanvas).toHaveCount(0)
-        const recovered = await partial.evaluate(() =>
-            (window as ProjectionWindow).__weftEditor.getCurrentPageShapes().map((shape) => shape.id),
-        )
-        expect(recovered).toContain(op.id)
-        if (checkpoint) expect(recovered).toContain('shape:second-from-relay')
+        await upload
+
+        const other = await browser.newPage()
+        await login(other)
+        await unlock(other, key)
+        await openNotebook(other, otherBook)
+        await expect(other.locator('.tl-shape[data-shape-type=text]')).toContainText('Saved in the closed tab')
+        await other.close()
+        if (otherBook === 'Open') {
+            await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Saved in the closed tab', { timeout: 12_000 })
+        }
     })
 }
 
-test('first offline reload works with a saturated resource timing history', async ({ context, page, baseURL }) => {
-    const path = '/app/22222222-2222-4222-a222-222222222222/bbbbbbbb-bbbb-4bbb-abbb-bbbbbbbbbbbb'
-    await context.addInitScript(origin => {
-        localStorage.setItem('weft-server-url', origin)
-        localStorage.setItem('weft-dev-user', 'e2e')
-        localStorage.setItem('weft-clerk-pk', '')
-    }, baseURL!)
+test.describe('storage', () => {
+    // Keep the app bundle out of the test quota.
+    test.use({ serviceWorkers: 'block' })
 
-    await page.goto('/library')
-    const notebook = page.locator(`a[href="${path}"]`)
-    await expect(notebook).toBeVisible()
-    await page.evaluate(() => {
-        // A busy library can fill the buffer before the notebook registers
-        // its observer. Further requests then leave no historical entries.
-        performance.setResourceTimingBufferSize(performance.getEntriesByType('resource').length)
-    })
-    await notebook.click()
-    await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    await page.waitForFunction(() => !!navigator.serviceWorker.controller)
-    const protocol = await context.newCDPSession(page)
-    await protocol.send('Network.clearBrowserCache')
-    await protocol.detach()
-    await context.setOffline(true)
-    try {
-        const response = await page.reload()
-        expect(response?.fromServiceWorker()).toBe(true)
-        await expect(page.getByTestId('sync-status')).toHaveText('offline')
-        await expect(page.locator('.tl-canvas')).toBeVisible()
-    } finally {
-        await context.setOffline(false)
+    function source(mib: number) {
+        const size = mib * 1024 * 1024
+        const pdf = onePagePdf(120, 120, 0, size)
+        // Keep the PDF large after compression.
+        randomFillSync(pdf, pdf.indexOf(' '.repeat(1024)), size)
+        return pdf
     }
+
+    test('a PDF that only partly fits leaves room for the next import', async ({ page, context, baseURL }) => {
+        const cdp = await context.newCDPSession(page)
+        const origin = new URL(baseURL!).origin
+        await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 18 * 1024 * 1024 })
+        await createLibrary(page)
+        for (const [name, size] of [['Large', 19], ['Small', 3]] as const) {
+            await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: source(size) })
+            await expect(button(page, name)).toBeEnabled({ timeout: 15_000 })
+        }
+        await openNotebook(page, 'Small')
+        await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    })
+
+    test('keeps recently read PDFs offline and downloads an evicted PDF on demand', async ({ page, context, baseURL }) => {
+        const cdp = await context.newCDPSession(page)
+        const origin = new URL(baseURL!).origin
+        await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 7 * 1024 * 1024 })
+        await createLibrary(page)
+        const pdf = source(3)
+        const read = async (name: string) => {
+            await openNotebook(page, name)
+            await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+            await button(page, 'Close').click()
+        }
+        const importPdf = async (name: string) => {
+            await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: pdf })
+            await read(name)
+        }
+        await importPdf('Recent')
+        await importPdf('Older')
+        // Reading online could silently download a prematurely evicted PDF.
+        await context.setOffline(true)
+        await read('Recent')
+        await context.setOffline(false)
+        await page.route('**/*?verify=1', route => route.abort(), { times: 1 })
+        await importPdf('Latest')
+        await context.setOffline(true)
+        await read('Recent')
+        await read('Latest')
+        await button(page, 'Older').click()
+        await expect(page.getByText('Reconnect to open this document.')).toBeVisible()
+        await context.setOffline(false)
+        await read('Older')
+    })
 })
 
-test('only verified startup and visited notebook resources enter the public shell cache', async ({ context, page, request, baseURL }) => {
-    const pages = [crypto.randomUUID(), crypto.randomUUID()]
-    const paths = pages.map(id => `/app/${DOC}/${id}`)
-    const manifest = await request.get('/_app/offline-notebook.json')
-    expect(manifest.ok()).toBe(true)
-    const startup = new Set<string>((await manifest.json()).assets)
-    const seenAssets = new Set<string>()
-    const workerMisses = new Set<string>()
-    context.on('request', resource => {
-        const url = new URL(resource.url())
-        if (url.origin !== baseURL || !/^\/(?:_app\/immutable\/|fonts\/)/.test(url.pathname)) return
-        if (resource.serviceWorker()) workerMisses.add(url.pathname)
-        else seenAssets.add(url.pathname)
-    })
-    await context.addInitScript(origin => {
-        localStorage.setItem('weft-server-url', origin)
-        localStorage.setItem('weft-dev-user', 'e2e')
-        localStorage.setItem('weft-clerk-pk', '')
-    }, baseURL!)
-
-    await page.goto('/')
-    await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length))
-        .toBe(0)
-
-    let releaseFont!: () => void
-    const fontReady = new Promise<void>(resolve => { releaseFont = resolve })
-    await page.route(`**${FONT}`, async route => {
-        await fontReady
-        await route.continue()
-    })
-    let usesWorker = false
-    for (const [index, path] of paths.entries()) {
-        const shapeId = `shape:visited-${index}` as const
-        await page.goto(path)
-        await expect(page.getByTestId('sync-status')).toHaveText('synced')
-        if (!usesWorker) {
-            await page.waitForFunction(() => !!navigator.serviceWorker.controller)
-            releaseFont()
-            usesWorker = true
-        }
-        await page.evaluate(id => {
-            (window as ProjectionWindow).__weftEditor.createShape({ id, type: 'geo', x: 50, y: 60 })
-        }, shapeId)
-        await expect.poll(async () => {
-            const response = await request.get(`/api/documents/${DOC}/pages/${pages[index]}/overlay`, { headers: AUTH })
-            return response.ok() ? (await response.json()).shapes.map((shape: { shapeId: string }) => shape.shapeId) : []
-        }).toContain(shapeId)
-        await expect(page.getByTestId('sync-status')).toHaveText('synced')
-    }
-    await page.waitForFunction(() => !!navigator.serviceWorker.controller)
-
-    const forbidden = [
-        `/api/documents/${DOC}/pages/${pages[0]}/snapshot`,
-        `/api/documents/${DOC}/pages/${pages[0]}/assets/private.png`,
-        '/library',
-    ]
-    await page.evaluate(pathnames => {
-        navigator.serviceWorker.controller!.postMessage({ type: 'cache-notebook-assets', paths: pathnames })
-    }, forbidden)
-    const cachedPaths = () => page.evaluate(async () => {
-        const name = (await caches.keys()).find(key => key.startsWith('weft-shell:'))
-        if (!name) return []
-        return (await (await caches.open(name)).keys()).map(request => new URL(request.url).pathname)
-    })
-    await expect.poll(cachedPaths).toContain(FONT)
-    const publicPaths = await cachedPaths()
-    expect(publicPaths).toContain('/app/shell/shell.html')
-    expect(publicPaths.some(path => path.startsWith('/_app/immutable/entry/'))).toBe(true)
-    expect(publicPaths.filter(path => /^\/(?:_app\/immutable\/|fonts\/)/.test(path))
-        .every(path => startup.has(path) || seenAssets.has(path))).toBe(true)
-    expect([...workerMisses].every(path => startup.has(path) || seenAssets.has(path))).toBe(true)
-    for (const path of forbidden) expect(publicPaths).not.toContain(path)
-
-    // Drop the normal HTTP cache to prove a new offline tab needs only the
-    // worker's public assets and the already accepted notebook replicas.
-    const protocol = await context.newCDPSession(page)
-    await protocol.send('Network.clearBrowserCache')
+test('a cold offline tab can edit on a remembered browser after sign-in expires', async ({ context, page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Train')
+    await openNotebook(page, 'Train')
+    await expect.poll(() => page.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true)
+    await page.close()
     await context.setOffline(true)
-    for (const [index, path] of paths.entries()) {
-        const reopened = await context.newPage()
-        await reopened.goto(path + '/')
-        await expect(reopened.getByTestId('sync-status')).toHaveText('offline')
-        await expect.poll(() => reopened.evaluate(id => {
-            const studio = window as ProjectionWindow
-            return studio.__weftEditor?.getCurrentPageShapes().some(shape => shape.id === id)
-        }, `shape:visited-${index}`)).toBe(true)
-        await reopened.close()
-    }
+    const offline = await context.newPage()
+    await offline.clock.install({ time: new Date(Date.now() + 366 * 86400000) })
+    const calls: string[] = []
+    offline.on('request', request => { if (request.url().includes('/api/')) calls.push(request.url()) })
+    // The installed app starts at the site root, even offline.
+    await offline.goto('/')
+    await offline.waitForURL('**/library')
+    await expect(button(offline, 'Use a recovery code')).toHaveCount(0)
+    await openNotebook(offline, 'Train')
+    await addText(offline, 'From the train')
+    await expect(offline.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    await button(offline, 'Close').click()
+    await context.setOffline(false)
+    await expect(button(offline, 'Reconnect')).toBeVisible()
+    await expect(button(offline, 'Add tablet')).toHaveCount(0)
+    expect(calls).toEqual([])
+    await button(offline, 'Reconnect').click()
+    await expect(offline.getByTestId('selfhost-login')).toBeVisible()
+    await offline.clock.setSystemTime(new Date())
+    await offline.close()
+    const online = await context.newPage()
+    const upload = online.waitForResponse(r => r.request().method() === 'PUT' && r.ok())
+    await login(online)
+    await upload
+    await openNotebook(online, 'Train')
+    await expect(online.locator('.tl-shape[data-shape-type=text]')).toContainText('From the train')
+})
+
+test('signing out in another tab saves the last deletion under the original account', async ({ context, page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Across tabs')
+    await openNotebook(page, 'Across tabs')
+    await addText(page, 'Remove me')
+    await button(page, 'Close').click()
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    const leave = button(settings, 'Sign out')
+    await expect(leave).toBeVisible()
+    await page.bringToFront()
+    await openNotebook(page, 'Across tabs')
+    const shape = page.locator('.tl-shape[data-shape-type=text]')
+    await expect(shape).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Backspace')
+    await expect(shape).toHaveCount(0)
+    // Sign out before the editor’s debounce expires.
+    await leave.evaluate((button: HTMLButtonElement) => button.click())
+    await page.waitForURL('**/login')
+    await login(page)
+    await openNotebook(page, 'Across tabs')
+    await expect(shape).toHaveCount(0)
+})
+
+test('signing out in another tab keeps rejected text available to its owner', async ({ context, page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Draft')
+    await openNotebook(page, 'Draft')
+    await page.getByTestId('tools.device-text').click()
+    await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
+    const draft = 'Draft '.repeat(5500) + 'end'
+    await page.keyboard.insertText(draft)
+    await page.keyboard.press('Escape')
+    await expect(button(page, 'Edit draft')).toBeVisible()
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    await button(settings, 'Sign out').click()
+    await page.waitForURL('**/login')
+    await login(page)
+    await openNotebook(page, 'Draft')
+    const download = page.waitForEvent('download')
+    await button(page, 'Download unsaved text').click()
+    expect(await readFile(await (await download).path(), 'utf8')).toBe(draft)
 })

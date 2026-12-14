@@ -108,18 +108,15 @@ For a continuously available development session, use the tablet's Auto sleep se
 
 ## Notebook fixtures and PDF comparison
 
-The separate `weft-notebook` command uses the Weft v6 codec and HTTP API. It uses `https://api.weft.page` by default. Set `WEFT_URL` to your relay's origin if you self-host. Create an API key under Weft's Settings → Devices & API keys and pass it as `WEFT_API_KEY` for listing, creating, reading, and editing notebooks. `import-rm` uses Weft's sign-in session token (`WEFT_SESSION_TOKEN`) for its existing atomic import endpoint. A stable request ID lets the same import be retried without a second notebook. `make-rm` runs offline. Use credentials for the Weft account your tablet already syncs with. The tablet control commands use SSH keys independently of these account credentials.
+Use `weft-notebook make-rm` to generate a native page offline. For repeatable output, add `--id` with an author UUID. Use `-` as the output path to write binary data to stdout.
 
 ```sh
 bun build --compile notebook.ts --outfile dist/weft-notebook
-dist/weft-notebook create 'Empty scratch notebook' --id "$SCRATCH_NOTEBOOK_ID"
 printf '%s\n' '[{"points":[[0.15,0.2],[0.45,0.35],[0.85,0.2]],"color":"blue","width":4}]' > strokes.json
 dist/weft-notebook make-rm strokes.json page.rm
-# Use a stable request UUID when retrying the same import.
-dist/weft-notebook import-rm page.rm 'CI scratch notebook' --request-id "$IMPORT_REQUEST_ID"
 ```
 
-Creation and import return the notebook UUID. Use `list` to find its page UUID, then `rm-get DOC PAGE before.rm` to read the page and revision. Supply that revision to `append-strokes DOC PAGE strokes.json --revision REVISION`. The CLI checks the revision before appending, and the relay rejects stale blob writes or reconciles compatible native edits on an operation-backed page. Use one writer per page and author, with a distinct stable `WEFT_NOTEBOOK_AUTHOR` UUID for each independent writer. For typed notes, run `text-get DOC PAGE`, then `text-put DOC PAGE notes.txt --revision REVISION`. Wait for the paired tablet to sync the fixture before comparing what its renderer produces.
+For encrypted libraries, use the [local HTTP adapter](../../device/revisions/README.md#local-http) to list and create notebooks, download pages or edit text. To add ink, use the [Bun SDK](../../device/revisions/README.md#bun). The [fixture test](notebook.test.ts) creates a scratch notebook, sets the blank page’s ink to the generated file, appends a stroke and verifies both revisions after sync. Wait for the tablet to sync before comparing its rendered PDF.
 
 ```sh
 weft-tablet wake --ssh-only
@@ -130,7 +127,7 @@ sh compare-pdf.sh expected.pdf actual.pdf diffs
 
 `export-pdf` calls Xochitl's own document exporter from inside the tablet and transfers the PDF through SSH. Enable the stock USB web interface in the tablet's Storage settings if its renderer is unavailable. The HTTP request travels to the tablet's own local address. Keep that interface private. `compare-pdf.sh` uses Poppler and ImageMagick to compare rendered pixels at 144 DPI and returns a nonzero exit status for differences.
 
-Run the module checks with `cargo test --locked` and `bun test notebook.test.ts`. The notebook integration test starts an isolated relay with a synthetic fixture.
+Run the module checks with `cargo test --locked` and `bun test notebook.test.ts`. Build the [Bun SDK](../../device/revisions/README.md#try-it-locally) first. The notebook test starts a local relay with a synthetic fixture.
 
 To remove the deployed services, use a trusted tablet SSH session that can stay connected while the tunnel stops. Stop `weft-tablet-private-wake.timer` first, then stop `weft-tablet-private-resume.service`. Stop `weft-tablet-private-recovery.service`, `weft-tablet-private-wake.service`, `weft-tablet-private-tunnel.service` and `weft-tablet-private-ssh.service`. Remove their unit files from `/usr/lib/systemd/system` and their symlinks from its `multi-user.target.wants` and `sleep.target.wants` directories, then run `systemctl daemon-reload`. Remove the matching forced-command entry from the VPS authorized keys to revoke access. The helper lives at `/home/root/.local/bin/weft-tablet`.
 

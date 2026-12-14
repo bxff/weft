@@ -113,4 +113,3 @@ export {
     type RootTextLineage,
     type RootTextMergeLineage,
 } from './text-edit.js'
-export { mergeNativePages, type NativePageMergeOptions, type NativePageMergeResult } from './native-page-merge.js'

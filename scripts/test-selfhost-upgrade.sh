@@ -4,7 +4,7 @@
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-previous=${WEFT_UPGRADE_FROM:-2d8a29fd23372f4a53a7b549376cd561ef08cf7d}
+previous=${WEFT_UPGRADE_FROM:-78434b79568ec0dc96c5d9823e5dfd5e5524e785}
 [[ "$previous" =~ ^[0-9a-f]{40}$ ]] || { echo "WEFT_UPGRADE_FROM must be a full commit SHA." >&2; exit 1; }
 export WEFT_UPGRADE_COMMIT="$(git -C "$root" rev-parse HEAD)"
 export WEFT_UPGRADE_TAG=selfhost-v0.0.1000000
@@ -19,7 +19,6 @@ scratch=$(mktemp -d "$root/.weft-selfhost-upgrade.XXXXXX")
 export WEFT_UPGRADE_CHECKOUT="$scratch/deployment"
 export COMPOSE_PROJECT_NAME="weft-selfhost-upgrade-$$"
 export WEFT_COMPOSE_OVERRIDES="$scratch/compose.yml"
-export WEFT_AARCH64_RELEASE="$scratch/tablet-release"
 export CLERK_SECRET_KEY= WEFT_PASSWORD=ci-only-shared-password
 export PUBLIC_CLOUD_URL= PUBLIC_CLERK_PUBLISHABLE_KEY= PUBLIC_DOCS_URL= PUBLIC_TLDRAW_LICENSE_KEY=
 
@@ -44,20 +43,14 @@ export WEFT_HEALTH_URL="$origin/api/health"
 cat > "$WEFT_COMPOSE_OVERRIDES" <<'COMPOSE'
 services:
   cloud:
-    ports: !override ["127.0.0.1:${WEFT_CI_UPGRADE_PORT:?}:8080"]
     environment:
-      WEFT_DAEMON_RELEASE: /weft-release/rmsyncd
+      WEFT_ENCRYPTED_SYNC: only
+    ports: !override ["127.0.0.1:${WEFT_CI_UPGRADE_PORT:?}:8080"]
     extra_hosts:
       weft.page: "127.0.0.1"
       api.weft.page: "127.0.0.1"
-    volumes:
-      - type: bind
-        source: ${WEFT_AARCH64_RELEASE:?}
-        target: /weft-release/rmsyncd
-        read_only: true
 COMPOSE
 export WEFT_CI_UPGRADE_PORT="$port"
-printf '%s\n' 'disposable Weft tablet release fixture' > "$WEFT_AARCH64_RELEASE"
 
 git clone --shared --no-checkout "$root" "$WEFT_UPGRADE_CHECKOUT"
 cd "$WEFT_UPGRADE_CHECKOUT"
@@ -79,6 +72,7 @@ node "$root/scripts/selfhost-smoke.mjs" "$origin"
 test "$(git rev-parse HEAD)" = "$WEFT_UPGRADE_COMMIT"
 updated=$("${compose[@]}" ps -q cloud)
 test "$(docker inspect --format '{{index .Config.Labels "page.weft.selfhost.revision"}}' "$updated")" = "$WEFT_UPGRADE_COMMIT"
+docker exec "$updated" cat /web/index.html | cmp - apps/web/build/index.html
 started=$(docker inspect --format '{{.State.StartedAt}}' "$updated")
 # A scheduler that made its decision before this upgrade must not restart it.
 if WEFT_UPGRADE_EXPECT_FROM="$previous" bash "$root/scripts/selfhost-upgrade.sh" "$WEFT_UPGRADE_TAG" "$WEFT_UPGRADE_COMMIT"; then
@@ -91,8 +85,15 @@ curl --fail --silent --show-error "$WEFT_HEALTH_URL" >/dev/null
 shopt -s nullglob
 backups=(.weft-upgrade/backups/*)
 test "${#backups[@]}" = 1
-test -s "${backups[0]}/data/weft.db"
-blobs=("${backups[0]}"/data/weft.db-files/[0-9a-f]*)
-test "${#blobs[@]}" = 1
-test -f "${blobs[0]}" && test -s "${blobs[0]}"
+captures=("${backups[0]}"/20*/)
+test "${#captures[@]}" = 1
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --no-ledger \
+    --archive "${captures[0]}" --destination "$scratch/restored"
+bun -e '
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv.at(-1), { readonly: true });
+    if (!db.query("SELECT 1 FROM encrypted_revisions LIMIT 1").get()) process.exit(1);
+    for (const table of ["device_tokens","api_keys","library_access"])
+        if (db.query("SELECT 1 FROM " + table + " LIMIT 1").get()) process.exit(1);
+' "$scratch/restored/weft.db"
 test -s "${backups[0]}/web-build/index.html"

@@ -7,9 +7,8 @@ trap 'rm -rf -- "$scratch"' EXIT
 export WEFT_TEST_LOG="$scratch/commands" WEFT_TEST_HOME="$scratch/remote"
 export HOME="$scratch/local" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/tmp"
 mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src,repo/device}
-cp scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
+cp scripts/deploy-preflight.sh scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
-printf '#!/bin/sh\necho pdf-parser >> "$WEFT_TEST_LOG"\n' > scripts/setup-pdf-parser.sh
 git init -q
 printf 'tested relay source\n' > apps/cloud/src/server.ts
 printf 'lockfile\n' > bun.lock
@@ -23,6 +22,8 @@ export WEFT_TEST_HEAD=$GITHUB_SHA
 # local stale release binaries must not be included.
 printf 'untested modification\n' > apps/cloud/src/server.ts
 printf 'untracked secret\n' > .env
+mkdir -p .weft-upgrade/backups/test/data
+touch .env.local example.weft-key .weft-upgrade/backups/test/data/weft.db
 mkdir -p device/target/test
 printf 'local binary\n' > device/target/test/rmsyncd
 
@@ -55,7 +56,7 @@ cat > "$scratch/bin/cat" <<'MOCK'
 #!/bin/bash
 case "${1:-}" in
     /proc/999/environ)
-        printf 'CLOUD_DB=%s\0WEFT_BACKUP_DIR=%s\0' "$WEFT_TEST_DB" "$HOME/weft/backups" ;;
+        printf 'CLOUD_DB=%s\0WEFT_BACKUP_DIR=%s\0%s\0' "$WEFT_TEST_DB" "$HOME/weft/backups" "${WEFT_TEST_EXTRA:-}" ;;
     /proc/999/cmdline)
         printf '%s\0' bun src/server.ts ;;
     *) exec /bin/cat "$@" ;;
@@ -81,12 +82,13 @@ MOCK
 cat > "$scratch/bin/curl" <<'MOCK'
 #!/bin/bash
 test "${*: -1}" = http://127.0.0.1:8080/api/health || exit 1
-test "${WEFT_TEST_FAIL_MANUAL_HEALTH:-}" != 1 || exit 1
+if [[ "${WEFT_TEST_FAIL_MANUAL_HEALTH:-}" == 1 ]] &&
+        grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"; then exit 1; fi
 if [[ "${WEFT_TEST_FAIL_HEALTH:-}" == 1 ]] &&
         grep -Fq 'tested relay' "$HOME/weft/src/apps/cloud/src/server.ts"; then
     exit 1
 fi
-printf '{"daemon":"weft-cloud"}\n'
+printf '{"daemon":"weft-cloud","authMode":"clerk","encryptedOnly":%s}\n' "${WEFT_TEST_ENCRYPTED:-true}"
 MOCK
 cat > "$scratch/bin/timeout" <<'MOCK'
 #!/bin/bash
@@ -120,20 +122,6 @@ except BlockingIOError:
     sys.exit(1)
 MOCK
 printf '#!/bin/bash\nexit 0\n' > "$scratch/bin/sleep"
-cat > "$scratch/bin/cargo" <<'MOCK'
-#!/bin/bash
-set -eu
-[[ "$1 $2 $3" == 'zigbuild --release --target' ]]
-target="target/$4/release"
-mkdir -p "$target"
-printf 'fixture binary for %s\n' "$4" > "$target/rmsyncd"
-MOCK
-cat > "$scratch/bin/scp" <<'MOCK'
-#!/bin/bash
-set -eu
-[[ "$1" == -q && "$3" == weft-mock-manual:weft/releases/.manual-deploy.* ]]
-cp "$2" "$WEFT_TEST_HOME/${3#*:}"
-MOCK
 chmod +x "$scratch/bin/"*
 
 prepare() {
@@ -149,10 +137,12 @@ prepare() {
     /bin/cat > "$WEFT_TEST_HOME/.bun/bin/bun" <<'MOCK'
 #!/bin/bash
 set -eu
+if [[ "$1" == --no-env-file ]]; then shift; exec node "$@"; fi
 [[ "$*" == 'install --frozen-lockfile --filter @weft/cloud' ]]
 if [[ "$PWD" == */weft/src ]]; then
     grep -Fqx 'untested modification' apps/cloud/src/server.ts
     test ! -e .env
+    test ! -e .env.local && test ! -e example.weft-key && test ! -e .weft-upgrade || exit 1
     echo 'installed from working tree' >> "$WEFT_TEST_LOG"
     exit 0
 fi
@@ -178,6 +168,11 @@ bash scripts/deploy-vps-ci.sh && exit 1
 if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
 
 prepare
+WEFT_TEST_ENCRYPTED=false bash scripts/deploy-vps-ci.sh && exit 1
+grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+
+prepare
 WEFT_TEST_FAIL_INSTALL=1 bash scripts/deploy-vps-ci.sh && exit 1
 grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 if grep -q '^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
@@ -195,7 +190,6 @@ grep -Fqx 'restart: old relay source' "$WEFT_TEST_LOG"
 
 prepare
 bash scripts/deploy-vps-ci.sh
-grep -Fxq pdf-parser "$WEFT_TEST_LOG"
 grep -Fqx 'tested relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 grep -Fqx 'owner runtime secrets' "$WEFT_TEST_HOME/weft/env"
 grep -Fqx 'existing database' "$WEFT_TEST_HOME/weft/production.db"
@@ -209,6 +203,21 @@ export WEFT_VPS=weft-mock-manual
 # Keep actual rsync's transfer protocol, but execute the receiving command
 # locally through the test's SSH shim.
 export RSYNC_RSH=ssh
+
+for script in scripts/deploy-vps-ci.sh scripts/deploy-vps.sh; do
+    for key in WEFT_SYNC_WINDOW_RESTORE WEFT_DELETION_LEDGER_PATH; do
+        prepare
+        WEFT_TEST_EXTRA="$key=$WEFT_TEST_HOME/weft/src/data" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
+        grep -Fq "Move $key outside" "$scratch/unsafe"
+        grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+        if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
+    done
+done
+
+prepare
+WEFT_TEST_ENCRYPTED=false bash scripts/deploy-vps.sh && exit 1
+grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
+if grep -E -q '^installed|^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
 
 prepare
 (
@@ -224,17 +233,20 @@ grep -Fqx 'old relay source' "$WEFT_TEST_HOME/weft/src/apps/cloud/src/server.ts"
 grep -Fqx 'existing tablet binary' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
 grep -Fqx 'existing tablet binary armv7' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
 if grep -q '^restart:' "$WEFT_TEST_LOG"; then exit 1; fi
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 
 prepare
 WEFT_TEST_EXPECT_LOCK=1 bash scripts/deploy-vps.sh
 grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"
 grep -Fqx 'installed from working tree' "$WEFT_TEST_LOG"
-grep -Fqx 'fixture binary for aarch64-unknown-linux-musl' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
-grep -Fqx 'fixture binary for armv7-unknown-linux-musleabihf' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+grep -Fqx 'existing tablet binary' "$WEFT_TEST_HOME/weft/releases/rmsyncd"
+grep -Fqx 'existing tablet binary armv7' "$WEFT_TEST_HOME/weft/releases/rmsyncd-armv7"
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 
 prepare
+mv -T -- "$WEFT_TEST_HOME/weft/releases" "$WEFT_TEST_HOME/old-releases"
+bash scripts/deploy-vps-ci.sh
 if WEFT_TEST_FAIL_MANUAL_HEALTH=1 bash scripts/deploy-vps.sh; then exit 1; fi
-[[ -z "$(find "$WEFT_TEST_HOME/weft/releases" -name '.manual-deploy.*' -print)" ]]
+grep -Fqx 'restart: untested modification' "$WEFT_TEST_LOG"
+[[ -z "$(find "$WEFT_TEST_HOME/weft" -name '.manual-deploy.*' -print)" ]]
 echo 'Relay deployment script checks passed.'

@@ -1,3 +1,4 @@
+import { version } from '$app/environment'
 import { base } from '$app/paths'
 
 let registration: Promise<ServiceWorkerRegistration> | undefined
@@ -11,8 +12,8 @@ export function registerNotebookWorker(): () => void {
     const paths = new Set<string>()
     let disposed = false
     function flush() {
-        if (disposed || !workers.controller || !paths.size) return
-        workers.controller.postMessage({ type: 'cache-notebook-assets', paths: [...paths] })
+        if (disposed || !workers.controller) return
+        workers.controller.postMessage({ type: 'cache-notebook-assets', version, paths: [...paths] })
         paths.clear()
     }
 

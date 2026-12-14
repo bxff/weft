@@ -1,21 +1,14 @@
-/**
- * #38 durability: point-in-time backups. A backup is a VACUUM-INTO DB snapshot
- * plus a copy of the on-disk blob tree; pruning keeps the most recent N.
- */
-
 import { expect, setSystemTime, spyOn, test } from 'bun:test'
-import { cpSync, mkdtempSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
+import { cpSync, mkdtempSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { Database } from 'bun:sqlite'
-import { RmDocument } from '@weft/rm-format'
-import { encodeOp, encodeSnapshot } from '@weft/sync-engine'
-import { CloudStore, SNAPSHOT_KEEP } from '../src/store'
+import { SyncWindow } from '../src/sync-window'
+import { RESTORE_LEDGER_KEY, restoreCapture } from '../src/offline-restore-ledger'
+import { CloudStore } from '../src/store'
+import { revision, seedRevision } from './revision-fixture'
 import { HOSTED_STORAGE_RESERVE } from '../src/storage-headroom'
-
-const body = new Uint8Array(64).fill(9)
-const author = 'aaaaaaaa-0000-4000-a000-000000000001'
 
 function restoreBackup(archive: string, dir: string): CloudStore {
     mkdirSync(dir)
@@ -24,58 +17,294 @@ function restoreBackup(archive: string, dir: string): CloudStore {
     return new CloudStore(join(dir, 'restored.db'))
 }
 
-test('backup snapshots the DB + blob tree; data is recoverable', () => {
-    const dbDir = mkdtempSync(join(tmpdir(), 'weft-db-'))
-    const store = new CloudStore(join(dbDir, 'live.db'))
-    store.putDocuments('u', JSON.stringify({ documents: [{ id: 'd1', name: 'Doc One' }] }))
-    store.putPage('u', 'd1', 'p1', '', new Uint8Array([1, 2, 3, 4]), 'c')
-    store.putFile('u', 'd1', body, 'application/pdf')
-
-    const dest = mkdtempSync(join(tmpdir(), 'weft-bak-'))
-    const dir = store.backup(dest)
-
-    // DB snapshot opens and carries the rows
-    expect(existsSync(join(dir, 'weft.db'))).toBe(true)
-    const bdb = new Database(join(dir, 'weft.db'), { readonly: true })
-    const page = bdb
-        .query<{ revision: string }, [string]>('SELECT revision FROM pages WHERE user_id=?')
-        .get('u')
-    expect(page).toBeTruthy()
-    const fileRow = bdb.query('SELECT path, size FROM files WHERE user_id=?').get('u') as {
-        size: number
-    } | null
-    expect(fileRow?.size).toBe(64)
-    bdb.close()
-
-    // blob tree copied alongside
-    expect(existsSync(join(dir, 'files'))).toBe(true)
+test('encrypted backups capture the exact database and prune only through the confirmed publication', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-backup-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'archive')
+    try {
+        const first = seedRevision(store, 'u', 1)
+        const a = store.backup(dest)
+        seedRevision(store, 'u', 2, first.id)
+        const b = store.backup(dest)
+        const c = store.backup(dest)
+        const copy = restoreBackup(a, join(root, 'restored'))
+        try { expect([...copy.encrypted.export('u')]).toEqual([first]) }
+        finally { copy.close() }
+        store.pruneBackups(dest, 0, c)
+        expect(readdirSync(dest)).toHaveLength(3)
+        store.pruneBackups(dest, 10, c)
+        expect(readdirSync(dest)).toHaveLength(3)
+        store.pruneBackups(dest, 1, b)
+        expect(existsSync(a)).toBe(false)
+        expect(existsSync(b)).toBe(true)
+        expect(existsSync(c)).toBe(true)
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
-test('pruneBackups keeps only the most recent N', () => {
-    const dbDir = mkdtempSync(join(tmpdir(), 'weft-db-'))
-    const store = new CloudStore(join(dbDir, 'live.db'))
-    store.putFile('u', 'd1', body, 'application/pdf')
-
-    const dest = mkdtempSync(join(tmpdir(), 'weft-bak-'))
-    const a = store.backup(dest)
-    const b = store.backup(dest)
-    const c = store.backup(dest)
-    expect(readdirSync(dest).length).toBe(3)
-
-    store.pruneBackups(dest, 2, c)
-    expect(existsSync(a)).toBe(false) // oldest pruned
-    expect(existsSync(b)).toBe(true)
-    expect(existsSync(c)).toBe(true)
-    expect(readdirSync(dest).length).toBe(2)
+test('standalone restore verifies the complete archive without restoring old access', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-restore-'))
+    const live = new CloudStore(join(root, 'live.db'))
+    try {
+        const first = seedRevision(live, 'u', 1)
+        const last = seedRevision(live, 'u', 2, first.id)
+        const jwt = live.getOrCreateJwtSecret()
+        const old = live.mintApiKey('u', 'script')
+        const token = live.mintDeviceToken('u', 'tablet')
+        const envelope = JSON.stringify(['a'.repeat(128), { recovery: 'b'.repeat(80) }])
+        live.encrypted.enroll('u', { root: first.library, anchor: last.id, envelope, before: null })
+        const archive = live.backup(join(root, 'snapshots'))
+        expect(live.revokeApiKey('u', old.id)).toBe(true)
+        expect(live.revokeDeviceToken('u', live.deviceId(token)!)).toBe(true)
+        const restore = (name: string) => restoreCapture({ archive, finalDir: join(root, name) })
+        const copy = new CloudStore(restore('fresh'))
+        try {
+            expect(copy.userForDeviceToken(token)).toBeNull()
+            expect(copy.userForApiKey(old.key)).toBeNull()
+            expect(copy.getOrCreateJwtSecret()).not.toBe(jwt)
+            expect(copy.encrypted.access('u')).toEqual({ existing: true })
+            expect([...copy.encrypted.export('u')]).toEqual([first, last])
+        } finally { copy.close() }
+        const damaged = new Database(join(archive, 'weft.db'))
+        damaged.run('DELETE FROM encrypted_revisions WHERE seq=2')
+        damaged.close()
+        expect(() => restore('short')).toThrow('differs from the backup')
+        expect(existsSync(join(root, 'short'))).toBe(false)
+    } finally { live.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
-test('pruneBackups is a no-op when under the keep count', () => {
-    const dbDir = mkdtempSync(join(tmpdir(), 'weft-db-'))
-    const store = new CloudStore(join(dbDir, 'live.db'))
-    const dest = mkdtempSync(join(tmpdir(), 'weft-bak-'))
-    const published = store.backup(dest)
-    store.pruneBackups(dest, 10, published)
-    expect(readdirSync(dest).length).toBe(1)
+test('a reused backup mount never rotates out v1 or unrelated archives', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-backup-upgrade-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'archive')
+    try {
+        const old = join(dest, '2020-01-01T00-00-00-000Z-000000')
+        mkdirSync(join(old, 'files'), { recursive: true })
+        const db = new Database(join(old, 'weft.db'))
+        db.run('CREATE TABLE device_tokens (inventory_revision TEXT)')
+        db.close()
+        fs.writeFileSync(join(old, 'encrypted.sha256'), 'dual preview')
+        const entries = () => readdirSync(old).sort().map(name =>
+            name === 'files' ? readdirSync(join(old, name)) : fs.readFileSync(join(old, name)))
+        const before = entries()
+        const a = store.backup(dest)
+        const b = store.backup(dest)
+        store.pruneBackups(dest, 1, b)
+        expect(readdirSync(dest).sort()).toEqual([basename(old), basename(b)])
+        expect(existsSync(a)).toBe(false)
+        expect(entries()).toEqual(before)
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Free rotation waits for current proof and restores the original history behind the tablet', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-archive-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'backups')
+    try {
+        store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
+        const directory = 'ab'.repeat(16)
+        let device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        const row = revision(9), head = row.id
+        store.encrypted.append('u', { ...row, library: directory, branch: directory }, () => null)
+        const base = store.usageTotal('u')
+        const first = seedRevision(store, 'u', 1), last = seedRevision(store, 'u', 2, first.id)
+        const scope = first.library, count = store.usageTotal('u')
+        const old = store.backup(dest), copy = join(old, 'independent.db')
+        cpSync(join(old, 'weft.db'), copy)
+        const connect = (live: CloudStore) => {
+            live.mount(copy)
+            const window = new SyncWindow(live['db'], live.encrypted, live.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+            return (body: object, limit = count) => window.handle('u', device, directory, { head, ...body },
+                limit, n => live.usageTotal('u') + n > limit ? new Response(null, { status: 507 }) : null)
+        }
+        const items = [[scope, first.id, 'aa'.repeat(16), Date.now() - 51 * 86_400_000, 'seen']]
+        const prove = (send: ReturnType<typeof connect>, survey = items) => {
+            const nonce = send({ items: survey }).checks![0]![1]
+            const hash = new Bun.CryptoHasher('sha256').update(nonce)
+            for (const packet of [first, last].sort((a, b) => a.id.localeCompare(b.id)))
+                hash.update(Buffer.from(packet.id, 'hex')).update(packet.bytes)
+            return () => send({ confirm: [nonce, hash.digest('hex')] })
+        }
+        const send = connect(store)
+        const stale = prove(send)
+        store.encrypted.stage('u', scope, row.id, row.bytes, () => null)
+        expect(stale).toThrow()
+        expect(store.usageTotal('u')).toBe(count)
+        store.encrypted.expireUploads('u')
+        prove(send)()
+        expect(store.usageTotal('u')).toBe(base)
+        expect(store.encrypted.read('u', scope, last.id)).toBeNull()
+        expect([...store.encrypted.export('u', store.recovery)].filter(r => r.library === scope)).toEqual([first, last])
+        const saved = store.backup(dest)
+        store.pruneBackups(dest, 1, saved)
+        const restored = restoreBackup(saved, join(root, 'restored'))
+        try {
+            expect(() => restored.mount()).toThrow('Missing recovery')
+            device = restored.deviceId(restored.mintDeviceToken('u', 'reconnected'))!
+            const resume = connect(restored)
+            resume({ request: scope })
+            resume({ items }, count - 1)
+            expect(restored.usageTotal('u')).toBe(base)
+            resume({ items })
+            expect(restored.encrypted.blocked('u', scope)).toBe(true)
+            expect(restored.encrypted.blocked('u', scope, device)).toBe(false)
+            prove(resume)()
+            expect(restored.encrypted.blocked('u', scope)).toBe(false)
+            expect(restored.encrypted.read('u', scope, last.id)).toEqual(last)
+            const opened = Date.now() + 5 * 60_000
+            setSystemTime(opened)
+            // No click, restore, or automatic poll resets the 50 days.
+            const pending = prove(resume)
+            resume({ open: [scope, first.id, last.id] })
+            expect(pending).toThrow()
+            setSystemTime(opened + 50 * 86_400_000 - 1)
+            expect(resume({ items }).checks).toHaveLength(0)
+            setSystemTime(opened + 50 * 86_400_000)
+            expect(resume({ items }).checks).toHaveLength(1)
+
+            prove(resume)()
+            const holder = device
+            // A second directory registered the same book at a later live pin.
+            const alias = 'cd'.repeat(16)
+            restored.encrypted.append('u', { ...row, library: alias, branch: alias }, () => null)
+            device = restored.deviceId(restored.mintDeviceToken('u', 'replacement'))!
+            const window = new SyncWindow(restored['db'], restored.encrypted, restored.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+            const viaAlias = (body: object) => window.handle('u', device, alias, { head, ...body }, count * 2, () => null)
+            const survey = (pin = last.id) => [[scope, pin, 'bb'.repeat(16), 0, 'seen']]
+            viaAlias({ request: scope, scopes: [scope] })
+            expect(viaAlias({ items: survey() }).status).toEqual([[scope, 'requested']])
+            restored.revokeDeviceToken('u', holder)
+            expect(viaAlias({ items: survey(head) }).status).toEqual([[scope, 'requested']])
+            expect(viaAlias({ items: survey() }).status).toEqual([[scope, 'upload']])
+            expect(prove(viaAlias, survey())().status).toEqual([])
+            expect(restored.encrypted.read('u', scope, first.id)).toEqual(first)
+            expect(restored['db'].query('SELECT root,anchor FROM sync_window').get()).toEqual({ root: directory, anchor: first.id })
+        } finally { setSystemTime(); restored.close() }
+        fs.renameSync(copy, copy + '.old')
+        expect(() => store.backup(dest)).toThrow('Recovery mount changed')
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Free requests wait for refused edits and start at most one batch until proof or timeout', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-queue-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const now = Date.now(), day = 86_400_000
+    setSystemTime(now)
+    try {
+        store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
+        const device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        const rows = Array.from({ length: 13 }, (_, n) => {
+            const library = n.toString(16).padStart(32, '0')
+            const packet = { ...revision(n), library, branch: library }
+            store.encrypted.append('u', packet, () => null)
+            return packet
+        })
+        const directory = rows[0]!, alias = rows[1]!, current = rows[2]!, warm = rows[3]!, old = rows.slice(4)
+        const copy = join(root, 'independent.db')
+        cpSync(join(store.backup(join(root, 'archive')), 'weft.db'), copy)
+        store.mount(copy)
+        const window = new SyncWindow(store['db'], store.encrypted, store.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+        let limit = store.usageTotal('u')
+        const admit = (bytes: number, scope: string) => {
+            if (store.usageTotal('u') + bytes <= limit) return null
+            window.refused('u', scope, bytes)
+            return new Response(null, { status: 507 })
+        }
+        const send = (body: object, dir = directory) => window.handle('u', device, dir.library,
+            { head: dir.id, ...body }, limit, admit)
+        const items = rows.slice(2).map(({ library, id }, i) => [library, id, 'aa'.repeat(16),
+            now - (i < 2 ? i : 51) * day, 'seen'])
+        const confirm = ([scope, nonce]: string[]) => {
+            const row = rows.find(x => x.library === scope)!
+            const digest = new Bun.CryptoHasher('sha256').update(nonce!).update(Buffer.from(row.id, 'hex')).update(row.bytes)
+            send({ confirm: [nonce, digest.digest('hex')] })
+        }
+        for (let i = 0; i < 2; i++) send({ items }).checks!.forEach(confirm)
+        const request = old[0]!.library
+        expect(() => send({ request }, alias)).toThrow()
+        send({ request, scopes: [request] }, alias)
+        for (const row of old) send({ request: row.library })
+        expect(send({}).status).toHaveLength(9)
+        expect(send({ scopes: [request] }).status).toEqual([[request, 'requested']])
+        expect(send({ scopes: [current.library] }).status).toEqual([])
+        expect(() => send({ open: [current.library, warm.id, current.id] })).toThrow()
+        limit = store.usageTotal('u')
+        // A background retry against the older notebook cannot displace a
+        // more recent copy. A later native open on that tablet can.
+        const stale = () => store.encrypted.append('u', { ...revision(98, warm.id),
+            library: warm.library, branch: warm.library }, admit)
+        expect(stale()).toBeInstanceOf(Response)
+        expect(send({ items }).checks).toEqual([])
+        setSystemTime(now + 100)
+        const fresh = [warm.library, warm.id, 'aa'.repeat(16), Date.now(), 'open']
+        const challenged = send({ items: [fresh, items[0]] }).checks!
+        expect(challenged.map(([id]) => id)).toEqual([current.library])
+        // A real foreground visit cancels that outstanding challenge.
+        setSystemTime(now + 200)
+        send({ open: [current.library, current.id, current.id] })
+        expect(() => confirm(challenged[0]!)).toThrow()
+        expect(send({ items: [fresh, items[0]] }).checks).toEqual([])
+        const write = () => store.encrypted.append('u', { ...revision(99, current.id),
+            library: current.library, branch: current.library }, admit)
+        expect(write()).toBeInstanceOf(Response)
+        setSystemTime(now + 1000)
+        const pressure = send({ items })
+        expect(pressure.checks!.map(([scope]) => scope)).toEqual([warm.library])
+        confirm(pressure.checks![0]!)
+        const uploads = () => send({ items }).status!.filter(([, state]) => state === 'upload').length
+        expect(uploads()).toBe(0)
+        expect(write()).toHaveProperty('id')
+        limit *= 10
+        expect(uploads()).toBe(8)
+        expect(uploads()).toBe(8)
+        setSystemTime(now + 31_000)
+        expect(uploads()).toBe(9)
+    } finally { setSystemTime(); store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('a damaged cover is omitted only from the backup, preserving both owners’ histories', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-cover-'))
+    const live = new CloudStore(join(root, 'live.db'))
+    try {
+        const a = seedRevision(live, 'a', 1), b = seedRevision(live, 'b', 2)
+        const cover = revision(3)
+        for (const [owner, book] of [['a', a], ['b', b]] as const) {
+            live['db'].run('INSERT INTO encrypted_covers VALUES (?,?,?,?,?)',
+                [owner, Buffer.from(book.library, 'hex'), book.id, cover.id, cover.bytes])
+        }
+        live['db'].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes)) WHERE user_id='a'")
+        const liveCover = () => live['db'].query("SELECT * FROM encrypted_covers WHERE user_id='a'").get()
+        const damagedCover = liveCover()
+        expect(damagedCover).not.toBeNull()
+        const archive = live.backup(join(root, 'archive'))
+        // Only a subsequent preview read evicts the damaged live row.
+        expect(liveCover()).toEqual(damagedCover)
+        expect(live.encrypted.cover('a', a.library, null)).toBeNull()
+        expect(liveCover()).toBeNull()
+        const copy = new CloudStore(restoreCapture({ archive, finalDir: join(root, 'restored') }))
+        try {
+            expect([...copy.encrypted.export('a')]).toEqual([a])
+            expect([...copy.encrypted.export('b')]).toEqual([b])
+            expect(copy.encrypted.cover('a', a.library, null)).toBeNull()
+            expect(copy.encrypted.cover('b', b.library, null)).toMatchObject({ id: cover.id, tip: b.id })
+        } finally { copy.close() }
+        const damaged = new Database(join(archive, 'weft.db'))
+        damaged.run('UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))')
+        damaged.close()
+        expect(() => restoreCapture({ archive, finalDir: join(root, 'damaged') })).toThrow('integrity check')
+    } finally { live.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('corrupt packets cannot be published as a valid backup', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-invalid-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    const dest = join(root, 'archive')
+    try {
+        seedRevision(store, 'u', 1)
+        const previous = store.backup(dest)
+        store['db'].run('UPDATE encrypted_revisions SET bytes=zeroblob(length(bytes))')
+        expect(() => store.backup(dest)).toThrow('integrity check')
+        expect(readdirSync(dest)).toEqual([basename(previous)])
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
 test('backup pressure preserves the previous archive before and during staging', () => {
@@ -86,15 +315,15 @@ test('backup pressure preserves the previous archive before and during staging',
     const bytes = BigInt(HOSTED_STORAGE_RESERVE)
     let pressure: 'none' | 'preflight' | 'copy' = 'none'
     let spaceForDatabaseOnly = bytes
-    const stat = spyOn(fs, 'statfsSync').mockImplementation((path) => {
+    const stat = spyOn(fs, 'statfsSync').mockImplementation(((path) => {
         const target = String(path)
         const available = pressure === 'preflight' && target === dest ? spaceForDatabaseOnly
             : pressure === 'copy' && target.includes('.incomplete-') ? bytes + 32n : bytes * 2n
         return { ...raw, bsize: 1n, bavail: available }
-    })
+    }) as typeof fs.statfsSync)
     try {
         live.setStorageHeadroom(HOSTED_STORAGE_RESERVE)
-        live.putFile('u', 'd1', body)
+        const saved = seedRevision(live, 'u', 1)
         const previous = live.backup(dest)
         const pages = live['db'].query<{ page_count: number }, []>('PRAGMA page_count').get()!.page_count
         const pageSize = live['db'].query<{ page_size: number }, []>('PRAGMA page_size').get()!.page_size
@@ -105,167 +334,12 @@ test('backup pressure preserves the previous archive before and during staging',
             expect(readdirSync(dest)).toEqual([basename(previous)])
         }
         const restored = restoreBackup(previous, join(root, 'restored'))
-        try { expect(restored.getFile('u', 'd1')).toEqual(body) }
+        try { expect([...restored.encrypted.export('u')]).toEqual([saved]) }
         finally { restored.close() }
     } finally {
         stat.mockRestore()
         live.close()
         rmSync(root, { recursive: true, force: true })
-    }
-})
-
-test.each([['present'], ['removed']] as const)('restored relay reads its copied blobs with the original volume %s', (originalVolume) => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-restore-'))
-    try {
-        const live = new CloudStore(join(dir, 'live.db'))
-        const liveFiles = join(dir, 'live.db-files')
-        live.putFile('u', 'd1', body)
-        const sourceName = basename(live.getFileRef('u', 'd1')!.path)
-        const rm = RmDocument.empty(author).serialize()
-        const snapshot = encodeSnapshot(rm, { shapes: [] })
-        const seq = live.putSnapshot('u', 'd1', 'p1', snapshot)
-        const [snapshotName] = readdirSync(join(liveFiles, 'snapshots'))
-        const archive = live.backup(join(dir, 'archive'))
-
-        if (originalVolume === 'present') {
-            live.putFile('u', 'd1', new Uint8Array([1, 2, 3]))
-            writeFileSync(join(liveFiles, 'snapshots', snapshotName!), new Uint8Array([4, 5, 6]))
-        } else {
-            rmSync(liveFiles, { recursive: true })
-        }
-
-        const restoredDir = join(dir, 'restored')
-        const restored = restoreBackup(archive, restoredDir)
-        expect(restored.getFileRef('u', 'd1')).toMatchObject({
-            path: join(restoredDir, 'restored.db-files', sourceName),
-            size: body.length,
-        })
-        expect(restored.getFile('u', 'd1')).toEqual(body)
-        expect(restored.latestSnapshot('u', 'd1', 'p1')?.bytes).toEqual(snapshot)
-        expect(restored.getSnapshotBytes('u', 'd1', 'p1', seq)).toEqual(snapshot)
-        expect(restored.stateAt('u', 'd1', 'p1', 0).rm).toEqual(rm)
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
-    }
-})
-
-test('restored relay deletes source and snapshot blobs only from its copy', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-restore-cleanup-'))
-    try {
-        const live = new CloudStore(join(dir, 'live.db'))
-        const liveSnapshots = join(dir, 'live.db-files', 'snapshots')
-        const rm = RmDocument.empty(author).serialize()
-        const snapshot = encodeSnapshot(rm, { shapes: [] })
-        live.putFile('u', 'd1', body)
-        const liveSource = live.getFileRef('u', 'd1')!.path
-        const pruneSeq = live.putSnapshot('u', 'd1', 'prune', snapshot)
-        const [pruneName] = readdirSync(liveSnapshots)
-        const clearSeq = live.putSnapshot('u', 'd1', 'clear', snapshot, true)
-        const clearName = readdirSync(liveSnapshots).find((name) => name !== pruneName)!
-        const deleted = encodeOp({ op: 'delete-object', id: 'shape:old', version: { ts: 1, actor: author } })
-        live.appendOps('u', 'd1', 'clear', [deleted, deleted, deleted], author)
-
-        const restoredDir = join(dir, 'restored')
-        const restored = restoreBackup(live.backup(join(dir, 'archive')), restoredDir)
-        const restoredFiles = join(restoredDir, 'restored.db-files')
-        expect(restored.deleteFile('u', 'd1')).toBe(body.length)
-        expect(readFileSync(liveSource)).toEqual(Buffer.from(body))
-        expect(existsSync(join(restoredFiles, basename(liveSource)))).toBe(false)
-
-        for (let i = 0; i < SNAPSHOT_KEEP; i++) restored.putSnapshot('u', 'd1', 'prune', snapshot)
-        expect(restored.getSnapshotBytes('u', 'd1', 'prune', pruneSeq)).toBeNull()
-        expect(existsSync(join(restoredFiles, 'snapshots', pruneName!))).toBe(false)
-        expect(live.getSnapshotBytes('u', 'd1', 'prune', pruneSeq)).toEqual(snapshot)
-
-        expect(restored.clearPageHistory('u', 'd1', 'clear').snapshotsDeleted).toBeGreaterThan(0)
-        expect(restored.getSnapshotBytes('u', 'd1', 'clear', clearSeq)).toBeNull()
-        expect(existsSync(join(restoredFiles, 'snapshots', clearName))).toBe(false)
-        expect(live.getSnapshotBytes('u', 'd1', 'clear', clearSeq)).toEqual(snapshot)
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
-    }
-})
-
-test('stored blob paths cannot direct reads or cleanup to an unrelated file', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-restore-path-'))
-    try {
-        const dbPath = join(dir, 'weft.db')
-        const store = new CloudStore(dbPath)
-        const outside = join(dir, 'unrelated-file')
-        writeFileSync(outside, body)
-        store.putFile('u', 'd1', body)
-        const seq = store.putSnapshot('u', 'd1', 'p1', body)
-        const db = new Database(dbPath)
-        try {
-            db.run('UPDATE files SET path = ?', [outside])
-            db.run('UPDATE page_snapshots SET path = ?', [outside])
-        } finally {
-            db.close()
-        }
-
-        expect(store.getFile('u', 'd1')).toBeNull()
-        expect(store.getSnapshotBytes('u', 'd1', 'p1', seq)).toBeNull()
-        expect(store.deleteFile('u', 'd1')).toBe(0)
-        for (let i = 0; i < SNAPSHOT_KEEP; i++) store.putSnapshot('u', 'd1', 'p1', body)
-        expect(existsSync(outside)).toBe(true)
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
-    }
-})
-
-test('published archive opens with the existing database and blob layout', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-backup-restore-'))
-    try {
-        const live = join(dir, 'live')
-        mkdirSync(live)
-        const dbPath = join(live, 'weft.db')
-        const store = new CloudStore(dbPath)
-        const snapshot = new Uint8Array([1, 2, 3])
-        store.putFile('u', 'd1', body)
-        const seq = store.putSnapshot('u', 'd1', 'p1', snapshot)
-
-        const archive = store.backup(join(dir, "server's backups"))
-        // Restore in place after taking the original database and blobs offline.
-        renameSync(live, join(dir, 'previous-volume'))
-        mkdirSync(live)
-        cpSync(join(archive, 'weft.db'), dbPath)
-        cpSync(join(archive, 'files'), join(live, 'weft.db-files'), { recursive: true })
-        const restored = new CloudStore(dbPath)
-        expect(restored.getFile('u', 'd1')).toEqual(body)
-        expect(restored.getSnapshotBytes('u', 'd1', 'p1', seq)).toEqual(snapshot)
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
-    }
-})
-
-test.each([
-    ['missing referenced snapshot', 'snapshot', (path: string) => rmSync(path)],
-    ['wrong size snapshot', 'snapshot', (path: string) => writeFileSync(path, new Uint8Array(1))],
-    ['same size changed source', 'source', (path: string) => writeFileSync(path, new Uint8Array(body.length))],
-    ['directory in place of a source', 'source', (path: string) => {
-        rmSync(path)
-        mkdirSync(path)
-    }],
-] as const)('backup rejects %s and preserves the last complete archive', (_case, kind, change) => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-backup-failed-'))
-    try {
-        const store = new CloudStore(join(dir, 'live.db'))
-        const dest = join(dir, 'archives')
-        const snapshot = new Uint8Array([1, 2, 3])
-        store.putFile('u', 'd1', body)
-        const sourcePath = store.getFileRef('u', 'd1')!.path
-        store.putSnapshot('u', 'd1', 'p1', snapshot)
-        const snapshotDir = join(dir, 'live.db-files', 'snapshots')
-        const [snapshotName] = readdirSync(snapshotDir)
-        const complete = store.backup(dest)
-
-        change(kind === 'snapshot' ? join(snapshotDir, snapshotName!) : sourcePath)
-        expect(() => store.backup(dest)).toThrow()
-        expect(readdirSync(dest)).toEqual([basename(complete)])
-        expect(readFileSync(join(complete, 'files', basename(sourcePath)))).toEqual(Buffer.from(body))
-        expect(readFileSync(join(complete, 'files', 'snapshots', snapshotName!))).toEqual(Buffer.from(snapshot))
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
     }
 })
 
@@ -281,104 +355,19 @@ test('two stores publishing in the same millisecond keep distinct completed arch
         expect(a).not.toBe(b)
         expect(readdirSync(dest).sort()).toEqual([basename(a), basename(b)])
         second.pruneBackups(dest, 1, b)
-        expect(readdirSync(dest)).toEqual([basename(b)])
-        const c = first.backup(dest)
-        first.pruneBackups(dest, 1, c)
-        expect(readdirSync(dest)).toEqual([basename(c)])
+        expect(readdirSync(dest).sort()).toEqual([basename(a), basename(b)])
+        first.close()
+        const reopened = new CloudStore(join(dir, 'first.db'))
+        const c = reopened.backup(dest)
+        reopened.pruneBackups(dest, 1, c)
+        expect(readdirSync(dest).sort()).toEqual([basename(b), basename(c)])
+        reopened.close()
+        second.close()
     } finally {
         setSystemTime()
         rmSync(dir, { recursive: true, force: true })
     }
 })
-
-test('a same-size change to a hash-pinned recovered snapshot cannot replace the valid backup', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'weft-backup-pinned-'))
-    try {
-        const db = join(dir, 'live.db')
-        const store = new CloudStore(db)
-        const dest = join(dir, 'archives')
-        const native = RmDocument.empty(author).serialize()
-        expect(store.restoreRecoveryNotebook('u', {
-            notebook: { id: 'd1', name: 'Synthetic', pages: [{ id: 'p1', template: 'Blank' }] },
-            pages: [{ id: 'p1', native, overlay: { shapes: [] }, assets: [] }],
-        }, 'synthetic', () => {})).toBe('created')
-        const dirOfSnapshots = join(db + '-files', 'snapshots')
-        const [name] = readdirSync(dirOfSnapshots)
-        const path = join(dirOfSnapshots, name!)
-        const original = readFileSync(path)
-        const good = store.backup(dest)
-        const capture = new Database(join(good, 'weft.db'), { readonly: true })
-        try {
-            const row = capture.query('SELECT sha256 FROM page_snapshots').get()
-            expect(row).toEqual({ sha256: new Bun.CryptoHasher('sha256').update(original).digest('hex') })
-        } finally {
-            capture.close()
-        }
-        const different = Buffer.from(original)
-        different[different.length - 1] ^= 1
-        writeFileSync(path, different)
-        expect(() => store.backup(dest)).toThrow('Backup blob differs from its saved revision')
-        expect(readdirSync(dest)).toEqual([basename(good)])
-        expect(readFileSync(join(good, 'files', 'snapshots', name!))).toEqual(original)
-    } finally {
-        rmSync(dir, { recursive: true, force: true })
-    }
-})
-
-test.each(['staged blob', 'staged directory', 'published directory'] as const)(
-    'a failed fsync of the %s retains the last valid archive and does not prune it',
-    (phase) => {
-        const dir = mkdtempSync(join(tmpdir(), 'weft-backup-fsync-'))
-        const dest = join(dir, 'archives')
-        try {
-            const store = new CloudStore(join(dir, 'live.db'))
-            store.putFile('u', 'd1', body)
-            const first = store.backup(dest)
-            const firstName = basename(first)
-            const next = new Uint8Array(body.length).fill(8)
-            store.putFile('u', 'd1', next)
-            // Model the real periodic backup caller: retention runs only on success.
-            const rotate = () => {
-                const result = store.backup(dest)
-                store.pruneBackups(dest, 1, result)
-                return result
-            }
-            const sync = fs.fsyncSync
-            const rename = fs.renameSync
-            let published = false
-            let injected = false
-            const renamed = spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-                rename(from, to)
-                if (String(from).includes('.incomplete-')) published = true
-            })
-            const syncing = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
-                const file = fs.fstatSync(fd).isFile()
-                if ((!published && file && phase === 'staged blob') ||
-                    (!published && !file && phase === 'staged directory') ||
-                    (published && !file && phase === 'published directory')) {
-                    injected = true
-                    throw new Error('Injected backup fsync failure')
-                }
-                sync(fd)
-            })
-            try {
-                expect(rotate).toThrow('Injected backup fsync failure')
-                expect(injected).toBe(true)
-            } finally {
-                renamed.mockRestore()
-                syncing.mockRestore()
-            }
-            expect(readdirSync(dest)).toEqual([firstName])
-            expect(restoreBackup(first, join(dir, 'first-restore')).getFile('u', 'd1')).toEqual(body)
-
-            const retried = rotate()
-            expect(readdirSync(dest)).toEqual([basename(retried)])
-            expect(restoreBackup(retried, join(dir, 'retry-restore')).getFile('u', 'd1')).toEqual(next)
-        } finally {
-            rmSync(dir, { recursive: true, force: true })
-        }
-    },
-)
 
 test('rotation preserves the last confirmed archive when a newer publication fails', () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-backup-rotation-'))
@@ -387,7 +376,7 @@ test('rotation preserves the last confirmed archive when a newer publication fai
     try {
         const earlier = new CloudStore(join(dir, 'earlier.db'))
         const later = new CloudStore(join(dir, 'later.db'))
-        earlier.putFile('u', 'd1', body)
+        const saved = seedRevision(earlier, 'u', 1)
         const good = earlier.backup(dest)
         const sync = fs.fsyncSync
         const rename = fs.renameSync
@@ -411,9 +400,82 @@ test('rotation preserves the last confirmed archive when a newer publication fai
             renamed.mockRestore()
         }
         expect(readdirSync(dest)).toEqual([basename(good)])
-        expect(restoreBackup(good, join(dir, 'restored')).getFile('u', 'd1')).toEqual(body)
+        const restored = restoreBackup(good, join(dir, 'restored'))
+        try { expect([...restored.encrypted.export('u')]).toEqual([saved]) }
+        finally { restored.close() }
+        earlier.close()
+        later.close()
     } finally {
         setSystemTime()
         rmSync(dir, { recursive: true, force: true })
     }
 })
+
+test('a refused registration leaves room for a valid cold proof and its retry', () => {
+    const store = new CloudStore(), copy = new CloudStore()
+    const log = store.encrypted
+    try {
+        const device = 'tablet', user = 'u'
+        const dir = revision(1, 'new', 8000)
+        const cold = { ...revision(2, 'new', 20000), library: 'c'.repeat(32), branch: 'c'.repeat(32) }
+        const book = { ...revision(3, 'new', 16000), library: 'b'.repeat(32), branch: 'b'.repeat(32) }
+        const next = revision(4, dir.id, 8000)
+        for (const db of [store, copy]) for (const row of [dir, cold])
+            db.encrypted.append(user, row, () => null)
+        const window = new SyncWindow(store['db'], log, { log: copy.encrypted, path: '', verify() {}, close() {} },
+            { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: user }, true)
+        const before = store.usageTotal(user), limit = before + 20000
+        const admit = (growth: number, scope: string) => {
+            if (store.usageTotal(user) + growth <= limit) return null
+            window.refused(user, scope, growth + store.usageTotal(user) - before)
+            return new Response(null, { status: 507 })
+        }
+        const guard = dir.library + '/' + dir.id
+        const send = (body: object) => window.handle(user, device, dir.library, { head: dir.id, ...body }, limit, admit)
+        const items = [[cold.library, cold.id, 'a'.repeat(32), Date.now() - 20 * 86400000, 'seen']]
+        expect(send({ items }).checks).toEqual([])
+        const rows = [book, next].map(r => [r.library, r.branch, r.parent, r.id, ''])
+        for (const r of [book, next])
+            expect(log.stage(user, r.library, r.id, r.bytes, admit, device, guard)).toEqual({ id: r.id })
+        const publish = () => log.commit(user, rows, admit, false, device, undefined, guard)
+        expect(publish).toThrow()
+        expect(store.usageTotal(user)).toBe(before)
+        const nonce = send({ items }).checks![0]![1]
+        const proof = new Bun.CryptoHasher('sha256').update(nonce).update(Buffer.from(cold.id, 'hex')).update(cold.bytes)
+        expect(send({ confirm: [nonce, proof.digest('hex')] }).status).toEqual([[cold.library, 'tablet']])
+        expect(publish()).toEqual([book.id, next.id])
+        expect(store.usageTotal(user)).toBe(before - (20000 + 512) + (24000 + 1024))
+    } finally { store.close(); copy.close() }
+})
+
+test('pending large imports cannot crowd out an import within quota', () => {
+    const store = new CloudStore(), log = store.encrypted
+    try {
+        let limit = 280 << 20
+        const admit = (growth: number) => store.usageTotal('u') + growth > limit ? new Response(null, { status: 507 }) : null
+        const upload = (scope: string, mb: number) => {
+            const rows = []
+            let parent = 'new'
+            for (let i = 1; mb > 0; i++, mb -= 24) {
+                const row = revision(i, parent, Math.min(mb, 24) << 20)
+                expect(log.stage('u', scope, row.id, row.bytes, admit)).toEqual({ id: row.id })
+                rows.push([scope, scope, parent, row.id, ''])
+                parent = row.id
+            }
+            return () => log.commit('u', rows, admit)
+        }
+        // A full photo notebook fits the plan. A competing write consumes
+        // the available space between staging and publication.
+        const commit = upload('a'.repeat(32), 272)
+        limit = 80 << 20
+        expect(commit).toThrow()
+        const scope = 'b'.repeat(32)
+        upload(scope, 72)
+        const last = revision(4, 'new', 12 << 20)
+        expect(log.stage('u', scope, last.id, last.bytes, admit)).toHaveProperty('status', 507)
+        expect(store['db'].query('SELECT 1 FROM temp.uploads WHERE released=0').get()).toBeNull()
+        expect(store.usageTotal('u')).toBe(0)
+        expect(upload('c'.repeat(32), 32)()).toHaveLength(2)
+        expect(store.usageTotal('u')).toBe((32 << 20) + 2 * 512)
+    } finally { store.close() }
+}, 20_000)

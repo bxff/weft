@@ -97,6 +97,9 @@ export class CrdtSequence<T> {
 const START = '__start'
 const END = '__end'
 
+export const precedesInSequence = (a: CrdtId, b: CrdtId) =>
+    a.part1 > b.part1 || (a.part1 === b.part1 && a.part2 < b.part2)
+
 /**
  * Topologically sort sequence items into document order. Ready items (all
  * dependencies emitted) are emitted author-DESCENDING, clock-ascending: the
@@ -105,7 +108,7 @@ const END = '__end'
  */
 export function toposortItems<T>(
     items: CrdtSequenceItem<T>[],
-    precedes = (a: CrdtId, b: CrdtId) => a.part1 > b.part1 || (a.part1 === b.part1 && a.part2 < b.part2),
+    precedes = precedesInSequence,
     { rejectCycles = false } = {},
 ): CrdtId[] {
     if (items.length === 0) return []

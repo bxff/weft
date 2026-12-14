@@ -1,0 +1,1897 @@
+//! Only a stopped rm-sync generation may use the second writer. Everything
+//! after local capture, including retry and key changes, runs on the book's
+//! existing journal and connection.
+use super::*;
+
+impl Directory {
+    #[cfg(target_os = "linux")]
+    pub(super) async fn project(
+        &mut self,
+        entries: &[Entry],
+        registry: &Registry,
+        peer: &crate::paired::Peer,
+        stock: &AppState,
+        sync: &relay::Connection,
+        additions: &mut Vec<Entry>,
+    ) -> io::Result<()> {
+        let mut guard = peer.project().inspect_err(|e| {
+            // An active worker still owns the copy. Keep the last scan result.
+            if e.kind() != io::ErrorKind::WouldBlock {
+                self.offline.0.lock().unwrap().stock_pending = true;
+            }
+        })?;
+        guard.begin_capture();
+        let current = || guard.admission.current();
+        let changed = self
+            .mirror(
+                entries,
+                registry,
+                stock,
+                &current,
+                guard.has_baseline(),
+                (sync, additions),
+            )
+            .await;
+        self.offline.0.lock().unwrap().stock_pending = changed.is_err();
+        let changed = changed?;
+        if guard.captured() || changed {
+            peer.request();
+        }
+        Ok(())
+    }
+
+    // Only Trash can suppress installation on a later empty scan. Leave
+    // all other private bytes for the same capture as incomplete live books.
+    fn inspect_stock(
+        &mut self,
+        store: &crate::store::Store,
+        local: &mut BTreeMap<String, Native>,
+        current: &dyn Fn() -> bool,
+    ) -> io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let root = &store.xochitl_dir;
+        let mut inactive = BTreeSet::new();
+        let mut empty = BTreeSet::new();
+        let mut trashed = BTreeSet::new();
+        let mut captured = false;
+        let mut inspect = |doc: &str, native: &Native| -> io::Result<()> {
+            // A staged install must resume via join, which checks the pin
+            // and all staged files before publishing metadata.
+            if !native.metadata && native.markers.is_empty() {
+                if let Some(Some(book)) = self.opened.get(doc) {
+                    let writer =
+                        relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
+                    if !restore::absent(&root.join(doc).join(format!(".weft-enroll-{writer}")))? {
+                        return Ok(());
+                    }
+                }
+            }
+            let hidden = self.hidden.contains(doc);
+            let scan = || classify(store, doc, native, hidden);
+            match scan()? {
+                Stock::Active => return Ok(()),
+                Stock::Partial | Stock::Excluded => (),
+                Stock::Empty => {
+                    empty.insert(doc.to_owned());
+                    return Ok(());
+                }
+                Stock::Trash(files) => {
+                    if !current() {
+                        return Err(invalid());
+                    }
+                    captured |= self.archive(doc, store, false, files, |saved| {
+                        if !current() || !matches!(scan()?, Stock::Trash(now) if &now == saved) {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    })?;
+                    trashed.insert(doc.to_owned());
+                }
+            }
+            inactive.insert(doc.to_owned());
+            Ok(())
+        };
+        for (doc, native) in local.iter_mut() {
+            if !native.blocked {
+                if let Err(e) = inspect(doc, native) {
+                    native.blocked = true;
+                    eprintln!("Encrypted stock inspection pending: {e}");
+                }
+            }
+        }
+        // Check for new sidecars once per batch while the worker is stopped.
+        if captured {
+            let latest = documents(root)?;
+            trashed.retain(|doc| {
+                let native = local.get_mut(doc).unwrap();
+                native.blocked = latest.get(doc) != Some(native);
+                !native.blocked
+            });
+        }
+        self.archive_folders(store, &trashed, |doc| {
+            local.get(doc).is_none_or(|f| !f.metadata)
+        })?;
+        self.trash[1].retain(|doc, _| trashed.contains(doc));
+        for doc in trashed.iter().chain(&empty) {
+            local.remove(doc);
+        }
+        Ok((inactive, empty))
+    }
+
+    pub(super) async fn mirror(
+        &mut self,
+        entries: &[Entry],
+        registry: &Registry,
+        state: &AppState,
+        current: &(dyn Fn() -> bool + Sync),
+        baseline: bool,
+        (sync, additions): (&relay::Connection, &mut Vec<Entry>),
+    ) -> io::Result<bool> {
+        if !current() || !state.store.stock_owns_index || state.dbus.is_some() {
+            return Err(invalid());
+        }
+        let root = &state.store.xochitl_dir;
+        let (mut local, inactive, empty) = tokio::task::block_in_place(|| {
+            let mut files = documents(root)?;
+            let (inactive, empty) = self.inspect_stock(&state.store, &mut files, current)?;
+            let allowed = |doc: &str| {
+                current()
+                    && !inactive.contains(doc)
+                    && files.get(doc).is_some_and(|f| f.metadata && !f.blocked)
+            };
+            // An unlisted stock book has no editor writer checking its ancestry.
+            // Only this stopped generation may release the pending upload.
+            for (doc, p) in self.local.books.iter().filter(|(_, p)| p.stock) {
+                if let Some((scope, signal)) = registry.lock().unwrap().get(doc) {
+                    if *scope == p.library {
+                        signal.hide(!allowed(doc) || self.hidden.contains(doc));
+                    }
+                }
+            }
+            self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
+            Ok::<_, io::Error>((files, inactive, empty))
+        })?;
+        let mut visible = BTreeSet::from([String::new()]);
+        let mut changed = false;
+        let mut result = Ok(());
+        for entry in entries {
+            if !current() {
+                return Err(invalid());
+            }
+            let doc = &entry.document;
+            let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+            let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            let files = local.get(doc);
+            if meta["deleted"] == true
+                || (!visible.contains(parent) || self.no_install.contains(doc))
+                    && files.is_none_or(|f| !f.metadata)
+                || inactive.contains(doc)
+                || self.hidden.contains(doc)
+            {
+                continue;
+            }
+            if files.is_none() {
+                match restore::absent(&self.path.join(format!("trash-{doc}"))) {
+                    Ok(true) => (),
+                    Ok(false) => continue,
+                    Err(e) => {
+                        result = Err(e);
+                        continue;
+                    }
+                }
+            }
+            if files.is_some_and(|f| {
+                f.blocked
+                    || !f.siblings.is_empty()
+                        && (!f.metadata
+                            || entry.book.is_none() && f.siblings.keys().any(|k| k != "metadata"))
+            }) {
+                continue;
+            }
+            let action = if let Some(key) = &entry.book {
+                let Some(Some(book)) = self.opened.get_mut(doc) else {
+                    continue;
+                };
+                let deferred = self.local.deferred.contains_key(&key.library);
+                let client = registry.lock().unwrap().get(doc).cloned();
+                let Some((_, signal)) = client.filter(|(scope, s)| {
+                    *scope == key.library
+                        && (s.ready()
+                            || deferred && s.recording.load(std::sync::atomic::Ordering::Acquire))
+                }) else {
+                    continue;
+                };
+                let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, true);
+                let copy = Local {
+                    state,
+                    stock: Some(current),
+                    writer: Some(&writer),
+                    wake: &signal.wake,
+                    deliver: baseline,
+                };
+                if empty.contains(doc) {
+                    // Stock can clear a partial download but leave its directory.
+                    // Only a first install may claim it. Never remove children.
+                    let joined = book
+                        .journal
+                        .lock()
+                        .unwrap()
+                        .history()
+                        .head(&writer)
+                        .is_some();
+                    if !baseline || joined {
+                        continue;
+                    }
+                    copy.verify()?;
+                    match fs::remove_dir(root.join(doc)) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                match book.project(doc, copy, files, deferred).await {
+                    // An absent book can also be waiting for its parent.
+                    // Any files already here go through keep_partial below.
+                    Err(e) if incomplete(&e) => continue,
+                    result => result,
+                }
+            } else {
+                visible.insert(doc.clone());
+                if !baseline && files.is_none_or(|f| !f.metadata) {
+                    continue;
+                }
+                self.folder(
+                    entry,
+                    state,
+                    current,
+                    baseline,
+                    files.and_then(|f| f.siblings.get("metadata")),
+                )
+            };
+            local.remove(doc);
+            match action {
+                Ok(installed) => changed |= installed,
+                Err(e) => {
+                    if e.kind() == io::ErrorKind::FileTooLarge {
+                        self.offline.0.lock().unwrap().skipped[1].insert(doc.clone(), true);
+                    }
+                    result = Err(e);
+                }
+            }
+        }
+        result?;
+        // Persist changes to the folder agreements before stock can edit again.
+        if self.dirty {
+            self.persist_enrollment()?;
+        }
+        // Registration and merge eligibility can depend on a later stock
+        // pass. Release this pass only after every remaining input is safe.
+        tokio::task::block_in_place(|| {
+            self.incomplete[1].retain(|doc, _| local.contains_key(doc));
+            for (doc, native) in &local {
+                if native.blocked || !native.markers.is_empty() {
+                    return Err(invalid());
+                }
+                if let Some(Some(book)) = self.opened.get_mut(doc) {
+                    book.stock_pending = true;
+                }
+                self.keep_partial(doc, &state.store, &native.siblings, current)?;
+            }
+            if !current()
+                || !local.is_empty() && {
+                    let after = documents(root)?;
+                    local
+                        .iter()
+                        .any(|(doc, native)| after.get(doc) != Some(native))
+                }
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(changed)
+    }
+}
+
+impl OpenBook {
+    async fn project(
+        &mut self,
+        doc: &str,
+        copy: Local<'_>,
+        files: Option<&Native>,
+        deferred: bool,
+    ) -> io::Result<bool> {
+        self.stock_pending = files.is_some_and(|f| !f.siblings.is_empty());
+        let mut book = Notebook {
+            document: doc.to_owned(),
+            library: self.key.library.clone(),
+            kind: Some(self.key.kind.clone()),
+            journal: self.journal.clone(),
+            relay: None,
+            stamps: std::mem::take(&mut self.stock),
+            indexed: Some(self.indexed.clone()),
+        };
+        let result = async {
+            if deferred
+                && files.is_none()
+                && !self
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .history()
+                    .replica_tips()
+                    .map_err(io::Error::other)?
+                    .is_empty()
+            {
+                // With no stock files to preserve, only this install has to wait.
+                return Ok(false);
+            }
+            if !book.join(copy, &self.key.revision, deferred).await? {
+                return if files.is_some() {
+                    Err(io::Error::other("Stock notebook is incomplete"))
+                } else {
+                    Ok(false)
+                };
+            }
+            if let Some(f) = files.filter(|f| !f.siblings.is_empty()) {
+                return book.siblings(copy, &f.siblings).await;
+            }
+            Ok(book.update(copy).await? || files.is_none_or(|f| !f.metadata))
+        }
+        .await;
+        self.stock = book.stamps;
+        result
+    }
+}
+
+impl Notebook {
+    async fn siblings(&mut self, copy: Local<'_>, files: &Files) -> io::Result<bool> {
+        // Save the primary first. Keep both files in place while the network
+        // task publishes their independent observations and merges them.
+        let changed = self
+            .update(Local {
+                deliver: false,
+                ..copy
+            })
+            .await?;
+        let root = &copy.state.store.xochitl_dir;
+        let writer = copy.writer.ok_or_else(invalid)?;
+        let pending = || io::Error::new(io::ErrorKind::WouldBlock, "Waiting for stock pages");
+        let ready = tokio::task::block_in_place(|| {
+            let mut log = self.journal.lock().unwrap();
+            let live = log.history().head(&self.library).ok_or_else(invalid)?;
+            let start = log.ids().len();
+            if files.contains_key("metadata") {
+                let meta =
+                    serde_json::from_slice(&log.read(&live, "metadata")?.ok_or_else(invalid)?)?;
+                let parent =
+                    weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                restore::check_destination(&copy.state.store, &self.document, parent)?;
+            }
+            let result = log.capture_siblings(
+                writer,
+                files.keys().map(String::as_str),
+                |key| self.stamps.contains_key(key),
+                |key| {
+                    let (path, stamp) = files
+                        .get(key)
+                        .or_else(|| self.stamps.get(key))
+                        .ok_or_else(invalid)?;
+                    read_stamped(path, stamp)
+                },
+                || {
+                    copy.verify()?;
+                    if inventory(root, &self.document)? != self.stamps
+                        || files.values().any(|(path, stamp)| {
+                            path.symlink_metadata()
+                                .ok()
+                                .and_then(|m| FileStamp::from_metadata(&m))
+                                .as_ref()
+                                != Some(stamp)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                },
+            );
+            if log.ids().len() != start {
+                copy.wake.notify_one();
+            }
+            result
+        })?;
+        use weft_revisions::SiblingCapture;
+        let live = match ready {
+            SiblingCapture::Pending => return Err(pending()),
+            SiblingCapture::Captured => return Ok(changed),
+            SiblingCapture::Merged(live) => live,
+        };
+        if !copy.deliver {
+            return Ok(changed);
+        }
+        self.deliver(copy, Some(&live)).await?;
+        tokio::task::block_in_place(|| {
+            let log = self.journal.lock().unwrap();
+            if log.history().head(&self.library).as_ref() != Some(&live) {
+                return Err(pending());
+            }
+            // Check the entire set against the same catalogue before cleanup.
+            for (key, (path, _)) in files {
+                if !log.verify_entry(&live, key, &discover::read(&path.with_extension(""))?)? {
+                    return Err(pending());
+                }
+            }
+            for (path, stamp) in files.values() {
+                super::folders::remove_sibling(path, stamp, || copy.verify())?;
+            }
+            Ok(true)
+        })
+    }
+}
+
+enum Stock {
+    Active,
+    Empty,
+    Partial,
+    Excluded,
+    Trash(Files),
+}
+
+fn classify(
+    store: &crate::store::Store,
+    doc: &str,
+    native: &Native,
+    hidden: bool,
+) -> io::Result<Stock> {
+    let root = &store.xochitl_dir;
+    let mut files = Files::new();
+    if native.metadata {
+        let path = root.join(format!("{doc}.metadata"));
+        let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
+        let deleted = meta
+            .get("deleted")
+            .map_or(Some(false), serde_json::Value::as_bool)
+            .ok_or_else(invalid)?;
+        let mut trash = deleted || !native.markers.is_empty();
+        if !hidden && !trash {
+            use crate::store::Ancestor;
+            let location = |meta: &serde_json::Value| match store
+                .ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?)
+            {
+                Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => Err(invalid()),
+                Some(place) => Ok(place),
+                None => Err(invalid()),
+            };
+            match location(&meta)? {
+                Ancestor::Missing => return Ok(Stock::Partial),
+                Ancestor::Trash => trash = true,
+                Ancestor::Excluded => (),
+                _ => {
+                    // The destination of either move may still be downloading.
+                    let Some((path, stamp)) = native.siblings.get("metadata") else {
+                        return Ok(Stock::Active);
+                    };
+                    let other = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+                    match location(&other)? {
+                        Ancestor::Missing => return Ok(Stock::Partial),
+                        Ancestor::Excluded | Ancestor::Trash => (),
+                        _ => return Ok(Stock::Active),
+                    }
+                }
+            }
+        }
+        match meta["type"].as_str() {
+            Some("CollectionType") => Directory::validate_folder(root, doc)?,
+            Some("DocumentType") => (),
+            _ => return Err(invalid()),
+        }
+        if !trash {
+            return Ok(Stock::Excluded);
+        }
+        add(&mut files, "metadata".into(), path)?;
+    } else if native.unknown {
+        return Err(invalid());
+    }
+    files.extend(available_files(
+        root,
+        doc,
+        &["content", "pagedata", "pdf", "epub"],
+    )?);
+    for (key, (path, _)) in &native.siblings {
+        add(&mut files, format!("remote/{key}"), path.clone())?;
+    }
+    let mut files = scan_pages(files, root, doc)?;
+    // A loose page or sidecar is never evidence of deletion.
+    if !native.metadata && native.markers.is_empty() {
+        return Ok(if files.is_empty() {
+            Stock::Empty
+        } else {
+            Stock::Partial
+        });
+    }
+    for ext in &native.markers {
+        add(&mut files, ext.clone(), root.join(format!("{doc}.{ext}")))?;
+    }
+    Ok(Stock::Trash(files))
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Native {
+    metadata: bool,
+    unknown: bool,
+    blocked: bool,
+    siblings: Files,
+    markers: BTreeSet<String>,
+}
+
+fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
+    let mut local = BTreeMap::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        let doc = name.split('.').next().unwrap();
+        // Thumbnail caches can outlive the document. They never establish
+        // a stock notebook or require a capture of their own.
+        if !uuid(doc)
+            || name.strip_suffix(".thumbnails") == Some(doc) && entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
+        if let Some((_, marker @ ("tombstone" | "cloudarchive"))) = name.split_once('.') {
+            files.markers.insert(marker.into());
+            continue;
+        }
+        files.unknown |= name.split_once('.').is_some_and(|(_, ext)| {
+            !matches!(
+                ext,
+                "metadata"
+                    | "content"
+                    | "pagedata"
+                    | "pdf"
+                    | "epub"
+                    | "metadata.remote"
+                    | "content.remote"
+            )
+        });
+        files.metadata |= name.strip_suffix(".metadata") == Some(doc);
+        if name.strip_suffix(".metadata.remote") == Some(doc) {
+            files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
+        } else if name.strip_suffix(".content.remote") == Some(doc) {
+            files.blocked |= add(&mut files.siblings, "content".into(), entry.path()).is_err();
+        } else {
+            files.blocked |= name.ends_with(".remote");
+        }
+        if name == doc {
+            // An unreadable subtree holds this generation just like a
+            // sidecar. Finish the other books before returning the error.
+            files.blocked |= scan_remote(entry, Some(&mut files.siblings)).is_err();
+        }
+    }
+    Ok(local)
+}
+
+fn scan_remote(dir: fs::DirEntry, mut pages: Option<&mut Files>) -> io::Result<()> {
+    if !dir.file_type()?.is_dir() {
+        return Err(invalid());
+    }
+    for file in fs::read_dir(dir.path())? {
+        let file = file?;
+        let name = file.file_name().into_string().map_err(|_| invalid())?;
+        if name.ends_with(".remote") {
+            let page = name
+                .strip_suffix(".rm.remote")
+                .filter(|id| uuid(id))
+                .ok_or_else(invalid)?;
+            add(
+                pages.as_deref_mut().ok_or_else(invalid)?,
+                format!("{page}/ink"),
+                file.path(),
+            )?;
+        } else if pages.is_some() && uuid(&name) {
+            scan_remote(file, None)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn test_stock(tmp: &Path, live: &Path) -> io::Result<(Directory, relay::Connection, AppState)> {
+    let sync = serde_json::from_value(serde_json::json!({
+        "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+    }))?;
+    let directory = Key {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        from: "c".repeat(64),
+        pins: None,
+    }
+    .open(&sync, &tmp.canonicalize()?, &live.canonicalize()?)?;
+    let stock = AppState {
+        store: crate::store::Store::new(live.canonicalize()?).with_stock_index(),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+    };
+    Ok((directory, sync, stock))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let entries = [Entry {
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    let reg = Registry::default();
+    let file = live.path().join(format!("{doc}.metadata"));
+    let trash = "00000000-1111-2222-3333-444444444445";
+    let broken = directory.path.join(format!("trash-{trash}"));
+    let marker = live.path().join(format!("{doc}.tombstone"));
+    directory.no_install.insert(doc.into());
+    assert!(
+        !directory
+            .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+            .await?
+    );
+    assert!(!file.exists());
+    directory.no_install.clear();
+    let mut pass = async |signed_in: bool, baseline: bool| {
+        directory
+            .mirror(
+                &entries,
+                &reg,
+                &stock,
+                &|| signed_in,
+                baseline,
+                (&sync, &mut vec![]),
+            )
+            .await
+    };
+    assert!(!pass(true, false).await?);
+    assert!(pass(false, true).await.is_err());
+    let cache = live
+        .path()
+        .join("10000000-1111-2222-3333-444444444444.thumbnails");
+    fs::create_dir(&cache)?;
+    fs::write(cache.join("cover.png"), b"cached")?;
+    assert!(!pass(true, false).await?);
+    assert_eq!(fs::read(cache.join("cover.png"))?, b"cached");
+    assert!(!file.exists());
+    // A damaged trash journal holds the stock worker across passes,
+    // but does not prevent the unrelated folder being installed.
+    fs::write(
+        live.path().join(format!("{trash}.metadata")),
+        br#"{"type":"CollectionType","parent":"trash","visibleName":"Other"}"#,
+    )?;
+    fs::write(&broken, b"bad journal")?;
+    for _ in 0..2 {
+        assert!(pass(true, true).await.is_err());
+        assert_eq!(fs::read(&file)?, entries[0].metadata.as_bytes());
+        assert_eq!(fs::read(&broken)?, b"bad journal");
+    }
+    fs::remove_file(&broken)?;
+    assert!(!pass(true, true).await?);
+    // Reject the stock folder's move into itself and restore its parent.
+    let mut moved: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    moved["parent"] = doc.into();
+    fs::write(&file, moved.to_string())?;
+    assert!(pass(true, true).await?);
+    let original = fs::read(&file)?;
+    let sibling = live.path().join(format!("{doc}.metadata.remote"));
+    fs::write(&sibling, &original)?;
+    assert!(pass(true, true).await?);
+    assert!(!sibling.exists());
+    assert_eq!(fs::read(&file)?, original);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&original)?["parent"],
+        ""
+    );
+    fs::write(
+        &file,
+        br#"{"type":"CollectionType","parent":"trash","visibleName":"Work"}"#,
+    )?;
+    assert!(!pass(true, true).await?);
+    fs::remove_file(&file)?;
+    assert!(!pass(true, true).await?);
+    assert!(!file.exists());
+    // Reappearing with an older name does not establish a new rename.
+    fs::write(
+        &file,
+        br#"{"type":"CollectionType","parent":"","visibleName":"Older"}"#,
+    )?;
+    assert!(pass(true, true).await?);
+    let restored: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(restored["visibleName"], "Work");
+    fs::write(&marker, b"")?;
+    assert!(!pass(true, true).await?);
+    fs::remove_file(&file)?;
+    assert!(!pass(true, true).await?);
+    assert!(!file.exists());
+    fs::remove_file(&marker)?;
+    fs::write(&file, original)?;
+    fs::write(live.path().join(format!("{doc}.content")), b"page")?;
+    assert!(pass(true, true).await.is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_immediately_after_install_survives_restart() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let mut entries = [Entry {
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    for install in [true, false] {
+        let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+        directory.moves.begin(&entries)?;
+        let remote = live.path().join(format!("{doc}.metadata.remote"));
+        if !install {
+            fs::write(&remote, entries[0].metadata.replace("Work", "Archive"))?;
+        }
+        directory
+            .mirror(
+                &entries,
+                &Registry::default(),
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut vec![]),
+            )
+            .await?;
+        assert_eq!(directory.moves.apply(&mut entries), !install);
+        assert_eq!(remote.exists(), !install);
+    }
+    assert!(entries[0].metadata.contains("Archive"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let page = "10000000-1111-2222-3333-444444444444";
+    let reg = Registry::default();
+    fs::write(
+        live.path().join(format!("{doc}.metadata")),
+        br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+    )?;
+    fs::write(
+        live.path().join(format!("{doc}.content")),
+        format!(r#"{{"fileType":"notebook","pages":["{page}","{doc}"]}}"#),
+    )?;
+    fs::create_dir(live.path().join(doc))?;
+    let ink = live.path().join(doc).join(format!("{page}.rm"));
+    for bytes in [b"initial", b"revised", b"revised"] {
+        fs::write(&ink, bytes)?;
+        let mut added = vec![];
+        assert!(
+            !dir.mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+                .await?
+        );
+        assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    }
+    // A new folder needs no relay acknowledgement before the next pass.
+    let folder = live.path().join(format!("{page}.metadata"));
+    let name = br#"{"type":"CollectionType","parent":"","visibleName":"Work"}"#;
+    fs::write(&folder, name)?;
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert_eq!(added[0].document, page);
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, page, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "metadata", name)));
+    fs::remove_file(folder)?;
+    // The same incomplete book can also be in the editor's library.
+    let mut editor = stock.clone();
+    editor.store.stock_owns_index = false;
+    dir.scan(&[], &sync, &editor, &reg, None, &mut vec![])?;
+    let mut health = serde_json::json!({});
+    dir.offline.report(&mut health);
+    assert_eq!(health["historyPending"], 1);
+    let (_, log) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert_eq!(log.ids().len(), 2);
+    for bytes in [b"initial", b"revised"] {
+        assert!(log
+            .ids()
+            .any(|id| log.matches_entry(id, &format!("{page}/ink"), bytes)));
+    }
+    assert!(!live.path().join(doc).join(format!("{doc}.rm")).exists());
+    drop(log);
+    // A page directory without metadata or a deletion marker stays partial.
+    for ext in ["metadata", "content"] {
+        fs::remove_file(live.path().join(format!("{doc}.{ext}")))?;
+    }
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, &format!("{page}/ink"), b"revised")));
+    drop(saved);
+    fs::write(ink.with_extension("rm.remote"), b"pending")?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved.ids().any(|id| saved.matches_entry(
+        id,
+        &format!("remote/{page}/ink"),
+        b"pending"
+    )));
+    drop(saved);
+    fs::write(ink.with_extension("unknown"), b"unrecognized")?;
+    assert!(dir
+        .mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_directory_and_deleted_pdf_do_not_hold_stock() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let root = live.path();
+    let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let reg = Registry::default();
+    fs::create_dir(root.join(doc))?;
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(!dir.path.join(format!("trash-{doc}")).exists());
+    fs::write(root.join(format!("{doc}.tombstone")), b"deleted")?;
+    fs::write(root.join(format!("{doc}.pdf")), b"original")?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    let (_, saved) = dir
+        .local_history("trash", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "tombstone", b"deleted")
+            && saved.matches_entry(id, "pdf", b"original")));
+    drop(saved);
+    // After cleanup, a lone sidecar still needs its own private receipt.
+    fs::remove_dir(root.join(doc))?;
+    fs::remove_file(root.join(format!("{doc}.pdf")))?;
+    fs::remove_file(root.join(format!("{doc}.tombstone")))?;
+    let remote = br#"{"visibleName":"Later"}"#;
+    fs::write(root.join(format!("{doc}.metadata.remote")), remote)?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "remote/metadata", remote)));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    // Keep the worker offline until its receipts are replayed below.
+    let _pause = relay::TRANSFERS
+        .acquire_many(weft_revisions::relay::MAX_TRANSFERS as u32)
+        .await
+        .unwrap();
+    let reg = Registry::default();
+    let meta = live.path().join(format!("{doc}.metadata"));
+    let content = live.path().join(format!("{doc}.content"));
+    let marker = live.path().join(format!("{doc}.tombstone"));
+    let remote = live.path().join(format!("{doc}.metadata.remote"));
+    let pdf = live.path().join(format!("{doc}.pdf"));
+    let create = |page: &str| {
+        fs::write(&pdf, b"%PDF-1.7\n%%EOF")?;
+        fs::write(
+            &meta,
+            br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#,
+        )?;
+        fs::write(
+            &content,
+            format!(r#"{{"fileType":"pdf","pages":["{page}"]}}"#),
+        )
+    };
+    let history = directory.offline.clone();
+    let mut before = serde_json::json!({});
+    history.report(&mut before);
+    assert!(before["historyPending"].is_null());
+    let mut pass = async || {
+        let mut added = Vec::new();
+        directory
+            .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+            .await?;
+        // Even after a lost reply, another scan cannot insert an unconfirmed
+        // merge into the published branch of the local journal.
+        if let Some(book) = directory.local.books.get(doc) {
+            let log = book.log.as_ref().unwrap().lock().unwrap();
+            assert!(book.initial(&log)?.is_some());
+        }
+        Ok::<_, io::Error>(())
+    };
+    create("12345678-0000-4000-a000-000000000001")?;
+    let source = fs::OpenOptions::new().write(true).open(&pdf)?;
+    source.set_len(MAX_SOURCE_BYTES + 1)?;
+    assert!(pass().await.is_err());
+    assert!(reg.lock().unwrap().is_empty());
+    let mut health = serde_json::json!({});
+    history.report(&mut health);
+    assert_eq!(health["historyPending"], 1);
+    assert_eq!(health["sourceOversized"], 1);
+    assert_eq!(source.metadata()?.len(), MAX_SOURCE_BYTES + 1);
+    source.set_len(MAX_SOURCE_BYTES)?;
+    inventory(live.path(), doc)?;
+    drop(source);
+    create("12345678-0000-4000-a000-000000000001")?;
+    pass().await?;
+    let mut health = serde_json::json!({});
+    history.report(&mut health);
+    assert_eq!(health["historyPending"], 0);
+    assert!(health.get("sourceOversized").is_none());
+    // Discovery can prepare the listing, but the child cannot upload on its own.
+    assert!(reg.lock().unwrap()[doc].1.paused());
+    fs::write(
+        &meta,
+        br#"{"type":"DocumentType","parent":"","visibleName":"Updated"}"#,
+    )?;
+    pass().await?;
+    let snapshot = fs::read(&meta)?;
+    fs::write(&remote, &snapshot)?;
+    pass().await?;
+    assert_eq!(fs::read(&remote)?, fs::read(&meta)?);
+    fs::remove_file(remote)?;
+    fs::remove_file(&meta)?;
+    fs::remove_file(&content)?;
+    fs::remove_file(&pdf)?;
+    fs::write(&marker, b"")?;
+    pass().await?;
+    assert!(reg.lock().unwrap()[doc].1.hidden());
+    fs::remove_file(&marker)?;
+    create("12345678-0000-4000-a000-000000000002")?;
+    pass().await?;
+    assert!(!reg.lock().unwrap()[doc].1.hidden());
+    let (_, saved) = directory
+        .local_history("stock-partial", &directory.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "remote/metadata", &snapshot)));
+    // Receipts alone must not publish the older copy before the new one merges.
+    let log = directory.local.books[doc].log.as_ref().unwrap().clone();
+    {
+        let log = &mut *log.lock().unwrap();
+        for id in log.ids().cloned().collect::<Vec<_>>() {
+            let (branch, parent) = log.route(&id).unwrap();
+            let route = (branch.to_owned(), parent.to_owned());
+            log.receive(&id, &log.packet(&id)?, &route.0, &route.1)?;
+        }
+    }
+    let mut added = vec![];
+    directory
+        .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
+        .await?;
+    directory.local.books.get_mut(doc).unwrap().stop().await;
+    assert!(added.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, _, _) = test_stock(tmp.path(), live.path())?;
+    let store = crate::store::Store::new(live.path().canonicalize()?);
+    let folder = "10000000-1111-2222-3333-444444444444";
+    let doc = "20000000-1111-2222-3333-444444444444";
+    let metadata = |kind, parent| {
+        serde_json::json!({
+            "type":kind, "visibleName":"Book", "parent":parent,
+        })
+        .to_string()
+    };
+    let folder_file = live.path().join(format!("{folder}.metadata"));
+    let file = live.path().join(format!("{doc}.metadata"));
+    fs::write(
+        live.path().join(format!("{doc}.content")),
+        br#"{"fileType":"notebook","pages":["12345678-0000-4000-a000-000000000001"]}"#,
+    )?;
+    let content = live.path().join(format!("{doc}.pagedata"));
+    fs::write(&content, b"first")?;
+    let scope = "34".repeat(16);
+    let mut entries = vec![
+        Entry {
+            document: folder.into(),
+            metadata: metadata("CollectionType", ""),
+            excluded: false,
+            trashed_by: BTreeSet::new(),
+            book: None,
+            indexed: None,
+        },
+        Entry {
+            document: doc.into(),
+            metadata: metadata("DocumentType", folder),
+            excluded: false,
+            trashed_by: BTreeSet::new(),
+            book: Some(Book {
+                library: scope.clone(),
+                key: "10".repeat(32),
+                revision: "12".repeat(32),
+                kind: "notebook".into(),
+            }),
+            indexed: None,
+        },
+    ];
+    let reg = Registry::default();
+    let signal = relay::Signal::new(&directory.journal.lock().unwrap());
+    reg.lock()
+        .unwrap()
+        .insert(doc.into(), (scope, signal.clone()));
+    let replica = directory.relay.writer.clone();
+    let peer = "56".repeat(16);
+    let mut scan = |entries: &mut [Entry], changed| {
+        let view = weft_revisions::directory::visibility(entries).unwrap();
+        store.selection(view.excluded);
+        directory.no_install = view.trash;
+        let (failed, updated) = directory.keep_private(entries, &store, &reg);
+        assert!(failed.is_empty());
+        assert_eq!(updated, changed);
+        signal.pause(false);
+        signal.hidden()
+    };
+    entries[0].trashed_by.insert("legacy".into());
+    assert!(scan(&mut entries, false)); // No install of a missing descendant.
+    entries[0].trashed_by.clear();
+    assert!(!scan(&mut entries, false));
+    fs::write(&file, &entries[1].metadata)?;
+    fs::write(&folder_file, metadata("CollectionType", "trash"))?;
+    assert!(scan(&mut entries, true));
+    assert!(entries[0].trashed_by.contains(&replica));
+    assert!(entries[1].trashed_by.is_empty());
+    assert!(scan(&mut entries, false));
+    fs::write(&folder_file, metadata("CollectionType", ""))?;
+    fs::write(&file, metadata("DocumentType", "trash"))?;
+    fs::write(&content, b"second")?;
+    assert!(scan(&mut entries, true));
+    assert!(entries[0].trashed_by.is_empty());
+    assert!(entries[1].trashed_by.contains(&replica));
+    assert_eq!(entries[1].metadata, metadata("DocumentType", folder));
+    entries[1]
+        .trashed_by
+        .extend([peer.clone(), "legacy".into()]);
+    fs::remove_file(&file)?;
+    assert!(scan(&mut entries, false));
+    fs::write(&file, &entries[1].metadata)?;
+    entries[0].excluded = true;
+    assert!(scan(&mut entries, false));
+    entries[1].excluded = true;
+    entries[0].excluded = false;
+    assert!(scan(&mut entries, false));
+    entries[1].excluded = false;
+    fs::create_dir(live.path().join(doc))?;
+    fs::write(
+        live.path()
+            .join(doc)
+            .join("12345678-0000-4000-a000-000000000001.rm"),
+        b"ink",
+    )?;
+    assert!(!scan(&mut entries, true));
+    assert_eq!(
+        entries[1].trashed_by,
+        BTreeSet::from([peer, "legacy".into()])
+    );
+    assert!(!scan(&mut entries, false));
+    let read =
+        |entries: &[Entry]| decode(&serde_json::to_vec(entries).unwrap(), &directory.library);
+    assert!(read(&entries).unwrap() == entries);
+    entries[1].trashed_by.insert("bad".into());
+    assert!(read(&entries).is_err());
+    let writer = relay::Relay::book_writer(&directory.relay.writer, &directory.library, false);
+    let (_, log) = directory
+        .local_history("editor-trash", &writer, doc, true)?
+        .unwrap();
+    assert!(log
+        .ids()
+        .any(|id| log.matches_entry(id, "pagedata", b"first")));
+    assert!(log
+        .ids()
+        .any(|id| log.matches_entry(id, "pagedata", b"second")));
+    assert!(Arc::ptr_eq(&reg.lock().unwrap()[doc].1, &signal));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_private_stock_rename() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let mut entries = [Entry {
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    let reg = Registry::default();
+    let file = live.path().join(format!("{doc}.metadata"));
+    fs::write(&file, &entries[0].metadata)?;
+    let pass = async |dir: &mut Directory, entries: &[Entry]| {
+        dir.moves.begin(entries)?;
+        let excluded = weft_revisions::directory::exclusions(entries).unwrap();
+        stock.store.selection(excluded.clone());
+        dir.hidden = excluded;
+        dir.mirror(entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+            .await
+    };
+    pass(&mut directory, &entries).await?;
+    entries[0].excluded = true;
+    pass(&mut directory, &entries).await?;
+    fs::write(&file, entries[0].metadata.replace("Work", "Renamed"))?;
+    pass(&mut directory, &entries).await?;
+    let name = || -> io::Result<_> {
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&file)?)?["visibleName"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    assert_eq!(name()?, "Renamed");
+    entries[0].excluded = false;
+    pass(&mut directory, &entries).await?;
+    let proposed = directory.moves.apply(&mut entries);
+    assert_eq!(name()?, "Renamed");
+    assert!(proposed);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Result<()> {
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"12","version":1,"lastModified":"10"}"#;
+    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444","20000000-1111-2222-3333-444444444444"]}"#;
+    let second = "20000000-1111-2222-3333-444444444444";
+    let page = "10000000-1111-2222-3333-444444444444";
+    let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
+    for stage in 0..11 {
+        let tmp = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let root = live.path();
+        if matches!(stage, 6 | 7) {
+            // Stock clears an incomplete download, with or without excluded
+            // metadata. Neither should suppress the first install on restart.
+            let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+            fs::create_dir(root.join(doc))?;
+            let remote = root.join(format!("{doc}.metadata.remote"));
+            fs::write(&remote, metadata)?;
+            if stage == 7 {
+                dir.hidden.insert(doc.into());
+                fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            }
+            assert!(
+                !dir.mirror(
+                    &[],
+                    &Registry::default(),
+                    &stock,
+                    &|| true,
+                    false,
+                    (&sync, &mut vec![])
+                )
+                .await?
+            );
+            fs::remove_file(remote)?;
+            if stage == 7 {
+                fs::remove_file(root.join(format!("{doc}.metadata")))?;
+                fs::remove_dir(root.join(doc))?;
+            }
+        }
+        let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+        let scope = "01".repeat(16);
+        let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, true);
+        fs::create_dir(dir.path.join(&scope))?;
+        let mut log = Journal::open(
+            &dir.path.join(&scope),
+            Vault::new(&[1; 16], &[2; 32]).unwrap(),
+        )?;
+        let pdf = b"%PDF-1.7\n%%EOF";
+        log.capture(
+            &scope,
+            [
+                ("document", doc.as_bytes()),
+                ("metadata", metadata.as_bytes()),
+                ("content", content),
+                ("pdf", pdf),
+            ]
+            .map(|(k, v)| Ok((k.into(), v.to_vec())))
+            .into_iter()
+            .chain(matches!(stage, 5 | 10).then(|| Ok((format!("{page}/ink"), ink.to_vec())))),
+            || Ok(()),
+        )?;
+        let pin = log.history().head(&scope).unwrap();
+        log.receive(&pin, &log.packet(&pin)?, &scope, "new")?;
+        let folder = root.join(doc);
+        if stage < 3 {
+            fs::create_dir(&folder)?;
+            fs::write(folder.join(format!(".weft-enroll-{writer}")), &pin)?;
+        } else if stage == 3 {
+            let editor = "03".repeat(16);
+            log.fork_writer(&editor, None)?;
+            log.capture(
+                &editor,
+                [Ok((
+                    "metadata".into(),
+                    metadata.replace("12", "13").into_bytes(),
+                ))],
+                || Ok(()),
+            )?;
+            assert!(!log.history().replica_tips().unwrap().is_empty());
+        } else if !matches!(stage, 6 | 7 | 9) {
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+        }
+        if matches!(stage, 1 | 2) {
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::write(
+                folder.join(format!(".weft-enroll-{writer}.part")),
+                b"partial",
+            )?;
+        }
+        if stage == 2 {
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            fs::write(root.join(format!(".weft-install-{writer}-{doc}")), metadata)?;
+            log.fork_mirror(&writer, Some(&pin))?;
+        }
+        let key = Book {
+            library: scope.clone(),
+            key: "02".repeat(32),
+            kind: "pdf".into(),
+            revision: pin,
+        };
+        let signal = relay::Signal::new(&log);
+        signal
+            .recording
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reg = Registry::default();
+        reg.lock()
+            .unwrap()
+            .insert(doc.into(), (scope.clone(), signal));
+        dir.local.deferred.insert(scope, 0);
+        let log = Arc::new(Mutex::new(log));
+        dir.opened
+            .insert(doc.into(), Some(OpenBook::new(&key, &log)));
+        let entries = [Entry {
+            document: doc.into(),
+            metadata: metadata.into(),
+            excluded: false,
+            trashed_by: BTreeSet::new(),
+            book: Some(key),
+            indexed: None,
+        }];
+        let project = async |dir: &mut Directory, items: &[Entry], baseline| {
+            dir.moves.begin(items)?;
+            dir.mirror(
+                items,
+                &reg,
+                &stock,
+                &|| true,
+                baseline,
+                (&sync, &mut vec![]),
+            )
+            .await
+        };
+        let scan = async |dir: &mut Directory, baseline| project(dir, &entries, baseline).await;
+        if stage == 9 {
+            // The notebook moved into a new folder. Its feed can arrive
+            // before the directory, even while stock is still at the root.
+            let parent = "30000000-1111-2222-3333-444444444444";
+            let moved =
+                weft_revisions::directory::edit_listing(metadata, "Book", parent, false, 15)
+                    .unwrap();
+            let key = entries[0].book.as_ref().unwrap();
+            let tip = {
+                let mut log = log.lock().unwrap();
+                log.capture(
+                    &key.library,
+                    [Ok(("metadata".into(), moved.as_bytes().to_vec()))],
+                    || Ok(()),
+                )?;
+                let tip = log.history().head(&key.library).unwrap();
+                let packet = log.packet(&tip)?;
+                log.receive(&tip, &packet, &key.library, &key.revision)?;
+                tip
+            };
+            let latest = [
+                Entry {
+                    document: parent.into(),
+                    metadata:
+                        r#"{"type":"CollectionType","parent":"","visibleName":"Destination"}"#
+                            .into(),
+                    book: None,
+                    ..entries[0].clone()
+                },
+                Entry {
+                    metadata: moved.clone(),
+                    indexed: Some(tip),
+                    ..entries[0].clone()
+                },
+            ];
+            // A new install waits without publishing even a staging marker.
+            let path = root.join(format!("{doc}.metadata"));
+            assert!(!scan(&mut dir, true).await?);
+            assert!(!path.exists() && !folder.exists());
+            // An existing copy joins at its exact older pin before baseline.
+            fs::write(&path, metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            assert!(!project(&mut dir, &latest, false).await?);
+            assert!(log.lock().unwrap().history().head(&writer).is_some());
+            let destination = root.join(format!("{parent}.metadata"));
+            assert!(!destination.exists());
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().delivery(&writer, true)?.is_none());
+            let remote = path.with_extension("metadata.remote");
+            let sibling = metadata.replace("12", "13");
+            fs::write(&remote, &sibling)?;
+            assert!(!scan(&mut dir, true).await?);
+            let (branch, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            let copy = saved.history().head(&branch).unwrap();
+            assert!(saved.matches_entry(&copy, "metadata", metadata.as_bytes()));
+            assert!(saved.matches_entry(&copy, "remote/metadata", sibling.as_bytes()));
+            assert_eq!(fs::read(&remote)?, sibling.as_bytes());
+            fs::remove_file(remote)?;
+            // A cycle is not an incomplete download.
+            fs::write(
+                &destination,
+                serde_json::json!({"type":"CollectionType","parent":doc}).to_string(),
+            )?;
+            assert!(scan(&mut dir, true).await.is_err());
+            assert_eq!(fs::read(&path)?, metadata.as_bytes());
+            fs::remove_file(destination)?;
+            assert!(project(&mut dir, &latest, true).await?);
+            assert_eq!(fs::read(&path)?, moved.as_bytes());
+            assert_eq!(fs::read(root.join(format!("{doc}.pdf")))?, pdf);
+            continue;
+        }
+        if matches!(stage, 6 | 7) {
+            if stage == 6 {
+                // Stock gets its first pass. An empty sheet directory still
+                // counts as a child and must not be removed by enrollment.
+                assert!(!scan(&mut dir, false).await?);
+                fs::create_dir(folder.join(page))?;
+                assert!(!scan(&mut dir, true).await?);
+                fs::remove_dir(folder.join(page))?;
+            }
+            assert!(scan(&mut dir, true).await?);
+            assert_eq!(
+                fs::read(root.join(format!("{doc}.metadata")))?,
+                metadata.as_bytes()
+            );
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                "remote/metadata",
+                metadata.as_bytes()
+            )));
+            continue;
+        }
+        if stage == 8 {
+            // First annotation on a sparse PDF. Stock can deliver the photo
+            // and its native placement (ink/native/tests.rs::photo) separately.
+            let name = "de000000-0000-4000-a000-000000000001.png";
+            let png = include_bytes!("../../../../../fixtures/test-photo.png");
+            let placement = hex::decode(concat!(
+                "72654d61726b61626c65202e6c696e65732066696c652c2076657273696f6e3d36202020202020202020203100000000",
+                "000009020c13000000100101010101010101010101010101010101000c13000000100202020202020202020202020202",
+                "0202020007000000000101001f010121013100190000000000010a140100000024000000003400000000440000000054",
+                "0000000010000000000101011f000b2f000031014c030000001f00011c000000000102021f00012c0a0000001f00002c",
+                "0200000000013c050000001f0000210123000000000102021f000b2c110000001f000c2c0900000007014c6179657220",
+                "313c050000001f000021011a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b610000",
+                "000003030e1c5c000000010c56000000000000de00000040a0000000000000011c320000001f020e2c2a000000280164",
+                "653030303030302d303030302d343030302d613030302d3030303030303030303030312e706e672c0a0000001f020e2c",
+                "0200000011009b0000000002020f1f000b2f020f3f00004f000054000000006c85000000071c180000001f020e2c1000",
+                "0000000000de00000040a0000000000000012f020f3c4100000010000000000000964300000000000000000000484300",
+                "0096430000803f0000000000004843000016440000803f0000803f0000000000001644000000000000803f4c19000000",
+                "06000000000100000002000000020000000300000000000000",
+            )).unwrap();
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::create_dir_all(folder.join(second))?;
+            let photo = folder.join(second).join(name);
+            let page_file = folder.join(format!("{second}.rm"));
+            fs::write(&photo, b"not a photo")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::write(&photo, png)?;
+            let unknown = folder.join(doc);
+            fs::rename(folder.join(second), &unknown)?;
+            assert!(scan(&mut dir, true).await.is_err()); // Unknown sheet.
+            fs::rename(unknown, folder.join(second))?;
+            fs::write(&page_file, ink)?;
+            assert!(scan(&mut dir, true).await.is_err()); // Existing page does not reference the file.
+            fs::remove_file(&page_file)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            fs::remove_file(&photo)?;
+            fs::write(&page_file, &placement)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            fs::write(&photo, png)?;
+            scan(&mut dir, true).await?;
+            let log = log.lock().unwrap();
+            let tip = log.history().head(&writer).unwrap();
+            assert!(log.matches_entry(&tip, &format!("{second}/{name}"), png));
+            assert!(log.matches_entry(&tip, &format!("{second}/ink"), &placement));
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("{second}/{name}"),
+                png
+            )));
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("{second}/ink"),
+                &placement
+            )));
+            continue;
+        }
+        if stage == 10 {
+            // A sparse PDF can lose a previously joined page during a
+            // later stock download, just as a peer edits that page.
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::create_dir(&folder)?;
+            let path = folder.join(format!("{page}.rm"));
+            fs::write(&path, ink)?;
+            assert!(!scan(&mut dir, true).await?);
+            // A competing rename has no common listing receipt. Keep it and
+            // the other sidecars together without publishing either version.
+            let alternate = root.join(format!("{doc}.metadata.remote"));
+            let other =
+                weft_revisions::directory::edit_listing(metadata, "Stock conflict", "", false, 15)
+                    .unwrap();
+            fs::write(&alternate, &other)?;
+            let sibling = folder.join(format!("{second}.rm.remote"));
+            fs::write(&sibling, ink)?;
+            let branch = relay::Relay::sibling_writer(&writer);
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert_eq!(fs::read(&alternate)?, other.as_bytes());
+                assert_eq!(fs::read(&sibling)?, ink);
+                assert!(log.lock().unwrap().history().head(&branch).is_none());
+                let (id, saved) = dir
+                    .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                    .unwrap();
+                let tip = saved.history().head(&id).unwrap();
+                assert!(saved.matches_entry(&tip, "metadata", metadata.as_bytes()));
+                assert!(saved.matches_entry(&tip, "remote/metadata", other.as_bytes()));
+                assert!(saved.matches_entry(&tip, &format!("remote/{second}/ink"), ink));
+            }
+            fs::write(&sibling, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&sibling)?;
+            fs::write(
+                &alternate,
+                other.replace(r#""version":2"#, r#""version":false"#),
+            )?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&alternate)?;
+            assert!(!scan(&mut dir, true).await?);
+            let edit = include_bytes!("../../../../../fixtures/ferrari-text-sizes-numbered.rm");
+            let key = entries[0].book.as_ref().unwrap();
+            {
+                let mut log = log.lock().unwrap();
+                log.capture(
+                    &key.library,
+                    [Ok((format!("{page}/ink"), edit.to_vec()))],
+                    || Ok(()),
+                )?;
+                let tip = log.history().head(&key.library).unwrap();
+                let packet = log.packet(&tip)?;
+                log.receive(&tip, &packet, &key.library, &key.revision)?;
+            }
+            fs::remove_file(&path)?;
+            for _ in 0..2 {
+                assert!(!scan(&mut dir, true).await?);
+                assert!(!path.exists());
+                assert!(log.lock().unwrap().delivery(&writer, true)?.is_none());
+            }
+            let remote = path.with_extension("rm.remote");
+            fs::write(&remote, ink)?;
+            assert!(!scan(&mut dir, true).await?);
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("remote/{page}/ink"),
+                ink
+            )));
+            drop(saved);
+            fs::write(&remote, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&remote)?;
+            fs::write(&path, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&path)?;
+            // Once a write has been staged, the same absence is not safe.
+            {
+                let mut log = log.lock().unwrap();
+                let next = log.delivery(&writer, false)?.unwrap();
+                log.stage_delivery(&next)?;
+            }
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::write(&path, ink)?;
+            assert!(scan(&mut dir, true).await?);
+            assert_eq!(fs::read(&path)?, edit);
+            continue;
+        }
+        if stage == 5 {
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().history().head(&writer).is_none());
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", pdf)));
+            drop(saved);
+            fs::create_dir_all(&folder)?;
+            // An annotation on another sheet is safe to preserve while
+            // waiting, but one outside the pinned catalogue must still fail.
+            let unknown = folder.join(format!("{doc}.rm"));
+            fs::write(&unknown, ink)?;
+            assert!(scan(&mut dir, true).await.is_err());
+            assert_eq!(fs::read(&unknown)?, ink);
+            fs::rename(unknown, folder.join(format!("{second}.rm")))?;
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().history().head(&writer).is_none());
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved
+                .ids()
+                .any(|id| saved.matches_entry(id, &format!("{second}/ink"), ink)));
+            drop(saved);
+            fs::write(folder.join(format!("{page}.rm")), ink)?;
+            // Even a same-size replacement must stay private before the
+            // first join. It cannot excuse another unidentified file.
+            let path = root.join(format!("{doc}.pdf"));
+            let stale = b"%PDF-1.6\n%%EOF";
+            fs::remove_file(&path)?;
+            assert!(!scan(&mut dir, true).await?);
+            fs::write(&path, stale)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+            }
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", stale)
+                && saved.matches_entry(id, &format!("{page}/ink"), ink)));
+            drop(saved);
+            let unknown = folder.join(format!("{doc}.rm"));
+            fs::write(&unknown, ink)?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(unknown)?;
+            fs::write(&path, pdf)?;
+            scan(&mut dir, true).await?;
+            let tip = log.lock().unwrap().history().head(&writer).unwrap();
+            for id in [page, second] {
+                assert!(log
+                    .lock()
+                    .unwrap()
+                    .matches_entry(&tip, &format!("{id}/ink"), ink));
+            }
+            // Cloud can return a stale PDF without rolling back its ink.
+            let stale = b"%PDF-1.7 stale";
+            fs::write(root.join(format!("{doc}.pdf")), stale)?;
+            assert!(!scan(&mut dir, true).await?);
+            assert_eq!(
+                log.lock().unwrap().history().head(&writer).as_ref(),
+                Some(&tip)
+            );
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", stale)
+                && saved.matches_entry(id, &format!("{page}/ink"), ink)));
+            drop(saved);
+            // Once the installed source returns, ordinary edits resume.
+            let updated = metadata.replace("12", "15");
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            fs::write(root.join(format!("{doc}.metadata")), &updated)?;
+            scan(&mut dir, true).await?;
+            let log = log.lock().unwrap();
+            let resumed = log.history().head(&writer).unwrap();
+            assert!(log.matches_entry(&resumed, "metadata", updated.as_bytes()));
+            assert!(log.matches_entry(&resumed, "pdf", pdf));
+            continue;
+        }
+        if stage >= 3 {
+            // An unpublished editor change or only the first downloaded file
+            // should defer this installation without blocking the stock worker.
+            assert!(!scan(&mut dir, true).await?);
+            assert!(!root.join(format!("{doc}.metadata")).exists());
+            if stage == 4 {
+                fs::create_dir(&folder)?;
+                fs::write(folder.join("unrecognized"), b"keep")?;
+                assert!(scan(&mut dir, true).await.is_err());
+            }
+            continue;
+        }
+        assert!(scan(&mut dir, false).await?);
+        assert_eq!(
+            fs::read(root.join(format!("{doc}.metadata")))?,
+            metadata.as_bytes()
+        );
+        for (part, bytes) in [
+            ("pdf", pdf.as_slice()),
+            ("content", content.as_slice()),
+            ("metadata", metadata.as_bytes()),
+        ] {
+            let path = root.join(format!("{doc}.{part}"));
+            fs::remove_file(&path)?;
+            assert!(!scan(&mut dir, false).await?);
+            fs::write(&path, bytes)?;
+            assert!(!scan(&mut dir, false).await?);
+        }
+        let path = root.join(format!("{doc}.metadata.remote"));
+        // A PDF's first annotation can arrive before any local .rm exists.
+        fs::write(folder.join(format!("{page}.rm.remote")), ink)?;
+        for time in ["13", "14", "14"] {
+            let remote = metadata.replace("12", time);
+            fs::write(&path, &remote)?;
+            assert!(!scan(&mut dir, false).await?);
+            let log = log.lock().unwrap();
+            let tip = log
+                .history()
+                .head(&relay::Relay::sibling_writer(&writer))
+                .unwrap();
+            assert!(log.matches_entry(&tip, &format!("{page}/ink"), ink));
+            assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
+            assert_eq!(fs::read(&path)?, remote.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_waits_for_missing_parents_before_creating_or_moving_folders() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let id = |n| format!("00000000-1111-2222-3333-44444444444{n}");
+    let path = |n| live.path().join(format!("{}.metadata", id(n)));
+    let folder = |n, parent: &str| Entry {
+        document: id(n),
+        book: None,
+        indexed: None,
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        metadata:
+            serde_json::json!({"type":"CollectionType","parent": parent,"visibleName":"Work"})
+                .to_string(),
+    };
+    let project = async |entries: &[Entry]| {
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        dir.moves.begin(entries)?;
+        dir.mirror(
+            entries,
+            &Registry::default(),
+            &stock,
+            &|| true,
+            true,
+            (&sync, &mut vec![]),
+        )
+        .await
+    };
+    assert!(project(&[folder(1, ""), folder(2, "")]).await?);
+    let before = fs::read(path(2))?;
+    fs::remove_file(path(1))?;
+    let entries = [folder(1, ""), folder(2, &id(1)), folder(3, &id(1))];
+    // A known folder might be deleted. Only stock may bring it back.
+    for _ in 0..2 {
+        assert!(!project(&entries).await?);
+        assert!(!path(1).exists() && !path(3).exists());
+        assert_eq!(fs::read(path(2))?, before);
+    }
+    // Stock may also mark the destination unavailable instead of
+    // returning it. Neither case authorizes moving its child.
+    for ext in ["tombstone", "cloudarchive"] {
+        let marker = path(1).with_extension(ext);
+        fs::write(&marker, b"deleted")?;
+        assert!(!project(&entries).await?);
+        assert!(!path(3).exists());
+        assert_eq!(fs::read(path(2))?, before);
+        fs::remove_file(marker)?;
+    }
+    // The destination arrived before its own parent.
+    fs::write(path(1), folder(1, &id(4)).metadata)?;
+    assert!(!project(&entries).await?);
+    assert!(!path(3).exists());
+    assert_eq!(fs::read(path(2))?, before);
+    fs::write(path(1), &entries[0].metadata)?;
+    assert!(project(&entries).await?);
+    for n in [2, 3] {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path(n))?)?["parent"],
+            id(1)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_fetches_missing_ancestors_before_offering_moves() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let id = |n| format!("00000000-1111-2222-3333-44444444444{n}");
+    let path = |n| live.path().join(format!("{}.metadata", id(n)));
+    let data = |parent: &str| {
+        serde_json::json!({"type":"CollectionType","parent": parent,"visibleName":"Work"})
+            .to_string()
+    };
+    fs::write(path(1), data(&id(2)))?;
+    fs::write(path(2), data(&id(3)))?;
+    fs::write(path(4), data(""))?;
+    let other = path(4).with_extension("metadata.remote");
+    fs::write(&other, fs::read(path(1))?)?;
+    for ready in [false, false, true] {
+        if ready {
+            fs::write(path(3), data(""))?;
+        }
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        let mut added = Vec::new();
+        assert!(
+            !dir.mirror(
+                &[],
+                &Registry::default(),
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut added)
+            )
+            .await?
+        );
+        assert_eq!(added.len(), if ready { 4 } else { 0 });
+        assert!(other.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_downloads_can_fetch_missing_files() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
+    let path = |ext: &str| live.path().join(format!("{doc}.{ext}"));
+    fs::write(path("metadata"), metadata)?;
+    fs::write(path("metadata.remote"), metadata)?;
+    for stage in 0..3 {
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        dir.hidden.insert(doc.into());
+        if stage == 1 {
+            fs::write(path("content"), content)?;
+        }
+        if stage == 2 {
+            fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+        }
+        let mut additions = vec![];
+        let registry = Registry::default();
+        assert!(
+            !dir.mirror(
+                &[],
+                &registry,
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut additions)
+            )
+            .await?
+        );
+        assert!(additions.is_empty() && registry.lock().unwrap().is_empty());
+        let (branch, log) = dir
+            .local_history("stock-partial", &dir.relay.writer, doc, true)?
+            .unwrap();
+        let tip = log.history().head(&branch).unwrap();
+        assert!(log.matches_entry(&tip, "metadata", metadata));
+        assert!(log.matches_entry(&tip, "remote/metadata", metadata));
+        if stage >= 1 {
+            assert!(log.matches_entry(&tip, "content", content));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_editor_ancestry_keeps_local_bytes_pending() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut dir, sync, mut editor) = test_stock(tmp.path(), live.path())?;
+    editor.store.stock_owns_index = false;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let folder = "00000000-1111-2222-3333-444444444445";
+    let metadata =
+        serde_json::json!({"type":"DocumentType","parent":folder,"visibleName":"Book"}).to_string();
+    fs::write(live.path().join(format!("{doc}.metadata")), &metadata)?;
+    let registry = Registry::default();
+    let scan = |dir: &mut Directory| -> io::Result<_> {
+        let mut added = vec![];
+        dir.scan(&[], &sync, &editor, &registry, None, &mut added)?;
+        assert!(!added.iter().any(|e| e.document == doc));
+        assert!(!dir.local.books.contains_key(doc));
+        assert!(registry.lock().unwrap().is_empty());
+        let mut health = serde_json::json!({});
+        dir.offline.report(&mut health);
+        Ok(health["historyPending"].clone())
+    };
+    assert_eq!(scan(&mut dir)?, 1);
+    let (path, stamp) = &dir.incomplete[0][doc]["metadata"];
+    assert_eq!(read_stamped(path, stamp)?, metadata.as_bytes());
+    // The catalogue is still missing after the parent appears.
+    for (parent, pending) in [("", 1), ("trash", 0)] {
+        fs::write(
+            live.path().join(format!("{folder}.metadata")),
+            serde_json::json!({"type":"CollectionType","parent":parent,"visibleName":"Work"})
+                .to_string(),
+        )?;
+        assert_eq!(scan(&mut dir)?, pending);
+    }
+    Ok(())
+}

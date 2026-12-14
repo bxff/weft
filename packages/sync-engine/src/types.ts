@@ -20,7 +20,9 @@ export interface RenderedPart {
     contentHash: string
 }
 
-export type OverlayShapeKind = 'text' | 'geo' | 'arrow' | 'line' | 'draw-native'
+const kinds = ['text', 'geo', 'arrow', 'line', 'draw-native', 'highlight', 'note'] as const
+export type OverlayShapeKind = typeof kinds[number]
+const shapeKinds = new Set<unknown>(kinds)
 
 /**
  * Wall-clock LWW version. `ts` = client wall-clock ms at edit time, `actor` =
@@ -39,6 +41,9 @@ export interface OverlayShape {
     kind: OverlayShapeKind
     /** Full tldraw props snapshot (semantic source of truth). */
     props: unknown
+    /** An edit to the other field keeps this field's writer. Missing means version. */
+    propsVersion?: OpVersion
+    poseVersion?: OpVersion
     x: number
     y: number
     rotation: number
@@ -46,7 +51,7 @@ export interface OverlayShape {
     coordinateSpace?: 'page'
     /** Browser shape opacity. Legacy records may omit it. */
     opacity?: number
-    /** Version of the explicit opacity write, when different from the shape version. */
+    /** Opacity changes independently of geometry. Older records use the shape version. */
     opacityVersion?: OpVersion
     /** Fractional paint order for a page-root browser shape. */
     browserIndex?: string
@@ -71,86 +76,21 @@ export interface OverlayDocument {
     tombstones?: Record<string, OpVersion>
 }
 
-export const EMPTY_OVERLAY: OverlayDocument = { shapes: [] }
 
-// --- change classification (differ output) ---
+const record = (value: unknown): value is Record<string, unknown> =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+const version = (value: unknown) => record(value) && Number.isFinite(value.ts) && typeof value.actor === 'string'
 
-export interface PageDiff {
-    /** New non-tombstoned items not owned by any overlay shape: tablet ink. */
-    foreignAdds: ItemRef[]
-    /** Items that became tombstoned and belong to no overlay shape. */
-    foreignDeletes: ItemRef[]
-    /** Tombstoned items that belong to an overlay shape, grouped per shape. */
-    overlayHits: Array<{
-        shapeId: string
-        /** partKeys whose items are ALL tombstoned. */
-        fullyErasedParts: string[]
-        /** partKeys with some (not all) items tombstoned. */
-        partiallyErasedParts: string[]
-    }>
-}
-
-// --- engine -> view patches ---
-
-export type ViewPatch =
-    | { type: 'ink-added'; items: ItemRef[] }
-    | { type: 'ink-removed'; items: ItemRef[] }
-    | { type: 'shape-edited'; shapeId: string; edit: ShapeEdit }
-    | { type: 'shape-detached'; shapeId: string }
-    /** The tablet MOVED the shape's ink as a block (uniform delta, ink
-     *  units): the view should shift the shape to match. */
-    | { type: 'shape-moved'; shapeId: string; dx: number; dy: number }
-    /** The tablet deleted or moved ALL of a shape's ink: the shape is gone;
-     *  any moved ink arrives separately as foreign strokes. */
-    | { type: 'shape-removed'; shapeId: string }
-    /** A foreign weft client added or replaced a semantic shape (op-mode
-     *  overlay merge): the view should render/refresh it from `shape`. */
-    | { type: 'shape-upserted'; shape: OverlayShape }
-    | { type: 'document-replaced' }
-
-export type ShapeEdit = { kind: 'text-truncate-glyphs'; removedGlyphIndices: number[] }
-
-// --- errors (tagged union; maps 1:1 to Effect tagged errors at the boundary) ---
-
-export type EngineError =
-    | { _tag: 'DeviceUnreachable'; cause: string }
-    | { _tag: 'GuardedSaveHeld'; cause: string }
-    | { _tag: 'StaleRevision'; currentRevision: string }
-    | { _tag: 'PageMissing'; doc: string; page: string }
-    | { _tag: 'StoreCorrupt'; cause: string }
-    | { _tag: 'Unauthorized' }
-    /** The relay truncated ops the client's cursor still needs (HTTP 410 on
-     *  /ops): `floorSeq` is the highest truncated-away op seq. Recovery =
-     *  re-bootstrap (snapshot + replay from its op cursor), not a plain pull. */
-    | { _tag: 'OpsTruncated'; floorSeq: number }
-    | { _tag: 'CheckpointChanged'; snapshotSeq: number }
-
-export class EngineFailure extends Error {
-    constructor(readonly error: EngineError) {
-        super(error._tag)
-    }
-}
-
-// --- telemetry (opt-in failure reporting; redacted by construction) ---
-
-/**
- * Failure report emitted when sync breaks. Carries no note content (no .rm
- * bytes, overlay/tldraw props, ink geometry, page text, filenames, or tokens);
- * doc/page are opaque ids the caller may hash. Sent only when opted in (default off).
- */
-export interface FailureReport {
-    /** coarse area that failed */
-    kind: 'engine' | 'codec' | 'reconcile' | 'guardrail'
-    /** EngineError._tag, codec error name, or a short stable label */
-    tag: string
-    /** bounded, redacted human message (never note content) */
-    message: string
-    /** opaque document id (caller may hash before sending) */
-    doc: string
-    /** opaque page id (caller may hash before sending) */
-    page: string
-    /** small non-sensitive context: pending op count, attempt, durations… */
-    context?: Record<string, string | number | boolean>
-    /** client clock (ms since epoch) */
-    occurredAt: number
+export function isPageOverlay(overlay: unknown): overlay is OverlayDocument {
+    if (!record(overlay) || Object.keys(overlay).some(key => key !== 'shapes' && key !== 'tombstones') || !Array.isArray(overlay.shapes)) return false
+    if (overlay.tombstones !== undefined && (!record(overlay.tombstones) || !Object.values(overlay.tombstones).every(version))) return false
+    if (new Set(overlay.shapes.map(shape => shape?.shapeId)).size !== overlay.shapes.length) return false
+    return overlay.shapes.every(shape => record(shape) && typeof shape.shapeId === 'string' && shapeKinds.has(shape.kind) &&
+        ['propsVersion', 'poseVersion', 'opacityVersion', 'browserIndexVersion'].every(key =>
+            shape[key] === undefined || version(shape[key])) &&
+        'props' in shape && Number.isFinite(shape.x) && Number.isFinite(shape.y) && Number.isFinite(shape.rotation) &&
+        (shape.state === 'live' || shape.state === 'detached') && version(shape.version) && typeof shape.renderRevision === 'string' &&
+        Array.isArray(shape.rendered) && shape.rendered.every(part => record(part) && typeof part.partKey === 'string' &&
+            typeof part.contentHash === 'string' && Array.isArray(part.items) && part.items.every(item =>
+                record(item) && typeof item.authorUuid === 'string' && Number.isSafeInteger(item.clock))))
 }

@@ -1,10 +1,10 @@
 /** External intent mirror and offline replay for hosted account deletion. */
 import { Database } from "bun:sqlite";
-import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { backupBlobReferences, verifyAndSyncBlob } from "./backup";
-import { drainAccountPurge, durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
-import { RETENTION_CAPSULE_STORAGE_KEY } from "./retention-capsule";
+import { BACKUP_SERIES, forgetRelayGrants } from "./backup";
+import { EncryptedRevisions } from "./encrypted-revisions";
+import { durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 
 export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
@@ -185,6 +185,7 @@ export function requireWitnessEnrollment(dbPath: string | undefined, binding: st
       !lstatSync(dbPath + "-files", { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error("Hosted deletion witness requires existing relay storage");
   }
+  EncryptedRevisions.preflight(dbPath);
   const db = new Database(dbPath, { readonly: true });
   try {
     if (db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(RESTORE_WITNESS_KEY)?.value !== binding) {
@@ -197,28 +198,37 @@ export function requireWitnessEnrollment(dbPath: string | undefined, binding: st
 export function enrollDeletionWitness(dbPath: string, env: NodeJS.ProcessEnv, witness: WitnessSnapshot): void {
   const filesDir = dbPath + "-files";
   if (!lstatSync(dbPath).isFile() || !lstatSync(filesDir).isDirectory()) throw new Error("Expected the existing relay storage");
+  EncryptedRevisions.preflight(dbPath);
   const db = new Database(dbPath, { readwrite: true, create: false });
-  try { guardDeletionLedgerStartup(db, dbPath, filesDir, env, witness, true); }
+  try {
+    EncryptedRevisions.open(db, true);
+    guardDeletionLedgerStartup(db, dbPath, filesDir, env, witness, true);
+  }
   finally { db.close(); }
 }
 
-/**
- * Quiesce the previous primary before replay. Identify the deployment and
- * trusted generation independently of the supplied archive.
- */
-export function restoreWithLedger(options: {
-  archive: string; finalDir: string; ledger: string; deployment: string; minimumGeneration: number;
+type Capture = { archive: string; finalDir: string };
+type Ledger = {
+  ledger: string;
+  deployment: string;
+  minimumGeneration: number;
   witness?: WitnessSnapshot;
   adoptWitness?: boolean;
-}) {
-  const { deployment, minimumGeneration } = options;
+};
+
+/** Quiesce the previous primary. Obtain the trusted generation independently. */
+export function restoreWithLedger({ archive, finalDir, ...ledger }: Capture & Ledger) {
+  return restoreCapture({ archive, finalDir }, ledger);
+}
+
+export function restoreCapture(options: Capture, ledger?: Ledger) {
   const destination = resolve(options.finalDir);
   const parent = realpathSync(dirname(destination));
   const finalDir = join(parent, basename(destination));
-  if (!deployment || !Number.isSafeInteger(minimumGeneration) || minimumGeneration < 0 ||
-      lstatSync(finalDir, { throwIfNoEntry: false })) {
+  if (ledger && (!ledger.deployment || !Number.isSafeInteger(ledger.minimumGeneration) || ledger.minimumGeneration < 0)) {
     throw new Error("Restore requires identity, trusted generation and a fresh destination");
   }
+  if (lstatSync(finalDir, { throwIfNoEntry: false })) throw new Error("Restore requires a fresh destination");
   if (!lstatSync(options.archive).isDirectory()) throw new Error("Expected a published backup directory");
   const archive = realpathSync(options.archive);
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d{6}$/.test(basename(archive))) {
@@ -227,8 +237,8 @@ export function restoreWithLedger(options: {
   if (inside(finalDir, archive) || inside(archive, finalDir)) {
     throw new Error("Restore destination cannot overlap the source archive");
   }
-  const ledgerPath = externalLedgerPath(options.ledger);
-  if (inside(ledgerPath, archive) || inside(ledgerPath, finalDir)) throw new Error("Ledger must be outside the restore image");
+  const ledgerPath = ledger && externalLedgerPath(ledger.ledger);
+  if (ledgerPath && (inside(ledgerPath, archive) || inside(ledgerPath, finalDir))) throw new Error("Ledger must be outside the restore image");
 
   // Cooperating restore commands cannot race to publish the same destination.
   const claim = join(parent, ".weft-restore-lock-" + basename(finalDir));
@@ -236,13 +246,18 @@ export function restoreWithLedger(options: {
   let staging: string | undefined;
   try {
     staging = mkdtempSync(join(parent, ".weft-restore-"));
-    const path = join(staging, "relay.db");
+    const path = join(staging, ledger ? "relay.db" : "weft.db");
     // External ledger reads are one SQLite snapshot. No live primary should exist during restore.
     const archiveDb = join(archive, "weft.db"), files = join(archive, "files");
     checkTree(archiveDb);
-    checkTree(files);
+    // Older encrypted archives included empty snapshots and capsules directories.
+    if (!lstatSync(files).isDirectory() || readdirSync(files).some(name =>
+        !["snapshots", "capsules"].includes(name) || !lstatSync(join(files, name)).isDirectory() ||
+        readdirSync(join(files, name)).length > 0)) {
+      throw new Error("Unexpected external files in encrypted archive");
+    }
     cpSync(archiveDb, path, { errorOnExist: true });
-    cpSync(files, path + "-files", { recursive: true, errorOnExist: true });
+    mkdirSync(path + "-files");
     const db = new Database(path, { readwrite: true, create: false });
     try {
       const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
@@ -252,34 +267,43 @@ export function restoreWithLedger(options: {
       const config = db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?");
       const archiveDeployment = config.get(RESTORE_LEDGER_KEY)?.value;
       const archiveWitness = config.get(RESTORE_WITNESS_KEY)?.value;
-      const adoption = options.adoptWitness && options.witness && !archiveWitness;
-      if ((archiveDeployment !== deployment && !(adoption && archiveDeployment === undefined)) ||
-          (archiveWitness !== options.witness?.binding && !adoption)) {
+      const adoption = ledger?.adoptWitness && ledger.witness && !archiveWitness;
+      if ((archiveDeployment !== ledger?.deployment && !(adoption && archiveDeployment === undefined)) ||
+          (archiveWitness !== ledger?.witness?.binding && !adoption)) {
         throw new Error("Wrong archive identity or deletion witness");
       }
-      const intents = options.witness
-        ? reconcileWitness(ledgerPath, deployment, minimumGeneration, options.witness)
-        : readDeletionIntents(ledgerPath, deployment, minimumGeneration);
-      if (adoption) {
-        db.run("INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", [RESTORE_LEDGER_KEY, deployment]);
-        db.run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_WITNESS_KEY, options.witness!.binding]);
+      // Earlier previews lack the summary. Check each packet in either case.
+      const digest = EncryptedRevisions.backupDigest(db);
+      const summary = join(archive, "encrypted.sha256");
+      const stat = lstatSync(summary, { throwIfNoEntry: false });
+      if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest.checksum : digest.required) {
+        throw new Error("Encrypted history differs from the backup");
       }
       initAccountPurge(db);
-      replayDeletionFences(db, intents);
-      for (const { user_id } of intents) {
-        for (;;) {
-          const { removed, remaining } = drainAccountPurge(db, path + "-files", user_id);
-          if (!remaining) break;
-          if (!removed) throw new Error("Restore cannot finish a recorded deletion; shared or unsafe file");
+      if (ledger && ledgerPath) {
+        const { witness, deployment, minimumGeneration } = ledger;
+        const intents = witness
+          ? reconcileWitness(ledgerPath, deployment, minimumGeneration, witness)
+          : readDeletionIntents(ledgerPath, deployment, minimumGeneration);
+        if (adoption) {
+          db.run("INSERT INTO config(key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", [RESTORE_LEDGER_KEY, deployment]);
+          db.run("INSERT INTO config(key,value) VALUES (?,?)", [RESTORE_WITNESS_KEY, witness!.binding]);
         }
+        replayDeletionFences(db, intents);
+      } else {
+        replayDeletionFences(db, []);
       }
-      const buffer = new Uint8Array(128 * 1024);
-      for (const { folder, name, size, digest } of backupBlobReferences(db)) {
-        verifyAndSyncBlob(join(path + "-files", folder, name), size, digest, buffer);
-      }
-      // Copies restored from an older recovery point must never adopt or
-      // clean the original primary's external capsule directory.
-      db.run("INSERT OR REPLACE INTO config(key,value) VALUES (?,?)", [RETENTION_CAPSULE_STORAGE_KEY, crypto.randomUUID()]);
+      // Older captures can contain revoked grants. Keep the encrypted
+      // profile in the original archive, never reactivate its old slots.
+      forgetRelayGrants(db);
+      // A refund can post after the backup. Preserve the binding and
+      // reversals, but recheck the invoice before restoring paid capacity.
+      db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE paid_until>0");
+      // A first checkout can postdate the entire capture. The backup alone
+      // cannot establish that an unlisted account is Free. Inert until bound.
+      db.run("INSERT OR REPLACE INTO config VALUES ('creem_restore_pending','1')");
+      db.run("DELETE FROM library_access");
+      db.run("DELETE FROM config WHERE key=?", [BACKUP_SERIES]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
     checkTree(staging, true);
@@ -297,7 +321,7 @@ export function restoreWithLedger(options: {
       }
       throw error;
     }
-    return join(finalDir, "relay.db");
+    return join(finalDir, basename(path));
   } finally {
     if (staging) rmSync(staging, { recursive: true, force: true });
     rmSync(claim, { recursive: true, force: true });

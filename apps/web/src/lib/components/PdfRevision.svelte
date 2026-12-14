@@ -1,252 +1,195 @@
 <script lang="ts">
-    import { onMount, tick } from 'svelte'
-    import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist'
-    import type { DocumentInfo } from '@weft/sync-engine'
-    import { importName, importSession } from '$lib/document-import'
-    import RevisionPage from './RevisionPage.svelte'
+    import { onMount } from 'svelte'
+    import type { Library } from '../../../../../device/revisions/client'
+    import Editor from '../Editor.svelte'
+    import type { NotebookPage } from '../tldraw/controller'
+    import type { Access } from '../keys'
+    import { inspectPdf, paintPage } from '../pdf-render'
 
-    let { scope, original, file, close, saved }: {
-        scope: string; original: DocumentInfo; file: File; close: () => void; saved: (id: string, name: string) => void
+    let { library, access, original, file, close }: {
+        library: Library; access: Access; file?: File | undefined; original: { id: string; name: string; parent: string }; close: () => void
     } = $props()
-    type Preview = {
-        token: string; matches: (number | null)[]; pageCount: number; pageIds: string[]
-        oldSourceSha256: string; oldIndices: (number | null)[]; unavailable: boolean[]
-    }
-    type PageStatus = { index: number; state: 'loading' | 'ready' | 'error' }
+    type Pdf = NonNullable<Awaited<ReturnType<typeof inspectPdf>>>
+    let stop: AbortController | undefined
+    const copyId = crypto.randomUUID()
     let dialog: HTMLDialogElement
-    let destination = $state<HTMLSelectElement>()
-    let session: ReturnType<typeof importSession>
-    let preview = $state.raw<Preview | null>(null)
-    // undefined still needs a decision, null is an explicit skip.
+    let comparing = $state('')
+    let saving = $state(false)
+    let error = $state('')
+    let selectedFile = $state.raw<File>()
+    let review = $state.raw<Awaited<ReturnType<typeof compare>>>()
     let choices = $state<(number | null | undefined)[]>([])
-    let reviewing = $state(0)
-    let candidate = $state<number | null>(null)
-    let busy = $state<'' | 'comparing' | 'saving'>('comparing')
-    let message = $state('')
-    let opened = $state(false)
-    let oldPdf = $state.raw<Promise<PDFDocumentProxy> | null>(null)
-    let newPdf = $state.raw<Promise<PDFDocumentProxy> | null>(null)
-    let left = $state.raw<PageStatus | null>(null)
-    let right = $state.raw<PageStatus | null>(null)
-    const oldIndex = $derived(preview?.oldIndices[reviewing] ?? null)
-    const inkHref = $derived('/app/' + encodeURIComponent(original.id) + '/' + encodeURIComponent(preview?.pageIds[reviewing] ?? ''))
-    const ready = $derived(candidate !== null && right?.state === 'ready' && right.index === candidate &&
-        (oldIndex === null || (left?.state === 'ready' && left.index === oldIndex)))
-    const previewFailed = $derived(right?.state === 'error' || (oldIndex !== null && left?.state === 'error'))
-    const tasks: PDFDocumentLoadingTask[] = []
-    const unmatched = $derived(preview?.matches.flatMap((m, i) => m === null ? [i] : []) ?? [])
-    const remaining = $derived(choices.filter(c => c === undefined).length)
-    const occupied = $derived(candidate !== null && choices.some((n, i) => n === candidate && i !== reviewing))
-    const path = $derived('/api/documents/' + encodeURIComponent(original.id))
-    const pages = (n: number) => n + (n === 1 ? ' page' : ' pages')
+    let index = $state(0)
+    let name = $state('')
+    const destination = $derived(choices[index])
+    const missing = $derived(choices.filter(n => n === undefined).length)
+    const selected = $derived(choices.filter(n => n != null))
+    const duplicate = $derived(new Set(selected).size !== selected.length)
 
     onMount(() => {
-        session = importSession(scope)
-        void compare()
-        return () => {
-            session.abort()
-            for (const task of tasks) void task.destroy().catch(() => {})
-        }
+        const mounted = dialog
+        mounted.showModal()
+        if (file) void choose(file)
+        return () => { stop?.abort(); mounted.close() }
     })
 
-    async function openPdf(bytes: Promise<ArrayBuffer>) {
-        const [data, pdfjs, worker] = await Promise.all([
-            bytes, import('pdfjs-dist'), import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
-        ])
-        if (!session.current()) throw Error('The review closed.')
-        pdfjs.GlobalWorkerOptions.workerSrc = worker.default
-        const task = pdfjs.getDocument({ data })
-        tasks.push(task)
-        return task.promise
-    }
-
-    async function originalBytes(sha: string) {
-        const response = await session.request(path + '/file')
-        if (response.status !== 200 || response.headers.get('etag') !== '"' + sha + '"') {
-            await response.body?.cancel()
-            throw Error('The original PDF changed. Compare the drafts again.')
-        }
-        return response.arrayBuffer()
-    }
-
-    function selectOld(index: number) {
-        reviewing = index
-        const target = choices[index] ?? null
-        if (candidate !== target) right = null
-        candidate = target
-    }
-
-    async function openReview() {
-        if (!preview || busy) return
-        if (!oldPdf) {
-            oldPdf = openPdf(originalBytes(preview.oldSourceSha256))
-            newPdf = openPdf(file.arrayBuffer())
-            // Either pane can be empty until the reviewer selects a page.
-            void oldPdf.catch(() => {})
-            void newPdf.catch(() => {})
-        }
-        opened = true
-        await tick()
-        if (!session.current() || !opened) return
-        if (!dialog.open) dialog.showModal()
-        destination?.focus({ preventScroll: true })
-    }
-
-    function decide(target: number | null) {
-        choices[reviewing] = target
-        const next = choices.indexOf(undefined)
-        if (next >= 0) selectOld(next)
-    }
-
-    async function compare() {
-        if (!session.current()) return
-        busy = 'comparing'
-        message = ''
-        preview = null
-        left = right = null
-        oldPdf = newPdf = null
-        for (const task of tasks.splice(0)) void task.destroy().catch(() => {})
+    async function preview(doc: Pdf, i: number, signal: AbortSignal, compare = false) {
+        const page = await doc.pdf.getPage(i + 1)
         try {
-            const response = await session.request(path + '/revision/preview', { method: 'POST', body: file })
-            const data: Preview = await response.json()
-            if (!session.current()) return
-            if (!Array.isArray(data.pageIds) || !data.pageIds.length || data.pageIds.length !== original.pages.length ||
-                !data.pageIds.every((id, i) => id === original.pages[i].id) ||
-                !Array.isArray(data.matches) || data.matches.length !== data.pageIds.length ||
-                !Array.isArray(data.oldIndices) || data.oldIndices.length !== data.pageIds.length ||
-                !Array.isArray(data.unavailable) || data.unavailable.length !== data.pageIds.length ||
-                !Number.isInteger(data.pageCount) || data.pageCount < 1 || data.pageCount > 650 ||
-                !data.matches.every(n => n === null || (Number.isInteger(n) && n >= 0 && n < data.pageCount))) {
-                throw Error('The original page list changed. Choose the PDF again from your library.')
-            }
-            choices = data.matches.map(n => n ?? undefined)
-            preview = data
-            busy = ''
-            const first = data.matches.indexOf(null)
-            if (first < 0) { await save(); return }
-            selectOld(first)
-            if (opened) await openReview()
-        } catch (error) {
-            if (session.current()) message = error instanceof Error ? error.message : 'Comparison failed.'
-        } finally { busy = '' }
+            signal.throwIfAborted()
+            const paper = await paintPage(page, signal, true)
+            // PDF.js assigns a different font name to each document. Compare
+            // the extracted text itself, including details lost at preview size.
+            if (!compare || paper.blank) return { ...paper, key: undefined }
+            const text = (await page.getTextContent()).items.map(t => 'str' in t ? t.str : '')
+            return { ...paper, key: JSON.stringify([page.view, page.userUnit, page.rotate, text]) + paper.data }
+        } finally { page.cleanup() }
+    }
+
+    // Render one leaf at a time. Blank or repeated pages need a decision.
+    async function unique(doc: Pdf, signal: AbortSignal) {
+        const keys: (string | undefined)[] = []
+        for (let i = 0; i < doc.count; i++) {
+            signal.throwIfAborted()
+            if (doc.count > 32) comparing = `Comparing page ${i + 1} of ${doc.count}…`
+            const { key } = await preview(doc, i, signal, true)
+            keys.push(key ? String(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)))) : undefined)
+        }
+        return keys.map(k => k && keys.indexOf(k) === keys.lastIndexOf(k) ? k : undefined)
+    }
+
+    async function compare(file: File, signal: AbortSignal) {
+        if (!/\.pdf$/i.test(file.name) || file.size > 128 * 1024 * 1024) throw Error()
+        const { book, tip } = await library.open(original.id, 'online', signal)
+        signal.addEventListener('abort', () => book.close(), { once: true })
+        const pages = await book.pdfPages(tip)
+        const old = await inspectPdf(() => book.read(tip, 'pdf'), signal, true)
+        const next = await inspectPdf(file, signal, true)
+        if (!old || !next) throw Error()
+        const marked = pages.map((p, position) => ({ ...p, position })).filter(p => p.marked)
+        let matches: (string | undefined)[][] = []
+        if (marked.some(p => p.fileIndex !== null)) {
+            try { matches = [await unique(old, signal), await unique(next, signal)] }
+            catch { signal.throwIfAborted() }
+        }
+        choices = marked.map(({ fileIndex: n }) => {
+            if (!matches.length || n === null || pages.filter(p => p.fileIndex === n).length !== 1) return
+            const key = matches[0]![n]
+            if (!key) return
+            const match = matches[1]!.indexOf(key)
+            return match < 0 ? undefined : match
+        })
+        const title = file.name.slice(0, -4).trim()
+        name ||= title && title !== original.name ? title : original.name + ' (revised)'
+        return { old, next, file, tip, pages, marked, book, signal }
+    }
+
+    // The history viewer reads the same pinned native page and assets we copy.
+    async function annotated({ old, book, tip, signal }: NonNullable<typeof review>, id: string): Promise<NotebookPage> {
+        const journal = await book.editorPage(id, tip)
+        const n = journal.source?.fileIndex
+        const paper = n != null ? await preview(old, n, signal) : undefined
+        return { preview: 'fit', journal, paper, current: () => !signal.aborted,
+            asset: name => book.read(tip, id + '/' + name), status() {} }
+    }
+
+    async function choose(file?: File) {
+        if (!file || comparing || saving) return
+        stop?.abort()
+        stop = new AbortController()
+        selectedFile = file
+        comparing = 'Checking PDF pages…'
+        review = undefined
+        error = ''
+        index = 0
+        try { review = await compare(file, AbortSignal.any([access.signal, stop.signal])) }
+        catch {
+            stop.abort()
+            error = 'Check the original is synced and the new PDF is readable, up to 128 MiB and 650 pages.'
+        } finally { comparing = '' }
     }
 
     async function save() {
-        if (!preview || busy || choices.includes(undefined)) return
-        busy = 'saving'
-        message = ''
+        if (!review || missing || duplicate || saving || !name.trim()) return
+        const { next, file, tip, pages, marked } = review
+        const destinations = pages.map((): number | null => null)
+        marked.forEach(({ position }, i) => destinations[position] = choices[i]!)
+        saving = true
+        error = ''
         try {
-            const name = importName(file)
-            const params = new URLSearchParams({ name, token: preview.token })
-            const form = new FormData()
-            form.set('pdf', file)
-            form.set('choices', JSON.stringify(choices))
-            const response = await session.request(path + '/revision?' + params, { method: 'POST', body: form })
-            const receipt = await response.json()
-            if (typeof receipt?.id !== 'string' || !receipt.id || receipt.id === original.id) throw Error('The relay did not confirm the new draft.')
-            if (session.current()) saved(receipt.id, name)
-        } catch (error) {
-            if (session.current()) message = error instanceof Error ? error.message : 'Saving failed.'
-        } finally { busy = '' }
+            await library.importPdf(name.trim(), original.parent, copyId, file, next.count, next.landscape,
+                { source: original.id, revision: tip, destinations })
+            if (access.current()) close()
+        } catch (cause) {
+            error = (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
+                : 'Couldn’t confirm the new PDF. Retry or reopen the review if the original changed.'
+        } finally { saving = false }
     }
 </script>
 
-<div class="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] leading-5 text-gray-9">
-    {#if busy}<span role="status">{busy === 'saving' ? 'Saving draft…' : 'Comparing pages…'}</span>
-    {:else if message && !opened}
-        <span role="alert" class="w-full">{message}</span>
-        {#if preview && !remaining}<button class="wf-link" onclick={save}>Retry save</button>{/if}
-        <button class="wf-nav underline" onclick={compare}>Compare again</button>
-    {:else if preview && unmatched.length}
-        <button class="wf-link" aria-haspopup="dialog" title={'Compare ' + file.name} onclick={openReview}>{remaining ? 'Review ' + pages(remaining) : 'Finish review'}</button>
-    {/if}
-    {#if busy !== 'saving'}<button class="wf-nav" onclick={close}>Cancel</button>{/if}
-</div>
-
-<dialog bind:this={dialog} aria-labelledby="revision-title"
-    oncancel={e => { if (busy === 'saving') e.preventDefault() }}
-    onclose={() => opened = false}
-    class="m-auto max-h-[92dvh] w-[min(50rem,96vw)] overflow-y-auto rounded-[var(--radius)] border border-gray-3 bg-gray-0 p-0 text-[13px] text-gray-b backdrop:bg-black/70">
-    {#if opened}
-        <header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-b border-gray-2 px-4 py-3 sm:px-5">
-            <h2 id="revision-title" class="text-[15px] text-gray-f">Review handwriting</h2>
-            <div class="flex items-baseline gap-4 text-[12px]">
-                <span class="text-gray-9" role="status">
-                    {#if busy === 'comparing'}Comparing pages…{:else if preview}{remaining ? pages(remaining) + ' left' : 'Ready to save'}{/if}
-                </span>
-                <button class="wf-nav" aria-label="Close review" disabled={busy === 'saving'} onclick={() => dialog.close()}>Close</button>
-            </div>
-        </header>
-        {#if preview && unmatched.length}
-            <div class="revision-pair">
-                <div class="min-w-0">
-                    <p class="truncate text-gray-f" title={original.name}>{original.name}</p>
-                    <label class="page-control">Original page
-                        <select aria-label={'Original page in ' + original.name} value={reviewing}
-                            onchange={e => selectOld(Number(e.currentTarget.value))} disabled={!!busy}>
-                            {#each unmatched as i}<option value={i}>{i + 1}</option>{/each}
-                        </select>
-                    </label>
-                    {#if oldIndex !== null && oldPdf}
-                        <RevisionPage document={oldPdf} index={oldIndex} label="Original PDF page"
-                            thumbnail={path + '/pages/' + encodeURIComponent(preview.pageIds[reviewing]) + '/thumbnail'} {inkHref}
-                            status={(index, state) => left = { index, state }} />
-                    {:else if oldIndex === null}
-                        <p class="text-gray-9">Notebook page</p>
-                        <a class="wf-nav underline" target="_blank" rel="noopener" href={inkHref}>Open handwriting ↗</a>
+<dialog bind:this={dialog} class="wf-dialog wf-library-dialog text-sm" aria-labelledby="revise" style:width={review?.marked.length ? 'min(50rem, 95vw)' : undefined}
+    oncancel={e => { e.preventDefault(); if (!saving) close() }}>
+    <h3 id="revise">Revise PDF</h3>
+    <p class="my-3 break-words">Copy notes from “{original.name}”. The original stays in your library.</p>
+    {#if review}
+        <label>New PDF name<input class="wf-dialog-input" bind:value={name} disabled={saving} maxlength="256" /></label>
+        {#if review.marked.length}
+            {@const current = review.marked[index]!}
+            <p class="my-3">Check where each page’s notes will go. They’ll stay in the same position.</p>
+            <div class="wf-notebook grid grid-cols-2 gap-3 [--preview:min(20rem,56vw)]">
+                <label>Original page
+                    <select class="wf-dialog-input" bind:value={index} disabled={saving}>
+                        {#each review.marked as row, i}
+                            <option value={i}>{row.position + 1}{row.fileIndex === null ? ' · Inserted' : ''}{choices[i] === undefined ? ' · Review' : ''}</option>
+                        {/each}
+                    </select>
+                </label>
+                <label>New page
+                    <select class="wf-dialog-input" bind:value={choices[index]} disabled={saving}>
+                        <option value={undefined} disabled>Choose…</option>
+                        <option value={null}>Skip</option>
+                        {#each Array(review.next.count) as _, i}<option value={i}>{i + 1}</option>{/each}
+                    </select>
+                </label>
+                <div class="h-(--preview) bg-gray-2 [contain:paint]" aria-label="Original with notes">
+                    {#await annotated(review, current.id)}Loading…
+                    {:then notebook}<Editor docId={original.id} pageId={current.id} {notebook} />
+                    {:catch}Preview unavailable{/await}
+                </div>
+                <div class="wf-editor-surface grid h-(--preview) justify-items-center items-start overflow-hidden p-4">
+                    {#if destination != null}
+                        {#await preview(review.next, destination, review.signal)}Loading…
+                        {:then image}<img class="wf-editor-paper max-h-[calc(var(--preview)-2rem)] max-w-full" src={image.data} alt="New background" />
+                        {:catch}Preview unavailable{/await}
                     {/if}
                 </div>
-                <div class="min-w-0">
-                    <p class="truncate text-gray-f" title={file.name}>{importName(file)}</p>
-                    <label class="page-control">Revised page
-                        <select aria-label={'Page in ' + file.name} bind:this={destination} bind:value={candidate} onchange={() => right = null} disabled={!!busy}>
-                            <option value={null}>Choose page…</option>
-                            {#each Array(preview.pageCount) as _, i}<option value={i}>{i + 1}</option>{/each}
-                        </select>
-                    </label>
-                    {#if newPdf && candidate !== null}
-                        <RevisionPage document={newPdf} index={candidate} label="Revised PDF page"
-                            status={(index, state) => right = { index, state }} />
-                    {/if}
-                    <div class="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px]">
-                        {#if preview.unavailable[reviewing]}<p>Sync this page to make its handwriting available.</p>
-                        {:else if occupied}<p>Another original page uses this destination.</p>
-                        {:else if candidate !== null && choices[reviewing] !== candidate}
-                            <button class="wf-link" disabled={!!busy || !ready} onclick={() => decide(candidate)}>Carry notes to page {candidate + 1}</button>
-                        {/if}
-                        {#if choices[reviewing] === null}<span class="text-gray-9">Page skipped</span>
-                        {:else}
-                            {#if choices[reviewing] !== undefined}<span class="text-gray-9">Carrying to page {choices[reviewing]! + 1}</span>{/if}
-                            <button class="wf-nav underline" disabled={!!busy} onclick={() => decide(null)}>Skip page</button>
-                        {/if}
-                    </div>
-                </div>
             </div>
-        {/if}
-        {#if message}<p role="alert" class="mx-4 mb-3 sm:mx-5">{message}</p>{/if}
-        {#if (preview && !remaining) || remaining > 1 || message || previewFailed}
-        <footer class="flex flex-wrap items-baseline gap-x-4 gap-y-1 border-t border-gray-2 px-4 py-3 sm:px-5">
-            {#if preview && !remaining}
-                <button class="wf-link" disabled={!!busy} onclick={save}>{busy === 'saving' ? 'Saving…' : 'Save new draft'}</button>
-            {:else if remaining > 1}
-                <button class="wf-nav underline" disabled={!!busy} onclick={() => choices = choices.map(n => n === undefined ? null : n)}>Skip remaining pages</button>
+            <p role="status">{selected.length} to copy · {missing} to review</p>
+            {#if missing && destination !== undefined}
+                <button class="wf-link" disabled={saving} onclick={() => index = choices.indexOf(undefined)}>Next to review</button>
             {/if}
-            {#if message || previewFailed}<button class="wf-link" disabled={!!busy} onclick={compare}>Compare again</button>{/if}
-        </footer>
+            {#if missing > 1}
+                <button class="wf-link" disabled={saving} onclick={() => choices = choices.map(n => n === undefined ? null : n)}>Skip remaining pages</button>
+            {/if}
+            {#if duplicate}<p role="alert">Choose a different destination for each page.</p>{/if}
+        {:else}
+            <p>No synced pages have notes to copy.</p>
         {/if}
+    {:else if comparing}
+        <p role="status">{comparing}</p>
+    {:else}
+        <label class="mt-3 block">New PDF<input type="file" accept=".pdf" class="wf-dialog-input" onchange={e => choose(e.currentTarget.files?.[0])} /></label>
     {/if}
+    {#if error}<p class="mt-2 text-red" role="alert">{error}</p>{/if}
+    <div class="wf-dialog-actions">
+        {#if selectedFile && !comparing}
+            <button class="wf-link" disabled={saving} onclick={() => choose(selectedFile)}>Compare again</button>
+        {/if}
+        <button class="wf-dialog-button" disabled={saving} onclick={close}>Cancel</button>
+        {#if review}
+            <button class="wf-dialog-button wf-library-dialog-primary" disabled={saving || duplicate || !!missing || !name.trim()} onclick={save}>
+                {saving ? 'Saving…' : 'Save new PDF'}
+            </button>
+        {/if}
+    </div>
 </dialog>
-
-<style>
-    .revision-pair {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 1.25rem;
-        padding: 1rem 1.25rem;
-    }
-    .page-control { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem; margin: .25rem 0 .65rem; font-size: 12px; color: var(--gray-9); }
-    .page-control select { max-width: 100%; padding: .15rem .35rem; border: 1px solid var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b); }
-    @media (max-width: 35rem) {
-        .revision-pair { grid-template-columns: minmax(0, 1fr); padding: .75rem 1rem; gap: 1rem; }
-    }
-</style>

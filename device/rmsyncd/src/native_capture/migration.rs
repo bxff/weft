@@ -8,6 +8,8 @@ const MANIFEST: &str = "migration.json";
 const MANIFEST_LIMIT: u64 = 64 << 20;
 const STOCK_FREE_RESERVE: u64 = 64 << 20;
 
+// statvfs field widths vary between the ARM tablets and the host.
+#[allow(clippy::unnecessary_cast)]
 fn free_bytes(dir: &File) -> io::Result<u64> {
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // The descriptor is live and statvfs initializes stats on success.
@@ -35,7 +37,7 @@ struct ArchivedStock {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StockSeed {
     directory: PathBuf,
@@ -231,6 +233,12 @@ pub(crate) fn prepare(
 }
 
 impl Receipt {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pairing(self) -> io::Result<(PathBuf, StockSeed)> {
+        let working = self.working_directory.ok_or_else(|| invalid("paired setup requires --stock-working"))?;
+        Ok((working, StockSeed { directory: self.directory, manifest_sha256: self.manifest_sha256 }))
+    }
+
     pub(crate) fn stage_stock(
         &mut self, target: &Path, editor_snapshot: &Path, stock_snapshot: &Path, live: &Path,
     ) -> io::Result<()> {
@@ -332,19 +340,7 @@ fn retained_side(parent: &File, path: &Path, name: &str) -> io::Result<CaptureDi
 }
 
 fn read_small(parent: &File, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
-    let file = regular_file(parent, name, limit)?;
-    let metadata = file.metadata()?;
-    if metadata.len() > limit {
-        return Err(invalid("migration record exceeds its size limit"));
-    }
-    let mut bytes = Vec::new();
-    (&file).take(metadata.len() + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != metadata.len()
-        || FileStamp::from_metadata(&metadata) != FileStamp::from_metadata(&file.metadata()?)
-    {
-        return Err(invalid("migration record changed while reading"));
-    }
-    Ok(bytes)
+    crate::store::read_stable(&regular_file(parent, name, limit)?, limit, None)
 }
 
 fn scan(source: &CaptureDirectory, destination: Option<&File>) -> io::Result<Inventory> {
@@ -442,7 +438,25 @@ fn scan_directory(
     Ok(())
 }
 
-fn verify_image_link(page: &File, path: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn linked_image(root: &Path, path: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
+    let relative = path.strip_prefix(root).map_err(io::Error::other)?;
+    let page = relative.parent().ok_or_else(|| invalid("missing image directory"))?;
+    let mut dir = File::open(root)?;
+    for name in page.iter() {
+        if !name.to_str().is_some_and(uuid) {
+            return Err(invalid("invalid image directory"));
+        }
+        dir = optional_directory(&dir, name)?.ok_or_else(|| invalid("missing image directory"))?;
+    }
+    let target = fs::read_link(path)?;
+    let file = verify_image_link(&dir, relative, &target)?;
+    if target != fs::read_link(path)? {
+        return Err(invalid("image link changed while reading"));
+    }
+    Ok((root.join(page).join(target), file.metadata()?))
+}
+
+fn verify_image_link(page: &File, path: &Path, target: &Path) -> io::Result<File> {
     let mut parts = path.iter();
     let bad_link = || invalid("migration link must resolve within its own page");
     for _ in 0..2 {
@@ -470,8 +484,7 @@ fn verify_image_link(page: &File, path: &Path, target: &Path) -> io::Result<()> 
             _ => return Err(bad_link()),
         };
         if names.peek().is_none() {
-            regular_file(&directory, name, MAX_ASSET_BYTES)?;
-            return Ok(());
+            return regular_file(&directory, name, MAX_ASSET_BYTES);
         }
         directory = optional_directory(&directory, name)?.ok_or_else(bad_link)?;
     }
@@ -728,10 +741,27 @@ mod tests {
             fs::read(copy.path().join(&page).join("alias.png")).unwrap(),
             b"image"
         );
+        let resolve = || linked_image(root.path(), &alias).map(|(path, _)| path);
+        assert_eq!(resolve().unwrap(), page_dir.join("source.png"));
         fs::remove_file(&alias).unwrap();
+        let nested = page_dir.join("media");
+        fs::create_dir(&nested).unwrap();
+        std::os::unix::fs::symlink("media/image", &alias).unwrap();
+        assert!(resolve().is_err());
+        fs::write(nested.join("image"), b"bytes").unwrap();
+        assert_eq!(resolve().unwrap(), nested.join("image"));
+        fs::hard_link(nested.join("image"), page_dir.join("other")).unwrap();
+        assert!(resolve().is_err());
+        fs::remove_file(nested.join("image")).unwrap();
+        std::os::unix::fs::symlink("../source.png", nested.join("image")).unwrap();
+        assert!(resolve().is_err());
+        fs::remove_file(nested.join("image")).unwrap();
+        fs::remove_file(&alias).unwrap();
+        scan(&source, None).unwrap();
         fs::write(page_dir.parent().unwrap().join("source.png"), b"outside").unwrap();
         std::os::unix::fs::symlink("../source.png", &alias).unwrap();
         assert_eq!(fs::read(&alias).unwrap(), b"outside");
+        assert!(resolve().is_err());
         assert!(scan(&source, None).is_err());
     }
 }

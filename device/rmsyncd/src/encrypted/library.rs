@@ -1,0 +1,1213 @@
+//! The directory is a small encrypted journal. Each book runs the same
+//! capture and exchange loop as a tablet paired to just that book.
+mod cover;
+mod discover;
+mod folders;
+#[cfg(any(test, target_os = "linux"))]
+mod mirror;
+mod rotation;
+mod status;
+mod templates;
+mod window;
+use super::*;
+use crate::server::AppState;
+use weft_revisions::directory::{decode, Book, Entry, Listing};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Key {
+    library: String,
+    key: String,
+    from: String,
+    #[serde(default, deserialize_with = "weft_revisions::present_pins")]
+    pins: Option<weft_revisions::Pins>,
+}
+
+struct OpenBook {
+    task: Option<tokio::task::JoinHandle<()>>,
+    key: Book,
+    journal: Arc<Mutex<Journal>>,
+    indexed: Arc<Mutex<Option<String>>>,
+    checked: Option<(String, String)>,
+    waiting: Option<String>,
+    last_open: Option<(String, u64)>,
+    stock_pending: bool,
+    cover: Arc<Mutex<Option<cover::Seen>>>,
+    #[cfg(any(test, target_os = "linux"))]
+    stock: Files,
+}
+
+impl OpenBook {
+    fn new(key: &Book, journal: &Arc<Mutex<Journal>>) -> Self {
+        Self {
+            task: None,
+            key: key.clone(),
+            journal: journal.clone(),
+            indexed: Arc::default(),
+            checked: None,
+            waiting: None,
+            last_open: None,
+            stock_pending: false,
+            cover: Arc::default(),
+            #[cfg(any(test, target_os = "linux"))]
+            stock: Files::new(),
+        }
+    }
+
+    fn refresh(&mut self, entry: &mut Entry, folders: &BTreeSet<String>) -> io::Result<bool> {
+        let Ok(log) = self.journal.try_lock() else {
+            return Ok(false);
+        };
+        let h = log.history();
+        let Some(tip) = h.head(&self.key.library) else {
+            return Ok(false);
+        };
+        let pin = entry.indexed.as_ref().unwrap_or(&self.key.revision);
+        if tip == *pin
+            || !h.live_range(&self.key.library, &self.key.revision, pin)
+            || !h.is_confirmed(&tip)
+        {
+            return Ok(false);
+        }
+        let mut from = pin.clone();
+        if let Some((indexed, checked)) = &self.checked {
+            if indexed == pin && !self.waiting.as_ref().is_some_and(|p| folders.contains(p)) {
+                if checked == &tip {
+                    return Ok(false);
+                }
+                if self.waiting.is_none() {
+                    from.clone_from(checked);
+                }
+            }
+        }
+        let prior = Listing::read(&serde_json::from_str(&entry.metadata)?);
+        self.checked = None;
+        self.waiting = None;
+        // Two renames can cancel each other between polls. Pin the second
+        // one so an offline peer can't publish the intermediate title.
+        // Reading oldest first keeps the file checkpoint moving forward.
+        let revisions = h
+            .file_saves_since(&tip, &from, "metadata")
+            .collect::<Vec<_>>();
+        let read = |id: &str| -> io::Result<_> {
+            // A later save can repair missing or malformed metadata.
+            let bytes = log.read(id, "metadata")?.unwrap_or_default();
+            let meta: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            Ok((bytes, meta))
+        };
+        for &id in revisions.iter().rev() {
+            let (mut bytes, mut meta) = read(id)?;
+            if Listing::read(&meta) == prior {
+                continue;
+            }
+            if id != revisions[0] {
+                (bytes, meta) = read(&tip)?;
+            }
+            let Some(parent) = weft_revisions::catalogue::document_parent(&meta) else {
+                break;
+            };
+            if !folders.contains(parent) {
+                self.waiting = Some(parent.to_owned());
+                break;
+            }
+            if Listing::read(&meta).is_none() {
+                break;
+            }
+            entry.metadata = String::from_utf8(bytes).map_err(|_| invalid())?;
+            entry.indexed = Some(tip);
+            return Ok(true);
+        }
+        self.checked = Some((pin.clone(), tip));
+        Ok(false)
+    }
+}
+
+pub(super) struct Directory {
+    pub(super) offline: OfflineHistory,
+    status: status::Reports,
+    path: PathBuf,
+    home: File,
+    library: String,
+    journal: Mutex<Journal>,
+    pins: Option<weft_revisions::Pins>,
+    relay: relay::Relay,
+    opened: BTreeMap<String, Option<OpenBook>>,
+    reopening: BTreeMap<String, Book>,
+    local: folders::Enrollment,
+    moves: folders::Moves,
+    window: window::Window,
+    retry_after: Option<String>,
+    templates_due: std::time::Instant,
+    covers: cover::Scan,
+    renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
+    dirty: bool,
+    trash: [BTreeMap<String, Files>; 2],
+    incomplete: [BTreeMap<String, Files>; 2],
+    hidden: BTreeSet<String>,
+    // A peer's Trash stops new installs, never a live local writer.
+    no_install: BTreeSet<String>,
+    #[cfg(target_os = "linux")]
+    pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
+}
+
+impl Key {
+    pub(super) fn connect(&self, sync: &relay::Connection) -> io::Result<(Vault, relay::Relay)> {
+        if sync.from.is_some() || self.pins.as_ref().is_some_and(|p| !p.valid(&self.library)) {
+            return Err(invalid());
+        }
+        let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
+        Ok((vault, sync.connect(&self.library, Some(self.from.clone()))?))
+    }
+
+    // An unpaired tablet publishes every unknown notebook. Before changing
+    // services, read the imported directory into a temporary, empty journal.
+    pub(super) async fn check_import(
+        self,
+        sync: &relay::Connection,
+        live: &Path,
+        pin: &str,
+    ) -> io::Result<()> {
+        if self.from != pin {
+            return Err(invalid());
+        }
+        let temp = tempfile::tempdir()?;
+        let live = live.canonicalize()?;
+        let mut dir = self.open(sync, &temp.path().canonicalize()?, &live)?;
+        dir.relay.bootstrap(&dir.journal, pin).await?;
+        let (head, entries) = dir.entries(pin)?;
+        if head != pin {
+            return Err(invalid());
+        }
+        discover::check_import(live, &entries)
+    }
+
+    pub(super) fn open(
+        self,
+        sync: &relay::Connection,
+        parent: &Path,
+        live: &Path,
+    ) -> io::Result<Directory> {
+        let (vault, relay) = self.connect(sync)?;
+        let path = parent.join(format!("history-{}-{}", self.library, relay.writer));
+        let home = Home::Standalone(live).prepare(&path)?;
+        let dir = path.join("directory");
+        Home::Library(&home).prepare(&dir)?;
+        let status = status::Reports::new(vault.clone());
+        let journal = Journal::open(&dir, vault)?;
+        let local = match journal.enrollment(&relay.writer)? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => folders::Enrollment::default(),
+        };
+        Ok(Directory {
+            offline: OfflineHistory::default(),
+            status,
+            path,
+            home,
+            library: self.library,
+            pins: self.pins,
+            journal: Mutex::new(journal),
+            local,
+            moves: folders::Moves::default(),
+            window: window::Window::default(),
+            retry_after: None,
+            templates_due: std::time::Instant::now(),
+            covers: cover::Scan::default(),
+            dirty: false,
+            trash: Default::default(),
+            incomplete: Default::default(),
+            hidden: BTreeSet::new(),
+            no_install: BTreeSet::new(),
+            #[cfg(target_os = "linux")]
+            paired: None,
+            relay,
+            opened: BTreeMap::new(),
+            reopening: BTreeMap::new(),
+            renewing: BTreeMap::new(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl EnrollmentSet {
+    // Bind admission to this directory and its journal. A copy of the
+    // profile alone cannot create a second writer with an empty history.
+    pub(crate) fn pairing_receipt(&self, opt_in: &[u8]) -> io::Result<(PathBuf, String)> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = self.directory.as_ref().ok_or_else(invalid)?;
+        let root = dir.home.metadata()?;
+        let log = dir.path.join("directory").symlink_metadata()?;
+        let profile = crate::store::sha256_hex(opt_in);
+        let binding = format!(
+            "{profile}:{}:{}:{}:{}",
+            root.dev(),
+            root.ino(),
+            log.dev(),
+            log.ino()
+        );
+        Ok((dir.path.join("paired-v2"), binding))
+    }
+
+    // Warm the installed journal before activation. An offline reboot can
+    // then find local writers without waiting for either service.
+    pub(crate) async fn verify_directory(&mut self) -> io::Result<()> {
+        let dir = self.directory.as_deref_mut().ok_or_else(invalid)?;
+        let pin = dir.relay.from.clone().ok_or_else(invalid)?;
+        dir.relay.bootstrap(&dir.journal, &pin).await?;
+        dir.entries(&pin).map(drop)
+    }
+}
+
+impl Directory {
+    pub(super) fn spawn(
+        mut self,
+        sync: Arc<relay::Connection>,
+        state: AppState,
+        registry: Registry,
+    ) {
+        #[cfg(target_os = "linux")]
+        if self.paired.is_some() {
+            // Wait for the first successful stopped-stock inventory too.
+            self.offline.0.lock().unwrap().stock_pending = true;
+        }
+        self.status.start(&self.library, sync.clone());
+        let signal = relay::Signal::new(&self.journal.lock().unwrap());
+        registry
+            .lock()
+            .unwrap()
+            .insert(String::new(), (self.library.clone(), signal.clone()));
+        tokio::spawn(async move {
+            let pin = self.relay.from.clone().unwrap();
+            // Resume local writers before the first relay check. A book can
+            // keep recording edits even while its first upload is pending.
+            let mut poll = true;
+            let mut pull = self.journal.lock().unwrap().awaiting_key();
+            let mut last_write = std::time::Instant::now();
+            loop {
+                if pull {
+                    match self.relay.bootstrap(&self.journal, &pin).await {
+                        Ok(()) => {
+                            pull = false;
+                            self.window.connected(self.relay.window_enabled());
+                        }
+                        Err(e) => eprintln!("Encrypted library pull pending: {e}"),
+                    }
+                    signal.report(&self.journal.lock().unwrap());
+                }
+                let batch = last_write.elapsed() < Duration::from_secs(1);
+                // Start offline writers before checking for an interrupted
+                // publication. A lost reply must be settled before retrying.
+                pull |= poll && (self.local.waiting() || !self.window.known());
+                let result = self
+                    .refresh(&pin, &sync, &state, &registry, batch, pull)
+                    .await;
+                if !pull {
+                    self.offline.0.lock().unwrap().refused = result
+                        .as_ref()
+                        .err()
+                        .and_then(relay::StorageLimit::from_error);
+                }
+                if pull || result.is_err() {
+                    self.status.checking();
+                }
+                match result {
+                    Ok(true) => {
+                        last_write = std::time::Instant::now();
+                        signal.report(&self.journal.lock().unwrap());
+                        signal.received.notify_one();
+                    }
+                    Ok(false) => (),
+                    Err(e) => {
+                        // A lost answer or competing addition needs a new pull.
+                        pull = true;
+                        if !poll || self.journal.lock().unwrap().ids().len() != 0 {
+                            eprintln!("Encrypted directory pending: {e}");
+                        }
+                    }
+                }
+                if poll {
+                    tokio::spawn(relay::poll(sync.clone(), registry.clone()));
+                    poll = false;
+                    if pull {
+                        signal.wake.notify_one();
+                    }
+                }
+                let delay = if pull {
+                    5
+                } else if self.enrolling() != 0 || !self.renewing.is_empty() {
+                    1
+                } else if self.relay.window_enabled() {
+                    10
+                } else {
+                    30
+                };
+                tokio::select! {
+                    _ = signal.wake.notified() => pull = true,
+                    _ = signal.received.notified(), if !pull => {},
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                }
+            }
+        });
+    }
+
+    async fn refresh(
+        &mut self,
+        pin: &str,
+        sync: &Arc<relay::Connection>,
+        state: &AppState,
+        registry: &Registry,
+        batch: bool,
+        offline: bool,
+    ) -> io::Result<bool> {
+        let (head, mut entries) = self.entries(pin)?;
+        let view = weft_revisions::directory::visibility(&entries).map_err(io::Error::other)?;
+        // A book registered in another directory can rotate independently.
+        // Stop its old writer before exposing the new head. Enrollment will
+        // verify the rotation and resume offline saves from the same journal.
+        for entry in &entries {
+            let doc = &entry.document;
+            let Some(book) = &entry.book else { continue };
+            if self
+                .opened
+                .get(doc)
+                .and_then(Option::as_ref)
+                .is_some_and(|p| p.key != *book)
+            {
+                let prior = self.opened.remove(doc).flatten().ok_or_else(invalid)?;
+                if let Some(task) = prior.task {
+                    task.abort();
+                    let _ = task.await;
+                }
+                registry.lock().unwrap().remove(doc);
+                self.reopening.insert(doc.clone(), book.clone());
+            } else if let Some(pin) = self.reopening.get_mut(doc) {
+                if pin.key != book.key {
+                    pin.key.clone_from(&book.key);
+                }
+            }
+        }
+        self.no_install = view.trash;
+        let excluded = view.excluded;
+        #[cfg(target_os = "linux")]
+        if let Some((_, stock)) = &self.paired {
+            stock.store.selection(excluded.clone());
+        }
+        state.store.selection(excluded);
+        // The head becomes usable only after decoding the verified directory.
+        {
+            let clients = registry.lock().unwrap();
+            if let Some((_, root)) = clients.get("") {
+                let mut listed = root.directory.lock().unwrap();
+                let next = format!("{}/{head}", self.library);
+                if *listed != next {
+                    // An unlisted stock child can inherit an exclusion from its
+                    // native parent. Wait for a stopped scan under the new head.
+                    for (doc, p) in self.local.books.iter().filter(|(_, p)| p.stock) {
+                        if let Some((scope, signal)) = clients.get(doc) {
+                            if *scope == p.library {
+                                signal.hide(true);
+                            }
+                        }
+                    }
+                    *listed = next;
+                    root.received.notify_waiters();
+                }
+            }
+        }
+        if !offline && self.local.waiting() {
+            self.local.settle(&self.journal.lock().unwrap());
+            self.dirty = true;
+        }
+        let (changed, visible) = self
+            .follow(&mut entries, sync, state, registry, !offline)
+            .await?;
+        let mut additions = Vec::new();
+        tokio::task::block_in_place(|| {
+            self.scan(&entries, sync, state, registry, None, &mut additions)
+        })?;
+        #[cfg(target_os = "linux")]
+        if let Some((peer, stock)) = self.paired.clone() {
+            if let Err(e) = self
+                .project(&entries, registry, &peer, &stock, sync, &mut additions)
+                .await
+            {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    eprintln!("Encrypted paired sync pending: {e}");
+                }
+            }
+        }
+        if self.dirty {
+            self.persist_enrollment()?;
+        }
+        let changed = self.moves.apply(&mut entries) || changed;
+        if !offline {
+            // The proof must describe the directory the relay already has.
+            self.sync_window(
+                &head,
+                &entries,
+                (state, registry),
+                sync,
+                &mut additions,
+                !changed,
+            )
+            .await?;
+        }
+        if offline {
+            return Ok(false);
+        }
+        self.report_status(&entries, changed || !additions.is_empty());
+        if !changed && additions.is_empty() {
+            self.scan_covers(visible, sync, &state.store, registry);
+            return if batch || !self.renewing.is_empty() {
+                Ok(false)
+            } else {
+                self.share_templates(&head).await
+            };
+        }
+        // Give a bulk import one second to collect other completed books.
+        let ready = additions.iter().filter(|e| e.book.is_some()).count();
+        if batch && !changed && ready < self.enrolling() {
+            return Ok(false);
+        }
+        // One refused upload must not hold up folder moves or another
+        // registration. Retry individually until the backlog clears.
+        if let Some(after) = &self.retry_after {
+            retry_registration(&mut additions, changed, after);
+        }
+        let mut registration = weft_revisions::relay::Registration::default();
+        for entry in additions {
+            if let Some(book) = &entry.book {
+                if !self.local.deferred.contains_key(&book.library) {
+                    let pending = self
+                        .local
+                        .books
+                        .get_mut(&entry.document)
+                        .ok_or_else(invalid)?;
+                    let upload = pending.upload.take().ok_or_else(invalid)?;
+                    let log = pending.log.as_ref().ok_or_else(invalid)?;
+                    self.retry_after = Some(entry.document.clone());
+                    if !self
+                        .relay
+                        .stage_book(&mut registration, &head, log, &entry, upload)
+                        .await?
+                    {
+                        continue;
+                    }
+                }
+            }
+            entries.push(entry);
+        }
+        entries.sort_by(|a, b| a.document.cmp(&b.document));
+        let sealed = self
+            .relay
+            .prepare_directory(&self.journal, &head, &entries)?;
+        if self.moves.stage(&mut self.local, &Vault::id(&sealed)) {
+            self.dirty = true;
+            self.persist_enrollment()?;
+        }
+        self.relay
+            .publish_registration(&self.journal, head, sealed, registration)
+            .await?;
+        self.retry_after = None;
+        Ok(true)
+    }
+
+    fn entries(&self, pin: &str) -> io::Result<(String, Vec<Entry>)> {
+        let journal = self.journal.lock().unwrap();
+        let head = journal.history().directory_head(pin).ok_or_else(invalid)?;
+        let bytes = journal.read(&head, "directory")?.ok_or_else(invalid)?;
+        let entries = decode(&bytes, &self.library).map_err(io::Error::other)?;
+        if let Some(pins) = &self.pins {
+            pins.check(&entries, false).map_err(io::Error::other)?;
+        }
+        // A rename may change metadata. It may never substitute the keys of
+        // an enrolled writer or reuse a book's scope for another document.
+        let mut remaining = self.opened.len() + self.reopening.len();
+        for entry in &entries {
+            let prior = self
+                .opened
+                .get(&entry.document)
+                .map(|p| p.as_ref().map(|p| &p.key))
+                .or_else(|| self.reopening.get(&entry.document).map(Some));
+            let Some(prior) = prior else { continue };
+            match (prior, entry.book.as_ref()) {
+                (None, None) => (),
+                (Some(a), Some(b))
+                    if a.library == b.library
+                        && a.kind == b.kind
+                        && a.revision == b.revision
+                        && (a.key == b.key || extends_key(&b.key, &a.key)) => {}
+                _ => return Err(invalid()),
+            }
+            remaining -= 1;
+        }
+        if remaining != 0 {
+            return Err(invalid());
+        }
+        Ok((head, entries))
+    }
+
+    // The two native stores must never write each other's private archives.
+    fn archive(
+        &mut self,
+        doc: &str,
+        store: &crate::store::Store,
+        incomplete: bool,
+        files: Files,
+        verify: impl Fn(&Files) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let stock = store.stock_owns_index;
+        let kind = match (stock, incomplete) {
+            (true, true) => "stock-partial",
+            (false, true) => "editor-partial",
+            (true, false) => "trash",
+            (false, false) => "editor-trash",
+        };
+        let saved = if incomplete {
+            &self.incomplete
+        } else {
+            &self.trash
+        };
+        let changed = saved[stock as usize].get(doc) != Some(&files);
+        let editor = relay::Relay::book_writer(&self.relay.writer, &self.library, false);
+        let writer = if stock { &self.relay.writer } else { &editor };
+        let Some(history) = self.local_history(kind, writer, doc, changed)? else {
+            return Ok(false);
+        };
+        archive_files(history, &files, || verify(&files))?;
+        let saved = if incomplete {
+            &mut self.incomplete
+        } else {
+            &mut self.trash
+        };
+        saved[stock as usize].insert(doc.to_owned(), files);
+        Ok(true)
+    }
+
+    // An editor item can enter Trash without touching the files of any of
+    // its children. Keep those saves private, even across an offline restart.
+    fn keep_editor(
+        &mut self,
+        doc: &str,
+        entry: Option<&mut Entry>,
+        store: &crate::store::Store,
+        changed: &mut bool,
+    ) -> io::Result<bool> {
+        let root = &store.xochitl_dir;
+        let path = root.join(format!("{doc}.metadata"));
+        if restore::absent(&path)? {
+            return Ok(self.no_install.contains(doc)
+                || store.excluded(doc)
+                || !restore::absent(&self.path.join(format!("editor-trash-{doc}")))?);
+        }
+        let folder = entry.as_ref().is_some_and(|e| e.book.is_none());
+        let kind = if folder {
+            "CollectionType"
+        } else {
+            "DocumentType"
+        };
+        if !store.hidden(doc)? {
+            if let Some(entry) = entry.filter(|e| e.trashed_by.contains(&self.relay.writer)) {
+                let bytes = discover::read(&path)?;
+                let meta = serde_json::from_slice(&bytes)?;
+                let live = Listing::read(&meta).ok_or_else(invalid)?;
+                if meta["type"] != kind {
+                    return Err(invalid());
+                }
+                if let Some(book) = &entry.book {
+                    if discover::book_kind(root, doc)? != book.kind {
+                        return Err(invalid());
+                    }
+                } else {
+                    Self::validate_folder(root, doc)?;
+                }
+                if discover::read(&path)? != bytes || !store.can_apply_parent(doc, &live.parent) {
+                    return Err(invalid());
+                }
+                *changed |= entry.trashed_by.remove(&self.relay.writer);
+            }
+            return Ok(false);
+        }
+        let scan = || {
+            if !folder {
+                return inventory(root, doc);
+            }
+            Self::validate_folder(root, doc)?;
+            let mut files = Files::new();
+            add(&mut files, "metadata".into(), path.clone())?;
+            Ok(files)
+        };
+        self.archive(doc, store, false, scan()?, |files| {
+            if scan()? != *files || !store.hidden(doc)? {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        // Held also covers exclusions and hidden ancestors. Report only a
+        // direct move from the captured primary, never its contents.
+        if let Some(entry) =
+            entry.filter(|e| !store.excluded(doc) && !e.trashed_by.contains(&self.relay.writer))
+        {
+            let (path, stamp) = self.trash[0]
+                .get(doc)
+                .and_then(|files| files.get("metadata"))
+                .ok_or_else(invalid)?;
+            let meta: serde_json::Value = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+            let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            if meta["type"] == kind
+                && (parent == "trash"
+                    || meta["deleted"] == true && store.can_apply_parent(doc, parent))
+            {
+                *changed |= entry.trashed_by.insert(self.relay.writer.clone());
+            }
+        }
+        Ok(true)
+    }
+
+    fn keep_private(
+        &mut self,
+        entries: &mut [Entry],
+        store: &crate::store::Store,
+        registry: &Registry,
+    ) -> (Writers, bool) {
+        let mut changed = false;
+        let mut failed = Writers::new();
+        let mut docs = entries
+            .iter_mut()
+            .map(|e| (e.document.clone(), Some(e)))
+            .collect::<BTreeMap<_, _>>();
+        for (doc, pending) in &self.local.books {
+            if !pending.stock {
+                docs.entry(doc.clone()).or_default();
+            }
+        }
+        self.hidden.clear();
+        for (doc, entry) in docs {
+            let held = self
+                .keep_editor(&doc, entry, store, &mut changed)
+                .unwrap_or_else(|e| {
+                    eprintln!("Encrypted private capture pending: {e}");
+                    failed.insert(doc.clone(), std::sync::Weak::new());
+                    true
+                });
+            if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
+                signal.hide(held);
+            }
+            if held {
+                self.hidden.insert(doc);
+            }
+        }
+        self.trash[0].retain(|doc, _| self.hidden.contains(doc));
+        (failed, changed)
+    }
+
+    async fn follow(
+        &mut self,
+        entries: &mut [Entry],
+        sync: &relay::Connection,
+        state: &AppState,
+        registry: &Registry,
+        update: bool,
+    ) -> io::Result<(bool, Vec<String>)> {
+        self.moves.begin(entries)?;
+        let mut visible = BTreeSet::from([String::new()]);
+        let mut books = vec![];
+        let (mut writers, mut changed) =
+            tokio::task::block_in_place(|| self.keep_private(entries, &state.store, registry));
+        let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
+        for entry in entries {
+            let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
+            let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            if self.recalling(entry, &state.store) {
+                unseen.remove(&entry.document);
+            }
+            if meta["deleted"] == true || !visible.contains(parent) {
+                continue;
+            }
+            // A child may already have moved out of a locally hidden folder.
+            // Restores still check their actual parent before publishing.
+            if entry.book.is_none() {
+                visible.insert(entry.document.clone());
+            }
+            if self.hidden.contains(&entry.document) {
+                continue;
+            }
+            unseen.remove(&entry.document);
+            let writer = entry
+                .book
+                .as_ref()
+                .map(|_| writers.entry(entry.document.clone()).or_default());
+            if self
+                .local
+                .books
+                .get(&entry.document)
+                .and_then(|p| p.download.as_ref())
+                .is_some_and(|t| !t.is_finished())
+            {
+                continue;
+            }
+            if entry.book.is_none() || !self.opened.contains_key(&entry.document) {
+                match self.enroll(entry, sync, state, registry).await {
+                    Ok(open) => {
+                        if self
+                            .local
+                            .books
+                            .get(&entry.document)
+                            .is_some_and(|p| p.joined.is_none())
+                        {
+                            self.local.books.remove(&entry.document);
+                            self.dirty = true;
+                        }
+                        self.reopening.remove(&entry.document);
+                        self.opened.insert(entry.document.clone(), open);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                    Err(e) => eprintln!("Encrypted library pending: {e}"),
+                }
+            }
+            if let Some(Some(book)) = self.opened.get(&entry.document) {
+                book.indexed.lock().unwrap().clone_from(&entry.indexed);
+                if let Some((scope, signal)) = registry.lock().unwrap().get(&entry.document) {
+                    if scope == &book.key.library {
+                        *writer.ok_or_else(invalid)? = Arc::downgrade(signal);
+                    }
+                }
+            }
+            if update && entry.book.is_some() {
+                books.push(entry);
+            }
+        }
+        self.offline.0.lock().unwrap().writers = writers;
+        for doc in unseen {
+            if let Some(job) = self.renewing.remove(&doc) {
+                job.abort();
+            }
+        }
+        let mut live = vec![];
+        tokio::task::block_in_place(|| {
+            for entry in books {
+                if let Some(Some(book)) = self.opened.get_mut(&entry.document) {
+                    match book.refresh(entry, &visible) {
+                        Ok(false) => live.push(entry.document.clone()),
+                        Ok(true) => changed = true,
+                        Err(e) => eprintln!("Encrypted listing pending: {e}"),
+                    }
+                }
+            }
+        });
+        Ok((changed, live))
+    }
+
+    async fn renewed(&mut self, entry: &Entry) -> io::Result<bool> {
+        let doc = &entry.document;
+        if self.renewing.get(doc).is_some_and(|job| !job.is_finished()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let Some(job) = self.renewing.remove(doc) else {
+            return Ok(false);
+        };
+        if let Some(change) = job.await?? {
+            tokio::task::block_in_place(|| self.install_key(entry, change))?;
+        }
+        Ok(true)
+    }
+
+    fn bootstrap_book(
+        &mut self,
+        doc: &str,
+        journal: Journal,
+        mut remote: relay::Relay,
+        pin: &str,
+    ) -> io::Error {
+        let pin = pin.to_owned();
+        let archived = self.no_install.contains(doc);
+        self.renewing.insert(
+            doc.to_owned(),
+            tokio::spawn(async move {
+                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                let disk = Mutex::new(journal);
+                if archived {
+                    remote.pull_pinned(&disk, &pin).await?;
+                } else {
+                    remote.bootstrap(&disk, &pin).await?;
+                }
+                Ok(None)
+            }),
+        );
+        io::ErrorKind::WouldBlock.into()
+    }
+
+    async fn enroll(
+        &mut self,
+        entry: &Entry,
+        sync: &relay::Connection,
+        state: &AppState,
+        registry: &Registry,
+    ) -> io::Result<Option<OpenBook>> {
+        let doc = &entry.document;
+        self.renewed(entry).await?;
+        let mut transfer = false;
+        if let Some((id, local)) = self.local.books.iter_mut().find(|(id, pending)| {
+            id.eq_ignore_ascii_case(doc)
+                || entry.book.as_ref().is_some_and(|b| {
+                    b.library == pending.library
+                        || pending
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.library == b.library)
+                })
+        }) {
+            let book = entry.book.as_ref().ok_or_else(invalid)?;
+            if id != doc || local.kind != book.kind {
+                return Err(invalid());
+            }
+            transfer = local.library != book.library;
+            if transfer {
+                if local.key == book.key {
+                    return Err(invalid());
+                }
+                if local.target.is_none() {
+                    local.target = Some(book.clone());
+                    self.dirty = true;
+                }
+                let target = local.target.as_mut().ok_or_else(invalid)?;
+                if target.library == book.library
+                    && target.kind == book.kind
+                    && target.revision == book.revision
+                    && extends_key(&book.key, &target.key)
+                {
+                    target.key.clone_from(&book.key);
+                    self.dirty = true;
+                }
+                if target != book {
+                    return Err(invalid());
+                }
+                if self.dirty {
+                    self.persist_enrollment()?;
+                }
+            } else {
+                let rotated = local.key != book.key;
+                if rotated && !extends_key(&book.key, &local.key) || local.target.is_some() {
+                    return Err(invalid());
+                }
+                if local.stock || rotated {
+                    // Reopen once for the registered key. A lost directory
+                    // reply can coincide with another client's key change.
+                    local.stop().await;
+                } else if let Some(log) = &local.log {
+                    let mut open = OpenBook::new(book, log);
+                    open.task = local.task.take();
+                    return Ok(Some(open));
+                }
+            }
+        }
+        if let Some(book) = &entry.book {
+            let deferred = self.local.deferred.contains_key(&book.library);
+            let enrollment = Enrollment {
+                document: doc.clone(),
+                library: book.library.clone(),
+                key: book.key.clone(),
+                // A key extension must prove the original registration,
+                // even if the last survey still marked its upload deferred.
+                from: (!deferred || book.key.contains('.')).then(|| book.revision.clone()),
+            };
+            let (journal, relay) = tokio::task::block_in_place(|| {
+                enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
+            })?;
+            if deferred && !journal.history().on_branch(&book.library, &book.revision) {
+                return Err(io::Error::other("Missing original tablet journal"));
+            }
+            if journal.awaiting_key() && journal.history().on_branch(&book.library, &book.revision)
+            {
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.renew_key(doc, book.clone(), journal, relay.ok_or_else(invalid)?);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            // Fetch missing checkpoints without blocking other notebooks. Reopen
+            // and verify the durable journal before any native restore or fork.
+            if self
+                .pins
+                .as_ref()
+                .is_some_and(|pins| !journal.history().has_pin_packets(pins))
+            {
+                // A replacement may lack the packets of an archived book.
+                // Wait for the return grant instead of polling a locked scope.
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(self.bootstrap_book(
+                    doc,
+                    journal,
+                    relay.ok_or_else(invalid)?,
+                    &book.revision,
+                ));
+            }
+            let mut child = tokio::task::block_in_place(|| {
+                // A process can stop just after exchanging journals. Make
+                // the name durable before admitting the next offline save.
+                if book.key.contains('.') {
+                    self.home.sync_all()?;
+                }
+                enrollment.finish(journal, relay, Some(book.kind.clone()), None)
+            })?;
+            if transfer {
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let pending = self.local.books.get_mut(doc).ok_or_else(invalid)?;
+                let fresh = pending.joined.is_none();
+                pending
+                    .handoff(
+                        &mut child,
+                        book,
+                        &self.relay.writer,
+                        entry.indexed.as_deref(),
+                    )
+                    .await?;
+                if fresh || pending.prior_join.take().is_some() {
+                    // A failed sync can follow a successful rename. Keep both
+                    // writers stopped until the same decision is durable.
+                    self.dirty = true;
+                    self.persist_enrollment()?;
+                }
+            }
+            let mut open = OpenBook::new(book, &child.journal);
+            open.indexed.lock().unwrap().clone_from(&entry.indexed);
+            child.indexed = Some(open.indexed.clone());
+            open.task = Some(start(
+                child,
+                state,
+                registry,
+                deferred || self.window.may_defer(),
+            ));
+            return Ok(Some(open));
+        }
+
+        let installed = self.folder(entry, state, &|| true, true, None)?;
+        if installed {
+            self.opened.remove(doc);
+        }
+        if let Some(bus) = state
+            .dbus
+            .as_ref()
+            .filter(|_| !self.opened.contains_key(doc))
+        {
+            if !crate::dbus::trigger_reload(bus, doc, &[format!("{doc}.metadata")]).await {
+                return Err(io::Error::other("Editor reload pending"));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn retry_registration(additions: &mut Vec<Entry>, changed: bool, after: &str) {
+    if changed || additions.iter().any(|e| e.book.is_none()) {
+        additions.retain(|e| e.book.is_none());
+    } else if let Some((index, _)) = additions
+        .iter()
+        .enumerate()
+        // Editor and stock scans each produce their own sorted run. Take
+        // the next document across both, wrapping only after the last ID.
+        .min_by_key(|(_, e)| (e.document.as_str() <= after, &e.document))
+    {
+        additions.swap(0, index);
+        additions.truncate(1);
+    }
+}
+
+#[test]
+fn registration_retries_rotate_across_editor_and_stock() {
+    let entry = |id: &str| Entry {
+        document: id.into(),
+        metadata: String::new(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        book: Some(Book {
+            library: String::new(),
+            key: String::new(),
+            revision: String::new(),
+            kind: "notebook".into(),
+        }),
+        indexed: None,
+    };
+    // Two editor uploads were denied. A stock book sorts before both.
+    let candidates = ["b", "c", "a"].map(entry);
+    let mut after = String::from("c");
+    for expected in ["a", "b", "c", "a"] {
+        let mut next = candidates.to_vec();
+        retry_registration(&mut next, false, &after);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].document, expected);
+        after = next.remove(0).document;
+    }
+    let mut next = candidates.to_vec();
+    retry_registration(&mut next, true, &after);
+    assert!(next.is_empty());
+    let mut next = candidates.to_vec();
+    next.push(Entry {
+        book: None,
+        ..entry("d")
+    });
+    retry_registration(&mut next, false, &after);
+    assert_eq!(next.len(), 1);
+    assert!(next[0].book.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let sync = Arc::new(serde_json::from_value::<relay::Connection>(
+        serde_json::json!({
+            "relay":format!("http://{}", listener.local_addr()?), "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+        }),
+    )?);
+    let mut dir = Key {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        from: "c".repeat(64),
+        pins: None,
+    }
+    .open(
+        &sync,
+        &tmp.path().canonicalize()?,
+        &live.path().canonicalize()?,
+    )?;
+    let state = AppState {
+        store: crate::store::Store::new(live.path().canonicalize()?),
+        dbus: None,
+        events: tokio::sync::broadcast::channel(1).0,
+        firmware: String::new(),
+        model: String::new(),
+    };
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let folder = "00000000-1111-2222-3333-444444444445";
+    let scope = "01".repeat(16);
+    let path = dir.path.join(&scope);
+    Home::Library(&dir.home).prepare(&path)?;
+    let key = "02".repeat(32);
+    let mut log = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
+    let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+    log.capture(
+        &scope,
+        [
+            Ok(("document".into(), doc.as_bytes().to_vec())),
+            Ok((
+                "content".into(),
+                format!(r#"{{"fileType":"notebook","pages":["{doc}"]}}"#).into_bytes(),
+            )),
+            Ok(("metadata".into(), metadata.as_bytes().to_vec())),
+        ],
+        || Ok(()),
+    )?;
+    let revision = log.history().head(&scope).unwrap();
+    log.receive(&revision, &log.packet(&revision)?, &scope, "new")?;
+    let next = log.history().next_key(&key).unwrap();
+    let marker = log
+        .history()
+        .prepare_rotation(&next, weft_revisions::Changes::new())
+        .unwrap();
+    let rows = serde_json::json!([
+        {"id":revision, "branch":scope, "parent":"new", "packet":STANDARD.encode(log.packet(&revision)?)},
+        {"id":Vault::id(&marker), "branch":scope, "parent":revision, "packet":STANDARD.encode(&marker)}
+    ]);
+    let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, false);
+    log.fork_writer(&writer, None)?;
+    log.capture(
+        &writer,
+        [Ok((
+            "metadata".into(),
+            metadata.replace("Book", "Local").into_bytes(),
+        ))],
+        || Ok(()),
+    )?;
+    let pending = log.history().head(&writer).unwrap();
+    let prior = Book {
+        library: scope.clone(),
+        key: key.clone(),
+        revision,
+        kind: "notebook".into(),
+    };
+    let log = Arc::new(Mutex::new(log));
+    let mut open = OpenBook::new(&prior, &log);
+    open.task = Some(tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(log);
+    }));
+    dir.opened.insert(doc.into(), Some(open));
+    // The upload completed before sleep but the next survey has not
+    // cleared the reservation for this original tablet book yet.
+    dir.local.deferred.insert(scope.clone(), 10);
+
+    let entries = serde_json::to_vec(&serde_json::json!([
+        {"document": doc, "metadata": metadata, "book": Book {key: next.clone(), ..prior}},
+        {"document": folder, "metadata": r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#}
+    ]))?;
+    let root = dir.journal.get_mut().unwrap();
+    root.capture(&dir.library, [Ok(("directory".into(), entries))], || Ok(()))?;
+    let pin = root.history().head(&dir.library).unwrap();
+    root.receive(&pin, &root.packet(&pin)?, &dir.library, "new")?;
+    dir.refresh(&pin, &sync, &state, &Registry::default(), false, true)
+        .await?;
+    assert!(live.path().join(format!("{folder}.metadata")).exists());
+    assert_eq!(dir.reopening[doc].key, next);
+    // Even while waiting for proof, never accept a different registration.
+    let original = dir.reopening[doc].revision.clone();
+    dir.reopening.get_mut(doc).unwrap().revision = "f".repeat(64);
+    assert!(dir.entries(&pin).is_err());
+    dir.reopening.get_mut(doc).unwrap().revision = original;
+    let saved = Journal::open(&path, Vault::from_hex(&scope, &next).unwrap())?;
+    assert!(saved.awaiting_key());
+    assert!(saved.history().on_branch(&writer, &pending));
+    drop(saved);
+    // The old journal is still readable until the verified exchange.
+    let saved = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
+    assert_eq!(
+        saved.read(&pending, "metadata")?.unwrap(),
+        metadata.replace("Book", "Local").as_bytes()
+    );
+    drop(saved);
+
+    // Retry a failed rotation proof without losing the local suffix.
+    let first = Arc::new(AtomicBool::new(true));
+    let route = axum::routing::post(move || {
+        let fail = first.swap(false, Ordering::Relaxed);
+        let body = rows.clone();
+        async move {
+            if fail {
+                return Err(axum::http::StatusCode::BAD_GATEWAY);
+            }
+            Ok(axum::Json(body))
+        }
+    });
+    let app = axum::Router::new().route(&format!("/api/encrypted/{scope}"), route);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    dir.window.connected(false);
+    let registry = Registry::default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !dir.opened.contains_key(doc) {
+            dir.refresh(&pin, &sync, &state, &registry, false, true)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    server.abort();
+    assert!(!dir.reopening.contains_key(doc));
+    let open = dir.opened.remove(doc).unwrap().unwrap();
+    assert_eq!(open.key.key, next);
+    open.task.unwrap().abort();
+    let saved = open.journal.lock().unwrap();
+    assert!(!saved.awaiting_key());
+    let resumed = saved.history().head(&writer).unwrap();
+    assert_eq!(
+        saved.read(&resumed, "metadata")?.unwrap(),
+        metadata.replace("Book", "Local").as_bytes()
+    );
+    Ok(())
+}

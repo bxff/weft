@@ -1,13 +1,15 @@
 ---
 title: Self-hosting
-description: Run the Weft editor and relay on your server with Docker Compose, then connect your tablet.
+description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Docker Compose runs the editor and sync relay at one address. With a shared password, everyone uses the same library. Use Clerk if each person needs a separate account.
+Docker Compose serves the editor and relay at one address. Everyone with the shared server password uses the same account. Choose a separate Weft password to [open your encrypted notes](/docs#open-your-notes-on-another-device). The server receives the login password, so never reuse it for your notes.
+
+**Moving from an older installation?** If your relay stored readable notebooks, finish syncing every browser and tablet with the previous release. Follow the [offline migration guide](https://github.com/bxff/weft/tree/main/tools/migrate) before switching. Use a separate checkout, a new Compose project name and fresh storage for the encrypted relay. The relay refuses a v1 database. Keep the old backup and tablet files until you verify the import.
 
 ## Start the server
 
-You’ll need Git, Bun, Node.js 22 LTS, and Docker with Compose.
+Install Git, Bun, Node.js 22, [Rust with rustup](https://rustup.rs/) and Docker with Compose v2. The first editor build installs the WebAssembly tools.
 
 ```sh
 git clone https://github.com/bxff/weft.git
@@ -15,9 +17,9 @@ cd weft
 cp .env.example .env
 ```
 
-1. In the root `.env`, set a strong `WEFT_PASSWORD` and leave `CLERK_SECRET_KEY` empty.
-2. Leave `PUBLIC_CLOUD_URL` and `PUBLIC_CLERK_PUBLISHABLE_KEY` empty in `apps/web/.env` or your build environment. For a public domain, set `PUBLIC_TLDRAW_LICENSE_KEY` to a key issued for that domain. [tldraw license](https://tldraw.dev/community/license)
-3. Build the editor and start the relay from the repository root.
+1. In the root `.env`, set a strong `WEFT_PASSWORD` and leave `CLERK_SECRET_KEY` empty. Keep this file private.
+2. Leave `PUBLIC_CLOUD_URL` and `PUBLIC_CLERK_PUBLISHABLE_KEY` empty in `apps/web/.env` and the build environment. For a public domain, set `PUBLIC_TLDRAW_LICENSE_KEY` to a [tldraw license](https://tldraw.dev/community/license) for that domain.
+3. From the repository root, build the editor and start the relay.
 
 ```sh
 bun install --frozen-lockfile
@@ -27,14 +29,14 @@ docker compose -f docker-compose.yml \
   up --build -d cloud
 ```
 
-On the server, open [localhost:8080/login](http://localhost:8080/login) and sign in. Port 8080 listens on loopback. From another computer, use an SSH tunnel or the HTTPS setup below.
+Check [localhost:8080/api/health](http://localhost:8080/api/health) on the server. Look for `"encryptedOnly": true` and `"authMode": "password"`. Port 8080 listens on loopback.
 
 ## Pair a tablet
 
-The tablet needs a reachable HTTPS address.
+Set up the final HTTPS address **before creating a library**. Weft binds keys and tablet profiles to the relay origin.
 
-- **Included Caddy proxy.** Point a domain at the server, set `WEFT_DOMAIN` in the root `.env`, and open ports 80 and 443. Run the command below.
-- **Your own proxy.** Forward HTTP and WebSocket traffic to `127.0.0.1:8080`.
+- **Included Caddy proxy.** Point your domain at the server, set `WEFT_DOMAIN` to the hostname in the root `.env`, open ports 80 and 443 and run the command below.
+- **Your own proxy.** Terminate HTTPS and forward requests to `127.0.0.1:8080`.
 
 ```sh
 docker compose -f docker-compose.yml \
@@ -42,54 +44,74 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. Make a companion binary available for your tablet model. [Tablet build and install instructions](#build-the-tablet-companion)
-2. Open `/install` on your domain, sign in, and generate a pairing token.
-3. Follow Setup from the computer connected to your tablet.
-
-## Update or back up Weft
-
-The `cloud-data` volume holds your database and notebook files. Weft stays on the installed version until you update it.
-
-- Install a specific release with a [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation).
-- Check for compatible releases with [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
-- Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay).
-
-Self-hosted notebooks stay available regardless of when you last opened them. You can try the hosted policy on a test account. [50-day window setup](https://github.com/bxff/weft/blob/main/docs/free-sync-window.md)
-
-## Separate accounts with Clerk
-
-Clear `WEFT_PASSWORD` and set `CLERK_SECRET_KEY` in the root `.env`. Set the matching `PUBLIC_CLERK_PUBLISHABLE_KEY` in `apps/web/.env` or the build environment. Rebuild the editor and restart the relay. Leave `PUBLIC_CLOUD_URL` empty for a same-origin installation.
-
-Clerk is an external service. The deployment serves its own fonts and editor icons. Source builds use Noto fonts by default. The tldraw SDK may send a license-usage request or fetch translations for non-English locales.
+1. On your domain, open `/login` and sign in. Choose a Weft password. If you imported an existing library, go to **Settings → Recover from a file** and choose its `.weft-key` file.
+2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
+3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
+4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
 
 ## Build the tablet companion
 
-For Paper Pro, install Rust with the `aarch64-unknown-linux-musl` target, Zig, and `cargo-zigbuild`. Build from the Weft checkout.
+On the computer connected to the tablet, install Zig and `cargo-zigbuild`. For Paper Pro, run these commands in the same Weft checkout.
 
 ```sh
-cd device
-cargo zigbuild --locked --no-default-features --release --target aarch64-unknown-linux-musl
-cd ..
+rustup target add aarch64-unknown-linux-musl
+(cd device && cargo zigbuild --locked --release --target aarch64-unknown-linux-musl)
 ```
 
-Run this from the repository root to serve the binary through your relay. The packaged CLI can then download it.
+For reMarkable 1 or 2, substitute `armv7-unknown-linux-musleabihf` in both commands and add `--experimental-rm2` to `setup` below. Support for these tablets is experimental.
+
+## Install an encrypted profile
+
+If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB. For a v1 migration, use the [migration setup command](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) instead.
 
 ```sh
-export WEFT_AARCH64_RELEASE="$PWD/device/target/aarch64-unknown-linux-musl/release/rmsyncd"
-docker compose -f docker-compose.yml \
-  -f docker-compose.selfhost.yml \
-  -f docker-compose.release.yml \
-  --profile tls up --build -d cloud caddy
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall
+bun apps/cli/src/cli.ts doctor
 ```
 
-The mount is read-only. If your own proxy handles HTTPS, omit `--profile tls` and `caddy`. For reMarkable 1 or 2, build `armv7-unknown-linux-musleabihf` and add a read-only mount and `WEFT_DAEMON_RELEASE_ARMV7` in a Compose override.
+Keep the tablet online until `doctor` reports that offline history is ready. You can then resume paired sync. To update the companion, rebuild it and rerun `setup` without `--profile` to keep its keys and history.
 
-To install from your checkout instead, use the token from your own setup page.
+## Reconnect a tablet
 
-```sh
-bun apps/cli/src/cli.ts setup --host root@10.11.99.1 --cloud https://weft.example.com --token '<TOKEN>'
-```
+If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install `updated-tablet.json`](#install-an-updated-profile) on the same device. Weft keeps its history and sends any offline edits.
 
-Builds made with `--no-default-features` use manual companion updates. Update your relay before installing a companion that uses conditional image uploads. An older relay can still serve existing images. The tablet keeps new or changed images locally until it can upload them safely. [Tablet installer guide](https://github.com/bxff/weft/blob/main/device/installer/README.md)
+If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
+
+Choose **Add tablet** for a different tablet or if you erased Weft’s files and kept only the native documents. Weft checks each notebook against its saved versions. It can recover history that reached the relay. Edits that existed only in the erased files need a backup.
+
+## Update or back up Weft
+
+The `cloud-data` volume holds the relay database. Before each backup, sync your devices and choose **Settings → Advanced recovery → Save recovery key**. Store the matching key separately. After a restore, use that file to check for the saves it records. It can’t tell you whether later edits are missing. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
+
+## Separate accounts with Clerk
+
+For a new deployment with individual accounts, leave `WEFT_PASSWORD` empty. Set `CLERK_SECRET_KEY` in the root `.env`, `WEFT_ACCOUNT_AUTHORIZED_ORIGIN` to the exact HTTPS origin of the editor and `WEFT_ACCOUNT_PROVIDER_ISSUER` to the Clerk issuer. These last two settings let the relay verify the owner for key changes and admin actions.
+
+Set the matching `PUBLIC_CLERK_PUBLISHABLE_KEY` in `apps/web/.env` or the build environment. Leave `PUBLIC_CLOUD_URL` empty for same-origin hosting. Rebuild and start the server as above. Switching sign-in methods does not transfer libraries between accounts.
+
+Clerk is an external service. The deployment serves its own fonts and editor icons. The tldraw SDK may send a license-usage request or fetch translations for non-English locales.
 
 For a relay without Docker or a separately hosted frontend, see [alternative deployments](/docs/self-hosting-operations#alternative-deployments).
+
+## Change your recovery key
+
+If you’re replacing a tablet, let it finish syncing if you can. [Revoke its access](/settings/keys) before you use **Request sync** on the replacement. Files that never left the original tablet need that tablet or a backup.
+
+All notebooks must be online together for a key change. In **Settings → Storage & sync**, resume paused files. Open missing files on the tablet and keep it connected. If the library won’t fit, increase the storage limit on your relay. Until all files are ready, Weft keeps the current key.
+
+Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
+
+Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and choose **Save updated profile**.
+
+## Install an updated profile
+
+After reconnecting a tablet or changing the library key, use the newly downloaded `updated-tablet.json` on that same tablet. If your browser added a number to the filename, use the actual path below. Connect over USB and [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) if you use paired sync.
+
+Setup replaces the tablet’s sync settings. The command below uses a 500 ms stroke save delay and disables automatic reinstall after firmware updates. To keep a custom delay, add `--store-timeout` followed by your previous value in milliseconds. Omit `--no-auto-reinstall` only if you already used automatic reinstall with a source build and the tablet has no separate firmware guard.
+
+```sh
+bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall
+bun apps/cli/src/cli.ts doctor
+```
+
+Keep the tablet online until offline history is ready. The new key opens earlier versions in the current library. Keep the matching key for each older backup or export you still need.

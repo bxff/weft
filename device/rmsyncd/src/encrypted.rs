@@ -1,0 +1,1669 @@
+//! A notebook's native files are local inputs. Only the sealed journal may
+//! cross the relay boundary, including while a tablet is catching up.
+mod delivery;
+mod library;
+mod relay;
+mod restore;
+use crate::native_capture::{
+    migration::linked_image, open_separate_capture_directory, regular_file, require_private, uuid,
+    MAX_ASSET_BYTES, MAX_PAGE_BYTES,
+};
+use crate::store::{sync_directory, valid_asset_filename, FileStamp};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use weft_revisions::{catalogue::private_file, source_files, Journal, Vault, MAX_SOURCE_BYTES};
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Profile {
+    Books {
+        encrypted: Vec<Enrollment>,
+        sync: Option<relay::Connection>,
+    },
+    Directory {
+        #[serde(deserialize_with = "named")]
+        directory: library::Key,
+        #[serde(deserialize_with = "named")]
+        sync: relay::Connection,
+    },
+}
+
+// Serde also accepts structs as positional arrays.
+fn named<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<T, D::Error> {
+    struct Named<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Named<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a named configuration")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Named(std::marker::PhantomData))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Enrollment {
+    document: String,
+    library: String,
+    key: String,
+    #[serde(default, deserialize_with = "weft_revisions::relay::pin")]
+    from: Option<String>,
+}
+
+pub struct EnrollmentSet {
+    #[cfg(target_os = "linux")]
+    pub(crate) peer: Option<Arc<crate::paired::Peer>>,
+    directory: Option<Box<library::Directory>>,
+    books: Vec<Notebook>,
+    sync: Option<relay::Connection>,
+}
+
+// A running daemon can still be fetching the first notebook or
+// verifying a changed key. Only the editor's first capture proves that
+// future changes can be recorded locally without either service.
+type Writers = BTreeMap<String, std::sync::Weak<relay::Signal>>;
+
+#[derive(Default)]
+struct Progress {
+    writers: Writers,
+    scanned: bool,
+    stock_pending: bool,
+    refused: Option<relay::StorageLimit>,
+    // The editor and stopped stock copy are scanned independently.
+    // Key by document so one missing file counts once. A true value means
+    // that the source exceeded the tablet's file limit.
+    skipped: [BTreeMap<String, bool>; 2],
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct OfflineHistory(Arc<Mutex<Progress>>);
+
+impl OfflineHistory {
+    pub(crate) fn report(&self, health: &mut serde_json::Value) {
+        use std::sync::atomic::Ordering::Acquire;
+        let progress = self.0.lock().unwrap();
+        let mut refused = progress.refused;
+        let mut waiting = 0usize;
+        let mut pending = BTreeMap::new();
+        for (doc, oversized) in progress.skipped.iter().flatten() {
+            *pending.entry(doc).or_default() |= oversized;
+        }
+        for (doc, writer) in &progress.writers {
+            let Some(signal) = writer.upgrade() else {
+                pending.entry(doc).or_default();
+                continue;
+            };
+            if !signal.recording.load(Acquire) {
+                *pending.entry(doc).or_default() |= signal.oversized.load(Acquire);
+            }
+            if !signal.hidden() {
+                refused = refused.or_else(|| *signal.refused.lock().unwrap());
+            }
+            waiting += usize::from(signal.held.load(Acquire));
+        }
+        if let Some(reason) = refused {
+            health["uploadPaused"] = serde_json::json!(reason);
+        }
+        health["historyPending"] = progress.scanned.then_some(pending.len()).into();
+        let oversized = pending.values().filter(|&&large| large).count();
+        if oversized > 0 {
+            health["sourceOversized"] = oversized.into();
+        }
+        if waiting != 0 {
+            health["mergePending"] = waiting.into();
+        }
+        if progress.stock_pending {
+            health["stockScanPending"] = true.into();
+        }
+    }
+}
+
+impl EnrollmentSet {
+    pub(crate) fn offline_history(&self) -> Option<OfflineHistory> {
+        self.directory.as_ref().map(|d| d.offline.clone())
+    }
+}
+
+struct Pins {
+    selected: String,
+    first: Option<String>,
+}
+
+// The editor and the private cloud copy share the journal. Only the
+// latter needs a live account handoff and a stopped stock worker.
+#[derive(Clone, Copy)]
+struct Local<'a> {
+    state: &'a crate::server::AppState,
+    writer: Option<&'a str>,
+    stock: Option<&'a (dyn Fn() -> bool + Sync)>,
+    wake: &'a tokio::sync::Notify,
+    deliver: bool,
+}
+
+impl Local<'_> {
+    fn verify(self) -> io::Result<()> {
+        if self.state.store.stock_owns_index != self.stock.is_some()
+            || self.stock.is_some_and(|current| {
+                self.state.dbus.is_some() || self.writer.is_none() || !current()
+            })
+        {
+            return Err(io::Error::other("Tablet account changed"));
+        }
+        Ok(())
+    }
+
+    fn fork(self, journal: &mut Journal, pin: Option<&str>) -> io::Result<()> {
+        self.verify()?;
+        let Some(id) = self.writer else { return Ok(()) };
+        let before = journal.ids().len();
+        if self.stock.is_some() {
+            journal.fork_mirror(id, pin)?;
+        } else {
+            journal.fork_writer(id, pin)?;
+        }
+        if before != journal.ids().len() {
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+struct Notebook {
+    document: String,
+    library: String,
+    kind: Option<String>,
+    journal: Arc<Mutex<Journal>>,
+    relay: Option<relay::Relay>,
+    stamps: Files,
+    indexed: Option<Arc<Mutex<Option<String>>>>,
+}
+
+type Files = BTreeMap<String, (PathBuf, FileStamp)>;
+
+fn invalid() -> io::Error {
+    io::Error::other("Invalid encrypted notebook")
+}
+
+// Reject positional arrays even though Serde can decode them as structs.
+pub(crate) fn config_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(invalid());
+    }
+    serde_json::from_slice(bytes).map_err(|_| invalid())
+}
+
+// Only the explicit migration check reads a previous pairing. Never send
+// these credentials or restart the old writer alongside this one.
+fn verify_previous(path: &Path) -> io::Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy {
+        url: String,
+        token: String,
+    }
+    #[derive(Deserialize)]
+    struct Previous {
+        cloud_identity: String,
+    }
+    let (_, old) = read_config(path)?;
+    let Legacy { url, token } = config_object(&old)?;
+    let relay = url::Url::parse(&url).map_err(|_| invalid())?;
+    if !matches!(relay.scheme(), "http" | "https")
+        || !relay.username().is_empty()
+        || relay.password().is_some()
+        || relay.query().is_some()
+        || relay.fragment().is_some()
+        || !token
+            .strip_prefix("chd_")
+            .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(invalid());
+    }
+    let (_, state) = read_private_path(&path.with_file_name("cloud-state.json"), 64 << 20)?;
+    let digest = crate::store::sha256_hex(format!("{url}|{token}").as_bytes());
+    if config_object::<Previous>(&state)?.cloud_identity != digest {
+        return Err(invalid());
+    }
+
+    let config = std::path::absolute(path)?;
+    let parent = config.parent().ok_or_else(invalid)?;
+    let installed = Path::new("/home/root/weft");
+    let extra = (installed != parent && installed.try_exists()?).then_some(installed);
+    for dir in std::iter::once(parent).chain(extra) {
+        for entry in fs::read_dir(dir)? {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_prefix("history-")) else {
+                continue;
+            };
+            let hex = |s: &str| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit());
+            if hex(id) || id.split_once('-').is_some_and(|(a, b)| hex(a) && hex(b)) {
+                return Err(io::Error::other(
+                    "Encrypted history requires an encrypted profile",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_books(encrypted: &[Enrollment], sync: Option<&relay::Connection>) -> io::Result<()> {
+    let mut documents = BTreeSet::new();
+    let mut libraries = BTreeSet::new();
+    let pinned = encrypted.iter().filter(|b| b.from.is_some()).count();
+    let single = sync.is_some_and(|s| s.from.is_some());
+    if encrypted.is_empty()
+        || (single && encrypted.len() != 1)
+        || (pinned > 0 && (single || sync.is_none() || pinned != encrypted.len()))
+        || encrypted.iter().any(|b| {
+            !documents.insert(b.document.to_ascii_lowercase()) || !libraries.insert(&b.library)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub fn read_config(path: &Path) -> io::Result<(File, Vec<u8>)> {
+    read_private_path(path, 1 << 20)
+}
+
+fn read_private_path(path: &Path, limit: u64) -> io::Result<(File, Vec<u8>)> {
+    let path = std::path::absolute(path)?;
+    let parent =
+        crate::native_capture::directory(&path.parent().ok_or_else(invalid)?.canonicalize()?)?;
+    let file = regular_file(&parent, path.file_name().ok_or_else(invalid)?, limit)?;
+    let bytes = crate::store::read_stable(&file, limit, None)?;
+    Ok((file, bytes))
+}
+
+// Validate a staged profile before stopping either sync service. Upgrades
+// may replace a revoked token or extend the same library’s key history.
+fn identity(path: &std::ffi::OsStr) -> io::Result<serde_json::Value> {
+    let (file, bytes) = read_config(Path::new(path))?;
+    require_private(&file, "Private notebook configuration required")?;
+    match config_object(&bytes)? {
+        Profile::Directory { directory, sync } => {
+            directory.connect(&sync)?;
+        }
+        Profile::Books {
+            encrypted,
+            sync: Some(sync),
+        } => {
+            check_books(&encrypted, Some(&sync))?;
+            for book in encrypted {
+                book.connect(Some(&sync))?;
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    profile_identity(&bytes)
+}
+
+fn profile_identity(bytes: &[u8]) -> io::Result<serde_json::Value> {
+    let mut data: serde_json::Value = serde_json::from_slice(bytes)?;
+    if data["encrypted"]
+        .as_array()
+        .is_some_and(|books| books.iter().any(|b| !b.is_object()))
+    {
+        return Err(invalid());
+    }
+    data["sync"]
+        .as_object_mut()
+        .ok_or_else(invalid)?
+        .remove("token");
+    Ok(data)
+}
+
+// Credential renewal keeps the original writer, directory and first key.
+// The journal separately verifies every extension of that key.
+#[cfg(target_os = "linux")]
+pub(crate) fn pairing_digest(bytes: &[u8]) -> io::Result<String> {
+    let mut identity = profile_identity(bytes)?;
+    let key = identity["directory"]["key"].as_str().ok_or_else(invalid)?;
+    identity["directory"]["key"] = key.split('.').next().ok_or_else(invalid)?.into();
+    Ok(crate::store::sha256_hex(&serde_json::to_vec(&identity)?))
+}
+
+fn extends_key(new: &str, old: &str) -> bool {
+    new.strip_prefix(old)
+        .is_some_and(|suffix| suffix.starts_with('.'))
+}
+
+pub async fn preflight(args: &[std::ffi::OsString]) -> io::Result<()> {
+    match args {
+        [flag, staged] if flag == "--check-encrypted-profile" => {
+            identity(staged)?;
+        }
+        [flag, staged, config, previous, from, pin, root, live]
+            if flag == "--check-encrypted-profile"
+                && config == "--cloud-config"
+                && from == "--from-v1"
+                && root == "--xochitl-dir" =>
+        {
+            verify_previous(Path::new(previous))?;
+            let (file, bytes) = read_config(Path::new(staged))?;
+            require_private(&file, "Private notebook configuration required")?;
+            let Profile::Directory { directory, sync } = config_object(&bytes)? else {
+                return Err(invalid());
+            };
+            directory
+                .check_import(&sync, Path::new(live), pin.to_str().ok_or_else(invalid)?)
+                .await?;
+        }
+        [flag, staged, config, previous]
+            if flag == "--check-encrypted-profile" && config == "--cloud-config" =>
+        {
+            let next = identity(staged)?;
+            let mut prior = identity(previous)?;
+            if let (Some(a), Some(b)) = (
+                next["directory"]["key"].as_str(),
+                prior["directory"]["key"].as_str(),
+            ) {
+                if extends_key(a, b) {
+                    prior["directory"]["key"] = a.into();
+                }
+            }
+            if prior != next {
+                return Err(invalid());
+            }
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
+pub fn open(path: &Path, live: &Path, file: &File, profile: Profile) -> io::Result<EnrollmentSet> {
+    let meta = path.symlink_metadata()?;
+    require_private(file, "Private notebook configuration required")?;
+    let root = path.canonicalize()?;
+    let parent = root.parent().ok_or_else(invalid)?;
+    let live = live.canonicalize()?;
+    if !meta.is_file() || parent.starts_with(&live) {
+        return Err(invalid());
+    }
+    let (encrypted, sync) = match profile {
+        Profile::Directory { directory, sync } => {
+            return Ok(EnrollmentSet {
+                #[cfg(target_os = "linux")]
+                peer: None,
+                directory: Some(Box::new(directory.open(&sync, parent, &live)?)),
+                books: vec![],
+                sync: Some(sync),
+            })
+        }
+        Profile::Books { encrypted, sync } => (encrypted, sync),
+    };
+    check_books(&encrypted, sync.as_ref())?;
+    let mut books = Vec::new();
+    for (index, book) in encrypted.into_iter().enumerate() {
+        match book.open(parent, Home::Standalone(&live), sync.as_ref(), None, None) {
+            Ok(book) => books.push(book),
+            Err(e) => eprintln!(
+                "Encrypted notebook {} unavailable at startup: {e}",
+                index + 1
+            ),
+        }
+    }
+    if books.is_empty() {
+        return Err(io::Error::other("No encrypted notebook could be opened"));
+    }
+    Ok(EnrollmentSet {
+        #[cfg(target_os = "linux")]
+        peer: None,
+        directory: None,
+        books,
+        sync,
+    })
+}
+
+enum Home<'a> {
+    Standalone(&'a Path),
+    Library(&'a File),
+}
+
+impl Home<'_> {
+    fn prepare(&self, dir: &Path) -> io::Result<File> {
+        if restore::absent(dir)? {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
+            sync_directory(dir.parent().ok_or_else(invalid)?)?;
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(invalid());
+        }
+        match self {
+            Self::Standalone(live) => {
+                let opened = open_separate_capture_directory(dir, live)?;
+                require_private(&opened, "Private history directory required")?;
+                Ok(opened)
+            }
+            Self::Library(parent) => crate::native_capture::private_child(parent, dir),
+        }
+    }
+}
+
+impl Enrollment {
+    fn connect(
+        &self,
+        sync: Option<&relay::Connection>,
+    ) -> io::Result<(Vault, Option<relay::Relay>)> {
+        if !uuid(&self.document) {
+            return Err(invalid());
+        }
+        let vault = Vault::from_hex(&self.library, &self.key).map_err(io::Error::other)?;
+        let relay = sync
+            .map(|c| c.connect(&self.library, self.from.clone()))
+            .transpose()?;
+        Ok((vault, relay))
+    }
+
+    fn open(
+        self,
+        root: &Path,
+        home: Home<'_>,
+        sync: Option<&relay::Connection>,
+        kind: Option<String>,
+        stock: Option<&str>,
+    ) -> io::Result<Notebook> {
+        let (journal, relay) = self.journal(root, home, sync)?;
+        self.finish(journal, relay, kind, stock)
+    }
+
+    fn journal(
+        &self,
+        root: &Path,
+        home: Home<'_>,
+        sync: Option<&relay::Connection>,
+    ) -> io::Result<(Journal, Option<relay::Relay>)> {
+        let (vault, mut relay) = self.connect(sync)?;
+        let library = &self.library;
+        let nested = matches!(home, Home::Library(_));
+        if let Some(r) = relay.as_mut().filter(|_| nested) {
+            r.select_book();
+        }
+        let joining = relay.as_mut().filter(|r| r.from.is_some());
+        let dir = root.join(match &joining {
+            _ if nested => library.clone(),
+            Some(r) => format!("history-{library}-{}", r.writer),
+            None => format!("history-{library}"),
+        });
+        home.prepare(&dir)?;
+        Ok((Journal::open(&dir, vault)?, relay))
+    }
+
+    fn finish(
+        self,
+        mut journal: Journal,
+        mut relay: Option<relay::Relay>,
+        kind: Option<String>,
+        stock: Option<&str>,
+    ) -> io::Result<Notebook> {
+        let Self {
+            document, library, ..
+        } = self;
+        let nested = kind.is_some();
+        let joining = relay.as_mut().filter(|r| r.from.is_some());
+        if let Some(tip) = journal.history().head(&library) {
+            // A partially fetched prefix may predate the registered catalogue.
+            // A new writer checks it after bootstrap, before installing files.
+            let ready = joining
+                .as_ref()
+                .is_none_or(|r| journal.history().head(&r.writer).is_some());
+            if ready || !nested {
+                verify_member(&journal, &tip, &document, kind.as_deref())?;
+            }
+        } else if joining.is_none() && journal.ids().len() != 0 {
+            return Err(invalid());
+        }
+        let routes = || journal.ids().filter_map(|id| journal.route(id));
+        if let Some(r) = joining {
+            if let Some((_, pin)) = routes().find(|(b, _)| *b == r.writer) {
+                let registered = r.from.as_deref().ok_or_else(invalid)?;
+                if !journal.history().live_range(&library, registered, pin)
+                    || !nested && pin != registered
+                {
+                    return Err(invalid());
+                }
+                if nested {
+                    verify_member(&journal, registered, &document, kind.as_deref())?;
+                }
+                r.from = Some(pin.to_owned());
+            }
+        } else {
+            // The originating tablet forked before importing any other writers.
+            if let Some((branch, _)) = routes().find(|(b, _)| *b != library) {
+                if stock.or_else(|| relay.as_ref().map(|r| r.writer.as_str())) != Some(branch) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(id) = stock {
+                journal.fork_mirror(id, None)?;
+            } else if let Some(r) = &relay {
+                journal.fork_writer(&r.writer, None)?;
+            }
+        }
+        Ok(Notebook {
+            document,
+            library,
+            kind,
+            journal: Arc::new(Mutex::new(journal)),
+            relay,
+            stamps: Files::new(),
+            indexed: None,
+        })
+    }
+}
+
+fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::Result<()> {
+    if log.read(id, "document")?.as_deref() != Some(doc.as_bytes()) {
+        return Err(invalid());
+    }
+    if let Some(kind) = kind {
+        let bytes = log.read(id, "content")?.ok_or_else(invalid)?;
+        let content: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if weft_revisions::catalogue::document_kind(&content) != Some(kind)
+            || weft_revisions::catalogue::document_order(&content).is_none()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn add(files: &mut Files, key: String, path: PathBuf) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if matches!(key.as_str(), "pdf" | "epub") && meta.is_file() && meta.len() > MAX_SOURCE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "PDF or EPUB exceeds 128 MiB",
+        ));
+    }
+    // A standalone capture must also fit a fresh tablet's asset limit.
+    if !meta.is_file()
+        || meta.len() > MAX_ASSET_BYTES && key.rsplit('/').next().is_some_and(valid_asset_filename)
+    {
+        return Err(invalid());
+    }
+    files.insert(
+        key,
+        (path, FileStamp::from_metadata(&meta).ok_or_else(invalid)?),
+    );
+    Ok(())
+}
+
+type Inputs = Box<dyn Iterator<Item = io::Result<(String, Vec<u8>)>>>;
+
+fn changed_files<'a>(
+    files: &'a Files,
+    prior: &'a Files,
+) -> impl Iterator<Item = io::Result<(String, Vec<u8>)>> + 'a {
+    files
+        .iter()
+        .filter(|(key, (_, stamp))| prior.get(*key).is_none_or(|(_, old)| old != stamp))
+        .flat_map(|(key, (path, stamp))| {
+            capture_file(key, path, stamp).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+        })
+}
+
+fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs> {
+    if matches!(key, "pdf" | "epub") {
+        let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+        let file = regular_file(
+            &dir,
+            path.file_name().ok_or_else(invalid)?,
+            MAX_SOURCE_BYTES,
+        )?;
+        if FileStamp::from_metadata(&file.metadata()?).as_ref() != Some(stamp) {
+            return Err(invalid());
+        }
+        return Ok(Box::new(source_files(key, file)?));
+    }
+    let bytes = read_stamped(path, stamp)?;
+    if bytes.is_empty() && !matches!(key, "pagedata" | "tombstone" | "cloudarchive")
+        || matches!(key, "metadata" | "content")
+            && !serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v.is_object())
+    {
+        return Err(invalid());
+    }
+    Ok(Box::new(std::iter::once(Ok((key.into(), bytes)))))
+}
+
+// A partial download is safe to archive. A failed OS lock is not.
+fn incomplete(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock && error.raw_os_error().is_none()
+}
+
+enum Snapshot {
+    Exact,
+    Editor,
+    Stock,
+}
+
+// Keep one set of candidates across the complete capture. A tablet with
+// yesterday's ink and today's metadata may match neither revision.
+fn matching_snapshot<'a>(
+    log: &Journal,
+    pins: Vec<(&'a str, BTreeSet<&str>, bool)>,
+    inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
+    mode: Snapshot,
+) -> io::Result<(&'a str, Vec<String>)> {
+    let mut candidates = pins
+        .into_iter()
+        .map(|(pin, added, partial)| (pin, added, partial, Vec::new()))
+        .collect::<Vec<_>>();
+    for item in inputs {
+        let (key, bytes) = item?;
+        for i in (0..candidates.len()).rev() {
+            let (pin, added, partial, independent) = &mut candidates[i];
+            if !log.verify_entry(pin, &key, &bytes)? {
+                if matches!(mode, Snapshot::Stock) && log.pinned_source(pin, &key) {
+                    // Keep checking every other file. A complete match at
+                    // another pin still wins over a partial stock download.
+                    *partial = true;
+                } else if !matches!(mode, Snapshot::Exact)
+                    && (added.contains(key.as_str())
+                        || log.independent_file(pin, &key, &bytes)?
+                        || key == "metadata" && log.enrollment_metadata(pin, &bytes)?)
+                {
+                    independent.push(key.clone());
+                } else {
+                    candidates.remove(i);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+    }
+    let (pin, _, partial, independent) = candidates
+        .into_iter()
+        .min_by_key(|(_, _, partial, independent)| (*partial, !independent.is_empty()))
+        .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))?;
+    if partial {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok((pin, independent))
+}
+
+fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
+    matching_snapshot(
+        log,
+        vec![(pin, BTreeSet::new(), false)],
+        inputs,
+        Snapshot::Exact,
+    )
+    .map(drop)
+}
+
+fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
+    let dir = File::open(path.parent().ok_or_else(invalid)?)?;
+    let file = regular_file(&dir, path.file_name().ok_or_else(invalid)?, MAX_PAGE_BYTES)?;
+    crate::store::read_stable(&file, MAX_PAGE_BYTES, Some(stamp))
+}
+
+fn native_keys<'a>(
+    log: &Journal,
+    tip: &str,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> io::Result<BTreeSet<&'a str>> {
+    let mut native = BTreeSet::new();
+    for key in keys {
+        if private_file(key) {
+            log.read(tip, key)?;
+        } else {
+            native.insert(key);
+        }
+    }
+    Ok(native)
+}
+
+fn document_files(root: &Path, doc: &str) -> io::Result<Files> {
+    let mut files = backing_files(root, doc)?;
+    add(
+        &mut files,
+        "metadata".into(),
+        root.join(format!("{doc}.metadata")),
+    )?;
+    Ok(files)
+}
+
+fn backing_files(root: &Path, doc: &str) -> io::Result<Files> {
+    let files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
+    if !files.contains_key("content") {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(files)
+}
+
+fn available_files(root: &Path, doc: &str, names: &[&str]) -> io::Result<Files> {
+    let mut files = Files::new();
+    for &ext in names {
+        let path = root.join(format!("{doc}.{ext}"));
+        if !restore::absent(&path)? {
+            add(&mut files, ext.into(), path)?;
+        }
+    }
+    Ok(files)
+}
+
+fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
+    scan_pages(document_files(root, doc)?, root, doc)
+}
+
+fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
+    // A page directory without a catalogue must be accounted for in full.
+    let loose = !files.contains_key("metadata") && !files.contains_key("content");
+    let folder = root.join(doc);
+    if restore::absent(&folder)? {
+        return Ok(files);
+    }
+    if !folder.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    for entry in fs::read_dir(&folder)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        if let Some(page) = name.strip_suffix(".rm").filter(|id| uuid(id)) {
+            add(&mut files, format!("{page}/ink"), entry.path())?;
+        } else if uuid(&name) {
+            if !entry.file_type()?.is_dir() {
+                return Err(invalid());
+            }
+            for image in fs::read_dir(entry.path())? {
+                let image = image?;
+                let file = image.file_name().into_string().map_err(|_| invalid())?;
+                if valid_asset_filename(&file) {
+                    let key = format!("{name}/{file}");
+                    if image.file_type()?.is_symlink() {
+                        let (path, meta) = linked_image(root, &image.path())?;
+                        files.insert(
+                            key,
+                            (path, FileStamp::from_metadata(&meta).ok_or_else(invalid)?),
+                        );
+                    } else {
+                        add(&mut files, key, image.path())?;
+                    }
+                } else if loose {
+                    return Err(invalid());
+                }
+            }
+        } else if loose
+            && !name.strip_suffix(".rm.remote")
+                .is_some_and(|id| files.contains_key(&format!("remote/{id}/ink")))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(files)
+}
+
+// Private archives for the directory and its independently running books
+// share the same writer-scoped journal layout and checked manifest.
+fn private_log(
+    home: &File,
+    path: PathBuf,
+    (branch, vault): (String, Vault),
+    changed: bool,
+) -> io::Result<Option<(String, Journal)>> {
+    let parent = Home::Library(home).prepare(&path)?;
+    let slot = path.join(&branch);
+    let existing = !restore::absent(&slot)?;
+    Home::Library(&parent).prepare(&slot)?;
+    if existing && !changed {
+        return Ok(None);
+    }
+    Ok(Some((branch, Journal::open(&slot, vault)?)))
+}
+
+fn archive_files(
+    (branch, mut log): (String, Journal),
+    files: &Files,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
+    let changes = std::iter::once(Ok(("files".into(), manifest)));
+    log.capture(
+        &branch,
+        changes.chain(changed_files(files, &Files::new())),
+        verify,
+    )
+}
+
+impl Notebook {
+    // Local enrollment never waits for the network. While one copy is
+    // waiting for an editor reload the other can still exchange changes.
+    async fn join(&mut self, local: Local<'_>, pin: &str, deferred: bool) -> io::Result<bool> {
+        local.verify()?;
+        let writer = local.writer.ok_or_else(invalid)?;
+        let root = &local.state.store.xochitl_dir;
+        let joined = {
+            let mut log = self.journal.lock().unwrap();
+            if log.history().head(writer).is_some() {
+                local.fork(&mut log, None)?;
+                true
+            } else if log.history().is_confirmed(pin) || deferred && local.stock.is_some() {
+                // The private copy may join this tablet's own sealed first save
+                // before the optional Free window admits it to Weft.
+                false
+            } else {
+                return Err(invalid());
+            }
+        };
+        let staged = !restore::absent(&root.join(self.staged_metadata(writer)))?;
+        let marker = root
+            .join(&self.document)
+            .join(format!(".weft-enroll-{writer}"));
+        if !joined
+            && !local.deliver
+            && restore::absent(&root.join(format!("{}.metadata", self.document)))?
+            && restore::absent(&marker)?
+        {
+            return Ok(false);
+        }
+        if joined && !staged && restore::absent(&marker)? {
+            return Ok(true);
+        }
+        let slot = relay::SCANS.acquire().await.unwrap();
+        let selected = tokio::task::block_in_place(|| {
+            let mut pins = if self.kind.is_some() {
+                self.restore_pins(root, pin, writer, deferred && local.stock.is_some())?
+            } else {
+                Pins {
+                    selected: pin.to_owned(),
+                    first: None,
+                }
+            };
+            if (!joined || staged) && !self.restore_missing(local, &pins.selected, writer)? {
+                self.capture(local, Some(&mut pins))?;
+            }
+            Ok::<_, io::Error>(pins.selected)
+        })?;
+        drop(slot);
+        local.verify()?;
+        self.finish_restore(local.state, writer, &selected).await?;
+        Ok(true)
+    }
+
+    fn capture(&mut self, local: Local<'_>, join: Option<&mut Pins>) -> io::Result<bool> {
+        local.verify()?;
+        let store = &local.state.store;
+        let writer = local.writer;
+        let root = &store.xochitl_dir;
+        let enrolling = join.is_some();
+        let mut files = match inventory(root, &self.document) {
+            Err(e) if local.stock.is_some() && e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
+            result => result?,
+        };
+        if files == self.stamps {
+            return Ok(false);
+        }
+        let mut journal = self.journal.lock().unwrap();
+        let start = journal.ids().len();
+        if !enrolling {
+            local.fork(&mut journal, None)?;
+        }
+        let mut private = Files::new();
+        if self.kind.is_some() {
+            let (path, stamp) = files.get("content").ok_or_else(invalid)?;
+            let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+            weft_revisions::catalogue::complete(&content, self.kind.as_deref(), |key| {
+                files.contains_key(key)
+            })
+            .map_err(|e| {
+                if local.stock.is_some() {
+                    io::Error::from(io::ErrorKind::WouldBlock)
+                } else {
+                    io::Error::other(e)
+                }
+            })?;
+            if local.stock.is_none() && writer.is_some() {
+                let retired = journal.retired_originals(&self.library, &content)?;
+                private = files
+                    .extract_if(.., |k, _| {
+                        k.split_once('/').is_some_and(|(p, _)| retired.contains(p))
+                    })
+                    .collect();
+            }
+        }
+        let verify = || {
+            let current = inventory(root, &self.document)?;
+            if current.len() != files.len() + private.len()
+                || files
+                    .iter()
+                    .chain(&private)
+                    .any(|(k, stamp)| current.get(k) != Some(stamp))
+                || self.kind.is_some() && store.hidden(&self.document)?
+            {
+                return Err(io::Error::other("Notebook changed during capture"));
+            }
+            local.verify()
+        };
+        if !private.is_empty() {
+            let home = journal.local_parent()?;
+            let root = crate::native_capture::directory(home)?;
+            require_private(&root, "Private library required")?;
+            let path = home.join(format!("retired-{}", self.document));
+            let key = journal.local_copy(writer.ok_or_else(invalid)?, &self.document)?;
+            let changed = private.iter().any(|(k, v)| self.stamps.get(k) != Some(v));
+            if let Some(history) = private_log(&root, path, key, changed)? {
+                archive_files(history, &private, || {
+                    journal.check_root()?;
+                    verify()
+                })?;
+            }
+        }
+        let inputs = changed_files(&files, &self.stamps).map(|input| {
+            let (key, bytes) = input?;
+            if self.kind.is_some() {
+                if key.contains('/') {
+                    delivery::checked_item(&key, &bytes)?;
+                } else if key == "metadata" {
+                    let meta = serde_json::from_slice(&bytes)?;
+                    let parent =
+                        weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
+                    if !store.can_apply_parent(&self.document, parent) {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Ok((key, bytes))
+        });
+        let pin = if let Some(candidates) = join {
+            let keys = files
+                .keys()
+                .map(String::as_str)
+                .chain(["document"])
+                .collect();
+            // A reinstalled tablet can hold any complete published revision.
+            // Never turn an exact older save into an independent new edit.
+            let intermediate = if let Some(first) = &candidates.first {
+                let document = ("document".to_owned(), self.document.as_bytes().to_vec());
+                let prior = Files::new();
+                let local = std::iter::once(Ok(document)).chain(changed_files(&files, &prior));
+                journal
+                    .enrollment_point(first, &candidates.selected, local)?
+                    .filter(|id| *id != first && *id != candidates.selected)
+            } else {
+                None
+            };
+            let mut pins = Vec::new();
+            for pin in std::iter::once(candidates.selected.as_str())
+                .chain(intermediate)
+                .chain(candidates.first.as_deref())
+            {
+                if !journal.history().live_contains(&self.library, pin)
+                    || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
+                {
+                    continue;
+                }
+                let expected = native_keys(&journal, pin, journal.keys(pin))?;
+                // A sparse PDF is complete without ink, but the registered
+                // copy can have an annotation still in transit. Check every
+                // present byte before allowing stock to fetch missing files.
+                let mut partial = !expected.is_subset(&keys);
+                if partial && local.stock.is_none() {
+                    continue;
+                }
+                // Stock may already have annotated a different sheet. Check
+                // additions even while the missing files prevent enrollment.
+                let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
+                let stock_base = (local.stock.is_some() && self.kind.is_some())
+                    .then(|| candidates.first.as_deref().unwrap_or(&candidates.selected));
+                if !added.is_empty() || stock_base.is_some() {
+                    if self.kind.is_none() {
+                        continue;
+                    }
+                    match journal.enrollment_additions(pin, stock_base, &added, |key| {
+                        let (path, stamp) = files.get(key).ok_or(io::ErrorKind::NotFound)?;
+                        read_stamped(path, stamp)
+                    }) {
+                        Ok(true) => (),
+                        Ok(false) => continue,
+                        Err(e) if incomplete(&e) => {
+                            if local.stock.is_none() {
+                                continue;
+                            }
+                            partial = true;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    // The new pages and their checked catalogue travel together.
+                    added.insert("content");
+                }
+                pins.push((pin, added, partial));
+            }
+            let mode = if self.kind.is_none() {
+                Snapshot::Exact
+            } else if local.stock.is_some() {
+                Snapshot::Stock
+            } else {
+                Snapshot::Editor
+            };
+            let (selected, independent) = matching_snapshot(&journal, pins, inputs, mode)?;
+            candidates.selected = selected.to_owned();
+            let selected = candidates.selected.as_str();
+            verify()?;
+            if !independent.is_empty() {
+                let writer = writer.ok_or_else(invalid)?;
+                if local.stock.is_some() {
+                    journal.fork_mirror(writer, Some(selected))?;
+                } else {
+                    journal.fork_import(writer, selected)?;
+                }
+                // Keep the entire first save before releasing the book.
+                // Reopen only the differing files, one at a time.
+                let inputs = independent.into_iter().map(|key| {
+                    let (path, stamp) = &files[&key];
+                    Ok((key, read_stamped(path, stamp)?))
+                });
+                journal.capture(writer, inputs, verify)?;
+                files.append(&mut private);
+                self.stamps = files;
+                local.wake.notify_one();
+                return Ok(true);
+            }
+            Some(selected)
+        } else {
+            let branch = writer
+                .filter(|w| journal.history().head(w).is_some())
+                .unwrap_or(&self.library);
+            let first = journal
+                .history()
+                .head(branch)
+                .is_none()
+                .then(|| Ok(("document".into(), self.document.as_bytes().to_vec())));
+            journal.capture(branch, first.into_iter().chain(inputs), verify)?;
+            None
+        };
+        if enrolling || start == 0 {
+            local.fork(&mut journal, pin)?;
+        }
+        let captured = journal.ids().len() != start;
+        files.append(&mut private);
+        self.stamps = files;
+        Ok(captured)
+    }
+}
+
+// Document UUID -> opaque scope and the two local wakeups. The root
+// directory has no document UUID. Only scopes and tips leave the tablet.
+type Registry = Arc<Mutex<BTreeMap<String, (String, Arc<relay::Signal>)>>>;
+
+fn start(
+    mut book: Notebook,
+    state: &crate::server::AppState,
+    registry: &Registry,
+    paused: bool,
+) -> tokio::task::JoinHandle<()> {
+    let signal = relay::Signal::new(&book.journal.lock().unwrap());
+    signal.pause(paused);
+    registry.lock().unwrap().insert(
+        book.document.clone(),
+        (book.library.clone(), signal.clone()),
+    );
+    let root = registry.lock().unwrap().get("").map(|(_, s)| s.clone());
+    if book.kind.is_some() {
+        let directory = root.clone();
+        let state = state.store.clone();
+        let doc = book.document.clone();
+        let active = signal.clone();
+        book.relay.as_mut().unwrap().guard_writes(move || {
+            let signal = directory.as_ref().ok_or_else(invalid)?;
+            let directory = signal.directory.lock().unwrap().clone();
+            if active.hidden()
+                || state.excluded(&doc)
+                || !state.stock_owns_index && state.hidden(&doc)?
+            {
+                active.hide(true);
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            Ok(directory)
+        });
+    }
+    if state.store.stock_owns_index {
+        // Only the stopped stock generation can access its physical files.
+        return tokio::spawn(relay::run(book.relay.unwrap(), book.journal, signal, root));
+    }
+    let state = state.clone();
+    let writer = book.relay.as_ref().map(|r| r.writer.clone());
+    tokio::spawn(async move {
+        let connection = book.relay.take();
+        let mut pin = connection.as_ref().and_then(|r| r.from.clone());
+        let copy = Local {
+            state: &state,
+            writer: writer.as_deref(),
+            stock: None,
+            wake: &signal.wake,
+            deliver: true,
+        };
+        // A registration handoff must stop both halves of this writer.
+        let log = book.journal.clone();
+        let exchange = async {
+            if let Some(relay) = connection {
+                relay::run(relay, log, signal.clone(), root).await;
+            }
+        };
+        let local = async {
+            loop {
+                let step = async {
+                    if signal.hidden() {
+                        return Ok(());
+                    }
+                    if let Some(id) = &pin {
+                        if !signal.ready() {
+                            return Ok(());
+                        }
+                        book.join(copy, id, false).await?;
+                        pin = None;
+                    }
+                    book.update(copy).await.map(drop)
+                };
+                let result = step.await;
+                signal.oversized.store(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge),
+                    std::sync::atomic::Ordering::Release,
+                );
+                signal.recording.store(
+                    pin.is_none() && result.is_ok() && !signal.hidden(),
+                    std::sync::atomic::Ordering::Release,
+                );
+                if let Err(e) = result {
+                    let operation = if pin.is_some() {
+                        "enrollment"
+                    } else {
+                        "notebook"
+                    };
+                    eprintln!("Encrypted {operation} pending: {e}");
+                    let _ = tokio::time::timeout(Duration::from_secs(5), signal.received.notified()).await;
+                } else {
+                    signal.received.notified().await;
+                }
+            }
+        };
+        tokio::join!(biased; exchange, local);
+    })
+}
+
+pub fn spawn(enrolled: EnrollmentSet, state: &crate::server::AppState, watching: bool) {
+    let mut events = state.events.subscribe();
+    let registry = Registry::default();
+    let state = state.clone();
+    #[cfg(target_os = "linux")]
+    let state = crate::server::AppState {
+        store: state.store.with_editor_page_locks(),
+        ..state
+    };
+    for book in enrolled.books {
+        start(book, &state, &registry, false);
+    }
+    if let Some(connection) = enrolled.sync {
+        let connection = Arc::new(connection);
+        if let Some(directory) = enrolled.directory {
+            #[cfg(target_os = "linux")]
+            let mut directory = directory;
+            #[cfg(target_os = "linux")]
+            if let Some(peer) = enrolled.peer {
+                let stock = peer.attach(&state);
+                directory.paired = Some((peer, stock));
+            }
+            directory.spawn(connection, state, registry.clone());
+        } else {
+            tokio::spawn(relay::poll(connection, registry.clone()));
+        }
+    }
+    tokio::spawn(async move {
+        use crate::watch::Change;
+        use tokio::sync::broadcast::error::RecvError;
+        // A missed event cannot strand a save, even with a busy editor.
+        let mut scan = tokio::time::interval(Duration::from_secs(if watching { 60 } else { 5 }));
+        scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        scan.tick().await;
+        loop {
+            let next = tokio::select! {
+                event = events.recv() => event,
+                _ = scan.tick() => Ok(Change::Rescan),
+            };
+            let clients = registry.lock().unwrap();
+            match next {
+                Ok(Change::Rescan) | Err(RecvError::Lagged(_)) => {
+                    for (_, signal) in clients.values() {
+                        signal.received.notify_one();
+                    }
+                }
+                Err(RecvError::Closed) => return,
+                Ok(change) => {
+                    if let Change::Book(doc) = change {
+                        if let Some((_, signal)) = clients.get(&doc) {
+                            if !signal.hidden() {
+                                signal.received.notify_one();
+                                continue;
+                            }
+                        }
+                    }
+                    // The directory also records unlisted and private saves.
+                    if let Some((_, root)) = clients.get("") {
+                        root.received.notify_one();
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{server::AppState, store::Store};
+
+    fn test_state(store: Store) -> AppState {
+        AppState {
+            store,
+            dbus: None,
+            events: tokio::sync::broadcast::channel(1).0,
+            firmware: String::new(),
+            model: String::new(),
+        }
+    }
+
+    #[test]
+    fn retired_originals_stay_private_until_a_page_has_history() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let live = "10000000-1111-2222-3333-444444444444";
+        let gone = "20000000-1111-2222-3333-444444444444";
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let mut log = Journal::open(temp.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let content = serde_json::json!({
+            "fileType":"notebook","formatVersion":2,
+            "cPages":{"pages":[{"id":live,"idx":{"value":"ba"}},{"id":gone,"deleted":{"value":1}}]}
+        });
+        log.capture(
+            &main,
+            [Ok(("content".into(), serde_json::to_vec(&content)?))],
+            || Ok(()),
+        )?;
+        assert_eq!(
+            log.retired_originals(&main, &content)?,
+            BTreeSet::from([gone.into()])
+        );
+        let mut mismatch = content.clone();
+        mismatch["cPages"]["pages"][1]["id"] = doc.into();
+        assert!(log.retired_originals(&main, &mismatch)?.is_empty());
+
+        let ink = format!("{gone}/ink");
+        log.fork_writer(&writer, None)?;
+        log.capture(&writer, [Ok((ink, b"edit".to_vec()))], || Ok(()))?;
+        assert!(log.retired_originals(&main, &content)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_inventory_observes_the_restore_asset_limit() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let page = "00000000-1111-2222-3333-444444444444";
+        let dir = root.path().join("doc").join(page);
+        fs::create_dir_all(&dir)?;
+        let photo = File::create(dir.join(format!("{page}.png")))?;
+        photo.set_len(MAX_ASSET_BYTES)?;
+        let scan = || scan_pages(Files::new(), root.path(), "doc");
+        assert_eq!(scan()?.len(), 1);
+        photo.set_len(MAX_ASSET_BYTES + 1)?;
+        assert!(scan().is_err());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn standalone_records_despite_a_broken_neighbor() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let profile = tempfile::NamedTempFile::new_in(home.path())?;
+        let book = |id| Enrollment {
+            document: format!("00000000-1111-2222-3333-44444444444{id}"),
+            library: format!("{id:032x}"),
+            key: "ab".repeat(32),
+            from: None,
+        };
+        let enroll = |encrypted| {
+            open(
+                profile.path(),
+                root.path(),
+                profile.as_file(),
+                Profile::Books {
+                    encrypted,
+                    sync: None,
+                },
+            )
+        };
+        let bad = home.path().join(format!("history-{}", book(1).library));
+        fs::write(&bad, b"unavailable")?;
+        assert!(enroll(vec![book(1)]).is_err());
+        let enrolled = enroll(vec![book(1), book(2)])?;
+        assert_eq!(enrolled.books.len(), 1);
+        let log = enrolled.books[0].journal.clone();
+        let doc = &book(2).document;
+        fs::write(root.path().join(format!("{doc}.metadata")), b"{}")?;
+        fs::write(root.path().join(format!("{doc}.content")), b"{}")?;
+        spawn(
+            enrolled,
+            &test_state(Store::new(root.path().canonicalize()?)),
+            false,
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while log.lock().unwrap().ids().len() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let log = log.lock().unwrap();
+        let tip = log.history().head(&book(2).library).unwrap();
+        assert_eq!(log.read(&tip, "document")?.unwrap(), doc.as_bytes());
+        assert_eq!(fs::read(&bad)?, b"unavailable");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_copy_resumes_its_receipt_before_capturing_stock() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let history = tempfile::tempdir()?;
+        let state = test_state(Store::new(root.path().into()).with_stock_index());
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "11111111-0000-1111-0000-111111111111";
+        let key = format!("{page}/ink");
+        let original = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        let edit = include_bytes!("../../../fixtures/ferrari-text-sizes-numbered.rm");
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let open = || Journal::open(history.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        let confirm = |log: &mut Journal, parent: &str| -> io::Result<_> {
+            let id = log.history().head(&main).unwrap();
+            log.receive(&id, &log.packet(&id)?, &main, parent)?;
+            Ok(id)
+        };
+        log.capture(
+            &main,
+            [
+                ("document", doc.as_bytes().to_vec()),
+                (
+                    "metadata",
+                    br#"{"type":"DocumentType","parent":"","visibleName":"test"}"#.to_vec(),
+                ),
+                (
+                    "content",
+                    format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#).into_bytes(),
+                ),
+                (&key, original.to_vec()),
+                (&format!("page-{page}/name"), b"Session".to_vec()),
+            ]
+            .map(|(k, v)| Ok((k.to_owned(), v))),
+            || Ok(()),
+        )?;
+        let pin = confirm(&mut log, "new")?;
+        log.capture(&main, [Ok(("api/text".into(), vec![0]))], || Ok(()))?;
+        let mut book = Notebook {
+            document: doc.into(),
+            library: main.clone(),
+            kind: Some("notebook".into()),
+            journal: Arc::new(Mutex::new(log)),
+            relay: None,
+            stamps: Files::new(),
+            indexed: None,
+        };
+        let capture = Local {
+            state: &state,
+            writer: Some(&writer),
+            stock: Some(&|| true),
+            wake: &tokio::sync::Notify::new(),
+            deliver: false,
+        };
+        let install = Local {
+            deliver: true,
+            ..capture
+        };
+        let page = state.store.page_path(doc, page);
+        let tree = root.path().join(".tree");
+        fs::write(&tree, b"stock")?;
+        assert!(book.join(install, &pin, false).await.is_err());
+        let current = confirm(&mut book.journal.lock().unwrap(), &pin)?;
+        assert!(!book.join(capture, &pin, false).await?);
+        assert!(!page.exists());
+        assert!(book.join(install, &pin, false).await?);
+
+        // An existing copy can change again before its first poll.
+        let other = "03".repeat(16);
+        let imported = Local {
+            writer: Some(&other),
+            ..capture
+        };
+        fs::write(&page, edit)?;
+        book.stamps.clear();
+        assert!(book.join(imported, &pin, false).await?);
+        drop(book.journal);
+        fs::write(&page, original)?;
+        let mut log = open()?;
+        log.receive(&pin, &log.packet(&pin)?, &main, "new")?;
+        confirm(&mut log, &pin)?;
+        let first = log.history().head(&other).unwrap();
+        assert_eq!(log.read(&first, &key)?.unwrap(), edit);
+        book.journal = Arc::new(Mutex::new(log));
+        book.stamps.clear();
+        book.update(imported).await?;
+        {
+            let log = book.journal.lock().unwrap();
+            assert_eq!(
+                log.read(&log.history().head(&other).unwrap(), &key)?
+                    .unwrap(),
+                original
+            );
+        }
+        book.stamps.clear();
+        {
+            let mut log = book.journal.lock().unwrap();
+            log.capture(
+                &main,
+                [
+                    Ok((key.clone(), edit.to_vec())),
+                    Ok(("pagedata".into(), b"Blank\n".to_vec())),
+                ],
+                || Ok(()),
+            )?;
+        }
+        assert!(book.update(install).await.is_err());
+        assert_eq!(fs::read(&page)?, original);
+        confirm(&mut book.journal.lock().unwrap(), &current)?;
+        book.update(capture).await?;
+        assert_eq!(fs::read(&page)?, original);
+        let pending = {
+            let mut log = book.journal.lock().unwrap();
+            let next = log.delivery(&writer, false)?.unwrap();
+            log.stage_delivery(&next)?;
+            next
+        };
+        fs::write(&page, edit)?;
+        drop(book.journal);
+        book.journal = Arc::new(Mutex::new(open()?));
+        book.stamps.clear();
+        let revoked = Local {
+            stock: Some(&|| false),
+            ..install
+        };
+        assert!(book.update(revoked).await.is_err());
+        book.update(capture).await?;
+        {
+            let log = book.journal.lock().unwrap();
+            let id = log.history().head(&writer).unwrap();
+            assert!(log.history().observed(&id));
+            assert_eq!(
+                log.history().source(&id).as_deref(),
+                Some(pending.source.as_str())
+            );
+            assert!(log.delivery(&writer, true)?.is_none());
+            assert_eq!(
+                fs::read(root.path().join(format!("{doc}.pagedata")))?,
+                b"Blank\n"
+            );
+        }
+        fs::write(&page, original)?;
+        assert!(book.update(revoked).await.is_err());
+        book.update(capture).await?;
+        let log = book.journal.lock().unwrap();
+        let id = log.history().head(&writer).unwrap();
+        assert!(log.history().needs_merge(&id).unwrap());
+        assert_eq!(log.read(&id, &key)?.unwrap(), original);
+        assert_eq!(fs::read(&tree)?, b"stock");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_delivery_preserves_independent_edits() -> io::Result<()> {
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "00000000-1111-2222-3333-444444444445";
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let metadata = |title: &str| {
+            format!(r#"{{"type":"DocumentType","parent":"","visibleName":"{title}"}}"#).into_bytes()
+        };
+        let content = |cover: i32| {
+            format!(r#"{{"fileType":"pdf","pages":["{page}"],"coverPageNumber":{cover}}}"#).into_bytes()
+        };
+        let ink = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        let annotation = format!("{page}/ink");
+        let second = "00000000-1111-2222-3333-444444444446";
+        let spec = serde_json::json!({"name":"A","parent":"","createdTime":1,"pdfPages":2,
+            "pages":[{"id":page,"fileIndex":0},{"id":second,"fileIndex":1}]});
+        let native = weft_revisions::catalogue::new_catalogue(&serde_json::to_vec(&spec)?).unwrap();
+        let (_, mut view): (serde_json::Value, serde_json::Value) =
+            serde_json::from_slice(&native)?;
+        let first = serde_json::to_vec(&view)?;
+        view["cPages"]["lastOpened"] = serde_json::json!({"timestamp":"1:9","value":second});
+        let turned = serde_json::to_vec(&view)?;
+        for (key, successor) in [
+            ("metadata", false),
+            ("content", false),
+            ("metadata", true),
+            (&annotation, false),
+        ] {
+            let (prior, after) = if key == annotation {
+                (first.clone(), turned.clone())
+            } else {
+                (content(-1), content(0))
+            };
+            let root = tempfile::tempdir()?;
+            let home = tempfile::tempdir()?;
+            let state = test_state(Store::new(root.path().canonicalize()?));
+            let open = || Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+            let mut log = open()?;
+            let path = |k: &str| root.path().join(format!("{doc}.{k}"));
+            fs::write(path("metadata"), metadata("A"))?;
+            fs::write(path("content"), prior)?;
+            fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+            let files = inventory(root.path(), doc)?;
+            log.capture(
+                &main,
+                std::iter::once(Ok(("document".into(), doc.as_bytes().to_vec())))
+                    .chain(changed_files(&files, &Files::new())),
+                || Ok(()),
+            )?;
+            let base = log.history().head(&main).unwrap();
+            log.receive(&base, &log.packet(&base)?, &main, "new")?;
+            log.fork_writer(&writer, Some(&base))?;
+            let before = log.history().head(&writer).unwrap();
+            let file = if key == annotation {
+                ink.to_vec()
+            } else if key == "metadata" {
+                metadata("B")
+            } else {
+                content(0)
+            };
+            log.capture(&main, [Ok((key.into(), file))], || Ok(()))?;
+            let next = log.history().head(&main).unwrap();
+            log.receive(&next, &log.packet(&next)?, &main, &base)?;
+            let receipt = log.delivery(&writer, false)?.unwrap();
+            log.stage_delivery(&receipt)?;
+            drop(log);
+
+            // Both files advanced before the companion could acknowledge one.
+            let latest = metadata(if key == annotation {
+                "A"
+            } else if successor {
+                "C"
+            } else {
+                "B"
+            });
+            fs::write(path("metadata"), &latest)?;
+            fs::write(path("content"), &after)?;
+            let local = Local {
+                state: &state,
+                writer: Some(&writer),
+                stock: None,
+                wake: &tokio::sync::Notify::new(),
+                deliver: true,
+            };
+            let mut book = Notebook {
+                document: doc.into(),
+                library: main.clone(),
+                kind: Some("pdf".into()),
+                journal: Arc::new(Mutex::new(open()?)),
+                relay: None,
+                stamps: Files::new(),
+                indexed: None,
+            };
+            if key == annotation {
+                // A page turn cannot authorize installing missing ink, or
+                // acknowledging it on a different background.
+                let path_ink = state.store.page_path(doc, page);
+                assert!(book.update(local).await.is_err());
+                assert!(!path_ink.exists());
+                fs::create_dir_all(path_ink.parent().unwrap())?;
+                fs::write(&path_ink, ink)?;
+                fs::write(path("pdf"), b"%PDF-1.7\nother\n%%EOF")?;
+                assert!(book.update(local).await.is_err());
+                assert!(book
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .delivery(&writer, true)?
+                    .is_some());
+                fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+            }
+            let result = book.update(local).await;
+            assert_eq!(fs::read(path("metadata"))?, latest);
+            assert_eq!(fs::read(path("content"))?, after);
+            drop(book);
+            let log = open()?;
+            let tip = log.history().head(&writer).unwrap();
+            if successor {
+                assert!(result.is_err() && tip == before);
+                assert!(log.delivery(&writer, true)?.is_some());
+            } else {
+                result?;
+                assert!(log.delivery(&writer, true)?.is_none());
+                assert!(log.matches_entry(&tip, "content", &after));
+                if key == annotation {
+                    assert!(log.matches_entry(&tip, key, ink));
+                }
+                assert!(log.matches_entry(&tip, "metadata", &latest));
+                assert!(log.history().needs_merge(&tip).unwrap());
+                assert!(log.prepare_merge(&tip)?.is_some());
+            }
+        }
+        Ok(())
+    }
+}

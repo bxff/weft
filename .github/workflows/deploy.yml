@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/deploy.yml'
+      - 'scripts/deploy-preflight.sh'
       - 'scripts/deploy-vps-ci.sh'
       - 'scripts/deploy-vps.sh'
       - 'scripts/test-deploy.sh'
@@ -68,7 +69,10 @@ jobs:
           }
 
   vps:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && vars.WEFT_ENCRYPTED_HOSTING == 'true'))
     needs: preflight
     runs-on: ubuntu-24.04
     timeout-minutes: 20

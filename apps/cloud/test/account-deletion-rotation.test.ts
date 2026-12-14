@@ -1,3 +1,4 @@
+import { feed, seedRevision } from "./revision-fixture";
 import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -103,7 +104,7 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
     try {
       source["db"].run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
       for (const user of [owner, peer]) {
-        source.putDocuments(user, JSON.stringify({ documents: [{ id: "document", name: "Synthetic" }] }));
+        seedRevision(source, user, 1);
       }
       const archive = source.backup(join(root, "archives"));
       const generation = recordDeletion(ledger, deployment, owner, old.providerTag);
@@ -114,7 +115,7 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
       relay = startCloud({ port: 0, db: restored, testClerkJwtKey: key, testAccountDeletionRetryMs: 25 });
       relayAddress = "http://127.0.0.1:" + relay.port;
 
-      const ordinaryRead = (user: string) => fetch(relayAddress + "/api/documents", {
+      const readFeed = (user: string) => fetch(relayAddress + feed, {
         headers: { authorization: bearer(user) },
       });
       const requestDeletion = (factorAge = 0, user = owner) => fetch(relayAddress + "/api/account", {
@@ -122,8 +123,8 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
         body: JSON.stringify({ confirm: "DELETE" }),
       });
       const healthy = async () => (await (await fetch(relayAddress + "/api/health")).json()).accountDeletion;
-      expect((await ordinaryRead(owner)).status).toBe(410);
-      expect((await ordinaryRead(peer)).status).toBe(200);
+      expect((await readFeed(owner)).status).toBe(410);
+      expect((await readFeed(peer)).status).toBe(200);
 
       if (outcome === "same-instance") {
         await until(() => !!relay?.store.manualDeletion(owner, rotated.providerTag)?.completed);
@@ -134,7 +135,7 @@ for (const outcome of ["same-instance", "wrong-instance", "wrong-issuer", "offli
         expect(await healthy()).toBe(false);
         expect((await requestDeletion()).status).toBe(503);
         expect((await requestDeletion(0, peer)).status).toBe(503);
-        expect((await ordinaryRead(peer)).status).toBe(200);
+        expect((await readFeed(peer)).status).toBe(200);
         expect(providerDeletes).toBe(0);
         expect(relay.store.manualDeletion(owner, old.providerTag)?.completed).toBe(false);
         if (incompatible) expect(proofCalls).toBe(0);

@@ -6,9 +6,9 @@
  * merges these like any other author's edits.
  */
 
-import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, lww } from './crdt-id.js'
+import { type CrdtId, type LwwValue, RESERVED_CLOCK_FLOOR, crdtId, crdtIdEquals, crdtIdKey, isEndMarker, lww } from './crdt-id.js'
 import { DataStream } from './bytes.js'
-import { CrdtSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
+import { CrdtSequence, precedesInSequence, toposortItems, type CrdtSequenceItem } from './crdt-sequence.js'
 import type { Text } from './scene-items.js'
 import { expandItem, expandRootTextSequence, paragraphStyleWriteExtra, rootTextFormatState } from './text-doc.js'
 import type { RmDocument } from './document.js'
@@ -69,9 +69,9 @@ export function createRootText(
 }
 
 /** Expanded (per-char) ids in document order, tombstones included. */
-function expandedIds(block: RootTextBlock): CrdtId[] {
+function expandedIds(block: RootTextBlock, precedes = precedesInSequence): CrdtId[] {
     if (block.storedTextOrder) return block.textItems.flatMap(item => charsIn(item).map(c => c.itemId))
-    return expandRootTextSequence(block.textItems, charsIn).orderedIds()
+    return toposortItems(expandRootTextSequence(block.textItems, charsIn).allItems(), precedes)
 }
 
 /**
@@ -113,23 +113,26 @@ function insertTextItem(
 ): CrdtId {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text (createRootText first)')
-    const author = doc.resolveAuthor(authorUuid)
-    const itemId = crdtId(author, doc.maxClock(author) + 1)
-    let leftId = ZERO
-    let rightId = ZERO
-    const ids = expandedIds(block)
-    if (afterId) {
-        const i = ids.findIndex((id) => crdtIdEquals(id, afterId))
-        if (i < 0) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
-        leftId = ids[i]!
-        rightId = i + 1 < ids.length ? ids[i + 1]! : ZERO
-    } else {
-        rightId = ids[0] ?? ZERO
-    }
+    const itemId = doc.nextId(authorUuid, typeof value === 'string' ? [...value].length : 1)
+    // Only a tie in the existing graph can let a sibling run jump
+    // ahead when a different author inserts into the middle of a word.
+    let tied = false
+    const ids = expandedIds(block, (a, b) => {
+        tied = true
+        return precedesInSequence(a, b)
+    })
+    const at = afterId ? ids.findIndex(id => crdtIdEquals(id, afterId)) + 1 : 0
+    if (afterId && !at) throw new Error(`unknown afterId ${crdtIdKey(afterId)}`)
+    const leftId = ids[at - 1] ?? ZERO
+    const rightId = ids[at] ?? ZERO
     const inserted = { itemId, leftId, rightId, deletedLength: 0, value }
     if (block.storedTextOrder) insertInStoredText(block.textItems, afterId, inserted)
     else block.textItems.push(inserted)
     reindex(block)
+    // A trailing format code can also attach to the last physical run.
+    if (!block.storedTextOrder && (at < ids.length ? tied : typeof value === 'number')) {
+        preserveOrder(doc, block, ids.slice(0, at).concat(charsIn(inserted).map(c => c.itemId), ids.slice(at)))
+    }
     return itemId
 }
 
@@ -188,7 +191,28 @@ function sliceStoredText(item: TextItem, chars: TextCharacter[], lo: number, hi:
 export function deleteText(doc: RmDocument, ids: CrdtId[]): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
+    if (!ids.length) return
+    const before = block.textItems
     deleteTextFromBlock(block, ids)
+    if (block.storedTextOrder || before.length < 2) return
+    // A split can create a standalone prefix, move a format boundary or
+    // invert the clocks so a fresh reader uses the physical row order.
+    const roots = (items: TextItem[]) => items.filter(item => isEndMarker(item.leftId) && isEndMarker(item.rightId)).length
+    const prefix = before.length < block.textItems.length && roots(before) < roots(block.textItems)
+    const snapshot = prefix || usesStoredTextOrder(block.textItems, doc.authorTable())
+    if (snapshot || before.some(item => typeof item.value === 'number' && isEndMarker(item.rightId))) {
+        preserveOrder(doc, block, expandRootTextSequence(before, charsIn).orderedIds(), snapshot)
+    }
+}
+
+function preserveOrder(doc: RmDocument, block: RootTextBlock, order: CrdtId[], snapshot = false) {
+    if (!snapshot) {
+        const actual = block.text.items.orderedIds()
+        if (actual.length === order.length && order.every((id, i) => crdtIdEquals(id, actual[i]!))) return
+    }
+    saveTextInDisplayOrder(block, order)
+    if (usesStoredTextOrder(block.textItems, doc.authorTable())) block.storedTextOrder = true
+    reindex(block)
 }
 
 function deleteTextFromBlock(
@@ -346,8 +370,7 @@ export function setParagraphStyle(
 ): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
-    const author = doc.resolveAuthor(opts.authorUuid)
-    const ts = crdtId(author, doc.maxClock(author) + 1)
+    const ts = doc.nextId(opts.authorUuid)
     const key = crdtIdKey(anchorId)
     const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.indent)
     block.text.styles.set(key, { ...lww(ts, style), ...(extra?.length && { extra }) })
@@ -441,25 +464,36 @@ export function rootTextUnresolvedMergeSlots(base: RmDocument, other: RmDocument
  * keeps its own column position.
  */
 export function mergeRootTextInto(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage): void {
+    mergeRootText(base, other, lineage)
+}
+
+/** Read text saved by the earlier relay's merge policy. */
+export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): void {
+    mergeRootText(base, other, undefined, true)
+}
+
+function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage, legacy = false) {
+    // A later run can exhaust the clock after an earlier run added an author.
     const current = base.rootTextBlock
-    if (!current?.storedTextOrder && !current?.textItems.some(item => item.valueWire) && !other.rootTextBlock?.textItems.some(item => item.valueWire)) {
-        mergeRootText(base, other, lineage)
-        return
-    }
-    // Keep the original document complete if a protected value prevents the
-    // merge after author slots or native origins have already been mapped.
     const draft = base.forkForInkEdits()
     if (current) draft.blocks[base.blocks.indexOf(current)] = {
         ...current, textItems: [...current.textItems],
         text: { ...current.text, styles: new Map(current.text.styles) },
     }
-    mergeRootText(draft, other, lineage)
-    for (const [index, block] of draft.blocks.entries()) base.blocks[index] = block
-}
-
-/** Keep the unnegotiated relay on its original native text merge policy. */
-export function mergeLegacyRootTextInto(base: RmDocument, other: RmDocument): void {
-    mergeRootText(base, other, undefined, true)
+    mergeTextDraft(draft, other, lineage, legacy)
+    // Keep references to ink and the original author table valid. A page
+    // without a table gets one at the front when the first writer joins.
+    if (draft.blocks[0]?.type === 'authorIds' && base.blocks[0]?.type !== 'authorIds') {
+        base.blocks.unshift(draft.blocks[0])
+    }
+    for (const [index, block] of draft.blocks.entries()) {
+        const prior = base.blocks[index]
+        if (block.type === 'authorIds' && prior?.type === 'authorIds') {
+            for (const [slot, uuid] of block.authors) prior.authors.set(slot, uuid)
+        } else if (!('itemId' in block)) {
+            base.blocks[index] = block
+        }
+    }
 }
 
 export function verifyOpaqueRootText(base: RmDocument, other: RmDocument, exact = false): void {
@@ -479,7 +513,7 @@ export function verifyOpaqueRootText(base: RmDocument, other: RmDocument, exact 
     }
 }
 
-function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMergeLineage, legacy = false): void {
+function mergeTextDraft(base: RmDocument, other: RmDocument, lineage: RootTextMergeLineage | undefined, legacy: boolean): void {
     if (!legacy) verifyOpaqueRootText(base, other)
     const ob = other.rootTextBlock
     if (!ob) {
@@ -498,24 +532,19 @@ function mergeRootText(base: RmDocument, other: RmDocument, lineage?: RootTextMe
     const existingAuthors = new Map([...base.authorTable()].filter(([slot]) => slot !== 0)
         .reverse().map(([slot, uuid]) => [uuid.toLowerCase(), slot]))
     const indexMap = new Map<number, number>()
-    const pendingAuthors = new Set<string>()
-    let draft: RmDocument | undefined
     for (const slot of textAuthorSlots(ob)) {
         const uuid = otherAuthors.get(slot)
         if (!uuid) continue
         let mapped = existingAuthors.get(uuid.toLowerCase())
         if (mapped === undefined) {
-            draft ??= base.forkForInkEdits()
             try {
-                mapped = draft.resolveAuthor(uuid, reserved)
+                mapped = base.resolveAuthor(uuid, reserved)
             } catch {
                 throw new RootTextAuthorConflict('Root text needs a new author slot, but the page author table is full')
             }
-            pendingAuthors.add(uuid)
         }
         indexMap.set(slot, mapped)
     }
-    for (const uuid of pendingAuthors) base.resolveAuthor(uuid, reserved)
     const remap = (id: CrdtId): CrdtId => {
         const mapped = indexMap.get(id.part1) ?? id.part1
         return mapped === id.part1 ? id : crdtId(mapped, id.part2)
@@ -705,6 +734,8 @@ function mergeLegacyTextRuns(
             if (existingShapes.has(shape)) continue
             const span = item.deletedLength > 0 ? item.deletedLength
                 : typeof item.value === 'string' ? Math.max(1, [...item.value].length) : 1
+            if (Math.max(clockMax + 1, item.itemId.part2) + span > RESERVED_CLOCK_FLOOR)
+                throw new RootTextWireConflict('Page clock exhausted')
             if (item.itemId.part2 <= clockMax) {
                 const fresh = crdtId(item.itemId.part1, clockMax + 1)
                 for (let j = 0; j < span; j++) {

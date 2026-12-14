@@ -17,7 +17,11 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args])
     let home, library, scenario
     const server = createServer((req, res) => {
-        if (req.url === '/') {
+        if (req.url === '/api/health') {
+            res.setHeader('content-type', 'application/json')
+            res.end(JSON.stringify({ daemon: 'weft-cloud', authMode: 'clerk', encryptedOnly: true,
+                libraryAccess: scenario === 'preview' ? undefined : true }))
+        } else if (req.url === '/') {
             res.setHeader('content-type', 'text/html; charset=utf-8')
             res.end(home.replace(/name="weft-build" content="([^"]+)"/, "content=$1 name=weft-build"))
         } else if (req.url === '/library') {
@@ -52,6 +56,10 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         library = await readFile(join(build, 'library.html'), 'utf8')
         assert.notEqual(home, library)
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+        const relay = () => run('relay', `http://127.0.0.1:${server.address().port}`, '--hosted')
+        await relay()
+        scenario = 'preview'
+        await assert.rejects(relay(), /Upgrade the relay/)
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
         assert.match((await verify()).stdout, /loaded 1 entry modules/)
         for (const [failure, message] of [

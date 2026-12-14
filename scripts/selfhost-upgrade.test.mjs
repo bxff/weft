@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  rmSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -30,11 +30,11 @@ function fixture(t) {
   mkdirSync(join(dir, 'apps/web'), { recursive: true })
   mkdirSync(join(dir, 'apps/cloud/src'), { recursive: true })
   mkdirSync(mock)
-  mkdirSync(join(disk, 'data/weft.db-files'), { recursive: true })
+  mkdirSync(join(disk, 'data'), { recursive: true })
   cpSync(join(repo, 'docker-compose.yml'), join(dir, 'docker-compose.yml'))
   cpSync(join(repo, 'docker-compose.selfhost.yml'), join(dir, 'docker-compose.selfhost.yml'))
   writeFileSync(join(dir, 'apps/cloud/Dockerfile'), 'FROM scratch\n')
-  writeFileSync(join(dir, 'apps/cloud/src/server.ts'), 'export {}\n')
+  cpSync(join(repo, 'apps/cloud/src'), join(dir, 'apps/cloud/src'), { recursive: true })
   writeFileSync(join(dir, 'apps/web/package.json'), '{}\n')
   writeFileSync(join(dir, '.gitignore'), '.env\nbuild/\n.weft-upgrade/\n')
   writeFileSync(join(dir, 'app-revision'), 'old\n')
@@ -58,9 +58,13 @@ function fixture(t) {
   mkdirSync(join(dir, 'apps/web/build'))
   writeFileSync(join(dir, 'apps/web/build/index.html'), '<p>old</p>')
   writeFileSync(join(dir, 'apps/web/.env'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
-  const database = run('bun', ['-e', 'import { Database } from "bun:sqlite"; const db=new Database(process.argv.at(-1));db.exec("CREATE TABLE notes (content text); INSERT INTO notes VALUES (\'keep me\')");db.close()', join(disk, 'data/weft.db')], dir)
+  const database = run('bun', ['--no-env-file', '-e', `
+    import { CloudStore } from './apps/cloud/src/store'
+    const store = new CloudStore(process.argv.at(-1))
+    store.mintApiKey('u', 'old')
+    store.close()
+  `, join(disk, 'data/weft.db')], dir)
   assert.equal(database.status, 0, database.stderr)
-  writeFileSync(join(disk, 'data/weft.db-files/note'), 'bytes')
   const docker = run('which', ['docker'], cwd).stdout.trim()
   writeFileSync(join(mock, 'docker'), `#!/usr/bin/env node
 const fs=require('node:fs'), p=require('node:path'), cp=require('node:child_process');
@@ -92,7 +96,8 @@ if(args[0]==='compose'){
     },Mounts:[{Destination:'/data',Type:'volume',Name:'weft-upgrade-fixture_cloud-data',RW:true},
       {Destination:'/web',Type:'bind',Source:p.join(process.cwd(),'apps/web/build'),RW:false}]}]));
   }
-}else if(args[0]==='ps') output(current);
+}else if(args[0]==='exec' && mode==='legacy' && args.some(arg=>arg.includes('encryptedOnly'))) failure(1);
+else if(args[0]==='ps') output(current);
 else if(args[0]==='cp'){
   if(mode==='copy-fail') failure(41);
   fs.cpSync(p.join(d,'data'),args[2],{recursive:true});
@@ -113,6 +118,7 @@ if [[ $1 == run ]]; then
   [[ $(cat app-revision) == new && -f apps/web/.env ]] || exit 5
   mkdir -p apps/web/build
   printf '<p>new</p>' > apps/web/build/index.html
+  printf 'staged' > apps/web/build/.new
 else exec ${JSON.stringify(realBun)} "$@"
 fi
 `)
@@ -137,15 +143,25 @@ fi
 
 test('managed upgrade backs up data, switches exact source and keeps operator settings', (t) => {
   const f = fixture(t)
+  const build = join(f.dir, 'apps/web/build')
+  const mounted = statSync(build).ino
+  writeFileSync(join(build, '.old'), 'prior')
   const first = f.upgrade()
   assert.equal(first.status, 0, first.stderr)
+  assert.equal(statSync(build).ino, mounted)
+  assert.equal(existsSync(join(build, '.old')), false)
+  assert.equal(readFileSync(join(build, '.new'), 'utf8'), 'staged')
   assert.equal(f.git('rev-parse', 'HEAD'), f.target)
   assert.equal(readFileSync(join(f.dir, 'apps/web/build/index.html'), 'utf8'), '<p>new</p>')
   assert.equal(readFileSync(join(f.dir, 'apps/web/.env'), 'utf8'), 'PUBLIC_TLDRAW_LICENSE_KEY=example\n')
   assert.equal(f.backups().length, 1)
   const backup = join(f.state, 'backups', f.backups()[0])
-  assert.match(readFileSync(join(backup, 'data/weft.db'), 'utf8'), /^SQLite format 3/)
-  assert.equal(readFileSync(join(backup, 'data/weft.db-files/note'), 'utf8'), 'bytes')
+  const archive = join(backup, readdirSync(backup).find(name => name.startsWith('20')))
+  assert.equal(existsSync(join(backup, 'data')), false)
+  const restored = run('bun', ['--no-env-file', 'apps/cloud/src/restore-backup.ts', '--offline', '--no-ledger',
+    '--archive', archive, '--destination', join(f.state, 'restore')], f.dir)
+  assert.equal(restored.status, 0, restored.stderr)
+  assert.equal(readFileSync(join(backup, 'web-build/.old'), 'utf8'), 'prior')
   assert.equal(readFileSync(join(backup, 'web-build/index.html'), 'utf8'), '<p>old</p>')
   assert.equal(existsSync(join(f.state, 'activation-pending')), false)
   const second = f.upgrade({ from: f.target })
@@ -160,6 +176,7 @@ test('tag/SHA and active managed revision mismatch refuse before build or downti
   assert.match(f.upgrade({ from: '1'.repeat(40) }).stderr, /checkout changed/)
   assert.match(f.upgrade({ from: f.old }).stderr, /require a managed release/)
   assert.match(f.upgrade({ from: f.old, deployed: f.target }).stderr, /does not match the running/)
+  assert.match(f.upgrade({ mode: 'legacy' }).stderr, /Migrate older libraries/)
   assert.equal(f.events().some((args) => ['build', 'stop'].includes(args[0])), false)
 })
 

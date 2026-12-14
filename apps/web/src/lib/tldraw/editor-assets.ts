@@ -1,24 +1,24 @@
 import { DEFAULT_EMBED_DEFINITIONS, iconTypes, type TLUiAssetUrlOverrides } from 'tldraw'
 import sprite from '@tldraw/assets/icons/icon/0_merged.svg?url'
-import mono from '@tldraw/assets/fonts/IBMPlexMono-Medium.woff2?url'
-import monoItalic from '@tldraw/assets/fonts/IBMPlexMono-MediumItalic.woff2?url'
-import monoBold from '@tldraw/assets/fonts/IBMPlexMono-Bold.woff2?url'
-import monoItalicBold from '@tldraw/assets/fonts/IBMPlexMono-BoldItalic.woff2?url'
-import sans from '@tldraw/assets/fonts/IBMPlexSans-Medium.woff2?url'
-import sansItalic from '@tldraw/assets/fonts/IBMPlexSans-MediumItalic.woff2?url'
-import sansBold from '@tldraw/assets/fonts/IBMPlexSans-Bold.woff2?url'
-import sansItalicBold from '@tldraw/assets/fonts/IBMPlexSans-BoldItalic.woff2?url'
-import serif from '@tldraw/assets/fonts/IBMPlexSerif-Medium.woff2?url'
-import serifItalic from '@tldraw/assets/fonts/IBMPlexSerif-MediumItalic.woff2?url'
-import serifBold from '@tldraw/assets/fonts/IBMPlexSerif-Bold.woff2?url'
-import serifItalicBold from '@tldraw/assets/fonts/IBMPlexSerif-BoldItalic.woff2?url'
-import draw from '@tldraw/assets/fonts/Shantell_Sans-Informal_Regular.woff2?url'
-import drawItalic from '@tldraw/assets/fonts/Shantell_Sans-Informal_Regular_Italic.woff2?url'
-import drawBold from '@tldraw/assets/fonts/Shantell_Sans-Informal_Bold.woff2?url'
-import drawItalicBold from '@tldraw/assets/fonts/Shantell_Sans-Informal_Bold_Italic.woff2?url'
+import mono from '../../../static/fonts/projection/WeftOverlayMono.woff?inline'
+import monoItalic from '../../../static/fonts/projection/WeftOverlayMonoItalic.woff?inline'
+import monoBold from '../../../static/fonts/projection/WeftOverlayMonoBold.woff?inline'
+import monoItalicBold from '../../../static/fonts/projection/WeftOverlayMonoBoldItalic.woff?inline'
+import sans from '../../../static/fonts/projection/WeftOverlaySans.woff?inline'
+import sansItalic from '../../../static/fonts/projection/WeftOverlaySansItalic.woff?inline'
+import sansBold from '../../../static/fonts/projection/WeftOverlaySansBold.woff?inline'
+import sansItalicBold from '../../../static/fonts/projection/WeftOverlaySansBoldItalic.woff?inline'
+import serif from '../../../static/fonts/projection/WeftOverlaySerif.woff?inline'
+import serifItalic from '../../../static/fonts/projection/WeftOverlaySerifItalic.woff?inline'
+import serifBold from '../../../static/fonts/projection/WeftOverlaySerifBold.woff?inline'
+import serifItalicBold from '../../../static/fonts/projection/WeftOverlaySerifBoldItalic.woff?inline'
+import draw from '../../../static/fonts/ShantellSans.ttf?inline'
+import drawItalic from '../../../static/fonts/projection/WeftOverlayDrawItalic.woff?inline'
+import drawBold from '../../../static/fonts/projection/WeftOverlayDrawBold.woff?inline'
+import drawItalicBold from '../../../static/fonts/projection/WeftOverlayDrawBoldItalic.woff?inline'
 
-// Serve the SDK toolbar sprite and native text faces with the editor build.
-// Vite fingerprints the original files and serves them from the app's origin.
+// The canvas and the tablet ink renderer use the same bundled outlines.
+// Once the editor loads, changing a label never needs a font download.
 export const editorAssets = {
     icons: Object.fromEntries(iconTypes.map((name) => [name, `${sprite}#${name}`])),
     // Weft does not offer embeds. Empty URLs stop the SDK preloading their menu icons.

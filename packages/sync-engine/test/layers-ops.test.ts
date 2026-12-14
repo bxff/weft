@@ -1,26 +1,27 @@
-/** Layer ops through the live session path (FakeDaemon round-trips). */
-
 import { expect, test } from 'bun:test'
-import { PageSession } from './page-session-harness'
-import { FakeDaemon } from '../src/fake-daemon'
-import { layerIdToRef } from '../src/apply-ops'
+import { OfflineSession, type PageJournal } from '../src/offline-session'
+import { applyOps, layerIdToRef } from '../src/apply-ops'
 import { RmDocument, crdtIdKey } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 
-const DOC = 'doc-1'
-const PAGE = 'page-1'
 const AUTHOR = 'c8050a7c-0000-4000-a000-000000000001'
 
 test('create layer -> draw on it -> visibility toggle, all round-tripped', async () => {
-    const daemon = FakeDaemon.withBlankPage(DOC, PAGE)
-    const session = await PageSession.open(daemon, DOC, PAGE, {
-        clientId: 'studio-1',
-        authorUuid: AUTHOR,
-        onPatch: () => {},
-    })
+    const journal: PageJournal = {
+        revision: '0', authorUuid: AUTHOR, doc: RmDocument.empty(AUTHOR), overlay: { shapes: [] },
+        async commit(parent, ops) {
+            const doc = RmDocument.parse(this.doc.serialize())
+            const overlay = structuredClone(this.overlay)
+            applyOps(doc, overlay, ops, { authorUuid: AUTHOR })
+            this.doc = RmDocument.parse(doc.serialize())
+            this.overlay = overlay
+            return { revision: String(Number(parent) + 1), doc: this.doc, overlay }
+        },
+    }
+    const session = new OfflineSession(journal, () => {})
 
     await session.apply([{ type: 'create-layer', label: 'Sketch' }])
-    let doc = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes)
+    let doc = journal.doc
     const layers = doc.layers()
     expect(layers).toHaveLength(2)
     expect(layers[1]!.label).toBe('Sketch')
@@ -61,15 +62,15 @@ test('create layer -> draw on it -> visibility toggle, all round-tripped', async
             layer: ref,
         },
     ])
-    doc = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes)
+    doc = journal.doc
     const target = doc.layers()[1]!.nodeId
-    const lines = doc.blocks.filter((b) => b.type === 'sceneLineItem' && b.deletedLength === 0)
+    const lines = doc.blocks.flatMap(b => b.type === 'sceneLineItem' && !b.deletedLength ? [b] : [])
     expect(lines).toHaveLength(1)
-    expect(crdtIdKey((lines[0] as { parentId: never }).parentId)).toBe(crdtIdKey(target))
+    expect(crdtIdKey(lines[0]!.parentId)).toBe(crdtIdKey(target))
 
     // visibility flip persists
     await session.apply([{ type: 'set-layer-visible', layer: ref, visible: false }])
-    doc = RmDocument.parse((await daemon.getPage(DOC, PAGE))!.bytes)
+    doc = journal.doc
     expect(doc.layers()[1]!.visible).toBe(false)
-    session.close()
+    await session.disposeAndDrainLocalWrites()
 })

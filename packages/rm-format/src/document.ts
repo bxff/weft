@@ -20,6 +20,12 @@ import { type Line, type Image } from './scene-items.js'
 import { lww, type LwwValue } from './crdt-id.js'
 import { SceneTree, buildTree, displayedRootTextBlock } from './scene-tree.js'
 
+/** Check a whole edit before allocating its first ID. */
+function nextClock(previous: number, count = 1): number {
+    if (!Number.isSafeInteger(count) || count < 1 || previous + count >= RESERVED_CLOCK_FLOOR) throw new Error('Page clock exhausted')
+    return previous + 1
+}
+
 export class RmDocument {
     readonly blocks: RmBlock[]
 
@@ -118,6 +124,13 @@ export class RmDocument {
         return merged
     }
 
+    /** First ID for the next edit. Check the full span before registering
+     * the author. Adding the edit to this page advances the clock. */
+    nextId(uuid: string, count = 1): CrdtId {
+        const clock = nextClock(this.maxClock(), count)
+        return crdtId(this.resolveAuthor(uuid), clock)
+    }
+
     /** Author index for `uuid`, registering it in the table if missing.
      *  Scans EVERY authorIds block (see authorTable) both to find an
      *  existing registration and to avoid index collisions with authors
@@ -127,14 +140,20 @@ export class RmDocument {
         for (const [index, existing] of merged) {
             if (index > 0 && existing.toLowerCase() === uuid.toLowerCase()) return index
         }
-        const widthSlots = new Set<number>()
+        // Some older files lack author entries for stamps on moved ink and photos.
+        const stamps = new Set<number>()
         for (const block of this.blocks) {
             if (block.type === 'rootText' && block.widthData?.register) {
-                widthSlots.add(block.widthData.register.timestamp.part1)
+                stamps.add(block.widthData.register.timestamp.part1)
+            } else if (block.type === 'sceneLineItem' && block.line) {
+                stamps.add(block.line.timestamp.part1)
+            } else if (block.type === 'sceneImageItem' && block.image) {
+                stamps.add(block.image.timestamp.part1)
+                stamps.add(block.image.uuid.timestamp.part1)
             }
         }
         let index = 1
-        while (merged.has(index) || reservedSlots?.has(index) || widthSlots.has(index)) index++
+        while (merged.has(index) || reservedSlots?.has(index) || stamps.has(index)) index++
         if (index > 0xff) throw new Error('No author slots remain in the page')
         let table: AuthorIdsBlock | null = null
         for (const block of this.blocks) {
@@ -271,10 +290,9 @@ export class RmDocument {
 
     /** Flip a layer's visibility (treeNode visible LWW; fresh timestamp). */
     setLayerVisible(nodeId: CrdtId, visible: boolean, opts: { authorUuid: string }): boolean {
-        const author = this.resolveAuthor(opts.authorUuid)
         for (const block of this.blocks) {
             if (block.type === 'treeNode' && crdtIdKey(block.nodeId) === crdtIdKey(nodeId)) {
-                const ts = crdtId(author, this.maxClock(author) + 1)
+                const ts = this.nextId(opts.authorUuid)
                 block.visible = lww(ts, visible) as LwwValue<boolean>
                 return true
             }
@@ -289,9 +307,9 @@ export class RmDocument {
      * applies to the root sequence too).
      */
     createLayer(label: string, opts: { authorUuid: string }): CrdtId {
-        const author = this.resolveAuthor(opts.authorUuid)
         const root = crdtId(0, 1)
-        const nodeId = crdtId(author, this.maxClock(author) + 1)
+        const nodeId = this.nextId(opts.authorUuid, 4)
+        const author = nodeId.part1
         const labelTs = crdtId(author, nodeId.part2 + 1)
         const itemId = crdtId(author, nodeId.part2 + 2)
         const currentTs = crdtId(author, nodeId.part2 + 3)
@@ -410,14 +428,13 @@ export class RmDocument {
      */
     appendLines(lines: Line[], opts: { authorUuid: string; parentId?: CrdtId }): SceneLineItemBlock[] {
         if (lines.length === 0) return []
-        const author = this.resolveAuthor(opts.authorUuid)
         const parentId = opts.parentId ?? this.defaultLayerId()
         if (!parentId) throw new Error('document has no layer group to append into')
-        let clock = this.maxClock()
+        const first = this.nextId(opts.authorUuid, lines.length)
         let left = this.appendFrontier(parentId)
         const out: SceneLineItemBlock[] = []
         for (const line of lines) {
-            const itemId = crdtId(author, ++clock)
+            const itemId = crdtId(first.part1, first.part2 + out.length)
             out.push(this.pushLine(line, parentId, itemId, left))
             left = itemId // next item chains onto this one (frontier advances)
         }
@@ -436,14 +453,14 @@ export class RmDocument {
         let state: { author: number; clock: number } | undefined
         const frontiers = new Map<string, CrdtId>()
         let active = true
-        const prepare = () => {
+        const prepare = (count = 1) => {
             if (!active) throw new Error('stroke append scope has ended')
-            return state ??= { author: this.resolveAuthor(authorUuid), clock: this.maxClock() }
+            const clock = state?.clock ?? this.maxClock()
+            nextClock(clock, count)
+            return state ??= { author: this.resolveAuthor(authorUuid), clock }
         }
         const append = (line: Line, parentId: CrdtId) => {
-            // Use the serial allocator at reserved clocks, which maxClock ignores.
             const allocation = prepare()
-            if (allocation.clock + 1 >= RESERVED_CLOCK_FLOOR) return this.appendLine(line, { authorUuid, parentId })
             const key = crdtIdKey(parentId)
             const left = frontiers.get(key) ?? this.appendFrontier(parentId)
             const itemId = crdtId(allocation.author, ++allocation.clock)
@@ -452,13 +469,7 @@ export class RmDocument {
         }
         const appendBatch = (lines: Line[], parentId: CrdtId) => {
             if (lines.length === 0) return []
-            if (prepare().clock + lines.length >= RESERVED_CLOCK_FLOOR) {
-                // A whole original batch may cross the reserved boundary.
-                // Keep that batch intact and let subsequent calls rescan.
-                frontiers.clear()
-                state = undefined
-                return this.appendLines(lines, { authorUuid, parentId })
-            }
+            prepare(lines.length)
             return lines.map((line) => append(line, parentId))
         }
         try {
@@ -513,11 +524,10 @@ export class RmDocument {
         line: Line,
         opts: { authorUuid: string; parentId?: CrdtId; beforeIndex: number },
     ): SceneLineItemBlock {
-        const author = this.resolveAuthor(opts.authorUuid)
         const parentId = opts.parentId ?? this.defaultLayerId()
         if (!parentId) throw new Error('document has no layer group to insert into')
         const { leftId, rightId } = this.originsAt(parentId, opts.beforeIndex)
-        const itemId = crdtId(author, this.maxClock(author) + 1)
+        const itemId = this.nextId(opts.authorUuid)
         const block: SceneLineItemBlock = {
             type: 'sceneLineItem', version: { min: 0, current: 2 },
             extraData: EMPTY, extraValueData: EMPTY,
@@ -536,10 +546,9 @@ export class RmDocument {
      * at <doc>/<page>/<filename>.
      */
     appendImage(image: Image, opts: { authorUuid: string; parentId?: CrdtId }): SceneImageItemBlock {
-        const author = this.resolveAuthor(opts.authorUuid)
         const parentId = opts.parentId ?? this.defaultLayerId()
         if (!parentId) throw new Error('document has no layer group to append into')
-        const itemId = crdtId(author, this.maxClock(author) + 1)
+        const itemId = this.nextId(opts.authorUuid)
         const block: SceneImageItemBlock = {
             type: 'sceneImageItem', version: { min: 2, current: 2 },
             extraData: EMPTY, extraValueData: EMPTY,

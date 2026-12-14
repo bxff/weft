@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -28,20 +28,30 @@ try {
     const bin = join(consumer, 'node_modules/.bin/weft')
     const help = run(bin, ['--help'], consumer)
     assert.match(help, /usage: weft <setup\b/)
-    for (const subcommand of ['doctor', 'uninstall', 'link', 'restore-notebook', 'restore-duplicate', 'backup', 'restore', 'verify-native-capture']) {
+    for (const subcommand of ['doctor', 'uninstall', 'backup', 'restore', 'verify-native-capture']) {
         assert.ok(help.includes(subcommand))
     }
+    assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    const packed = readFileSync(join(consumer, 'node_modules/@bxff/weft/dist/cli.js'), 'utf8')
+    assert.doesNotMatch(packed, /WEFT_RESTORE_API_KEY|api\/recovery\/(notebook|duplicate)/)
     assert.throws(
         () => run(join(consumer, 'node_modules/.bin/weft'), ['backup'], consumer),
         error => error.status === 1 && /^Usage: weft backup --output NEW_FOLDER/m.test(error.stderr),
         'packed backup should load its implementation and ZIP dependency',
     )
     assert.match(run(bin, ['restore', '--help'], consumer), /weft restore --input BACKUP_FOLDER/)
-    const dryRelink = run(join(consumer, 'node_modules/.bin/weft'), [
-        'link', '--cloud', 'https://relay.example', '--token', 'test-token', '--dry-run',
-    ], consumer)
-    assert.match(dryRelink, /Dry run: would update the link/)
-    assert.ok(!dryRelink.includes('test-token'))
+    const token = 'che_' + 'a'.repeat(64)
+    const secret = 'b'.repeat(64)
+    writeFileSync(join(consumer, 'tablet.json'), JSON.stringify({
+        directory: { library: 'c'.repeat(32), key: secret, from: 'd'.repeat(64) },
+        sync: { relay: 'https://relay.example', token, replica: 'e'.repeat(32) },
+    }))
+    const setup = run(bin, ['setup', '--profile', 'tablet.json', '--dry-run'], consumer)
+    assert.match(setup, /stage cloud config/)
+    assert.ok(!setup.includes(secret) && !setup.includes(token))
+
+    assert.throws(() => run(bin, ['link', '--cloud', 'https://relay.example', '--token', 'test-token'], consumer),
+        error => error.status === 1 && /setup --profile/.test(error.stderr) && !error.stderr.includes('test-token'))
 
     const captureId = '11111111-1111-4111-a111-111111111111'
     const doc = '22222222-2222-4222-a222-222222222222'

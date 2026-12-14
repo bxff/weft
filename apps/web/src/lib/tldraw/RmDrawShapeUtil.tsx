@@ -8,6 +8,7 @@ import {
     RM_COLORS,
     RM_SCALE,
     type RmBrush,
+    type Rgb,
 } from '@weft/rm-ink'
 
 import { paperProOpeningReservation, paperProPaint } from './ink-ownership'
@@ -21,6 +22,12 @@ type TabletInk = { bounds: Box; element?: ReactElement }
 const f = (v: number) => v.toFixed(2)
 
 export class RmDrawShapeUtil extends DrawShapeUtil {
+    override onBeforeDuplicate(source: TLDrawShape, copy: TLDrawShape) {
+        if (source.meta.rmBrush) {
+            return { ...copy, meta: { ...copy.meta, weftCopyOf: true, weftAnchorX: 0, weftAnchorY: 0 } }
+        }
+    }
+
     // The SDK also keys shape content by the immutable props and meta. Moving
     // or rotating a stroke keeps its local paint and hit geometry reusable.
     private readonly paintCache = new WeakMap<TLDrawShape['props'], { meta: TLDrawShape['meta']; ink: TabletInk | undefined }>()
@@ -89,7 +96,10 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         const styleFn = getStyleFn(meta.rmBrush)
         const widthFn = getWidthFn(meta.rmBrush)
         const color = typeof meta.rmColor === 'string' && Object.hasOwn(RM_COLORS, meta.rmColor) ? meta.rmColor : 'black'
-        const base = RM_COLORS[color]!
+        const argb = shape.meta.rmArgb
+        const custom = color === 'highlight' && typeof argb === 'number' ? argb : undefined
+        const opacity = custom === undefined ? undefined : (custom >>> 24) / 255
+        const base: Rgb = custom === undefined ? RM_COLORS[color]! : [custom >>> 16 & 255, custom >>> 8 & 255, custom & 255]
         const styleAt = (offset: number) =>
             styleFn(base, rmData[offset + 2]! / 4, rmData[offset + 3]! / 255, rmData[offset]! / 4)
         const widthAt = (offset: number) =>
@@ -118,7 +128,7 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
             const p = points[0]!
             return { bounds, element: (
                 <svg className={highlighter ? 'weft-highlighter' : undefined}
-                    style={{ overflow: 'visible', mixBlendMode: highlighter ? 'darken' : undefined }}>
+                    style={{ overflow: 'visible', mixBlendMode: highlighter ? 'darken' : undefined, opacity }}>
                     {points.length === 1
                         ? <circle cx={p.x} cy={p.y} r={width / 2} fill={style.color} opacity={style.opacity} />
                         : flat ? <path d={points.map((p, i) => `${i === 0 ? 'M' : 'L'}${f(p.x)},${f(p.y)}`).join('')}
@@ -202,7 +212,7 @@ export class RmDrawShapeUtil extends DrawShapeUtil {
         // neighbours at the joints, matching layered graphite
         const ordered = [...buckets.values()].sort((a, b) => b.level - a.level)
         return { bounds, element: (
-            <svg style={{ overflow: 'visible' }}>
+            <svg style={{ overflow: 'visible', opacity }}>
                 {ordered.map((b, i) => (
                     <path
                         key={i}

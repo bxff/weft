@@ -44,6 +44,8 @@ services:
       # Repo root context so packages/* workspace deps resolve in the image.
       context: .
       dockerfile: apps/cloud/Dockerfile
+      # Older updaters reject unknown build options before stopping the relay.
+      target: encrypted-relay
     restart: unless-stopped
     # Loopback-only publish: the public path is Caddy (TLS). Keeping 8080 on
     # 127.0.0.1 preserves local dev + ssh-tunnel access without exposing the
@@ -56,6 +58,11 @@ services:
       # Configure one sign-in method. The relay rejects both together.
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
       WEFT_PASSWORD: ${WEFT_PASSWORD:-}
+      WEFT_ADMIN_USERS: ${WEFT_ADMIN_USERS:-}
+      WEFT_ACCOUNT_AUTHORIZED_ORIGIN: ${WEFT_ACCOUNT_AUTHORIZED_ORIGIN:-}
+      WEFT_ACCOUNT_PROVIDER_ISSUER: ${WEFT_ACCOUNT_PROVIDER_ISSUER:-}
+      WEFT_QUOTA_CREATED_BYTES: ${WEFT_QUOTA_CREATED_BYTES:-1073741824}
+      WEFT_CAPACITY_BYTES: ${WEFT_CAPACITY_BYTES:-0}
     command:
       - sh
       - -ec

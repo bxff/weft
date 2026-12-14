@@ -1,38 +1,40 @@
 ---
 title: Paired sync
-description: Use Weft and reMarkable Cloud together on Paper Pro and recover edits that need attention.
+description: Use Weft and reMarkable Cloud together on Paper Pro.
 ---
 
-Paired sync lets the same notebook reach Weft and reMarkable Cloud. It is an opt-in setup for the Paper Pro on verified firmware. The standard installer still uses Weft alone.
+Paired sync lets you edit the same notebook in Weft and reMarkable’s apps. It’s experimental and available on Paper Pro. The standard installation pauses reMarkable Cloud.
 
-You open the notebook in the tablet editor as usual. Weft keeps a second library on the tablet for the original reMarkable sync process, which uses your existing reMarkable sign-in. The two libraries share notebook IDs, and both sync with the same Weft relay account. This gives each process its own files to write.
+## Why there are two copies on the tablet
 
-## When edits conflict
+The notebook you open on the tablet is the one Weft syncs with your browser. reMarkable’s sync service works on a second copy in a private folder. The two services can finish writing without overwriting a file the other is still saving.
 
-If you circle a word in Weft while someone underlines it on another tablet, both marks appear on the same page. Each stroke carries its author and an ID. Weft can recognize both strokes even if the two tablets numbered them alike. Retrying the upload leaves each mark on the page once.
+If you add a note in the reMarkable app, its sync service downloads it to the second copy. The Weft companion records the change, combines it with your other edits and updates the page you open on the tablet. In the other direction, it waits until reMarkable’s sync service is idle before updating that second copy.
 
-Weft remembers the page it last put on the tablet. A stroke missing from an incoming copy may have been drawn after that copy was opened. Weft keeps the stroke unless the incoming page records an erasure it can match. It also uses native edit records to combine supported changes to typed text and layers.
-
-Sometimes reMarkable sync leaves a competing page beside the one it saved. Weft keeps a copy with its images and tries to merge it automatically. If two different marks claim the same identity, or Weft cannot verify a change, the current page stays open and the other version is kept for recovery. If the relay is unavailable, an archived copy can wait on the tablet until it reconnects.
-
-To check for a saved version, open the affected page in Weft and click its cloud sync status. Choose **Download relay draft** to keep a copy. A notebook bundle also offers **Restore as notebook**, which saves a separate notebook in **My files**. Recovery files saved only on the tablet are kept in the paired profile’s stock state directory.
-
-Changes to folders and page order use notebook and page IDs. Weft checks the current catalogue before moving items or projecting a new page order. An incomplete catalogue cannot delete a notebook by omission.
+**reMarkable Cloud gets a readable copy.** Its sync service can upload your whole tablet library, including notebooks you exclude from Weft. Weft’s encryption covers the copy on the Weft relay. reMarkable [uses Google-managed keys for its cloud storage](https://business.remarkable.com/security-guide).
 
 ## Existing tablets
 
-Keep separate, current copies of the editor library and the signed-in reMarkable library before switching. Stage those snapshots on the tablet with the paired companion build.
+Start with [Weft installed](/install) and a working encrypted library. Back up both tablet libraries and leave room for the second copy. After pairing, you can [switch back to Weft alone](/docs/paired-sync#return-to-weft-alone), but the standard uninstall command will stop while the separate library is configured.
+
+Follow the [Paper Pro setup instructions](https://github.com/bxff/weft/blob/main/device/revisions/README.md#try-paired-sync-on-paper-pro) to prepare both copies. Keep `paired.json` for future updates. Check a notebook in the official app to confirm it reached reMarkable Cloud.
+
+## When edits conflict
+
+Say you underline a sentence in the browser while someone circles a word in the reMarkable app. If each mark has a distinct identity, Weft can keep both. If a layer was removed while someone added ink to it, Weft keeps the layer so you can see the new ink.
+
+An older copy can arrive without the underline. That alone doesn’t tell Weft whether someone erased it or never saw it. Weft checks earlier saves before removing ink. When the evidence is missing, it keeps the competing version in [history](/docs/editing#when-edits-overlap).
+
+A new notebook appears in Weft once its pages and linked photos arrive. Other notebooks can sync while a photo downloads. If Weft can’t identify a conflicting file, it keeps the file on the tablet and pauses paired sync.
+
+## Return to Weft alone
+
+From your checkout, run the following command before [changing your recovery key](/docs/self-hosting#change-your-recovery-key).
 
 ```sh
-rmsyncd --prepare-paired-migration "$archive" \
-  --editor-snapshot "$editor" --stock-snapshot "$stock" \
-  --migration-id "$migration_id" --stock-working "$working"
+bun apps/cli/src/cli.ts setup --weft-only
 ```
 
-The receipt gives the archive path and manifest digest. Both original copies stay in the archive, including notebooks that differ. The stock working copy starts from the verified reMarkable snapshot. Genuine stock sync builds its index on first run.
+Both copies stay on the tablet. Files already in reMarkable Cloud stay there. To resume paired sync, run `bun apps/cli/src/cli.ts setup --paired-profile paired.json` with the original profile.
 
-With a verified paired profile and both Weft device credentials ready, run `weft setup --paired-profile PROFILE` from the host. The profile binds the stock library and executable, reMarkable account, Weft pairing, and migration archive. `--paired-config TABLET_PATH` selects a private editor config outside the default Weft directory.
-
-`weft setup --weft-only` returns to Weft-only sync and keeps the separate stock library and recovery files. Reconcile the two libraries before returning the live library to stock sync.
-
-If a firmware update changes the stock sync executable, paired sync pauses. You can still open your local notebooks on the tablet.
+A firmware update can pause paired sync or restart reMarkable’s service. [Check your sync settings](/install#firmware-updates) after an update.

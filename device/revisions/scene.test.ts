@@ -1,0 +1,588 @@
+import { beforeAll, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import init, { Changes, merge_scene } from '../target/revisions/weft_revisions.js'
+import {
+    createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
+    setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
+} from '../../packages/rm-format/src/index'
+
+beforeAll(async () => {
+    await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
+})
+
+const tablet = 'a0000000-0000-4000-a000-000000000001'
+const relay = 'b0000000-0000-4000-a000-000000000002'
+const owner = 'c0000000-0000-4000-a000-000000000003'
+
+const line = (x: number): Line => ({
+    kind: 'line', tool: Pen.FINELINER_2, color: PenColor.BLACK, timestamp: crdtId(0, 0), moveId: null,
+    thicknessScale: 2, startingLength: 0, points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
+})
+
+const live = (doc: RmDocument) => doc.blocks.filter((block): block is SceneLineItemBlock =>
+    block.type === 'sceneLineItem' && block.deletedLength === 0)
+
+function branches(initial = RmDocument.empty(owner)) {
+    const base = initial.serialize()
+    return { base, local: RmDocument.parse(base), head: RmDocument.parse(base) }
+}
+
+function resolve(base: Uint8Array, local: RmDocument, head: RmDocument, observed = true, assets: string[] = []) {
+    return merge_scene(base, local.serialize(), head.serialize(), observed, assets)
+}
+
+function merge(base: Uint8Array, local: RmDocument, head: RmDocument) {
+    return RmDocument.parse(resolve(base, local, head)!)
+}
+
+test('portable authors preserve simultaneous ink and repeat without changing bytes', () => {
+    const { base, local, head } = branches()
+    const remoteLine = head.appendLine(line(20), { authorUuid: relay })
+    const tabletLine = local.appendLine(line(30), { authorUuid: tablet })
+    expect(tabletLine.itemId).toEqual(remoteLine.itemId)
+
+    const merged = merge(base, local, head)
+    expect(live(merged).map(block => [merged.authorTable().get(block.itemId.part1), block.line!.points[0]!.x]))
+        .toEqual([[relay, 20], [tablet, 30]])
+    expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
+})
+
+test('a stale omission never erases relay ink and a stale copy cannot resurrect a head tombstone', () => {
+    const initial = RmDocument.empty(owner)
+    const erased = initial.appendLine(line(10), { authorUuid: owner })
+    const omitted = initial.appendLine(line(11), { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    local.blocks.splice(local.blocks.findIndex(block => 'itemId' in block && block.itemId.part2 === omitted.itemId.part2), 1)
+    local.appendLine(line(30), { authorUuid: tablet })
+    head.tombstone(erased.itemId)
+    head.appendLine(line(20), { authorUuid: relay })
+
+    const merged = merge(base, local, head)
+    expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([11, 20, 30])
+    expect(merged.findLineItem(erased.itemId)?.deletedLength).toBe(1)
+})
+
+test('an appended stroke keeps its origin when either writer undoes the preceding stroke', () => {
+    for (const background of ['plain', 'text', 'layer']) {
+        const d = RmDocument.empty(owner)
+        if (background === 'layer') d.createLayer('Overlay', { authorUuid: owner })
+        if (background === 'text') {
+            createRootText(d)
+            insertText(d, null, 'base', { authorUuid: owner })
+        }
+        const before = d.serialize()
+        const pen = d.appendLine(line(10), { authorUuid: owner })
+        const base = d.serialize()
+        d.appendLine(line(20), { authorUuid: relay })
+        const after = d.serialize()
+        for (const [left, right] of [[after, before], [before, after]] as const) {
+            const merged = RmDocument.parse(merge_scene(base, left, right, false, [])!)
+            expect(live(merged).map(b => b.line!.points[0]!.x)).toEqual([20])
+            expect(merged.findLineItem(pen.itemId)?.deletedLength).toBe(1)
+        }
+    }
+})
+
+test('a missing layer declaration cannot prove a physical undo', () => {
+    const draft = RmDocument.empty(owner)
+    const live = RmDocument.parse(draft.serialize())
+    live.appendLine(line(10), { authorUuid: owner })
+    const base = live.serialize()
+    live.appendLine(line(20), { authorUuid: relay })
+    draft.blocks.splice(draft.blocks.findIndex(b => b.type === 'sceneTree'), 1)
+    expect(resolve(base, draft, live, false)).toBeUndefined()
+})
+
+test('explicit scene erase preserves the original placement and a concurrent head addition', () => {
+    const initial = RmDocument.empty(owner)
+    const prior = initial.appendLine(line(10), { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    const index = local.blocks.findIndex(block => block.type === 'sceneLineItem')
+    local.blocks[index] = {
+        type: 'sceneTombstoneItem', version: { min: 0, current: 1 }, parentId: prior.parentId, itemId: prior.itemId,
+        leftId: crdtId(0, 0), rightId: crdtId(0, 0), deletedLength: 1,
+        extraData: new Uint8Array(), extraValueData: new Uint8Array(),
+    }
+    head.appendLine(line(20), { authorUuid: relay })
+    const merged = merge(base, local, head)
+    expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([20])
+    const tombstone = merged.blocks.find(block => block.type === 'sceneTombstoneItem')
+    expect(tombstone?.leftId).toEqual(prior.leftId)
+    expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
+})
+
+test('new layers and independent visible registers retain their native author and group structure', () => {
+    const initial = RmDocument.empty(owner)
+    const layer = initial.defaultLayerId()!
+    const { base, local, head } = branches(initial)
+    const newLayer = local.createLayer('Tablet notes', { authorUuid: tablet })
+    local.appendLine(line(30), { authorUuid: tablet, parentId: newLayer })
+    head.setLayerVisible(layer, false, { authorUuid: relay })
+    head.appendLine(line(20), { authorUuid: relay })
+    const merged = merge(base, local, head)
+    expect(merged.layers().map(({ label, visible }) => [label, visible]))
+        .toEqual([['Layer 1', false], ['Tablet notes', true]])
+    expect([...merged.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(2)
+})
+
+test('concurrent root text additions retain the original clocks and implicit character history', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const anchor = insertText(initial, null, 'base', { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    const a = insertText(local, crdtId(anchor.part1, anchor.part2 + 3), ' tablet', { authorUuid: tablet })
+    const b = insertText(head, crdtId(anchor.part1, anchor.part2 + 3), ' relay', { authorUuid: relay })
+    const merged = merge(base, local, head)
+    expect(merged.rootTextBlock!.textItems.map(item => [merged.authorTable().get(item.itemId.part1), item.itemId.part2]))
+        .toEqual([[owner, anchor.part2], [tablet, a.part2], [relay, b.part2]])
+    const text = linearizeRootText(merged.rootTextBlock!.text)[0]!.spans.map(span => span.text).join('')
+    expect(text).toStartWith('base')
+    expect(text).toContain('tablet')
+    expect(text).toContain('relay')
+    expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
+})
+
+test('a split prefix keeps its display order when a peer appends text', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const start = insertText(initial, null, 'Start', { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    const first = insertText(local, null, 'AB', { authorUuid: tablet })
+    deleteText(local, [first])
+    insertText(head, crdtId(start.part1, start.part2 + 4), 'ABC', { authorUuid: relay })
+    for (const result of [merge(base, local, head), merge(base, head, local)]) {
+        expect(linearizeRootText(result.rootTextBlock!.text)[0]!.spans.map(s => s.text).join('')).toBe('BStartABC')
+        expect(merge(base, local, result).serialize()).toEqual(result.serialize())
+    }
+})
+
+test('two offline deletions can split the same native text at different character IDs', () => {
+    const doc = RmDocument.empty(owner)
+    createRootText(doc)
+    insertText(doc, null, 'ab🖋def', { authorUuid: owner })
+    const ids = rootTextCharPositions(doc.rootTextBlock!.text).map(c => c.id)
+    const { base, local, head } = branches(doc)
+    deleteText(local, [ids[1]!])
+    deleteText(head, [ids[4]!])
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        const saved = merge(base, a, b)
+        const text = saved.rootTextBlock!.text
+        expect(linearizeRootText(text)[0]!.spans.map(s => s.text).join('')).toBe('a🖋df')
+        expect(rootTextCharPositions(text).map(c => c.id)).toEqual(ids)
+        expect(rootTextCharPositions(text).filter(c => c.deleted).map(c => c.id)).toEqual([ids[1]!, ids[4]!])
+        expect(merge(base, a, saved).serialize()).toEqual(saved.serialize())
+    }
+})
+
+test('editing one of two concurrent text runs keeps the other in place after reopening', () => {
+    const doc = RmDocument.empty(owner)
+    createRootText(doc)
+    const anchor = insertText(doc, null, 'B', { authorUuid: owner })
+    const base = doc.serialize()
+    const x = RmDocument.parse(base)
+    const a = RmDocument.parse(base)
+    insertText(x, anchor, 'XY', { authorUuid: relay })
+    insertText(a, anchor, 'ab', { authorUuid: tablet })
+    const merged = merge(base, x, a)
+    const text = (page: RmDocument) => linearizeRootText(page.rootTextBlock!.text)[0]!.spans.map(span => span.text).join('')
+    expect(text(merged)).toBe('BXYab')
+    const ids = rootTextCharPositions(merged.rootTextBlock!.text).map(c => c.id)
+    const bold = RmDocument.parse(merged.serialize())
+    insertFormatCode(bold, null, 1, { authorUuid: relay })
+    insertFormatCode(bold, ids[4]!, 2, { authorUuid: relay })
+    expect(linearizeRootText(RmDocument.parse(bold.serialize()).rootTextBlock!.text)[0]!.spans)
+        .toEqual([{ text: 'BXYab', bold: true, italic: false }])
+
+    const front = RmDocument.parse(merged.serialize())
+    const trimmed = RmDocument.parse(merged.serialize())
+    deleteText(trimmed, [ids[4]!])
+    expect(text(RmDocument.parse(trimmed.serialize()))).toBe('BXYa')
+    insertText(merged, ids[1]!, '+', { authorUuid: tablet })
+    expect(text(merged)).toBe('BX+Yab')
+    expect(text(RmDocument.parse(merged.serialize()))).toBe('BX+Yab')
+    const prefix = insertText(front, null, 'QR', { authorUuid: tablet })
+    deleteText(front, [crdtId(prefix.part1, prefix.part2 + 1)])
+    expect(text(RmDocument.parse(front.serialize()))).toBe('QBXYab')
+})
+
+test('a real tablet page retains opaque metadata and old tombstone ranges under concurrent adds', () => {
+    const base = new Uint8Array(readFileSync(new URL('../../fixtures/ferrari-bridge-real-page.rm', import.meta.url)))
+    const local = RmDocument.parse(base)
+    const head = RmDocument.parse(base)
+    const oldBlocks = head.blocks.length
+    local.appendLine(line(30), { authorUuid: tablet })
+    head.appendLine(line(20), { authorUuid: relay })
+    const merged = merge(base, local, head)
+    expect(merged.blocks.filter(block => block.type === 'authorIds')).toHaveLength(1)
+    expect(merged.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
+        .toEqual(head.blocks.filter(block => block.type !== 'authorIds').slice(0, oldBlocks - 1))
+    expect(live(merged).slice(-2).map(block => block.line!.points[0]!.x)).toEqual([20, 30])
+})
+
+test('reused operation IDs, changed opaque bytes, and truncated pages fail closed', () => {
+    const { base, local, head } = branches()
+    local.appendLine(line(10), { authorUuid: tablet })
+    head.appendLine(line(20), { authorUuid: tablet })
+    expect(resolve(base, local, head)).toBeUndefined()
+    expect(merge_scene(base, local.serialize().subarray(0, -1), head.serialize(), true, [])).toBeUndefined()
+    local.blocks.splice(-1, 1, {
+        type: 'raw', blockType: 255, version: { min: 1, current: 1 },
+        extraData: new Uint8Array(), data: Uint8Array.of(42), parseError: null,
+    })
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('a carried-through checkpoint tombstone does not erase a later head restoration', () => {
+    const initial = RmDocument.empty(owner)
+    const stroke = initial.appendLine(line(10), { authorUuid: owner })
+    const head = RmDocument.parse(initial.serialize())
+    initial.tombstone(stroke.itemId)
+    const base = initial.serialize()
+    const local = RmDocument.parse(base)
+    local.appendLine(line(30), { authorUuid: tablet })
+    expect(live(merge(base, local, head)).map(block => block.line!.points[0]!.x)).toEqual([10, 30])
+})
+
+test('an unmatched tablet erase cannot delete a live head-only identity', () => {
+    const { base, local, head } = branches()
+    const tabletLine = local.appendLine(line(10), { authorUuid: owner })
+    local.tombstone(tabletLine.itemId)
+    head.appendLine(line(20), { authorUuid: owner })
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('an explicit native erase range deletes the matched base strokes and keeps each origin', () => {
+    const initial = RmDocument.empty(owner)
+    const first = initial.appendLine(line(10), { authorUuid: owner })
+    const second = initial.appendLine(line(11), { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    local.tombstone(first.itemId)
+    local.findLineItem(first.itemId)!.deletedLength = 2
+    local.blocks.pop()
+    head.appendLine(line(20), { authorUuid: relay })
+    const merged = merge(base, local, head)
+    expect(live(merged).map(block => block.line!.points[0]!.x)).toEqual([20])
+    expect(merged.findLineItem(first.itemId)?.deletedLength).toBe(1)
+    expect(merged.findLineItem(second.itemId)?.leftId).toEqual(first.itemId)
+    expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
+})
+
+test('nested erase records survive new strokes only while unchanged in all three files', () => {
+    const initial = RmDocument.empty(owner)
+    const erase = (x: number) => {
+        const row = initial.appendLine(line(x), { authorUuid: owner })
+        initial.tombstone(row.itemId)
+        return row
+    }
+    const outer = erase(10), inner = erase(11), last = erase(12)
+    outer.deletedLength = 3
+    const { base, local, head } = branches(initial)
+    local.appendLine(line(20), { authorUuid: tablet })
+    head.appendLine(line(30), { authorUuid: relay })
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        for (const mirror of [true, false]) {
+            const merged = RmDocument.parse(resolve(base, a, b, mirror)!)
+            expect(live(merged).length).toBe(2)
+            for (const row of [outer, inner, last]) expect(merged.findLineItem(row.itemId)).toEqual(row)
+            expect(resolve(base, a, merged, mirror)).toEqual(merged.serialize())
+        }
+    }
+    const changed = local.findLineItem(inner.itemId)!
+    changed.deletedLength = 4
+    expect(resolve(base, local, head)).toBeUndefined()
+    changed.deletedLength = 1
+    changed.leftId = crdtId(0, 0)
+    expect(resolve(base, head, local)).toBeUndefined()
+    local.blocks.splice(local.blocks.indexOf(changed), 1)
+    expect(resolve(base, local, head, false)).toBeUndefined()
+
+    // The two inner erases cross, even though the outer erase contains both.
+    outer.deletedLength = 8
+    inner.deletedLength = 3
+    last.deletedLength = 4
+    const bad = branches(initial)
+    bad.local.appendLine(line(20), { authorUuid: tablet })
+    expect(resolve(bad.base, bad.local, bad.head)).toBeUndefined()
+})
+
+test('new pens preserve an older erase spanning a root layer membership', () => {
+    const initial = RmDocument.empty(owner)
+    const parentId = initial.defaultLayerId()!
+    const erase = initial.appendLine(line(1), { authorUuid: owner, parentId })
+    initial.tombstone(erase.itemId)
+    initial.createLayer('Second', { authorUuid: owner })
+    const anchor = initial.appendLine(line(2), { authorUuid: owner, parentId })
+    initial.tombstone(anchor.itemId)
+    erase.deletedLength = anchor.itemId.part2 - erase.itemId.part2
+    anchor.leftId = crdtId(erase.itemId.part1, anchor.itemId.part2 - 1)
+    const { base, local, head } = branches(initial)
+    const pen = local.appendLine(line(20), { authorUuid: tablet, parentId })
+    head.appendLine(line(30), { authorUuid: relay, parentId })
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        const merged = merge(base, a, b)
+        expect(live(merged)).toHaveLength(2)
+        expect(merged.layers()).toEqual(initial.layers())
+        for (const row of [erase, anchor]) expect(merged.findLineItem(row.itemId)).toEqual(row)
+        expect(resolve(base, a, merged, false)).toEqual(merged.serialize())
+    }
+    // A second append must preserve browser ownership of the first pen.
+    const overlay = new TextEncoder().encode(JSON.stringify({ shapes: [{
+        shapeId: 'shape:pen', kind: 'draw-native', props: {}, state: 'live', x: 0, y: 0, rotation: 0,
+        renderRevision: 'rev', version: { ts: 1, actor: tablet },
+        rendered: [{ partKey: 'whole', contentHash: 'hash', items: [{ authorUuid: tablet, clock: pen.itemId.part2 }] }],
+    }] }))
+    const project = () => {
+        const check = new Changes()
+        const after = RmDocument.parse(local.serialize())
+        after.appendLine(line(40), { authorUuid: relay, parentId })
+        check.put(owner + '/ink', local.serialize(), after.serialize())
+        return check.project(owner, local.serialize(), overlay)
+    }
+    expect(project()).toEqual(overlay)
+    // A range covering a live pen remains ambiguous.
+    local.findLineItem(erase.itemId)!.deletedLength += 2
+    expect(project).toThrow('Conflicting shape projections')
+    local.findLineItem(erase.itemId)!.deletedLength -= 2
+    pen.line!.tool = Pen.ERASER
+    expect(resolve(base, local, head)).toBeUndefined()
+    pen.line!.tool = Pen.FINELINER_2
+    local.findLineItem(erase.itemId)!.deletedLength--
+    expect(resolve(base, head, local)).toBeUndefined()
+})
+
+test('simultaneous ink and text cannot claim the same author clock', () => {
+    const { base, local, head } = branches()
+    createRootText(local)
+    const typed = insertText(local, null, 'New typing', { authorUuid: owner })
+    const stroke = head.appendLine(line(20), { authorUuid: owner })
+    expect(typed).toEqual(stroke.itemId)
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+for (const nested of [false, true]) {
+    test(`erasing a layer cannot hide concurrent ${nested ? 'nested' : 'direct'} ink`, () => {
+        const initial = RmDocument.empty(owner)
+        const layer = initial.defaultLayerId()!
+        let parent = layer
+        if (nested) {
+            parent = initial.createLayer('Nested', { authorUuid: owner })
+            const group = initial.blocks.find(block => block.type === 'sceneGroupItem'
+                && block.nodeId?.part2 === parent.part2)
+            if (group?.type !== 'sceneGroupItem') throw new Error('missing nested group')
+            group.parentId = layer
+            group.leftId = crdtId(0, 0)
+        }
+        const old = initial.appendLine(line(10), { authorUuid: owner, parentId: parent })
+        const base = initial.serialize()
+        const local = RmDocument.parse(base)
+        local.tombstone(old.itemId)
+        const head = RmDocument.parse(base)
+        const erased = local.blocks.find(block => block.type === 'sceneGroupItem'
+            && block.nodeId?.part2 === layer.part2)
+        if (erased?.type !== 'sceneGroupItem') throw new Error('missing erased layer')
+        erased.deletedLength = 1
+        erased.nodeId = null
+        head.appendLine(line(20), { authorUuid: relay, parentId: parent })
+        if (nested) head.setLayerVisible(layer, false, { authorUuid: relay })
+        for (const observed of [true, false]) {
+            for (const [draft, live] of [[local, head], [head, local]] as const) {
+                const result = resolve(base, draft, live, observed)!
+                const doc = RmDocument.parse(result)
+                expect(doc.layers().map(l => [l.nodeId, l.visible])).toEqual([[layer, !nested]])
+                expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
+                expect(merge_scene(base, draft.serialize(), result, observed, [])).toEqual(result)
+                const later = RmDocument.parse(result)
+                const membership = later.blocks.find(b => b.type === 'sceneGroupItem' && b.nodeId?.part2 === layer.part2)
+                if (membership?.type !== 'sceneGroupItem') throw Error('Missing membership')
+                membership.deletedLength = 1
+                membership.nodeId = null
+                const deletion = merge_scene(result, later.serialize(), result, observed, [])
+                expect(RmDocument.parse(deletion!).layers()).toHaveLength(0)
+            }
+        }
+    })
+}
+
+test('ink follows a moved group without restoring its deleted parent', () => {
+    const moved = RmDocument.empty(owner)
+    const outer = moved.blocks.find(b => b.type === 'sceneGroupItem')!
+    const inner = moved.createLayer('Moved', { authorUuid: owner })
+    const link = moved.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
+    link.parentId = outer.nodeId!
+    link.leftId = crdtId(0, 0)
+    const base = moved.serialize()
+    const peer = RmDocument.parse(base)
+    peer.appendLine(line(30), { authorUuid: tablet, parentId: inner })
+    moved.setLayerVisible(outer.nodeId!, false, { authorUuid: owner })
+    const id = crdtId(link.itemId.part1, 999)
+    moved.blocks.push({ ...link, itemId: id, parentId: outer.parentId, leftId: outer.itemId })
+    for (const item of [outer, link]) {
+        item.deletedLength = 1
+        item.nodeId = null
+    }
+    const hidden = RmDocument.parse(moved.serialize())
+    hidden.createLayer('Detached', { authorUuid: owner })
+    const unreachable = hidden.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
+    unreachable.parentId = link.parentId
+    unreachable.leftId = link.itemId
+    for (const observed of [false, true]) for (const [draft, head] of [[moved, peer], [peer, moved]] as const) {
+        expect(resolve(base, draft === moved ? hidden : peer, head === moved ? hidden : peer, observed)).toBeUndefined()
+        const result = resolve(base, draft, head, observed)!
+        const doc = RmDocument.parse(result)
+        expect(doc.layers().map(l => l.nodeId)).toEqual([inner])
+        expect([...doc.tree().walk()].map(([, item]) => item.kind)).toEqual(['group', 'line'])
+        expect(merge_scene(base, draft.serialize(), result, observed, [])).toEqual(result)
+        const later = doc.blocks.filter(b => b.type === 'sceneGroupItem').at(-1)!
+        later.deletedLength = 1
+        later.nodeId = null
+        expect(RmDocument.parse(merge_scene(result, doc.serialize(), result, observed, [])!).layers()).toHaveLength(0)
+        for (const detached of [link.parentId, crdtId(1, 998)]) {
+            const selected = RmDocument.parse(moved.serialize())
+            selected.blocks.find(b => b.type === 'sceneInfo')!.currentLayer = lww(crdtId(1, 1000), detached)
+            expect(resolve(base, draft === moved ? selected : peer, head === moved ? selected : peer, observed)).toBeUndefined()
+        }
+    }
+})
+
+for (const hasRootText of [false, true]) {
+    test(`cyclic text cannot be imported into a page ${hasRootText ? 'with' : 'without'} existing text`, () => {
+        const initial = RmDocument.empty(owner)
+        if (hasRootText) createRootText(initial)
+        const { base, local, head } = branches(initial)
+        if (!hasRootText) createRootText(local)
+        const id = insertText(local, null, 'Cyclic', { authorUuid: tablet })
+        local.rootTextBlock!.textItems[0]!.leftId = id
+        head.appendLine(line(20), { authorUuid: relay })
+        expect(resolve(base, local, head)).toBeUndefined()
+    })
+}
+
+const localImage = 'de000000-0000-4000-a000-000000000001'
+const headImage = 'de000000-0000-4000-a000-000000000002'
+
+function addImage(doc: RmDocument, author: string, uuid: string, register = true, ext = 'png') {
+    const slot = doc.resolveAuthor(author)
+    const timestamp = crdtId(slot, doc.maxClock() + 1)
+    if (register) doc.blocks.push({
+        type: 'sceneImageInfo', version: { min: 3, current: 3 }, extraData: new Uint8Array(),
+        images: [{ uuid, filename: lww(timestamp, `${uuid}.${ext}`), flags: lww(timestamp, Uint8Array.of(17, 0)) }],
+    })
+    return doc.appendImage({
+        kind: 'image', uuid: lww(timestamp, uuidToBytesLE(uuid)), timestamp, filename: null,
+        vertices: [0, 300, 0, 0, 200, 300, 1, 0, 200, 600, 1, 1, 0, 600, 0, 1],
+        indices: [0, 1, 2, 2, 3, 0],
+    }, { authorUuid: author })
+}
+
+test('unassigned timestamps stay on the original strokes and photos', () => {
+    const initial = RmDocument.empty(owner)
+    const pen = initial.appendLine(line(10), { authorUuid: owner })
+    const photo = addImage(initial, owner, localImage)
+    const missing = crdtId(2, 99)
+    pen.line!.timestamp = missing
+    photo.image!.timestamp = missing
+    photo.image!.uuid = lww(missing, photo.image!.uuid.value)
+    photo.extraValueData = Uint8Array.of(0x5f, 1, 7)
+    const { base, local, head } = branches(initial)
+    local.appendLine(line(20), { authorUuid: tablet })
+    head.appendLine(line(30), { authorUuid: relay })
+    const assets = [`${localImage}.png`]
+    expect(resolve(base, local, head)).toBeUndefined()
+    const result = resolve(base, local, head, true, assets)!
+    const merged = RmDocument.parse(result)
+    expect(live(merged)).toHaveLength(3)
+    expect(live(merged)[0]).toEqual(pen)
+    expect(merged.blocks.find(b => b.type === 'sceneImageItem')).toEqual(photo)
+    expect(merged.blocks.some(b => b.type === 'authorIds' && b.authors.has(2))).toBe(false)
+    live(local)[0]!.line!.timestamp = crdtId(2, 100)
+    expect(resolve(base, local, head, true, assets)).toBeUndefined()
+})
+
+test('independently verified new native image retains both branches and is repeatable', () => {
+    const { base, local, head } = branches()
+    addImage(local, tablet, localImage)
+    addImage(head, relay, headImage)
+    expect(resolve(base, local, head)).toBeUndefined()
+    const assets = [`${localImage}.png`]
+    const result = resolve(base, local, head, true, assets)!
+    const merged = RmDocument.parse(result)
+    expect([...merged.tree().walk()].flatMap(([, item]) => item.kind === 'image' ? [item.filename] : []).sort())
+        .toEqual([`${localImage}.png`, `${headImage}.png`].sort())
+    expect(merge_scene(base, local.serialize(), result, true, assets)).toEqual(result)
+})
+
+for (const removed of [false, true]) {
+    test(`native image registration cannot replace an asset ${removed ? 'removed after the checkpoint' : 'already at head'}`, () => {
+        const initial = RmDocument.empty(owner)
+        addImage(initial, owner, localImage)
+        const { base, local, head } = branches(initial)
+        const registry = local.blocks.find(block => block.type === 'sceneImageInfo')
+        if (!registry) throw new Error('missing image registry')
+        registry.images[0]!.filename = lww(crdtId(1, 900), `${localImage}.jpg`)
+        if (removed) {
+            head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneImageItem'), 1)
+            head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneImageInfo'), 1)
+        } else {
+            head.appendLine(line(20), { authorUuid: relay })
+        }
+        expect(resolve(base, local, head, true, [`${localImage}.jpg`])).toBeUndefined()
+    })
+}
+
+test('an image placement cannot acquire its registration from another branch', () => {
+    const { base, local, head } = branches()
+    addImage(local, tablet, localImage, false)
+    addImage(head, relay, localImage)
+    expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+})
+
+test('an image registration alone cannot be grafted onto a head placement', () => {
+    const { base, local, head } = branches()
+    addImage(local, tablet, localImage)
+    local.blocks.pop()
+    addImage(head, relay, localImage, false)
+    expect(resolve(base, local, head, true, [`${localImage}.png`])).toBeUndefined()
+})
+
+test('native glyph changes defer without PDF source identity', () => {
+    const { base, local, head } = branches()
+    const slot = local.resolveAuthor(tablet)
+    local.blocks.push({
+        type: 'sceneGlyphItem', version: { min: 1, current: 1 },
+        parentId: local.defaultLayerId()!, itemId: crdtId(slot, 100), leftId: crdtId(0, 0), rightId: crdtId(0, 0),
+        deletedLength: 0, extraData: new Uint8Array(), extraValueData: new Uint8Array(),
+        glyph: {
+            kind: 'glyphRange', start: 5, length: 3, text: 'pdf',
+            color: PenColor.YELLOW, rectangles: [{ x: 1, y: 2, w: 15, h: 10 }],
+        },
+    })
+    head.appendLine(line(10), { authorUuid: relay })
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('an update to a layer whose membership disappeared at head is deferred', () => {
+    const initial = RmDocument.empty(owner)
+    const layer = initial.defaultLayerId()!
+    const { base, local, head } = branches(initial)
+    local.setLayerVisible(layer, false, { authorUuid: tablet })
+    head.blocks.splice(head.blocks.findIndex(block => block.type === 'sceneGroupItem'), 1)
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('a paragraph style update cannot silently target text erased at head', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const anchor = insertText(initial, null, '\nSecond paragraph', { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    setParagraphStyle(local, anchor, ParagraphStyle.HEADING, { authorUuid: tablet })
+    deleteText(head, [anchor])
+    expect(resolve(base, local, head)).toBeUndefined()
+})
+
+test('a new item colliding with a head-only tombstone defers instead of silently dropping the addition', () => {
+    const { base, local, head } = branches()
+    local.appendLine(line(10), { authorUuid: tablet })
+    const erased = head.appendLine(line(20), { authorUuid: tablet })
+    head.tombstone(erased.itemId)
+    expect(resolve(base, local, head)).toBeUndefined()
+})

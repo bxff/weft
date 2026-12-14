@@ -12,11 +12,9 @@
         Turning on Developer Mode <strong>factory-resets the tablet</strong>. Save an editable copy of any notebook you need.
     </p>
     <p class="my-2">
-        USB saves the tablet’s native files. To keep synced browser shapes editable, save a
-        <a href="/docs/editing#download-your-notes" class="wf-link">synced-library export</a>
-        from hosted Weft. If you enabled
-        <a href="/docs/self-hosting-operations#optional-tablet-recovery-checkpoints" class="wf-link">tablet recovery checkpoints</a>,
-        copy them off the tablet separately before a reset.
+        USB saves the tablet’s native files. If you already use Weft, sync first and keep an
+        <a href="/docs/editing#download-your-notes" class="wf-link">encrypted export</a>
+        for browser shapes and history. Save your recovery key separately.
     </p>
 
     <fieldset class="my-3">
@@ -53,7 +51,7 @@
         <h3 class="backup-subhead">2.2. Back up from Terminal.</h3>
         <p class="my-2">
             On the tablet, download any cloud-only notebooks first. Without Connect, some notebooks outside
-            the <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
+            reMarkable’s <a href="https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription"
                 class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a> may exist only on the tablet.
         </p>
         <p class="my-2">

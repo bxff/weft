@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startCloud } from "../../apps/cloud/src/server";
 import { RmDocument } from "../../packages/rm-format/src/index";
-import { encodeSnapshot } from "../../packages/sync-engine/src/index";
+import {
+  Changes,
+  init,
+  Library,
+  MemoryStorage,
+} from "../../device/revisions/client";
 import { strokeLines } from "./notebook";
 
 test("normalized drawing coordinates map to native page space", () => {
@@ -28,181 +33,108 @@ test("normalized drawing coordinates map to native page space", () => {
   ).toThrow();
 });
 
-test("creates and imports into a relay notebook, then appends revision-aware ink and text", async () => {
-  const previous = process.env.CLOUD_DEV_USER;
-  const previousHost = process.env.HOST;
-  process.env.CLOUD_DEV_USER = "1";
-  process.env.HOST = "127.0.0.1";
-  const relay = startCloud({ port: 0, db: ":memory:" });
+test("make-rm generates a native page for an encrypted notebook", async () => {
   const tmp = await mkdtemp(join(tmpdir(), "weft-notebook-test-"));
-  try {
-    const origin = `http://127.0.0.1:${relay.port}`;
-    const session = "dev:private-cli-test";
-    const response = await fetch(origin + "/api/keys", {
-      method: "POST",
-      headers: {
-        authorization: "Bearer " + session,
-        "Content-Type": "application/json",
-      },
-      body: "{}",
-    });
-    expect(response.ok).toBe(true);
-    const { key } = (await response.json()) as { key: string };
-    const entry = join(import.meta.dir, "notebook.ts");
-    const exec = async (...args: string[]) => {
-      const child = Bun.spawn([process.execPath, entry, ...args], {
-        env: {
-          ...process.env,
-          WEFT_URL: origin,
-          WEFT_API_KEY: key,
-          WEFT_SESSION_TOKEN: session,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [output, error, status] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-        child.exited,
-      ]);
-      return { status, output, error };
-    };
-    const invoke = async (...args: string[]) => {
-      const { status, output, error } = await exec(...args);
-      if (status !== 0) throw Error(error);
-      return JSON.parse(output);
-    };
-    const strokes = join(tmp, "stroke.json");
-    const original = join(tmp, "import.rm");
-    const downloaded = join(tmp, "download.rm");
-    const text = join(tmp, "text.txt");
-    await Bun.write(
+  const author = crypto.randomUUID();
+  const input = [
+    {
+      points: [
+        [0.1, 0.2],
+        [0.8, 0.6],
+      ],
+    },
+  ];
+  const entry = join(import.meta.dir, "notebook.ts");
+  const strokes = join(tmp, "stroke.json");
+  const page = join(tmp, "page.rm");
+  const make = (output: string) =>
+    Bun.spawnSync([
+      process.execPath,
+      "--no-env-file",
+      entry,
+      "make-rm",
       strokes,
-      JSON.stringify([
-        {
-          points: [
-            [0.1, 0.2],
-            [0.8, 0.6],
-          ],
-        },
-      ]),
-    );
-    await Bun.write(text, "Developer fixture");
-    await invoke("make-rm", strokes, original);
-    const requestId = crypto.randomUUID();
-    const broken = join(tmp, "broken.rm");
-    const valid = new Uint8Array(await Bun.file(original).arrayBuffer());
-    for (let length = 1; length <= 7; length++) {
-      await Bun.write(broken, Buffer.concat([valid, Buffer.alloc(length)]));
-      const refusal = await exec(
-        "import-rm",
-        broken,
-        "Bad fixture",
-        "--request-id",
-        crypto.randomUUID(),
-      );
-      expect(refusal.status).toBe(1);
-    }
-    expect((await invoke("list")).documents).toHaveLength(0);
-    const first = await invoke(
-      "import-rm",
-      original,
-      "Synthetic dev test",
-      "--request-id",
-      requestId,
-    );
-    expect(
-      await invoke(
-        "import-rm",
-        original,
-        "Synthetic dev test",
-        "--request-id",
-        requestId,
+      output,
+      "--id",
+      author,
+    ]);
+  let ink: Uint8Array<ArrayBuffer>;
+  try {
+    await Bun.write(strokes, JSON.stringify(input));
+    const generated = make(page);
+    expect(generated.exitCode).toBe(0);
+    ink = await Bun.file(page).bytes();
+    expect(JSON.parse(generated.stdout.toString())).toEqual({
+      file: page,
+      bytes: ink.length,
+      strokes: 1,
+    });
+    expect(make("-").stdout).toEqual(Buffer.from(ink));
+    await Bun.write(strokes, "[]");
+    expect(make(page).exitCode).toBe(1);
+    expect(await Bun.file(page).bytes()).toEqual(ink);
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+
+  await init({
+    module_or_path: await Bun.file(
+      join(
+        import.meta.dir,
+        "../../device/target/revisions/weft_revisions_bg.wasm",
       ),
-    ).toEqual(first);
-    expect(
-      (
-        await exec(
-          "import-rm",
-          original,
-          "Different input",
-          "--request-id",
-          requestId,
-        )
-      ).status,
-    ).toBe(1);
-    const catalog = await invoke("list");
-    const id = first.id as string;
-    const pageID = catalog.documents.find(
-      (doc: { id: string }) => doc.id === id,
-    ).pages[0].id as string;
-    const { revision: base } = await invoke("rm-get", id, pageID, downloaded);
-    const revision = (
-      await invoke("append-strokes", id, pageID, strokes, "--revision", base)
-    ).revision;
-    expect(revision).not.toBe(base);
-    expect(
-      (await exec("append-strokes", id, pageID, strokes, "--revision", base))
-        .status,
-    ).toBe(1);
-    await invoke("rm-get", id, pageID, downloaded);
-    const withTwoLines = RmDocument.parse(
-      await Bun.file(downloaded).arrayBuffer(),
+    ).arrayBuffer(),
+  });
+  const relay = startCloud({ port: 0, testLocal: true });
+  const origin = "http://127.0.0.1:" + relay.port;
+  const { key } = relay.store.mintApiKey("owner", "fixtures");
+  const token = async () => key;
+  try {
+    const library = await Library.create(origin, token, new MemoryStorage());
+    const id = await library.createItem("notebook", "Scratch");
+    expect(await library.createItem("notebook", "Scratch", "", id)).toBe(id);
+    await expect(
+      library.createItem("notebook", "Different", "", id),
+    ).rejects.toThrow("already in use");
+    const { book, tip } = await library.open(id);
+    const name = (await book.pages(tip))[0]!;
+    const path = name + "/ink";
+    const put = (base: string, previous: Uint8Array, next: Uint8Array) => {
+      const change = new Changes();
+      change.put(path, previous, next);
+      return book.saveEdit(base, change);
+    };
+    const first = await put(tip, (await book.read(tip, path))!, ink);
+    const scene = RmDocument.parse(ink);
+    scene.appendLines(strokeLines(input), { authorUuid: author });
+    const second = await put(first, ink, scene.serialize());
+    await expect(put(first, ink, scene.serialize())).rejects.toThrow(
+      "Page changed",
     );
-    const authors = [...withTwoLines.authorTable().values()];
-    const publish = await fetch(
-      origin + `/api/documents/${id}/pages/${pageID}/snapshot`,
-      {
-        method: "PUT",
-        headers: { "x-api-key": key, "x-base-revision": revision },
-        body: Buffer.from(
-          encodeSnapshot(withTwoLines.serialize(), { shapes: [] }),
-        ),
-      },
+    await book.saveText(second, name, "Developer fixture");
+    expect(await book.syncEditor()).toEqual([]);
+    const backup = library.keyFile;
+    book.close();
+    library.close();
+
+    const copy = await Library.recover(
+      backup,
+      origin,
+      token,
+      new MemoryStorage(),
     );
-    expect(publish.ok).toBe(true);
-    const opHead = (await invoke("rm-get", id, pageID, downloaded)).revision;
-    expect(opHead).toMatch(/^ops:/);
+    const { book: reader, tip: current } = await copy.open(id);
+    expect(await reader.read(first, path)).toEqual(ink);
+    expect(await reader.text(current, name)).toBe("Developer fixture");
+    const result = RmDocument.parse((await reader.read(current, path))!);
     expect(
-      (
-        await invoke(
-          "append-strokes",
-          id,
-          pageID,
-          strokes,
-          "--revision",
-          opHead,
-        )
-      ).revision,
-    ).not.toBe(opHead);
-    await invoke("rm-get", id, pageID, downloaded);
-    const appended = RmDocument.parse(await Bun.file(downloaded).arrayBuffer());
-    expect([...appended.authorTable().values()]).toEqual(authors);
-    const baseText = await invoke("text-get", id, pageID);
-    expect(
-      (
-        await invoke(
-          "text-put",
-          id,
-          pageID,
-          text,
-          "--revision",
-          baseText.revision,
-        )
-      ).text,
-    ).toBe("Developer fixture");
-    await invoke("rm-get", id, pageID, downloaded);
-    const page = RmDocument.parse(await Bun.file(downloaded).arrayBuffer());
-    expect(
-      [...page.tree().walk()].filter(([, value]) => value.kind === "line"),
-    ).toHaveLength(3);
-    expect(page.rootTextBlock).toBeTruthy();
+      [...result.tree().walk()].filter(([, item]) => item.kind === "line"),
+    ).toHaveLength(2);
+    expect([...result.authorTable().values()]).toContain(author);
+    reader.close();
+    copy.close();
   } finally {
     relay.stop();
-    await rm(tmp, { recursive: true, force: true });
-    if (previous === undefined) delete process.env.CLOUD_DEV_USER;
-    else process.env.CLOUD_DEV_USER = previous;
-    if (previousHost === undefined) delete process.env.HOST;
-    else process.env.HOST = previousHost;
+    relay.store.close();
   }
 });

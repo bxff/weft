@@ -1,20 +1,16 @@
-//! rmsyncd — the Weft tablet daemon. A pure sync agent (D-Bus rm-sync shim,
-//! file watching, mirroring to the hosted store in cloud.rs); not an app/API
-//! server. The only HTTP surface is a loopback health endpoint for `weft doctor`.
+//! The tablet companion records encrypted history, watches native files and
+//! answers the editor on D-Bus. Only the local health check uses HTTP here.
 
 mod ab_survival;
-mod cloud;
 mod dbus;
+mod encrypted;
 mod native_capture;
 #[cfg(target_os = "linux")]
 mod paired;
-mod recovery;
 mod server;
 #[cfg(target_os = "linux")]
 mod stock_worker;
 mod store;
-#[cfg(any(test, feature = "legacy-relay-updates"))]
-mod update;
 mod watch;
 
 use futures_util::TryStreamExt;
@@ -60,103 +56,42 @@ fn stock_service_excluded() -> bool {
         })
 }
 
-/// Older installed service units may still lack the boot condition.
-fn restore_stock_for_old_unit() {
-    if std::env::var_os("INVOCATION_ID").is_none()
-        || !std::env::current_exe().is_ok_and(|path| path == Path::new("/home/root/weft/rmsyncd"))
-    {
-        return;
+// Setup holds this lock until the service, bus owner and editor pass
+// their checks. A failed installation must not start exchanging notes.
+fn setup_pending(path: &Path) -> bool {
+    if path.with_extension("busy").try_exists().unwrap_or(true) {
+        return true;
     }
-    let own_pid = std::process::id().to_string();
-    let owner = std::process::Command::new("/usr/bin/systemctl")
-        .args(["show", "--property=MainPID", "--value", "weft.service"])
-        .output();
-    if !owner.is_ok_and(|result| {
-        result.status.success() && String::from_utf8_lossy(&result.stdout).trim() == own_pid
-    }) {
-        return;
-    }
-    restore_stock_and_stop_weft(|args| {
-        std::process::Command::new("/usr/bin/systemctl")
-            .args(args)
-            .status()
-            .is_ok_and(|status| status.success())
-    });
-}
-
-fn restore_stock_and_stop_weft(mut systemctl: impl FnMut(&[&str]) -> bool) {
-    if !systemctl(&["is-active", "--quiet", "rm-sync.service"]) {
-        for args in [
-            &["unmask", "rm-sync.service"][..],
-            &["unmask", "--runtime", "rm-sync.service"],
-            &["start", "--no-block", "rm-sync.service"],
-        ] {
-            if !systemctl(args) {
-                eprintln!("dbus: stock service recovery failed at {}", args.join(" "));
-            }
-        }
-    }
-    // Queue this last. systemd can terminate this process as soon as it accepts
-    // the stop. An explicit stop also suppresses the old unit's Restart=always.
-    if !systemctl(&["stop", "--no-block", "weft.service"]) {
-        eprintln!("dbus: could not stop the incompatible Weft service");
-    }
-}
-
-#[cfg(test)]
-mod incompatible_unit_tests {
-    use super::{restore_stock_and_stop_weft, stock_writer_excluded};
-
-    #[test]
-    fn stock_service_must_be_masked_and_idle() {
-        let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
-        assert!(stock_writer_excluded(safe));
-        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
-        for unsafe_state in [
-            safe.replace("masked", "disabled"),
-            safe.replace("inactive", "deactivating"),
-            safe.replace("MainPID=0", "MainPID=500"),
-            safe.replace("ControlPID=0", "ControlPID=500"),
-            safe.replace("ControlPID=0\n", ""),
-            format!("{safe}MainPID=500\n"),
-        ] {
-            assert!(!stock_writer_excluded(&unsafe_state));
-        }
-    }
-
-    #[test]
-    fn fallback_leaves_stock_running_and_stops_the_old_restart_loop() {
-        for stock_active in [true, false] {
-            let mut calls = Vec::new();
-            restore_stock_and_stop_weft(|args| {
-                calls.push(args.join(" "));
-                args[0] != "is-active" || stock_active
-            });
-            let mut expected = vec!["is-active --quiet rm-sync.service"];
-            if !stock_active {
-                expected.extend([
-                    "unmask rm-sync.service",
-                    "unmask --runtime rm-sync.service",
-                    "start --no-block rm-sync.service",
-                ]);
-            }
-            expected.push("stop --no-block weft.service");
-            assert_eq!(calls, expected);
-        }
+    match std::fs::File::open(path.with_extension("lock")) {
+        Ok(lock) => lock.try_lock_shared().is_err(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
 #[tokio::main]
 async fn main() {
-    // A panicked tokio task must never leave a half-alive daemon (e.g. WS
-    // keepalive alive while the sync loop is dead = silently stops syncing).
-    // Fail fast: log, exit, systemd relaunches, startup reconcile self-heals.
+    // A failed worker must not leave a healthy-looking daemon.
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_panic(info);
         eprintln!("rmsyncd: panic in a task; exiting for systemd relaunch");
         std::process::exit(101);
     }));
+    if std::env::args_os().any(|arg| {
+        let flag = arg.as_encoded_bytes();
+        flag == b"--check-encrypted-profile" || flag.starts_with(b"--check-encrypted-profile=")
+    }) {
+        if encrypted::preflight(&std::env::args_os().skip(1).collect::<Vec<_>>()).await.is_err() {
+            eprintln!("Invalid encrypted profile or a different tablet pairing");
+            std::process::exit(78);
+        }
+        println!("weft-encrypted-profile=v1");
+        return;
+    }
+    if std::env::args().any(|arg| arg.split('=').next() == Some("--publish-native-branch")) {
+        eprintln!("Staged page uploads have been retired. Keep both local files.");
+        std::process::exit(2);
+    }
     let xochitl_dir = PathBuf::from(
         arg("--xochitl-dir").unwrap_or_else(|| native_capture::LIVE_ROOT.to_string()),
     );
@@ -171,12 +106,16 @@ async fn main() {
             {
                 return Err("paired sync requires the live tablet and current firmware interface".into());
             }
-            paired::Profile::load(Path::new(&profile))?
-                .check(live_root, Path::new(&config), flag("--require-paired-seed"))
-                .await
+            let activation = if flag("--require-paired-seed") {
+                paired::Activation::Install
+            } else {
+                paired::Activation::Check
+            };
+            paired::Peer::open(Path::new(&profile), Path::new(&config), live_root, activation).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
         }.await;
         match check {
-            Ok(()) => println!("weft-paired-profile=v1"),
+            Ok(()) => println!("weft-paired-profile=v2"),
             Err(error) => {
                 eprintln!("paired sync preflight: {error}");
                 std::process::exit(78);
@@ -184,12 +123,18 @@ async fn main() {
         }
         return;
     }
+    if flag("--paired-account-sha256") && (!cfg!(target_os = "linux")
+        || !flag("--prepare-paired-migration") || !flag("--stock-working") || xochitl_dir != live_root
+        || !arg("--paired-account-sha256").as_deref().is_some_and(native_capture::is_digest))
+    {
+        eprintln!("The account digest requires a paired migration on the tablet.");
+        std::process::exit(2);
+    }
     if flag("--prepare-paired-migration") {
         if flag("--paired-profile")
             || flag("--stage-native-capture")
             || flag("--watch-native-captures")
             || flag("--receive-native-capture")
-            || flag("--publish-native-branch")
         {
             eprintln!("Paired migration preparation is a separate command");
             std::process::exit(2);
@@ -218,9 +163,13 @@ async fn main() {
             if let Some(working) = stock_working {
                 receipt.stage_stock(Path::new(&working), Path::new(&editor), Path::new(&stock), &xochitl_dir)?;
             }
-            Ok(receipt)
+            #[cfg(target_os = "linux")]
+            if let Some(account) = arg("--paired-account-sha256") {
+                return Ok(serde_json::json!(paired::Profile::prepare(receipt, account)?));
+            }
+            Ok(serde_json::json!(receipt))
         }) {
-            Ok(receipt) => println!("{}", serde_json::json!(receipt)),
+            Ok(receipt) => println!("{receipt}"),
             Err(error) => {
                 eprintln!("paired migration: {error}");
                 std::process::exit(1);
@@ -229,11 +178,8 @@ async fn main() {
         return;
     }
     if flag("--stage-native-capture") {
-        if flag("--watch-native-captures")
-            || flag("--receive-native-capture")
-            || flag("--publish-native-branch")
-        {
-            eprintln!("Native capture staging, recovery and publication are separate commands");
+        if flag("--watch-native-captures") || flag("--receive-native-capture") {
+            eprintln!("Native capture staging and recovery are separate commands");
             std::process::exit(2);
         }
         let (Some(inbox), Some(local), Some(incoming), Some(capture), Some(doc), Some(page)) = (
@@ -257,7 +203,8 @@ async fn main() {
             }
         };
         match native_capture::stage(
-            Path::new(&inbox), Path::new(&local), Path::new(&incoming), &xochitl_dir, &capture, &doc, &page, absent,
+            Path::new(&inbox), (Path::new(&local), Path::new(&incoming)),
+            &xochitl_dir, &capture, &doc, &page, absent,
         ) {
             Ok(receipt) => println!("{}", serde_json::json!({
                 "status": receipt.status,
@@ -272,8 +219,8 @@ async fn main() {
         return;
     }
     if flag("--watch-native-captures") {
-        if flag("--receive-native-capture") || flag("--publish-native-branch") {
-            eprintln!("Native capture watch, one-shot recovery and branch publication are separate commands");
+        if flag("--receive-native-capture") {
+            eprintln!("Native capture watch and one-shot recovery are separate commands");
             std::process::exit(2);
         }
         let (Some(inbox), Some(spool)) = (arg("--watch-native-captures"), arg("--capture-spool"))
@@ -294,10 +241,6 @@ async fn main() {
             eprintln!("Usage: rmsyncd --receive-native-capture MANIFEST --capture-spool DIRECTORY --xochitl-dir DIRECTORY");
             std::process::exit(2);
         };
-        if flag("--publish-native-branch") {
-            eprintln!("Native capture recovery and branch publication are separate commands");
-            std::process::exit(2);
-        }
         match native_capture::receive(Path::new(&manifest), Path::new(&spool), &xochitl_dir) {
             Ok(directory) => println!("{}", serde_json::json!({
                 "status": "held",
@@ -306,23 +249,6 @@ async fn main() {
             })),
             Err(error) => {
                 eprintln!("native capture: could not retain the page versions: {error}");
-                std::process::exit(1);
-            }
-        }
-        return;
-    }
-    if flag("--publish-native-branch") {
-        let (Some(manifest), Some(config)) =
-            (arg("--publish-native-branch"), arg("--cloud-config"))
-        else {
-            eprintln!("Usage: rmsyncd --publish-native-branch MANIFEST --cloud-config CONFIG");
-            std::process::exit(2);
-        };
-        let manifest = std::path::Path::new(&manifest);
-        match cloud::publish_native_branch(manifest, &config.into(), &xochitl_dir).await {
-            Ok(receipt) => println!("{receipt}"),
-            Err(error) => {
-                eprintln!("cloud: native branch was not confirmed: {error}");
                 std::process::exit(1);
             }
         }
@@ -363,44 +289,33 @@ async fn main() {
         .trim()
         .to_string();
 
-    #[cfg(target_os = "linux")]
-    let paired = match arg("--paired-profile") {
-        Some(path) if !no_dbus && stock_override.is_none() && xochitl_dir == live_root => {
-            let opened = paired::Profile::load(Path::new(&path)).and_then(|profile| {
-                let peer = std::sync::Arc::new(paired::Peer::open(&profile, live_root)?);
-                Ok((profile, peer))
-            });
-            match opened {
-                Ok(profile) => Some(profile),
-                Err(error) => {
-                    eprintln!("paired sync: {error}");
-                    std::process::exit(78);
-                }
-            }
-        }
-        _ if flag("--paired-profile") => {
-            eprintln!("paired sync: a profile requires the live tablet service");
-            std::process::exit(78);
-        }
-        _ => None,
-    };
     let cloud_config_path = PathBuf::from(
         arg("--cloud-config").unwrap_or_else(|| "/home/root/weft/cloud.json".to_string()),
     );
-    #[cfg(target_os = "linux")]
-    let config = if let Some((profile, _)) = &paired {
-        match profile.editor_config(&cloud_config_path) {
-            Ok(config) => Some(config),
-            Err(error) => {
-                eprintln!("paired sync: {error}");
-                std::process::exit(78);
-            }
+    let enrollment = async {
+        #[cfg(not(target_os = "linux"))]
+        if flag("--paired-profile") {
+            return Err("paired sync requires a tablet".into());
         }
-    } else {
-        cloud::load_config(&cloud_config_path)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let config = cloud::load_config(&cloud_config_path);
+        #[cfg(target_os = "linux")]
+        if flag("--paired-profile") {
+            let path = arg("--paired-profile")
+                .filter(|_| !no_dbus && stock_override.is_none() && xochitl_dir == live_root)
+                .ok_or("paired sync: a profile requires the live tablet service")?;
+            let books = paired::Peer::open(Path::new(&path), &cloud_config_path, live_root, paired::Activation::Start).await?;
+            return Ok(Some(books));
+        }
+        let (file, bytes) = match encrypted::read_config(&cloud_config_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !on_tablet => return Ok(None),
+            other => other?,
+        };
+        let profile = encrypted::config_object(&bytes)?;
+        let books = encrypted::open(&cloud_config_path, &xochitl_dir, &file, profile)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some(books))
+    }.await.unwrap_or_else(|error| {
+        eprintln!("rmsyncd: {error}");
+        std::process::exit(78);
+    });
     let dbus = if no_dbus {
         None
     } else {
@@ -408,9 +323,6 @@ async fn main() {
             Ok(profile) => profile,
             Err(error) => {
                 eprintln!("FIRMWARE MISMATCH: {error}");
-                if stock_override.is_none() {
-                    restore_stock_for_old_unit();
-                }
                 std::process::exit(78);
             }
         };
@@ -419,7 +331,7 @@ async fn main() {
             std::process::exit(78);
         }
         #[cfg(target_os = "linux")]
-        let service = if let Some((_, peer)) = &paired {
+        let service = if let Some(encrypted::EnrollmentSet { peer: Some(peer), .. }) = &enrollment {
             if profile != dbus::Profile::Current {
                 eprintln!("paired sync: unsupported editor protocol");
                 std::process::exit(78);
@@ -455,10 +367,6 @@ async fn main() {
         });
     }
 
-    let templates_dir = PathBuf::from(
-        arg("--templates-dir").unwrap_or_else(|| "/usr/share/remarkable/templates".to_string()),
-    );
-
     let (events, _) = broadcast::channel(256);
     let state = server::AppState {
         store: store::Store::new(xochitl_dir),
@@ -466,10 +374,9 @@ async fn main() {
         events,
         firmware,
         model,
-        templates_dir,
     };
 
-    let _watcher = match watch::start(state.clone()) {
+    let watcher = match watch::start(&state) {
         Ok(w) => Some(w),
         Err(e) => {
             eprintln!("watch: failed to start ({e}); change events disabled");
@@ -477,31 +384,16 @@ async fn main() {
         }
     };
 
-    // cloud sync (enabled by `weft link` writing cloud.json)
-    let state_path = cloud_config_path.with_file_name("cloud-state.json");
-    #[cfg(target_os = "linux")]
-    let stock_watcher = if let Some((profile, peer)) = paired {
-        let Some(config) = config.clone() else {
-            eprintln!("paired sync: Weft pairing is missing");
-            std::process::exit(78);
-        };
-        match profile.attach(peer, state.clone(), config, state_path.clone()).await {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                eprintln!("paired sync: {error}");
-                std::process::exit(78);
+    let offline = enrollment.as_ref().and_then(encrypted::EnrollmentSet::offline_history);
+    if let Some(books) = enrollment {
+        let tablet = state.clone();
+        let watching = watcher.is_some();
+        tokio::spawn(async move {
+            while on_tablet && setup_pending(Path::new("/run/weft-setup-activation")) {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-        }
-    } else {
-        None
-    };
-    #[cfg(not(target_os = "linux"))]
-    let stock_watcher = None::<notify::RecommendedWatcher>;
-    if let Some(config) = config.filter(|_| stock_watcher.is_none()) {
-        // Keep the legacy relay updater for source/relay builds only.
-        #[cfg(feature = "legacy-relay-updates")]
-        update::spawn(config.clone());
-        cloud::spawn(state.clone(), config, state_path);
+            encrypted::spawn(books, &tablet, watching);
+        });
     }
 
     // A/B firmware-update survival (opt-in, off until device-verified on a real
@@ -516,7 +408,7 @@ async fn main() {
     }
 
     // Loopback only: health endpoint for `weft doctor`.
-    let app = server::health_router(state);
+    let app = server::health_router(state, offline);
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     eprintln!("rmsyncd health on http://{addr} (sync agent; no app/API server)");
     // The health endpoint must never kill the daemon: a bind failure (stale
@@ -536,4 +428,41 @@ async fn main() {
     // Park so the process (and its background sync/watch tasks) stays alive if
     // the health server never bound or later exited.
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod incompatible_unit_tests {
+    use super::stock_writer_excluded;
+
+    #[test]
+    fn encrypted_sync_waits_for_setup_to_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("setup");
+        assert!(!super::setup_pending(&path));
+        let lock = std::fs::File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(super::setup_pending(&path));
+        // Another parallel test can still be between fork and exec.
+        lock.unlock().unwrap();
+        assert!(!super::setup_pending(&path));
+        std::fs::create_dir(path.with_extension("busy")).unwrap();
+        assert!(super::setup_pending(&path));
+    }
+
+    #[test]
+    fn stock_service_must_be_masked_and_idle() {
+        let safe = "MainPID=0\nControlPID=0\nActiveState=inactive\nUnitFileState=masked\n";
+        assert!(stock_writer_excluded(safe));
+        assert!(stock_writer_excluded(&safe.replace("masked", "masked-runtime")));
+        for unsafe_state in [
+            safe.replace("masked", "disabled"),
+            safe.replace("inactive", "deactivating"),
+            safe.replace("MainPID=0", "MainPID=500"),
+            safe.replace("ControlPID=0", "ControlPID=500"),
+            safe.replace("ControlPID=0\n", ""),
+            format!("{safe}MainPID=500\n"),
+        ] {
+            assert!(!stock_writer_excluded(&unsafe_state));
+        }
+    }
 }

@@ -1,23 +1,34 @@
 ---
 title: Getting started
-description: Connect a reMarkable tablet to Weft and open your notebooks in the browser.
+description: Open a notebook, connect your tablet and keep a copy of your notes.
 ---
-
-Edit your reMarkable notebooks in a browser. Changes sync back to your tablet.
-
-## Connect your tablet
-
-Weft supports Paper Pro. Support for reMarkable 1 and 2 is experimental.
-
-1. **Paper Pro only.** Back up your notebooks before enabling Developer Mode. Turning it on erases the tablet. [USB backup guide](/install#backup)
-2. Follow [tablet setup](/install) from the computer connected to your tablet.
-3. Leave the tablet awake on Wi-Fi and open [your library](/library?setup=1). Notebook names may appear before their pages finish uploading.
 
 <a id="carry-handwritten-notes-into-a-revised-pdf"></a>
 
-- [Import or revise a PDF](/docs/library)
-- [Check an edit or restore an earlier page](/docs/editing)
-- <a id="can-i-use-my-own-server"></a>[Run Weft on your own server](/docs/self-hosting)
+## Open your first notebook
+
+1. Sign in to [Library](/library). Choose a Weft password and save it in your password manager.
+2. Choose **New notebook** or [import a file](/docs/library#import-a-file).
+
+This browser remembers your library. Save a recovery code in [Settings](/settings) in case you forget your password.
+
+## Open your notes on another device
+
+Sign in with the same account, then enter your Weft password. It opens your notes on this device. Use a different password from the one you use for Google.
+
+A passkey works too if you’ve saved one. If you’ve forgotten your password, choose **Forgot your password?** and use your recovery code.
+
+You can also choose **Link another browser** in [Settings](/settings) on a device where you can read your notes. On the new device, choose **Link this browser** under **Forgot your password?** and enter the code within ten minutes. It works once.
+
+## Connect your tablet
+
+**Back up your Paper Pro first.** [Enabling Developer Mode](https://support.remarkable.com/s/article/Developer-mode) erases the tablet. Check your [USB backup](/install#backup) before you start.
+
+Choose **Settings → Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
+
+Keep your tablet awake and on Wi-Fi. [Library](/library) shows how many files have synced. **Tablet synced** means Weft has a copy of every file included in this sync. [Files marked **Not syncing**](/docs/library#free-sync) stay on the tablet.
+
+We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper Pro Move and Paper Pure are untested.
 
 ## FAQ
 
@@ -25,34 +36,44 @@ Weft supports Paper Pro. Support for reMarkable 1 and 2 is experimental.
 
 ### Can I still sync to reMarkable Cloud?
 
-You can keep Connect. The standard Weft install pauses reMarkable Cloud sync. To resume it after a standard install, [uninstall the Weft companion](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
+You can keep your Connect subscription. Paper Pro users can try [experimental paired sync](/docs/paired-sync). The standard installation pauses reMarkable Cloud, so new edits won’t appear in reMarkable’s apps unless you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
-[Paired sync](/docs/paired-sync) is an opt-in setup for Paper Pro that syncs with both Weft and reMarkable Cloud.
+### Who can read my notes?
 
-### Where are my notebooks stored?
+In this release, the web editor and tablet companion encrypt your notebooks on your device before upload. Older installations can still hold readable copies until you [migrate](/docs/self-hosting) and retire their backups. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
 
-They stay on your tablet. Hosted Weft also stores a synced copy in Nürnberg, Germany, and your browser may keep a local copy. Disconnecting the tablet leaves the hosted copy in place.
+Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 
-### Is sync end-to-end encrypted?
+### What if I forget my password or lose a device?
 
-Hosted Weft uses HTTPS. The relay can read the synced copy so it can merge tablet and browser edits. For the data Weft stores and how it is used, see the [Privacy Notice](/privacy).
+If you can still open your notes, choose **Change password** in [Settings](/settings). If you saved a `.weft-key` file or a matching tablet profile (`tablet.json` or `updated-tablet.json`), choose **Recover from a file** there. Weft can’t reset your password or decrypt your notes for you.
 
-### Can I download my notebooks or delete my account?
+After a server restore, Weft resets sign-in so old passwords and codes stay revoked. Keep a key file from **Settings → Advanced recovery → Save recovery key** or your tablet profile in a safe place. If you still have a browser that remembers your library, choose **Use this browser’s key** in Settings.
 
-In Settings, choose **Export** to download your synced notebooks and available files. [What the export includes](/docs/editing#download-your-notes)
+For a missing tablet, [revoke its access](/settings/keys) and [change your library key](/docs/self-hosting#change-your-recovery-key). This protects future edits. Copies already on the tablet stay there.
 
-In [Settings](/settings), choose **Delete account** and enter your account email to confirm. Your tablet keeps its notebooks. Scheduled backups normally rotate within about a day, and a deletion record prevents a restore from reopening the account. If the button is unavailable, use the contact details in the [Privacy Notice](/privacy).
+### Can I download my notes or delete my account?
 
-### Can I still use my tablet if an update breaks Weft sync?
+[Save the key file and download an export](/docs/editing#download-your-notes) before you [delete your account](/settings/keys). Deletion removes the hosted copy. Your tablet keeps its files. If either option is missing, [contact me](/privacy#your-choices-and-rights).
 
-Yes. You can keep writing in reMarkable’s notebook app while sync is offline. If a firmware update changes the sync interface, Weft skips startup and tries to restore reMarkable’s sync service. [Check sync after an update](/install#firmware-updates)
+### Can I keep writing after a firmware update?
 
-### What happens if I leave a notebook unopened for 50 days?
+Weft leaves the tablet’s editor and sync programs in place. A firmware change can pause sync while you keep writing. [Check sync after an update](/install#firmware-updates).
 
-If your account shows a 50-day window, older documents may appear as **On tablet**. Open the document with your tablet connected. The clock restarts after it syncs. [How the Free window works](/docs/library#the-50-day-free-window)
+### What happens after 50 days?
+
+If your account uses the [Free sync window](/docs/library#free-sync), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in your library list. Open it on your connected tablet or choose **Request sync** in Weft.
+
+[reMarkable Cloud has its own 50-day rule without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 
 <a id="plans"></a>
 
 ### Is Weft free? What’s Weft+?
 
-The hosted beta is free. You can join without a card or Connect. Weft+ is planned at US$3.99/month or US$39.99/year through Creem, with more storage and browser access without a 50-day cutoff, even while the tablet is off.
+You start on Free. Weft+ gives you more storage and removes the 50-day limit. It costs US$3.99 a month or US$39.99 a year. When subscriptions are available, you’ll see **Upgrade to Weft+** in [Settings](/settings#weft-plus).
+
+<a id="can-i-use-my-own-server"></a>
+
+### Can I host Weft myself?
+
+Yes. [Set up your own relay](/docs/self-hosting). If you already run a version that stores readable files, [import your library](https://github.com/bxff/weft/tree/main/tools/migrate) before switching.

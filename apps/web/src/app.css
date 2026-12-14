@@ -299,6 +299,14 @@
     margin-inline: auto;
 }
 
+.wf-settings {
+    & > section { padding-block: 1.5rem; }
+    & > section:first-child { padding-top: 0; }
+    & > section + section { border-top: 1px solid var(--gray-2); }
+    h2 { color: var(--gray-f); font-size: 1.35rem; }
+    p { margin-block: .5rem .85rem; line-height: 1.55; }
+}
+
 .wf-docs-shell {
     /* tangram outer: grid, rows = header / content / footer, gap-1rem, p-1rem */
     display: grid;
@@ -656,6 +664,12 @@
     font-size: 0.8125rem;
 }
 
+.wf-editor-opening[role="alert"] {
+    flex-direction: column;
+    gap: 12px;
+    pointer-events: auto;
+}
+
 .wf-editor-switching .tl-canvas,
 .wf-editor-switching .wf-dock .wf-panel,
 .wf-editor-switching .tlui-popover__content:has(.wf-dock-popover) {
@@ -879,6 +893,7 @@
     overflow-y: auto;
 }
 .wf-library-move-list .wf-library-folder { width: 100%; }
+.wf-library-move-list button:disabled { opacity: 0.5; cursor: not-allowed; }
 .wf-library-move-list .wf-library-folder:focus-visible { outline-offset: -3px; }
 .wf-library-move-empty { padding: 0.65rem 0.5rem; color: var(--library-muted); }
 .wf-library-card { position: relative; isolation: isolate; }
@@ -1237,7 +1252,7 @@
         left: auto;
     }
     /* Menu actions still anchor their panels to the right end of this row. */
-    .wf-dock :is(.wf-dock-popover-anchor, .wf-dock-history-trigger) {
+    .wf-dock:has(.wf-sync-button) :is(.wf-dock-popover-anchor, .wf-dock-history-trigger) {
         position: absolute;
         inset: 2px 2px auto;
         visibility: hidden;

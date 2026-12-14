@@ -14,7 +14,7 @@
     },
     "apps/cli": {
       "name": "@bxff/weft",
-      "version": "0.1.3",
+      "version": "0.1.7",
       "bin": {
         "weft": "./dist/cli.js",
       },
@@ -27,9 +27,6 @@
       "version": "0.0.1",
       "dependencies": {
         "@clerk/backend": "^3.2.0",
-        "@weft/rm-format": "workspace:*",
-        "@weft/rm-ink": "workspace:*",
-        "@weft/sync-engine": "workspace:*",
         "negotiator": "1.0.0",
       },
       "devDependencies": {
@@ -55,6 +52,7 @@
         "bits-ui": "^2.18.1",
         "clsx": "^2.1.1",
         "gray-matter": "^4.0.3",
+        "hash-wasm": "4.13.0",
         "lucide-react": "1.21.0",
         "marked": "^18.0.5",
         "opentype.js": "^2.0.0",
@@ -109,7 +107,6 @@
       "dependencies": {
         "@weft/rm-format": "workspace:*",
         "@weft/rm-ink": "workspace:*",
-        "fast-sha256": "1.3.0",
       },
     },
   },
@@ -1073,6 +1070,8 @@
     "gray-matter": ["gray-matter@4.0.3", "", { "dependencies": { "js-yaml": "^3.13.1", "kind-of": "^6.0.2", "section-matter": "^1.0.0", "strip-bom-string": "^1.0.0" } }, "sha512-5v6yZd4JK3eMI3FqqCouswVqwugaA9r4dNZB1wwcmrD02QkV5H0y7XBQW8QwQqEaZY1pM9aqORSORhJRdNK44Q=="],
 
     "has-flag": ["has-flag@4.0.0", "", {}, "sha512-EykJT/Q1KjTWctppgIAgfSO0tKVuZUjhgMr17kqTumMl6Afv3EISleU7qZUzoXDFTAHTDC4NOoG/ZxU3EvlMPQ=="],
+
+    "hash-wasm": ["hash-wasm@4.13.0", "", {}, "sha512-GrWl7wsV46fKIXQZB5ebskLZLAmKL6d9RS0fspCxDeQyjoNu1AfTJTMLPOJyfzaQm0ldFiwFN21/w+sE/kgEFQ=="],
 
     "hast-util-to-html": ["hast-util-to-html@9.0.5", "", { "dependencies": { "@types/hast": "^3.0.0", "@types/unist": "^3.0.0", "ccount": "^2.0.0", "comma-separated-tokens": "^2.0.0", "hast-util-whitespace": "^3.0.0", "html-void-elements": "^3.0.0", "mdast-util-to-hast": "^13.0.0", "property-information": "^7.0.0", "space-separated-tokens": "^2.0.0", "stringify-entities": "^4.0.0", "zwitch": "^2.0.4" } }, "sha512-OguPdidb+fbHQSU4Q4ZiLKnzWo8Wwsf5bZfbvu7//a9oTYoqD/fWpe96NuHkoS9h0ccGOTe0C4NGXdtS0iObOw=="],
 

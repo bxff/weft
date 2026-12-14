@@ -1,5 +1,6 @@
-// Build one public editor shell. The browser resolves the real notebook URL
-// and loads the page through the existing authenticated API.
-export const ssr = true
-export const prerender = true
-export const entries = () => [{ doc: 'shell', page: 'shell' }]
+import { redirect } from '@sveltejs/kit'
+import { legacyPlace } from '$lib/library-link'
+
+export function load({ url }: { url: URL }) {
+    redirect(307, '/library' + (legacyPlace(url) ?? ''))
+}

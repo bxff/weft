@@ -8,6 +8,7 @@
     // Self-host door (shared password). On a hosted build (Clerk configured)
     // there is no password login: redirect to the landing page. Don't call
     // signIn() here; its redirect target is this page, so Clerk would loop.
+    const server = connection().cloudUrl
     let password = $state('')
     let busy = $state(false)
     let error = $state<string | null>(null)
@@ -18,6 +19,8 @@
 
     async function submit(e: Event) {
         e.preventDefault()
+        // A reset in another tab must never send this password to a different server.
+        if (connection().cloudUrl !== server) return location.reload()
         busy = true
         error = null
         try {
@@ -48,13 +51,14 @@
             </h1>
             <p class="mb-8 max-w-prose text-[14px] leading-relaxed" style="color: var(--gray-7)">
                 Enter the shared password for your weft server
-                (<code class="wf-icode">{connection().cloudUrl}</code>). It's the
+                (<code class="wf-icode">{server}</code>). It's the
                 <code class="wf-icode">WEFT_PASSWORD</code> you set in your server's environment.
             </p>
 
             <form onsubmit={submit} class="max-w-sm">
+                <input hidden type="text" value="Weft server" autocomplete="username" />
                 <label class="block">
-                    <span class="text-gray-7 text-[14px]">Password</span>
+                    <span class="text-gray-7 text-[14px]">Server password</span>
                     <input
                         type="password"
                         bind:value={password}

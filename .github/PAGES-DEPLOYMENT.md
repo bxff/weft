@@ -2,8 +2,13 @@
 
 For maintainers of a Cloudflare Pages Direct Upload project. This job only
 deploys static frontend assets, without a Pages Worker. The browser sends
-authenticated Library reads directly to the configured relay, which has its own
-deployment and credentials. Tablet, self-hosted, and public API URLs are unchanged.
+encrypted notebook updates directly to the configured relay.
+
+Keep the existing site and relay together during [migration](../tools/migrate/README.md).
+After verifying the encrypted relay and matching editor, set the repository
+variable `WEFT_ENCRYPTED_HOSTING` to `true` once. This enables automatic
+deployments for both Pages and the VPS. Manual runs also check the live
+relay protocol before replacing either service.
 
 Set up a GitHub Actions environment named `pages-production`, restricted to the
 `main` branch. Use a dedicated Cloudflare API token with Cloudflare Pages edit
@@ -24,12 +29,12 @@ The existing Pages project can keep its production branch name even if
 the GitHub repo uses `main`. If the Pages setting changes, update the
 environment variable before the next deploy.
 
-A successful CI run on a push to `main` starts the deployment automatically.
+With automatic deployments enabled, each green push to `main` deploys.
 Pull requests and failed CI runs do not deploy. The workflow checks out the
 exact tested commit and checks that it is still the current head of `main`
-before uploading. If needed, use **Actions → Deploy Weft Pages → Run workflow**
-on `main` as a manual fallback; the same checks apply.
+before uploading.
 
 Confirm in the Pages dashboard that the new deployment is marked Production
-and that the custom domain still serves the app. For a rollback, use the
-previous known-good production deployment in the Pages dashboard.
+and that the custom domain still serves the app. Roll back only to a Pages
+build compatible with the running relay. After the first encrypted
+deployment, the previous plaintext client cannot open the library.

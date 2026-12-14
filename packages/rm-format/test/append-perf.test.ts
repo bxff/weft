@@ -4,7 +4,7 @@
  * P-stroke page O(P^2). appendLines computes both once per batch.
  */
 import { describe, expect, test } from 'bun:test'
-import { RmDocument, crdtId, crdtIdKey, Pen, PenColor, isLine } from '../src/index'
+import { RmDocument, crdtId, crdtIdKey, Pen, PenColor, isLine, createRootText, insertText, lww, mergeRootTextInto, mergeLegacyRootTextInto } from '../src/index'
 import { RESERVED_CLOCK_FLOOR } from '../src/crdt-id'
 import { polylineToPoints } from '../../rm-ink/src/points'
 
@@ -44,19 +44,47 @@ describe('appendLines', () => {
         expect(a.serialize()).toEqual(b.serialize())
     })
 
-    test('scoped stroke allocation matches serial calls at the reserved clock boundary', () => {
-        const seed = RmDocument.empty(A)
-        const stroke = seed.appendLine(mkLine(1), { authorUuid: A })
-        stroke.line!.timestamp = crdtId(stroke.itemId.part1, RESERVED_CLOCK_FLOOR - 1)
-        const serial = RmDocument.parse(seed.serialize())
-        const batched = RmDocument.parse(seed.serialize())
-        expect(serial.maxClock()).toBe(RESERVED_CLOCK_FLOOR - 1)
+    test('a whole edit must fit before the reserved text anchors', () => {
+        const doc = RmDocument.empty(A)
+        createRootText(doc)
+        const stroke = doc.appendLine(mkLine(1), { authorUuid: A })
+        stroke.line!.timestamp = crdtId(stroke.itemId.part1, RESERVED_CLOCK_FLOOR - 2)
+        const authorUuid = 'b0000000-0000-4000-a000-000000000002'
+        const before = doc.serialize()
         const lines = [mkLine(2), mkLine(3)]
-        for (const line of lines) serial.appendLine(line, { authorUuid: A })
-        batched.withLineAppender(A, (append) => {
-            for (const line of lines) append(line, stroke.parentId)
-        })
-        expect(batched.serialize()).toEqual(serial.serialize())
+        expect(() => doc.appendLines(lines, { authorUuid })).toThrow(/clock/)
+        expect(() => doc.withLineAppender(authorUuid, (_, batch) => batch(lines, stroke.parentId))).toThrow(/clock/)
+        expect(() => doc.createLayer('New', { authorUuid })).toThrow(/clock/)
+        expect(() => insertText(doc, null, 'AB', { authorUuid })).toThrow(/clock/)
+        expect(doc.serialize()).toEqual(before)
+        expect(insertText(doc, null, '🌱', { authorUuid }).part2).toBe(RESERVED_CLOCK_FLOOR - 1)
+        expect(() => doc.appendLine(mkLine(4), { authorUuid })).toThrow(/clock/)
+    })
+
+    test('a failed text merge leaves earlier runs and authors untouched', () => {
+        const other = RmDocument.empty(A)
+        createRootText(other)
+        const first = insertText(other, null, 'a', { authorUuid: A })
+        insertText(other, first, 'b', { authorUuid: A })
+        const doc = RmDocument.empty('b0000000-0000-4000-a000-000000000002')
+        createRootText(doc)
+        doc.rootTextBlock!.text.styles.set('0:0', lww(crdtId(1, RESERVED_CLOCK_FLOOR - 2), 1))
+        const before = doc.serialize()
+        for (const merge of [mergeRootTextInto, mergeLegacyRootTextInto]) {
+            expect(() => merge(doc, other)).toThrow(/clock/)
+            expect(doc.serialize()).toEqual(before)
+        }
+    })
+
+    test('a new author cannot take an undeclared ink or image timestamp slot', () => {
+        const doc = RmDocument.empty(A)
+        doc.appendLine(mkLine(1), { authorUuid: A }).line!.timestamp = crdtId(2, 21)
+        const row = doc.appendImage({
+            kind: 'image', uuid: lww(crdtId(3, 22), new Uint8Array(16)), timestamp: crdtId(0, 0),
+            vertices: [], indices: [], filename: null,
+        }, { authorUuid: A })
+        row.image!.timestamp = crdtId(4, 23)
+        expect(doc.resolveAuthor('b0000000-0000-4000-a000-000000000002')).toBe(5)
     })
 
     test.each([false, true])('the scoped appender expires when its callback exits (throw=%s)', (throws) => {

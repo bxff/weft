@@ -13,5 +13,6 @@ if [[ "${WEFT_BUILD_ONLY:-0}" == 1 ]]; then
 fi
 : "${CLOUDFLARE_ACCOUNT_ID:?set your Cloudflare account ID}"
 : "${CLOUDFLARE_PAGES_PROJECT:?set your Cloudflare Pages project name}"
+bun --no-env-file scripts/pages-smoke.mjs relay "$PUBLIC_CLOUD_URL"
 export CLOUDFLARE_ACCOUNT_ID
 npx wrangler pages deploy apps/web/build --project-name "$CLOUDFLARE_PAGES_PROJECT" --commit-dirty=true

@@ -1,85 +1,77 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 import { startTestRelay } from './test-relay'
 
-test('a new signed-in hosted account can generate a pairing token after agreeing to the terms', async ({ page }) => {
-    const fixture = { sub: 'new-beta-account', iss: 'https://fixture.clerk.example', exp: Math.floor(Date.now() / 1000) + 300 }
-    const bearer = `fixture.${Buffer.from(JSON.stringify(fixture)).toString('base64url')}.signature`
-    await page.addInitScript(({ sub, bearer }) => {
-        localStorage.setItem('weft-clerk-pk', 'pk_test_open_beta')
-        localStorage.setItem('weft-server-url', 'https://api.weft.page')
-        Object.assign(window, { __WEFT_CLERK_MOCK__: Promise.resolve({
-            user: { id: sub },
-            session: { id: 'fixture-session', getToken: async () => bearer },
-        }) })
-    }, { sub: fixture.sub, bearer })
-    let requests = 0
-    await page.route('https://api.weft.page/api/pair', async route => {
-        expect(route.request().method()).toBe('POST')
-        expect(route.request().headers().authorization).toBe(`Bearer ${bearer}`)
-        expect(route.request().postDataJSON()).toEqual({ label: 'tablet' })
-        requests++
-        await route.fulfill({
-            headers: { 'access-control-allow-origin': '*' },
-            json: { token: 'chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
-        })
-    })
-    await page.goto('/install')
-    await expect(page.getByRole('heading', { name: '5. Connect the tablet over USB.' })).toBeVisible()
-    await expect(page.locator('.installer-cmd')).toContainText('--host root@10.11.99.1')
-    const backup = page.getByRole('region', { name: '2. Back up your notebooks over USB.' })
-    await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
-    const resetPath = page.getByRole('group', { name: 'Developer Mode screens' })
-    await expect(resetPath).toBeVisible()
-    const generate = page.getByRole('button', { name: 'Generate my token' })
-    await expect(generate).toBeDisabled()
-    expect(await generate.evaluate(button => {
-        const backupHeading = document.getElementById('backup-heading')
-        return !!backupHeading && !!(button.compareDocumentPosition(backupHeading) & Node.DOCUMENT_POSITION_FOLLOWING)
-    })).toBe(true)
-    expect(requests).toBe(0)
-    await expect(page.getByRole('link', { name: 'Read the Hosted Terms' })).toHaveAttribute('href', '/terms')
-    await page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' }).check()
-    await generate.click()
-    await expect(page.locator('.installer-cmd')).toContainText('chd_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-    await expect(resetPath).toBeVisible()
-    expect(requests).toBe(1)
-})
-
-test('self-hosted install pairs without accepting the hosted terms', async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem('weft-dev-user', 'self-hosted-fixture'))
-    await page.route('**/api/pair', async route => {
-        expect(route.request().method()).toBe('POST')
-        expect(route.request().postDataJSON()).toEqual({ label: 'tablet' })
-        await route.fulfill({ json: { token: 'chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } })
-    })
-    await page.goto('/install')
-    await expect(page.getByRole('checkbox', { name: 'I agree to the Hosted Terms.' })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Generate my token' }).click()
-    await expect(page.locator('.installer-cmd')).toContainText('chd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
-})
-
-test('a signed-out self-hosted install returns to setup after password login', async ({ page }) => {
+test('self-hosted setup uses the signed-in library and rejects an incomplete profile', async ({ page }, testInfo) => {
     const password = 'setup-test-password'
-    const relay = await startTestRelay({ WEFT_PASSWORD: password, CLOUD_DEV_USER: '' })
+    const relay = await startTestRelay({ WEFT_PASSWORD: password },
+        { db: testInfo.outputPath('setup.db'), staticDir: 'apps/web/build' })
     try {
-        await page.addInitScript((origin) => {
-            localStorage.setItem('weft-clerk-pk', '')
-            localStorage.setItem('weft-server-url', origin)
-        }, relay.origin)
-        await page.goto('/install')
-        const ready = page.getByRole('button', { name: 'Generate my token' })
-        await expect(ready).toHaveCount(0)
-        await expect(page.getByRole('button', { name: 'Copy' })).toBeDisabled()
-        await page.getByRole('link', { name: 'Log in', exact: true }).click()
-        await expect(page).toHaveURL(/\/login\?next=\/install$/)
+        await page.route('**/api/encrypted/**', route => route.fulfill({ status: 507, json: { reason: 'quota' } }), { times: 1 })
+        await page.goto(relay.origin + '/install')
+        await expect(page.getByRole('heading', { name: 'Set up your reMarkable' })).toBeVisible()
+        await page.goto(relay.origin + '/library')
         await page.getByLabel('Password').fill(password)
         await page.getByTestId('selfhost-login').click()
-        await expect(page).toHaveURL(/\/install$/)
-        await expect(ready).toBeEnabled()
-        await ready.click()
-        await expect(page.getByRole('button', { name: 'Copy' })).toBeEnabled()
-        await expect(page.getByText('Command ready.', { exact: false })).toBeVisible()
+        const button = (name: string) => page.getByRole('button', { name, exact: true })
+        await button('Use a recovery code').click()
+        await expect(button('Create library')).toBeDisabled()
+        await page.getByLabel('I’ve saved my recovery code').check()
+        const quota = page.waitForResponse('**/api/encrypted/**')
+        await button('Create library').click()
+        expect((await quota).status()).toBe(507)
+        await expect(page.getByRole('alert')).toContainText('There isn’t enough storage to create a library.')
+        await button('Create library').click()
+        await expect(page.getByText('I agree to the Hosted Terms.')).not.toBeVisible()
+        await expect(button('New notebook')).toBeVisible()
+        await page.getByRole('link', { name: 'Settings' }).click()
+        await page.route('**/api/pair/encrypted', route => route.fulfill({ json: {} }), { times: 1 })
+        await button('Add tablet').click()
+        await expect(page.getByRole('alert')).toContainText('Couldn’t create the tablet profile.')
+        await expect(button('Save tablet profile')).toHaveCount(0)
+        await button('Add tablet').click()
+        await expect(button('Save tablet profile')).toBeVisible()
+        await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/install')
+        async function downloadProfile(name: string) {
+            const download = page.waitForEvent('download')
+            await button('Save tablet profile').click()
+            const file = await download
+            expect(file.suggestedFilename()).toBe(name)
+            return JSON.parse(await readFile(await file.path(), 'utf8'))
+        }
+        const original = await downloadProfile('tablet.json')
+        await button('Done').click()
+        let issued = 0
+        page.on('request', request => { if (request.url().endsWith('/api/pair/encrypted')) issued++ })
+        const reconnect = async (profile: unknown) => {
+            await button('Advanced recovery').click()
+            await page.getByLabel('Reconnect tablet').setInputFiles({
+                name: 'tablet.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(profile)),
+            })
+        }
+        await reconnect({ ...original, sync: { ...original.sync, relay: 'https://elsewhere.example' } })
+        await expect(page.getByRole('alert')).toContainText('Couldn’t reconnect')
+        expect(issued).toBe(0)
+        await reconnect(original)
+        const updated = await downloadProfile('updated-tablet.json')
+        await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/docs/self-hosting#install-an-updated-profile')
+        expect(updated.directory).toEqual(original.directory)
+        expect(updated.sync.replica).toBe(original.sync.replica)
+        // A notebook in the middle of a Free return is tied to this grant.
+        expect(updated.sync.token).toBe(original.sync.token)
+        expect(issued).toBe(1)
+        await page.goto(relay.origin + '/settings/keys')
+        const device = page.getByTestId('revoke-Encrypted notebook')
+        await device.click()
+        await page.getByTestId('revoke-confirm').click()
+        await expect(device).toHaveCount(0)
+        await page.goto(relay.origin + '/settings')
+        await reconnect(original)
+        const replacement = await downloadProfile('updated-tablet.json')
+        expect(replacement.sync.replica).toBe(original.sync.replica)
+        expect(replacement.sync.token).not.toBe(original.sync.token)
+        expect(issued).toBe(2)
     } finally {
-        relay.stop()
+        await relay.stopAndWait()
     }
 })

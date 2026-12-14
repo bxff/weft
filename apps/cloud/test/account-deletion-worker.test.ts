@@ -1,3 +1,4 @@
+import { feed, seedRevision } from "./revision-fixture";
 import { expect, spyOn, test } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { createServer } from "node:http";
@@ -16,7 +17,6 @@ const providerTag = new Bun.CryptoHasher("sha256")
   .update(JSON.stringify(["weft-clerk-instance-v1", issuer, secret])).digest("hex");
 const owner = "user_weft_synthetic_target";
 const peer = "user_weft_synthetic_peer";
-const documentId = "shared-synthetic-id";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const jwtKey = publicKey.export({ type: "spki", format: "pem" }).toString();
 const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -121,11 +121,9 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
 
       provisionLedger(ledger, deployment);
       store["db"].run("INSERT INTO config (key,value) VALUES (?,?)", [RESTORE_LEDGER_KEY, deployment]);
-      const listing = { documents: [{ id: documentId, name: "Synthetic notebook" }] };
-      for (const subject of [owner, peer]) {
-        store.putDocuments(subject, JSON.stringify(listing));
-        store.putFile(subject, documentId, Uint8Array.of(subject === peer ? 2 : 1));
-      }
+      seedRevision(store, owner, 1);
+      const { id, parent, branch } = seedRevision(store, peer, 2);
+      const listing = [{ id, parent, branch }];
       const ownerToken = store.mintDeviceToken(owner, "synthetic owner");
       const peerToken = store.mintDeviceToken(peer, "synthetic peer");
       const archive = store.backup(join(scratch, "archives"));
@@ -136,7 +134,7 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         allowedRelayOrigin = "http://127.0.0.1:" + started.port;
         return started;
       };
-      const docs = (token: string) => fetch(allowedRelayOrigin + "/api/documents", { headers: { "x-device-token": token } });
+      const docs = (token: string) => fetch(allowedRelayOrigin + feed, { headers: { "x-device-token": token } });
       const requestDeletion = (bearer: string, confirmation: string, requestOrigin = origin) =>
         fetch(allowedRelayOrigin + "/api/account", {
           method: "DELETE", headers: { authorization: "Bearer " + bearer, origin: requestOrigin, "content-type": "application/json" },
@@ -163,7 +161,7 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
         if (response) expect(response.status).toBe(503);
         expect(readDeletionIntents(ledger, deployment, 1)).toEqual([{ seq: 1, user_id: owner, provider_tag: providerTag }]);
         await expect(docs(peerToken)).rejects.toThrow();
-        expect(() => relay!.store.getDocuments(owner)).toThrow();
+        expect(() => relay!.store.encrypted.since(owner, "21".repeat(16), [])).toThrow();
         relay = undefined; // the failed primary already closed its listener and DB
         expect(outcomes).toEqual([]);
         process.env.WEFT_DELETION_MIN_GENERATION = "1";
@@ -198,14 +196,16 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       }
       relay = start(restored, 650);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(await (await docs(peerToken)).json()).toEqual(listing);
+      expect((await docs(peerToken)).status).toBe(401);
+      const paired = relay.store.mintDeviceToken(peer, "reconnected peer");
+      expect(await (await docs(paired)).json()).toEqual(listing);
 
       // Require a second attempt after an unrelated 404. Completing the job
       // on that response must fail even if the test stops the worker quickly.
       const failedAttempts = scenario === "ambiguous-404" ? 2 : 1;
-      const firstStatus = {
+      const firstStatus = ({
         "lost-result": "connection-closed", "ambiguous-404": 404, rejection: 403, "unrelated-success": 200,
-      }[scenario];
+      } as const)[scenario];
       await waitFor(() => outcomes.length === failedAttempts);
       expect(outcomes).toEqual(Array.from({ length: failedAttempts }, () => ({
         method: "DELETE", path: "/v1/users/" + owner, status: firstStatus,
@@ -232,7 +232,7 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       expect(present.has(owner)).toBe(false);
       expect(present.has(peer)).toBe(true);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(await (await docs(peerToken)).json()).toEqual(listing);
+      expect(await (await docs(paired)).json()).toEqual(listing);
       await Bun.sleep(40);
       expect(outcomes).toHaveLength(failedAttempts + 1);
     } finally {

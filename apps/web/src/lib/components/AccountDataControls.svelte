@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { clearBrowserAccess } from '$lib/trusted-browser'
     import { onMount } from 'svelte'
     import { connection, watchRelayChange } from '$lib/settings'
     import { guardedAccountEmail, guardedBearer, guardedPageScope, hostedAccountRequest, type GuardedPageScope } from '$lib/auth'
@@ -12,6 +13,7 @@
     let confirmation = $state<{ scope: GuardedPageScope; email: string } | null>(null)
     let emailInput = $state('')
     let deleting = $state(false)
+    let deletionAccepted = $state(false)
     let deletionMessage = $state('')
     let emailUnavailable = $state(false)
 
@@ -35,7 +37,7 @@
     }
 
     async function deleteConfirmed() {
-        if (deleting || !canDelete || !confirmation || !emailMatches) return
+        if (deleting || deletionAccepted || !canDelete || !confirmation || !emailMatches) return
         deleting = true
         const { scope, email } = confirmation
         const current = () => canDelete && guardedAccountEmail(scope) === email
@@ -50,10 +52,20 @@
                 headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
                 body: JSON.stringify({ confirm: 'DELETE' }),
             })
+            if (response.status === 202 || response.status === 204) {
+                const result = response.status === 202 ? 'Deletion is in progress.' : 'Your hosted account has been deleted.'
+                const cleared = await clearBrowserAccess(scope.key, true).then(() => true, () => false)
+                if (!current()) return
+                deletionAccepted = true
+                deletionMessage = result
+                if (!cleared) deletionMessage += ' We couldn’t remove this browser’s saved access. Clear site data for Weft on this browser.'
+                else if (response.status === 202) deletionMessage += ' You can close this page.'
+                return
+            }
             if (!current()) return
-            if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
-            else if (response.status === 204) deletionMessage = 'Your hosted account has been deleted.'
-            else if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
+            if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
+            else if (response.status === 409 && (await response.json().catch(() => null))?.error === 'resolve-billing-before-deletion')
+                deletionMessage = 'Check your plan in Settings. You can delete your account once any pending checkout or paid term has ended.'
             else deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } catch {
             if (current()) deletionMessage = 'Deletion could not be confirmed. Please try again.'
@@ -67,7 +79,8 @@
     onMount(() => {
         const controller = new AbortController()
         const relay = connection().cloudUrl
-        watchRelayChange(() => { enabled = canDelete = false; controller.abort() }, controller.signal)
+        const close = () => { enabled = canDelete = false; controller.abort() }
+        watchRelayChange(close, controller.signal)
         void fetch(relay + '/api/health', { signal: controller.signal }).then(async response => {
             if (!response.ok) return
             const health = await response.json()
@@ -75,7 +88,7 @@
             enabled = health.accountExport === true
             canDelete = health.accountDeletion === true
         }).catch(() => {})
-        return () => controller.abort()
+        return close
     })
 
     async function download() {
@@ -108,9 +121,7 @@
                 form.append(grant)
                 document.body.append(form)
                 try { form.submit() } finally { form.remove() }
-                status = 'Export started. If you cannot open the archive or it does not contain complete.json, try again.'
-            } else if (response.status === 409 && result.error === 'export-missing-images') {
-                error = 'Some images are missing from synced notebooks. Sync those notebooks again, then retry.'
+                status = 'Export started.'
             } else if (response.status === 409) {
                 error = 'The relay is busy with another export. Try again shortly.'
             } else {
@@ -133,13 +144,20 @@
                     {busy ? 'Preparing export…' : 'Export'}
                 </button>
             {/if}
-            {#if canDelete}
+            {#if canDelete && !deletionAccepted}
                 <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
                     aria-haspopup="dialog" onclick={beginDeletion}>
                     Delete account
                 </button>
             {/if}
         </div>
+        {#if enabled}
+            <p class="wf-account-description">
+                Before you export, save the matching .weft-key file from
+                <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
+                Files that never left your tablet won’t be in the export.
+            </p>
+        {/if}
         {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
         {#if enabled && error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
         {#if canDelete && emailUnavailable}
@@ -157,8 +175,9 @@
         onclose={clearConfirmation}>
         <h3 id="account-delete-title">Delete your hosted account?</h3>
         <p id="account-delete-description">
-            This permanently deletes your hosted account and synced notebooks. Copies on your tablet, in browsers,
-            and in backups may remain.
+            This permanently deletes your hosted account, synced notebooks and the key saved in this browser.
+            Keep the .weft-key file for each export. A recovery code alone can’t open it.
+            Copies on your tablet, in other browsers and in backups may remain.
         </p>
         <form onsubmit={(event) => { event.preventDefault(); void deleteConfirmed() }}>
             <label class="block">

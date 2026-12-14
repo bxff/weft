@@ -1,22 +1,23 @@
 import { Database } from "bun:sqlite";
 import {
   closeSync,
-  constants,
-  copyFileSync,
   existsSync,
-  fstatSync,
   fsyncSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
-  readSync,
   renameSync,
   rmSync,
-  statSync,
+  writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, win32 } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { EncryptedRevisions, type Recovery } from "./encrypted-revisions";
 import { requireStorageHeadroom } from "./storage-headroom";
+
+// A restored database starts a new series. Its scheduled rotation must
+// never consume the archives it may still need for recovery.
+export const BACKUP_SERIES = "backup-series";
 
 function syncPath(path: string): void {
   const fd = openSync(path, "r");
@@ -24,107 +25,58 @@ function syncPath(path: string): void {
   finally { closeSync(fd); }
 }
 
-export function verifyAndSyncBlob(path: string, size: number, digest: string | null, buffer: Uint8Array): void {
-  const fd = openSync(path, "r");
-  try {
-    const stat = fstatSync(fd);
-    const invalid = () => new Error(`Backup blob differs from its saved revision: ${win32.basename(path)}`);
-    if (!stat.isFile() || stat.size !== size) throw invalid();
-    if (digest !== null) {
-      const hash = new Bun.CryptoHasher("sha256");
-      for (let count = readSync(fd, buffer); count > 0; count = readSync(fd, buffer)) {
-        hash.update(buffer.subarray(0, count));
-      }
-      if (hash.digest("hex") !== digest) throw invalid();
-    }
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+// A backup cannot know which devices were revoked after it was taken.
+// A restored service issues new grants after the owner signs in.
+export function forgetRelayGrants(db: Database): void {
+  db.exec("DELETE FROM device_tokens; DELETE FROM api_keys; DELETE FROM config WHERE key='jwt_secret';");
 }
 
-export function* backupBlobReferences(db: Database) {
-  const blobs = db.query<
-    { folder: "" | "snapshots"; path: string; size: number; digest: string | null }, []
-  >(`SELECT '' AS folder, path, size, etag AS digest FROM files
-     UNION ALL SELECT 'snapshots', path, size, sha256 FROM page_snapshots`);
-  for (const blob of blobs.iterate()) {
-    const name = win32.basename(blob.path);
-    if (name.length !== 64 || /[^0-9a-f]/.test(name)) {
-      throw new Error("Invalid stored blob name in backup database");
-    }
-    yield { folder: blob.folder, size: blob.size, digest: blob.digest, name };
-  }
-  const capsule = db.query("SELECT 1 FROM pragma_table_info('document_retention') WHERE name='capsule_id'").get();
-  if (!capsule) return;
-  for (const { name, size, digest } of db.query<{ name: string; size: number; digest: string }, []>(
-    "SELECT capsule_id AS name, capsule_size AS size, capsule_digest AS digest FROM document_retention WHERE capsule_id IS NOT NULL",
-  ).iterate()) {
-    if (!/^[0-9a-f]{64}$/.test(name) || !/^[0-9a-f]{64}$/.test(digest) || !Number.isSafeInteger(size) || size <= 0) {
-      throw new Error("Invalid cold capsule backup record");
-    }
-    yield { folder: "capsules" as const, name, size, digest };
-  }
-}
-
-/** A source blob can change after the database capture. Verify the copied
- * bytes against the captured rows before making the archive visible. */
-export function publishBackup(db: Database, filesDir: string, destDir: string, capsuleDir: string | null = null, reserve = 0): string {
+/** Write a compact SQLite snapshot, checking every packet before publication. */
+export function publishBackup(db: Database, destDir: string, reserve = 0, source?: Recovery): string {
   destDir = resolve(destDir);
-  if (capsuleDir) {
-    const within = (parent: string, child: string) => {
-      const path = relative(parent, child);
-      return !path || path !== ".." && !path.startsWith("../") && !isAbsolute(path);
-    };
-    if (within(capsuleDir, destDir) || within(destDir, capsuleDir)) {
-      throw new Error("Backup destination must be separate from cold capsule storage");
-    }
-  }
   const created = mkdirSync(destDir, { recursive: true });
   if (reserve) {
     const pages = db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count;
     const pageSize = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
-    // Budget for the captured DB and all of its referenced blobs before
-    // staging anything. This deliberately counts allocated SQLite pages.
-    let incoming = BigInt(pages) * BigInt(pageSize);
-    for (const blob of backupBlobReferences(db)) {
-      if (!Number.isSafeInteger(blob.size) || blob.size < 0) throw new Error("Invalid backup blob size");
-      incoming += BigInt(blob.size);
-    }
-    requireStorageHeadroom(destDir, reserve, incoming);
+    requireStorageHeadroom(destDir, reserve, BigInt(pages) * BigInt(pageSize) + 64n);
   }
   const staging = mkdtempSync(join(destDir, ".incomplete-"));
   try {
     const dbPath = join(staging, "weft.db");
     db.run("VACUUM INTO ?", [dbPath]);
-    const capture = new Database(dbPath, { readonly: true });
+    const capture = new Database(dbPath, { readwrite: true, create: false });
     const files = join(staging, "files");
-    const snapshots = join(files, "snapshots");
-    const capsules = join(files, "capsules");
     try {
-      mkdirSync(snapshots, { recursive: true });
-      // A captured deletion queue can still name a capsule whose key was
-      // removed. Replay needs the empty directory to confirm its absence.
-      mkdirSync(capsules, { mode: 0o700 });
-      const buffer = new Uint8Array(128 * 1024);
-      for (const blob of backupBlobReferences(capture)) {
-        const { name } = blob;
-        const copy = join(files, blob.folder, name);
-        const source = blob.folder === "capsules" ? capsuleDir : join(filesDir, blob.folder);
-        if (!source) throw new Error("Cold capsule storage is unavailable");
-        const sourcePath = join(source, name);
-        if (reserve && statSync(sourcePath).size !== blob.size) throw new Error(`Backup blob differs from its saved revision: ${name}`);
-        requireStorageHeadroom(staging, reserve, blob.size);
-        copyFileSync(sourcePath, copy, constants.COPYFILE_EXCL);
-        verifyAndSyncBlob(copy, blob.size, blob.digest, buffer);
+      const history = EncryptedRevisions.open(capture, true);
+      capture.run("PRAGMA journal_mode=DELETE");
+      forgetRelayGrants(capture);
+      for (const row of history.markers()) {
+        requireStorageHeadroom(staging, reserve, row.charge);
+        capture.transaction(() => history.copy(source, row)).immediate();
       }
+      // Only the private staging copy may omit damaged preview images.
+      // Keep valid covers and verify every history packet as on restore.
+      const damaged: [string, string | Uint8Array][] = [];
+      const { checksum } = history.digest(undefined, damaged);
+      if (damaged.length) {
+        capture.transaction(() => {
+          for (const key of damaged) capture.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", key);
+        }).immediate();
+        console.warn(`weft-cloud: omitted ${damaged.length} damaged notebook cover(s) from backup`);
+      }
+      const path = join(staging, "encrypted.sha256");
+      requireStorageHeadroom(staging, reserve, checksum.length);
+      writeFileSync(path, checksum, { flag: "wx", mode: 0o600 });
+      syncPath(path);
+      // Preserve the archive layout used by existing restore tooling.
+      mkdirSync(files);
     } finally {
       capture.close();
     }
 
     // VACUUM INTO does not guarantee the copied database is fsynced. Flush
     // every staged file and then its ancestors before exposing the archive.
-    for (const path of [dbPath, snapshots, capsules, files, staging]) syncPath(path);
+    for (const path of [dbPath, files, staging]) syncPath(path);
 
     const prefix = new Date().toISOString().replace(/[:.]/g, "-") + "-";
     let nextSeq = 0;

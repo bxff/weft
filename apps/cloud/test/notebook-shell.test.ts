@@ -5,118 +5,40 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { startCloud } from "../src/server";
 
-test("direct notebook links use a shared public shell with the generic fallback", async () => {
+test("the library serves its prerendered shell, with a fallback for generic builds", async () => {
   const dir = mkdtempSync(join(tmpdir(), "weft-notebook-shell-"));
-  const server = startCloud({ port: 0, staticDir: dir });
+  const server = startCloud({ port: 0, testLocal: true, staticDir: dir });
   try {
-    const read = async (path: string) => (await fetch(`http://localhost:${server.port}${path}`, { headers: { accept: "text/html" } })).text();
-    writeFileSync(join(dir, "index.html"), "generic shell");
-    expect(await read("/app/notebook/sheet")).toBe("generic shell");
-
-    mkdirSync(join(dir, "app/shell"), { recursive: true });
-    writeFileSync(join(dir, "app/shell/shell.html"), "public notebook shell");
-    writeFileSync(join(dir, "app/shell/shell.html.gz"), gzipSync("public notebook shell"));
-    const compressed = await fetch(`http://localhost:${server.port}/app/notebook/sheet`, {
-      headers: { accept: "text/html", "accept-encoding": "gzip" },
+    const get = (path: string) => fetch(`http://127.0.0.1:${server.port}${path}`, {
+      headers: { accept: "text/html", "accept-encoding": "gzip" }, redirect: "manual",
     });
-    expect(compressed.headers.get("content-encoding")).toBe("gzip");
-    expect(await compressed.text()).toBe("public notebook shell");
-    expect(await read("/app/notebook/sheet")).toBe("public notebook shell");
-    expect(await read("/app/another/notebook")).toBe("public notebook shell");
-    expect(await read("/app/notebook/sheet/")).toBe("public notebook shell");
-    expect((await fetch(`http://localhost:${server.port}/app/notebook/asset.svg`, { headers: { accept: "text/html" } })).status).toBe(404);
-    expect(await read("/library")).toBe("generic shell");
+    writeFileSync(join(dir, "index.html"), "generic shell");
+    expect(await (await get("/library")).text()).toBe("generic shell");
+    mkdirSync(join(dir, "library"));
+    writeFileSync(join(dir, "library.html"), "encrypted library");
+    writeFileSync(join(dir, "library.html.gz"), gzipSync("encrypted library"));
+    for (const path of ["/library", "/library/", "/library.html"]) {
+      const response = await get(path);
+      expect(response.headers.get("content-encoding")).toBe("gzip");
+      expect(response.headers.get("cache-control")).toBe(path === "/library.html" ? "no-cache" : "no-store");
+      expect(await response.text()).toBe("encrypted library");
+    }
+    expect((await get("/index.html")).headers.get("cache-control")).toBe("no-store");
+    for (const path of ["/", "/join", "/app/book/page"]) {
+      const response = await get(path);
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toBe("/library");
+    }
+    for (const path of ["/login", "/install", "/settings", "/settings/keys"]) {
+      expect(await (await get(path)).text()).toBe("generic shell");
+    }
+    mkdirSync(join(dir, "docs"));
+    writeFileSync(join(dir, "docs/setup.html"), "setup");
+    expect(await (await get("/docs/setup")).text()).toBe("setup");
+    expect((await get("/docs/missing")).status).toBe(404);
   } finally {
     server.stop();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("Bun static delivery matches the hosted rules for a built site", async () => {
-  const { routes } = await import("../../../vercel.json");
-  const dir = mkdtempSync(join(tmpdir(), "weft-routing-parity-"));
-  const server = startCloud({ port: 0, staticDir: dir });
-  try {
-    const files = {
-      "/index.html": "entry",
-      "/app/shell/shell.html": "notebook shell",
-      "/docs.html": "documentation",
-      "/privacy.html": "privacy notice",
-      "/terms.html": "terms",
-      "/docs/setup.html": "setup documentation",
-      "/docs/__data.json": "docs data",
-      "/assets/download": "extensionless asset",
-    };
-    for (const [path, content] of Object.entries(files)) {
-      const filename = join(dir, path);
-      mkdirSync(join(filename, ".."), { recursive: true });
-      writeFileSync(filename, content);
-    }
-    const nav = { accept: "application/xhtml+xml,text/html;q=0.8,*/*;q=0.1", "sec-fetch-dest": "document" };
-    const cases = [
-      ["/", nav, "entry"],
-      ["/docs/", nav, "documentation"],
-      ["/privacy", nav, "privacy notice"],
-      ["/terms/", nav, "terms"],
-      ["/docs/setup", nav, "setup documentation"],
-      ["/docs/__data.json", { accept: "application/json" }, "docs data"],
-      ["/docs/missing", nav, null],
-      ["/docs/missing", { ...nav, "sec-fetch-dest": "empty" }, null],
-      ["/library", nav, "entry"],
-      ["/login/", nav, "entry"],
-      ["/join", nav, "entry"],
-      ["/install", nav, "entry"],
-      ["/settings", nav, "entry"],
-      ["/settings/keys", nav, "entry"],
-      ["/app/book/page", nav, "notebook shell"],
-      ["/app/book/page/", { accept: "TEXT/HTML" }, "notebook shell"],
-      ["/app/book/page", { ...nav, "sec-fetch-dest": "empty" }, null],
-      ["/app/book/page", { ...nav, accept: "text/html;q=0.000, */*;q=1" }, null],
-      ["/app/book/page", { accept: "*/*" }, null],
-      ["/app/book/main.js", nav, null],
-      ["/app/book/main%2Ejs", nav, null],
-      ["/app/book/page/asset", nav, null],
-      ["/assets/download", { accept: "*/*", "sec-fetch-dest": "empty" }, "extensionless asset"],
-      ["/assets/extensionless", nav, null],
-      ["/missing", nav, null],
-    ] as const;
-    const available = new Map(Object.entries(files));
-    const headerMatches = (value: string, input: string) => {
-      const ignoreCase = value.startsWith("(?i)");
-      return new RegExp(ignoreCase ? value.slice(4) : value, ignoreCase ? "i" : "").test(input);
-    };
-    for (const [path, headers, expected] of cases) {
-      const request = new Headers(headers);
-      let hosted: string | null = null;
-      for (const route of routes) {
-        if (route.handle === "filesystem") {
-          const existing = available.get(path === "/" ? "/index.html" : path);
-          if (existing === undefined) continue;
-          hosted = existing;
-          break;
-        }
-        if (!route.src || !new RegExp(route.src).test(path)) continue;
-        if (route.has?.some(({ key, value }) => {
-          const input = request.get(key);
-          return input === null || !headerMatches(value, input);
-        })) continue;
-        if (route.missing?.some(({ key, value }) => {
-          const input = request.get(key);
-          return input !== null && headerMatches(value, input);
-        })) continue;
-        if (route.dest) hosted = available.get(path.replace(new RegExp(route.src), route.dest)) ?? null;
-        break;
-      }
-      expect(hosted).toBe(expected);
-      const response = await fetch(`http://localhost:${server.port}${path}`, { headers: request });
-      expect(response.status).toBe(expected === null ? 404 : 200);
-      expect(await response.text()).toBe(expected ?? "");
-    }
-    const head = await fetch(`http://localhost:${server.port}/app/book/page`, { method: "HEAD", headers: nav });
-    expect(head.status).toBe(200);
-    expect(await head.text()).toBe("");
-  } finally {
-    server.stop();
+    server.store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -2,15 +2,10 @@
 name = "rmsyncd"
 version = "0.1.0"
 edition = "2021"
-description = "Weft tablet daemon: D-Bus rm-sync impersonator + sync agent (mirrors the xochitl store to the hosted cloud)"
-
-[features]
-# Preserve relay-based updates for existing source and relay builds. Official
-# attested builds cannot be overwritten by an unsigned relay response.
-default = ["legacy-relay-updates"]
-legacy-relay-updates = []
+description = "Weft tablet companion for encrypted sync and local history"
 
 [dependencies]
+weft-revisions = { path = "../revisions" }
 tokio = { version = "1", features = ["full"] }
 zbus = { version = "4", default-features = false, features = ["tokio"] }
 roxmltree = "0.20"
@@ -22,11 +17,7 @@ base64 = "0.22"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-# WebSocket client so the daemon reacts to cloud page.changed events instantly
-# (sub-second web->tablet) instead of only on the poll tick. rustls to match
-# reqwest (no openssl in the musl cross-build).
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+url = "2"
 futures-util = { version = "0.3", default-features = false }
 
 tempfile = "3"

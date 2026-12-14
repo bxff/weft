@@ -1,179 +1,121 @@
-/**
- * Template picker: choose a reMarkable page template from the user's synced
- * set. Writes via PATCH /api/documents/:doc/pages/:page; the daemon applies
- * it to the device's .content on its next pull. The underlay swaps
- * immediately via the optimistic onPicked callback.
- */
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { TldrawUiButton, TldrawUiButtonIcon, TldrawUiButtonLabel, TldrawUiInput } from 'tldraw'
-import { apiBase } from '../settings'
+import { renderTemplateSvg, RM_SCALE, type RmTemplate } from '@weft/rm-ink'
 import { NotebookPanel, useNotebookPanel } from './NotebookPanel'
-import { authHeaders } from '../authedAsset'
-import { renderTemplateSvg } from '@weft/rm-ink'
-import type { PageTemplateSource } from '../page-template'
+import type { NotebookPage, PageGeometry } from './controller'
 
-interface TemplateInfo {
-    name: string
-    kind: 'json' | 'image'
-    displayName: string
-    orientation: string | null
-    categories: string[]
+type Source = NonNullable<NotebookPage['templates']>
+type Sheet = { name: string; displayName: string; landscape?: boolean; url?: string; dsl?: RmTemplate }
+const blank: Sheet = { name: 'Blank', displayName: 'Blank' }
+
+function sheets(bytes?: Uint8Array) {
+    const options = [blank]
+    if (!bytes) return options
+    const files = JSON.parse(new TextDecoder().decode(bytes))
+    for (const [name, file] of Object.entries(files)) {
+        if (!name || name === 'Blank' || !Array.isArray(file) || typeof file[2] !== 'string') continue
+        const [, kind, data] = file
+        try {
+            // Never insert a tablet SVG into the DOM or accept a URL from it.
+            // Both the sheet and the preview are static, self-contained images.
+            if (kind === 'png') options.push({ name, displayName: name, url: 'data:image/png;base64,' + data })
+            else {
+                const text = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(data), c => c.charCodeAt(0)))
+                if (kind === 'template') {
+                    const dsl: RmTemplate = JSON.parse(text)
+                    if (Array.isArray(dsl.items)) options.push({ name, dsl, landscape: dsl.orientation === 'landscape',
+                        displayName: typeof dsl.name === 'string' && dsl.name ? dsl.name : name })
+                } else if (kind === 'svg' && /<svg\b/.test(text) &&
+                    !/<!DOCTYPE|<\s*(?:script|foreignObject|image|use)\b|\bon\w+\s*=|href\s*=|@import|url\s*\(/i.test(text)) {
+                    options.push({ name, displayName: name, url: 'data:image/svg+xml;base64,' + data })
+                }
+            }
+        } catch { /* Leave the page usable if an optional file is malformed. */ }
+    }
+    return options
 }
 
-export function TemplatePanel({
-    docId,
-    pageId,
-    current,
-    onPicked,
-    onPreview,
-    loadTemplate,
-}: {
-    docId: string
-    pageId: string
-    current: string | null
-    loadTemplate: PageTemplateSource
-    onPicked: (name: string) => void
-    onPreview: (name: string | null) => void
+function imageFor(sheet: Sheet | undefined, geo: PageGeometry | null) {
+    if (!geo || !sheet?.dsl) return sheet?.url
+    const [w, h] = geo.templateSize ?? [1404, 1872]
+    const width = sheet.landscape ? h : w
+    const viewportWidth = Math.round(geo.w / RM_SCALE)
+    try {
+        const svg = renderTemplateSvg(sheet.dsl, {
+            width, height: sheet.landscape ? w : h, viewportWidth,
+            viewportX: (width - viewportWidth) / 2, fillHeight: Math.ceil(geo.h / RM_SCALE),
+        })
+        return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+    } catch { return undefined }
+}
+
+export function useTemplates(source: Source | undefined, geo: PageGeometry | null) {
+    const [options, setOptions] = useState<Sheet[]>()
+    const [current, setCurrent] = useState(source?.current)
+    const [preview, setPreview] = useState<string | null>(null)
+    useEffect(() => {
+        if (!source) return
+        let revision = 0
+        source.changed = setCurrent
+        source.refresh = () => {
+            const read = ++revision
+            void source.load().then(sheets).catch(() => [blank]).then(items => {
+                if (read === revision) setOptions(items)
+            })
+        }
+        source.refresh()
+        return () => { ++revision; delete source.changed; delete source.refresh }
+    }, [source])
+    const selected = preview ?? current
+    const sheet = options?.find(s => s.name === selected)
+    const image = useMemo(() => imageFor(sheet, geo), [sheet, geo])
+    return { image, panel: source && <TemplatePanel {...{ options, current, image, selected, sheet, setPreview }} pick={source.pick} /> }
+}
+
+function TemplatePanel({ options, current, image, selected, sheet, setPreview, pick }: {
+    options: Sheet[] | undefined; current: string | undefined; image: string | undefined
+    selected: string | undefined; sheet: Sheet | undefined
+    setPreview(name: string | null): void; pick(name: string): void
 }) {
     const [open, setOpen] = useNotebookPanel('template')
-    const [templates, setTemplates] = useState<TemplateInfo[] | null>(null)
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState<string | null>(null)
     const [query, setQuery] = useState('')
-
-    const [previewName, setPreviewName] = useState<string | null>(null)
-    const [preview, setPreview] = useState<{ name: string; src: string } | null>(null)
-    const [settledName, setSettledName] = useState<string | null>(null)
-    const applied = current ?? 'Blank'
-    const candidate = open && previewName !== applied ? previewName : null
-    const livePreview = candidate === settledName ? candidate : null
-    const selectedPreview = open ? livePreview ?? applied : null
-    const previewInfo = templates?.find(template => template.name === selectedPreview)
-    const options = templates === null ? null : [
-        { name: 'Blank', displayName: 'Blank', orientation: null },
-        ...templates.filter(template => template.kind === 'json' && template.name !== 'Blank'),
-    ].filter(template => `${template.displayName} ${template.orientation ?? ''}`
+    useEffect(() => {
+        if (!open) { setQuery(''); setPreview(null) }
+    }, [open, setPreview])
+    const matches = options?.filter(item => `${item.displayName} ${item.landscape ? 'landscape' : 'portrait'}`
         .toLowerCase().includes(query.trim().toLowerCase()))
-
-    useEffect(() => {
-        if (open) return
-        setQuery('')
-        setPreviewName(null)
-    }, [open])
-    useEffect(() => {
-        if (!candidate) return
-        // Ignore options the pointer is only passing over.
-        const timer = setTimeout(() => setSettledName(candidate), 120)
-        return () => {
-            clearTimeout(timer)
-            setSettledName(null)
-        }
-    }, [candidate])
-    useEffect(() => {
-        if (!livePreview) return
-        onPreview(livePreview)
-        return () => onPreview(null)
-    }, [livePreview, onPreview])
-
-    useEffect(() => {
-        if (!selectedPreview || selectedPreview === 'Blank') return
-        const read = loadTemplate(selectedPreview)
-        let active = true
-        void read.promise.then(template => {
-            if (!active || !template) return
-            try {
-                const src = 'url' in template ? template.url : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
-                    renderTemplateSvg(template.dsl, { width: 1404, height: 1872 }),
-                )}`
-                setPreview({ name: selectedPreview, src })
-            } catch {
-                // The template can still be applied when its preview is unavailable.
-            }
-        })
-        return () => { active = false; read.release(); setPreview(null) }
-    }, [loadTemplate, selectedPreview])
-
-    useEffect(() => {
-        if (!open || templates !== null) return
-        setError(null)
-        let cancelled = false
-        void (async () => {
-            try {
-                const r = await fetch(`${apiBase()}/api/templates`, {
-                    headers: await authHeaders(),
-                })
-                if (!r.ok) throw new Error(`templates ${r.status}`)
-                const body = (await r.json()) as { templates: TemplateInfo[] }
-                if (!cancelled) setTemplates(body.templates)
-            } catch (e) {
-                if (!cancelled) setError(String(e))
-            }
-        })()
-        return () => {
-            cancelled = true
-        }
-    }, [open, templates])
-
-    const pick = async (name: string) => {
-        setBusy(true)
-        setError(null)
-        try {
-            const r = await fetch(`${apiBase()}/api/documents/${docId}/pages/${pageId}`, {
-                method: 'PATCH',
-                headers: {
-                    ...(await authHeaders()),
-                    'content-type': 'application/json',
-                },
-                body: JSON.stringify({ template: name }),
-            })
-            if (!r.ok) throw new Error(`set template ${r.status}`)
-            onPicked(name)
-            setOpen(false)
-        } catch (e) {
-            setError(String(e))
-        } finally {
-            setBusy(false)
-        }
-    }
-
     return (
         <NotebookPanel id="template" title="Page templates">
             <div className="wf-template-search">
                 <TldrawUiInput aria-label="Search templates" placeholder="Search templates…" iconLeft="search"
-                    value={query} onValueChange={value => { setQuery(value); setPreviewName(null) }}
+                    value={query} onValueChange={value => { setQuery(value); setPreview(null) }}
                     onCancel={() => setOpen(false)} />
             </div>
             <div className="wf-template-picker">
-                <div className="wf-template-options" onPointerLeave={() => setPreviewName(null)}
-                    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreviewName(null) }}>
-                    {error && <div className="wf-dock-message" role="alert">{error}</div>}
-                    {options === null && !error && <div className="wf-dock-message" role="status">Loading templates…</div>}
-                    {options?.length === 0 && <div className="wf-dock-message" role="status">No matching templates</div>}
-                    {options?.map(({ name, displayName, orientation }) => {
-                        const active = name === applied
-                        return (
-                            <TldrawUiButton type="menu" key={name} data-testid={`template-pick-${name}`}
-                                disabled={busy} aria-pressed={active}
-                                aria-label={orientation === 'landscape' ? `${displayName}, Landscape` : displayName}
-                                onPointerEnter={event => { if (event.pointerType !== 'touch') setPreviewName(name) }}
-                                onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreviewName(name) }}
-                                onClick={() => { if (!active) void pick(name) }}>
-                                <TldrawUiButtonIcon icon={active ? 'check' : 'none'} small />
-                                <TldrawUiButtonLabel>{displayName}</TldrawUiButtonLabel>
-                                {orientation === 'landscape' && <small>Landscape</small>}
-                            </TldrawUiButton>
-                        )
-                    })}
+                <div className="wf-template-options" onPointerLeave={() => setPreview(null)}
+                    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null) }}>
+                    {!options && <div className="wf-dock-message" role="status">Loading templates…</div>}
+                    {matches?.length === 0 && <div className="wf-dock-message" role="status">No matching templates</div>}
+                    {matches?.map(({ name, displayName, landscape }) => (
+                        <TldrawUiButton type="menu" key={name} data-testid={`template-pick-${name}`}
+                            aria-pressed={name === current} aria-label={landscape ? `${displayName}, Landscape` : displayName}
+                            onPointerEnter={event => { if (event.pointerType !== 'touch') setPreview(name) }}
+                            onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setPreview(name) }}
+                            onClick={() => { setOpen(false); if (name !== current) pick(name) }}>
+                            <TldrawUiButtonIcon icon={name === current ? 'check' : 'none'} small />
+                            <TldrawUiButtonLabel>{displayName}</TldrawUiButtonLabel>
+                            {landscape && <small>Landscape</small>}
+                        </TldrawUiButton>
+                    ))}
                 </div>
-                <figure className="wf-template-preview" aria-live="off">
-                    <div className={previewInfo?.orientation === 'landscape' ? 'wf-template-landscape' : undefined}>
-                        {preview && preview.name === selectedPreview && <img src={preview.src} alt="" />}
+                <figure className="wf-template-preview">
+                    <div className={sheet?.landscape ? 'wf-template-landscape' : undefined}>
+                        {image && <img src={image} alt="" />}
                     </div>
                     <figcaption>
-                        <span>{previewInfo?.displayName ?? selectedPreview}</span>
-                        <small>{previewInfo?.orientation === 'landscape'
-                            ? 'Landscape'
-                            : selectedPreview === (current ?? 'Blank') ? 'Current template' : 'Preview'}</small>
+                        <span>{sheet?.displayName ?? selected}</span>
+                        <small>{!image && selected !== 'Blank' ? 'Unavailable' : sheet?.landscape ? 'Landscape'
+                            : selected === current ? 'Current template' : 'Preview'}</small>
                     </figcaption>
                 </figure>
             </div>

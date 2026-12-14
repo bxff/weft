@@ -89,11 +89,6 @@ export function startAccountDeletion(
   let ready = !config.instanceId && ledgerAllowsProvider(config);
   const advance = async (user: string) => {
     if (!store.claimManualDeletion(user, config.providerTag, Date.now(), retryMs)) return;
-    const work = store.drainAccountPurge(user);
-    if (work.remaining > 0) {
-      if (work.removed > 0) store.continueManualDeletion(user, config.providerTag);
-      return;
-    }
     await deleteHostedClerkUser(user, config.secret);
     store.completeManualDeletion(user, config.providerTag);
   };

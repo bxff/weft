@@ -1,199 +1,131 @@
-/**
- * Clerk-path verification without Clerk keys. Test 1 drives the full flow
- * (UI branch, session token into REST + pairing, sign-out) via a mock of the
- * ClerkLike seam and forwards that fixture's JWT as the relay's dev credential.
- * Test 2 loads the
- * real @clerk/clerk-js with a valid key for an intercepted domain to prove
- * lazy-load, FAPI-origin derivation from the key, and graceful degradation to
- * signed-out when Clerk is down.
- */
+import { expect } from '@playwright/test'
+import { button, createItem, createLibrary, login, test } from './notebook'
 
-import { test, expect, type Page } from '@playwright/test'
-import { startTestRelay } from './test-relay'
-
-const USER = 'clerk-e2e'
-const AUTH = { authorization: `Bearer dev:${USER}` }
-const DOC = '77777777-7777-4777-a777-777777777777'
-
-// base64('clerk.example.com$'): well-formed pk for a domain we intercept
-const FAKE_PK = 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k'
-
-let relay: Awaited<ReturnType<typeof startTestRelay>>
-
-test.beforeAll(async () => {
-    relay = await startTestRelay()
-    const r = await fetch(`${relay.origin}/api/documents`, {
-        method: 'PUT',
-        headers: { ...AUTH, 'content-type': 'application/json' },
-        body: JSON.stringify({
-            documents: [
-                {
-                    id: DOC,
-                    name: 'Clerk Notebook',
-                    parent: '',
-                    type: 'notebook',
-                    pages: [{ id: 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa' }],
-                    lastModified: 1_750_000_000_000,
-                },
-            ],
-        }),
+test('only shows an API key at creation, revokes it and signs out across tabs', async ({ page, context }) => {
+    await createLibrary(page)
+    const other = await context.newPage()
+    await other.goto('/settings/keys')
+    await other.getByTestId('key-label').fill('Notes export')
+    await other.getByTestId('key-create').click()
+    await expect(other.getByTestId('key-secret')).toBeVisible()
+    const key = await other.getByTestId('key-secret').innerText()
+    expect(key.startsWith('weft_local_1_')).toBe(true)
+    const saving = other.waitForEvent('download')
+    await button(other, 'Save as file').click()
+    const saved = await saving
+    const contents = await (await saved.createReadStream()).toArray()
+    expect(Buffer.concat(contents).toString() === key).toBe(true)
+    await other.route('**/api/keys/encrypted', async route => {
+        await route.fetch()
+        await route.fulfill({ status: 502 })
     })
-    expect(r.ok).toBe(true)
+    await other.getByTestId('key-label').fill('Lost reply')
+    await other.getByTestId('key-create').click()
+    await expect(other.getByTestId('access-error')).toContainText('Revoke')
+    await expect(other.getByTestId('key-secret')).toHaveCount(0)
+    await expect(other.getByTestId('revoke-Lost reply')).toBeVisible()
+    await other.reload()
+    await expect(other.getByTestId('revoke-Notes export')).toBeVisible()
+    await expect(other.getByTestId('key-secret')).toHaveCount(0)
+    expect((await other.locator('body').innerText()).includes(key)).toBe(false)
+    await other.getByTestId('revoke-Notes export').click()
+    await other.getByTestId('revoke-confirm').click()
+    await expect(other.getByTestId('revoke-Notes export')).toHaveCount(0)
+    await button(other, 'Sign out').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
 })
 
-test.afterAll(() => {
-    relay?.stop()
+test('the library still offers sign-in when Clerk is unavailable', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('weft-clerk-pk', 'pk_test_Y2xlcmsuZXhhbXBsZS5jb20k'))
+    let contacted = false
+    await page.route('**://clerk.example.com/**', route => {
+        contacted = true
+        return route.fulfill({ status: 500 })
+    })
+    await page.goto('/library')
+    await expect(page.getByText('Sign in to see your notebooks')).toBeVisible({ timeout: 20_000 })
+    expect(contacted).toBe(true)
 })
 
-async function enterClerkCloudMode(page: Page, opts: { mock: boolean }): Promise<void> {
-    if (opts.mock) {
-        const claims = { sub: 'user_mock', iss: 'https://clerk.example.com', exp: Date.now() / 1000 + 3600 }
-        const token = 'fixture.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signature'
-        await page.route(`${relay.origin}/api/**`, (route) => {
-            const headers = route.request().headers()
-            if (headers.authorization !== `Bearer ${token}`) return route.continue()
-            return route.continue({ headers: { ...headers, ...AUTH } })
+async function hostedAccount(page: import('@playwright/test').Page) {
+    const claims = { sub: 'user_mock', iss: 'https://clerk.example.com', exp: Date.now() / 1000 + 3600 }
+    await page.addInitScript(token => {
+        localStorage.setItem('weft-clerk-pk', 'pk_test_mock')
+        Object.assign(window, {
+            __WEFT_CLERK_MOCK__: {
+                user: { id: 'user_mock', primaryEmailAddress: { emailAddress: 'clerk@example.com' } },
+                session: { id: 'sess_mock', getToken: async () => token },
+                addListener() { return () => {} },
+            },
         })
-        // injected before app code on every navigation; sign-in state persists
-        // via localStorage (standing in for a Clerk session cookie)
-        await page.addInitScript(`
-            const listeners = []
-            const signedIn = () => localStorage.getItem('mock-clerk-session') === '1'
-            window.__WEFT_CLERK_MOCK__ = {
-                get user() {
-                    return signedIn()
-                        ? {
-                              id: 'user_mock',
-                              username: 'clerk-e2e',
-                              primaryEmailAddress: { emailAddress: 'clerk@example.com' },
-                          }
-                        : null
-                },
-                get session() {
-                    return signedIn() ? { getToken: async () => ${JSON.stringify(token)} } : null
-                },
-                openSignIn() {
-                    localStorage.setItem('mock-clerk-session', '1')
-                    listeners.forEach((l) => l())
-                },
-                async signOut() {
-                    localStorage.removeItem('mock-clerk-session')
-                    listeners.forEach((l) => l())
-                },
-                addListener(l) { listeners.push(l) },
-            }
-        `)
-    }
-    await page.goto('/')
-    await page.evaluate(
-        ([url, pk]) => {
-            localStorage.setItem('weft-server-url', url!)
-            localStorage.setItem('weft-clerk-pk', pk!)
-            localStorage.removeItem('weft-dev-user')
-            localStorage.removeItem('weft-docs-cache')
-        },
-        [relay.origin, opts.mock ? 'pk_test_mock' : FAKE_PK],
-    )
-    await page.reload()
+    }, 'fixture.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signature')
+    await page.route('**/api/keys', route => route.fulfill({ json: { keys: [] } }))
+    await page.route('**/api/devices', route => route.fulfill({ json: { devices: [] } }))
 }
 
-test('clerk path end-to-end: sign-in -> session token -> docs + pairing -> sign-out', async ({
-    page,
-}) => {
-    await enterClerkCloudMode(page, { mock: true })
-
-    // signed out: grid shows the sign-in gate
-    await page.goto('/library')
-    await expect(page.getByText('Sign in to see your notebooks')).toBeVisible()
-
-    // settings shows the Clerk account section (not the dev-user input)
-    await page.goto('/settings')
-    await expect(page.getByTestId('dev-user')).toHaveCount(0)
-    const signInButton = page.getByRole('button', {
-        // copy carries a trailing arrow ornament; match the label only
-        name: /Sign in with Google/,
+test('Creem checkout leaves the account on Free until the relay confirms payment', async ({ page }) => {
+    await hostedAccount(page)
+    await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
+    let paid = false, outage = false
+    let checkout = ''
+    const plan = { plusLimit: 8 * 1024 ** 3 }
+    await page.route('**/api/account/creem/*', async route => {
+        const req = route.request()
+        expect(req.method()).toBe('POST')
+        expect(req.headers().authorization).toMatch(/^Bearer fixture\./)
+        switch (new URL(req.url()).pathname.split('/').pop()) {
+            case 'status':
+                if (outage) return route.fulfill({ status: 503, json: { plan: 'unknown', manage: true } })
+                return route.fulfill({ json: paid
+                    ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true }
+                    : { ...plan, plan: 'free', checkout: true, pendingPeriod: checkout || undefined } })
+            case 'checkout':
+                checkout = req.postDataJSON().period
+                return route.fulfill({ json: { period: checkout, url: 'https://checkout.creem.io/annual' } })
+            case 'portal':
+                return route.fulfill({ json: { url: 'https://portal.creem.io/manage' } })
+            default: throw Error('Unexpected billing request')
+        }
     })
-    await expect(signInButton).toBeVisible()
-
-    // sign in; the listener-driven label refresh must show the identity
-    await signInButton.click()
-    await expect(page.getByText('Signed in as clerk@example.com')).toBeVisible()
-
-    // the session token now authenticates the grid
-    await page.goto('/library')
-    await expect(page.getByText('clerk@example.com', { exact: true })).toBeVisible()
-    await expect(page.getByText('Clerk Notebook')).toBeVisible()
-
-    // pairing uses the same session token; minted token must work as a device
-    // (the pair flow lives on /install: generate fills the setup command)
-    await page.goto('/install')
-    await page.getByTestId('generate-setup').click()
-    await expect(page.locator('.installer-cmd')).toContainText('--token chd_', {
-        timeout: 10_000,
-    })
-    const command = await page.locator('.installer-cmd').textContent()
-    const token = /--token (chd_[a-f0-9]+)/.exec(command!)![1]!
-    const viaDevice = await fetch(`${relay.origin}/api/documents`, {
-        headers: { 'x-device-token': token },
-    })
-    expect(viaDevice.ok).toBe(true)
-    const body = (await viaDevice.json()) as { documents: { name: string }[] }
-    expect(body.documents.some((d) => d.name === 'Clerk Notebook')).toBe(true)
-
-    // sign out (from settings, where the account controls live) -> back to the gate
-    await page.goto('/settings')
-    await page.getByRole('button', { name: 'Sign out' }).click()
-    await expect(page.getByRole('button', { name: 'Sign out' })).toHaveCount(0)
-    await page.goto('/library')
-    await expect(page.getByText('Sign in to see your notebooks')).toBeVisible()
-})
-
-test('real @clerk/clerk-js lazy-loads from the key and degrades when Clerk is down', async ({
-    page,
-}) => {
-    let fapiHit = false
-    await page.route('**://clerk.example.com/**', (route) => {
-        fapiHit = true
-        void route.fulfill({ status: 500, body: 'nope' })
-    })
-
-    await enterClerkCloudMode(page, { mock: false })
-
-    // signed-out gate, not a crash
-    await page.goto('/library')
-    await expect(page.getByText('Sign in to see your notebooks')).toBeVisible({
-        timeout: 20_000,
-    })
-
-    // the real library was imported and called the FAPI origin encoded in the
-    // publishable key: the key plumbing reached clerk-js itself
-    await expect.poll(() => fapiHit, { timeout: 20_000 }).toBe(true)
-
-    // settings still renders the Clerk account branch
-    await page.goto('/settings')
-    await expect(
-        page.getByRole('button', { name: /Sign in with Google/ }),
-    ).toBeVisible({ timeout: 20_000 })
+    await page.route('https://*.creem.io/**', route => route.fulfill({ body: 'Creem fixture' }))
+    await page.goto('/settings/keys')
+    await button(page, 'Upgrade to Weft+').click()
+    await expect(page.getByLabel('US$3.99 a month')).toBeChecked()
+    await page.getByLabel('US$39.99 a year').check()
+    await button(page, 'Continue to Creem').click()
+    await expect(page).toHaveURL('https://checkout.creem.io/annual')
+    expect(checkout).toBe('annual')
+    await page.goto('/settings/keys')
+    await expect(page.getByText(/Free · Your annual/)).toBeVisible()
+    paid = true
+    await button(page, 'Refresh plan').click()
+    await expect(page.getByText('Weft+ · Annual · 8 GiB')).toBeVisible()
+    outage = true
+    await page.reload()
+    await expect(page.getByText('Couldn’t check your plan.')).toBeVisible()
+    await expect(button(page, 'Upgrade to Weft+')).toHaveCount(0)
+    await button(page, 'Manage subscription').click()
+    await expect(page).toHaveURL('https://portal.creem.io/manage')
 })
 
 test('hosted account deletion confirms the selected account email', async ({ page }) => {
-    await enterClerkCloudMode(page, { mock: true })
-    await page.goto('/settings')
-    await page.getByRole('button', { name: /Sign in with Google/ }).click()
-    await expect(page.getByText('Signed in as clerk@example.com')).toBeVisible()
+    await hostedAccount(page)
+    await page.goto('/settings/keys')
+    await expect(page.getByText('clerk@example.com', { exact: true })).toBeVisible()
     const open = page.getByRole('button', { name: 'Delete account', exact: true })
     await expect(open).toHaveCount(0)
 
-    await page.route(relay.origin + '/api/health', async route => route.fulfill({
+    await page.route('**/api/health', async route => route.fulfill({
         json: { authMode: 'clerk', accountExport: false, accountDeletion: true },
     }))
     let deletes = 0
-    await page.route(relay.origin + '/api/account', async route => {
+    await page.route('**/api/account', async route => {
         if (route.request().method() === 'OPTIONS') return route.continue()
         expect(route.request().method()).toBe('DELETE')
         expect(route.request().headers().authorization).toMatch(/^Bearer fixture\./)
         expect(route.request().postDataJSON()).toEqual({ confirm: 'DELETE' })
         deletes++
+        if (deletes === 3) return route.fulfill({ status: 204 })
         return route.fulfill({ status: 202, json: { status: 'pending' } })
     })
     await page.reload()
@@ -231,4 +163,189 @@ test('hosted account deletion confirms the selected account email', async ({ pag
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)
+    for (const message of ['Deletion is in progress', 'Your hosted account has been deleted']) {
+        await page.reload()
+        await open.click()
+        await email.fill('clerk@example.com')
+        await page.evaluate(() => {
+            const open = IDBFactory.prototype.open
+            IDBFactory.prototype.open = function (name, version) {
+                if (name === 'weft-browsers') throw new DOMException('Storage unavailable', 'InvalidStateError')
+                return open.call(this, name, version)
+            }
+        })
+        await confirm.click()
+        await expect(page.getByRole('status').filter({ hasText: message })).toContainText('Clear site data')
+        await expect(open).toHaveCount(0)
+    }
+    expect(deletes).toBe(3)
+})
+
+test('rotation leaves a stale tab unable to offer an obsolete key for a new export', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Before rotation')
+    await page.goto('/settings')
+    await button(page, 'Add tablet').click()
+    const tablet = page.waitForEvent('download')
+    await button(page, 'Save tablet profile').click()
+    const original = await tablet
+    expect(original.suggestedFilename()).toBe('tablet.json')
+    await button(page, 'Done').click()
+    const stale = await context.newPage()
+    await stale.goto('/settings')
+    await button(stale, 'Advanced recovery').click()
+    await expect(button(stale, 'Save recovery key')).toBeVisible()
+    await context.setOffline(true)
+    await button(stale, 'Save recovery key').click()
+    await expect(stale.getByRole('alert')).toContainText('Reconnect')
+    await expect(button(stale, 'Save existing key')).toHaveCount(0)
+    await context.setOffline(false)
+    const verified = stale.waitForEvent('download')
+    await button(stale, 'Save recovery key').click()
+    expect((await verified).suggestedFilename()).toBe('library.weft-key')
+    await button(page, 'Advanced recovery').click()
+    await button(page, 'Change library key').click()
+    const key = page.waitForEvent('download')
+    await button(page, 'Save new key').click()
+    const picker = page.waitForEvent('filechooser')
+    await button(page, 'Choose key and switch').click()
+    await (await picker).setFiles(await (await key).path())
+    await expect(page.getByText('Key changed.', { exact: false })).toBeVisible()
+    const update = page.waitForEvent('filechooser')
+    await button(page, 'Update tablet profile').click()
+    await (await update).setFiles(await original.path())
+    const file = page.waitForEvent('download')
+    await button(page, 'Save updated profile').click()
+    expect((await file).suggestedFilename()).toBe('updated-tablet.json')
+    await button(stale, 'Save recovery key').click()
+    await expect(stale.getByRole('alert')).toContainText('library key changed')
+    await expect(button(stale, 'Save existing key')).toHaveCount(0)
+    await expect(page.getByText('updated-tablet.json', { exact: false })).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Install it over USB' })).toHaveAttribute('href', '/docs/self-hosting#install-an-updated-profile')
+})
+
+test('a temporary access outage preserves cached notes without guessing recovery settings', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Saved locally')
+    await page.route('**/api/account/library', route => route.fulfill({ status: 503 }), { times: 2 })
+    await page.reload()
+    await expect(button(page, 'Saved locally')).toBeVisible()
+    await page.goto('/settings')
+    await expect(page.getByRole('alert')).toContainText('check your sign-in settings')
+    await expect(button(page, 'Get recovery code')).toHaveCount(0)
+    await button(page, 'Try again').click()
+    await expect(button(page, 'Replace recovery code')).toBeVisible()
+    await button(page, 'Link another browser').click()
+    await expect(page.getByTestId('recovery-code')).toBeVisible()
+})
+
+test('an expired setup has one reconnect action when online again', async ({ page, context }) => {
+    await page.clock.install({ time: new Date(Date.now() + 29 * 86400000) })
+    await login(page)
+    await expect(button(page, 'Use a recovery code')).toBeVisible()
+    await context.setOffline(true)
+    await page.clock.fastForward(2 * 86400000)
+    await expect(page.getByText('You’re offline.', { exact: false })).toBeVisible()
+    await context.setOffline(false)
+    await expect(page.getByText('Sign in and reopen your library', { exact: false })).toBeVisible()
+    await expect(page.getByText('Connect to the internet', { exact: false })).toHaveCount(0)
+    await expect(button(page, 'Reconnect')).toHaveCount(1)
+})
+
+test('signing out in another tab offline requires sign-in when online again', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Remembered notebook')
+    const other = await context.newPage()
+    await other.goto('/library')
+    await expect(button(other, 'Sign out')).toBeVisible()
+    await context.setOffline(true)
+    await button(other, 'Sign out').click()
+    await expect(page.getByText('Sign in to open your library.')).toBeVisible()
+    await expect(button(page, 'Remembered notebook')).toHaveCount(0)
+    await context.setOffline(false)
+    await expect(button(page, 'Reconnect')).toHaveCount(1)
+    await button(page, 'Reconnect').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
+})
+
+test('an expired session keeps Settings separate from the cached library', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Private notes')
+    await page.clock.install({ time: new Date(Date.now() + 29 * 86400000) })
+    await page.goto('/settings')
+    await expect(button(page, 'Storage & sync')).toBeVisible()
+    await page.clock.fastForward(2 * 86400000)
+    await expect(button(page, 'Reconnect')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Open Library', exact: true })).toHaveAttribute('href', '/library')
+    await expect(page.locator('.wf-library-grid')).toHaveCount(0)
+    await expect(button(page, 'Storage & sync')).toHaveCount(0)
+})
+
+test('sign-in remembers this browser and its passkey opens the library on a clean browser', async ({ page, context, baseURL }) => {
+    const origin = baseURL!.replace('127.0.0.1', 'localhost')
+    const session = await context.newCDPSession(page)
+    await session.send('WebAuthn.enable')
+    await session.send('WebAuthn.addVirtualAuthenticator', {
+        options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true,
+            hasUserVerification: true, isUserVerified: true, hasPrf: true },
+    })
+    const signIn = async () => {
+        await page.goto(origin + '/login')
+        await page.getByTestId('selfhost-password').fill('browser-fixture')
+        await page.getByTestId('selfhost-login').click()
+    }
+    await signIn()
+    await button(page, 'Save passkey').click()
+    await createItem(page, 'Travel notes')
+    await button(page, 'Sign out').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
+    const offline = await page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+        const db = indexedDB.open('weft-browsers')
+        db.onerror = () => reject(db.error)
+        db.onsuccess = () => {
+            const rows = db.result.transaction('devices').objectStore('devices').getAll()
+            db.result.close()
+            rows.onerror = () => reject(rows.error)
+            rows.onsuccess = () => resolve(rows.result.length === 1 && !rows.result[0].cache && !rows.result[0].key.extractable)
+        }
+    }))
+    expect(offline).toBe(true)
+    await signIn()
+    await expect(button(page, 'Travel notes')).toBeVisible()
+    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    page.once('dialog', dialog => dialog.accept())
+    await button(page, 'Replace passkey').click()
+    await expect(page.getByText('Passkey saved.')).toBeVisible()
+    await page.goto('about:blank')
+    await session.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+    await signIn()
+    await expect(button(page, 'Travel notes')).toHaveCount(0)
+    await button(page, 'Use passkey').click()
+    await expect(button(page, 'Travel notes')).toBeVisible()
+})
+
+test('a Weft password opens encrypted notes on a new computer and stays local', async ({ page, browser }) => {
+    const password = '  Travel café and maps  '
+    const other = await browser.newPage()
+    let transmitted = false
+    for (const tab of [page, other]) tab.on('request', request => {
+        if (request.postData()?.includes(password.trim()) || decodeURI(request.url()).includes(password.trim()))
+            transmitted = true
+    })
+    await login(page)
+    await page.getByLabel('Weft password').fill(password)
+    await page.getByLabel('Confirm password').fill(password)
+    await button(page, 'Create library').click()
+    await createItem(page, 'Travel notes')
+    await login(other)
+    await other.getByLabel('Weft password').fill(password.trim())
+    await button(other, 'Open library').click()
+    await expect(other.getByRole('alert')).toContainText('Check your Weft password')
+    await other.getByLabel('Weft password').fill(password)
+    await button(other, 'Open library').click()
+    await expect(button(other, 'Travel notes')).toBeVisible()
+    await other.reload()
+    await expect(button(other, 'Travel notes')).toBeVisible()
+    expect(transmitted).toBe(false)
+    await other.close()
 })
