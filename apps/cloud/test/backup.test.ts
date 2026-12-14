@@ -228,6 +228,21 @@ test('Free requests wait for refused edits and start at most one batch until pro
         expect(send({ scopes: [current.library] }).status).toEqual([])
         expect(() => send({ open: [current.library, warm.id, current.id] })).toThrow()
         limit = store.usageTotal('u')
+        // A background retry against the older notebook cannot displace a
+        // more recent copy. A later native open on that tablet can.
+        const stale = () => store.encrypted.append('u', { ...revision(98, warm.id),
+            library: warm.library, branch: warm.library }, admit)
+        expect(stale()).toBeInstanceOf(Response)
+        expect(send({ items }).checks).toEqual([])
+        setSystemTime(now + 100)
+        const fresh = [warm.library, warm.id, 'aa'.repeat(16), Date.now(), 'open']
+        const challenged = send({ items: [fresh, items[0]] }).checks!
+        expect(challenged.map(([id]) => id)).toEqual([current.library])
+        // A real foreground visit cancels that outstanding challenge.
+        setSystemTime(now + 200)
+        send({ open: [current.library, current.id, current.id] })
+        expect(() => confirm(challenged[0]!)).toThrow()
+        expect(send({ items: [fresh, items[0]] }).checks).toEqual([])
         const write = () => store.encrypted.append('u', { ...revision(99, current.id),
             library: current.library, branch: current.library }, admit)
         expect(write()).toBeInstanceOf(Response)

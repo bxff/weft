@@ -67,6 +67,41 @@ fn opened(meta: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+fn reading_time(log: &Journal, revision: &str) -> Option<u64> {
+    let bytes = log.read(revision, "metadata").ok()??;
+    Some(opened(&serde_json::from_slice(&bytes).ok()?))
+}
+
+fn pending_visit(log: &Journal, writer: &str, unmerged: &[String], prior: u64) -> Option<u64> {
+    let id = log.history().head(writer)?;
+    if !unmerged.contains(&id) {
+        return None;
+    }
+    reading_time(log, &id).filter(|&time| time > prior)
+}
+
+#[test]
+fn only_a_newer_editor_open_can_promote_a_refused_upload() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut log = Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let scope = "01".repeat(16);
+    let writer = "02".repeat(16);
+    let save = |log: &mut Journal, branch: &str, stamp: u64| -> io::Result<()> {
+        let bytes = serde_json::to_vec(&serde_json::json!({"lastOpened": stamp.to_string()}))?;
+        log.capture(branch, [Ok(("metadata".into(), bytes))], || Ok(()))?;
+        Ok(())
+    };
+    save(&mut log, &scope, 1)?;
+    log.fork_writer(&writer, None)?;
+    save(&mut log, &writer, 2)?;
+    let pending = log.history().replica_tips().map_err(io::Error::other)?;
+    assert_eq!(pending_visit(&log, &writer, &pending, 1), Some(2));
+    assert_eq!(pending_visit(&log, &writer, &pending, 2), None);
+    assert_eq!(pending_visit(&log, &writer, &[], 1), None);
+    assert_eq!(pending_visit(&log, &"03".repeat(16), &pending, 1), None);
+    Ok(())
+}
+
 pub(super) fn old(meta: &serde_json::Value) -> Option<u64> {
     let last = opened(meta);
     let now = SystemTime::now()
@@ -219,16 +254,15 @@ impl Directory {
                 missing.push(seen);
                 continue;
             };
-            let recording =
-                registry
-                    .lock()
-                    .unwrap()
-                    .get(&entry.document)
-                    .is_some_and(|(scope, s)| {
-                        *scope == key.library
-                            && s.recording.load(std::sync::atomic::Ordering::Acquire)
-                    });
-            let Some(log) = book.journal.try_lock().ok().filter(|_| recording) else {
+            let signal = registry
+                .lock()
+                .unwrap()
+                .get(&entry.document)
+                .filter(|(scope, s)| {
+                    *scope == key.library && s.recording.load(std::sync::atomic::Ordering::Acquire)
+                })
+                .map(|(_, signal)| signal.clone());
+            let Some((signal, log)) = signal.zip(book.journal.try_lock().ok()) else {
                 missing.push(seen);
                 continue;
             };
@@ -249,18 +283,32 @@ impl Directory {
             let time = match &book.last_open {
                 Some((prior, time)) if prior == &tip => *time,
                 _ => {
-                    let Ok(Some(bytes)) = log.read(&tip, "metadata") else {
+                    let Some(time) = reading_time(&log, &tip) else {
                         continue;
                     };
-                    let Ok(meta) = serde_json::from_slice(&bytes) else {
-                        continue;
-                    };
-                    let time = opened(&meta);
                     book.last_open = Some((tip.clone(), time));
                     time
                 }
             };
-            let action = if book.stock_pending || !unmerged.is_empty() {
+            // A quota refusal can prevent a real tablet open from reaching
+            // the merged head. Report only a newer editor timestamp, never
+            // a stock refresh or the time of an upload attempt.
+            let visit = if !unmerged.is_empty()
+                && matches!(
+                    *signal.refused.lock().unwrap(),
+                    Some(relay::StorageLimit::Quota)
+                )
+                && h.is_confirmed(&tip)
+                && self.window.available(&key.library)
+            {
+                let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, false);
+                pending_visit(&log, &writer, &unmerged, time)
+            } else {
+                None
+            };
+            let action = if visit.is_some() {
+                Action::Open
+            } else if book.stock_pending || !unmerged.is_empty() {
                 Action::Resume
             } else if h.is_confirmed(&tip) && time != 0 {
                 Action::Open
@@ -270,7 +318,7 @@ impl Directory {
             books.insert(key.library.as_str(), entry);
             survey.push(Item {
                 action,
-                opened: time,
+                opened: visit.unwrap_or(time),
                 ..seen
             });
         }

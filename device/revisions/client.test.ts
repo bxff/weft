@@ -2235,15 +2235,17 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
 test('a foreground visit renews Free once, even if the tab closed offline', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let opens = 0, requests = 0
-    let windowOffline = false
+    let windowOffline = false, full = false
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
         requests++
         const url = new URL(req.url)
         if (url.searchParams.has('window')) {
             if (windowOffline) return new Response(null, { status: 502 })
             if ((await req.json() as { open?: string[] }).open) opens++
-            return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: false, capacity: false })
+            return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: full, capacity: false })
         }
+        if (full && (req.method === 'PUT' || url.pathname.endsWith('/commit')))
+            return Response.json({ reason: 'quota' }, { status: 507 })
         const res = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
         const headers = new Headers(res.headers)
         headers.set('x-weft-window', '1')
@@ -2298,6 +2300,22 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         const done = requests
         await owner.resumeEdits(signal)
         expect(requests).toBe(done)
+
+        // A queued offline edit can require an earlier visit to release
+        // space. Neither a background save nor its retries count as an open.
+        const local = await owner.open(doc, 'local')
+        const page = (await local.book.pages(local.book.editorTip()))[0]!
+        await local.book.saveText(local.book.editorTip(), page, 'pending')
+        full = true
+        expect(await owner.resumeEdits(signal)).toBe(1)
+        expect(opens).toBe(2)
+        await owner.markOpened(doc, local.book, true)
+        local.book.close()
+        for (let i = 0; i < 2; i++) expect(await owner.resumeEdits(signal)).toBe(1)
+        expect(opens).toBe(3)
+        full = false
+        expect(await owner.resumeEdits(signal)).toBe(0)
+        expect(opens).toBe(3)
         peer.close()
     } finally { owner.close(); relay.stop(); proxy.stop() }
 })

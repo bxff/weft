@@ -589,8 +589,8 @@ export class Library {
         await this.#checkWindow({ request: entry.book.library }, signal)
     }
 
-    // An actual foreground open counts after the editable copy has synced.
-    // Previews, directory refreshes and key verification never call this.
+    // Only an editable foreground visit creates a marker. Its confirmed
+    // live head can make room for a queued edit after an offline visit.
     async markOpened(document: string, book: Notebook, offline = false) {
         const { key, store, entries } = this.#current
         const entry = entries.find(item => item.document === document)?.book
@@ -608,8 +608,9 @@ export class Library {
         const marker = visitKey(key) + entry.library
         const viewed = await store.get(marker)
         const tip = book.head(entry.library)
-        if (!viewed || !tip || !book.hasRevision(tip) || this.#unavailable[entry.library] ||
-            (await book.pending()).length || await store.get('outbox/' + key.relay + '/api/encrypted/' + entry.library)) return
+        if (!viewed || !tip || !book.hasRevision(tip) || this.#unavailable[entry.library]) return
+        if (!this.#availability?.paused && ((await book.pending()).length ||
+            await store.get('outbox/' + key.relay + '/api/encrypted/' + entry.library))) return
         await this.#checkWindow({ open: [entry.library, entry.revision, tip] }, signal, [marker, viewed])
     }
 
@@ -1272,6 +1273,10 @@ export class Library {
                 }
                 const opened = await this.open(document, 'online', signal)
                 try {
+                    // The relay checks the live head and registration, and never
+                    // accepts a local draft as proof. A stale visit must not block a save.
+                    if (writing && reading && this.#availability?.paused)
+                        await this.#renew(book, opened.book, signal).catch(() => signal.throwIfAborted())
                     if (writing) await opened.book.exchangeEditor(undefined, signal)
                     // A closed tab has no canvas to refresh. Its visit can
                     // finish once the verified live version is on disk.
