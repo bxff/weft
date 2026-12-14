@@ -901,7 +901,9 @@ impl Directory {
                 document: doc.clone(),
                 library: book.library.clone(),
                 key: book.key.clone(),
-                from: (!deferred).then(|| book.revision.clone()),
+                // A key extension must prove the original registration,
+                // even if the last survey still marked its upload deferred.
+                from: (!deferred || book.key.contains('.')).then(|| book.revision.clone()),
             };
             let (journal, relay) = tokio::task::block_in_place(|| {
                 enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
@@ -1049,11 +1051,14 @@ fn registration_retries_rotate_across_editor_and_stock() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io::Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let tmp = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let sync = Arc::new(serde_json::from_value::<relay::Connection>(
         serde_json::json!({
-            "relay":"http://127.0.0.1:1", "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
+            "relay":format!("http://{}", listener.local_addr()?), "token":format!("che_{}", "1".repeat(64)), "replica":"2".repeat(32)
         }),
     )?);
     let mut dir = Key {
@@ -1084,12 +1089,27 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
     log.capture(
         &scope,
-        [Ok(("metadata".into(), metadata.as_bytes().to_vec()))],
+        [
+            Ok(("document".into(), doc.as_bytes().to_vec())),
+            Ok((
+                "content".into(),
+                format!(r#"{{"fileType":"notebook","pages":["{doc}"]}}"#).into_bytes(),
+            )),
+            Ok(("metadata".into(), metadata.as_bytes().to_vec())),
+        ],
         || Ok(()),
     )?;
     let revision = log.history().head(&scope).unwrap();
     log.receive(&revision, &log.packet(&revision)?, &scope, "new")?;
     let next = log.history().next_key(&key).unwrap();
+    let marker = log
+        .history()
+        .prepare_rotation(&next, weft_revisions::Changes::new())
+        .unwrap();
+    let rows = serde_json::json!([
+        {"id":revision, "branch":scope, "parent":"new", "packet":STANDARD.encode(log.packet(&revision)?)},
+        {"id":Vault::id(&marker), "branch":scope, "parent":revision, "packet":STANDARD.encode(&marker)}
+    ]);
     let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, false);
     log.fork_writer(&writer, None)?;
     log.capture(
@@ -1114,6 +1134,9 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
         drop(log);
     }));
     dir.opened.insert(doc.into(), Some(open));
+    // The upload completed before sleep but the next survey has not
+    // cleared the reservation for this original tablet book yet.
+    dir.local.deferred.insert(scope.clone(), 10);
 
     let entries = serde_json::to_vec(&serde_json::json!([
         {"document": doc, "metadata": metadata, "book": Book {key: next.clone(), ..prior}},
@@ -1128,8 +1151,10 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     assert!(live.path().join(format!("{folder}.metadata")).exists());
     assert_eq!(dir.reopening[doc].key, next);
     // Even while waiting for proof, never accept a different registration.
+    let original = dir.reopening[doc].revision.clone();
     dir.reopening.get_mut(doc).unwrap().revision = "f".repeat(64);
     assert!(dir.entries(&pin).is_err());
+    dir.reopening.get_mut(doc).unwrap().revision = original;
     let saved = Journal::open(&path, Vault::from_hex(&scope, &next).unwrap())?;
     assert!(saved.awaiting_key());
     assert!(saved.history().on_branch(&writer, &pending));
@@ -1138,6 +1163,45 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
     let saved = Journal::open(&path, Vault::from_hex(&scope, &key).unwrap())?;
     assert_eq!(
         saved.read(&pending, "metadata")?.unwrap(),
+        metadata.replace("Book", "Local").as_bytes()
+    );
+    drop(saved);
+
+    // Retry a failed rotation proof without losing the local suffix.
+    let first = Arc::new(AtomicBool::new(true));
+    let route = axum::routing::post(move || {
+        let fail = first.swap(false, Ordering::Relaxed);
+        let body = rows.clone();
+        async move {
+            if fail {
+                return Err(axum::http::StatusCode::BAD_GATEWAY);
+            }
+            Ok(axum::Json(body))
+        }
+    });
+    let app = axum::Router::new().route(&format!("/api/encrypted/{scope}"), route);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    dir.window.connected(false);
+    let registry = Registry::default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !dir.opened.contains_key(doc) {
+            dir.refresh(&pin, &sync, &state, &registry, false, true)
+                .await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await??;
+    server.abort();
+    assert!(!dir.reopening.contains_key(doc));
+    let open = dir.opened.remove(doc).unwrap().unwrap();
+    assert_eq!(open.key.key, next);
+    open.task.unwrap().abort();
+    let saved = open.journal.lock().unwrap();
+    assert!(!saved.awaiting_key());
+    let resumed = saved.history().head(&writer).unwrap();
+    assert_eq!(
+        saved.read(&resumed, "metadata")?.unwrap(),
         metadata.replace("Book", "Local").as_bytes()
     );
     Ok(())
