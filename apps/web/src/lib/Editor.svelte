@@ -5,8 +5,8 @@
     import type { NotebookPage, StudioController } from './tldraw/controller'
     import { loadNotebookEditor } from './loadNotebookEditor'
 
-    let { docId, pageId, notebook, menuTarget }: {
-        docId: string; pageId: string; notebook: NotebookPage; menuTarget?: HTMLElement | undefined
+    let { docId, pageId, notebook, menuTarget, suspended = false }: {
+        docId: string; pageId: string; notebook: NotebookPage; menuTarget?: HTMLElement | undefined; suspended?: boolean
     } = $props()
 
     let loadingEditor = $state(true)
@@ -14,7 +14,7 @@
     let container: HTMLDivElement
 
     let root: import('react-dom/client').Root | null = null
-    let render: ((target?: HTMLElement) => void) | undefined
+    let render: ((target: HTMLElement | undefined, suspended: boolean) => void) | undefined
     let controller: StudioController | null = null
     // Making the canvas inert releases its keyboard focus. Restore it
     // only if the user hasn't moved to a different control in the meantime.
@@ -171,10 +171,10 @@
             if (cancelled || !modules) return
             const [react, { createRoot }, mod] = modules
             root = createRoot(container)
-            render = target => root?.render(react.createElement(mod.TldrawApp, {
-                notebook, pageId, menuTarget: target, onController,
+            render = (target, suspended) => root?.render(react.createElement(mod.TldrawApp, {
+                notebook, pageId, menuTarget: target, onController, suspended,
             }))
-            render(menuTarget)
+            render(menuTarget, suspended)
         })()
         return () => {
             cancelled = true
@@ -190,7 +190,7 @@
     // The header menu target may unmount during a save.
     $effect(() => {
         const target = menuTarget
-        render?.(target)
+        render?.(target, suspended)
     })
 </script>
 

@@ -211,6 +211,8 @@
     let index = $state(0)
     let displayed = $state('')
     let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined }>()
+    let retained = $state.raw<{ canvas: NotebookPage; revision: string; page: string }>()
+    let tools: NonNullable<NotebookPage['tools']> = {}
     let menuTarget = $state<HTMLSpanElement>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
@@ -441,7 +443,8 @@
         pdf.close()
         session?.book.close()
         inspecting = false
-        session = canvas = preview = undefined
+        session = canvas = preview = retained = undefined
+        tools = {}
         recovered = []
         hiddenShapes = []
         displayed = ''
@@ -487,6 +490,13 @@
             ? await pdf.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), access.signal)
             : undefined
         if (!access.current() || session?.book !== book) return pdf.close()
+        // Only keep a fully saved editor if syncing for History did not
+        // replace its journal. Restore and page switches open a fresh one.
+        if (!history) retained = undefined
+        else if (!preview && canvas && pages[index] === page && book.editorTip() === displayed &&
+            editor?.idleNotebook()?.localRevision === displayed) {
+            retained = { canvas, revision: displayed, page }
+        }
         preview = history && { ...history, selected }
         displayed = journal.revision
         index = next
@@ -497,6 +507,7 @@
         const labels = history || inspecting ? undefined : book.localText(page)
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
+            tools: history || inspecting ? undefined : tools,
             camera: history || inspecting ? undefined : nav.camera(page),
             templates: journal.template && owner ? {
                 current: history?.versions[0] === revision ? history.template ?? journal.template : journal.template,
@@ -550,8 +561,10 @@
         notice = undefined
         pendingText = typing = false
         canvas = view
-        recovered = []
-        hiddenShapes = []
+        if (!retained) {
+            recovered = []
+            hiddenShapes = []
+        }
         schedule(650)
     }
 
@@ -904,6 +917,19 @@
             : 'Couldn’t load history. Sync changes and try again.')
     }
 
+    function leaveHistory() {
+        return run(async () => {
+            const book = session!.book
+            if (!retained || retained.page !== pages[index] || retained.revision !== book.editorTip() || book.editorUpdate()) {
+                return readPage()
+            }
+            canvas = retained.canvas
+            displayed = retained.revision
+            preview = retained = undefined
+            schedule(0)
+        }, 'Couldn’t reopen this page.', { exit: true, resume: true })
+    }
+
     async function forgetText() {
         if (!confirm('Delete unsaved text for this page from this browser?')) return
         const copies = recovered
@@ -1092,7 +1118,7 @@
                 <span class="text-xs text-gray-7">Trash · Read only</span>
             {:else if preview}
                 {@const choice = preview.selected ? displayed + '/' + preview.selected.page : displayed}
-                <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run(() => readPage(), 'Couldn’t reopen this page.', { exit: true })}>Back</button>
+                <button class="wf-path-button shrink-0" disabled={busy} onclick={leaveHistory}>Back</button>
                 <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={choice}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
@@ -1174,9 +1200,20 @@
             {/if}
         </header>
         <div inert={busy || excluded} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
-            {#key canvas}
-                <Editor bind:this={editor} docId={session.document} pageId={preview?.selected?.page ?? pages[index]!} notebook={canvas} {menuTarget} />
-            {/key}
+            {#if retained || !preview}
+                {@const live = retained?.canvas ?? canvas}
+                <div hidden={!!retained} inert={!!retained}>
+                    {#key live}
+                        <Editor bind:this={editor} docId={session.document} pageId={retained?.page ?? pages[index]!}
+                            notebook={live} suspended={!!retained} menuTarget={retained ? undefined : menuTarget} />
+                    {/key}
+                </div>
+            {/if}
+            {#if preview}
+                {#key canvas}
+                    <Editor docId={session.document} pageId={preview.selected?.page ?? pages[index]!} notebook={canvas} />
+                {/key}
+            {/if}
         </div>
         {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{@render pageError()}</p>{/if}
     </div>

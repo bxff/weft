@@ -1,6 +1,6 @@
 import { PaperProInk } from './PaperProInk'
 
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type React from 'react'
 import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
@@ -566,11 +566,12 @@ export interface TldrawAppProps {
     notebook: NotebookPage
     onController: (controller: StudioController | null) => void
     menuTarget?: HTMLElement | undefined
+    suspended?: boolean
 }
 
 const fonts = new ProjectionFontLoader(editorAssets.fonts)
 
-export function TldrawApp({ pageId, notebook, onController, menuTarget }: TldrawAppProps) {
+export function TldrawApp({ pageId, notebook, onController, menuTarget, suspended }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
     const preview = !!notebook.preview
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
@@ -591,6 +592,32 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
     // Native text remains in the editor until onEditEnd commits the paragraph.
     const typing = useValue('editing device text', () => editor?.getEditingShapeId() === 'shape:device-text', [editor])
     useEffect(() => notebook.editingText?.(typing), [notebook, typing])
+
+    // A History preview has its own read-only canvas. Keep the original
+    // SDK history intact without letting global shortcuts edit the page.
+    useLayoutEffect(() => {
+        if (!editor || !suspended) return
+        editor.blur()
+        editor.updateInstanceState({ isReadonly: true })
+        return () => {
+            if (!editor.isDisposed) editor.updateInstanceState({ isReadonly: false })
+        }
+    }, [editor, suspended])
+
+    // Carry only drawing preferences between pages, never shapes or Undo.
+    useLayoutEffect(() => {
+        const tools = notebook.tools
+        if (!editor || !tools) return
+        if (tools.saved) {
+            const { tool, ...styles } = tools.saved
+            editor.updateInstanceState(styles)
+            if (editor.getStateDescendant(tool)) editor.setCurrentTool(tool)
+        }
+        return () => {
+            const { stylesForNextShape, opacityForNextShape, isToolLocked } = editor.getInstanceState()
+            tools.saved = { stylesForNextShape, opacityForNextShape, isToolLocked, tool: editor.getCurrentToolId() }
+        }
+    }, [editor, notebook])
 
     async function copyConflictDraft() {
         if (!conflictDraft || !navigator.clipboard) return

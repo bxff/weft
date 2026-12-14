@@ -20,6 +20,7 @@ import {
     isPageId,
     type IndexKey,
     type TLContent,
+    type TLInstance,
     type TLAssetId,
     type TLImageShape,
     type TLShapePartial,
@@ -173,6 +174,9 @@ function plainParagraph(line: RichLine) {
 }
 
 export interface NotebookPage {
+    tools?: {
+        saved?: Pick<TLInstance, 'stylesForNextShape' | 'opacityForNextShape' | 'isToolLocked'> & { tool: string }
+    } | undefined
     camera?: import('./page-camera').PageCamera | undefined
     templates?: {
         current: string
