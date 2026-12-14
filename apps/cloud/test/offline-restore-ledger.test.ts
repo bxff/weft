@@ -98,6 +98,9 @@ test("offline restore fails closed without its current external deletion ledger"
       expect(result.stderr.toString()).toContain(reason);
       expect(existsSync(dest)).toBe(false);
     };
+    const standalone = ["--offline", "--no-ledger", "--archive", archive, "--destination", dest];
+    fail(standalone, "Wrong archive identity");
+    fail([...standalone, "--ledger", ledger], "without a deletion ledger");
     fail([], "every restore input");
     fail(input, "offline confirmation");
     fail(["--offline", ...input, "--ledger", join(ext, "absent.sqlite")], "existing external ledger");
@@ -152,7 +155,8 @@ test("offline restore fails closed without its current external deletion ledger"
     try {
       const list = (token:string) => fetch("http://127.0.0.1:"+relay.port+feed,{headers:{"x-device-token":token}});
       expect((await list(targetToken)).status).toBe(401);
-      expect((await list(peerToken)).status).toBe(200);
+      expect((await list(peerToken)).status).toBe(401);
+      expect((await list(relay.store.mintDeviceToken(peer, "new tablet"))).status).toBe(200);
       expect(relay.store.isAccountFenced(target)).toBe(true);
       expect([...relay.store.encrypted.export(target)]).toEqual([]);
       expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);

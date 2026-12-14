@@ -40,4 +40,6 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
   --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
 ```
 
-The command checks the copied database and encrypted history, replays deletion intents and publishes `relay.db` with `relay.db-files/`. Set `CLOUD_DB` to the restored `relay.db`, retain the witness and external ledger settings, and verify readiness before reopening access. Boot old disk images in isolation so an earlier service cannot serve accounts before replay.
+The command checks the copied database and encrypted history, replays deletion intents and publishes `relay.db` with `relay.db-files/`. Set `CLOUD_DB` to the restored `relay.db`, retain the witness and external ledger settings, and verify readiness before reopening access. The offline restore clears tablet and API grants and browser sign-in methods that might have been revoked since the capture. Owners can verify the key saved in a previously signed-in browser or use the matching `.weft-key` file in Settings. A read-only mount for Free sync does not change access on the primary.
+
+Boot old disk images in isolation so an earlier service cannot serve accounts before replay.

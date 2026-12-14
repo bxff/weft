@@ -1,9 +1,10 @@
 /** Recovery entry point. The old primary must be stopped. This never starts a relay. */
 import { parseArgs } from "node:util";
-import { enrollDeletionWitness, restoreWithLedger } from "./offline-restore-ledger";
+import { enrollDeletionWitness, restoreCapture, restoreWithLedger } from "./offline-restore-ledger";
 import { deletionWitnessConfig } from "./deletion-witness";
 
 const usage = "bun apps/cloud/src/restore-backup.ts --offline --archive DIR --destination NEW_DIR --ledger FILE --deployment ID --minimum-generation N [--witness [--adopt-witness]]";
+const standalone = "bun apps/cloud/src/restore-backup.ts --offline --archive DIR --destination NEW_DIR --no-ledger";
 const enrollUsage = "bun apps/cloud/src/restore-backup.ts --offline --witness --adopt-existing-db FILE";
 
 try {
@@ -14,6 +15,7 @@ try {
       archive: { type: "string" },
       destination: { type: "string" },
       ledger: { type: "string" },
+      "no-ledger": { type: "boolean" },
       deployment: { type: "string" },
       "minimum-generation": { type: "string" },
       witness: { type: "boolean" },
@@ -22,6 +24,7 @@ try {
     },
   });
   if (values.help) {
+    console.log(standalone);
     console.log(usage);
     console.log(enrollUsage);
     console.log("Stop the previous primary first. Verify untagged storage provenance before adoption. Witness mode contacts the independent witness before replay.");
@@ -30,7 +33,14 @@ try {
       witness: useWitness, "adopt-witness": adoptWitness, "adopt-existing-db": existing } = values;
     const witness = deletionWitnessConfig(process.env);
     if (Boolean(witness) !== Boolean(useWitness)) throw new Error("Witnessed recovery requires --witness and its external configuration");
-    if (existing) {
+    if (values["no-ledger"]) {
+      if (!offline || !archive || !destination || existing || useWitness || adoptWitness ||
+          ledger !== undefined || deployment !== undefined || generation !== undefined ||
+          process.env.WEFT_DELETION_LEDGER_PATH || process.env.WEFT_DELETION_DEPLOYMENT) {
+        throw new Error("Use --no-ledger only for an offline restore of a deployment without a deletion ledger");
+      }
+      console.log(restoreCapture({ archive, finalDir: destination }));
+    } else if (existing) {
       if (!offline || !witness || archive || destination || ledger || deployment || generation || adoptWitness) {
         throw new Error("Offline, witnessed enrollment must specify only the existing database");
       }
@@ -50,6 +60,7 @@ try {
   }
 } catch (error) {
   console.error(error instanceof Error ? error.message : "Offline restore failed");
+  console.error(standalone);
   console.error(usage);
   process.exitCode = 1;
 }

@@ -124,12 +124,12 @@
         } finally { busy = false }
     }
 
-    async function choose(file: File) {
+    async function choose(file?: File) {
         if (!account || busy) return
         busy = true
         error = ''
         try {
-            const text = await (await client()).readRecoveryFile(file)
+            const text = file ? await (await client()).readRecoveryFile(file) : await account.recoveryFile()
             const opened = await recover(text, true)
             if ('book' in opened || access.localOnly) show(opened)
             else if (access.current()) {
@@ -234,6 +234,10 @@
         <p>Finish setting up your existing library in <a class="wf-link" href="/settings">Settings</a>.</p>
     {/if}
     {#if settings && account && !imported && !busy}
+        {#if account.canRestoreHere}
+            <p>This browser has a key for your library. Verify it to set up sign-in again.</p>
+            <button class="wf-link mt-2" onclick={() => choose()}>Use this browser’s key</button>
+        {/if}
         <details class="mt-6" open={recovering || account.existing && !account.enrolled}>
             <summary class="cursor-pointer">Recover from a file</summary>
             <label class="mt-3 block">Choose your library or notebook <code>.weft-key</code> file.

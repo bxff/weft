@@ -85,7 +85,7 @@ if (phase === 'capture') {
         for (const table of ['device_tokens', 'api_keys', 'user_usage', 'encrypted_revisions']) {
             const count = (db: Database, user: string) => db.query<{ n: number }, [string]>(
                 `SELECT count(*) AS n FROM ${table} WHERE user_id=?`).get(user)!.n
-            const n = table === 'encrypted_revisions' ? 2 : 1
+            const n = table === 'encrypted_revisions' ? 2 : table === 'user_usage' ? 1 : 0
             assert.equal(count(before, target), n)
             assert.equal(count(after, target), 0)
             assert.equal(count(after, peer), n)
@@ -100,11 +100,14 @@ if (phase === 'capture') {
         const packet = ({ library, token, original }: Account) =>
             fetch(origin + '/api/encrypted/' + library + '/' + original, { headers: { 'x-device-token': token } })
         assert.equal((await packet(revoked)).status, 401)
-        const response = await packet(retained)
+        assert.equal((await packet(retained)).status, 401)
+        assert.equal(relay.store.userForApiKey(retained.api), null)
+        const response = await packet({ ...retained, token: relay.store.mintDeviceToken(peer, 'reconnected') })
         assert.equal(response.status, 200)
         assert.equal(Vault.id(await response.bytes()), retained.original)
         assert.ok(relay.store.isAccountFenced(target))
-        const { library, key, api, original, latest } = retained
+        const { library, key, original, latest } = retained
+        const api = relay.store.mintApiKey(peer, 'reconnected').key
         const book = await Notebook.open({ library, key, relay: origin }, async () => api, new MemoryStorage())
         try {
             await book.pull()

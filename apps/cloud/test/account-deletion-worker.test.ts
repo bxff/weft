@@ -196,7 +196,9 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       }
       relay = start(restored, 650);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(await (await docs(peerToken)).json()).toEqual(listing);
+      expect((await docs(peerToken)).status).toBe(401);
+      const paired = relay.store.mintDeviceToken(peer, "reconnected peer");
+      expect(await (await docs(paired)).json()).toEqual(listing);
 
       // Require a second attempt after an unrelated 404. Completing the job
       // on that response must fail even if the test stops the worker quickly.
@@ -230,7 +232,7 @@ for (const scenario of ["lost-result", "rejection", "ambiguous-404", "unrelated-
       expect(present.has(owner)).toBe(false);
       expect(present.has(peer)).toBe(true);
       expect((await docs(ownerToken)).status).toBe(401);
-      expect(await (await docs(peerToken)).json()).toEqual(listing);
+      expect(await (await docs(paired)).json()).toEqual(listing);
       await Bun.sleep(40);
       expect(outcomes).toHaveLength(failedAttempts + 1);
     } finally {

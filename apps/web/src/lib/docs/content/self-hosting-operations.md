@@ -64,9 +64,20 @@ Copy each finished timestamped directory off-host, including `weft.db`, `encrypt
 
 Stop the old primary and keep public access closed. Use a trusted, complete capture and a fresh destination. Keep the original unchanged. The stopped-volume copy made by the upgrade helper differs from a scheduled capture. For that copy, restore the entire saved `data/` tree to a fresh volume with its original names.
 
-- **Without a deletion ledger**, copy `weft.db` and `files/` into a fresh data volume as `weft.db` and `weft.db-files/`. Mount that volume at `/data` for the standard Compose deployment. Give the relay write access.
-- **With a deletion witness**, use [hosted recovery](https://github.com/bxff/weft/blob/main/docs/account-deletion-recovery.md). Restore the external deletion state before serving any accounts.
-- **With a standalone deletion ledger**, obtain the current ledger, deployment identity and trusted minimum generation independently of the capture. Set `CAPTURE` to the timestamped directory and `NEW_DIRECTORY` to a path that does not exist. Export the three deletion settings below and run from the repository root.
+For a scheduled capture, set `CAPTURE` to the timestamped directory and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. Weft checks the database and the encrypted history against `encrypted.sha256` before publishing the directory.
+
+**Standard Compose install** (no deletion ledger)
+
+```sh
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --no-ledger \
+  --archive "$CAPTURE" --destination "$NEW_DIRECTORY"
+```
+
+Mount the restored directory at `/data` with write access. It contains `weft.db` and `weft.db-files/`.
+
+**With a deletion witness**, follow [hosted recovery](https://github.com/bxff/weft/blob/main/docs/account-deletion-recovery.md).
+
+**With a standalone deletion ledger**, obtain the current ledger, deployment identity and trusted minimum generation independently of the capture. Export the three deletion settings below.
 
 ```sh
 bun --no-env-file apps/cloud/src/restore-backup.ts --offline \
@@ -75,11 +86,13 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline \
   --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
 ```
 
-Ledger recovery checks the archive and replays subsequent deletions before publishing `relay.db` and `relay.db-files/`. Point `CLOUD_DB` at the restored `relay.db` and retain the external ledger settings at startup.
+Ledger recovery replays subsequent deletions. Point `CLOUD_DB` at the restored `relay.db` and retain the ledger settings at startup.
 
-Check `/api/health`, then sign in from a fresh browser. Choose **Settings → Recover from a file** and select the `.weft-key` file saved with this backup. Weft checks the revisions listed in the file. When it offers to set up sign-in again, choose **Cancel** to keep your current sign-in methods.
+**Before reopening access**
 
-Open the library with your Weft password, passkey or recovery code. Check a known page, image and earlier save before reopening public access.
+A backup can predate a revocation. The restore command resets browser access, tablet pairings and API keys. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
+
+Check `/api/health`, then sign in and open **Settings**. Choose **Use this browser’s key** if available, or **Recover from a file** and select the matching `.weft-key`. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
 
 ### Account exports
 

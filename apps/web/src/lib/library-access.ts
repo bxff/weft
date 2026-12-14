@@ -124,7 +124,10 @@ export class LibraryAccess {
                 !(cause instanceof TypeError || (cause as Error).name === 'TimeoutError' || (cause as { status?: number }).status === 503)) throw cause
             record = cached()
         }
-        if (!session.current() || device.root && record.root !== device.root) throw Error('Account changed')
+        // Restoring a backup clears enrollment, including revoked methods.
+        // Keep the original root pinned while the owner proves access again.
+        if (!session.current() || device.root && record.root !== device.root &&
+            !(record.existing && !record.root && !record.envelope)) throw Error('Account changed')
         if (device.cache && record.root && record.envelope && !unpack(record.envelope)[1][device.id])
             device = (await cacheAccess(session.scope.key, device, session.current, record.root))!
         return new LibraryAccess(session, device, record)
@@ -138,6 +141,7 @@ export class LibraryAccess {
     get credential() { return this.slots.credential }
     get recovery() { return !!this.slots.recovery }
     get recognized() { return !!this.slots[this.device.id] }
+    get canRestoreHere() { return this.existing && !this.enrolled && !!this.device.cache && this.session.signedIn() }
     private get slots() { return this.record.envelope ? unpack(this.record.envelope)[1] : {} as Slots }
 
     private context(root: string) {
@@ -145,8 +149,7 @@ export class LibraryAccess {
         return JSON.stringify(['weft-library-v1', relay, clerkAccount ?? owner, root])
     }
 
-    private async read(name = this.device.id, key = this.device.key) {
-        const { root, envelope } = this.record
+    private async read(name = this.device.id, key = this.device.key, { root, envelope } = this.record) {
         if (!envelope || !root) throw Error('No saved library')
         const [box, slots] = unpack(envelope)
         const aad = this.context(root)
@@ -176,6 +179,13 @@ export class LibraryAccess {
     async saved() {
         if (!this.recognized) return
         return (await this.read()).file
+    }
+
+    async recoveryFile() {
+        if (!this.canRestoreHere) throw Error('No local key')
+        const prior: Account = JSON.parse(this.device.cache!)
+        if (prior.root !== this.device.root) throw Error('Library changed')
+        return (await this.read(this.device.id, this.device.key, prior)).file
     }
 
     async createApiKey(label: string, initial?: File) {
@@ -229,7 +239,7 @@ export class LibraryAccess {
             await this.read()
         }
         const root: string = JSON.parse(file).library
-        if (this.record.root && this.record.root !== root) throw Error('Library changed')
+        if (this.record.root && this.record.root !== root || this.device.root && this.device.root !== root) throw Error('Library changed')
         const aad = this.context(root)
         const master = random(32)
         const box = await seal(await aes(master), aad, encode(file))

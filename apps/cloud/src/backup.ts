@@ -21,6 +21,12 @@ function syncPath(path: string): void {
   finally { closeSync(fd); }
 }
 
+// A backup cannot know which devices were revoked after it was taken.
+// A restored service issues new grants after the owner signs in.
+export function forgetRelayGrants(db: Database): void {
+  db.exec("DELETE FROM device_tokens; DELETE FROM api_keys; DELETE FROM config WHERE key='jwt_secret';");
+}
+
 /** Write a compact SQLite snapshot, checking every packet before publication. */
 export function publishBackup(db: Database, destDir: string, reserve = 0, source?: Recovery): string {
   destDir = resolve(destDir);
@@ -39,6 +45,7 @@ export function publishBackup(db: Database, destDir: string, reserve = 0, source
     try {
       const history = EncryptedRevisions.open(capture, true);
       capture.run("PRAGMA journal_mode=DELETE");
+      forgetRelayGrants(capture);
       for (const row of history.markers()) {
         requireStorageHeadroom(staging, reserve, row.charge);
         capture.transaction(() => history.copy(source, row)).immediate();

@@ -5,7 +5,7 @@ import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { SyncWindow } from '../src/sync-window'
-import { RESTORE_LEDGER_KEY } from '../src/offline-restore-ledger'
+import { RESTORE_LEDGER_KEY, restoreCapture } from '../src/offline-restore-ledger'
 import { CloudStore } from '../src/store'
 import { revision, seedRevision } from './revision-fixture'
 import { HOSTED_STORAGE_RESERVE } from '../src/storage-headroom'
@@ -41,6 +41,37 @@ test('encrypted backups capture the exact database and prune only through the co
     } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
+test('standalone restore verifies the complete archive without restoring old access', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-restore-'))
+    const live = new CloudStore(join(root, 'live.db'))
+    try {
+        const first = seedRevision(live, 'u', 1)
+        const last = seedRevision(live, 'u', 2, first.id)
+        const jwt = live.getOrCreateJwtSecret()
+        const old = live.mintApiKey('u', 'script')
+        const token = live.mintDeviceToken('u', 'tablet')
+        const envelope = JSON.stringify(['a'.repeat(128), { recovery: 'b'.repeat(80) }])
+        live.encrypted.enroll('u', { root: first.library, anchor: last.id, envelope, before: null })
+        const archive = live.backup(join(root, 'snapshots'))
+        expect(live.revokeApiKey('u', old.id)).toBe(true)
+        expect(live.revokeDeviceToken('u', live.deviceId(token)!)).toBe(true)
+        const restore = (name: string) => restoreCapture({ archive, finalDir: join(root, name) })
+        const copy = new CloudStore(restore('fresh'))
+        try {
+            expect(copy.userForDeviceToken(token)).toBeNull()
+            expect(copy.userForApiKey(old.key)).toBeNull()
+            expect(copy.getOrCreateJwtSecret()).not.toBe(jwt)
+            expect(copy.encrypted.access('u')).toEqual({ existing: true })
+            expect([...copy.encrypted.export('u')]).toEqual([first, last])
+        } finally { copy.close() }
+        const damaged = new Database(join(archive, 'weft.db'))
+        damaged.run('DELETE FROM encrypted_revisions WHERE seq=2')
+        damaged.close()
+        expect(() => restore('short')).toThrow('differs from the backup')
+        expect(existsSync(join(root, 'short'))).toBe(false)
+    } finally { live.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
 test('a reused backup mount never rotates out v1 or unrelated archives', () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-backup-upgrade-'))
     const store = new CloudStore(join(root, 'live.db'))
@@ -71,7 +102,7 @@ test('Free rotation waits for current proof and restores the original history be
     try {
         store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
         const directory = 'ab'.repeat(16)
-        const device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        let device = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
         const row = revision(9), head = row.id
         store.encrypted.append('u', { ...row, library: directory, branch: directory }, () => null)
         const base = store.usageTotal('u')
@@ -108,6 +139,7 @@ test('Free rotation waits for current proof and restores the original history be
         const restored = restoreBackup(saved, join(root, 'restored'))
         try {
             expect(() => restored.mount()).toThrow('Missing recovery')
+            device = restored.deviceId(restored.mintDeviceToken('u', 'reconnected'))!
             const resume = connect(restored)
             resume({ request: scope })
             resume({ items }, count - 1)

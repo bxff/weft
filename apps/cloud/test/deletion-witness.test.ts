@@ -202,7 +202,8 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
         relay = await start(coldDb);
         const coldBase = "http://127.0.0.1:" + relay.port;
         expect((await fetch(coldBase + feed, { headers: { "x-device-token": ownerDevice } })).status).toBe(401);
-        expect((await fetch(coldBase + feed, { headers: { "x-device-token": peerDevice } })).status).toBe(200);
+        expect((await fetch(coldBase + feed, { headers: { "x-device-token": peerDevice } })).status).toBe(401);
+        expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);
         expect(readDeletionIntents(coldLedger, deployment, 1)).toEqual(snapshot.rows);
         stop();
       }
@@ -216,7 +217,8 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
       const restoredBase = "http://127.0.0.1:" + relay.port;
       const restoredDocs = (device: string) => fetch(restoredBase + feed, { headers: { "x-device-token": device } });
       expect((await restoredDocs(ownerDevice)).status).toBe(401);
-      expect((await restoredDocs(peerDevice)).status).toBe(200);
+      expect((await restoredDocs(peerDevice)).status).toBe(401);
+      expect((await restoredDocs(relay.store.mintDeviceToken(peer, "fresh"))).status).toBe(200);
       expect([...relay.store.encrypted.export(owner)]).toEqual([]);
       expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);
       expect(readDeletionIntents(staleLedger, deployment, 1)).toEqual(snapshot.rows);
