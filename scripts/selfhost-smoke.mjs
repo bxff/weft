@@ -126,14 +126,14 @@ try {
     const canvas = page.locator('.tl-canvas')
     await expect(canvas).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
-    const label = (view, text) => view.locator('.tl-shape[data-shape-type="text"]').filter({ hasText: text })
+    const labels = view => view.locator('.tl-shape[data-shape-type="text"]')
     const write = async (text, y) => {
         await page.keyboard.press('t')
         const box = await canvas.boundingBox()
         await page.mouse.click(box.x + box.width / 2, box.y + y)
         await page.keyboard.type(text)
         await page.keyboard.press('Escape')
-        await expect(label(page, text)).toBeVisible()
+        await expect(labels(page).filter({ hasText: text })).toBeVisible()
     }
     const baseline = 'Before upgrade'
     if (key) {
@@ -203,8 +203,9 @@ try {
         await fresh.getByRole('button', { name: 'Open library' }).click()
     }
     await notebook(fresh).click()
-    await expect(label(fresh, pending)).toBeVisible({ timeout: 15_000 })
-    if (key) await expect(label(fresh, baseline)).toBeVisible()
+    await expect(labels(fresh)).toHaveCount(key ? 2 : 1, { timeout: 15_000 })
+    await expect(labels(fresh).filter({ hasText: pending })).toBeVisible()
+    if (key) await expect(labels(fresh).filter({ hasText: baseline })).toBeVisible()
     await fresh.close()
     assert.deepEqual([...new Set(blocked)], [], 'self-host browser made an unexpected external request')
     console.log('Self-host login, tablet credentials, encrypted history and offline editing passed.')
