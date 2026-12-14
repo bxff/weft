@@ -70,7 +70,7 @@ If the PDF background is missing, open the document on your tablet and let it sy
 
 ## Revise a PDF
 
-Use **Revise PDF** when a new draft changes the page order or adds pages. Weft keeps the original and its history.
+Use **Revise PDF** when a new draft changes the page order or adds pages. The new PDF gets the notes you reviewed. Later edits stay with the original, along with its history.
 
 1. Finish syncing your notes. Open the original PDF’s menu in **Library** and choose **Revise PDF**.
 2. Choose the new file. For each page with notes, check the suggested match or choose a destination. Choose **Skip** to leave those notes on the original.

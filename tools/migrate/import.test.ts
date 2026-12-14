@@ -251,6 +251,11 @@ test('private tablet files never fill a gap in a direct or inherited exclusion',
         expect(removed.trashed_by).toEqual(['legacy'])
         expect(JSON.parse(removed.metadata).parent).toBe(folder)
         expect(Object.fromEntries(JSON.parse(Array.from(removed.book!.history)[0]!))[page + '/ink']).toBe(Buffer.from(saved).toString('base64'))
+        db.putDocuments('owner', JSON.stringify({ documents: [
+            { id: doc, type: 'epub', name: 'Book', pages: [{ id: page }], parent: folder },
+            { id: folder, type: 'folder', name: 'Private', deleted: true },
+        ] }))
+        await expect(read()).rejects.toThrow('Restore the EPUBs and PDFs in Trash')
         db.setSyncExclusions('owner', [crypto.randomUUID()])
         await expect(read()).rejects.toThrow('excluded item')
         db.setSyncExclusions('owner', [folder])
@@ -309,16 +314,30 @@ test('the same prepared library resumes with a replacement Settings key', async 
             const entries = JSON.parse(Buffer.from(log.apply(revision, packet, 'directory')!).toString())
             expect(entries.find((entry: { document: string }) => entry.document !== document).excluded).toBe(true)
         } finally { log.free() }
-        const view = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, new MemoryStorage())
+        const disk = new MemoryStorage()
+        const view = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, disk)
         try {
             expect(view.list(true)).toHaveLength(0)
             const item = view.list().find(i => i.document === document)!
             const saved = await view.previewTrash(document)
-            saved.book.close()
+            await expect(saved.book.saveText(saved.tip, page, 'private')).rejects.toThrow('Read-only')
+            await expect(saved.book.createDraft('private', saved.tip)).rejects.toThrow('Read-only')
+            expect(await disk.keys('outbox/')).toHaveLength(0)
             await view.restoreItem(document, item.restoreRevision!)
             await expect(view.restoreItem(document, item.restoreRevision!)).rejects.toMatchObject({ status: 409 })
             const restored = await view.open(document)
             expect(restored.tip).toBe(saved.tip)
+            // An old preview cannot modify the restored notebook or deliver another tab's draft.
+            await expect(saved.book.updateText(saved.tip, page, 'private')).rejects.toThrow('Read-only')
+            await expect(saved.book.publish(saved.tip)).rejects.toThrow('Read-only')
+            await restored.book.saveText(restored.tip, page, 'intended')
+            await expect(saved.book.exchangeEditor()).rejects.toThrow('Read-only')
+            expect(await disk.keys('outbox/')).toHaveLength(1)
+            await restored.book.exchangeEditor()
+            await saved.book.pull()
+            expect(await saved.book.text(saved.tip, page)).toBe('')
+            expect(await saved.book.text(saved.book.head(saved.library)!, page)).toBe('intended')
+            saved.book.close()
             restored.book.close()
         } finally { view.close() }
     } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }

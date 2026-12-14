@@ -3,9 +3,10 @@
 The importer reads one account from a local backup. It can’t see unsent edits. It preserves both v1 and v2 notebook catalogues. The browser editor needs v2. Open older notebooks on the tablet.
 
 1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.
-2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks. If one is in Trash, restore it, let it sync, then put it back in Trash.
-3. Review **Settings → Storage & sync** on the old release. Leave private items unchecked. The importer carries each exclusion forward, including a folder’s effect on its contents. It converts the history already on the relay and skips the tablet files of excluded items.
-4. Stop the old clients and relay. Make a standalone SQLite snapshot and copy the matching files. Keep both with the tablet backup on a private machine.
+2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks.
+3. Restore any EPUBs or PDFs in Trash, including those inside deleted folders. Let them sync and leave them in your library until the switch is complete. The importer ignores tablet files in Trash.
+4. Review **Settings → Storage & sync** on the old release. Leave private items unchecked. The importer carries each exclusion forward, including a folder’s effect on its contents. It converts the history already on the relay and skips the tablet files of excluded items.
+5. Stop the old clients and relay. Make a standalone SQLite snapshot and copy the matching files. Keep both with the tablet backup on a private machine.
 
 For example, if the old database is `weft.db`, run these commands in its directory. SQLite includes any committed changes still in the write-ahead log.
 

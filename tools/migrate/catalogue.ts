@@ -142,6 +142,11 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
     const { direct, held, trashed } = selection(db, user, snapshot, docs)
     const opens = new Map(db.webOpens(user).map(row => [row.doc, row]))
     const resident = new Set(db.residentSources(user))
+    // v1 synced a rendering of an EPUB. Reading the tablet original in
+    // Trash could include edits the owner never elected to sync.
+    if (docs.some(doc => trashed.has(doc.id) && !held.has(doc.id) &&
+        (doc.type === 'epub' || doc.type === 'pdf' && (!doc.pdfPageMapVerified || !resident.has(doc.id)))))
+        throw new Invalid('Restore the EPUBs and PDFs in Trash on the old tablet, sync them and make a new backup before importing.')
     const files = resident.size ? directory(snapshot + '-files') : undefined
     let available: Set<string> | undefined
     for (const doc of docs) {

@@ -40,7 +40,7 @@ You can keep your Connect subscription. Paper Pro users can try [experimental pa
 
 ### Who can read my notes?
 
-On this version of Weft, your browser and tablet encrypt your notebooks before upload. Older installations can still hold readable copies until you [migrate](/docs/self-hosting) and retire their backups. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
+In this release, the web editor and tablet companion encrypt your notebooks on your device before upload. Older installations can still hold readable copies until you [migrate](/docs/self-hosting) and retire their backups. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
 
 Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 

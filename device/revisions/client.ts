@@ -362,6 +362,7 @@ export class TabletRequired extends Error {
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
+type OpenMode = Access | { preview: Access }
 class RelayUnavailable extends Error {}
 
 // One encrypted directory points to independent notebook histories. Its
@@ -1164,7 +1165,7 @@ export class Library {
     async previewTrash(document: string, mode: Access = 'online') {
         const allowed = () => this.#current.trash.has(document) && !this.#current.excluded.has(document)
         if (!allowed()) throw Error('Not in Trash')
-        const item = await this.#open(document, mode)
+        const item = await this.#open(document, { preview: mode })
         if (allowed()) return item
         item.book.close()
         throw Error('Trash changed')
@@ -1172,7 +1173,7 @@ export class Library {
 
     // Key checks and rotation must include previously synced history even
     // for excluded notebooks. Writes still require the current selection.
-    async #open(document: string, mode: Access = 'online', stop?: AbortSignal) {
+    async #open(document: string, mode: OpenMode = 'online', stop?: AbortSignal) {
         const { key: { relay }, entries, token, store, signal } = this.#current
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
@@ -1460,7 +1461,7 @@ export class Notebook {
     private exchanging = false
     private heldEditor: string | undefined
 
-    private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage) {
+    private constructor(credential: NotebookKey, private token: Token, private store: KeyValueStorage, private readonly preview = false) {
         this.library = credential.library
         this.url = origin(credential.relay) + '/api/encrypted/' + this.library
         this.prefix = this.url + '/'
@@ -1535,7 +1536,7 @@ export class Notebook {
     }
 
     async viewed() {
-        if (this.store instanceof IdbStorage && !this.closed)
+        if (!this.preview && this.store instanceof IdbStorage && !this.closed)
             await this.store.set(this.prefix + 'view', encode(performance.timeOrigin + performance.now())).catch(() => {})
     }
 
@@ -1646,8 +1647,10 @@ export class Notebook {
         } finally { this.installing = false }
     }
 
-    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'local') {
-        const book = new Notebook(credential, token, store)
+    static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, access: OpenMode = 'local') {
+        const preview = typeof access !== 'string'
+        const mode = preview ? access.preview : access
+        const book = new Notebook(credential, token, store, preview)
         if (signal) book.signal = signal
         try {
             if (store instanceof IdbStorage) {
@@ -1672,7 +1675,7 @@ export class Notebook {
                     book.checkOpen()
                 }
             }
-            await book.resumeWriters()
+            if (!preview) await book.resumeWriters()
             if (holds(await store.get(path)).status[credential.library]) throw new TabletRequired()
             return book
         } catch (error) {
@@ -1683,7 +1686,7 @@ export class Notebook {
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: Access = 'online') {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online') {
         const invalid = Error('Invalid notebook key file')
         const { library, key, document, revision } = readKey(file, relay)
         if (!document) throw invalid
@@ -1727,6 +1730,12 @@ export class Notebook {
     // A reader already pinned to an immutable path can finish during a commit.
     private checkOpen(busy = false) {
         if (busy || this.closed || this.signal?.aborted) throw Error('Notebook is busy or closed')
+    }
+
+    // A preview stays read-only even if another tab restores the item.
+    // Only a new open can adopt the local journal and publish its saves.
+    private requireWriter() {
+        if (this.preview) throw Error('Read-only notebook')
     }
 
     covers(first: string, last: string) { return this.index.live_range(this.library, first, last) }
@@ -1786,6 +1795,7 @@ export class Notebook {
     }
 
     private async commitLive(parent: string, changes: Changes, initial?: Upload[], enroll?: (revision: string) => Promise<Enrollment>) {
+        this.requireWriter()
         const sealed = this.index.prepare(this.library, parent, Action.Edit, '', changes)
         const id = Vault.id(sealed)
         if (enroll) {
@@ -1980,6 +1990,7 @@ export class Notebook {
 
     // A restore must see any edit saved by another tab before it sends.
     private async withEditor<T>(work: () => Promise<T>, ifAvailable = false) {
+        this.requireWriter()
         if (this.store instanceof IdbStorage && globalThis.navigator?.locks) {
             return navigator.locks.request(this.prefix + 'editor', { ifAvailable }, lock => {
                 if (!lock) throw Error('Editor is busy')
@@ -2021,6 +2032,7 @@ export class Notebook {
     }
 
     async exchangeEditor(live = this.library, signal?: AbortSignal) {
+        this.requireWriter()
         if (this.exchanging) throw Error('Sync in progress')
         this.exchanging = true
         try {
@@ -2159,6 +2171,7 @@ export class Notebook {
     }
 
     private async prepare(writer: string, parent: string, changes: Changes, action: Action, source: string) {
+        this.requireWriter()
         if (action === Action.Restore) return this.prepareRestore(writer, parent, source, changes)
         if (action === Action.Edit || action === Action.Replica) {
             for (const page of this.index.inherited_shapes(parent, changes)) {
@@ -2243,6 +2256,7 @@ export class Notebook {
     }
 
     async flushDraft(writer: string, signal?: AbortSignal) {
+        this.requireWriter()
         const rows: Upload[] = []
         const flush = async () => {
             if (rows.length > 1) {
@@ -2399,6 +2413,7 @@ export class Notebook {
     // Reproducible proposals need no separate outbox. Both inputs are
     // already durable and a lost reply is resolved by the next pull.
     async sync(live: string, signal?: AbortSignal) {
+        this.requireWriter()
         await this.pull(true, signal)
         const held: string[] = []
         for (const source of this.index.replica_tips()) {
@@ -2454,6 +2469,7 @@ export class Notebook {
     /** Drop a superseded stage() proposal after reviewing the new head.
      * Editor saves and draft chains never live under pending/. */
     async discardStaged(id: string) {
+        this.requireWriter()
         if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid revision')
         const name = 'pending/' + id
         const packet = await this.required(name)
@@ -2462,6 +2478,7 @@ export class Notebook {
     }
 
     async publish(id: string, signal?: AbortSignal) {
+        this.requireWriter()
         const local = this.unsent.has(id)
         if (!local && this.index.contains(id)) {
             // A restored relay can have our latest cursor but lack an earlier fork.
@@ -2604,6 +2621,7 @@ export class Notebook {
     // Scripts supply a full draft and the save they read. Allocate text IDs
     // on the live page and commit the retry receipt alongside the edit.
     async updateText(revision: string, page: string, text: string) {
+        this.requireWriter()
         if (typeof text === 'string' && text.length > MAX_TEXT_UNITS) throw new PageTextError(413, 'Text too long')
         checkText(text)
         const receipt = bytes(Vault.id(encode([revision, page, text])))
@@ -3051,6 +3069,7 @@ export class Notebook {
             camera: (page: string) => ({
                 initial: views.find(v => v.page === page),
                 save: async (camera: Camera) => {
+                    if (this.preview) return
                     const recent = [{ page, ...camera }, ...views.filter(v => v.page !== page)].slice(0, 32)
                     await this.store.set(cameras, this.index.seal_position('cameras', JSON.stringify(recent)))
                 },
@@ -3058,7 +3077,7 @@ export class Notebook {
             // Only a successful, explicit page turn should replace the bookmark.
             // Never publish it or refresh it when adopting a tablet edit.
             remember: async (page: string) => {
-                if (pages.includes(page)) await this.store.set(slot, this.index.seal_position(hint, page))
+                if (!this.preview && pages.includes(page)) await this.store.set(slot, this.index.seal_position(hint, page))
             },
         }
     }
