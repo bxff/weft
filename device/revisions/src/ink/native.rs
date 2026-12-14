@@ -2,6 +2,8 @@
 //! its clock and origins even if the file-local author byte has changed.
 mod clones;
 pub(super) mod images;
+mod observation;
+pub(crate) use observation::{observe_from, Observation};
 mod scene;
 #[cfg(unix)]
 pub(crate) use scene::{appended_to, extended_parent};
@@ -96,6 +98,20 @@ fn authors(bytes: &[u8]) -> Option<Table> {
         require(body.is_empty())?;
     }
     Some(slots)
+}
+
+// A missing author can be a real addition or a pen removed by Undo.
+// Allocate in source slot order so the same journal yields identical bytes.
+fn extend_authors(table: &mut Table, source: &Table) -> Option<Vec<(u8, Uuid)>> {
+    let mut extra = Vec::new();
+    for &name in source.values() {
+        if !table.values().any(|v| *v == name) {
+            let slot = (1..=255).find(|k| !table.contains_key(k))?;
+            table.insert(slot, name);
+            extra.push((slot, name));
+        }
+    }
+    Some(extra)
 }
 
 struct Slots([u8; 256]);
@@ -203,7 +219,7 @@ fn blank(names: &[Uuid]) -> Writer {
 
 // The desktop reader can drop ink or reject the page if a new author
 // table precedes the original one. Extend the first table in place.
-pub(super) fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
+fn add_authors(page: &mut Vec<u8>, extra: Vec<(u8, Uuid)>) -> Option<()> {
     if extra.is_empty() {
         return Some(());
     }
@@ -455,12 +471,7 @@ pub(crate) fn offline_undo(
         // are local to this comparison and never written to the page.
         let names = authors(bytes)?;
         let mut target = table.clone();
-        for name in names.values() {
-            if !table.values().any(|n| n == name) {
-                let slot = (1..=255).find(|s| !target.contains_key(s))?;
-                target.insert(slot, *name);
-            }
-        }
+        extend_authors(&mut target, &names)?;
         Slots::new(&names, &target)
     };
     let base = ranges(&Page::read(base, &aligned(base)?)?.items)?;
@@ -494,9 +505,9 @@ pub(crate) fn offline_undo(
     Some(())
 }
 
-// Retire only the losing rendering of a browser shape. Keep the CRDT
-// links so later strokes can still refer to these positions.
-pub(crate) fn retire_projection(ink: &mut Vec<u8>, mut obsolete: HashSet<Portable>) -> Option<()> {
+// Retire proven obsolete lines while keeping their original links for
+// later strokes. The caller supplies either Undo or projection evidence.
+pub(crate) fn retire_lines(ink: &mut Vec<u8>, mut obsolete: HashSet<Portable>) -> Option<()> {
     let table = authors(ink)?;
     let mut page = Page::read(ink, &Slots::new(&table, &table)?)?;
     for (&id, line) in &mut page.items {
@@ -717,8 +728,8 @@ type Projection<'a> = (Pen<'a>, Portable, Option<[u8; 32]>);
 /// author slots. Hidden layers still own their ink, erased links do not.
 pub(crate) fn live_lines(ink: &[u8]) -> Option<HashMap<Portable, Projection<'_>>> {
     let mut table = authors(ink)?;
-    let page = Page::read(ink, &Slots::new(&table, &table)?)?;
-    page.distinct(ranges(&page.items)?)?;
+    let mut page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    scene::projection_ranges(&mut page)?;
     table.insert(0, [0; 16]);
     let portable = |(slot, clock): Key| (uuid(table[&slot]), clock);
     // The editor offsets lines by their direct parent's text anchor. Layout
@@ -1267,6 +1278,7 @@ pub(crate) enum Origin<'a> {
     },
     Mirror,
     Recheck,
+    UndoWitness,
 }
 
 pub(crate) fn merge(
@@ -1293,7 +1305,7 @@ pub(crate) fn merge_recording(
     live: &[u8],
     origin: Origin,
     verified: &[String],
-    aliases: &mut Vec<Portable>,
+    recorded: &mut Vec<Portable>,
     shared: bool,
 ) -> Option<Vec<u8>> {
     let (old, current) = (base, live);
@@ -1325,7 +1337,35 @@ pub(crate) fn merge_recording(
         (&mut local, incoming, &local_authors),
         (&mut live, current, &head),
     )?;
-    clones::align(&mut base, &mut local, &live, &mut table, origin, aliases)?;
+    // A stock replay can contain a pen removed by an earlier offline
+    // Undo. Check the full scene as if that exact pen were an addition.
+    // The caller still requires byte equality with the original merge.
+    let origin = if origin == Origin::UndoWitness {
+        base.distinct(ranges(&base.items)?)?;
+        local.distinct(ranges(&local.items)?)?;
+        let mut current = ranges(&live.items)?;
+        base.items.retain(|&id, pen| {
+            if id.0 != 0
+                && matches!(pen.value, Value::Line(_, _, None))
+                && local.items.get(&id) == Some(pen)
+                && !live.items.contains_key(&id)
+            {
+                current.insert(id, pen.end());
+                recorded.push((uuid(table[&id.0]), id.1));
+                return false;
+            }
+            true
+        });
+        require(!recorded.is_empty())?;
+        // Account for clocks inside text runs, range erases and layer IDs.
+        live.distinct(current)?;
+        base.order
+            .retain(|r| !matches!(r, Record::Item(key) if !base.items.contains_key(key)));
+        Origin::Recheck
+    } else {
+        clones::align(&mut base, &mut local, &live, &mut table, origin, recorded)?;
+        origin
+    };
     let result = scene::merge(base, local, live, &table, origin, verified, shared)?;
     result.write(&head, &table, size)
 }

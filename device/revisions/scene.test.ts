@@ -1,6 +1,6 @@
 import { beforeAll, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import init, { merge_scene } from '../target/revisions/weft_revisions.js'
+import init, { Changes, merge_scene } from '../target/revisions/weft_revisions.js'
 import {
     createRootText, crdtId, deleteText, insertFormatCode, insertText, linearizeRootText, lww, Pen, PenColor, RmDocument, rootTextCharPositions,
     setParagraphStyle, ParagraphStyle, uuidToBytesLE, type Line, type SceneLineItemBlock,
@@ -311,6 +311,24 @@ test('new pens preserve an older erase spanning a root layer membership', () => 
         for (const row of [erase, anchor]) expect(merged.findLineItem(row.itemId)).toEqual(row)
         expect(resolve(base, a, merged, false)).toEqual(merged.serialize())
     }
+    // A second append must preserve browser ownership of the first pen.
+    const overlay = new TextEncoder().encode(JSON.stringify({ shapes: [{
+        shapeId: 'shape:pen', kind: 'draw-native', props: {}, state: 'live', x: 0, y: 0, rotation: 0,
+        renderRevision: 'rev', version: { ts: 1, actor: tablet },
+        rendered: [{ partKey: 'whole', contentHash: 'hash', items: [{ authorUuid: tablet, clock: pen.itemId.part2 }] }],
+    }] }))
+    const project = () => {
+        const check = new Changes()
+        const after = RmDocument.parse(local.serialize())
+        after.appendLine(line(40), { authorUuid: relay, parentId })
+        check.put(owner + '/ink', local.serialize(), after.serialize())
+        return check.project(owner, local.serialize(), overlay)
+    }
+    expect(project()).toEqual(overlay)
+    // A range covering a live pen remains ambiguous.
+    local.findLineItem(erase.itemId)!.deletedLength += 2
+    expect(project).toThrow('Conflicting shape projections')
+    local.findLineItem(erase.itemId)!.deletedLength -= 2
     pen.line!.tool = Pen.ERASER
     expect(resolve(base, local, head)).toBeUndefined()
     pen.line!.tool = Pen.FINELINER_2

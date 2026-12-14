@@ -452,6 +452,10 @@ fn layer_erase_detaches_old_ink_but_cannot_hide_a_fresh_projection() {
 }
 
 fn typed(writer: u8, word: Option<&str>, heading: bool) -> Vec<u8> {
+    typed_at(writer, word, heading, 14)
+}
+
+fn typed_at(writer: u8, word: Option<&str>, heading: bool, first: u64) -> Vec<u8> {
     let mut w = page(writer);
     w.frame(&[0, 1, 1, 7], |w| {
         w.key(0x1f, END);
@@ -461,7 +465,7 @@ fn typed(writer: u8, word: Option<&str>, heading: bool) -> Vec<u8> {
                     w.var(1);
                     w.sub(12, |w| {
                         Links {
-                            id: (2, 14),
+                            id: (2, first),
                             left: END,
                             right: END,
                             deleted: word.is_none().into(),
@@ -480,8 +484,8 @@ fn typed(writer: u8, word: Option<&str>, heading: bool) -> Vec<u8> {
                 w.sub(0x1c, |w| {
                     w.var(heading.into());
                     if heading {
-                        w.key(0, (2, 14));
-                        w.key(0x1f, (2, 15));
+                        w.key(0, (2, first));
+                        w.key(0x1f, (2, first + 1));
                         w.sub(0x2c, |w| w.data.extend([17, 2]));
                     }
                 })
@@ -918,13 +922,26 @@ fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
 #[test]
 fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
     use crate::{Journal, Vault};
-    for (additional, overlay, intervening) in [
+    for ((additional, overlay, intervening), mixed) in [
         (true, false, false),
         (false, false, false),
         (true, true, false),
         (false, true, true),
         (true, false, true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|case| [false, true].map(|mixed| (case, mixed)))
+    {
+        let copy = || {
+            if mixed {
+                Writer {
+                    data: typed_at(2, Some("x"), false, 114),
+                    ..Default::default()
+                }
+            } else {
+                page(2)
+            }
+        };
         for (observed, explicit, first) in [(false, false), (false, true), (true, false)]
             .into_iter()
             .flat_map(|(mirror, tombstone)| [false, true].map(|first| (mirror, tombstone, first)))
@@ -942,7 +959,7 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
                 let (_, bytes) = log.prepare_merge(&source)?.unwrap();
                 log.append(&Vault::id(&bytes), &bytes)
             };
-            let blank = page(2);
+            let blank = copy();
             save(&mut log, &live, &blank)?;
             if overlay {
                 log.capture(
@@ -956,10 +973,10 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             } else {
                 log.fork_writer(&writer, None)?;
             }
-            let mut early = page(2);
+            let mut early = copy();
             stroke(&mut early, (2, 14), END, 0, false);
             save(&mut log, &writer, &early)?;
-            let mut later = page(2);
+            let mut later = copy();
             if explicit {
                 stroke(&mut later, (2, 14), END, 0, true);
             }
@@ -993,6 +1010,9 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             let log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
             let head = log.history().head(&live).unwrap();
             let bytes = log.read(&head, &key)?.unwrap();
+            if mixed {
+                assert!(read(&bytes).text == read(&blank.data).text);
+            }
             let lines = live_lines(&bytes).unwrap();
             assert_eq!(lines.contains_key(&([2; 16], 14)), observed);
             assert!(lines.contains_key(&([2; 16], 15)));
@@ -1001,4 +1021,37 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn stock_undo_needs_an_exact_pen_and_free_clock() {
+    let mut stock = page(2);
+    stroke(&mut stock, (2, 15), END, 1, false);
+    let mut changed = page(2);
+    stroke(&mut changed, (2, 15), END, 2, false);
+    let mut other = page(3);
+    stroke(&mut other, (2, 15), END, 1, false);
+    let mut different_origin = page(2);
+    stroke(&mut different_origin, (2, 14), END, 0, false);
+    stroke(&mut different_origin, (2, 15), (2, 14), 1, false);
+    let blank = page(2).data;
+    // The second character occupies clock 15 even without a separate record.
+    let text = typed(2, Some("ab"), false);
+    for (prior, live) in [
+        (&changed.data, &blank),
+        (&other.data, &blank),
+        (&different_origin.data, &blank),
+        (&stock.data, &text),
+    ] {
+        assert!(merge_recording(
+            prior,
+            &stock.data,
+            live,
+            Origin::UndoWitness,
+            &[],
+            &mut Vec::new(),
+            false
+        )
+        .is_none());
+    }
 }

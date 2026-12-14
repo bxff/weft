@@ -27,6 +27,7 @@ pub struct PageMerge {
     undo: Option<Undo>,
     result: Option<Vec<u8>>,
     observation: Option<ink::Observation>,
+    omitted: std::collections::HashSet<ink::Portable>,
 }
 
 impl History {
@@ -349,6 +350,7 @@ impl History {
             undo,
             result,
             observation,
+            omitted: Default::default(),
         })
     }
 }
@@ -420,9 +422,20 @@ impl PageMerge {
             self.check.pop();
             return Ok(());
         }
-        let matches = |origin| {
-            ink::reconcile(previous, &self.draft, &self.live, origin, &self.assets)
-                .is_some_and(|other| Some(&other) == self.result.as_ref())
+        // Only an exact replay may retire a pen. Accumulate evidence until
+        // all checkpoints have been compared with the same proposed bytes.
+        let mut pens = Vec::new();
+        let mut matches = |origin| {
+            ink::merge_recording(
+                previous,
+                &self.draft,
+                &self.live,
+                origin,
+                &self.assets,
+                &mut pens,
+                false,
+            )
+            .is_some_and(|other| Some(&other) == self.result.as_ref())
         };
         let agrees = if let Some(page) = &mut self.observation {
             page.check(previous)
@@ -430,11 +443,12 @@ impl PageMerge {
             self.needs_original = false;
             true
         } else {
-            matches(ink::Origin::Recheck)
+            matches(ink::Origin::Recheck) || matches(ink::Origin::UndoWitness)
         };
         if !agrees {
             return Err(OVERLAP);
         }
+        self.omitted.extend(pens);
         self.check.pop();
         Ok(())
     }
@@ -456,6 +470,9 @@ impl PageMerge {
             .result
             .or_else(|| self.observation?.finish())
             .ok_or(OVERLAP)?;
+        if !self.omitted.is_empty() {
+            ink::retire_lines(&mut ink, self.omitted).ok_or(OVERLAP)?;
+        }
         if !ink::images_bound(&ink, &self.assets) {
             return Err(OVERLAP);
         }
@@ -488,7 +505,7 @@ impl PageMerge {
                 )
                 .ok_or(conflict)?;
                 if !obsolete.is_empty() {
-                    ink::retire_projection(&mut ink, obsolete).ok_or(conflict)?;
+                    ink::retire_lines(&mut ink, obsolete).ok_or(conflict)?;
                 }
                 changes.patch(overlay, current.as_deref(), Some(&result), true)?;
             }

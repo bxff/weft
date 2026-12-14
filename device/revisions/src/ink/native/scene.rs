@@ -3,14 +3,8 @@
 //! then verify each affected layer and sequence in the resulting scene.
 use super::*;
 
-// Some older erases span the IDs of a layer in a different list. We can
-// append independent pens when all three inputs have an identical past.
-// Never use one of these spans to infer an erase, a move or an Undo.
-pub(super) fn isolate_erasures<'a>(
-    (base, old, previous): (&mut Page<'a>, &'a [u8], &Table),
-    (local, incoming, names): (&mut Page<'a>, &'a [u8], &Table),
-    (live, current, head): (&mut Page<'a>, &'a [u8], &Table),
-) -> Option<()> {
+// A pen list can contain a legacy erase spanning IDs in the root list.
+fn layer_crossings(base: &Page) -> Option<Ranges> {
     let spans: Ranges = base
         .items
         .iter()
@@ -19,30 +13,17 @@ pub(super) fn isolate_erasures<'a>(
         .collect();
     let hit = |key| covering(&spans, key);
     if spans.is_empty() || !base.layers.keys().any(|&id| hit(id).is_some()) {
-        return Some(());
+        return Some(Ranges::new());
     }
     disjoint(&spans)?;
     require(
-        head.values()
-            .chain(names.values())
-            .all(|id| id[7] >> 4 != 8)
-            && base.text.is_none()
+        base.text.is_none()
             && base.images.is_empty()
             && base.unbound.is_empty()
             && base
                 .opaque
                 .iter()
                 .all(|r| matches!(r, Opaque::Migration(..))),
-    )?;
-    let parent = local.items.last()?.1.parent;
-    let anchor = base.items.values().rev().find(|row| row.parent == parent)?;
-    require(
-        parent != ROOT
-            && hit(parent).is_none()
-            && anchor.links.deleted == 1
-            && anchor.links.right == END
-            && matches!(anchor.header[3], 5 | 8)
-            && base.layers.get(&parent)?.target(0x7c).is_none(),
     )?;
     // A collision must be an intact, unambiguous root membership pair.
     let mut covered = HashSet::new();
@@ -64,13 +45,82 @@ pub(super) fn isolate_erasures<'a>(
                 && base.trees.get(&layer)?.parent == ROOT
                 && hit(layer) == Some(start)
                 && !base.items.contains_key(&layer)
-                && base.items[&start].parent == parent
+                && base.items[&start].parent != ROOT
                 && covered.insert(layer),
         )?;
     }
     for &id in base.layers.keys().chain(base.trees.keys()) {
         require(hit(id).is_none() || covered.contains(&id))?;
     }
+    Some(
+        covered
+            .into_iter()
+            .filter_map(hit)
+            .map(|id| (id, spans[&id]))
+            .collect(),
+    )
+}
+
+fn collapse(page: &mut Page, spans: &Ranges, count: usize) {
+    // Collapse only overlaps in the temporary index. The layer IDs and
+    // membership IDs belong to the root list, not the erased pen list.
+    // Links to an erase's implicit tail still refer to that same erase.
+    for item in page.items.values_mut().take(count) {
+        if spans.contains_key(&item.links.id) {
+            item.links.deleted = 1;
+        }
+        for end in [&mut item.links.left, &mut item.links.right] {
+            if let Some(id) = covering(spans, *end).filter(|id| end.1 + 1 == spans[id]) {
+                *end = id;
+            }
+        }
+    }
+}
+
+// Overlay ownership is a read-only query. Use the same list boundaries
+// as the merger without interpreting a crossed erase as a missing pen.
+pub(super) fn projection_ranges(page: &mut Page) -> Option<()> {
+    if let Some(spans) = ranges(&page.items) {
+        return page.distinct(spans);
+    }
+    let spans = layer_crossings(page)?;
+    require(!spans.is_empty())?;
+    collapse(page, &spans, page.items.len());
+    page.distinct(ranges(&page.items)?)?;
+    page.verify(
+        &page.items.keys().copied().collect::<Vec<_>>(),
+        HashSet::new(),
+    )
+}
+
+// Some older erases span the IDs of a layer in a different list. We can
+// append independent pens when all three inputs have an identical past.
+// Never use one of these spans to infer an erase, a move or an Undo.
+pub(super) fn isolate_erasures<'a>(
+    (base, old, previous): (&mut Page<'a>, &'a [u8], &Table),
+    (local, incoming, names): (&mut Page<'a>, &'a [u8], &Table),
+    (live, current, head): (&mut Page<'a>, &'a [u8], &Table),
+) -> Option<()> {
+    let spans = layer_crossings(base)?;
+    if spans.is_empty() {
+        return Some(());
+    }
+    require(
+        head.values()
+            .chain(names.values())
+            .all(|id| id[7] >> 4 != 8),
+    )?;
+    let parent = local.items.last()?.1.parent;
+    let anchor = base.items.values().rev().find(|row| row.parent == parent)?;
+    require(
+        parent != ROOT
+            && covering(&spans, parent).is_none()
+            && spans.keys().all(|id| base.items[id].parent == parent)
+            && anchor.links.deleted == 1
+            && anchor.links.right == END
+            && matches!(anchor.header[3], 5 | 8)
+            && base.layers.get(&parent)?.target(0x7c).is_none(),
+    )?;
     let next = base.items.values().map(Item::end).max()?;
     // A retry may extend or repeat an author's chain, never fork it.
     let mut chains = HashMap::new();
@@ -93,24 +143,9 @@ pub(super) fn isolate_erasures<'a>(
             )?;
         }
     }
-    // Collapse only overlaps in the temporary index. The layer IDs and
-    // membership IDs belong to the root list, not the erased pen list.
-    // Links to an erase's implicit tail still refer to that same erase.
-    let crossed: HashSet<_> = covered.into_iter().filter_map(hit).collect();
     let count = base.items.len();
     for page in [&mut *base, local, &mut *live] {
-        for item in page.items.values_mut().take(count) {
-            if crossed.contains(&item.links.id) {
-                item.links.deleted = 1;
-            }
-            for end in [&mut item.links.left, &mut item.links.right] {
-                if let Some(id) =
-                    hit(*end).filter(|id| crossed.contains(id) && end.1 + 1 == spans[id])
-                {
-                    *end = id;
-                }
-            }
-        }
+        collapse(page, &spans, count);
     }
     base.verify(
         &base.items.keys().copied().collect::<Vec<_>>(),
