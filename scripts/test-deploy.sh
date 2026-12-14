@@ -7,7 +7,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 export WEFT_TEST_LOG="$scratch/commands" WEFT_TEST_HOME="$scratch/remote"
 export HOME="$scratch/local" PATH="$scratch/bin:$PATH" TMPDIR="$scratch/tmp"
 mkdir -p "$scratch"/{bin,local,tmp,repo/scripts,repo/apps/cloud/src,repo/device}
-cp scripts/deploy-preflight.sh scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
+cp scripts/deploy-preflight.sh scripts/deploy-vps-receive.sh scripts/deploy-vps-ci.sh scripts/deploy-vps.sh "$scratch/repo/scripts/"
 cd "$scratch/repo"
 git init -q
 printf 'tested relay source\n' > apps/cloud/src/server.ts

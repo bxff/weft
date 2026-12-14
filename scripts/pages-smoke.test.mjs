@@ -12,12 +12,18 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     const build = await mkdtemp(join(tmpdir(), 'weft-pages-smoke-'))
     const sha = 'a'.repeat(40)
     const entry = '/_app/immutable/entry/start.synthetic.js'
-    const shell = `<html><head></head><body><script>import(".${entry}")</script></body></html>`
+    const preload = '/_app/immutable/chunks/shared.js'
+    const shell = `<html><head><link href="${preload}" rel="modulepreload"></head><body><script>import(".${entry}")</script></body></html>`
     const cli = fileURLToPath(new URL('./pages-smoke.mjs', import.meta.url))
     const run = (...args) => promisify(execFile)(process.execPath, [cli, ...args])
     let home, library, scenario
     const server = createServer((req, res) => {
         if (req.url === '/api/health') {
+            if (scenario === 'restarting') {
+                scenario = 'restarted'
+                res.writeHead(502).end()
+                return
+            }
             res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({ daemon: 'weft-cloud', authMode: 'clerk', encryptedOnly: true,
                 libraryAccess: scenario === 'preview' ? undefined : true }))
@@ -30,7 +36,8 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
             else if (scenario === 'stale') res.end(library.replace(sha, 'b'.repeat(40)))
             else if (scenario === 'wrong entry') res.end(library.replace('start.synthetic.js', 'start.stale.js'))
             else res.end(library)
-        } else if (req.url === entry && scenario !== 'fallback asset') {
+        } else if (req.headers.origin === `http://${req.headers.host}` &&
+            ((req.url === entry && scenario !== 'fallback asset') || (req.url === preload && scenario !== 'fallback chunk'))) {
             res.setHeader('content-type', 'application/javascript')
             res.end('export const start = true')
         } else {
@@ -57,15 +64,18 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         assert.notEqual(home, library)
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
         const relay = () => run('relay', `http://127.0.0.1:${server.address().port}`, '--hosted')
+        scenario = 'restarting'
         await relay()
+        assert.equal(scenario, 'restarted')
         scenario = 'preview'
         await assert.rejects(relay(), /Upgrade the relay/)
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')
-        assert.match((await verify()).stdout, /loaded 1 entry modules/)
+        assert.match((await verify()).stdout, /loaded 2 startup modules/)
         for (const [failure, message] of [
             ['wrong route', /Wrong deployment or shell at \/library/],
             ['stale', /Wrong deployment or shell at \/library/],
             ['wrong entry', /Wrong app entry references at \/library/],
+            ['fallback chunk', /Unexpected status\/type at \/_app\/immutable\/chunks/],
             ['fallback asset', /Unexpected status\/type at \/_app/],
         ]) {
             scenario = failure

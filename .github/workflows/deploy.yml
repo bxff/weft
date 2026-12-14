@@ -5,6 +5,7 @@ on:
       - '.github/workflows/deploy.yml'
       - 'scripts/deploy-preflight.sh'
       - 'scripts/deploy-vps-ci.sh'
+      - 'scripts/deploy-vps-receive.sh'
       - 'scripts/deploy-vps.sh'
       - 'scripts/test-deploy.sh'
   workflow_run:
