@@ -313,6 +313,11 @@ export class CloudStore {
     return this.db.query<{ id: string }, [string]>("SELECT id FROM device_tokens WHERE token=?").get(encryptedVerifier(token))?.id;
   }
 
+  // The verifier contains the SHA-256 digest between the two preview fragments.
+  hasDeviceGrant(user: string, digest: string) {
+    return !!this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? AND substr(token,13,64)=?").get(user, digest);
+  }
+
   userForDeviceToken(token: string) {
     return token.startsWith("che_") ? this.lookup("device_tokens", token) : null;
   }

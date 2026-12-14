@@ -91,12 +91,21 @@ function accessFor(scope: GuardedPageScope, library: boolean, localOnly: () => b
         return result
     }
 
+    function pair(): Promise<string>
+    function pair(before?: string): Promise<string | null>
+    async function pair(before?: string) {
+        const result = await request<{ token: string } | { reuse: true }>('pair/encrypted', 'POST', 'Encrypted notebook', before)
+        if ('token' in result) return result.token
+        if (before && result.reuse === true) return null
+        throw Error('Incomplete tablet profile')
+    }
+
     return {
         scope, localOnly: localOnly(), token, current, signedIn, signal: lifetime.signal, close: () => lifetime.abort(),
         devices: () => request<{ devices: AccessEntry[] }>('devices'),
         keys: () => request<{ keys: AccessEntry[] }>('keys'),
         create: (label: string, before: string | null) => request<{ id: string; key: string }>('keys/encrypted', 'POST', label, before),
-        pair: async () => (await request<{ token: string }>('pair/encrypted', 'POST', 'Encrypted notebook')).token,
+        pair,
         revoke: (kind: 'device' | 'key', id: string) => request<void>(kind + 's/' + encodeURIComponent(id), 'DELETE'),
     }
 }

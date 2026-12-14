@@ -57,8 +57,20 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/docs/self-hosting#install-an-updated-profile')
         expect(updated.directory).toEqual(original.directory)
         expect(updated.sync.replica).toBe(original.sync.replica)
-        expect(updated.sync.token).not.toBe(original.sync.token)
+        // A notebook in the middle of a Free return is tied to this grant.
+        expect(updated.sync.token).toBe(original.sync.token)
         expect(issued).toBe(1)
+        await page.goto(relay.origin + '/settings/keys')
+        const device = page.getByTestId('revoke-Encrypted notebook')
+        await device.click()
+        await page.getByTestId('revoke-confirm').click()
+        await expect(device).toHaveCount(0)
+        await page.goto(relay.origin + '/settings')
+        await reconnect(original)
+        const replacement = await downloadProfile('updated-tablet.json')
+        expect(replacement.sync.replica).toBe(original.sync.replica)
+        expect(replacement.sync.token).not.toBe(original.sync.token)
+        expect(issued).toBe(2)
     } finally {
         await relay.stopAndWait()
     }

@@ -47,6 +47,9 @@ const rotate = Symbol()
 const editListing = Symbol()
 type ListingPatch = { name?: string; parent?: string; pinned?: boolean }
 type Token = () => Promise<string>
+// On reconnect the signed-in owner can confirm an active tablet grant by
+// its digest. Only an explicit null keeps the credential in the local file.
+type PairTablet = (before?: string) => Promise<string | null>
 const INLINE_LIMIT = 4096
 
 // Cancelling one exchange must not cancel a shared credential refresh.
@@ -782,7 +785,7 @@ export class Library {
 
     // Validate locally before issuing a credential. A different writer
     // cannot reopen this tablet's journal or deliver its offline edits.
-    async pairTablet(pair: Token, file?: string) {
+    async pairTablet(pair: PairTablet, file?: string) {
         const prior = file === undefined ? undefined : this.renewTablet(file)
         const directory = prior?.directory ?? this.#directory()
         const known = this.#verified ?? this.#current.proof?.file
@@ -798,10 +801,13 @@ export class Library {
             if (!this.#unavailable[scope]) await Notebook[confirmPins]({ ...book, relay: key.relay }, tips, token, signal)
         }
         if (tip !== this.#current.tip || this.#children.signal.aborted) throw Error('Library changed')
-        return { directory, sync: tabletConnection(key.relay, await pair(), prior?.sync.replica) }
+        const issued = await pair(prior && Vault.id(new TextEncoder().encode(prior.sync.token)))
+        if (prior && issued === null) return prior
+        if (!issued) throw Error('Invalid tablet token')
+        return { directory, sync: tabletConnection(key.relay, issued, prior?.sync.replica) }
     }
 
-    reconnectTablet(file: string, pair: Token) { return this.pairTablet(pair, file) }
+    reconnectTablet(file: string, pair: PairTablet) { return this.pairTablet(pair, file) }
 
     // Keep this tablet's original writer and enrollment point across key changes.
     renewTablet(file: string) {

@@ -859,16 +859,22 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       const input = req.body ? await readJson(req, 4096) : { value: {} };
       if ("error" in input) return input.error;
       const label = (input.value as { label?: unknown } | null)?.label;
+      const before = (input.value as { before?: unknown } | null)?.before;
       if (label !== undefined && typeof label !== "string") return json({ error: "Invalid label" }, 400);
       if (store.isAccountFenced(user)) return accountClosed();
       if (issueDevice) {
+        // A pending notebook return belongs to the installed grant. Reuse
+        // it while active, without receiving or returning its secret.
+        if (before !== undefined) {
+          if (typeof before !== "string" || !/^[0-9a-f]{64}$/.test(before)) return json({ error: "Invalid device" }, 400);
+          if (store.hasDeviceGrant(user, before)) return json({ reuse: true }, 200, privateHeaders);
+        }
         if (CAPACITY_BYTES > 0 && store.usageTotal(user) === 0 && !store.hasPairedDevice(user)) {
           const gate = atCapacity(user);
           if (gate) return gate;
         }
         return json({ token: store.mintDeviceToken(user, label ?? "tablet") }, 200, privateHeaders);
       }
-      const before = (input.value as { before?: unknown } | null)?.before;
       if (before !== undefined) {
         if (!canEnroll) return json({ error: "Sign in on your own account" }, 403, privateHeaders);
         if (before !== (store.encrypted.access(user).tag ?? null))

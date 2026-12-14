@@ -73,7 +73,7 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 ## Reconnect a tablet
 
-If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new `updated-tablet.json`](#install-an-updated-profile) on the same device. Weft keeps its history and sends any offline edits.
+If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install `updated-tablet.json`](#install-an-updated-profile) on the same device. Weft keeps its history and sends any offline edits.
 
 If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
 
@@ -95,7 +95,7 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
-If you lost a tablet, [revoke its access](/settings/keys) first. A replacement tablet can bring back an archived notebook with **Request sync**. If the file never left the missing tablet, you’ll need that tablet or a backup.
+If you’re replacing a tablet, let it finish syncing if you can. [Revoke its access](/settings/keys) before you use **Request sync** on the replacement. Files that never left the original tablet need that tablet or a backup.
 
 All notebooks must be online together for a key change. In **Settings → Storage & sync**, resume paused files. Open missing files on the tablet and keep it connected. If the library won’t fit, increase the storage limit on your relay. Until all files are ready, Weft keeps the current key.
 
