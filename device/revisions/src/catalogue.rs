@@ -988,13 +988,26 @@ pub(crate) fn join_appends(base: &[u8], live: &[u8], draft: &[u8]) -> Option<Vec
         }
         // Keep each page on its side of every shared neighbour. Only
         // additions at the same position in the same gap need a tie break.
+        let catalogue = serde_json::from_slice(doc).ok()?;
         let mut anchor = 0;
-        for id in document_pages(doc).ok()? {
-            let added = changes.added.contains(&id);
-            if !added {
+        let mut last = None;
+        let mut leader = None;
+        for (id, page) in ordered_pages(&catalogue)? {
+            let key = position(page)?;
+            if !changes.added.contains(id) {
                 anchor += 1;
+                leader = None;
+            } else {
+                // Each record-high ID starts a run. Sort runs by that ID,
+                // keeping their rows stable. Every later join recovers the
+                // same runs because all their other IDs are smaller.
+                if last != Some(key) {
+                    leader = None;
+                }
+                leader = leader.max(Some(id));
             }
-            anchors.insert(id, (anchor, added));
+            last = Some(key);
+            anchors.insert(id.to_owned(), (anchor, leader.map(str::to_owned)));
         }
     }
     let mut out: Value = serde_json::from_slice(live).ok()?;
@@ -1015,8 +1028,10 @@ pub(crate) fn join_appends(base: &[u8], live: &[u8], draft: &[u8]) -> Option<Vec
         let order = |p: &Value| anchors.get(p["id"].as_str()?);
         position(a)
             .cmp(&position(b))
-            .then_with(|| order(a).cmp(&order(b)))
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+            .then_with(|| match (order(a), order(b)) {
+                (None, None) => a["id"].as_str().cmp(&b["id"].as_str()),
+                (a, b) => a.cmp(&b),
+            })
     });
     // The agreed cover is a page ID. An incoming insertion can move it.
     let order = live_order(&out)?;
@@ -1790,5 +1805,41 @@ fn a_native_page_addition_can_include_the_new_reading_position() {
         let mut invalid = next.clone();
         *invalid.pointer_mut(path).unwrap() = bad;
         assert!(validate(&invalid).is_none(), "{path}");
+    }
+}
+
+#[test]
+fn tied_additions_preserve_order_for_three_writers() {
+    let [a, b, c, d, x, y] =
+        [9, 2, 4, 8, 5, 1].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let base = serde_json::to_vec(&json!({
+        "fileType":"notebook", "formatVersion":2, "coverPageNumber":1, "pageCount":2,
+        "cPages":{"uuids":[], "pages":[
+            {"id":a,"idx":{"timestamp":"0:1","value":"aa"}},
+            {"id":d,"idx":{"timestamp":"0:2","value":"aa"}}
+        ]}
+    }))
+    .unwrap();
+    let insert = |doc: &[u8], id: &String, actor: &str| {
+        let mut pages = document_pages(doc).unwrap();
+        pages.insert(pages.len() - 1, id.clone());
+        revise_pages(doc, pages, actor, Some(id.clone()), None).unwrap()
+    };
+    // One writer placed 5 before 1. A third writer's 4 belongs after 2
+    // even when 2 and [5, 1] were joined before 4 arrived.
+    let pair = insert(&insert(&base, &x, &x), &y, &x);
+    let second = insert(&base, &b, &b);
+    let third = insert(&base, &c, &c);
+    let expected = vec![a, b, c, x, y, d];
+    for (left, right, last) in [
+        (&pair, &second, &third),
+        (&third, &pair, &second),
+        (&second, &third, &pair),
+    ] {
+        for (first, next) in [(left, right), (right, left)] {
+            let joined = join_appends(&base, first, next).unwrap();
+            let all = join_appends(&base, &joined, last).unwrap();
+            assert_eq!(document_pages(&all).unwrap(), expected);
+        }
     }
 }
