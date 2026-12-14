@@ -16,6 +16,7 @@ export type PageSource = {
     docType: 'pdf' | 'epub'
     fileIndex: number | null
     pdfId: string | null
+    epubId?: string | null
     zoom: { centerX: number; pageWidth: number; pageHeight: number } | null
 }
 export type RevisionInfo = {
@@ -250,7 +251,7 @@ function decodeTips(value: Uint8Array): string[] {
 }
 
 function samePaper(a?: PageSource, b?: PageSource) {
-    return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId
+    return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId && a?.epubId === b?.epubId
 }
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
@@ -436,6 +437,14 @@ export class Library {
     #availability: SyncWindow | undefined
     #unavailable: Holds['status'] = {}
     #check = 0
+    #directoryChanged = false
+    #pausedWrites = new Set<string>()
+
+    get pausedEdits(): string[] {
+        if (!this.#pausedWrites.size) return []
+        return this.list().filter(item => item.excluded && !item.trashed && this.#pausedWrites.has(item.document))
+            .map(item => item.metadata.visibleName)
+    }
 
     get syncWindow() { return this.#availability && { ...this.#availability } }
 
@@ -641,7 +650,13 @@ export class Library {
 
     async refresh(signal?: AbortSignal) {
         const changed = await this.#pullDirectory(signal)
-        return await this.#checkWindow(undefined, signal) || changed
+        const availability = await this.#checkWindow(undefined, signal)
+        signal?.throwIfAborted()
+        // A failed window read must not consume the directory change, even
+        // when a second pull happened inside the window check itself.
+        const dirty = this.#directoryChanged
+        this.#directoryChanged = false
+        return availability || changed || dirty
     }
 
     async #pullDirectory(signal?: AbortSignal) {
@@ -651,8 +666,10 @@ export class Library {
         const snapshot = await Library.#read(root, key.library, tip, this.#current.proof)
         signal?.throwIfAborted()
         // A concurrent refresh may already have installed a newer snapshot.
-        if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip)
+        if (this.#current.tip === tip || root.directoryHead(tip) === snapshot.tip) {
             Object.assign(this.#current, snapshot)
+            this.#directoryChanged = true
+        }
         return true
     }
 
@@ -699,7 +716,14 @@ export class Library {
             if (!entry.book) continue
             const { book, library } = await this.#open(entry.document)
             try {
-                if ((await book.pending()).length) throw Error('Sync pending edits before saving')
+                if ((await book.pending()).length) {
+                    if (this.#current.excluded.has(entry.document)) {
+                        const name = JSON.parse(entry.metadata).visibleName
+                        throw Object.assign(Error('Resume sync for “' + name + '” in Settings → Storage & sync before saving a verified key.'),
+                            { pausedDocument: entry.document })
+                    }
+                    throw Error('Sync pending edits before saving')
+                }
                 const pair: [string, string[]] = [library, book.confirmedTips()]
                 size += JSON.stringify(pair).length + 1
                 if (size > recoveryLimit) throw Error('Recovery key too large')
@@ -1113,16 +1137,24 @@ export class Library {
         const pending = new Set(await store.keys(prefix))
         const visits = visitKey(key)
         const viewed = new Set(this.#availability?.free ? await store.keys(visits) : [])
-        if (!pending.size && !viewed.size) return 0
-        // A second tab may have created the document since the editor opened.
-        if (active && !refreshed) await this.refresh(signal)
+        const paused = new Set<string>()
+        if (!pending.size && !viewed.size) {
+            this.#pausedWrites = paused
+            return 0
+        }
+        // Another client may have created or paused the notebook.
+        if (!refreshed) await this.refresh(signal)
         let waiting = 0
         const { entries, trash, excluded } = this.#current
         for (const { document, book } of entries) {
-            if (!book || trash.has(document) || excluded.has(document)) continue
+            if (!book || trash.has(document)) continue
             const writing = pending.has(prefix + book.library), reading = viewed.has(visits + book.library)
             if (!writing && !reading) continue
             signal.throwIfAborted()
+            if (excluded.has(document)) {
+                if (writing) paused.add(document)
+                continue
+            }
             try {
                 if (this.#unavailable[book.library]) {
                     if (this.#unavailable[book.library] === 'tablet') await this.requestSync(document, signal)
@@ -1145,7 +1177,8 @@ export class Library {
                 if (writing) waiting++
             }
         }
-        return waiting
+        this.#pausedWrites = paused
+        return waiting + paused.size
     }
 
     async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
@@ -1227,7 +1260,7 @@ export class Library {
                 document_pages(content)
                 const metadata = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(meta)
                 const { key } = readKey(file, relay)
-                const kind = decode(content).fileType
+                const kind = decode(content).fileType || 'notebook'
                 const i = known.get(item.document)
                 if (i === undefined) {
                     entries.push({ document: item.document, metadata, book: { library: item.library, key, revision: item.tip, kind } })
@@ -1887,7 +1920,9 @@ export class Notebook {
         }
         if (!response.ok) {
             const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
-            const lookup = path === '' || path.startsWith('?')
+            // Deferred packets use GET /<id>. Uploads use the same path
+            // with a body and must never fall back to a cached receipt.
+            const lookup = !body || path === '' || path.startsWith('?')
             const Failure = lookup && temporarilyUnavailable(response) ? RelayUnavailable : Error
             throw Object.assign(new Failure('Notebook sync failed'), { status: response.status, capacity })
         }
@@ -2584,7 +2619,7 @@ export class Notebook {
         if (!content) throw Error('Missing notebook catalogue')
         const c = decode(content)
         const mapped = page_index(content, page)
-        if (c.fileType === 'notebook') {
+        if (!c.fileType || c.fileType === 'notebook') {
             const name = c.cPages.pages.find((p: { id: string }) => p.id === page)?.template?.value
             return { source: undefined, template: typeof name === 'string' && name ? name : 'Blank' }
         }
@@ -2593,7 +2628,9 @@ export class Notebook {
         const { customZoomCenterX: centerX, customZoomPageWidth: pageWidth, customZoomPageHeight: pageHeight } = c
         const zoom = [centerX, pageWidth, pageHeight].every(Number.isFinite) && pageWidth > 0 && pageHeight > 0
             ? { centerX, pageWidth, pageHeight } : null
-        return { source: { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom } }
+        const source: PageSource = { docType: c.fileType, fileIndex: mapped < 0 ? null : mapped, pdfId, zoom }
+        if (c.fileType === 'epub') source.epubId = this.index.epub_id(tip) ?? null
+        return { source }
     }
 
     private async nativePage(tip: string, page: string) {
@@ -2704,6 +2741,17 @@ export class Notebook {
             throw Error('Sync your changes before restoring this page')
         }
         const versions = this.index.page_saves(parent, page)
+        const original = versions.at(-1), first = versions.at(-2)
+        if (original && first && this.index.blank_annotation(original, page + '/ink')) {
+            // Apply the same membership and background check as Restore.
+            // A page turn is harmless, a new or remapped sheet has no original.
+            const current = await this.read(first, 'content'), earlier = await this.read(original, 'content')
+            try { this.index.check_restore(first, original, [page], current, earlier) }
+            catch (error) {
+                if (error !== 'Page background changed') throw error
+                versions.pop()
+            }
+        }
         const { source: paper, template } = await this.pageInfo(parent, page)
         const matchesPaper = (other?: PageSource) => samePaper(paper, other)
         if (!versions[0] || paper && versions[0] !== parent && !matchesPaper((await this.pageInfo(versions[0], page)).source)) {
@@ -3068,9 +3116,12 @@ export class Notebook {
         const hint = JSON.stringify([opened?.timestamp, opened?.value, meta?.lastOpened, last])
         const slot = this.prefix + 'cache/position'
         const cameras = this.prefix + 'cache/cameras'
-        const [prior, data] = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
+        let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
+        const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
-        const views: (Camera & { page: string })[] = JSON.parse(data && this.index.open_position('cameras', data) || '[]')
+        const readViews = (bytes: Uint8Array | null): (Camera & { page: string })[] =>
+            JSON.parse(bytes && this.index.open_position('cameras', bytes) || '[]')
+        const views = readViews(data)
         const saved = prior && this.index.open_position(hint, prior)
         const index = pages.indexOf(saved && pages.includes(saved) ? saved : native)
         return {
@@ -3080,14 +3131,31 @@ export class Notebook {
                 initial: views.find(v => v.page === page),
                 save: async (camera: Camera) => {
                     if (this.preview) return
-                    const recent = [{ page, ...camera }, ...views.filter(v => v.page !== page)].slice(0, 32)
-                    await this.store.set(cameras, this.index.seal_position('cameras', JSON.stringify(recent)))
+                    // A tab may have opened the page long before another tab
+                    // moved its camera. Reapply just this view on a conflict.
+                    for (;;) {
+                        const [bookmark, packet] = checkpoint
+                        const current = packet === data ? views : readViews(packet)
+                        const recent = [{ page, ...camera }, ...current.filter(v => v.page !== page)].slice(0, 32)
+                        const next = this.index.seal_position('cameras', JSON.stringify(recent))
+                        if (!this.store.commitSave) return this.store.set(cameras, next)
+                        const result = await this.store.commitSave({
+                            optional: true, expected: [packet, bookmark],
+                            checkpoint: [[cameras, next], [slot, bookmark]], writes: [], mayWrite: () => true,
+                        })
+                        if (result === 'committed') checkpoint = [bookmark, next]
+                        if (result !== 'conflict') return
+                        checkpoint = await this.store.getPair(slot, cameras)
+                    }
                 },
             }),
             // Only a successful, explicit page turn should replace the bookmark.
             // Never publish it or refresh it when adopting a tablet edit.
             remember: async (page: string) => {
-                if (!this.preview && pages.includes(page)) await this.store.set(slot, this.index.seal_position(hint, page))
+                if (this.preview || !pages.includes(page)) return
+                const bookmark = this.index.seal_position(hint, page)
+                await this.store.set(slot, bookmark)
+                checkpoint = [bookmark, checkpoint[1]]
             },
         }
     }

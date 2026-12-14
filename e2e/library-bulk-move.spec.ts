@@ -1,5 +1,5 @@
 import { expect, type Browser, type Page, type Route } from '@playwright/test'
-import { button, createItem, createLibrary, login, test, unlock } from './notebook'
+import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 import { colorPagesPdf } from './pdf-fixture'
 
 const tools = (page: Page) => page.getByRole('group', { name: 'Selection tools' })
@@ -45,6 +45,54 @@ const geometry = (page: Page) => page.locator([
     const { x, y, width, height } = node.getBoundingClientRect()
     return [x + scrollX, y + scrollY, width, height]
 }))
+
+test('notebook links open the scoped book in a new tab unless selecting', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Field notebook')
+    const link = page.getByRole('link', { name: 'Field notebook', exact: true })
+    await expect(link).toHaveAttribute('href', /^\/library#[a-f0-9]{32}\/app\/[a-f0-9-]{36}$/)
+    const destination = await link.getAttribute('href')
+    const [other] = await Promise.all([context.waitForEvent('page'), link.click({ button: 'middle' })])
+    await expect(other.locator('.tl-canvas')).toBeVisible()
+    expect(other.url()).toContain(destination + '/')
+    await other.close()
+    await begin(page, 'Field notebook')
+    await expect(link).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'Field notebook', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await button(page, 'Done').click()
+    await link.click()
+    await expect(page.locator('.tl-canvas')).toBeVisible()
+    expect(page.url()).toContain(destination + '/')
+})
+
+test('another tab refreshes last opened, modified order and synced size without changing membership', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Earlier')
+    await createItem(page, 'Later')
+    const titles = page.locator('.wf-library-card-title')
+    await expect(titles).toHaveText(['Later', 'Earlier'])
+    const sort = async (name: string) => {
+        await button(page, 'Sort documents').click()
+        await page.getByRole('menuitemradio', { name }).click()
+    }
+    await sort('Last opened')
+    const caption = page.locator('.wf-library-card').filter({ hasText: 'Earlier' }).locator('.wf-library-card-caption')
+    await expect(caption).toHaveText('Never opened')
+    const other = await context.newPage()
+    await other.goto('/library')
+    await openNotebook(other, 'Earlier')
+    await expect(caption).not.toHaveText('Never opened')
+    await sort('Last modified')
+    await addText(other, 'First edit')
+    await expect(titles).toHaveText(['Earlier', 'Later'])
+    await expect(other.getByText('Synced with Weft.')).toBeVisible()
+    await sort('Synced size')
+    await expect(caption).toBeVisible()
+    const before = await caption.innerText()
+    await addText(other, 'More writing')
+    await expect(caption).not.toHaveText(before)
+    await other.close()
+})
 
 test('moves a folder, notebook and PDF in one encrypted batch and keeps descendants in place', async ({ page, browser }) => {
     const code = await createLibrary(page)
@@ -308,6 +356,33 @@ test('Select all skips notebooks that are still on the tablet', async ({ page })
     await button(page, 'Select all').click()
     await expect(tools(page).getByRole('status')).toHaveText('2 selected')
     await expect(held.locator('.wf-library-card-link')).toBeDisabled()
+})
+
+test('a pending local edit names the paused notebook before a verified key export', async ({ page, browser, context }) => {
+    const code = await createLibrary(page)
+    await createItem(page, 'Local journal')
+    await openNotebook(page, 'Local journal')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await context.setOffline(true)
+    await addText(page, 'Not sent yet')
+    await button(page, 'Close').click()
+    await expect(button(page, 'Local journal')).toBeVisible()
+    const other = await peer(browser, code)
+    await other.goto('/settings')
+    await button(other, 'Storage & sync').click()
+    const sync = other.getByRole('checkbox', { name: 'Sync Local journal' })
+    await sync.click()
+    await expect(sync).not.toBeChecked()
+    await other.close()
+
+    const writes = trackWrites(page)
+    await context.setOffline(false)
+    await expect(page.getByText('Edits to “Local journal”', { exact: false })).toBeVisible()
+    await page.goto('/settings')
+    await button(page, 'Advanced recovery').click()
+    await button(page, 'Save recovery key').click()
+    await expect(page.getByRole('alert')).toContainText('Resume sync for “Local journal”')
+    expect(writes).toEqual([])
 })
 
 test('Settings keeps a paused notebook in the same folder when sync resumes', async ({ page }) => {

@@ -76,6 +76,7 @@ test('hosted account deletion confirms the selected account email', async ({ pag
         expect(route.request().headers().authorization).toMatch(/^Bearer fixture\./)
         expect(route.request().postDataJSON()).toEqual({ confirm: 'DELETE' })
         deletes++
+        if (deletes === 3) return route.fulfill({ status: 204 })
         return route.fulfill({ status: 202, json: { status: 'pending' } })
     })
     await page.reload()
@@ -113,6 +114,50 @@ test('hosted account deletion confirms the selected account email', async ({ pag
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)
+    for (const message of ['Deletion is in progress', 'Your hosted account has been deleted']) {
+        await page.reload()
+        await open.click()
+        await email.fill('clerk@example.com')
+        await page.evaluate(() => {
+            const open = IDBFactory.prototype.open
+            IDBFactory.prototype.open = function (name, version) {
+                if (name === 'weft-browsers') throw new DOMException('Storage unavailable', 'InvalidStateError')
+                return open.call(this, name, version)
+            }
+        })
+        await confirm.click()
+        await expect(page.getByRole('status').filter({ hasText: message })).toContainText('Clear site data')
+        await expect(open).toHaveCount(0)
+    }
+    expect(deletes).toBe(3)
+})
+
+test('a temporary access outage preserves cached notes without guessing recovery settings', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Saved locally')
+    await page.route('**/api/account/library', route => route.fulfill({ status: 503 }), { times: 2 })
+    await page.reload()
+    await expect(button(page, 'Saved locally')).toBeVisible()
+    await page.goto('/settings')
+    await expect(page.getByRole('alert')).toContainText('check your sign-in settings')
+    await expect(button(page, 'Get recovery code')).toHaveCount(0)
+    await button(page, 'Try again').click()
+    await expect(button(page, 'Replace recovery code')).toBeVisible()
+    await button(page, 'Link another browser').click()
+    await expect(page.getByTestId('recovery-code')).toBeVisible()
+})
+
+test('an expired session keeps Settings separate from the cached library', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Private notes')
+    await page.clock.install({ time: new Date(Date.now() + 29 * 86400000) })
+    await page.goto('/settings')
+    await expect(button(page, 'Storage & sync')).toBeVisible()
+    await page.clock.fastForward(2 * 86400000)
+    await expect(button(page, 'Reconnect')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Open Library', exact: true })).toHaveAttribute('href', '/library')
+    await expect(page.locator('.wf-library-grid')).toHaveCount(0)
+    await expect(button(page, 'Storage & sync')).toHaveCount(0)
 })
 
 test('sign-in remembers this browser and its passkey opens the library on a clean browser', async ({ page, context, baseURL }) => {

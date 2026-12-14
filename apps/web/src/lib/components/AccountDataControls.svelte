@@ -13,6 +13,7 @@
     let confirmation = $state<{ scope: GuardedPageScope; email: string } | null>(null)
     let emailInput = $state('')
     let deleting = $state(false)
+    let deletionAccepted = $state(false)
     let deletionMessage = $state('')
     let emailUnavailable = $state(false)
 
@@ -36,7 +37,7 @@
     }
 
     async function deleteConfirmed() {
-        if (deleting || !canDelete || !confirmation || !emailMatches) return
+        if (deleting || deletionAccepted || !canDelete || !confirmation || !emailMatches) return
         deleting = true
         const { scope, email } = confirmation
         const current = () => canDelete && guardedAccountEmail(scope) === email
@@ -51,11 +52,18 @@
                 headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
                 body: JSON.stringify({ confirm: 'DELETE' }),
             })
-            if (response.status === 202 || response.status === 204) await clearBrowserAccess(scope.key, true)
+            if (response.status === 202 || response.status === 204) {
+                const result = response.status === 202 ? 'Deletion is in progress.' : 'Your hosted account has been deleted.'
+                const cleared = await clearBrowserAccess(scope.key, true).then(() => true, () => false)
+                if (!current()) return
+                deletionAccepted = true
+                deletionMessage = result
+                if (!cleared) deletionMessage += ' We couldn’t remove this browser’s saved access. Clear site data for Weft on this browser.'
+                else if (response.status === 202) deletionMessage += ' You can close this page.'
+                return
+            }
             if (!current()) return
-            if (response.status === 202) deletionMessage = 'Deletion is in progress. You can close this page.'
-            else if (response.status === 204) deletionMessage = 'Your hosted account has been deleted.'
-            else if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
+            if (response.status === 403) deletionMessage = 'Sign out and sign in again before confirming deletion.'
             else deletionMessage = 'Deletion could not be confirmed. Please try again.'
         } catch {
             if (current()) deletionMessage = 'Deletion could not be confirmed. Please try again.'
@@ -134,7 +142,7 @@
                     {busy ? 'Preparing export…' : 'Export'}
                 </button>
             {/if}
-            {#if canDelete}
+            {#if canDelete && !deletionAccepted}
                 <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
                     aria-haspopup="dialog" onclick={beginDeletion}>
                     Delete account

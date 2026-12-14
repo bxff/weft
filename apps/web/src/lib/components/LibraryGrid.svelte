@@ -216,12 +216,7 @@
         {@const id = item.document}
         <div class="wf-library-card" data-pdf={item.kind === 'pdf' ? id : undefined}
             data-bulk-selected={checked.has(id)} data-drop-target={fileTarget === id}>
-            <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting() && !!item.availability}
-                aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
-                aria-pressed={selecting() && !item.availability ? checked.has(id) : undefined}
-                draggable={!readOnly && !selecting() && !item.availability}
-                ondragstart={e => drag(e, item)} ondragend={() => { dragged = undefined; target = '' }}
-                onclick={() => selecting() ? toggle(id) : visit(item)}>
+            {#snippet card()}
                 <span class="wf-library-cover relative block aspect-[3/4] overflow-hidden">
                     <span class="wf-library-cover-placeholder" aria-hidden="true">
                         {#if item.availability}<CloudOff size={28} strokeWidth={1.5} />
@@ -238,7 +233,27 @@
                 </span>
                 <span class="wf-library-card-title" title={item.metadata.visibleName}>{item.metadata.visibleName}</span>
                 {#if item.availability}<span class="sr-only">{syncLabel(item)}</span>{/if}
-            </button>
+            {/snippet}
+            {#if selecting() || item.availability}
+                <button class="wf-library-card-link block w-full text-left cursor-pointer" disabled={busy || selecting() && !!item.availability}
+                    aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
+                    aria-pressed={selecting() && !item.availability ? checked.has(id) : undefined}
+                    onclick={() => selecting() ? toggle(id) : visit(item)}>
+                    {@render card()}
+                </button>
+            {:else}
+                <a class="wf-library-card-link block w-full text-left cursor-pointer" href={'/library#' + library.id + '/app/' + id}
+                    aria-describedby={item.metadata.pinned ? 'library-pinned' : undefined}
+                    inert={busy} draggable={!readOnly}
+                    ondragstart={e => drag(e, item)} ondragend={() => { dragged = undefined; target = '' }}
+                    onclick={event => {
+                        if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+                        event.preventDefault()
+                        visit(item)
+                    }}>
+                    {@render card()}
+                </a>
+            {/if}
             <div class="wf-library-card-detail min-h-8">
                 <div class="wf-library-card-meta">
                     {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}

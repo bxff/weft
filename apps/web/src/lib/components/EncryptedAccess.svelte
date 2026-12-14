@@ -72,6 +72,7 @@
 
     let paused = $state(false)
     let waiting = $state(false)
+    let pausedEdits = $state.raw<string[]>([])
     let connected = $state(navigator.onLine)
     const mode = () => !access.localOnly && navigator.onLine ? 'prefer-online' : 'local'
     const card = (item: Item) => ({
@@ -161,6 +162,7 @@
 
     function list() {
         policy = library!.syncWindow
+        pausedEdits = library!.pausedEdits
         const items = library!.list()
         if (settings) selection = items.filter(item => !item.trashed)
         const live = new Map<string, Item>(), removed = new Map<string, Item>()
@@ -257,11 +259,12 @@
                 }
             }
             if (!open || !current()) return
-            const retrying = (await open.resumeEdits(signal, session, true)) > 0
+            const retrying = await open.resumeEdits(signal, session, true)
             if (!current()) return
+            pausedEdits = open.pausedEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
             paused = false
-            waiting = retrying
+            waiting = retrying > pausedEdits.length
         } catch {
             if (current()) paused = true
         }
@@ -1220,7 +1223,15 @@
                 {/if}
             </p>
         {/if}
-        {#if !library && !session}
+        {#if !access.localOnly && !session && pausedEdits.length}
+            <p role="status" class="mb-3 wrap-anywhere text-gray-7">
+                Edits to {pausedEdits.map(name => '“' + name + '”').join(', ')} are saved only in this browser.
+                Resume sync in {settings ? '' : 'Settings → '}Storage &amp; sync.
+            </p>
+        {/if}
+        {#if settings && access.localOnly && !session}
+            <p class="text-gray-7">Sign in to manage Settings. <a class="wf-link" href="/library">Open Library</a></p>
+        {:else if !library && !session}
             <LibrarySignIn {access} journal={journal.signal} {identity} {settings} {recovering} ready={(result, state) => {
                 recovering = false
                 account = state

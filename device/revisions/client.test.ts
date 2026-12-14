@@ -28,6 +28,45 @@ beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
 })
 
+test('a deferred packet outage keeps a verified notebook readable until the next open', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    let failure = 0
+    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+        const url = new URL(req.url)
+        if (failure && req.method === 'GET') return new Response(null, { status: failure })
+        return fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
+    } })
+    const source = newNotebookKey('http://127.0.0.1:' + proxy.port)
+    const key = relay.store.mintApiKey('u', 'editor').key, token = async () => key
+    const disk = new MemoryStorage()
+    const reopen = (store = disk) => Notebook.open(source, token, store, undefined, 'prefer-online')
+    const writer = await Notebook.open(source, token, new MemoryStorage())
+    try {
+        const seed = edit('', 'cached')
+        seed.put('source', undefined, crypto.getRandomValues(new Uint8Array(8192)))
+        const root = await writer.stage(source.library, 'new', seed)
+        await writer.publish(root)
+        const cached = await reopen()
+        expect(cached.head(source.library)).toBe(root)
+        cached.close()
+        const change = edit('cached', 'newer')
+        change.put('photo', undefined, crypto.getRandomValues(new Uint8Array(8192)))
+        const next = await writer.stage(source.library, root, change)
+        await writer.publish(next)
+        failure = 502
+        await expect(reopen(new MemoryStorage())).rejects.toMatchObject({ status: 502 })
+        const offline = await reopen()
+        expect(offline.head(source.library)).toBe(root)
+        expect(await offline.read(root, 'page/text')).toEqual(encode('cached'))
+        offline.close()
+        for (failure of [403, 404]) await expect(reopen()).rejects.toMatchObject({ status: failure })
+        failure = 0
+        const updated = await reopen()
+        expect(updated.head(source.library)).toBe(next)
+        updated.close()
+    } finally { writer.close(); proxy.stop(); relay.stop() }
+})
+
 test('two encrypted clients can retry, fork and read history offline', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     const endpoint = 'http://127.0.0.1:' + relay.port
@@ -1834,10 +1873,12 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
 test('a foreground visit renews Free once, even if the tab closed offline', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let opens = 0, requests = 0
+    let windowOffline = false
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
         requests++
         const url = new URL(req.url)
         if (url.searchParams.has('window')) {
+            if (windowOffline) return new Response(null, { status: 502 })
             if ((await req.json() as { open?: string[] }).open) opens++
             return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: false, capacity: false })
         }
@@ -1852,6 +1893,15 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
     try {
         const doc = await owner.createItem('notebook', 'Notes')
         const peer = await Library.recover(owner.keyFile, url, token, new MemoryStorage())
+        // The directory can advance before a failed availability check.
+        // The next successful poll must still tell the grid to reread it.
+        const folder = await peer.createItem('folder', 'New folder')
+        windowOffline = true
+        await expect(owner.refresh()).rejects.toMatchObject({ status: 502 })
+        windowOffline = false
+        expect(await owner.refresh()).toBe(true)
+        expect(owner.list().some(entry => entry.document === folder)).toBe(true)
+        expect(await owner.refresh()).toBe(false)
         for (const [client, text] of [[owner, 'original'], [peer, 'updated']] as const) {
             const { book, tip } = await client.open(doc)
             await book.saveText(tip, (await book.pages(tip))[0]!, text)
@@ -1905,14 +1955,19 @@ test('pausing a folder stops stale uploads and keeps the pending save and child 
         await owner.setSync(doc, false)
         await owner.setSync(folder, false)
         await expect(book.exchangeEditor()).rejects.toMatchObject({ status: 409 })
-        await peer.refresh()
+        const signal = new AbortController().signal
+        expect(await peer.resumeEdits(signal)).toBe(1)
+        expect(peer.pausedEdits).toEqual(['Notes'])
+        await expect(peer.verifiedKeyFile()).rejects.toThrow('Resume sync for “Notes”')
+        expect((await book.pending()).length).toBeGreaterThan(0)
         expect(peer.list(true)).toHaveLength(0)
         await expect(peer.open(doc)).rejects.toMatchObject({ status: 423 })
         await owner.setSync(folder, true)
         expect(owner.list(true).map(item => item.document)).toEqual([folder])
         await owner.setSync(doc, true)
         await peer.refresh()
-        await peer.resumeEdits(new AbortController().signal)
+        expect(await peer.resumeEdits(signal)).toBe(0)
+        expect(peer.pausedEdits).toEqual([])
         const copy = await owner.open(doc)
         expect(await copy.book.text(copy.tip, page)).toBe('Waiting')
         copy.book.close()
@@ -2423,6 +2478,37 @@ test('a new browser can restore a save from the middle of an offline edit sessio
         reader.close()
         relay.stop()
     }
+})
+
+test('History offers the original sheet only when the same PDF page preceded its annotation', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const key = relay.store.mintApiKey('u', 'paper').key
+    try {
+        const page = crypto.randomUUID(), other = crypto.randomUUID()
+        for (const action of ['turn', 'add', 'remap'] as const) {
+            const source = newNotebookKey('http://127.0.0.1:' + relay.port)
+            const book = await Notebook.open(source, async () => key, new MemoryStorage())
+            try {
+                const catalogue = (pages: string[], lastOpenedPage: number) =>
+                    encode(JSON.stringify({ fileType: 'pdf', pages, lastOpenedPage }))
+                const before = catalogue(action === 'add' ? [other] : [page, other], 0)
+                const seed = new Changes()
+                seed.put('pdf', undefined, await Bun.file('fixtures/encrypted-blank-page.pdf').bytes())
+                seed.put('content', undefined, before)
+                const root = await book.stage(source.library, 'new', seed)
+                await book.publish(root)
+                const change = new Changes()
+                change.put('content', before, catalogue(action === 'remap' ? [other, page] : [page, other], 1))
+                const doc = RmDocument.empty(page)
+                draw(doc, 10)
+                change.put(page + '/ink', undefined, doc.serialize())
+                const next = await book.stage(source.library, root, change)
+                await book.publish(next)
+                const history = await book.editorHistory(page)
+                expect(history.versions).toEqual(action === 'turn' ? [next, root] : [next])
+            } finally { book.close() }
+        }
+    } finally { relay.stop() }
 })
 
 test('a PDF gains its first annotation without changing the source or following a replacement', async () => {
@@ -3181,8 +3267,16 @@ test('encrypted page names follow the page, independently of ink and native orde
         expect(await first.syncEditor()).toEqual([])
         await peer.pull()
         const nav = await first.navigation(first.editorTip())
+        const sibling = await open(disk)
+        const otherTab = await sibling.navigation(sibling.editorTip())
         await nav.remember(other)
         const view = { x: 40, y: -15, z: 1.5 }
+        const secondView = { x: 60, y: 22, z: 2 }
+        await Promise.all([nav.camera(page).save(view), otherTab.camera(other).save(secondView)])
+        const both = await sibling.navigation(sibling.editorTip())
+        expect(both.camera(page).initial).toMatchObject(view)
+        expect(both.camera(other).initial).toMatchObject(secondView)
+        sibling.close()
         await nav.camera(page).save(view)
         const [key] = (await disk.keys('')).filter(k => k.endsWith('/cache/cameras'))
         expect(new TextDecoder().decode((await disk.get(key!))!)).not.toContain(page)
@@ -3206,7 +3300,7 @@ test('encrypted page names follow the page, independently of ink and native orde
             const reopened = await local.navigation(local.editorTip())
             expect(reopened).toMatchObject({ names: { [page]: label }, index: 1 })
             expect(reopened.camera(page).initial).toMatchObject(view)
-            expect(reopened.camera(other).initial).toBeUndefined()
+            expect(reopened.camera(other).initial).toMatchObject(secondView)
             const written = await peer.saveText(peer.editorTip(), page, 'Ink')
             await peer.renamePage(written, other, 'Second')
             expect(await peer.syncEditor()).toEqual([])

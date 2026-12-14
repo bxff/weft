@@ -36,7 +36,8 @@
             if (current()) download('library.weft-key', file)
         } catch (cause) {
             unchecked = true
-            error = (cause as { status?: number })?.status === 423 ? 'Some items are still on your tablet. Sync them to check every notebook.'
+            error = cause instanceof Error && 'pausedDocument' in cause ? cause.message
+                : (cause as { status?: number })?.status === 423 ? 'Some items are still on your tablet. Sync them to check every notebook.'
                 : 'Couldn’t check every notebook. You can save your existing key now and try again after syncing.'
         } finally { busy = false }
     }

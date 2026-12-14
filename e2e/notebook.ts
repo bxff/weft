@@ -10,6 +10,7 @@ export const test = base.extend({
     },
 })
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+    .or(page.getByRole('link', { name, exact: true }).and(page.locator('.wf-library-card-link')))
 export const canvas = (page: Page) => page.locator('.tl-canvas')
 
 export async function login(page: Page) {

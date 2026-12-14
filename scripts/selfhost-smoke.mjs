@@ -117,10 +117,12 @@ try {
     const headers = { 'x-device-token': profile.sync.token }
     const feed = origin + '/api/encrypted/' + profile.directory.library
     const name = 'Self-host smoke notebook'
+    // The pinned pre-upgrade build still opens a notebook with a button.
+    const notebook = tab => tab.getByRole('link', { name, exact: true }).or(tab.getByRole('button', { name, exact: true }))
     await button('New notebook').click()
     await page.getByPlaceholder('Notebook name').fill(name)
     await button('Create').click()
-    await button(name).click()
+    await notebook(page).click()
     const canvas = page.locator('.tl-canvas')
     await expect(canvas).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
@@ -187,7 +189,7 @@ try {
         await fresh.getByLabel('Recovery code', { exact: true }).fill(code)
         await fresh.getByRole('button', { name: 'Open library' }).click()
     }
-    await fresh.getByRole('button', { name, exact: true }).click()
+    await notebook(fresh).click()
     await expect(label(fresh)).toContainText(pending, { timeout: 15_000 })
     await fresh.close()
     assert.deepEqual([...new Set(blocked)], [], 'self-host browser made an unexpected external request')
