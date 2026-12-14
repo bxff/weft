@@ -385,22 +385,31 @@ test('a refused registration leaves room for a valid cold proof and its retry', 
 test('pending large imports cannot crowd out an import within quota', () => {
     const store = new CloudStore(), log = store.encrypted
     try {
-        const limit = 80 << 20
+        let limit = 280 << 20
         const admit = (growth: number) => store.usageTotal('u') + growth > limit ? new Response(null, { status: 507 }) : null
         const upload = (scope: string, mb: number) => {
             const rows = []
             let parent = 'new'
-            for (let i = 1; mb > 0; i++, mb -= 16) {
-                const row = revision(i, parent, Math.min(mb, 16) << 20)
+            for (let i = 1; mb > 0; i++, mb -= 24) {
+                const row = revision(i, parent, Math.min(mb, 24) << 20)
                 expect(log.stage('u', scope, row.id, row.bytes, admit)).toEqual({ id: row.id })
                 rows.push([scope, scope, parent, row.id, ''])
                 parent = row.id
             }
             return () => log.commit('u', rows, admit)
         }
-        for (const name of ['a', 'b']) expect(upload(name.repeat(32), 100)).toThrow()
+        // A full photo notebook fits the plan. A competing write consumes
+        // the available space between staging and publication.
+        const commit = upload('a'.repeat(32), 272)
+        limit = 80 << 20
+        expect(commit).toThrow()
+        const scope = 'b'.repeat(32)
+        upload(scope, 72)
+        const last = revision(4, 'new', 12 << 20)
+        expect(log.stage('u', scope, last.id, last.bytes, admit)).toHaveProperty('status', 507)
+        expect(store['db'].query('SELECT 1 FROM temp.uploads WHERE released=0').get()).toBeNull()
         expect(store.usageTotal('u')).toBe(0)
-        expect(upload('c'.repeat(32), 72)()).toHaveLength(5)
-        expect(store.usageTotal('u')).toBe((72 << 20) + 5 * 512)
+        expect(upload('c'.repeat(32), 32)()).toHaveLength(2)
+        expect(store.usageTotal('u')).toBe((32 << 20) + 2 * 512)
     } finally { store.close() }
-})
+}, 20_000)

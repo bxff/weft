@@ -125,12 +125,14 @@ impl Directory {
                 let reply = self.relay.window(head, Query::Survey(&items)).await?;
                 self.window.record(items.iter().map(|i| i.scope), reply);
             }
-            for (scope, ..) in batch {
-                if !self.relay.window_enabled()
-                    || !matches!(self.window.status.get(scope), Some(Some(_)))
-                {
+            for (scope, _, _, changed, _) in batch {
+                if !self.relay.window_enabled() || !self.window.held(scope) {
                     self.local.deferred.remove(scope);
                     self.dirty = true;
+                    waiting.insert(scope.clone());
+                } else if *changed {
+                    // A reservation covers only the original capture. Never
+                    // index an unpublished merge while Resume awaits a slot.
                     waiting.insert(scope.clone());
                 }
             }

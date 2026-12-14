@@ -478,8 +478,13 @@ export class EncryptedRevisions {
   }
 
   stage(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string, directory?: string | null) {
-    return this.db.transaction(() => this.guard(user, directory) ??
-      this.stagePart(user, library, id, bytes, admit, device)).immediate();
+    return this.db.transaction(() => {
+      const result = this.guard(user, directory) ?? this.stagePart(user, library, id, bytes, admit, device);
+      // A refusal before commit must also let an unrelated upload claim this space.
+      if (result instanceof Response)
+        this.db.run("UPDATE temp.uploads SET released=1 WHERE user=? AND scope=?", [user, library]);
+      return result;
+    }).immediate();
   }
 
   private stagePart(user: string, library: string, id: string, bytes: Uint8Array, admit: Admission, device?: string) {
@@ -493,7 +498,13 @@ export class EncryptedRevisions {
     if (this.db.run("UPDATE temp.uploads SET expires=?, released=0 WHERE user=? AND scope=? AND id=?",
       [until, user, library, id]).changes) return { id };
     const size = bytes.length + REVISION_OVERHEAD;
-    const rejected = admit(size, library);
+    // One first save may contain many photos, sources and offline edits.
+    // Check its running size against the same quota and reserve as publication.
+    // Staging never charges usage. Commit checks the full group again.
+    const active = this.db.query<{ n: number }, [string, string]>(
+      `SELECT total(length(bytes)+${REVISION_OVERHEAD}) n FROM temp.uploads WHERE user=? AND scope=? AND released=0`
+    ).get(user, library)!.n;
+    const rejected = admit(active + size, library);
     if (rejected) return rejected;
     // Keep failed proposals available for a direct retry until space is
     // needed. A tablet can always stage its immutable packets again.
@@ -502,7 +513,8 @@ export class EncryptedRevisions {
         SELECT total(length(bytes) + ${REVISION_OVERHEAD}) AS total,
                total(CASE WHEN user=? THEN length(bytes) + ${REVISION_OVERHEAD} END) AS own FROM temp.uploads
       `).get(user)!;
-      return usage.total + size <= 512 << 20 && usage.own + size <= 260 << 20;
+      // Allow two full default accounts, with a separate hard bound for unlimited plans.
+      return usage.total + size <= 2 * 1024 ** 3 && usage.own + size <= 1024 ** 3;
     };
     if (!room()) {
       this.db.run("DELETE FROM temp.uploads WHERE released=1");
