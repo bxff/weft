@@ -9,6 +9,7 @@ import { crdtId, crdtIdKey, linearizeRootText, ParagraphStyle, Pen, PenColor, Rm
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
+import { itemRefKey } from '../../packages/sync-engine/src/types'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
 import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
@@ -3271,6 +3272,54 @@ function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
             renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
     }
 }
+
+test('a failed canvas move keeps the selected ink when another tab takes its provisional clocks', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    try {
+        for (const peer of [false, true]) {
+            const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const page = crypto.randomUUID(), disk = new MemoryStorage()
+            const open = () => Notebook.open(profile, async () => key, disk)
+            const a = await open()
+            const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Ink', '', page))
+            await a.publish(root)
+            const paste = (x: number) => ({ type: 'paste-ink' as const, source: draw(RmDocument.empty(page), x).line! })
+            await a.saveOps(root, page, [paste(10), paste(20)])
+            await a.syncEditor()
+            const b = await open()
+            try {
+                const journal = await a.editorPage(page)
+                const items = journal.doc.blocks.flatMap(block => block.type === 'sceneLineItem' ? [{
+                    ref: { authorUuid: journal.authorUuid, clock: block.itemId.part2 },
+                    points: [], translation: { x: 1, y: 0 },
+                }] : [])
+                expect(items).toHaveLength(2)
+                let selected = items.map(item => item.ref)
+                const session = new OfflineSession(journal, (_, __, remapped) => {
+                    selected = selected.map(ref => remapped?.get(itemRefKey(ref)) ?? ref)
+                })
+                const save = disk.commitSave
+                disk.commitSave = async () => { throw Error('Full') }
+                await expect(session.apply([{ type: 'transform-ink', items }], () => {
+                    selected = items.map(item => session.nativeTarget(item)!)
+                })).rejects.toThrow('Full')
+                disk.commitSave = save
+                const provisional = selected
+                if (peer) await b.saveOps(b.editorTip(), page, [paste(30)])
+                await session.savePending()
+                expect(session.pendingCount).toBe(0)
+                expect(selected).toEqual(items.map(item => session.nativeTarget(item)!))
+                expect(selected[0]!.clock).toBe(provisional[0]!.clock + Number(peer))
+                await session.apply([{ type: 'remove-ink', items: selected }])
+                expect(await a.syncEditor()).toEqual([])
+                const { doc } = await a.page(a.head(profile.library)!, page)
+                const marks = [...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+                expect(marks).toEqual(peer ? [30] : [])
+            } finally { a.close(); b.close() }
+        }
+    } finally { cloud.stop(); cloud.store.close() }
+})
 
 test('offline tabs append independent canvas shapes to one durable editor', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })

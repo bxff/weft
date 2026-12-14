@@ -133,8 +133,10 @@ export interface ApplyOptions {
     pen?: Pen | undefined
 }
 
+export type InkTransform = Extract<LocalOp, { type: 'transform-ink' }>['items'][number]
+
 export interface ApplyResult {
-    nativeIds?: Map<NativeReplacement, ItemRef>
+    nativeIds?: Map<NativeReplacement | InkTransform, ItemRef>
 }
 
 type Inputs = { doc: RmDocument; overlay: OverlayDocument }
@@ -682,6 +684,8 @@ function applyLocalOps(
                             moved.extraValueData = block.extraValueData
                             doc.tombstone(id)
                             place(block, moved)
+                            result.nativeIds ??= new Map()
+                            result.nativeIds.set(it, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                             if (!registered) {
                                 registered = true
                                 resolver = new RefResolver(doc)

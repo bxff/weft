@@ -1,7 +1,7 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyResult, type NativeReplacement, type LocalOp } from './apply-ops'
+import { applyOps, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
 import { checkText } from './page-text'
-import type { ItemRef, OverlayDocument } from './types'
+import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
 
@@ -20,10 +20,11 @@ export class OfflineSession {
     private generation = 0
     private view?: PageView & ApplyResult
     private base: PageView & ApplyResult
+    private provisional: ApplyResult['nativeIds']
 
     constructor(
         private readonly journal: PageJournal,
-        private readonly onPatch: (before: OverlayDocument, received: OverlayDocument) => void,
+        private readonly onPatch: (before: OverlayDocument, received: OverlayDocument, remapped?: ReadonlyMap<string, ItemRef>) => void,
         private readonly committed?: (revision: string) => void,
     ) {
         this.base = journal
@@ -35,8 +36,12 @@ export class OfflineSession {
     get document() { return this.current().doc }
     get currentOverlay() { return this.current().overlay }
 
-    nativeTarget(op: NativeReplacement): ItemRef | undefined {
-        return this.current().nativeIds?.get(op)
+    nativeTarget(op: NativeReplacement | InkTransform): ItemRef | undefined {
+        const ids = this.current().nativeIds
+        // A failed save can expose newly allocated IDs to the canvas. Keep
+        // their operations even if a later gesture invalidates the view.
+        if (this.pending.length) this.provisional = ids
+        return ids?.get(op)
     }
 
     // Planning formatting after an insertion needs the just-minted character
@@ -103,8 +108,19 @@ export class OfflineSession {
             // Reconcile only after the canvas knows the new native IDs.
             onApplied?.()
         }
+        const provisional = this.provisional
+        this.provisional = undefined
         if (saved.revision !== parent) this.committed?.(saved.revision)
-        if (saved.rebased) this.onPatch(before, saved.rebased)
+        if (saved.rebased) {
+            // Another tab can take a provisional clock. Match the saved
+            // placement by operation, before rendering any peer records.
+            const remapped = new Map<string, ItemRef>()
+            if (provisional) for (const [op, old] of provisional) {
+                const actual = saved.nativeIds?.get(op)
+                if (actual && itemRefKey(actual) !== itemRefKey(old)) remapped.set(itemRefKey(old), actual)
+            }
+            this.onPatch(before, saved.rebased, remapped)
+        }
     }
 
     insertJournalImage(op: Extract<LocalOp, { type: 'insert-image' }>, bytes: Uint8Array) {

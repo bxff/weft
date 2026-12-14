@@ -38,6 +38,8 @@ import {
     itemRefKey,
     layerIdToRef,
     shapeOpacity,
+    type InkTransform,
+    type ItemRef,
     type LayerRef,
     type LocalOp,
     type OpVersion,
@@ -296,7 +298,8 @@ export class StudioController {
         if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
         const { notebook } = this.opts
-        this.session = new OfflineSession(notebook.journal, (before, received) => {
+        this.session = new OfflineSession(notebook.journal, (before, received, remapped) => {
+            if (remapped?.size) this.remapProvisionalInk(remapped)
             this.remote(() => this.canvasHistory.receive(editor, before, received))
             this.refreshPage()
         }, notebook.committed)
@@ -1188,6 +1191,29 @@ export class StudioController {
         this.inkImageSources.delete(key)
     }
 
+    // A multi-selection can shift by one clock. Remove all old bindings
+    // before installing any replacements, including those kept for Undo.
+    private remapProvisionalInk(remapped: ReadonlyMap<string, ItemRef>): void {
+        const move = <T>(bindings: Map<string, T>) => {
+            const shifted = new Map<string, T>()
+            for (const [key, target] of remapped) {
+                const value = bindings.get(key)
+                if (value === undefined) continue
+                bindings.delete(key)
+                shifted.set(itemRefKey(target), value)
+            }
+            for (const [key, value] of shifted) bindings.set(key, value)
+        }
+        move(this.inkShapes)
+        move(this.inkShapeOff)
+        move(this.inkLineSources)
+        move(this.inkImageSources)
+        for (const erased of this.erased.values()) {
+            const item = remapped.get(itemRefKey(erased.placement.item))
+            if (item) erased.placement = { ...erased.placement, item }
+        }
+    }
+
     private retainNativeGeometry(previous: TLShape, next: TLShape): TLShape {
         const { x, y, rotation, parentId } = previous
         const { rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry } = previous.meta
@@ -1824,7 +1850,7 @@ export class StudioController {
             }
         }
         if (moving) this.schedule() // pointer release may emit no store change
-        const inkTransformKeys = this.projectInkTransforms(ops, inkMoves, replacements)
+        const transforms = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
         if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
         const projected: string[] = []
@@ -1869,7 +1895,7 @@ export class StudioController {
             if (orderChanged) this.collectSplitBrowserTies(ops)
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
-                if (inkTransformKeys.length) this.rebindTransformedInk(inkTransformKeys)
+                if (transforms.length) this.rebindTransformedInk(transforms)
                 if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
@@ -2623,10 +2649,10 @@ export class StudioController {
      *  transform-ink op replaces each touched item's points with its current
      *  on-canvas geometry (ink units, anchor offset removed; widths from the
      *  ORIGINAL per-point meta so repeated bakes never compound). Returns the
-     *  old item keys for post-apply rebinding. */
+     *  operations for post-apply rebinding. */
     private projectInkTransforms(
         ops: LocalOp[], moves: ReadonlyMap<TLShapeId, TLDrawShape | null>, placements: Map<TLShapeId, NativeReplacement>,
-    ): string[] {
+    ): InkTransform[] {
         if (!moves.size) return []
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -2639,8 +2665,7 @@ export class StudioController {
         const referenced = new Set<string>()
         for (const sh of this.session.currentOverlay.shapes)
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
-        const items: Extract<LocalOp, { type: 'transform-ink' }>['items'] = []
-        const keys: string[] = []
+        const items: InkTransform[] = []
         for (const shapeId of this.projectionOrder(moves)) {
             const before = moves.get(shapeId)
             const shape = this.editor.getShape(shapeId)
@@ -2676,7 +2701,6 @@ export class StudioController {
                         })),
                         translation,
                     })
-                    keys.push(key)
                 }
                 continue
             }
@@ -2717,7 +2741,6 @@ export class StudioController {
             })
             if (key && ref) {
                 items.push({ ref, points })
-                keys.push(key)
             } else if (restore?.source.kind === 'line') {
                 placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
             } else if (shape.meta.weftCopyOf) {
@@ -2732,28 +2755,27 @@ export class StudioController {
             }
         }
         if (items.length) ops.push({ type: 'transform-ink', items })
-        return keys
+        return items
     }
 
-    /** After a transform-ink apply, the items were re-keyed (tombstone +
-     *  re-add with moveId): rebind the live editor shapes to the new keys so
-     *  the next reconcile keeps them instead of delete/recreate. */
-    private rebindTransformedInk(oldKeys: string[]): void {
-        const wanted = new Set(oldKeys)
+    /** Bind the exact allocation, even when a fork remapped the move's source. */
+    private rebindTransformedInk(items: InkTransform[]): void {
+        const wanted = new Map<string, string>()
+        for (const item of items) {
+            const target = this.session.nativeTarget(item)
+            if (target) wanted.set(itemRefKey(target), itemRefKey(item.ref))
+        }
         const doc = this.session.document
         const resolver = new RefResolver(doc)
         for (const block of doc.blocks) {
-            if (block.type !== 'sceneLineItem' || block.deletedLength > 0 || !block.line?.moveId)
-                continue
-            const oldRef = resolver.toRef(block.line.moveId)
-            if (!oldRef) continue
-            const oldKey = itemRefKey(oldRef)
-            if (!wanted.has(oldKey)) continue
+            if (block.type !== 'sceneLineItem' || block.deletedLength > 0 || !block.line?.moveId) continue
+            const ref = resolver.toRef(block.itemId)
+            if (!ref) continue
+            const newKey = itemRefKey(ref)
+            const oldKey = wanted.get(newKey)
+            if (!oldKey) continue
             const shapeId = this.inkShapes.get(oldKey)
             if (shapeId === undefined) continue
-            const newRef = resolver.toRef(block.itemId)
-            if (!newRef) continue
-            const newKey = itemRefKey(newRef)
             const off = this.inkShapeOff.get(oldKey)
             this.dropInkBinding(oldKey)
             this.inkShapes.set(newKey, shapeId)

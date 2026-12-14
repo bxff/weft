@@ -1,6 +1,6 @@
-export { itemRefKey, type OpVersion, type OverlayDocument, type OverlayShape } from './types'
+export { itemRefKey, type ItemRef, type OpVersion, type OverlayDocument, type OverlayShape } from './types'
 export { RefResolver } from './refs'
-export { hasLayer, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type NativeReplacement, type NativePlacement } from './apply-ops'
+export { hasLayer, layerIdToRef, type LayerRef, type LocalOp, type ImageMoveOp, type InkTransform, type NativeReplacement, type NativePlacement } from './apply-ops'
 export { shapeOpacity } from './ops'
 export { pageText, PageTextError, TextHistory } from './page-text'
 export { OfflineSession, type PageJournal } from './offline-session'
