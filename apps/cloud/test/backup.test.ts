@@ -344,3 +344,63 @@ test('rotation preserves the last confirmed archive when a newer publication fai
         rmSync(dir, { recursive: true, force: true })
     }
 })
+
+test('a refused registration leaves room for a valid cold proof and its retry', () => {
+    const store = new CloudStore(), copy = new CloudStore()
+    const log = store.encrypted
+    try {
+        const device = 'tablet', user = 'u'
+        const dir = revision(1, 'new', 8000)
+        const cold = { ...revision(2, 'new', 20000), library: 'c'.repeat(32), branch: 'c'.repeat(32) }
+        const book = { ...revision(3, 'new', 16000), library: 'b'.repeat(32), branch: 'b'.repeat(32) }
+        const next = revision(4, dir.id, 8000)
+        for (const db of [store, copy]) for (const row of [dir, cold])
+            db.encrypted.append(user, row, () => null)
+        const window = new SyncWindow(store['db'], log, { log: copy.encrypted, path: '', verify() {}, close() {} },
+            { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: user }, true)
+        const before = store.usageTotal(user), limit = before + 20000
+        const admit = (growth: number, scope: string) => {
+            if (store.usageTotal(user) + growth <= limit) return null
+            window.refused(user, scope, growth + store.usageTotal(user) - before)
+            return new Response(null, { status: 507 })
+        }
+        const guard = dir.library + '/' + dir.id
+        const send = (body: object) => window.handle(user, device, dir.library, { head: dir.id, ...body }, limit, admit)
+        const items = [[cold.library, cold.id, 'a'.repeat(32), Date.now() - 20 * 86400000, 'seen']]
+        expect(send({ items }).checks).toEqual([])
+        const rows = [book, next].map(r => [r.library, r.branch, r.parent, r.id, ''])
+        for (const r of [book, next])
+            expect(log.stage(user, r.library, r.id, r.bytes, admit, device, guard)).toEqual({ id: r.id })
+        const publish = () => log.commit(user, rows, admit, false, device, undefined, guard)
+        expect(publish).toThrow()
+        expect(store.usageTotal(user)).toBe(before)
+        const nonce = send({ items }).checks![0]![1]
+        const proof = new Bun.CryptoHasher('sha256').update(nonce).update(Buffer.from(cold.id, 'hex')).update(cold.bytes)
+        expect(send({ confirm: [nonce, proof.digest('hex')] }).status).toEqual([[cold.library, 'tablet']])
+        expect(publish()).toEqual([book.id, next.id])
+        expect(store.usageTotal(user)).toBe(before - (20000 + 512) + (24000 + 1024))
+    } finally { store.close(); copy.close() }
+})
+
+test('pending large imports cannot crowd out an import within quota', () => {
+    const store = new CloudStore(), log = store.encrypted
+    try {
+        const limit = 80 << 20
+        const admit = (growth: number) => store.usageTotal('u') + growth > limit ? new Response(null, { status: 507 }) : null
+        const upload = (scope: string, mb: number) => {
+            const rows = []
+            let parent = 'new'
+            for (let i = 1; mb > 0; i++, mb -= 16) {
+                const row = revision(i, parent, Math.min(mb, 16) << 20)
+                expect(log.stage('u', scope, row.id, row.bytes, admit)).toEqual({ id: row.id })
+                rows.push([scope, scope, parent, row.id, ''])
+                parent = row.id
+            }
+            return () => log.commit('u', rows, admit)
+        }
+        for (const name of ['a', 'b']) expect(upload(name.repeat(32), 100)).toThrow()
+        expect(store.usageTotal('u')).toBe(0)
+        expect(upload('c'.repeat(32), 72)()).toHaveLength(5)
+        expect(store.usageTotal('u')).toBe((72 << 20) + 5 * 512)
+    } finally { store.close() }
+})

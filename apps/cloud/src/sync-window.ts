@@ -117,10 +117,12 @@ export class SyncWindow {
     this.proofs.delete(nonce);
     const { scope, used, replica, state, seq, expires } = grant;
     const book = this.book(user, scope);
+    // Staging a directory packet does not move its head. A refused
+    // registration may need this very proof to make room for its retry.
     if (expires <= Date.now() || book?.used !== used || book.state !== state || this.log.sequence(user, scope) !== seq ||
         (state === "returning" ? book.device !== device : !this.free.has(user) || !this.eligible(scope, book, limit, this.waiting(user, limit))) ||
         this.log.sequence(user, root) !== grant.rootSeq ||
-        this.staged(user, root) || this.staged(user, scope)) throw retry();
+        this.staged(user, scope)) throw retry();
     const hash = new Bun.CryptoHasher("sha256").update(nonce);
     for (const row of this.db.query<{ id: Uint8Array; bytes: Uint8Array }, [string, Uint8Array]>(
       "SELECT id, bytes FROM encrypted_revisions WHERE user_id=? AND library=? ORDER BY id"

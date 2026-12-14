@@ -107,7 +107,7 @@ export class EncryptedRevisions {
       }
       db.exec(`
         CREATE TEMP TABLE IF NOT EXISTS uploads (
-          user TEXT, scope TEXT, id TEXT, expires INTEGER, bytes BLOB, PRIMARY KEY(user,scope,id)
+          user TEXT, scope TEXT, id TEXT, expires INTEGER, bytes BLOB, released INTEGER DEFAULT 0, PRIMARY KEY(user,scope,id)
         );
         CREATE INDEX IF NOT EXISTS encrypted_rotations ON encrypted_revisions(user_id,library,seq DESC,rotation)
           WHERE rotation IS NOT NULL;
@@ -486,23 +486,29 @@ export class EncryptedRevisions {
     if (this.blocked(user, library, device)) return this.unavailable();
     this.expireUploads();
     const until = Date.now() + 15 * 60_000;
-    this.db.run("UPDATE temp.uploads SET expires=? WHERE user=? AND scope=?", [until, user, library]);
-    // A lost commit reply can send the same part through staging again.
-    // The commit still checks the original branch and parent.
-    if (this.position(user, this.key(library), id) ||
-        this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND id=?").get(user, library, id))
-      return { id };
-    const rejected = admit(bytes.length + REVISION_OVERHEAD, library);
+    // A retried packet joins the active upload again. Unrelated refused
+    // proposals (including resealed directories) keep their original expiry.
+    if (this.position(user, this.key(library), id)) return { id };
+    this.db.run("UPDATE temp.uploads SET expires=? WHERE user=? AND scope=? AND released=0", [until, user, library]);
+    if (this.db.run("UPDATE temp.uploads SET expires=?, released=0 WHERE user=? AND scope=? AND id=?",
+      [until, user, library, id]).changes) return { id };
+    const size = bytes.length + REVISION_OVERHEAD;
+    const rejected = admit(size, library);
     if (rejected) return rejected;
-    // Bound both the bytes and the number of temporary records. SQLite
-    // owns the staging files and drops them when the relay closes.
-    const usage = this.db.query<{ total: number; own: number }, [string]>(`
-      SELECT total(length(bytes) + 512) AS total,
-             total(CASE WHEN user=? THEN length(bytes) + 512 END) AS own FROM temp.uploads
-    `).get(user)!;
-    if (usage.total + bytes.length > 512 << 20 || usage.own + bytes.length > 260 << 20)
-      return Response.json({ error: "Temporary upload space is full", reason: "capacity" }, { status: 503 });
-    this.db.run("INSERT INTO temp.uploads VALUES (?,?,?,?,?)", [user, library, id, until, bytes]);
+    // Keep failed proposals available for a direct retry until space is
+    // needed. A tablet can always stage its immutable packets again.
+    const room = () => {
+      const usage = this.db.query<{ total: number; own: number }, [string]>(`
+        SELECT total(length(bytes) + ${REVISION_OVERHEAD}) AS total,
+               total(CASE WHEN user=? THEN length(bytes) + ${REVISION_OVERHEAD} END) AS own FROM temp.uploads
+      `).get(user)!;
+      return usage.total + size <= 512 << 20 && usage.own + size <= 260 << 20;
+    };
+    if (!room()) {
+      this.db.run("DELETE FROM temp.uploads WHERE released=1");
+      if (!room()) return Response.json({ error: "Temporary upload space is full", reason: "capacity" }, { status: 503 });
+    }
+    this.db.run("INSERT INTO temp.uploads(user,scope,id,expires,bytes) VALUES (?,?,?,?,?)", [user, library, id, until, bytes]);
     return { id };
   }
 
@@ -595,12 +601,28 @@ export class EncryptedRevisions {
       }
       records.push({ library, branch, parent, id, bytes });
     }
-    return withFullDurability(this.db, () => this.db.transaction(() => {
+    this.publish(user, records, admit, device, directory, rotate ? frontiers : undefined, access);
+    return records.map(row => row.id);
+  }
+
+  append(user: string, record: Stored, admit: Admission, device?: string, directory?: string | null) {
+    try {
+      this.publish(user, [record], admit, device, directory);
+      return { id: record.id, head: this.head(user, record.library, record.branch) };
+    } catch (error) {
+      if (error instanceof Response) return error;
+      throw error;
+    }
+  }
+
+  private publish(user: string, records: Stored[], admit: Admission, device?: string, directory?: string | null,
+                  frontiers?: Map<string, string[]>, access?: unknown) {
+    const write = this.db.transaction(() => {
       const changed = this.guard(user, directory);
       if (changed) throw changed;
       if (records.some(row => this.blocked(user, row.library, device))) throw this.unavailable();
       const conflict = () => Response.json({ error: "Branch changed" }, { status: 409 });
-      if (rotate) {
+      if (frontiers) {
         let known = 0;
         for (const { library, id, bytes } of records) {
           const scope = this.key(library);
@@ -615,49 +637,72 @@ export class EncryptedRevisions {
         }
         if (known && known !== records.length) throw conflict();
       }
-      if (access !== undefined) this.changeAccess(user, access, records, rotate);
-      else if (rotate) {
+      // Price each new packet once against committed usage, without
+      // loading every staged PDF chunk into memory or charging retries.
+      const pending = new Map<string, Stored>();
+      const now = Date.now();
+      let growth = 0;
+      for (const record of records) {
+        const { library, branch, parent, id, bytes } = record;
+        const key = library + id;
+        const prior = pending.get(key) ?? this.read(user, library, id);
+        if (prior) {
+          if (prior.branch !== branch || prior.parent !== parent) throw conflict();
+          continue;
+        }
+        const size = bytes.length || this.db.query<{ n: number }, [string, string, string, number]>(
+          "SELECT length(bytes) n FROM temp.uploads WHERE user=? AND scope=? AND id=? AND expires>?"
+        ).get(user, library, id, now)?.n;
+        if (!size) throw conflict();
+        pending.set(key, record);
+        growth += size + REVISION_OVERHEAD;
+      }
+      if (access !== undefined) this.changeAccess(user, access, records, !!frontiers);
+      else if (frontiers) {
         const enrolled = this.access(user);
         if (enrolled.root && records.some(row => row.library === enrolled.root)) throw conflict();
       }
-      return records.map(record => {
+      for (let record of pending.values()) {
         if (!record.bytes.length) {
-          const args = [user, record.library, record.id] as const;
-          const pending = this.db.query<{ bytes: Uint8Array }, [string, string, string, number]>(
-            "SELECT bytes FROM temp.uploads WHERE user=? AND scope=? AND id=? AND expires>?",
-          ).get(...args, Date.now());
-          // A retry after a lost response may already have a permanent receipt.
-          if (!pending) {
-            const saved = this.read(...args);
-            if (!saved || saved.branch !== record.branch || saved.parent !== record.parent) throw conflict();
-            return saved.id;
-          }
-          verify({ bytes: pending.bytes, id: record.id });
-          this.db.run("DELETE FROM temp.uploads WHERE user=? AND scope=? AND id=?", [...args]);
-          record = { ...record, bytes: pending.bytes };
+          const part = this.db.query<{ bytes: Uint8Array }, [string, string, string]>(
+            "DELETE FROM temp.uploads WHERE user=? AND scope=? AND id=? RETURNING bytes"
+          ).get(user, record.library, record.id)!;
+          verify({ bytes: part.bytes, id: record.id });
+          record = { ...record, bytes: part.bytes };
         }
-        const saved = this.insert(user, record, admit, rotate, device);
-        // Roll back the entire group, including any usage charges.
-        if (!saved) throw conflict();
-        if (saved instanceof Response) throw saved;
-        return saved.id;
-      });
-    }).immediate(), "at-least-FULL");
+        // Check the first new parent before reporting quota. Subsequent
+        // parents can depend on rows installed earlier in this transaction.
+        const seq = this.nextSequence(user, record, !!frontiers, device);
+        if (!seq) throw conflict();
+        const { library, branch, parent, id, bytes } = record;
+        if (growth) {
+          const refused = admit(growth, library);
+          if (refused) throw refused;
+          growth = 0;
+        }
+        const scope = this.key(library);
+        this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes, rotation)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [user, scope, seq, this.key(branch), this.key(parent), this.key(id), bytes, frontiers ? bytes.subarray(0, 17) : null]);
+        if (frontiers) this.db.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", [user, scope]);
+      }
+    });
+    try { withFullDurability(this.db, () => write.immediate(), "at-least-FULL"); }
+    catch (error) {
+      // A rollback restores all staged bytes. Keep them for a direct
+      // retry, but let subsequent uploads reclaim them under pressure.
+      if (error instanceof Response) {
+        for (const { library, id, bytes } of records) if (!bytes.length)
+          this.db.run("UPDATE temp.uploads SET released=1 WHERE user=? AND scope=? AND id=?", [user, library, id]);
+      }
+      throw error;
+    }
   }
 
-  append(user: string, record: Stored, admit: Admission, device?: string, directory?: string | null) {
-    return withFullDurability(this.db, () =>
-      this.db.transaction(() => this.guard(user, directory) ?? (this.blocked(user, record.library, device) ? this.unavailable()
-        : this.insert(user, record, admit, false, device))).immediate(), "at-least-FULL");
-  }
-
-  private insert(user: string, record: Stored, admit: Admission, rotate = false, device?: string) {
+  private nextSequence(user: string, record: Stored, rotate: boolean, device?: string) {
     const { library, branch, parent, id, bytes } = record;
-    const scope = this.key(library), writer = this.key(branch);
+    const scope = this.key(library);
     const head = this.head(user, library, branch);
-    const prior = this.read(user, library, id);
-    if (prior) return prior.parent === parent && prior.branch === branch ? { id, head } : null;
-
     const seq = this.sequence(user, library) + 1;
     // A tablet-only registration pins the complete first save. Large saves
     // start with several parts, all of which precede the directory's anchor.
@@ -667,7 +712,7 @@ export class EncryptedRevisions {
     if (rotate) {
       if (!head) return null;
     } else if (generation(bytes) !== this.generation(user, scope)) {
-      return Response.json({ error: "Notebook key changed" }, { status: seq > 1 ? 409 : 400 });
+      throw Response.json({ error: "Notebook key changed" }, { status: seq > 1 ? 409 : 400 });
     }
     // A draft starts at an existing revision. Only the first branch creates a root.
     if (head || seq === 1) {
@@ -677,17 +722,11 @@ export class EncryptedRevisions {
       if (seq > MAX_BRANCHES && this.db.query(`
         SELECT DISTINCT branch FROM encrypted_revisions WHERE user_id=? AND library=? LIMIT 1 OFFSET ?
       `).get(user, scope, MAX_BRANCHES - 1)) {
-        return Response.json({ error: "Too many notebook branches" }, { status: 422 });
+        throw Response.json({ error: "Too many notebook branches" }, { status: 422 });
       }
     }
 
-    const refusal = admit(bytes.length + REVISION_OVERHEAD, library);
-    if (refusal) return refusal;
-    this.db.run(`INSERT INTO encrypted_revisions (user_id, library, seq, branch, parent, id, bytes, rotation)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [user, scope, seq, writer, this.key(parent), this.key(id), bytes, rotate ? bytes.subarray(0, 17) : null]);
-    if (rotate) this.db.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", [user, scope]);
-    return { id, head: id };
+    return seq;
   }
 }
 

@@ -332,8 +332,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
     return null;
   };
-  const storageGuard = (uid: string, scope: string, incoming: number, pending = incoming, accessBytes = 0): Response | null => {
-    const full = atCapacity(uid, pending + accessBytes, incoming);
+  const storageGuard = (uid: string, scope: string, incoming: number, accessBytes = 0): Response | null => {
+    const full = atCapacity(uid, incoming + accessBytes, incoming);
     if (full) {
       syncWindow.full(uid);
       return full;
@@ -343,13 +343,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     const usage = store.usageTotal(uid);
     // Leave space inside the quota for small saves and their receipts.
     // Use the entire transaction size, even if the last row is tiny.
-    const reserve = pending > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
+    const reserve = incoming > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
     if (usage + incoming + reserve <= limit) return null;
-    syncWindow.refused(uid, scope, pending + reserve);
+    syncWindow.refused(uid, scope, incoming + reserve);
     counters.quota507++;
-    // A rejected group rolls back its earlier rows, including their usage.
     return json({ error: "storage quota exceeded", reason: "quota", class: "created",
-      usage: usage - (pending - incoming), limit, reserved: reserve }, 507);
+      usage, limit, reserved: reserve }, 507);
   };
   const respondToAdmission = <T>(write: () => T): T | Response => {
     try { return write(); }
@@ -658,12 +657,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if ((rotate || enrollment !== undefined) && (await authenticate(req, store, credentials))?.userId !== user)
             return json({ error: "unauthorized" }, 401);
           if (store.isAccountFenced(user)) return accountClosed();
-          // SQLite usage triggers see each insert. Free disk space may
-          // still include all pages buffered by this transaction.
-          let pending = 0;
           const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
           const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
-            (n, scope) => storageGuard(user, scope, n, pending += n, accessBytes), rotate, device, enrollment, directory));
+            (n, scope) => storageGuard(user, scope, n, accessBytes), rotate, device, enrollment, directory));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {
