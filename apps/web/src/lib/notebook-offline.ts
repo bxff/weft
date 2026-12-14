@@ -3,7 +3,7 @@ import { base } from '$app/paths'
 let registration: Promise<ServiceWorkerRegistration> | undefined
 
 /** The first editor opens before the worker can see its asset requests. */
-export function registerNotebookWorker(): () => void {
+export function registerNotebookWorker(update: (waiting: boolean) => void): () => void {
     if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return () => {}
 
     const workers = navigator.serviceWorker
@@ -39,13 +39,28 @@ export function registerNotebookWorker(): () => void {
     observer?.observe({ type: 'resource', buffered: true })
     function onController() {
         if (!workers.controller) return
+        update(false)
         collect([...performance.getEntriesByType('resource'), ...(observer?.takeRecords() ?? [])])
     }
     workers.addEventListener('controllerchange', onController)
+    const lifetime = new AbortController()
     registration ??= workers.register(`${base}/service-worker.js`)
-    void registration.catch(() => { registration = undefined })
+    void registration.then(reg => {
+        if (disposed) return
+        // An older worker can still control every open tab. Let each
+        // editor finish its own saves before the staged cache takes over.
+        const options = { signal: lifetime.signal }
+        const check = () => update(!!reg.waiting && !!reg.active)
+        function watch() {
+            reg.installing?.addEventListener('statechange', check, options)
+            check()
+        }
+        reg.addEventListener('updatefound', watch, options)
+        watch()
+    }, () => { registration = undefined })
     return () => {
         disposed = true
+        lifetime.abort()
         observer?.disconnect()
         workers.removeEventListener('controllerchange', onController)
     }

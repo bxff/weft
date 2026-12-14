@@ -17,7 +17,7 @@ import { startCloud } from '../../apps/cloud/src/server'
 import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, TabletRequired, init, newNotebookKey, readRecoveryFile, libraryBackup, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
-const main = '01'.repeat(16), draft = '02'.repeat(16)
+const draft = '02'.repeat(16)
 function edit(before: string, after: string) {
     const changes = new Changes()
     changes.put('page/text', before ? encode(before) : undefined, encode(after))
@@ -71,6 +71,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const relay = startCloud({ port: 0, testLocal: true })
     const endpoint = 'http://127.0.0.1:' + relay.port
     const credential = newNotebookKey(endpoint)
+    const main = credential.library
     const { key } = relay.store.mintApiKey('user', 'script')
     const token = async () => key
     const disk = new MemoryStorage()
@@ -100,6 +101,8 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     try {
         const seed = edit('', 'private notes')
         seed.put('pdf', undefined, encode('opaque source'))
+        await expect(a.stage(draft, 'new', seed)).rejects.toThrow('live branch')
+        expect(await a.pending()).toEqual([])
         const root = await a.stage(main, 'new', seed)
         await expect(a.publish(root)).rejects.toMatchObject({ status: 502 })
         expect(a.head(main)).toBeUndefined()
@@ -1251,7 +1254,9 @@ test('two observed pages keep missing ink and apply explicit erases once', async
     const file = crypto.randomUUID() + '/ink'
     try {
         for (const [local, incoming] of [[a, b], [b, a], [a, appended.serialize()]] as const) {
-            const book = await Notebook.open(newNotebookKey('http://127.0.0.1:' + cloud.port), async () => key, new MemoryStorage())
+            const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const main = credential.library
+            const book = await Notebook.open(credential, async () => key, new MemoryStorage())
             const save = async (branch: string, parent: string, data: Uint8Array, kind = Action.Edit) => {
                 const changes = new Changes()
                 changes.put(file, parent === 'new' ? undefined : base, data)
@@ -1289,7 +1294,9 @@ test('a browser edit between an erase and a stale mirror save cannot revive eras
     })
     try {
         for (const order of ['012', '021', '102', '120', '201', '210']) {
-            const book = await Notebook.open(newNotebookKey('http://127.0.0.1:' + cloud.port), async () => key, new MemoryStorage())
+            const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const main = credential.library
+            const book = await Notebook.open(credential, async () => key, new MemoryStorage())
             try {
                 const seed = new Changes()
                 seed.put(file, undefined, base)
@@ -1347,6 +1354,7 @@ test('a cloned tablet keeps its own stroke identity until adoption, including ac
         for (const schedule of ['undo', 'move', 'offline', 'ambiguous', 'clone', 'dropped', 'erased']) {
             const reverse = schedule === 'undo', offline = schedule === 'offline' || schedule === 'ambiguous'
             const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const main = profile.library
             const open = () => Notebook.open(profile, async () => key, new MemoryStorage())
             let book = await open()
             const file = crypto.randomUUID() + '/ink', author = crypto.randomUUID()
@@ -1451,6 +1459,7 @@ test('a cloned tablet keeps its own stroke identity until adoption, including ac
 test('a tablet undo removes its own stroke after a concurrent browser save', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const credential = newNotebookKey('http://127.0.0.1:' + cloud.port)
+    const main = credential.library
     const { key } = cloud.store.mintApiKey('user', 'script')
     const book = await Notebook.open(credential, async () => key, new MemoryStorage())
     const page = crypto.randomUUID(), file = page + '/ink'

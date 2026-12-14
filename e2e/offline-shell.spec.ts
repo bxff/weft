@@ -3,6 +3,18 @@ import { expect } from '@playwright/test'
 import { onePagePdf } from './pdf-fixture'
 import { addText, button, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
+test('a waiting notebook update asks users to finish their edits and close Weft', async ({ page }) => {
+    await page.goto('/login')
+    await page.evaluate(async () => {
+        await navigator.serviceWorker.register('/service-worker.js?previous')
+        await navigator.serviceWorker.ready
+    })
+    await createLibrary(page)
+    await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.ready).waiting)).toBe(true)
+    await expect(page.getByText(/close all Weft tabs/)).toBeVisible()
+    expect(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toContain('?previous')
+})
+
 test('a saved edit survives an offline reload and reaches another browser from the library', async ({ browser, context, page }) => {
     await page.addInitScript(() => {
         navigator.storage.persist = async () => { sessionStorage.setItem('requested-storage', 'yes'); return false }
@@ -139,7 +151,9 @@ test('a cold offline tab can edit on a remembered browser after sign-in expires'
     await offline.clock.install({ time: new Date(Date.now() + 366 * 86400000) })
     const calls: string[] = []
     offline.on('request', request => { if (request.url().includes('/api/')) calls.push(request.url()) })
-    await offline.goto('/library')
+    // The installed app starts at the site root, even offline.
+    await offline.goto('/')
+    await offline.waitForURL('**/library')
     await expect(button(offline, 'Use a recovery code')).toHaveCount(0)
     await openNotebook(offline, 'Train')
     await addText(offline, 'From the train')

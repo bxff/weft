@@ -58,7 +58,7 @@
         busy = true
         error = ''
         try {
-            account = await LibraryAccess.load(access)
+            account = await LibraryAccess.load(access, !settings)
             if (manual) return
             const file = await account.saved()
             if (file) show(await recover(file))
@@ -66,7 +66,8 @@
             // A restored relay rejects old sessions. Signing out here would erase the local key.
             if ((cause as { status?: number })?.status === 401 && access.current() && !clerkEnabled())
                 return selfHostSignIn(settings)
-            error = 'Couldn’t open your library. Check your connection and try again.'
+            error = settings && !account ? 'Couldn’t check your sign-in settings. Check your connection and try again.'
+                : 'Couldn’t open your library. Check your connection and try again.'
         } finally { busy = false }
     }
 
@@ -254,7 +255,7 @@
             {#if account.existing && !account.enrolled}
                 <p class="mt-2">Sign-in needs to be set up again. Your previous password and recovery code won’t work here.</p>
             {/if}
-            <label class="mt-3 block">Choose your <code>.weft-key</code> file or the <code>tablet.json</code> you saved during setup.
+            <label class="mt-3 block">Choose your <code>.weft-key</code> file or a matching tablet profile (<code>tablet.json</code> or <code>updated-tablet.json</code>).
                 <input class="mt-2 block" type="file" accept=".weft-key,.json" onchange={event => {
                     const file = event.currentTarget.files?.[0]
                     event.currentTarget.value = ''

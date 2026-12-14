@@ -17,7 +17,6 @@
     let change = $state.raw<Awaited<ReturnType<Library['prepareRotation']>>>()
     let busy = $state(false)
     let downloaded = $state(false)
-    let unchecked = $state(false)
     let uncertain = $state(false)
     let rotated = $state(false)
     let error = $state('')
@@ -28,24 +27,28 @@
     async function save() {
         if (busy) return
         busy = true
-        unchecked = false
         error = ''
         waiting = []
         try {
             const file = await library.verifiedKeyFile()
             if (current()) download('library.weft-key', file)
         } catch (cause) {
-            unchecked = true
-            error = cause instanceof Error && 'pausedDocument' in cause ? cause.message
-                : (cause as { status?: number })?.status === 423 ? 'Some items are still on your tablet. Sync them to check every notebook.'
-                : 'Couldn’t check every notebook. You can save your existing key now and try again after syncing.'
+            if (cause instanceof Error && 'pausedDocument' in cause) error = cause.message
+            else if ((cause as { status?: number })?.status === 423)
+                error = 'Some items are still on your tablet. Sync them to check every notebook.'
+            else {
+                const same = navigator.onLine ? await account.sameProfile().catch(() => undefined) : undefined
+                if (!current()) return
+                error = same === false ? 'Your library key changed. Reload Settings and save the current key before exporting.'
+                    : same ? 'Couldn’t verify every notebook. Sync your changes and try again before exporting.'
+                    : 'Couldn’t verify your recovery key. Reconnect and try again before exporting.'
+            }
         } finally { busy = false }
     }
 
     async function prepare() {
         if (busy) return
         busy = true
-        unchecked = false
         error = ''
         waiting = []
         try {
@@ -64,7 +67,6 @@
 
     async function choose(file: File) {
         busy = true
-        unchecked = false
         error = ''
         waiting = []
         try {
@@ -90,7 +92,7 @@
         } catch (cause) {
             uncertain = change?.submitted ?? false
             const status = (cause as { status?: number }).status
-            if (!change) error = 'Couldn’t update this profile. Check your connection and choose this tablet’s original file.'
+            if (!change) error = 'Couldn’t update this profile. Check your connection and choose the last profile installed on this tablet.'
             else if (!uncertain) {
                 error = status === 507 ? 'There isn’t enough storage to change keys.'
                     : 'Couldn’t switch keys. Sync your changes and start again.'
@@ -111,7 +113,7 @@
         <p>Changing the library key disconnects other browsers and removes your password, passkey and recovery code. Save this new code and the key file before you switch.</p>
         <code class="wf-icode my-3 block select-all break-all">{code}</code>
     {:else if profile}
-        <p>Keep this file private. <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile" target="_blank" rel="noopener">Install it over USB</a> on the same tablet.</p>
+        <p>Keep <code>updated-tablet.json</code> private. <a class="wf-link" href="/docs/self-hosting#install-an-updated-profile" target="_blank" rel="noopener">Install it over USB</a> on the same tablet.</p>
     {:else}
         {#if rotated}
             <p role="status">Key changed. Use the new recovery code on your other devices.</p>
@@ -119,7 +121,7 @@
             <p>Store your recovery key somewhere private. Anyone with this file can read your notebook exports.</p>
             <p class="mt-3">Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
         {/if}
-        <p class="mt-3">If tablet access expired, choose <strong>Reconnect tablet</strong> and select its original <code>tablet.json</code>. Install the new profile on that same tablet.</p>
+        <p class="mt-3">If tablet access expired, choose <strong>Reconnect tablet</strong>. {#if library.hasChangedKey}After a key change, choose <strong>Update tablet profile</strong>. {/if}Select the last profile installed on that tablet (<code>tablet.json</code> or <code>updated-tablet.json</code>).</p>
     {/if}
     <div class="mt-5 flex flex-wrap items-center gap-5">
         {#if busy}
@@ -138,9 +140,6 @@
         {:else}
             <button class="wf-link" onclick={save}>Save recovery key</button>
             <button class="wf-link" onclick={recover}>Recover from a file</button>
-            {#if unchecked}
-                <button class="wf-link" onclick={() => download('existing-library.weft-key', library.keyFile)}>Save existing key</button>
-            {/if}
             {#if !rotated && navigator.locks}
                 <button class="wf-link" onclick={prepare}>Change library key</button>
             {/if}

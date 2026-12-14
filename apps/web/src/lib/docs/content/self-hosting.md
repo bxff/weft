@@ -73,7 +73,7 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 ## Reconnect a tablet
 
-If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
+If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new `updated-tablet.json`](#install-an-updated-profile) on the same device. Weft keeps its history and sends any offline edits.
 
 If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
 
@@ -101,7 +101,11 @@ All notebooks must be online together for a key change. In **Settings → Storag
 
 Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
-Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
+Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and choose **Save updated profile**.
+
+## Install an updated profile
+
+After reconnecting a tablet or changing the library key, use the newly downloaded `updated-tablet.json` on that same tablet. If your browser added a number to the filename, use the actual path below. Connect over USB and [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) if you use paired sync.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall

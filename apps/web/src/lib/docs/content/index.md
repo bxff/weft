@@ -46,7 +46,7 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 ### What if I forget my password or lose a device?
 
-If you can still open your notes, choose **Change password** in [Settings](/settings). If you saved a `.weft-key` file or your tablet profile (`tablet.json`), choose **Recover from a file** there. Weft can’t reset your password or decrypt your notes for you.
+If you can still open your notes, choose **Change password** in [Settings](/settings). If you saved a `.weft-key` file or a matching tablet profile (`tablet.json` or `updated-tablet.json`), choose **Recover from a file** there. Weft can’t reset your password or decrypt your notes for you.
 
 After a server restore, Weft resets sign-in so old passwords and codes stay revoked. Keep a key file from **Settings → Advanced recovery → Save recovery key** or your tablet profile in a safe place. If you still have a browser that remembers your library, choose **Use this browser’s key** in Settings.
 

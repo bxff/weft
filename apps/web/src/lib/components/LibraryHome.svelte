@@ -13,7 +13,8 @@
     let ready = $state(false)
     let reconnect = $state(false)
 
-    onMount(registerNotebookWorker)
+    let updateWaiting = $state(false)
+    onMount(() => registerNotebookWorker(waiting => updateWaiting = waiting))
     onMount(() => {
         if (settings) return
         const url = new URL(location.href)
@@ -55,6 +56,9 @@
             <button class="wf-link" onclick={() => select(incoming)}>Retry save</button>
         {/if}
         <main hidden={!!leaving} inert={!!leaving}>
+            {#if updateWaiting}
+                <p role="status" class="mb-3 text-gray-7">An offline update is ready. Finish saving your edits, then close all Weft tabs and reopen Weft before going offline.</p>
+            {/if}
             {#if access}
                 {#key access.signal}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
             {:else if ready && reconnect}

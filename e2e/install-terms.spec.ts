@@ -32,12 +32,14 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await button('Add tablet').click()
         await expect(button('Save tablet profile')).toBeVisible()
         await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/install')
-        async function downloadProfile() {
+        async function downloadProfile(name: string) {
             const download = page.waitForEvent('download')
             await button('Save tablet profile').click()
-            return JSON.parse(await readFile(await (await download).path(), 'utf8'))
+            const file = await download
+            expect(file.suggestedFilename()).toBe(name)
+            return JSON.parse(await readFile(await file.path(), 'utf8'))
         }
-        const original = await downloadProfile()
+        const original = await downloadProfile('tablet.json')
         await button('Done').click()
         let issued = 0
         page.on('request', request => { if (request.url().endsWith('/api/pair/encrypted')) issued++ })
@@ -51,7 +53,8 @@ test('self-hosted setup uses the signed-in library and rejects an incomplete pro
         await expect(page.getByRole('alert')).toContainText('Couldn’t reconnect')
         expect(issued).toBe(0)
         await reconnect(original)
-        const updated = await downloadProfile()
+        const updated = await downloadProfile('updated-tablet.json')
+        await expect(page.getByRole('link', { name: 'Install over USB' })).toHaveAttribute('href', '/docs/self-hosting#install-an-updated-profile')
         expect(updated.directory).toEqual(original.directory)
         expect(updated.sync.replica).toBe(original.sync.replica)
         expect(updated.sync.token).not.toBe(original.sync.token)

@@ -816,6 +816,23 @@ export class Library {
         return result
     }
 
+    // Changes to an individual book need not advance the directory head.
+    watchBrowserChanges(refresh: (field: BrowserField) => void) {
+        const { store } = this.#current
+        if (!(store instanceof BrowserStorage)) return
+        const tabs = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('weft-cards-' + this.id) : undefined
+        if (tabs) tabs.onmessage = event => refresh(event.data)
+        store.changed = field => {
+            // Never broadcast names, dates, sizes, or document identifiers.
+            tabs?.postMessage(field)
+            refresh(field)
+        }
+        return () => {
+            store.changed = undefined
+            tabs?.close()
+        }
+    }
+
     // The browsing cache is local. Sorting must never count as opening a file.
     async browserDates(mode: 'lastOpened' | 'lastModified') {
         const { key, entries, store } = this.#current
@@ -1566,7 +1583,8 @@ export class Notebook {
 
     async viewed() {
         if (!this.preview && this.store instanceof IdbStorage && !this.closed)
-            await this.store.set(this.prefix + 'view', encode(performance.timeOrigin + performance.now())).catch(() => {})
+            await this.store.set(this.prefix + 'view', encode(performance.timeOrigin + performance.now()))
+                .then(() => notifyBrowser(this.store, 'lastOpened')).catch(() => {})
     }
 
     // Work under an exclusive, non-blocking cache lock. Open the confirmed
@@ -2226,9 +2244,11 @@ export class Notebook {
             this.tips.has(writer) ? encode(this.tips.get(writer)) : null
         const next = [{ writer, tip: id }, ...before.filter(t => t.writer !== writer && !this.index.is_confirmed(t.tip))]
         const writes: [string, Uint8Array | null][] = [[this.prefix + id, sealed]]
-        if (editor && action !== Action.Adopt && this.store instanceof IdbStorage)
+        const modified = editor && action !== Action.Adopt && this.store instanceof IdbStorage
+        if (modified)
             writes.push([this.prefix + 'cache/modified', encode(Date.now())])
         await this.persist(pointer, previous, encodeTips(next), writes)
+        if (modified) notifyBrowser(this.store, 'lastModified')
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
         if (editor) this.useEditor(next)
@@ -2331,6 +2351,7 @@ export class Notebook {
     }
 
     async stage(branch: string, parent: string, changes: Changes, action = Action.Edit, source = '') {
+        if (parent === 'new' && branch !== this.library) throw Error('Start the notebook on its live branch')
         if (!Number.isInteger(action) || action < 0 || action >= Action.Retire ||
             (action === Action.Fork && source !== '') || this.index.draft_name(branch))
             throw Error('Use the draft methods for named branches')
@@ -2553,6 +2574,7 @@ export class Notebook {
     }
 
     private async receive(inline: boolean, signal?: AbortSignal, imported?: Map<string, Uint8Array>) {
+        const previous = this.count
         feedLoop: while (true) {
             let expected = this.count
             const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
@@ -2610,7 +2632,10 @@ export class Notebook {
                 })
                 if (this.count !== expected) continue feedLoop
             }
-            if (rows.length < 128) return
+            if (rows.length < 128) {
+                if (previous !== this.count) notifyBrowser(this.store, 'size')
+                return
+            }
         }
     }
 
@@ -3219,10 +3244,21 @@ export function restoreTablet(token: string, sessions: Awaited<ReturnType<typeof
     return { encrypted, sync: { relay, replica, token } }
 }
 
+type BrowserField = 'lastOpened' | 'lastModified' | 'size'
+class BrowserStorage extends IdbStorage {
+    changed: ((field: BrowserField) => void) | undefined
+}
+
+function notifyBrowser(store: KeyValueStorage, field: BrowserField) {
+    if (store instanceof BrowserStorage) {
+        try { store.changed?.(field) } catch { /* An optional refresh cannot invalidate a committed edit. */ }
+    }
+}
+
 export async function openBrowser(file: string | undefined, relay: string, token: Token, signal: AbortSignal, account: string, mode: Access = 'online', enroll?: Enroll) {
     await init()
     signal.throwIfAborted()
-    const store = new IdbStorage('weft-encrypted/' + account, covers)
+    const store = new BrowserStorage('weft-encrypted/' + account, covers)
     if (file === undefined) return Library.create(relay, token, store, signal, enroll)
     return readKey(file, relay).document
         ? Notebook.recover(file, relay, token, store, signal, mode)

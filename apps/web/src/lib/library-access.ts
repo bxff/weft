@@ -114,14 +114,19 @@ function unpack(envelope: string): [string, Slots] {
 export class LibraryAccess {
     private constructor(private session: Access, private device: Device, private record: Account) {}
 
-    static async load(session: Access) {
+    static async load(session: Access, allowOffline = false) {
         let device = await browserDevice(session.scope.key, session.current)
         const cached = (): Account => device.cache ? JSON.parse(device.cache) : { existing: true }
         let record: Account
-        if (session.localOnly || !navigator.onLine) record = cached()
+        // Only the library reader can use a device-only envelope. It has
+        // no account tag or recovery slots for Settings to display or edit.
+        if (session.localOnly || !navigator.onLine) {
+            if (!allowOffline) throw Error('Account settings unavailable offline')
+            record = cached()
+        }
         else try { record = await account(session) }
         catch (cause) {
-            if (!device.cache || !session.current() ||
+            if (!allowOffline || !device.cache || !session.current() ||
                 !(cause instanceof TypeError || (cause as Error).name === 'TimeoutError' || temporarilyUnavailable(cause))) throw cause
             record = cached()
         }
@@ -180,6 +185,14 @@ export class LibraryAccess {
     async saved() {
         if (!this.recognized) return
         return (await this.read()).file
+    }
+
+    async sameProfile() {
+        // Adding a browser or changing a password only changes the slots.
+        // Rotation replaces the encrypted profile itself.
+        const fresh = await account(this.session)
+        return fresh.root === this.record.root && !!fresh.envelope && !!this.record.envelope &&
+            unpack(fresh.envelope)[0] === unpack(this.record.envelope)[0]
     }
 
     async recoveryFile() {

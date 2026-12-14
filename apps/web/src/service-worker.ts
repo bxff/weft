@@ -227,15 +227,22 @@ worker.addEventListener('fetch', (event) => {
         const hash = legacyPlace(url)
         if (hash) return event.respondWith(Response.redirect(new URL(cleanShell + hash, url)))
     }
-    if (request.mode === 'navigate' && (url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
+    const start = url.pathname === base + '/'
+    if (request.mode === 'navigate' && (start || url.pathname === cleanShell || url.pathname === cleanShell + '/')) {
         event.respondWith((async () => {
+            // Keep the online home page. When the installed app starts
+            // offline, boot the cached shell at its real SvelteKit route.
+            const fallback = async () => {
+                const html = await cached(shell)
+                return start && html ? Response.redirect(new URL(cleanShell, url)) : html
+            }
             try {
                 const response = await fetch(request)
                 // A relay or proxy may still answer during a release outage.
                 if (response.status !== 404 && response.status < 500) return response
-                return (await cached(shell)) ?? response
+                return (await fallback()) ?? response
             } catch {
-                return (await cached(shell)) ?? Response.error()
+                return (await fallback()) ?? Response.error()
             }
         })())
     } else if (url.pathname === environment && url.search === offlineEnvironmentQuery) {

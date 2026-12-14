@@ -35,7 +35,7 @@
     let library = $state.raw<Library>()
     let managing = $state(false)
     let recovering = $state(false)
-    let profile = $state('')
+    let profile = $state<{ name: string; data: string }>()
     let terms = $state<HTMLDialogElement>()
     let accepted = false
     let requested: File | undefined
@@ -120,10 +120,17 @@
         try { localStorage.setItem('weft-library-sort', mode) } catch { /* Keep it for this tab. */ }
     }
     const byName = (a: Item, b: Item) => a.metadata.visibleName.localeCompare(b.metadata.visibleName)
+    // Visits, local edits and upload receipts do not change the directory.
+    // Share only an invalidation, then read values from our own library.
+    let captions = $state(0)
+    $effect(() => library?.watchBrowserChanges(field => {
+        if (!document.hidden && !canvas && field === sortMode) captions++
+    }))
     let dates = $state.raw<Map<string, number>>()
     $effect(() => {
+        void captions
         dates = undefined
-        if (!library || canvas || (sortMode !== 'lastOpened' && sortMode !== 'lastModified')) return
+        if (!library || settings || canvas || (sortMode !== 'lastOpened' && sortMode !== 'lastModified')) return
         let active = true
         void library.browserDates(sortMode).then(times => { if (active) dates = times }).catch(() => {})
         return () => { active = false }
@@ -134,8 +141,11 @@
     const sizeList = $derived(sortMode === 'size' && [...entries.values()]
         .filter(item => item.kind !== 'folder' && !item.availability).map(item => item.document).join())
     $effect(() => {
-        sizes = undefined
-        if (!sizeList || !library || canvas || !connected || access.localOnly) return
+        if (!sizeList || !library || canvas || !connected || access.localOnly) {
+            sizes = undefined
+            return
+        }
+        void captions
         const request = new AbortController()
         void library.syncedSizes(request.signal).then(values => {
             if (!request.signal.aborted) sizes = values
@@ -212,7 +222,7 @@
             editing = undefined
             imports = []
             managing = false
-            profile = ''
+            profile = undefined
         }
     })
 
@@ -681,7 +691,7 @@
             } else await session!.book.pull()
             const paired = file ? await library!.reconnectTablet(await file.text(), pair)
                 : library ? await library.pairTablet(pair) : session!.tabletProfile(await pair())
-            if (current()) profile = JSON.stringify(paired)
+            if (current()) profile = { name: file ? 'updated-tablet.json' : 'tablet.json', data: JSON.stringify(paired) }
         }, file ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
             : 'Couldn’t create the tablet profile.')
     }
@@ -926,6 +936,7 @@
 <svelte:window onhashchange={() => pendingLink = true} ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={() => {
     if (document.hidden) return
+    captions++
     if (editor?.idleNotebook()) viewed()
     schedule(0)
 }} />
@@ -1207,8 +1218,8 @@
                         <button class="wf-link" disabled={busy} onclick={() => download('notebook.weft-key', session!.keyFile)}>Save recovery key</button>
                     {/if}
                     {#if profile}
-                        <button class="wf-link" onclick={() => download('tablet.json', profile)}>Save tablet profile</button>
-                        <button class="wf-nav" onclick={() => profile = ''}>Done</button>
+                        <button class="wf-link" onclick={() => download(profile!.name, profile!.data)}>Save tablet profile</button>
+                        <button class="wf-nav" onclick={() => profile = undefined}>Done</button>
                     {/if}
                 </div>
             {/if}
@@ -1248,9 +1259,9 @@
             {/if}
         {:else if profile}
             <p class="mb-4 text-gray-7">
-                Keep <code>tablet.json</code> private. It gives the tablet access to
+                Keep <code>{profile.name}</code> private. It gives the tablet access to
                 {#if library}your library. Keep a copy for recovery.{:else}this notebook. Save <code>notebook.weft-key</code> for recovery.{/if}
-                <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
+                <a class="wf-link" href={profile.name === 'tablet.json' ? '/install' : '/docs/self-hosting#install-an-updated-profile'} target="_blank" rel="noopener">Install over USB</a>
             </p>
         {:else if settings && library && account && !access.localOnly}
             <LibrarySettings {account} {access} {identity} {busy}
