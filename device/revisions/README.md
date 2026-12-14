@@ -199,6 +199,8 @@ While online, call `await library.verifiedKeyFile()` to save a new recovery file
 
 The synchronous `library.keyFile` getter skips this check. It preserves a version 3 file you opened, or returns a version 2 directory key. Version 3 files can be up to 4 MiB. Older clients require an upgrade to read them. New tablet profiles carry the checkpoints from the version 3 key you opened or most recently verified. Older profiles retain their original checks when you reconnect them.
 
+When you open a saved recovery file, Weft checks its notebook revisions as you read them. To check all of them up front, call `await library.verifyPins()`. With `{ deferUnavailable: true }` it returns the number of notebooks still on the tablet. Their original revision IDs stay in the file and must match when they return. Saving a new verified file still requires every notebook.
+
 If you register the same notebook in two libraries and change keys in one, open the notebook there and pass its new `keyFile` to `otherLibrary.add([keyFile])`. This updates the key and keeps the notebook in its folder. If the key changes again during the update, repeat with the latest file.
 
 On [Free sync](https://weft.page/docs/library#free-sync), an item’s `availability` can be `tablet`, `requested` or `returning`. The local HTTP adapter returns the same values. A read of one of these items fails with `423`. Use `await library.requestSync(item.document)` or `POST /api/documents/{id}/sync` to request a return. After a refresh, an absent `availability` means you can try to open it.

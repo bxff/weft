@@ -880,6 +880,7 @@ test('the tablet defers old books and rotates verified history, then returns bot
         await stop()
         const original = await library.open(prior)
         original.book.close()
+        const pinned = await library.verifiedKeyFile()
         cloud.store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])
         provisionLedger(ledger, deployment)
         env.WEFT_SYNC_WINDOW_RESTORE = restoreWithLedger({ archive: cloud.store.backup(join(root, 'snapshots')),
@@ -894,7 +895,16 @@ test('the tablet defers old books and rotates verified history, then returns bot
         await stop()
         // A second client can change the directory between pull and availability.
         const disk = new MemoryStorage(), read = disk.getPair.bind(disk)
-        const peer = await Library.recover(library.keyFile, 'http://127.0.0.1:' + port, async () => key, disk)
+        const url = 'http://127.0.0.1:' + port
+        const peer = await Library.recover(pinned, url, async () => key, disk)
+        await expect(peer.verifyPins()).rejects.toBeInstanceOf(TabletRequired)
+        expect(await peer.verifyPins({ deferUnavailable: true })).toBe(1)
+        expect(peer.keyFile).toBe(pinned)
+        await expect(peer.verifiedKeyFile()).rejects.toBeInstanceOf(TabletRequired)
+        const missing = JSON.parse(pinned)
+        missing.pins[0][1] = ['0'.repeat(64)]
+        const stale = await Library.recover(JSON.stringify(missing), url, async () => key, new MemoryStorage())
+        expect(await stale.verifyPins({ deferUnavailable: true })).toBe(1)
         disk.getPair = async (path, guard) => {
             if (path.startsWith('availability/')) {
                 disk.getPair = read
@@ -905,7 +915,6 @@ test('the tablet defers old books and rotates verified history, then returns bot
         expect(await peer.refresh()).toBe(true)
         expect(peer.list().find(x => x.document === current)?.metadata.visibleName).toBe('Updated')
         expect(peer.list().find(x => x.document === old)?.availability).toBe('tablet')
-        peer.close()
         const anchor = entry(old)!.listingRevision
         expect(cloud.store.encrypted.read('user', original.library, original.tip)).toBeNull()
         expect(cloud.store.encrypted.markers('user')).toHaveLength(1)
@@ -922,9 +931,18 @@ test('the tablet defers old books and rotates verified history, then returns bot
         const pair = async () => cloud.store.mintDeviceToken('user', 'tablet')
         const fresh = join(root, 'replacement')
         mkdirSync(fresh)
-        writeFileSync(config, JSON.stringify(await library.pairTablet(pair)))
+        const replacement = await peer.pairTablet(pair)
+        expect(replacement.directory.pins).toEqual(JSON.parse(pinned).pins)
+        writeFileSync(config, JSON.stringify(replacement))
         child = boot(fresh)
         await until(() => !entry(prior)?.availability)
+        await peer.refresh()
+        await stale.refresh()
+        expect(await peer.verifyPins()).toBe(0)
+        await expect(stale.verifyPins({ deferUnavailable: true })).rejects.toThrow('Incomplete notebook history')
+        await expect(stale.open(prior)).rejects.toThrow('Incomplete notebook history')
+        peer.close()
+        stale.close()
         expect(entry(old)?.availability).toBe('requested')
         expect(await Bun.file(join(fresh, prior, page + '.rm')).bytes()).toEqual(ink)
         await stop()

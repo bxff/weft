@@ -657,15 +657,22 @@ export class Library {
         return root.read(tip, 'templates')
     }
 
-    // During file recovery, verify the exact saved branches before replacing
-    // sign-in methods. A later addition can still be on the tablet.
-    async verifyPins() {
+    // Recovery can keep the original proof while a notebook is away. Every
+    // open checks that same proof, including the first open after its return.
+    async verifyPins({ deferUnavailable = false } = {}) {
         const { proof, entries } = this.#current
-        if (!proof) return
+        if (!proof) return 0
         const saved = new Set(JSON.parse(proof.file).pins.map(([id]: [string]) => id))
+        let deferred = 0
         for (const { document, book } of entries) {
-            if (book && saved.has(book.library)) (await this.#open(document)).book.close()
+            if (!book || !saved.has(book.library)) continue
+            try { (await this.#open(document)).book.close() }
+            catch (error) {
+                if (!deferUnavailable || !(error instanceof TabletRequired) || !this.#unavailable[book.library]) throw error
+                deferred++
+            }
         }
+        return deferred
     }
 
     // No directory rewrite. Each child is read independently and closed before

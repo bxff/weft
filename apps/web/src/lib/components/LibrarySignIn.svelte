@@ -20,7 +20,7 @@
     const supported = $derived(supportsPasskeys())
     const client = () => import('../../../../../device/revisions/client')
     let account = $state.raw<LibraryAccess>()
-    let imported = $state.raw<{ library: Library; file: string }>()
+    let imported = $state.raw<{ library: Library; file: string; deferred: number }>()
     let busy = $state(true)
     let accepted = $state(false)
     let error = $state('')
@@ -134,9 +134,11 @@
             const opened = await recover(text, true)
             if ('book' in opened || access.localOnly) show(opened)
             else if (access.current()) {
-                try { await opened.verifyPins() }
-                catch (cause) { opened.close(); throw cause }
-                imported = { library: opened, file: text }
+                try {
+                    const deferred = await opened.verifyPins({ deferUnavailable: true })
+                    if (!access.current()) return opened.close()
+                    imported = { library: opened, file: text, deferred }
+                } catch (cause) { opened.close(); throw cause }
                 code = ''
                 saved = false
                 enter = undefined
@@ -160,6 +162,9 @@
         <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>
     {:else if imported || !account.existing}
         {@const label = imported ? 'Open library' : 'Create library'}
+        {#if imported?.deferred}
+            <p class="mb-4">Some notebooks are still on your tablet. Weft will check their history when they sync again.</p>
+        {/if}
         {#if imported && account.enrolled}
             <p class="mb-4">Setting up sign-in again replaces your password, passkey and recovery code. Other browsers will need to sign in again.</p>
         {/if}
