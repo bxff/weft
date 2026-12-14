@@ -187,11 +187,10 @@ fn reanchored<'a>(
     pen_tail((prior, &authors(prior)?), (&installed, target, old))?;
     let moves = scene.translations(&installed)?;
     require(
-        !moves.is_empty()
-            && installed
-                .items
-                .iter()
-                .all(|(k, item)| scene.items.get(k) == Some(item) || moves.contains_key(k))
+        !moves.verified.is_empty()
+            && installed.items.iter().all(|(k, item)| {
+                scene.items.get(k) == Some(item) || moves.verified.contains_key(k)
+            })
             && installed
                 .layers
                 .iter()
@@ -214,7 +213,9 @@ fn reanchored<'a>(
         }
         match item.value {
             Value::Line(_, _, None) if id.0 != 0 => pen = true,
-            Value::Line(_, _, Some(from)) if moves.get(&from)?.0 == *id => (),
+            Value::Line(_, _, Some(from)) => {
+                require(moves.verified.get(&moves.predecessor(*id, from))?.0 == *id)?
+            }
             Value::Group(layer) if !installed.layers.contains_key(&layer) => (),
             _ => return None,
         }
@@ -312,16 +313,17 @@ impl<'a> Page<'a> {
             let Value::Line(_, _, Some(from)) = line.value else {
                 continue;
             };
-            let Some(old) = base.items.get(&from) else {
-                continue;
-            };
             let Some((source, other)) = [(local, live), (live, local)]
                 .into_iter()
                 .find(|(_, p)| !p.items.contains_key(&id))
             else {
                 continue;
             };
-            let Some(mark) = other.items.get(&from) else {
+            let moves = moved
+                .get_or_insert_with(|| self.translations(base))
+                .as_ref()?;
+            let from = moves.predecessor(id, from);
+            let (Some(old), Some(mark)) = (base.items.get(&from), other.items.get(&from)) else {
                 continue;
             };
             if mark.value != Value::Empty {
@@ -329,11 +331,10 @@ impl<'a> Page<'a> {
             }
             match old.value {
                 Value::Line(..) if !base.items.contains_key(&id) => {
-                    let moves = moved.get_or_insert_with(|| self.translations(base));
                     require(
                         source.items.get(&from) == Some(&old.erase(old.header))
                             && *mark == old.erase(mark.header)
-                            && moves.as_ref()?.get(&from)?.0 == id,
+                            && moves.verified.get(&from)?.0 == id,
                     )?;
                 }
                 // A later checkpoint can already contain either retirement.

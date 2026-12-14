@@ -179,10 +179,10 @@ impl Shape<'_> {
                 return false;
             };
             refs.push(to);
-            live(id, to) && *shift.get_or_insert(delta) == delta
+            live(id, to) && delta.include(&mut shift)
         })?;
         // Match RM_SCALE in packages/rm-ink/src/pen.ts.
-        for (axis, delta) in ["x", "y"].into_iter().zip(shift?) {
+        for (axis, delta) in ["x", "y"].into_iter().zip(shift?.delta) {
             let at = self.data[axis].as_f64()? + delta * (144. / 226.);
             self.data[axis] = serde_json::Number::from_f64(at)?.into();
         }

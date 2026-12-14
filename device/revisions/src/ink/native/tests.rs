@@ -67,7 +67,13 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
     let mut w = page(2);
     stroke(&mut w, (1, 14), END, 0, false);
     stroke(&mut w, (1, 15), (1, 14), 0, false);
-    let original = w.data;
+    // A single shift rounds differently at 30.0 and 30.1.
+    let mut original = w.data;
+    let x = original
+        .windows(4)
+        .rposition(|w| w == 30f32.to_le_bytes())
+        .unwrap();
+    original[x..x + 4].copy_from_slice(&30.1f32.to_le_bytes());
     let overlay = br#"{"shapes":[{"shapeId":"a","kind":"text","props":{"text":"abc"},"state":"live",
         "x":1,"y":2,"rotation":0,"coordinateSpace":"page","renderRevision":"old","version":{"ts":1,"actor":"a"},
         "rendered":[{"partKey":"a","contentHash":"old","items":[
@@ -96,10 +102,10 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             if i == 1 && case == "style" {
                 pen[7] = 1;
             }
-            let x = if i == 1 && case == "deformed" {
-                257f32
-            } else {
-                256f32
+            let x = match (i, case) {
+                (1, "deformed") => 256.11f32,
+                (1, _) => 30.1f32 + 226.,
+                _ => 256.,
             };
             pen[30..34].copy_from_slice(&x.to_le_bytes());
             let id = (2, 16 + i as u64);
@@ -129,15 +135,18 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             assert_eq!(s["renderRevision"], "");
             assert_eq!(reconcile_overlay(&bytes, &bytes, &result).unwrap(), result);
             // Xochitl retains the first moveId even if Weft synced in between.
-            let mut pen = data.to_vec();
-            pen[30..34].copy_from_slice(&482f32.to_le_bytes());
-            for clock in [16, 17] {
+            let mut moved = [data.to_vec(), data.to_vec()];
+            let mut erased = next.clone();
+            for (clock, pen) in [16, 17].into_iter().zip(&mut moved) {
+                let x = if clock == 16 { 482f32 } else { 482.1f32 };
+                pen[30..34].copy_from_slice(&x.to_le_bytes());
                 let mut item = next.items[&(2, clock)];
+                erased.items.insert((2, clock), item.erase(item.header));
                 next.items.insert((2, clock), item.erase(item.header));
                 let id = (2, clock + 2);
                 item.links.id = id;
                 item.links.left = (2, id.1 - 1);
-                item.value = Value::Line((&pen, None), id, Some((1, clock - 2)));
+                item.value = Value::Line((pen, None), id, Some((1, clock - 2)));
                 next.items.insert(id, item);
                 next.order.push(Record::Item(id));
             }
@@ -146,6 +155,13 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
                 reconcile_overlay(&bytes, &twice, &result),
                 reconcile_overlay(&original, &twice, overlay)
             );
+            let erased = erased.write(&table, &table, 0).unwrap();
+            for observed in [false, true] {
+                for (a, b) in [(&twice, &erased), (&erased, &twice)] {
+                    let merged = merge(&bytes, a, b, observed, &[]).unwrap();
+                    assert!(live_lines(&merged).unwrap().is_empty());
+                }
+            }
             let mut linked: serde_json::Value = serde_json::from_slice(overlay).unwrap();
             let mut arrow = linked["shapes"][0].clone();
             arrow["shapeId"] = "b".into();
@@ -634,22 +650,43 @@ fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
     let erased = erased.write(&table, &table, 0).unwrap();
     let deleted = merge(&registered, &erased, &live.data, true, &[]).unwrap();
     assert_eq!(read(&deleted).items[&(2, 15)].links.deleted, 1);
-    let moved = |slot: u8, x: f32| {
+    let place = |data: Vec<u8>, slot: u8, clock: u8, x: f32| {
         let mut out = Writer {
-            data: erased.clone(),
+            data,
             ..Writer::default()
         };
         let start = out.data.len();
         original.write(&mut out);
         // Change the item ID, its left origin, timestamp and first vertex.
         let op = &mut out.data[start..];
-        op[12..14].copy_from_slice(&[slot, 16]);
-        op[15..17].copy_from_slice(&[2, 15]);
-        op[61..63].copy_from_slice(&[slot, 16]);
+        op[12..14].copy_from_slice(&[slot, clock]);
+        op[15..17].copy_from_slice(&[2, clock - 1]);
+        op[61..63].copy_from_slice(&[slot, clock]);
         op[69..73].copy_from_slice(&x.to_le_bytes());
         out.data
     };
+    let moved = |slot, x| place(erased.clone(), slot, 16, x);
     let first = moved(2, 20.);
+    let mut peer = page(0);
+    stroke(&mut peer, (1, 14), END, 0, false);
+    let mut earlier = read(&first);
+    let mid = earlier.items[&(2, 16)];
+    earlier.items.insert((2, 16), mid.erase(mid.header));
+    let last = place(earlier.write(&table, &table, 0).unwrap(), 2, 17, 40.);
+    for (prior, photo, ink, clock) in [
+        (&blank, &first, &peer.data, 16),
+        (&registered, &last, &live.data, 17),
+    ] {
+        for (a, b) in [(photo, ink), (ink, photo)] {
+            let merged = merge(prior, a, b, false, &assets).unwrap();
+            assert_eq!(live_lines(&merged).unwrap().len(), 1);
+            assert!(matches!(
+                read(&merged).items[&(2, clock)].value,
+                Value::Image(_)
+            ));
+            assert!(crate::ink::images_bound(&merged, &assets));
+        }
+    }
     // Xochitl also writes the original placement ID after the geometry.
     let mut native = first.clone();
     native[erased.len()] += 3;

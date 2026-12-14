@@ -267,7 +267,17 @@ impl<'a> Page<'a> {
             {
                 continue;
             }
-            let old = base.items.get(id)?;
+            let Some(old) = base.items.get(id) else {
+                // Insert then drag, or drag twice offline. A placement born
+                // and retired on the same writer cannot erase a peer's image.
+                require(
+                    id.0 != 0
+                        && item.header == [0, 2, 2, 15]
+                        && item.links.deleted == 1
+                        && live_page.items.get(id).is_none_or(|prior| prior == item),
+                )?;
+                continue;
+            };
             let Value::Image(p) = old.value else {
                 return None;
             };

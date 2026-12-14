@@ -466,7 +466,21 @@ pub(crate) fn retire_projection(ink: &mut Vec<u8>, mut obsolete: HashSet<Portabl
     Some(())
 }
 
-pub(crate) type Moves<T = Portable> = HashMap<T, (T, [f64; 2])>;
+pub(crate) type Moves<T = Portable> = HashMap<T, (T, Shift)>;
+
+#[derive(Default)]
+struct Translations {
+    // Resolve the immediate predecessor even for a move we cannot prove.
+    // A competing erase then has to pass the same checks as an overlay.
+    repeated: HashMap<Key, Key>,
+    verified: Moves<Key>,
+}
+
+impl Translations {
+    fn predecessor(&self, id: Key, origin: Key) -> Key {
+        self.repeated.get(&id).copied().unwrap_or(origin)
+    }
+}
 
 // A move must be a new line naming a single, explicitly erased predecessor.
 // Align author slots and require identical origins on the tombstone. A
@@ -477,7 +491,7 @@ pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
     let new = Page::read(after, &Slots::new(&names, &names)?)?;
     let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
     let mut moves = Moves::new();
-    for (from, (id, delta)) in new.translations(&old)? {
+    for (from, (id, delta)) in new.translations(&old)?.verified {
         let parent = old.items[&from].parent;
         // An anchored pen uses the editor's text layout, not page coordinates.
         if parent == new.items[&id].parent
@@ -494,8 +508,8 @@ pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
 }
 
 impl Page<'_> {
-    fn translations(&self, old: &Self) -> Option<Moves<Key>> {
-        let mut moves = Moves::new();
+    fn translations(&self, old: &Self) -> Option<Translations> {
+        let mut moves = Translations::default();
         if !self
             .items
             .values()
@@ -526,12 +540,15 @@ impl Page<'_> {
                     let Some(&Some(prior)) = lineage.get(&(from, line.parent)) else {
                         continue;
                     };
+                    if prior != id {
+                        moves.repeated.insert(id, prior);
+                    }
                     prior
                 }
                 _ => continue,
             };
             if !seen.insert(from) {
-                moves.remove(&from);
+                moves.verified.remove(&from);
                 continue;
             }
             let prior = &old.items[&from];
@@ -552,23 +569,70 @@ impl Page<'_> {
                 continue;
             }
             if let Some(delta) = translation(a, b) {
-                moves.insert(from, (id, delta));
+                moves.verified.insert(from, (id, delta));
             }
         }
         Some(moves)
     }
 }
 
-// Both inputs have passed pen_payload for v2. The first 30 bytes
-// include the style and point count. Only x and y may differ.
-fn translation(a: &[u8], b: &[u8]) -> Option<[f64; 2]> {
+// Coordinates are stored as f32. A single translation can round differently
+// at each point. Intersect the shifts that could encode every observed point,
+// first within one pen and then across all pens that belong to the shape.
+#[derive(Clone, Copy)]
+pub(crate) struct Shift {
+    bounds: [(f64, f64); 2],
+    pub(crate) delta: [f64; 2],
+}
+
+impl Shift {
+    fn point(a: &[u8], b: &[u8]) -> Option<Self> {
+        let mut shift = Self {
+            bounds: [(0., 0.); 2],
+            delta: [0.; 2],
+        };
+        for (axis, i) in [0, 4].into_iter().enumerate() {
+            let coord = |p: &[u8]| f32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+            let (x, y) = (f64::from(coord(a)), coord(b));
+            let d = f64::from(y) - x;
+            require((x + d) as f32 == y)?;
+            let bound = |neighbor| (f64::from(y) + f64::from(neighbor)) * 0.5 - x;
+            let (mut lo, mut hi) = (bound(y.next_down()), bound(y.next_up()));
+            if (x + lo) as f32 != y {
+                lo = lo.next_up()
+            }
+            if (x + hi) as f32 != y {
+                hi = hi.next_down()
+            }
+            shift.bounds[axis] = (lo, hi);
+            shift.delta[axis] = d;
+        }
+        Some(shift)
+    }
+
+    pub(crate) fn include(self, common: &mut Option<Self>) -> bool {
+        let common = common.get_or_insert(self);
+        for (i, (min, max)) in self.bounds.into_iter().enumerate() {
+            let (lo, hi) = &mut common.bounds[i];
+            *lo = lo.max(min);
+            *hi = hi.min(max);
+            if *lo > *hi {
+                return false;
+            }
+            if common.delta[i] < *lo || common.delta[i] > *hi {
+                common.delta[i] = (*lo + *hi) * 0.5;
+            }
+        }
+        true
+    }
+}
+
+// Both inputs have passed pen_payload for v2. Only x and y may differ.
+fn translation(a: &[u8], b: &[u8]) -> Option<Shift> {
     require(a.get(..30)? == b.get(..30)?)?;
     let mut delta = None;
     for (p, q) in a[30..].chunks_exact(14).zip(b[30..].chunks_exact(14)) {
-        require(p[8..] == q[8..])?;
-        let coord = |p: &[u8], i| f64::from(f32::from_le_bytes(p[i..i + 4].try_into().unwrap()));
-        let d = [0, 4].map(|i| coord(q, i) - coord(p, i));
-        require(*delta.get_or_insert(d) == d)?;
+        require(p[8..] == q[8..] && Shift::point(p, q)?.include(&mut delta))?;
     }
     delta
 }
