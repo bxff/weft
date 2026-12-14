@@ -425,6 +425,26 @@ impl Journal {
             {
                 continue;
             }
+            // A tablet can redownload an older original after adopting a
+            // replacement. A file scan cannot prove its ink belongs to that
+            // paper. Only a verified delivery may change a writer's source.
+            let source = source::logical(&key);
+            if matches!(source, "pdf" | "epub")
+                && self
+                    .history
+                    .heads
+                    .get(branch)
+                    .is_some_and(|b| b.kind.fork() && b.name.is_none())
+                && self
+                    .history
+                    .version(base, source)
+                    .is_some_and(|f| f.len != 0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Tablet source differs from the installed original",
+                ));
+            }
             let before = if old.is_some() {
                 self.read_entry(base, &key)?
             } else {
@@ -787,4 +807,68 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
     draw(&mut b, &writer, 7);
     draw(&mut a, &old, 9);
     assert!(b.enroll_from(&writer, &first, &a, &old).is_err());
+}
+
+#[test]
+fn a_restarted_tablet_cannot_restore_an_old_source_under_new_ink() -> io::Result<()> {
+    let (live, writer) = ("01".repeat(16), "02".repeat(16));
+    let page = "00000001-1111-4111-8111-111111111111";
+    let ink = format!("{page}/ink");
+    for (key, stock) in [("pdf", false), ("pdf", true), ("epub", true)] {
+        let dir = tempfile::tempdir()?;
+        let vault = || Vault::new(&[1; 16], &[2; 32]).unwrap();
+        let open = || Journal::open(dir.path(), vault());
+        let mut log = open()?;
+        let content = serde_json::to_vec(&serde_json::json!({"fileType":key,"pages":[page]}))?;
+        if key == "pdf" {
+            let mut browser = History::new(vault());
+            for (name, value) in [("pdf", b"first".to_vec()), ("content", content)] {
+                let mut changes = Changes::new();
+                changes.put(name.into(), None, Some(value)).unwrap();
+                let part = browser.import_part(&live, changes).unwrap();
+                log.append(&Vault::id(&part), &part)?;
+            }
+            let packet = browser.finish_import(&live).unwrap();
+            log.append(&Vault::id(&packet), &packet)?;
+        } else {
+            log.capture(
+                &live,
+                [
+                    Ok((key.into(), b"first".to_vec())),
+                    Ok(("content".into(), content)),
+                ],
+                || Ok(()),
+            )?;
+        }
+        if stock {
+            log.fork_mirror(&writer, None)?;
+        } else {
+            log.fork_writer(&writer, None)?;
+        }
+        // A verified delivery may legitimately replace the original.
+        let marks = crate::ink::empty_page(page).unwrap();
+        log.capture(
+            &live,
+            [
+                Ok((key.into(), b"second".to_vec())),
+                Ok((ink.clone(), marks.clone())),
+            ],
+            || Ok(()),
+        )?;
+        let delivery = log.delivery(&writer, false)?.unwrap();
+        log.stage_delivery(&delivery)?;
+        log.finish_delivery(&delivery, || Ok(()))?;
+        let adopted = log.history.head(&writer).unwrap();
+        drop(log);
+        let mut log = open()?;
+        let err = log
+            .capture(&writer, [Ok((key.into(), b"first".to_vec()))], || Ok(()))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        log.capture(&writer, [Ok((key.into(), b"second".to_vec()))], || Ok(()))?;
+        assert_eq!(log.history.head(&writer).as_ref(), Some(&adopted));
+        assert_eq!(log.read(&adopted, key)?.unwrap(), b"second");
+        assert_eq!(log.read(&adopted, &ink)?.unwrap(), marks);
+    }
+    Ok(())
 }

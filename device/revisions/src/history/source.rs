@@ -315,6 +315,14 @@ fn a_source_is_visible_only_as_a_complete_file() {
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() = 5;
     let revised = capture(&mut log, &changed);
+    // A late tablet file can match every piece except the last one.
+    let writer = "02".repeat(16);
+    log.fork_mirror(&writer, Some(&big)).unwrap();
+    let stale = source_files("pdf", file.reopen().unwrap()).unwrap();
+    assert_eq!(
+        log.capture(&writer, stale, || Ok(())).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let first = log.history().pdf_id(&big).unwrap();
     assert_ne!(log.history().pdf_id(&revised).unwrap(), first);
     let short = capture(&mut log, &bytes[..CHUNK]);

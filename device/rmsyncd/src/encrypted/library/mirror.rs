@@ -1315,11 +1315,39 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 .local_history("stock-partial", &dir.relay.writer, doc, true)?
                 .unwrap();
             assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", pdf)));
+            drop(saved);
             fs::create_dir_all(&folder)?;
             fs::write(folder.join(format!("{page}.rm")), ink)?;
             dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
                 .await?;
-            assert!(log.lock().unwrap().history().head(&writer).is_some());
+            let tip = log.lock().unwrap().history().head(&writer).unwrap();
+            // Cloud can return a stale PDF without rolling back its ink.
+            let stale = b"%PDF-1.7 stale";
+            fs::write(root.join(format!("{doc}.pdf")), stale)?;
+            assert!(
+                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await?
+            );
+            assert_eq!(
+                log.lock().unwrap().history().head(&writer).as_ref(),
+                Some(&tip)
+            );
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", stale)
+                && saved.matches_entry(id, &format!("{page}/ink"), ink)));
+            drop(saved);
+            // Once the installed source returns, ordinary edits resume.
+            let updated = metadata.replace("12", "15");
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            fs::write(root.join(format!("{doc}.metadata")), &updated)?;
+            dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                .await?;
+            let log = log.lock().unwrap();
+            let resumed = log.history().head(&writer).unwrap();
+            assert!(log.matches_entry(&resumed, "metadata", updated.as_bytes()));
+            assert!(log.matches_entry(&resumed, "pdf", pdf));
             continue;
         }
         if stage >= 3 {
