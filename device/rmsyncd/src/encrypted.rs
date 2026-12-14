@@ -748,7 +748,7 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
 
 fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
     // A page directory without a catalogue must be accounted for in full.
-    let loose = files.keys().all(|key| key.starts_with("remote/"));
+    let loose = !files.contains_key("metadata") && !files.contains_key("content");
     let folder = root.join(doc);
     if restore::absent(&folder)? {
         return Ok(files);

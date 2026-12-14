@@ -1236,6 +1236,14 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                     .await?
             );
             assert!(!root.join(format!("{doc}.metadata")).exists());
+            if stage == 4 {
+                fs::create_dir(&folder)?;
+                fs::write(folder.join("unrecognized"), b"keep")?;
+                assert!(dir
+                    .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await
+                    .is_err());
+            }
             continue;
         }
         let mut pass = async || {
