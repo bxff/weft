@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
@@ -281,6 +281,63 @@ test('offline history preserves checkpoint identity, reverted photos and page te
     }
 })
 
+test('a tablet image can link to one regular file within its own page', async () => {
+    const { CloudStore } = await reader()
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-photo-'))
+    const snapshot = join(dir, 'source')
+    const db = new CloudStore(snapshot)
+    try {
+        const doc = crypto.randomUUID(), page = crypto.randomUUID(), assetUuid = crypto.randomUUID()
+        const name = assetUuid + '.png', folder = join(dir, doc, page), alias = join(folder, name)
+        const image = await Bun.file('fixtures/test-photo.png').bytes()
+        const scene = RmDocument.empty(page)
+        applyOps(scene, { shapes: [] }, [{
+            type: 'insert-image', assetUuid, filename: name,
+            vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1],
+        }], { authorUuid: page })
+        db.putDocuments('owner', JSON.stringify({ documents: [{ id: doc, name: 'Photos', type: 'notebook', pages: [{ id: page }] }] }))
+        mkdirSync(join(folder, 'local'), { recursive: true })
+        writeFileSync(folder + '.rm', scene.serialize())
+        const originals = () => [...tabletOriginals(db, 'owner', snapshot, dir)]
+        const fallback = async () => {
+            for await (const { book } of catalogue(db, 'owner', snapshot, dir))
+                return Object.fromEntries(JSON.parse([...book!.history][0]!))[page + '/' + name]
+        }
+        const target = join(folder, 'local/image')
+        writeFileSync(target, image)
+        symlinkSync('local/image', alias)
+        expect(await fallback()).toBe(Buffer.from(image).toString('base64'))
+        expect(originals()).toEqual([{ doc, page, file: name, bytes: Buffer.from(image) }])
+        db.putAsset('owner', doc, page, name, image)
+        expect(originals()).toEqual([])
+        writeFileSync(target, Uint8Array.of(1))
+        expect(originals()[0]!.bytes).toEqual(Buffer.from([1]))
+        await expect(fallback()).rejects.toThrow('Incomplete or damaged page history')
+        writeFileSync(target, image)
+        linkSync(target, join(folder, 'other'))
+        expect(originals).toThrow()
+        rmSync(join(folder, 'other'))
+        writeFileSync(join(folder, 'direct'), image)
+        writeFileSync(join(dir, doc, 'outside'), image)
+        symlinkSync('direct', join(folder, 'second'))
+        symlinkSync('local', join(folder, 'nested'))
+        for (const invalid of ['../outside', 'missing', 'local', target, 'second', 'nested/image', 'local/../direct', 'local//image']) {
+            rmSync(alias)
+            symlinkSync(invalid, alias)
+            expect(originals).toThrow()
+            await expect(fallback()).rejects.toThrow()
+        }
+        for (const valid of ['direct', './direct']) {
+            rmSync(alias)
+            symlinkSync(valid, alias)
+            expect(await fallback()).toBe(Buffer.from(image).toString('base64'))
+        }
+        truncateSync(join(folder, 'direct'), (20 << 20) + 1)
+        expect(originals).toThrow()
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('private tablet files never fill a gap in a direct or inherited exclusion', async () => {
     const { CloudStore } = await reader()
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
@@ -365,7 +422,7 @@ test('the same prepared library resumes with a replacement Settings key', async 
         const document = crypto.randomUUID()
         const original = { metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }
         const revision = await prepare(relay, cache, key, [
-            { ...original, document: crypto.randomUUID(), excluded: true },
+            { ...original, document: crypto.randomUUID(), excluded: true, trashed_by: ['legacy'] },
             { ...original, document, trashed_by: ['legacy'],
                 book: { ...original.book, content: json({ ...content, fileType: '' }) } },
         ])
@@ -395,6 +452,10 @@ test('the same prepared library resumes with a replacement Settings key', async 
         const disk = new MemoryStorage()
         const view = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, disk)
         try {
+            expect(view.list(true)).toHaveLength(0)
+            const paused = view.list().find(i => i.excluded)!
+            await view.restoreItem(paused.document, paused.restoreRevision!)
+            expect(view.list().find(i => i.document === paused.document)).toMatchObject({ excluded: 'item' })
             expect(view.list(true)).toHaveLength(0)
             const item = view.list().find(i => i.document === document)!
             const saved = await view.previewTrash(document)

@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
@@ -42,6 +42,34 @@ export function file(root: string | undefined, name: string) {
     if (!stat) return
     if (!stat.isFile() || realpathSync(path) !== path || stat.size > 128 << 20) throw new Invalid('Invalid backup file')
     return path
+}
+
+// The tablet can keep the photo under a page-local name and reference it
+// through a single link. Keep the name from the scene in both archives.
+function tabletImage(root: string | undefined, doc: string, page: string, name: string) {
+    if (!valid_asset_filename(name)) throw new Invalid('Invalid image name')
+    if (!root) return
+    const folder = join(root, doc, page)
+    const alias = join(folder, name)
+    const entry = lstatSync(alias, { throwIfNoEntry: false })
+    if (!entry) return
+    const link = entry.isSymbolicLink() ? text.decode(readlinkSync(alias, 'buffer')) : undefined
+    const target = link?.replace(/^\.\//, '') ?? name
+    if (target.split('/').some(part => !part || part === '.' || part === '..'))
+        throw new Invalid('Invalid tablet image link')
+    // file() requires the exact path, rejecting additional links in any component.
+    const path = file(folder, target)
+    if (!path) throw new Invalid('Missing tablet image target')
+    const before = lstatSync(path, { bigint: true })
+    if (before.nlink !== 1n || before.size > (20n << 20n) ||
+        link !== undefined && before.dev !== lstatSync(root, { bigint: true }).dev)
+        throw new Invalid('Invalid tablet image')
+    const bytes = readFileSync(path)
+    const after = lstatSync(path, { bigint: true })
+    if (after.dev !== before.dev || after.ino !== before.ino || after.ctimeNs !== before.ctimeNs || after.mtimeNs !== before.mtimeNs ||
+        BigInt(bytes.length) !== before.size || link !== undefined && text.decode(readlinkSync(alias, 'buffer')) !== link)
+        throw new Invalid('Tablet image changed during import')
+    return bytes
 }
 
 async function pageCount(source: string) {
@@ -133,10 +161,8 @@ export function* tabletOriginals(db: Reader, user: string, snapshot: string, tab
             if (head && digest(ink) !== head.nativeSha256)
                 yield { doc, page, file: page + '.rm', bytes: ink }
             for (const name of recoveryPage(ink).images) {
-                if (!valid_asset_filename(name)) throw new Invalid('Invalid image name')
-                const image = file(root, join(doc, page, name))
-                if (!image) continue
-                const bytes = readFileSync(image)
+                const bytes = tabletImage(root, doc, page, name)
+                if (!bytes) continue
                 const saved = db.getAsset(user, doc, page, name)
                 if (!saved || digest(saved) !== digest(bytes)) yield { doc, page, file: name, bytes }
             }
@@ -249,11 +275,7 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
                 for (const { id: page } of pages) {
                     const path = file(root, join(id, page + '.rm'))
                     const fallback = path ? readFileSync(path) : type === 'notebook' ? undefined : 'sparse'
-                    yield* history(db, [user, id, page], fallback, name => {
-                        if (!valid_asset_filename(name)) throw Error('Invalid image name')
-                        const image = file(root, join(id, page, name))
-                        return image ? readFileSync(image) : undefined
-                    })
+                    yield* history(db, [user, id, page], fallback, name => tabletImage(root, id, page, name))
                 }
             } catch (error) {
                 if (excluded) throw new Invalid(incomplete)
