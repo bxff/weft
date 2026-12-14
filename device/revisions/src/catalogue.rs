@@ -1255,6 +1255,54 @@ pub fn changed_fields(before: &[u8], after: &[u8]) -> Result<u8, &'static str> {
     Ok(changed)
 }
 
+// Metadata names a slot, while cPages names a page. Keep both from
+// the writer whose reading location won, even when a join moved that page.
+pub(crate) struct Reading {
+    pub live: Vec<u8>,
+    draft: bool,
+    slot: Option<i64>,
+}
+
+impl Reading {
+    pub fn selected(draft: &[u8], live: Vec<u8>, merged: &[u8]) -> Option<Self> {
+        let location = |bytes| reading(&serde_json::from_slice(bytes).ok()?);
+        let (a, b, winner) = (location(draft)?, location(&live)?, location(merged)?);
+        (a != b && (winner == a || winner == b)).then_some(Self {
+            live,
+            draft: winner == a,
+            slot: winner.1,
+        })
+    }
+
+    pub fn align(
+        &self,
+        chosen: &[u8],
+        draft: &[u8],
+        live: &[u8],
+    ) -> Option<(Vec<u8>, Option<usize>)> {
+        let from = if self.draft { draft } else { live };
+        if from == chosen {
+            return None;
+        }
+        let mut source: Value = serde_json::from_slice(from).ok()?;
+        let mut result: Value = serde_json::from_slice(chosen).ok()?;
+        let id = source["cPages"]["lastOpened"]["value"].as_str()?;
+        // Never reinstate a retired page, or transplant an unrelated register.
+        let slot = positioned(&result)?.position(|(page, _)| page == id)?;
+        let mut remap = None;
+        if let Some(old) = self.slot {
+            let old = usize::try_from(old).ok()?;
+            if positioned(&source)?.nth(old)?.0 != id {
+                return None;
+            }
+            remap = (slot != old).then_some(slot);
+        }
+        translate_view(&mut source, &result)?;
+        result["cPages"]["lastOpened"] = source["cPages"]["lastOpened"].take();
+        Some((serde_json::to_vec(&result).ok()?, remap))
+    }
+}
+
 pub(crate) fn merge_metadata(
     base: &[u8],
     draft: &[u8],
@@ -1575,6 +1623,25 @@ fn concurrent_appends_preserve_both_authors_and_order() {
     let one = join_appends(&base, &left, &right).unwrap();
     let two = join_appends(&base, &right, &left).unwrap();
     assert!(same_catalogue(&one, &two));
+    // Both additions were originally at slot 1 with author 1.
+    let mut turn: Value = serde_json::from_slice(&right).unwrap();
+    turn["cPages"]["lastOpened"] = json!({"timestamp":"1:9","value":c});
+    let newest = br#"{"lastOpened":"12","lastOpenedPage":1}"#;
+    let reading = Reading::selected(
+        newest,
+        br#"{"lastOpened":"11","lastOpenedPage":1}"#.to_vec(),
+        newest,
+    )
+    .unwrap();
+    let (read, slot) = reading
+        .align(&one, turn.to_string().as_bytes(), &left)
+        .unwrap();
+    assert_eq!(slot, Some(2));
+    let read: Value = serde_json::from_slice(&read).unwrap();
+    assert_eq!(
+        read["cPages"]["lastOpened"],
+        json!({"timestamp":"2:9","value":c})
+    );
     let mut order = vec![a, b, c];
     assert_eq!(document_pages(&one).unwrap(), order);
     order.push(d.clone());

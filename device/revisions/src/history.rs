@@ -216,6 +216,8 @@ pub struct Changes(
     #[serde(skip)] Option<(Fingerprint, Fingerprint)>,
     // In-process evidence for adjustments to an inherited projection.
     #[serde(skip)] BTreeMap<String, (String, String)>,
+    // The selected reading clock and the metadata needed to remap its slot.
+    #[serde(skip)] Option<crate::catalogue::Reading>,
 );
 
 impl Changes {
@@ -312,6 +314,27 @@ impl Changes {
                 &combined
             }
         };
+        let mut aligned = None;
+        if let Some(reading) = self.3.take() {
+            if let Some((pages, remap)) = reading.align(chosen, draft, live) {
+                aligned = Some(pages);
+                if let Some(slot) = remap {
+                    let bytes = self
+                        .apply("metadata", Some(reading.live.clone()))?
+                        .ok_or(INVALID)?;
+                    let mut meta: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+                    meta["lastOpenedPage"] = slot.into();
+                    self.0.remove(self.index("metadata").map_err(|_| INVALID)?);
+                    self.resolve(
+                        "metadata".into(),
+                        reading.live,
+                        serde_json::to_vec(&meta).map_err(|_| INVALID)?,
+                    )?;
+                }
+            }
+        }
+        let chosen = aligned.as_deref().unwrap_or(chosen);
         self.patch("content".into(), Some(live), Some(chosen), true)?;
         self.1 = hash(Some(base)).zip(hash(Some(draft)));
         Ok(())
@@ -326,7 +349,9 @@ impl Changes {
     ) -> Result<(), &'static str> {
         let merged =
             crate::catalogue::merge_metadata(base, draft, &live, changed).ok_or(OVERLAP)?;
-        self.resolve("metadata".into(), live, merged)
+        self.patch("metadata".into(), Some(&live), Some(&merged), true)?;
+        self.3 = crate::catalogue::Reading::selected(draft, live, &merged);
+        Ok(())
     }
 
     pub fn put(
@@ -2132,7 +2157,13 @@ impl History {
                 inputs.push(key);
             }
         }
-        // Catalogue keys are visited before pages, regardless of byte order.
+        // Resolve the reading clock before its page register. Catalogue
+        // keys still precede ink, regardless of byte order.
+        if inputs.first().is_some_and(|k| k == "content")
+            && inputs.get(1).is_some_and(|k| k == "metadata")
+        {
+            inputs.swap(0, 1);
+        }
         changes.0.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(inputs)
     }

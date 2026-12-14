@@ -1815,6 +1815,57 @@ fn a_template_and_a_page_turn_merge_in_both_orders() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn concurrent_page_turns_keep_one_reading_location() -> io::Result<()> {
+    use serde_json::{json, Value};
+    let ids = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let pages = ids.each_ref().map(|id| json!({"id":id}));
+    let files = crate::catalogue::new_catalogue(
+        json!({"name":"A","parent":"","createdTime":1,"pages":pages})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let (mut meta, mut doc): (Value, Value) = serde_json::from_slice(&files)?;
+    let mut turn = |log: &mut Journal, branch: &str, slot: usize| {
+        meta["lastOpened"] = (10 + slot).to_string().into();
+        meta["lastOpenedPage"] = slot.into();
+        doc["cPages"]["lastOpened"] =
+            json!({"timestamp":format!("1:{}", 9 + slot),"value":ids[slot]});
+        log.capture(
+            branch,
+            [
+                Ok(("content".into(), serde_json::to_vec(&doc)?)),
+                Ok(("metadata".into(), serde_json::to_vec(&meta)?)),
+            ],
+            || Ok(()),
+        )
+    };
+    let (live, writer) = ("01".repeat(16), "02".repeat(16));
+    for (a, b) in [(1, 2), (2, 1)] {
+        let dir = tempfile::tempdir()?;
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        turn(&mut log, &live, 0)?;
+        log.fork_writer(&writer, None)?;
+        turn(&mut log, &writer, b)?;
+        turn(&mut log, &live, a)?;
+        let source = log.history.head(&writer).unwrap();
+        let (_, packet) = log.prepare_merge(&source)?.unwrap();
+        let merged = Vault::id(&packet);
+        log.submission(&merged, &packet)?;
+        log.append(&merged, &packet)?;
+        let read = |key: &str| -> io::Result<Value> {
+            Ok(serde_json::from_slice(&log.read(&merged, key)?.unwrap())?)
+        };
+        let meta = read("metadata")?;
+        assert_eq!(meta["lastOpened"], "12");
+        assert_eq!(meta["lastOpenedPage"], 2);
+        assert_eq!(read("content")?["cPages"]["lastOpened"]["value"], ids[2]);
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "relay"))]
 #[test]
 fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
