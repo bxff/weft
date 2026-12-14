@@ -1388,10 +1388,18 @@ impl History {
         {
             let before = current.get(key).and_then(|f| f.value);
             let after = target.get(key).and_then(|f| f.value);
+            // A source page predates its first annotation file. Restore
+            // the editor's blank page, never a deletion of the native file.
+            let blank = match (before, after) {
+                (Some(_), None) => self.blank_annotation(source, key),
+                _ => None,
+            };
+            let after = after.or_else(|| hash(blank.as_deref()));
             if before != after {
                 let patch = Patch {
                     before,
                     after,
+                    insert: blank.unwrap_or_default(),
                     ..Patch::default()
                 };
                 changes.0.push((key.into(), patch));
@@ -1551,12 +1559,18 @@ impl History {
         }
         if h.action == Action::Restore {
             let pages: BTreeSet<_> = changes.0.iter().map(|(k, _)| page(k)).collect();
+            let expected = self.restore_files(&h.parent, &h.source, &pages);
             if !self.can_restore(&h.parent, &h.source, &pages, proposal)
-                || self
-                    .restore_files(&h.parent, &h.source, &pages)
+                || expected.0.len() != changes.0.len()
+                || expected
                     .0
                     .iter()
-                    .any(|(key, _)| changes.index(key).is_err())
+                    .zip(&changes.0)
+                    .any(|((key, target), (name, patch))| {
+                        key != name
+                            || target.after != patch.after
+                            || !target.insert.is_empty() && patch.reference(h.action)
+                    })
             {
                 return Err(STALE);
             }
@@ -1582,7 +1596,6 @@ impl History {
                                 && changes.index(&format!("{}/ink", page(key))).is_ok()),
                 )
                 || self.version(&h.parent, key) != patch.before
-                || (h.action == Action::Restore && self.version(&h.source, key) != patch.after)
             {
                 return Err(STALE);
             }
@@ -2488,6 +2501,20 @@ impl History {
             saves.push(id.to_owned());
         }
         saves.reverse();
+        // The original sheet is a version too, even if an offline writer
+        // made the first annotation. Only offer a verified live predecessor.
+        if let Some(first) = saves.last() {
+            let prior = self
+                .path(first)
+                .skip(1)
+                .find(|(_, e)| e.header.branch == self.live);
+            if let Some((prior, _)) = prior.filter(|(id, _)| {
+                self.version(id, "content") == self.version(first, "content")
+                    && self.sparse(id, &format!("{group}/ink"))
+            }) {
+                saves.push(prior.into());
+            }
+        }
         Ok(saves)
     }
 
