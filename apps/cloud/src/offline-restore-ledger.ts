@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite";
 import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { forgetRelayGrants } from "./backup";
+import { BACKUP_SERIES, forgetRelayGrants } from "./backup";
 import { EncryptedRevisions } from "./encrypted-revisions";
 import { durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 
@@ -297,6 +297,7 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
       // profile in the original archive, never reactivate its old slots.
       forgetRelayGrants(db);
       db.run("DELETE FROM library_access");
+      db.run("DELETE FROM config WHERE key=?", [BACKUP_SERIES]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }
     checkTree(staging, true);

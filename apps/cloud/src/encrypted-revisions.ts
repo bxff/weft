@@ -52,7 +52,7 @@ export class EncryptedRevisions {
 
   // Opening SQLite normally can recover a journal or create WAL sidecars,
   // even before our first write. Inspect the main file without doing either.
-  static preflight(path: string) {
+  static preflight(path: string, matches?: (db: Database) => boolean) {
     const file = lstatSync(path, { throwIfNoEntry: false });
     if (!file) {
       if (["-wal", "-shm", "-journal", "-files"].some(suffix => lstatSync(path + suffix, { throwIfNoEntry: false }))) {
@@ -64,8 +64,10 @@ export class EncryptedRevisions {
     // Linux SQLite builds can disable URI parsing by default.
     const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI;
     const db = new Database(pathToFileURL(path).href + "?immutable=1", flags);
-    try { EncryptedRevisions.requireMarker(db); }
-    finally { db.close(); }
+    try {
+      EncryptedRevisions.requireMarker(db);
+      return matches?.(db);
+    } finally { db.close(); }
   }
 
   static open(db: Database, readOnly = false) {

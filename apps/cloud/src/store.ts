@@ -5,9 +5,12 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { EncryptedRevisions, REVISION_OVERHEAD, type Recovery } from "./encrypted-revisions";
 import { hasStorageHeadroom } from "./storage-headroom";
 import { SyncWindow } from "./sync-window";
-import { publishBackup } from "./backup";
+import { BACKUP_SERIES, publishBackup } from "./backup";
 import { guardDeletionLedgerStartup, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY, type WitnessSnapshot } from "./offline-restore-ledger";
 import { durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge } from "./account-purge";
+
+const binding = (db: Database, key: string) =>
+  db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(key)?.value;
 
 function encryptedToken(prefix: "che_" | "chs_") {
   return prefix + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
@@ -85,6 +88,7 @@ export class CloudStore {
           SELECT user_id, 'created', SUM(length(bytes) + ${REVISION_OVERHEAD})
           FROM encrypted_revisions GROUP BY user_id;
       `);
+      this.db.run("INSERT OR IGNORE INTO config(key,value) VALUES (?,?)", [BACKUP_SERIES, crypto.randomUUID()]);
     }).immediate();
   }
 
@@ -135,8 +139,6 @@ export class CloudStore {
     verify();
     const source = new Database(pathToFileURL(path).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI);
     try {
-      const binding = (db: Database, key: string) =>
-        db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(key)?.value;
       if (!binding(this.db, RESTORE_LEDGER_KEY) ||
           [RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY].some(key => binding(source, key) !== binding(this.db, key))) {
         throw Error("Wrong recovery deployment");
@@ -381,8 +383,8 @@ export class CloudStore {
     // Do not count it toward retention until that publisher confirms publication.
     const through = basename(published);
     this.recovery?.verify();
-    // A reused backup mount can contain v1 archives with identical names.
-    // Only count and rotate snapshots positively identified as encrypted.
+    const series = binding(this.db, BACKUP_SERIES);
+    if (!series || resolve(destDir, through) !== resolve(published)) return;
     const dirs = readdirSync(destDir, { withFileTypes: true })
       .filter(({ name }) => name <= through && /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d{6}$/.test(name))
       .filter(entry => {
@@ -392,12 +394,12 @@ export class CloudStore {
             !lstatSync(join(archive, "encrypted.sha256"), { throwIfNoEntry: false })?.isFile() ||
             !lstatSync(join(archive, "files"), { throwIfNoEntry: false })?.isDirectory()) return false;
         if (this.recovery?.path.startsWith(realpathSync(archive) + sep)) return false;
-        try { EncryptedRevisions.preflight(db); }
+        try { return EncryptedRevisions.preflight(db, capture => binding(capture, BACKUP_SERIES) === series); }
         catch { return false; }
-        return true;
       })
       .map(entry => entry.name)
       .sort();
+    if (dirs.at(-1) !== through) return;
     for (const old of dirs.slice(0, Math.max(0, dirs.length - keep))) {
       rmSync(join(destDir, old), { recursive: true, force: true });
     }

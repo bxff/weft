@@ -15,6 +15,10 @@ import { dirname, join, resolve } from "node:path";
 import { EncryptedRevisions, type Recovery } from "./encrypted-revisions";
 import { requireStorageHeadroom } from "./storage-headroom";
 
+// A restored database starts a new series. Its scheduled rotation must
+// never consume the archives it may still need for recovery.
+export const BACKUP_SERIES = "backup-series";
+
 function syncPath(path: string): void {
   const fd = openSync(path, "r");
   try { fsyncSync(fd); }

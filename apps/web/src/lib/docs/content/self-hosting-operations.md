@@ -56,7 +56,7 @@ docker compose -f docker-compose.yml -f docker-compose.selfhost.yml \
   -f backups.yml up -d cloud
 ```
 
-Include the override on future starts and upgrades. The relay takes a snapshot at startup and every 60 minutes, keeping 24 by default. Set positive values for `WEFT_BACKUP_INTERVAL_MIN` and `WEFT_BACKUP_KEEP` in the same override to change these defaults.
+Include the override on future starts and upgrades. The relay takes a snapshot at startup and every 60 minutes, keeping 24 by default. A restored database starts its own set of backups. Review older sets separately before removing them. Set positive values for `WEFT_BACKUP_INTERVAL_MIN` and `WEFT_BACKUP_KEEP` in the same override to change these defaults.
 
 Copy each finished timestamped directory off-host, including `weft.db`, `encrypted.sha256` and `files/`. The relay checks the encrypted revisions before publishing each capture. The files directory can be empty. Skip `.incomplete-` directories. Monitor free space and the age of the newest off-host copy.
 
