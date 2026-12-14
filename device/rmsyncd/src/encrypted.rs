@@ -644,20 +644,24 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
 // yesterday's ink and today's metadata may match neither revision.
 fn matching_snapshot<'a>(
     log: &Journal,
-    pins: Vec<&'a str>,
+    pins: Vec<(&'a str, BTreeSet<&str>)>,
     inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
     allow_independent: bool,
 ) -> io::Result<(&'a str, Vec<String>)> {
     let mut candidates = pins
         .into_iter()
-        .map(|pin| (pin, Vec::new()))
+        .map(|(pin, added)| (pin, added, Vec::new()))
         .collect::<Vec<_>>();
     for item in inputs {
         let (key, bytes) = item?;
         for i in (0..candidates.len()).rev() {
-            let (pin, independent) = &mut candidates[i];
+            let (pin, added, independent) = &mut candidates[i];
             if !log.verify_entry(pin, &key, &bytes)? {
-                if allow_independent && log.independent_file(pin, &key, &bytes)? {
+                if allow_independent
+                    && (added.contains(key.as_str())
+                        || log.independent_file(pin, &key, &bytes)?
+                        || key == "metadata" && log.enrollment_metadata(pin, &bytes)?)
+                {
                     independent.push(key.clone());
                 } else {
                     candidates.remove(i);
@@ -670,12 +674,13 @@ fn matching_snapshot<'a>(
     }
     candidates
         .into_iter()
-        .min_by_key(|(_, independent)| !independent.is_empty())
+        .min_by_key(|(_, _, independent)| !independent.is_empty())
+        .map(|(pin, _, independent)| (pin, independent))
         .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))
 }
 
 fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
-    matching_snapshot(log, vec![pin], inputs, false).map(drop)
+    matching_snapshot(log, vec![(pin, BTreeSet::new())], inputs, false).map(drop)
 }
 
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
@@ -686,6 +691,12 @@ fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
 
 // Keep page names, browser shapes and script receipts in the encrypted journal.
 // Verify their bytes before adopting the revision. Project only native files.
+fn private_file(key: &str) -> bool {
+    matches!(key, "origin/point" | "api/text" | "api/pdf")
+        || weft_revisions::catalogue::named_page(key).is_some()
+        || key.strip_suffix("/overlay").is_some_and(uuid)
+}
+
 fn native_keys<'a>(
     log: &Journal,
     tip: &str,
@@ -693,10 +704,7 @@ fn native_keys<'a>(
 ) -> io::Result<BTreeSet<&'a str>> {
     let mut native = BTreeSet::new();
     for key in keys {
-        if matches!(key, "origin/point" | "api/text" | "api/pdf")
-            || weft_revisions::catalogue::named_page(key).is_some()
-            || key.strip_suffix("/overlay").is_some_and(uuid)
-        {
+        if private_file(key) {
             log.read(tip, key)?;
         } else {
             native.insert(key);
@@ -904,14 +912,46 @@ impl Notebook {
                 .map(String::as_str)
                 .chain(["document"])
                 .collect();
+            // A reinstalled tablet can hold any complete published revision.
+            // Never turn an exact older save into an independent new edit.
+            let intermediate = if let Some(first) = &candidates.first {
+                let document = ("document".to_owned(), self.document.as_bytes().to_vec());
+                let prior = Files::new();
+                let local = std::iter::once(Ok(document)).chain(changed_files(&files, &prior));
+                journal
+                    .enrollment_point(first, &candidates.selected, local, private_file)?
+                    .filter(|id| *id != first && *id != candidates.selected)
+            } else {
+                None
+            };
             let mut pins = Vec::new();
-            for pin in std::iter::once(&candidates.selected).chain(&candidates.first) {
-                if journal.history().live_contains(&self.library, pin)
-                    && journal.read(pin, "document")?.as_deref() == Some(self.document.as_bytes())
-                    && native_keys(&journal, pin, journal.keys(pin))? == keys
+            for pin in std::iter::once(candidates.selected.as_str())
+                .chain(intermediate)
+                .chain(candidates.first.as_deref())
+            {
+                if !journal.history().live_contains(&self.library, pin)
+                    || journal.read(pin, "document")?.as_deref() != Some(self.document.as_bytes())
                 {
-                    pins.push(pin.as_str());
+                    continue;
                 }
+                let expected = native_keys(&journal, pin, journal.keys(pin))?;
+                if !expected.is_subset(&keys) {
+                    continue;
+                }
+                let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
+                if !added.is_empty() {
+                    if self.kind.is_none()
+                        || !journal.enrollment_additions(pin, &added, |key| {
+                            let (path, stamp) = files.get(key).ok_or_else(invalid)?;
+                            read_stamped(path, stamp)
+                        })?
+                    {
+                        continue;
+                    }
+                    // The new pages and their checked catalogue travel together.
+                    added.insert("content");
+                }
+                pins.push((pin, added));
             }
             let (selected, independent) =
                 matching_snapshot(&journal, pins, inputs, self.kind.is_some())?;

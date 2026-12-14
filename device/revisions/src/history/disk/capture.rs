@@ -93,6 +93,65 @@ impl Journal {
                 .is_some_and(|b| crate::ink::framed(&b)))
     }
 
+    /// First enrollment can extend a verified snapshot, never remove files.
+    /// Accept only added pages, first annotations and their bound images.
+    pub fn enrollment_additions(
+        &self,
+        pin: &str,
+        added: &BTreeSet<&str>,
+        read: impl Fn(&str) -> io::Result<Vec<u8>>,
+    ) -> io::Result<bool> {
+        let old = self
+            .read(pin, "content")?
+            .ok_or_else(|| io::Error::other(INVALID))?;
+        let content = read("content")?;
+        let pages = crate::catalogue::document_pages(&content).map_err(io::Error::other)?;
+        let inserted = if old == content || crate::catalogue::same_catalogue(&old, &content) {
+            std::collections::HashSet::new()
+        } else {
+            let Some(changes) = crate::catalogue::check_catalogue(&old, &content) else {
+                return Ok(false);
+            };
+            if !changes.retired.is_empty()
+                || changes.added.is_empty()
+                || changes
+                    .added
+                    .iter()
+                    .any(|p| !added.contains(format!("{p}/ink").as_str()))
+            {
+                return Ok(false);
+            }
+            changes.added
+        };
+        let mut extra = added.clone();
+        let affected: BTreeSet<_> = added.iter().map(|key| page(key)).collect();
+        for page in pages.iter().filter(|p| affected.contains(p.as_str())) {
+            let ink = format!("{page}/ink");
+            if extra.remove(ink.as_str())
+                && !inserted.contains(page)
+                && !self.history.sparse(pin, &ink)
+            {
+                return Ok(false);
+            }
+            let Some(images) = crate::ink::images(&read(&ink)?) else {
+                return Ok(false);
+            };
+            for name in images {
+                let asset = format!("{page}/{name}");
+                if !extra.remove(asset.as_str()) && self.history.version(pin, &asset).is_none() {
+                    return Ok(false);
+                }
+            }
+        }
+        // An earlier pin may match after a remote rename. A file already
+        // saved or retired since that pin cannot count as a new addition.
+        let tip = self
+            .history
+            .tip(&self.history.live)
+            .ok_or_else(|| io::Error::other(STALE))?;
+        Ok(extra.is_empty() && !added.iter().any(|key| self.history.ever_saved(tip, key)))
+    }
+
     /// Keep the page left by stock sync as an independent observation.
     /// The ordinary mirror still describes the actual files on disk.
     /// On a pending page, read may also be asked for its primary image.
@@ -506,6 +565,76 @@ impl Journal {
         }
         Ok(())
     }
+}
+
+#[test]
+fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let branch = "01".repeat(16);
+    let a = "11111111-0000-1111-0000-111111111111";
+    let b = "22222222-0000-2222-0000-222222222222";
+    let old = serde_json::to_vec(&serde_json::json!({
+        "fileType": "notebook", "formatVersion": 2,
+        "cPages": {"uuids": [], "pages": [{"id": a, "idx": {"value":"aa", "timestamp":"0:1"}}]}
+    }))?;
+    log.capture(
+        &branch,
+        [
+            Ok(("content".into(), old.clone())),
+            Ok((format!("{a}/ink"), crate::ink::empty_page(a).unwrap())),
+        ],
+        || Ok(()),
+    )?;
+    let tip = log.history.head(&branch).unwrap();
+    let new =
+        crate::catalogue::revise_pages(&old, vec![a.into(), b.into()], a, Some(b.into()), None)
+            .unwrap();
+    let check = |log: &Journal, content: &[u8], added| {
+        log.enrollment_additions(&tip, &added, |key| match key {
+            "content" => Ok(content.to_vec()),
+            _ => Ok(crate::ink::empty_page(b).unwrap()),
+        })
+    };
+    let ink = format!("{b}/ink");
+    let photo = format!("{b}/{a}.png");
+    assert!(check(&log, &new, BTreeSet::from([ink.as_str()]))?);
+    assert!(!check(&log, &old, BTreeSet::from([ink.as_str()]))?);
+    assert!(!check(
+        &log,
+        &new,
+        BTreeSet::from([ink.as_str(), photo.as_str()])
+    )?);
+    log.capture(
+        &branch,
+        [
+            Ok(("content".into(), new.clone())),
+            Ok((ink.clone(), crate::ink::empty_page(b).unwrap())),
+        ],
+        || Ok(()),
+    )?;
+    assert!(!check(&log, &new, BTreeSet::from([ink.as_str()]))?);
+
+    // After reinstall the tablet still has the middle layout. A full
+    // match wins even if a later revision has the same page list.
+    let middle = log.history.head(&branch).unwrap();
+    log.capture(&branch, [Ok((ink.clone(), vec![1]))], || Ok(()))?;
+    let last = log.history.head(&branch).unwrap();
+    log.history.confirm(&last);
+    let point = |bytes| {
+        let files = [
+            Ok(("content".into(), new.clone())),
+            Ok((format!("{a}/ink"), crate::ink::empty_page(a).unwrap())),
+            Ok((ink.clone(), bytes)),
+        ];
+        log.enrollment_point(&tip, &last, files.into_iter(), |_| false)
+    };
+    assert_eq!(
+        point(crate::ink::empty_page(b).unwrap())?,
+        Some(middle.as_str())
+    );
+    assert_eq!(point(vec![2])?, Some(last.as_str()));
+    Ok(())
 }
 
 #[test]

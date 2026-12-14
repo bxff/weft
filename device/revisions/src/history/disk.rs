@@ -391,6 +391,81 @@ impl Journal {
         Ok(true)
     }
 
+    /// Find one published snapshot for the entire tablet copy. Prefer an
+    /// exact match. A matching page list is only a candidate for the same
+    /// per-file checks as the first and latest revisions.
+    pub fn enrollment_point(
+        &self,
+        first: &str,
+        tip: &str,
+        inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
+        private: impl Fn(&str) -> bool,
+    ) -> io::Result<Option<&str>> {
+        let h = &self.history;
+        if !h.live_range(&h.live, first, tip) || !h.is_confirmed(tip) {
+            return Err(io::Error::other(STALE));
+        }
+        let mut wanted = BTreeMap::new();
+        for input in inputs {
+            let (key, bytes) = input?;
+            if !source::unused(&key, &bytes) {
+                wanted.insert(key, hash(Some(&bytes)).unwrap());
+            }
+        }
+        let mut different: BTreeSet<_> = wanted.keys().map(String::as_str).collect();
+        let mut eligible = false;
+        let mut selected = None;
+        let mut catalogue = None;
+        for (id, save) in h.path(tip).collect::<Vec<_>>().into_iter().rev() {
+            eligible |= id == first;
+            for (key, file) in &save.files {
+                if private(key) {
+                    continue;
+                }
+                let value = file
+                    .value
+                    .filter(|v| v.len > 0 || source::logical(key) == key);
+                if wanted.get(key) == value.as_ref() {
+                    different.remove(key.as_str());
+                } else {
+                    different.insert(key);
+                }
+            }
+            if eligible && h.revision(id).is_some() {
+                if different.is_empty() {
+                    selected = Some(id);
+                } else if wanted.contains_key("content") && !different.contains("content") {
+                    catalogue = Some(id);
+                }
+            }
+        }
+        Ok(selected.or(catalogue))
+    }
+
+    /// A fresh install has no writer record for a local rename or move.
+    /// Accept a new listing from this document, never a replay of an older
+    /// field with a newer reading timestamp. An exact older copy can still
+    /// match its own enrollment point.
+    pub fn enrollment_metadata(&self, pin: &str, bytes: &[u8]) -> io::Result<bool> {
+        let Some(prior) = self.read_entry(pin, "metadata")? else {
+            return Ok(false);
+        };
+        if crate::catalogue::metadata_parent(&prior, bytes).is_none() {
+            return Ok(false);
+        }
+        let changed =
+            |old: &[u8]| crate::catalogue::changed_fields(old, bytes).map_err(io::Error::other);
+        let edits = changed(&prior)?;
+        for id in self.history.file_saves_since(pin, ROOT, "metadata").skip(1) {
+            if let Some(old) = self.read_entry(id, "metadata")? {
+                if changed(&old)? & edits != edits {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(edits != 0)
+    }
+
     /// Was this exact file captured at or before a particular local save?
     pub fn saw(&self, tip: &str, key: &str, bytes: &[u8]) -> bool {
         let fingerprint = hash(Some(bytes));
@@ -1563,6 +1638,9 @@ fn a_delayed_move_or_title_does_not_undo_a_published_change() -> io::Result<()> 
         edit(&mut log, &live, "", "A");
         drop(log);
         let mut log = open()?;
+        let current = log.history.head(&live).unwrap();
+        assert!(log.enrollment_metadata(&current, &meta(late_folder, "New"))?);
+        assert!(!log.enrollment_metadata(&current, &meta(other, "A"))?);
         // Keep the independent rename, then replay the old title and the
         // rejected move. Neither should put the notebook back in the other folder.
         for (folder, name) in [(late_folder, "New"), ("", "A"), (late_folder, "New")] {

@@ -75,7 +75,9 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install the new file](/docs/self-hosting#install-an-encrypted-profile) on the same device. Weft keeps its history and sends any offline edits.
 
-**Add tablet** starts a new device history. Use it for a different tablet.
+If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
+
+Choose **Add tablet** for a different tablet or if you erased Weft’s files and kept only the native documents. Weft checks each notebook against its saved versions. It can recover history that reached the relay. Edits that existed only in the erased files need a backup.
 
 ## Update or back up Weft
 
