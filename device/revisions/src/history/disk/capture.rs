@@ -376,25 +376,78 @@ impl Journal {
         // Compare physical keys as well as logical names. A large PDF can
         // begin with exactly the bytes of a smaller one.
         let target = self.history.latest_since(pin, ROOT);
-        if initial.files.len() != target.len()
-            || !["document", "metadata", "content"]
-                .iter()
-                .all(|k| target.contains_key(k))
+        if !["document", "metadata", "content"]
+            .iter()
+            .all(|k| target.contains_key(k))
         {
             return Err(stale());
         }
-        let mut independent = Files::new();
-        for (key, file) in &initial.files {
-            if !target.contains_key(key.as_str()) {
+        // A first annotation can predate either tablet's registration.
+        // Use the same catalogue and asset checks as native enrollment,
+        // without claiming the tablet installed any missing pinned file.
+        let mut added: BTreeSet<_> = initial
+            .files
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !target.contains_key(key))
+            .collect();
+        if !added.is_empty() {
+            if !self.enrollment_additions(pin, &added, |key| read(first, key))? {
                 return Err(stale());
             }
+            added.insert("content");
+        }
+        let valid_addition = |key: &str, bytes: &[u8]| match key.split_once('/') {
+            Some((_, "ink")) => crate::ink::framed(bytes),
+            Some((_, name)) => crate::catalogue::valid_image(name, bytes),
+            None => key == "content",
+        };
+        let mut independent = Files::new();
+        for (key, file) in &initial.files {
             let bytes = read(first, key)?;
-            if !self.verify_entry(pin, key, &bytes)? {
-                if !self.independent_file(pin, key, &bytes)? {
-                    return Err(stale());
-                }
-                independent.insert(key.clone(), file.clone());
+            if self.verify_entry(pin, key, &bytes)? {
+                continue;
             }
+            let accepted = if added.contains(key.as_str()) {
+                valid_addition(key, &bytes)
+            } else {
+                self.independent_file(pin, key, &bytes)?
+            };
+            if !accepted {
+                return Err(stale());
+            }
+            independent.insert(key.clone(), file.clone());
+        }
+        // Stock can finish downloading a sparse page after our first scan.
+        // Only consume captures that strictly complete the pinned snapshot.
+        // An absent file, intervening edit or different ink is not a receipt.
+        let mut missing: BTreeSet<_> = target
+            .into_keys()
+            .filter(|key| !initial.files.contains_key(*key))
+            .collect();
+        if !missing.is_empty() {
+            if !independent.is_empty()
+                || !prior.enrollment_additions(first, &missing, |key| {
+                    self.read_entry(pin, key)?.ok_or_else(stale)
+                })?
+            {
+                return Err(stale());
+            }
+            let mut through = 0;
+            while !missing.is_empty() {
+                let &(id, files) = source.get(through).ok_or_else(stale)?;
+                for key in files.keys() {
+                    let bytes = read(id, key)?;
+                    if !missing.remove(key.as_str())
+                        || !valid_addition(key, &bytes)
+                        || !self.verify_entry(pin, key, &bytes)?
+                    {
+                        return Err(stale());
+                    }
+                }
+                through += 1;
+            }
+            source.drain(..through);
         }
         let mut kind = h.heads[old].kind;
         if !independent.is_empty() {
@@ -780,6 +833,110 @@ fn only_a_complete_capture_advances_the_notebook() {
     fs::remove_file(&log.batches[&0]).unwrap();
     drop(log);
     assert!(fresh(dir.path()).is_err());
+}
+
+#[test]
+fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io::Result<()> {
+    let doc = "11111111-0000-1111-0000-111111111111";
+    let page = "22222222-0000-2222-0000-222222222222";
+    let sheet = format!("{page}/ink");
+    let ink = crate::ink::empty_page(page).unwrap();
+    let content = format!(r#"{{"fileType":"pdf","pages":["{page}"]}}"#);
+    let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+    let old = "03".repeat(16);
+    let writer = "04".repeat(16);
+    let live = "02".repeat(16);
+    let seed = |folder: &Path, id: u8, paper: &[u8], annotation: Option<(&str, &[u8])>| {
+        let mut log = Journal::open(folder, Vault::new(&[id; 16], &[id; 32]).unwrap())?;
+        let files = [
+            ("document", doc.as_bytes()),
+            ("metadata", metadata),
+            ("content", content.as_bytes()),
+            ("pdf", paper),
+        ];
+        log.capture(
+            &hex::encode([id; 16]),
+            files
+                .into_iter()
+                .chain(annotation)
+                .map(|(k, v)| Ok((k.into(), v.to_vec()))),
+            || Ok(()),
+        )?;
+        Ok::<_, io::Error>(log)
+    };
+    let home = tempfile::tempdir()?;
+    let remote = tempfile::tempdir()?;
+    let paper = b"%PDF-1.7\n%%EOF";
+    let mut target = seed(remote.path(), 2, paper, None)?;
+    let pin = target.history.head(&live).unwrap();
+    let unknown = format!("{doc}/ink");
+    for (source, key, bytes) in [
+        (paper.as_slice(), unknown.as_str(), ink.as_slice()),
+        (paper, &sheet, b"invalid"),
+        (b"%PDF-1.6\n%%EOF", &sheet, &ink),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let mut prior = seed(tmp.path(), 1, source, Some((key, bytes)))?;
+        prior.fork_writer(&old, None)?;
+        assert!(target.enroll_from(&writer, &pin, &prior, &old).is_err());
+        assert!(target.history.head(&writer).is_none());
+    }
+    let mut prior = seed(home.path(), 1, paper, Some((&sheet, &ink)))?;
+    prior.fork_writer(&old, None)?;
+    target.enroll_from(&writer, &pin, &prior, &old)?;
+    let tip = target.history.head(&writer).unwrap();
+    drop(target);
+    let mut target = Journal::open(remote.path(), Vault::new(&[2; 16], &[2; 32]).unwrap())?;
+    target.enroll_from(&writer, &pin, &prior, &old)?;
+    assert_eq!(target.history.head(&writer).unwrap(), tip);
+    let (_, packet) = target.prepare_merge(&tip)?.unwrap();
+    let merged = Vault::id(&packet);
+    target.append(&merged, &packet)?;
+    assert!(target.matches_entry(&merged, &sheet, &ink));
+    // The opposite direction must not acknowledge a page the tablet lacks.
+    let tmp = tempfile::tempdir()?;
+    let mut blank = seed(tmp.path(), 1, paper, None)?;
+    blank.fork_writer(&old, None)?;
+    let other = "05".repeat(16);
+    assert!(target.enroll_from(&other, &merged, &blank, &old).is_err());
+    assert!(target.history.head(&other).is_none());
+    // Even if the final bytes match, do not skip an intervening save.
+    for (key, value) in [
+        (sheet.clone(), crate::ink::empty_page(doc).unwrap()),
+        (
+            "metadata".to_owned(),
+            br#"{"type":"DocumentType","parent":"","visibleName":"Edited"}"#.to_vec(),
+        ),
+        (unknown.clone(), ink.clone()),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let mut changed = seed(tmp.path(), 1, paper, None)?;
+        changed.fork_mirror(&old, None)?;
+        changed.capture(&old, [Ok((key, value))], || Ok(()))?;
+        changed.capture(
+            &old,
+            [
+                Ok((sheet.clone(), ink.clone())),
+                Ok(("metadata".into(), metadata.to_vec())),
+            ],
+            || Ok(()),
+        )?;
+        assert!(target.enroll_from(&other, &merged, &changed, &old).is_err());
+        assert!(target.history.head(&other).is_none());
+    }
+    blank.capture(&old, [Ok((sheet.clone(), ink.clone()))], || Ok(()))?;
+    target.enroll_from(&other, &merged, &blank, &old)?;
+    let joined = target.history.head(&other).unwrap();
+    assert!(target.matches_entry(&joined, &sheet, &ink));
+    let edited = crate::ink::empty_page(doc).unwrap();
+    blank.capture(&old, [Ok((sheet.clone(), edited.clone()))], || Ok(()))?;
+    target.enroll_from(&other, &merged, &blank, &old)?;
+    let tip = target.history.head(&other).unwrap();
+    assert_ne!(joined, tip);
+    assert!(target.matches_entry(&tip, &sheet, &edited));
+    target.enroll_from(&other, &merged, &blank, &old)?;
+    assert_eq!(target.history.head(&other).unwrap(), tip);
+    Ok(())
 }
 
 #[test]
