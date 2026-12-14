@@ -167,19 +167,21 @@ describe('move-image', () => {
         })
     }
 
-    test('a rewritten file with a different scene neighbour keeps safe append origins', () => {
+    test.each([true, false])('a rewritten file uses a bounded gap only for a proven first item (linked=%s)', linked => {
         const { doc, itemRef } = imageDoc()
         const lower = doc.blocks.find(block => block.type === 'sceneImageItem')!
         const upper = doc.appendImage(lower.image!, { authorUuid: AUTHOR })
         // The tablet stored the middle placement last, despite its scene position.
         const middle = doc.appendImage(lower.image!, { authorUuid: AUTHOR })
-        middle.leftId = lower.itemId
+        middle.leftId = linked ? lower.itemId : crdtId(0, 0)
         middle.rightId = upper.itemId
         const op: ImageMoveOp = { type: 'move-image', item: itemRef, vertices: lower.image!.vertices }
-        applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR })
-        const moved = RmDocument.parse(doc.serialize()).blocks.at(-1) as SceneImageItemBlock
-        expect(moved.leftId).toEqual(middle.itemId)
-        expect(moved.rightId).toEqual(crdtId(0, 0))
+        const id = applyOps(doc, { shapes: [] }, [op], { authorUuid: AUTHOR }).nativeIds!.get(op)!
+        const reopened = RmDocument.parse(doc.serialize())
+        const moved = reopened.blocks.find(b => b.type === 'sceneImageItem' && b.itemId.part2 === id.clock) as SceneImageItemBlock
+        expect(moved.leftId).toEqual(linked ? crdtId(0, 0) : middle.itemId)
+        expect(moved.rightId).toEqual(linked ? lower.itemId : crdtId(0, 0))
+        expect(reopened.appendFrontier(lower.parentId)).toEqual(linked ? middle.itemId : moved.itemId)
     })
 
     test('leaves ambiguous native item references alone', () => {

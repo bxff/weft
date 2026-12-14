@@ -993,6 +993,54 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
 
+test('moving and restoring ink survives tablet record order and an independent stroke', () => {
+    const tablet = crypto.randomUUID(), authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(tablet)
+    const strokes = [draw(doc, 10, tablet), draw(doc, 20, authorUuid), draw(doc, 30, tablet)]
+    doc.normalizeLayout() // file order 10, 30, 20
+    const base = doc.serialize()
+    const refs = strokes.map(({ itemId }, i) => ({ authorUuid: i === 1 ? authorUuid : tablet, clock: itemId.part2 }))
+    const paint = (bytes: Uint8Array) => [...RmDocument.parse(bytes).tree().walk()]
+        .flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+    // Moving the top two strokes must not allocate the same gap on both writers.
+    const adjacent = [1, 2].map(i => {
+        const page = RmDocument.parse(base)
+        applyOps(page, { shapes: [] }, [{ type: 'transform-ink', items: [
+            { ref: refs[i]!, points: [], translation: { x: 1, y: 0 } },
+        ] }], { authorUuid: crypto.randomUUID() })
+        return page.serialize()
+    })
+    for (const i of [0, 1]) {
+        expect(paint(merge_scene(base, adjacent[i]!, adjacent[1 - i]!, false, [])!)).toEqual([10, 21, 31])
+    }
+    draw(doc, 40)
+    const peer = doc.serialize()
+    for (const move of [true, false]) {
+        const edit = RmDocument.parse(base)
+        const layer = strokes[0]!.parentId
+        const end = edit.appendFrontier(layer)
+        if (move) applyOps(edit, { shapes: [] }, [{
+            type: 'transform-ink', items: [2, 0, 1].map(i => ({ ref: refs[i]!, points: [], translation: { x: 1, y: 0 } })),
+        }], { authorUuid })
+        else applyOps(edit, { shapes: [] }, [
+            { type: 'remove-ink', items: [refs[0]!] }, { type: 'restore-ink', item: refs[0]!, source: strokes[0]!.line! },
+        ], { authorUuid })
+        // None of these replacements is an append at the file frontier.
+        expect(edit.appendFrontier(layer)).toEqual(end)
+        const want = move ? [11, 21, 31] : [10, 20, 30]
+        for (let pass = 0; pass < 2; pass++) {
+            const bytes = edit.serialize()
+            expect(paint(bytes)).toEqual(want)
+            for (const [a, b] of [[bytes, peer], [peer, bytes]] as const) {
+                const ink = paint(merge_scene(base, a, b, false, [])!)
+                expect(ink.filter(x => x !== 40)).toEqual(want)
+                expect(ink).toHaveLength(4)
+            }
+            edit.normalizeLayout()
+        }
+    }
+})
+
 test('the tablet defers old books and rotates verified history, then returns both after an offline request', async () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-window-')), live = join(root, 'tablet')
     const db = join(root, 'relay.db'), config = join(root, 'profile'), ledger = join(root, 'ledger')

@@ -301,6 +301,8 @@ test('native paste, erase, Undo and a later move keep the pen colour and restore
     expect(order()).toEqual([PenColor.HIGHLIGHT, PenColor.RED])
     expect(doc.appendFrontier(above.parentId)).toEqual(above.itemId)
     apply({ type: 'transform-ink', items: [{ ref: twice, points: source.points.map(p => ({ ...p, x: 20 })) }] })
+    expect(order()).toEqual([PenColor.HIGHLIGHT, PenColor.RED])
+    expect(doc.appendFrontier(above.parentId)).toEqual(above.itemId)
     const moved = RmDocument.parse(doc.serialize()).blocks.find(b => b.type === 'sceneLineItem' && b.line?.moveId)
     expect(moved?.type === 'sceneLineItem' && readViewerInkArgb(moved.extraValueData)).toBe(argb)
 })

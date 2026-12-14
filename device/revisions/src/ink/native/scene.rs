@@ -689,7 +689,7 @@ impl<'a> Page<'a> {
         let before = base.input_ranges(&[&local.items, &live.items])?;
         let current = live.input_ranges(&[&base.items, &local.items])?;
         let mut new = Vec::new();
-        let mut gaps = HashMap::<Key, Vec<Key>>::new();
+        let mut gaps = HashSet::new();
         for (&id, item) in &local.items {
             if base.items.get(&id) == Some(item) {
                 continue;
@@ -747,68 +747,105 @@ impl<'a> Page<'a> {
             if right != END
                 && (kind == 15
                     || (kind == 5
-                        && local
-                            .items
-                            .get(&left)
-                            .is_some_and(|old| old.header[3] == 5 && old.links.deleted == 1)))
+                        && [left, right].iter().any(|k| {
+                            local
+                                .items
+                                .get(k)
+                                .is_some_and(|old| old.header[3] == 5 && old.links.deleted == 1)
+                        })))
             {
-                gaps.entry(right).or_default().push(id);
+                gaps.insert(id);
             } else {
                 self.order.push(Record::Item(id));
             }
             new.push(id);
         }
         if !gaps.is_empty() {
-            self.restore_gaps(local, gaps)?;
+            self.restore_gaps(base, local, live, gaps)?;
         }
         Some(new)
     }
 
-    // Browser moves and Undo can replace a tombstone just before its old
-    // neighbour. Keep the file frontier unchanged, even across repeated
-    // offline moves. Never move a peer's record to make a gap fit.
-    fn restore_gaps(&mut self, local: &Self, mut gaps: HashMap<Key, Vec<Key>>) -> Option<()> {
-        let mut last = HashMap::new();
-        let mut before = HashMap::new();
-        for (&id, item) in &local.items {
-            if let Some(previous) = last.insert(item.parent, id) {
-                before.insert(id, previous);
+    // Place a replacement at its native origins without rearranging peer
+    // records. A tablet can serialize by author, so replay the intervals
+    // split by each move instead of using the order in the incoming file.
+    fn restore_gaps(
+        &mut self,
+        base: &Self,
+        local: &Self,
+        live: &Self,
+        gaps: HashSet<Key>,
+    ) -> Option<()> {
+        let mut split = HashMap::new();
+        let mut roots = HashMap::new();
+        for key in &gaps {
+            let added = &local.items[key];
+            let Links { left, right, .. } = added.links;
+            let a = if left == END {
+                None
+            } else {
+                Some(local.items.get(&left)?)
+            };
+            let b = local.items.get(&right)?;
+            let mut origins = a.into_iter().chain([b]);
+            require(
+                origins.clone().all(|x| {
+                    x.parent == added.parent
+                        && matches!(x.header[3], 5 | 15)
+                        && x.links.deleted <= 1
+                }) && (b.links.left == left || a.is_some_and(|a| a.links.right == right))
+                    && origins.any(|x| {
+                        x.header[3] == added.header[3]
+                            && x.links.deleted == 1
+                            && self.items.get(&x.links.id) == Some(x)
+                    })
+                    && split.insert((left, right), *key).is_none(),
+            )?;
+            if !gaps.contains(&left) && !gaps.contains(&right) {
+                require(roots.insert(right, left).is_none())?;
             }
         }
-        for (&right, chain) in &gaps {
-            let next = local.items.get(&right)?;
-            require(
-                matches!(next.header[3], 5 | 15)
-                    && next.links.deleted <= 1
-                    && before.get(&right) == chain.last(),
-            )?;
-            for key in chain {
-                let item = &local.items[key];
-                let left = item.links.left;
-                let old = local.items.get(&left)?;
-                require(
-                    before.get(key) == Some(&left)
-                        && old.header[3] == item.header[3]
-                        && old.links.deleted == 1
-                        && next.parent == item.parent
-                        && (next.links.left == left || old.links.right == right)
-                        && self.items.get(&left) == Some(old),
-                )?;
+        // A tablet can reserialize every placement by author and clock.
+        // Otherwise keep the shared predecessor or require adjacency.
+        let by_author = live
+            .items
+            .iter()
+            .filter(|(_, item)| item.header[3] != 4)
+            .map(|(id, _)| id)
+            .is_sorted();
+        let mut last = HashMap::new();
+        let mut before = HashMap::new();
+        for (&id, item) in &base.items {
+            let prior = last.insert(item.parent, id);
+            if roots.contains_key(&id) {
+                before.insert(id, prior);
             }
         }
         last.clear();
-        let mut ordered = Vec::with_capacity(self.order.len());
+        let mut ordered = Vec::with_capacity(self.order.len() + gaps.len());
         for &record in &self.order {
             if let Record::Item(id) = record {
-                let prev = last.insert(self.items.get(&id)?.parent, id);
-                if let Some(chain) = gaps.remove(&id) {
-                    require(prev == Some(self.items[&chain[0]].links.left))?;
-                    ordered.extend(chain.into_iter().map(Record::Item));
+                let prior = last.insert(self.items.get(&id)?.parent, id);
+                if let Some(&left) = roots.get(&id) {
+                    require(
+                        prior.unwrap_or(END) == left
+                            || before.get(&id) == Some(&prior)
+                            || by_author,
+                    )?;
+                    let mut stack = vec![(left, id)];
+                    while let Some((a, b)) = stack.pop() {
+                        if let Some(mid) = split.remove(&(a, b)) {
+                            stack.push((mid, b));
+                            stack.push((a, mid));
+                        } else if b != id {
+                            ordered.push(Record::Item(b));
+                        }
+                    }
                 }
             }
             ordered.push(record);
         }
-        require(gaps.is_empty())?;
+        require(split.is_empty())?;
         self.order = ordered;
         Some(())
     }

@@ -5,6 +5,8 @@ import {
     writeBlocks,
     Pen,
     crdtId,
+    crdtIdEquals,
+    isEndMarker,
     crdtIdKey,
     lww,
     uuidToBytesLE,
@@ -219,24 +221,67 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
 
 type PaintItem = SceneLineItemBlock | SceneImageItemBlock
 
-// Moves and Undo may reuse a gap only when the file and the scene agree on the
-// neighbours. Otherwise keep the codec's ordinary end-of-layer origins.
-function restorePaintOrder(doc: RmDocument, erased: PaintItem, replacement: PaintItem) {
-    if (doc.blocks.at(-1) !== replacement || erased.deletedLength !== 1) return
-    const at = doc.blocks.indexOf(erased)
-    const next = doc.blocks.find((item, index) => index > at && 'itemId' in item && 'parentId' in item &&
-        crdtIdKey(item.parentId) === crdtIdKey(erased.parentId))
-    if (next === replacement || (next?.type !== 'sceneLineItem' && next?.type !== 'sceneImageItem') || next.deletedLength > 1) return
-    const left = crdtIdKey(erased.itemId), right = crdtIdKey(next.itemId)
-    if (crdtIdKey(next.leftId) !== left && crdtIdKey(erased.rightId) !== right) return
-    const ids = doc.tree().get(erased.parentId)?.children.orderedIds().map(crdtIdKey)
-    const position = ids?.indexOf(left) ?? -1
-    if (position < 0 || ids?.[position + 1] !== right) return
-    replacement.leftId = erased.itemId
-    replacement.rightId = next.itemId
-    // Preserve the last file-order item for future appends.
-    doc.blocks.pop()
-    doc.blocks.splice(at + 1, 0, replacement)
+// Give each placement its own gap immediately before its tombstone.
+// Adjacent strokes can then move independently, even if a tablet rewrites
+// the file in author order. Only use a scene edge with direct origin proof.
+function paintOrder(doc: RmDocument) {
+    const ends = new Map<string, CrdtId>()
+    const slots = new Map<string, CrdtId>()
+    const before = new Map<string, string>()
+    const items = new Map<string, PaintItem | null>()
+    let tree: ReturnType<RmDocument['tree']> | undefined
+
+    function index(parentId: CrdtId, appended: PaintItem) {
+        if (!tree) {
+            const last = new Map<string, string>()
+            for (const block of doc.blocks) {
+                if (!('itemId' in block)) continue
+                const id = crdtIdKey(block.itemId)
+                const parent = crdtIdKey(block.parentId)
+                const prior = last.get(parent)
+                if (prior) before.set(id, prior)
+                last.set(parent, id)
+                const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem'
+                items.set(id, paint && block.deletedLength <= 1 && !items.has(id) ? block : null)
+            }
+            tree = doc.tree()
+        }
+        const order = (tree.get(parentId)?.children.orderedIds() ?? [])
+            .map(id => items.get(crdtIdKey(id))).filter(block => block !== appended)
+        if (order.length < 2) return
+        const linked = (a: PaintItem, b: PaintItem) => crdtIdEquals(b.leftId, a.itemId) || crdtIdEquals(a.rightId, b.itemId)
+        const forced = order.every((b, i) => b && (!i ? isEndMarker(b.leftId) : linked(order[i - 1]!, b)))
+        // Only a complete chain can establish the first position. Two
+        // independent roots or a range tombstone leave that gap unknown.
+        const first = order[0]
+        if (forced && first) slots.set(crdtIdKey(first.itemId), first.leftId)
+        for (let i = 1; i < order.length; i++) {
+            const left = order[i - 1], right = order[i]
+            if (!left || !right || !linked(left, right)) continue
+            const to = crdtIdKey(right.itemId)
+            if (forced || before.get(to) === crdtIdKey(left.itemId)) slots.set(to, left.itemId)
+        }
+    }
+
+    return (erased: PaintItem, replacement: PaintItem) => {
+        const parent = crdtIdKey(erased.parentId)
+        // The batch allocator assumes every new item goes at the end.
+        replacement.leftId = ends.get(parent) ?? replacement.leftId
+        if (!ends.has(parent)) index(erased.parentId, replacement)
+        const target = crdtIdKey(erased.itemId)
+        const left = slots.get(target)
+        if (!left || doc.blocks.at(-1) !== replacement || erased.deletedLength !== 1) {
+            ends.set(parent, replacement.itemId)
+            return
+        }
+        ends.set(parent, replacement.leftId)
+        replacement.leftId = left
+        replacement.rightId = erased.itemId
+        slots.set(target, replacement.itemId)
+        slots.set(crdtIdKey(replacement.itemId), left)
+        doc.blocks.pop()
+        doc.blocks.splice(doc.blocks.indexOf(erased), 0, replacement)
+    }
 }
 
 function applyLocalOps(
@@ -532,7 +577,7 @@ function applyLocalOps(
                     const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
                         : doc.appendImage(source, owner)
                     if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
-                    if (op.type === 'restore-ink') restorePaintOrder(doc, block, restored)
+                    if (op.type === 'restore-ink') paintOrder(doc)(block, restored)
                     result.nativeIds ??= new Map()
                     result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: restored.itemId.part2 })
                     break
@@ -544,7 +589,7 @@ function applyLocalOps(
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
                 doc.tombstone(block.itemId)
-                restorePaintOrder(doc, block, moved)
+                paintOrder(doc)(block, moved)
                 result.nativeIds ??= new Map()
                 result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
@@ -605,6 +650,7 @@ function applyLocalOps(
             case 'transform-ink': {
                 // Adjacent journal entries can share allocation. Other ops
                 // can mint IDs or change the file-order frontier.
+                const place = paintOrder(doc)
                 let move = op
                 let resolver = new RefResolver(doc)
                 let registered = false
@@ -635,6 +681,7 @@ function applyLocalOps(
                             const moved = append(line, block.parentId)
                             moved.extraValueData = block.extraValueData
                             doc.tombstone(id)
+                            place(block, moved)
                             if (!registered) {
                                 registered = true
                                 resolver = new RefResolver(doc)
