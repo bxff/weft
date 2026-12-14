@@ -15,8 +15,10 @@ use std::{
 #[cfg(feature = "relay")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum SiblingCapture {
+    /// Some bytes are still only on the stock filesystem.
     Pending,
-    WaitingForImage,
+    /// Safe for another stock pass, but not for sidecar removal.
+    Captured,
     Merged(String),
 }
 

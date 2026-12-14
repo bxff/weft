@@ -115,14 +115,20 @@ impl Journal {
         if !h.accepts_writer(stock, true) || !h.accepts_writer(&writer, true) {
             return Err(stale());
         }
-        if !h.is_confirmed(&live)
-            || !h.is_confirmed(&primary)
-            || previous.as_ref().is_some_and(|p| !h.is_confirmed(p))
-            || h.needs_merge(&primary).map_err(io::Error::other)?
-        {
-            return Ok(Pending);
-        }
         let last = previous.as_deref().unwrap_or(&live);
+        let settled =
+            h.is_confirmed(&primary) && !h.needs_merge(&primary).map_err(io::Error::other)?;
+        if !h.is_confirmed(&live) || !h.is_confirmed(last) {
+            // Publication may be offline. Release the stock generation
+            // only for the exact inputs already in the durable journal.
+            for key in keys {
+                if !self.verify_entry(last, key, &read(key)?)? {
+                    return Ok(Pending);
+                }
+            }
+            verify()?;
+            return Ok(Captured);
+        }
         let pending = previous.is_some() && h.needs_merge(last).map_err(io::Error::other)?;
         let content = |id| self.read(id, "content")?.ok_or_else(stale);
         let current = content(&primary)?;
@@ -207,12 +213,9 @@ impl Journal {
                     }
                 }
             }
-            if missing.is_empty() {
-                return Ok(Pending);
-            }
-            if missing.values().any(Option::is_none) {
+            if missing.is_empty() || missing.values().any(Option::is_none) {
                 verify()?;
-                return Ok(if saved { WaitingForImage } else { Pending });
+                return Ok(if saved { Captured } else { Pending });
             }
             let images = missing.into_iter().map(|(key, version)| {
                 let bytes = read(&key)?;
@@ -222,11 +225,11 @@ impl Journal {
                 Ok((key, bytes))
             });
             self.capture(&writer, images, verify)?;
-            return Ok(Pending);
+            return Ok(if saved { Captured } else { Pending });
         }
         if saved {
             verify()?;
-            return Ok(Merged(live));
+            return Ok(if settled { Merged(live) } else { Captured });
         }
         self.fork_mirror(&writer, Some(&live))?;
         if let Some(d) = self.delivery(&writer, false)? {
@@ -236,7 +239,7 @@ impl Journal {
             .into_iter()
             .map(|key| Ok((key.to_owned(), read(key)?)));
         self.capture(&writer, inputs, verify)?;
-        Ok(Pending)
+        Ok(Captured)
     }
 
     /// Two offline tablets can register the same book under different

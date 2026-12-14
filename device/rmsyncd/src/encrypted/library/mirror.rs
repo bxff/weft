@@ -54,12 +54,25 @@ impl Directory {
         let mut trashed = BTreeSet::new();
         let mut captured = false;
         let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
-            if !native.metadata && native.markers.is_empty() && restore::absent(&root.join(doc))? {
-                let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
-                if tagged && native.backing {
-                    return Err(invalid());
+            if !native.metadata && native.markers.is_empty() {
+                let folder = root.join(doc);
+                if restore::absent(&folder)? {
+                    let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
+                    if tagged && native.backing {
+                        return Err(invalid());
+                    }
+                    return Ok(tagged);
                 }
-                return Ok(tagged);
+                // Metadata is the last file installed. Route a partial
+                // enrollment back through join, which verifies the marker,
+                // pinned revision and every staged file before publishing.
+                if let Some(Some(book)) = self.opened.get(doc) {
+                    let writer =
+                        relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
+                    if !restore::absent(&folder.join(format!(".weft-enroll-{writer}")))? {
+                        return Ok(false);
+                    }
+                }
             }
             let hidden = self.hidden.contains(doc);
             let Some((files, trash)) = trash_files(store, doc, native, hidden)? else {
@@ -346,7 +359,15 @@ impl Notebook {
                 },
                 || {
                     copy.verify()?;
-                    if inventory(root, &self.document)? != self.stamps {
+                    if inventory(root, &self.document)? != self.stamps
+                        || files.values().any(|(path, stamp)| {
+                            path.symlink_metadata()
+                                .ok()
+                                .and_then(|m| FileStamp::from_metadata(&m))
+                                .as_ref()
+                                != Some(stamp)
+                        })
+                    {
                         return Err(invalid());
                     }
                     Ok(())
@@ -360,7 +381,7 @@ impl Notebook {
         use weft_revisions::SiblingCapture;
         let live = match ready {
             SiblingCapture::Pending => return Err(pending()),
-            SiblingCapture::WaitingForImage => return Ok(changed),
+            SiblingCapture::Captured => return Ok(changed),
             SiblingCapture::Merged(live) => live,
         };
         if !copy.deliver {
@@ -932,5 +953,108 @@ async fn retained_private_stock_rename() -> io::Result<()> {
     let proposed = directory.moves.apply(&mut entries);
     assert_eq!(name()?, "Renamed");
     assert!(proposed);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Result<()> {
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"12","version":1,"lastModified":"10"}"#;
+    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
+    for stage in 0..3 {
+        let tmp = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let root = live.path();
+        let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+        let scope = "01".repeat(16);
+        let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, true);
+        fs::create_dir(dir.path.join(&scope))?;
+        let mut log = Journal::open(
+            &dir.path.join(&scope),
+            Vault::new(&[1; 16], &[2; 32]).unwrap(),
+        )?;
+        let pdf = b"%PDF-1.7\n%%EOF";
+        log.capture(
+            &scope,
+            [
+                ("document", doc.as_bytes()),
+                ("metadata", metadata.as_bytes()),
+                ("content", content),
+                ("pdf", pdf),
+            ]
+            .map(|(k, v)| Ok((k.into(), v.to_vec()))),
+            || Ok(()),
+        )?;
+        let pin = log.history().head(&scope).unwrap();
+        log.receive(&pin, &log.packet(&pin)?, &scope, "new")?;
+        let folder = root.join(doc);
+        fs::create_dir(&folder)?;
+        fs::write(folder.join(format!(".weft-enroll-{writer}")), &pin)?;
+        if stage >= 1 {
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::write(
+                folder.join(format!(".weft-enroll-{writer}.part")),
+                b"partial",
+            )?;
+        }
+        if stage == 2 {
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            fs::write(root.join(format!(".weft-install-{writer}-{doc}")), metadata)?;
+            log.fork_mirror(&writer, Some(&pin))?;
+        }
+        let key = Book {
+            library: scope.clone(),
+            key: "02".repeat(32),
+            kind: "pdf".into(),
+            revision: pin,
+        };
+        let signal = relay::Signal::new(&log);
+        signal
+            .recording
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reg = Registry::default();
+        reg.lock()
+            .unwrap()
+            .insert(doc.into(), (scope.clone(), signal));
+        dir.local.deferred.insert(scope, 0);
+        let log = Arc::new(Mutex::new(log));
+        dir.opened
+            .insert(doc.into(), Some(OpenBook::new(&key, &log)));
+        let entries = [Entry {
+            document: doc.into(),
+            metadata: metadata.into(),
+            excluded: false,
+            book: Some(key),
+            indexed: None,
+        }];
+        let mut pass = async || {
+            dir.mirror(
+                &entries,
+                &reg,
+                &stock,
+                &|| true,
+                false,
+                (&sync, &mut vec![]),
+            )
+            .await
+        };
+        assert!(pass().await?);
+        assert_eq!(
+            fs::read(root.join(format!("{doc}.metadata")))?,
+            metadata.as_bytes()
+        );
+        let remote = metadata.replace("12", "13");
+        let path = root.join(format!("{doc}.metadata.remote"));
+        fs::write(&path, &remote)?;
+        assert!(!pass().await?);
+        assert!(!pass().await?);
+        let log = log.lock().unwrap();
+        let tip = log
+            .history()
+            .head(&relay::Relay::sibling_writer(&writer))
+            .unwrap();
+        assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
+        assert_eq!(fs::read(&path)?, remote.as_bytes());
+    }
     Ok(())
 }

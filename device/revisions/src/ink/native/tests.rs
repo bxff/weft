@@ -731,14 +731,14 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     assert_eq!(observe(&mut log, photo(), &[])?, Pending);
     assert_eq!(log.ids().len(), 2);
     confirm(&mut log)?;
-    assert_eq!(observe(&mut log, photo(), &[])?, Pending);
+    assert_eq!(observe(&mut log, photo(), &[])?, Captured);
     let incoming = log.history().head(&sibling).unwrap();
-    assert_eq!(observe(&mut log, photo(), &[])?, Pending);
+    assert_eq!(observe(&mut log, photo(), &[])?, Captured);
     confirm(&mut log)?;
     drop(log);
     let mut log = open()?;
     assert_eq!(observe(&mut log, page(0).data, &[])?, Pending);
-    assert_eq!(observe(&mut log, photo(), &[])?, WaitingForImage);
+    assert_eq!(observe(&mut log, photo(), &[])?, Captured);
     log.capture(&stock, [Ok((asset.clone(), png.clone()))], || Ok(()))?;
     merge(&mut log, &stock)?;
     confirm(&mut log)?;
@@ -751,7 +751,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
     confirm(&mut log)?;
     assert_eq!(log.read(&incoming, &key)?, Some(photo()));
-    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Pending);
+    assert_eq!(observe(&mut log, edited.data.clone(), &png)?, Captured);
     merge(&mut log, &sibling)?;
     confirm(&mut log)?;
     let tip = log.history().head(&live).unwrap();
