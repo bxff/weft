@@ -84,11 +84,12 @@ async function replay(page: Page, action: 'Undo' | 'Redo') {
     await page.getByRole('menuitem', { name: new RegExp('^' + action + '\\b') }).click()
 }
 
-async function saved(page: Page) {
-    // Autosync can complete before the local save notice is painted.
-    const sync = button(page, 'Sync')
-    await sync.click()
-    await expect(sync).toBeEnabled()
+async function publish(page: Page, edit: () => Promise<unknown>) {
+    // The local save notice can disappear before the next frame.
+    await Promise.all([
+        page.waitForResponse(r => r.request().method() === 'PUT' && r.ok()),
+        edit(),
+    ])
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
 
@@ -105,30 +106,29 @@ for (const absent of [false, true]) test(`restore an attached arrow after its ta
     }
     await draw('r', 320, 250, 120, 100)
     await draw('r', 780, 250, 120, 100)
-    await draw('a', 380, 300, 460, 0)
-    await saved(page)
+    await publish(page, () => draw('a', 380, 300, 460, 0))
     const arrow = page.locator('.tl-shape[data-shape-type=arrow]')
     const span = async () => (await arrow.boundingBox())!.width
     const width = await span()
     expect(width).toBeGreaterThan(250)
     await replay(page, 'Undo')
     await expect(arrow).toHaveCount(0)
-    await replay(page, 'Redo')
-    await saved(page)
+    await publish(page, () => replay(page, 'Redo'))
     expect(await span()).toBeCloseTo(width, 0)
     if (absent) {
-        await replay(page, 'Undo')
+        await publish(page, () => replay(page, 'Undo'))
         await expect(arrow).toHaveCount(0)
-        await saved(page)
     }
 
     const peer = await browser.newPage()
     await login(peer)
     await unlock(peer, key)
     await openNotebook(peer, 'Diagram')
-    await peer.mouse.click(780, 305)
-    await peer.keyboard.press('Delete')
-    await saved(peer)
+    const boxes = peer.locator('.tl-shape[data-shape-type=geo]')
+    await expect(boxes).toHaveCount(2)
+    const target = (await boxes.nth(1).boundingBox())!
+    await peer.mouse.click(target.x + target.width / 2, target.y + 1)
+    await publish(peer, () => peer.keyboard.press('Delete'))
     await peer.close()
     await page.bringToFront()
     await expect(page.locator('.tl-shape[data-shape-type=geo]')).toHaveCount(1, { timeout: 12000 })
@@ -159,8 +159,7 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
         await page.mouse.move(x, y)
         await page.mouse.down()
         await page.mouse.move(x - 100, y + 70, { steps: 8 })
-        await page.mouse.up()
-        await saved(page)
+        await publish(page, () => page.mouse.up())
 
         const other = await browser.newPage()
         await login(other)
@@ -173,8 +172,7 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
             await page.context().setOffline(true)
             await peer.click()
             for (const key of ['ArrowLeft', 'ArrowRight']) {
-                await other.keyboard.press('Shift+' + key)
-                await saved(other)
+                await publish(other, () => other.keyboard.press('Shift+' + key))
             }
         }
         if (change === 'delete') {
@@ -184,9 +182,8 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
         } else {
             await peer.dblclick()
             await other.keyboard.type('Peer')
-            await other.keyboard.press('Escape')
+            await publish(other, () => other.keyboard.press('Escape'))
             await expect(peer).toContainText('Peer')
-            await saved(other)
         }
         if (change === 'move and return') await page.context().setOffline(false)
         await page.bringToFront()
@@ -195,9 +192,9 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
         await check()
         await other.close()
         for (const action of ['Undo', 'Redo'] as const) {
-            await replay(page, action)
+            if (change === 'text') await publish(page, () => replay(page, action))
+            else await replay(page, action)
             if (change !== 'delete') {
-                if (change === 'text') await saved(page)
                 const moved = change !== 'text' || action === 'Redo'
                 expect((await label.boundingBox())!.x).toBeCloseTo(box.x - (moved ? 100 : 0), 0)
             }
@@ -476,13 +473,11 @@ async function eraseAndRestore(page: Page, kind: 'draw' | 'image') {
     const shape = page.locator('.tl-shape[data-shape-type=' + kind + ']')
     await expect(shape).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
-    await page.keyboard.press('Delete')
+    await publish(page, () => page.keyboard.press('Delete'))
     await expect(shape).toHaveCount(0)
-    await saved(page)
     for (const action of ['Undo', 'Redo', 'Undo'] as const) {
-        await replay(page, action)
+        await publish(page, () => replay(page, action))
         await expect(shape).toHaveCount(action === 'Undo' ? 1 : 0)
-        await saved(page)
     }
     if (kind === 'draw') await page.keyboard.press('ControlOrMeta+a')
     else await shape.click()

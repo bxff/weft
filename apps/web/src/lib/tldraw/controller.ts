@@ -2650,15 +2650,14 @@ export class StudioController {
         opacityWrite?: { opacity: number; opacityVersion: OpVersion },
         version = this.shapeEditVersion(shape.id),
     ): LocalOp | null | typeof RETRY_TEXT_PROJECTION {
-        const previous = shape.type === 'arrow'
-            ? this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id)?.props
-            : undefined
+        const kind = shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind']
+        const prior = this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id && record.kind === kind)
         const page = isPageId(shape.parentId) ? undefined : this.editor.getShapePageTransform(shape)
         const base: Omit<OverlayShape, 'rendered' | 'state'> = {
             shapeId: shape.id,
-            kind: shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind'],
+            kind,
             props: shape.type === 'arrow' ? arrowRecordProps(this.editor, shape,
-                previous && typeof previous === 'object' ? previous : undefined) : shape.props,
+                prior?.props && typeof prior.props === 'object' ? prior.props : undefined) : shape.props,
             x: page?.e ?? shape.x,
             y: page?.f ?? shape.y,
             rotation: page ? Math.atan2(page.b, page.a) : shape.rotation,
@@ -2668,6 +2667,14 @@ export class StudioController {
             renderRevision: hashOf(shape, this.editor),
             version,
         }
+        // Capture both writers before a rebase. A replica applying this edit
+        // may have a different predecessor, even with identical visible fields.
+        const sameProps = prior && isEqual(prior.props, base.props)
+        const samePose = prior && prior.x === base.x && prior.y === base.y && prior.rotation === base.rotation
+        if (sameProps && samePose && !orderVersion && !opacityWrite && prior.state === 'live' &&
+            prior.coordinateSpace === base.coordinateSpace && prior.renderRevision === base.renderRevision) return null
+        base.propsVersion = sameProps ? prior.propsVersion ?? prior.version : version
+        base.poseVersion = samePose ? prior.poseVersion ?? prior.version : version
 
         switch (shape.type) {
             case 'draw': {

@@ -1,5 +1,6 @@
 import { getArrowInfo, isEqual, type Editor, type TLBinding, type TLShape, type TLShapeId, type TLRichText } from 'tldraw'
 import type { OverlayDocument } from '@weft/sync-engine'
+import { arrowRecordProps } from './arrow-persistence'
 
 type Field = 'pose' | 'props' | 'opacity' | 'index'
 type Owners = Partial<Record<Field, number>>
@@ -81,11 +82,14 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
             endpoints.set(binding, { x, y })
         }
     })
+    const pose = ({ x, y, rotation, parentId }: TLShape) => ({ x, y, rotation, parentId })
+    // A refresh fills in fallback coordinates for bound arrow ends. Compare
+    // the same resolved endpoints and links that the journal stores.
+    const props = (shape: TLShape) => shape.type === 'arrow' ? arrowRecordProps(editor, shape) : shape.props
+    const fields = (shape: TLShape) => ({ type: shape.type, ...pose(shape), props: props(shape), opacity: shape.opacity, index: shape.index })
     // The opposite replay may undo only the record this replay installed.
     // null means the gesture was skipped in full, including its bindings.
-    const applied = new WeakMap<TLShape, TLShape | null>()
-    const pose = ({ x, y, rotation, parentId }: TLShape) => ({ x, y, rotation, parentId })
-    const fields = (shape: TLShape) => ({ type: shape.type, ...pose(shape), props: shape.props, opacity: shape.opacity, index: shape.index })
+    const applied = new WeakMap<TLShape, ReturnType<typeof fields> | null>()
     const guarded: typeof apply = (diff, options) => {
         if (!isReplayingHistory(editor)) return apply.call(store, diff, options)
         const { added, updated, removed } = diff
@@ -102,7 +106,7 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
             const live = editor.getShape(prior.id)
             const expected = applied.get(prior)
             if (!live || live.meta.detached || expected === null || !history.owns(prior) ||
-                !isEqual(fields(live), fields(expected ?? prior))) {
+                !isEqual(fields(live), expected ?? fields(prior))) {
                 applied.set(prior, null)
                 preserved.add(prior.id)
                 delete removed[prior.id]
@@ -129,7 +133,8 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
             }
             const target = { ...live }
             if (history.owns(from, 'pose') && !isEqual(pose(from), pose(to)) && isEqual(pose(from), pose(live))) Object.assign(target, pose(to))
-            for (const key of ['props', 'index', 'opacity', 'isLocked'] as const) {
+            if (history.owns(from, 'props') && !isEqual(from.props, to.props) && isEqual(props(from), props(live))) target.props = to.props
+            for (const key of ['index', 'opacity', 'isLocked'] as const) {
                 if (key !== 'isLocked' && !history.owns(from, key)) continue
                 if (!isEqual(from[key], to[key]) && isEqual(from[key], live[key])) Object.assign(target, { [key]: to[key] })
             }
@@ -163,7 +168,8 @@ export function guardHistory(editor: Editor, history: CanvasHistory, replayText:
         }
         apply.call(store, diff, options)
         for (const shape of creating) {
-            applied.set(shape, added[shape.id] ? editor.getShape(shape.id) ?? null : null)
+            const installed = added[shape.id] && editor.getShape(shape.id)
+            applied.set(shape, installed ? fields(installed) : null)
         }
     }
     store.applyDiff = guarded

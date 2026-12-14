@@ -212,16 +212,6 @@ function applyLocalOps(
     const resolve = <T extends LayerRef>(ref: T) =>
         ref.clock > high && ref.authorUuid === opts.plannedAuthor ? { ...ref, authorUuid: opts.authorUuid } : ref
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
-        // The projection is written as one piece. Undo needs the last writer of
-        // each part even when several saves arrive in a single download.
-        if (existing && compareVersion(shape.version, existing.version) > 0) {
-            const { propsVersion, poseVersion, ...next } = shape
-            shape = next
-            if (JSON.stringify(existing.props) === JSON.stringify(shape.props))
-                shape.propsVersion = existing.propsVersion ?? existing.version
-            if (existing.x === shape.x && existing.y === shape.y && existing.rotation === shape.rotation)
-                shape.poseVersion = existing.poseVersion ?? existing.version
-        }
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
     }
@@ -263,9 +253,11 @@ function applyLocalOps(
                     const edited = mergeShapeOpacity({ ...op.shape, rendered: existing.rendered, state: 'live' }, existing, deletedAt)
                     const opacityWritten = edited.opacity !== undefined && (existing.opacity === undefined ||
                         compareVersion(edited.opacityVersion ?? edited.version, existing.opacityVersion ?? existing.version) > 0)
-                    // The stored pose format can change without changing the projected ink.
-                    if (opacityWritten || edited.coordinateSpace !== existing.coordinateSpace ||
-                        edited.version.actor !== existing.version.actor) {
+                    // A later edit can return to this projection on another branch.
+                    // Its declared field writers still win. Legacy projections
+                    // from the same writer can remain a no-op.
+                    if (edited.propsVersion || edited.poseVersion || opacityWritten ||
+                        edited.coordinateSpace !== existing.coordinateSpace || edited.version.actor !== existing.version.actor) {
                         upsert(mergeBrowserOrder(edited, existing, deletedAt), existing)
                     } else {
                         const next = mergeBrowserOrder(existing, op.shape, deletedAt)

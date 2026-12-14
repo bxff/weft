@@ -87,6 +87,26 @@ describe('deterministic convergence of concurrent same-id upserts', () => {
         expect(canonical.shapes[0]!.version).toEqual({ ts: 30, actor: 'b' })
     })
 
+    test('an identical legacy projection from a different writer owns both fields', () => {
+        const first = upsert('shape:x', { ts: 1, actor: 'a' }, 1)
+        const second = upsert('shape:x', { ts: 2, actor: 'b' }, 1)
+        for (const order of permutations([first, second])) {
+            expect(replay(order).shapes).toEqual([second])
+        }
+    })
+
+    test('a fork returning to the same projection keeps the writers declared by its editor', () => {
+        const first = upsert('shape:x', { ts: 1, actor: 'a' }, 1)
+        const changed = upsert('shape:x', { ts: 2, actor: 'a' }, 2)
+        const concurrent = upsert('shape:x', { ts: 3, actor: 'b' }, 1)
+        const restored = upsert('shape:x', { ts: 4, actor: 'a' }, 1)
+        restored.propsVersion = restored.version
+        restored.poseVersion = first.version
+        for (const order of permutations([first, changed, concurrent, restored])) {
+            expect(replay(order).shapes).toEqual([restored])
+        }
+    })
+
     test('different ids never conflict (union-by-id)', () => {
         const ops = [
             upsert('shape:a', { ts: 1, actor: 'a' }),
@@ -105,6 +125,16 @@ describe('deterministic convergence of concurrent same-id upserts', () => {
 })
 
 describe('delete vs upsert LWW (versioned tombstone)', () => {
+    test('recreating the same projection survives a late delete of the original', () => {
+        const first = upsert('shape:x', { ts: 1, actor: 'a' }, 1)
+        const remove = del('shape:x', { ts: 2, actor: 'a' })
+        const recreated = upsert('shape:x', { ts: 3, actor: 'a' }, 1)
+        recreated.propsVersion = recreated.poseVersion = recreated.version
+        for (const order of permutations([first, remove, recreated])) {
+            expect(replay(order).shapes).toEqual([recreated])
+        }
+    })
+
     test('a stale upsert after a delete does NOT resurrect', () => {
         const create = upsert('shape:x', { ts: 100, actor: 'a' })
         const remove = del('shape:x', { ts: 200, actor: 'a' })
