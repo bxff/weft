@@ -939,7 +939,10 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
         (false, true, true),
         (true, false, true),
     ] {
-        for (observed, first) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (observed, explicit, first) in [(false, false), (false, true), (true, false)]
+            .into_iter()
+            .flat_map(|(mirror, tombstone)| [false, true].map(|first| (mirror, tombstone, first)))
+        {
             let dir = tempfile::tempdir()?;
             let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
             let (live, writer, stock) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
@@ -970,10 +973,14 @@ fn stock_copy_before_or_after_offline_undo() -> std::io::Result<()> {
             let mut early = page(2);
             stroke(&mut early, (2, 14), END, 0, false);
             save(&mut log, &writer, &early)?;
-            save(&mut log, &writer, &blank)?;
+            let mut later = page(2);
+            if explicit {
+                stroke(&mut later, (2, 14), END, 0, true);
+            }
+            save(&mut log, &writer, &later)?;
             if additional {
-                let mut later = page(2);
-                stroke(&mut later, (1, 16), END, 2, false);
+                let left = if explicit { (2, 14) } else { END };
+                stroke(&mut later, (1, 16), left, 2, false);
                 save(&mut log, &writer, &later)?;
             }
             if first {

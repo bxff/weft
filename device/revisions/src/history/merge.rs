@@ -4,6 +4,13 @@ use super::*;
 
 const OVERLAP: &str = "Overlapping edits";
 
+// Omitted pens leave no mark to merge. An explicit erase of an offline
+// addition must be witnessed before the scene can apply the tombstone.
+enum Undo {
+    Omission,
+    Explicit { scope: [u8; 32], raw: bool },
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct PageMerge {
     key: String,
@@ -17,7 +24,7 @@ pub struct PageMerge {
     retry: Option<([u8; 32], bool)>,
     aliases: Vec<ink::Portable>,
     needs_original: bool,
-    undo: bool,
+    undo: Option<Undo>,
     result: Option<Vec<u8>>,
     observation: Option<ink::Observation>,
 }
@@ -196,6 +203,18 @@ impl History {
             }
             Ok(saves)
         };
+        let mut undo = None;
+        if prior != live
+            && draft != live
+            && self.heads[&self.entries[source].header.branch].kind == Action::Replica
+            && self.file_saves_since(source, &base, &key).nth(1).is_some()
+            && self.observed_ink(parent, self.origin(source)?.1, &key)
+        {
+            check = replaced_saves(source, &base)?;
+            if !check.is_empty() {
+                undo = Some(Undo::Omission);
+            }
+        }
         let mut observation = None;
         let quick = if prior == draft || draft == live {
             Some(live.clone())
@@ -243,6 +262,13 @@ impl History {
                 needs_original = true;
                 merged = ink::reconcile(&prior, &draft, &live, ink::Origin::Recheck, &assets);
             }
+            if aliases.is_empty() && merged.is_none() && undo.is_some() {
+                let ink::Origin::Replica { scope, raw, .. } = origin else {
+                    return Err(OVERLAP);
+                };
+                undo = Some(Undo::Explicit { scope, raw });
+                merged = Some(live.clone());
+            }
             let witness = if merged.is_none() {
                 // A tablet can save a conflicting stroke and erase it offline.
                 // Only one intervening version can prove that erase unambiguously.
@@ -267,6 +293,7 @@ impl History {
                 None
             };
             if !aliases.is_empty() || retry.is_some() {
+                undo = None;
                 // A native Undo can drop both a pen and its author table.
                 // Check only versions followed by a replacement since this fork.
                 check = replaced_saves(parent, self.origin(source)?.1)?;
@@ -274,20 +301,6 @@ impl History {
             check.extend(witness);
             merged
         };
-        // A stock copy may publish a stroke before the writer's offline
-        // Undo. Compare only live additions absent from the current draft.
-        let mut undo = false;
-        if prior != live
-            && draft != live
-            && result.is_some()
-            && aliases.is_empty()
-            && self.heads[&self.entries[source].header.branch].kind == Action::Replica
-            && self.file_saves_since(source, &base, &key).nth(1).is_some()
-            && self.observed_ink(parent, self.origin(source)?.1, &key)
-        {
-            check = replaced_saves(source, &base)?;
-            undo = !check.is_empty();
-        }
         Ok(PageMerge {
             key,
             tips: (parent.to_owned(), source.to_owned()),
@@ -299,11 +312,11 @@ impl History {
             retry,
             aliases,
             needs_original,
-            undo,
-            baseline: (undo
+            baseline: (undo.is_some()
                 || retry.is_some()
                 || overlays[0].is_some() && overlays[0] != overlays[1])
                 .then_some(prior),
+            undo,
             result,
             observation,
         })
@@ -320,15 +333,30 @@ impl PageMerge {
         if hash(Some(previous)) != self.check.last().map(|(_, print)| *print) {
             return Err(STALE);
         }
-        if self.undo {
-            ink::offline_undo(
-                self.baseline.as_deref().ok_or(STALE)?,
-                &self.draft,
-                previous,
-                self.result.as_mut().ok_or(STALE)?,
-            )
-            .ok_or(OVERLAP)?;
+        if let Some(undo) = &self.undo {
+            let prior = self.baseline.as_deref().ok_or(STALE)?;
+            let ink = self.result.as_mut().ok_or(STALE)?;
+            ink::offline_undo(prior, &self.draft, previous, ink).ok_or(OVERLAP)?;
             self.check.pop();
+            if let Undo::Explicit { scope, raw } = *undo {
+                if self.check.is_empty() {
+                    // A matching pen is now erased on both inputs. All other
+                    // changes must still pass the ordinary scene rules.
+                    *ink = ink::reconcile(
+                        prior,
+                        &self.draft,
+                        ink,
+                        ink::Origin::Replica {
+                            scope,
+                            raw,
+                            bare: false,
+                            previous: None,
+                        },
+                        &self.assets,
+                    )
+                    .ok_or(OVERLAP)?;
+                }
+            }
             return Ok(());
         }
         if let Some((scope, raw)) = self.retry {

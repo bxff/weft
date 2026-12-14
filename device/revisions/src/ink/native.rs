@@ -428,19 +428,28 @@ pub(crate) fn offline_undo(
         }
         Slots::new(&names, &target)
     };
-    let occupied = |bytes: &[u8]| ranges(&Page::read(bytes, &aligned(bytes)?)?.items);
-    let (base, draft) = (occupied(base)?, occupied(draft)?);
+    let base = ranges(&Page::read(base, &aligned(base)?)?.items)?;
+    let local = Page::read(draft, &aligned(draft)?)?;
+    let draft = ranges(&local.items)?;
     let saved = Page::read(previous, &aligned(previous)?)?;
     let mut changed = false;
     for (&id, line) in &mut page.items {
         if matches!(line.value, Value::Line(..))
             && id.0 != 0
             && covering(&base, id).is_none()
-            && covering(&draft, id).is_none()
             && saved.items.get(&id) == Some(line)
         {
             require(!page.unbound.contains_key(&id) && !saved.unbound.contains_key(&id))?;
-            *line = line.erase(line.header);
+            *line = match covering(&draft, id) {
+                None => line.erase(line.header),
+                Some(key) => {
+                    let item = local.items.get(&key)?;
+                    if !matches!(item.header[3], 5 | 8) || *item != line.erase(item.header) {
+                        continue;
+                    }
+                    *item
+                }
+            };
             changed = true;
         }
     }
