@@ -116,9 +116,16 @@ export class SyncWindow {
     return this.db.query("SELECT 1 FROM temp.uploads WHERE user=? AND scope=? AND expires>?").get(user, scope, Date.now());
   }
 
-  private eligible(scope: string, book: Book, limit: number, need: ReturnType<SyncWindow["waiting"]>) {
+  // Browsers don't report opens on Plus. A Free account has only terminal
+  // subscriptions. Start the age test at the last downgrade, even for a book
+  // first surveyed after cancellation. Storage pressure still uses real recency.
+  private freeSince(user: string) {
+    return creemLedger(this.db).forUser(user).reduce((latest, row) => Math.max(latest, row.updated), 0);
+  }
+
+  private eligible(scope: string, book: Book, limit: number, need: ReturnType<SyncWindow["waiting"]>, freeSince: number) {
     if (scope === need?.scope || Date.now() - book.returned < 5 * 60_000) return false;
-    return Date.now() - book.used >= WINDOW || !!need && need.growth <= limit && book.used < need.priority;
+    return Date.now() - Math.max(book.used, freeSince) >= WINDOW || !!need && need.growth <= limit && book.used < need.priority;
   }
 
   // Challenge every ciphertext in a stable order. The tablet's local insert
@@ -133,7 +140,7 @@ export class SyncWindow {
     // Staging a directory packet does not move its head. A refused
     // registration may need this very proof to make room for its retry.
     if (expires <= Date.now() || book?.used !== used || book.state !== state || this.log.sequence(user, scope) !== seq ||
-        (state === "returning" ? book.device !== device : this.plan(user) !== "free" || !this.eligible(scope, book, limit, this.waiting(user, limit))) ||
+        (state === "returning" ? book.device !== device : this.plan(user) !== "free" || !this.eligible(scope, book, limit, this.waiting(user, limit), this.freeSince(user))) ||
         this.log.sequence(user, root) !== grant.rootSeq ||
         this.staged(user, scope)) throw retry();
     const hash = new Bun.CryptoHasher("sha256").update(nonce);
@@ -286,10 +293,11 @@ export class SyncWindow {
           }
         }
         const need = this.waiting(user, limit);
+        const freeSince = plan === "free" ? this.freeSince(user) : 0;
         for (const { scope, replica, book, opened } of candidates.sort((a, b) =>
           rank(a.scope) - rank(b.scope) || Number(b.book.state === "returning") - Number(a.book.state === "returning")
             || a.book.used - b.book.used)) {
-          if (book.state === "online" && (plan !== "free" || !this.eligible(scope, book, limit, need))) continue;
+          if (book.state === "online" && (plan !== "free" || !this.eligible(scope, book, limit, need, freeSince))) continue;
           const seq = this.log.sequence(user, scope);
           if (!seq || this.staged(user, scope) || book.state === "online" && this.source?.log.sequence(user, scope) !== seq)
             continue;

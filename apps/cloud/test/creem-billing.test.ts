@@ -425,6 +425,35 @@ test("an upgrade invalidates a Free challenge and recalls archived history throu
   } finally { f.close(); }
 });
 
+test("downgrading starts a fresh 50-day age window without blocking quota relief", async () => {
+  const f = fixture();
+  try {
+    const day = 86_400_000;
+    const token = f.store.mintDeviceToken(owner, "Tablet");
+    const items = [[libraryId, f.child.id, "cd".repeat(16), Date.now() - 51 * day, "seen"]];
+    const send = (payload: object) => f.raw("/api/encrypted/" + f.root + "?window=1", "POST",
+      JSON.stringify({ head: f.head.id, ...payload }), { "x-device-token": token });
+    const survey = async () => (await (await send({ items })).json()).checks;
+    const nonce = (await survey())[0][1];
+    await f.request("checkout", { period: "annual" });
+    expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+    f.sub.status = "canceled";
+    f.sub.updated_at = Date.now();
+    expect((await f.event("subscription.canceled", f.sub)).status).toBe(204);
+    const hash = new Bun.CryptoHasher("sha256").update(nonce).update(Buffer.from(f.child.id, "hex")).update(f.child.bytes);
+    expect((await send({ confirm: [nonce, hash.digest("hex")] })).status).toBe(409);
+    expect(await survey()).toEqual([]);
+    const next = revision(5, f.head.id, free - 1024);
+    expect((await f.raw("/api/encrypted/" + f.root + "/" + next.id + "?branch=" + f.root, "PUT",
+      next.bytes, { "x-base-revision": f.head.id })).status).toBe(507);
+    expect(await survey()).toHaveLength(1);
+    setSystemTime(Number(f.sub.updated_at) + 50 * day - 60_000);
+    expect(await survey()).toEqual([]);
+    setSystemTime(Number(f.sub.updated_at) + 50 * day);
+    expect(await survey()).toHaveLength(1);
+  } finally { setSystemTime(); f.close(); }
+});
+
 test("Weft+ admits encrypted growth until cancellation and preserves over-limit history", async () => {
   const f = fixture();
   try {
