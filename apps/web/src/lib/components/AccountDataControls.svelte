@@ -151,9 +151,9 @@
         </div>
         {#if enabled}
             <p class="wf-account-description">
-                To open your export, save the matching .weft-key file from
+                Before you export, save the matching .weft-key file from
                 <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
-                Back up unsynced notebooks and edits on your tablet separately.
+                Files that never left your tablet won’t be in the export.
             </p>
         {/if}
         {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}

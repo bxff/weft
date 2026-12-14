@@ -21,22 +21,26 @@
     let rotated = $state(false)
     let error = $state('')
     let waiting = $state<string[]>([])
+    let offerHosted = $state(false)
     let profile = $state('')
     let picker: HTMLInputElement
 
-    async function save() {
+    async function save(hosted = false) {
         if (busy) return
         busy = true
         error = ''
         waiting = []
+        offerHosted = false
         try {
-            const file = await library.verifiedKeyFile()
-            if (current()) download('library.weft-key', file)
+            const file = hosted ? await library.hostedExportKey() : await library.verifiedKeyFile()
+            if (hosted && !await account.sameProfile()) throw Error('Library changed')
+            if (current()) download(hosted ? 'hosted-library.weft-key' : 'library.weft-key', file)
         } catch (cause) {
-            if (cause instanceof Error && 'pausedDocument' in cause) error = cause.message
-            else if ((cause as { status?: number })?.status === 423)
-                error = 'Some items are still on your tablet. Sync them to check every notebook.'
-            else {
+            if (cause instanceof Error && 'pendingDocument' in cause) error = cause.message
+            else if (!hosted && (cause as { status?: number })?.status === 423) {
+                offerHosted = true
+                error = 'Sync the remaining notebooks from your tablet to verify the full library.'
+            } else {
                 const same = navigator.onLine ? await account.sameProfile().catch(() => undefined) : undefined
                 if (!current()) return
                 error = same === false ? 'Your library key changed. Reload Settings and save the current key before exporting.'
@@ -51,13 +55,15 @@
         busy = true
         error = ''
         waiting = []
+        offerHosted = false
         try {
             code = newCode()
             const key = await codeKey(code)
             change = await library.prepareRotation(file => account.prepare(file, 'recovery', key))
         } catch (cause) {
             if (!current()) return
-            if ((cause as { status?: number })?.status === 423) {
+            if (cause instanceof Error && 'pendingDocument' in cause) error = cause.message
+            else if ((cause as { status?: number })?.status === 423) {
                 waiting = library.list().filter(item => item.availability).map(item =>
                     item.metadata.visibleName + (item.trashed ? ' (Trash)' : item.excluded ? ' (paused)' : ''))
                 error = 'Your key hasn’t changed. Sync these files from your tablet first.'
@@ -138,7 +144,7 @@
             <button class="wf-link" onclick={() => download('updated-tablet.json', profile)}>Save updated profile</button>
             <button class="wf-link" onclick={() => profile = ''}>Update another tablet</button>
         {:else}
-            <button class="wf-link" onclick={save}>Save recovery key</button>
+            <button class="wf-link" onclick={() => save()}>Save recovery key</button>
             <button class="wf-link" onclick={recover}>Recover from a file</button>
             {#if !rotated && navigator.locks}
                 <button class="wf-link" onclick={prepare}>Change library key</button>
@@ -159,6 +165,11 @@
         {/if}
     </div>
     {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
+    {#if offerHosted && !profile}
+        <p class="mt-3">For a partial export, you can save the current key without checking each notebook’s latest edits.
+            <button class="wf-link" disabled={busy} onclick={() => save(true)}>Save key for hosted files</button>
+        </p>
+    {/if}
     {#if waiting.length}
         <ul class="my-3 max-h-40 list-disc overflow-auto pl-5 wrap-anywhere">
             {#each waiting as name}<li>{name}</li>{/each}

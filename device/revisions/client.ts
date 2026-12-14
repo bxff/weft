@@ -438,13 +438,19 @@ export class Library {
     #unavailable: Holds['status'] = {}
     #check = 0
     #directoryChanged = false
-    #pausedWrites = new Set<string>()
+    #heldWrites = new Set<string>()
 
-    get pausedEdits(): string[] {
-        if (!this.#pausedWrites.size) return []
-        return this.list().filter(item => item.excluded && !item.trashed && this.#pausedWrites.has(item.document))
-            .map(item => item.metadata.visibleName)
+    get heldEdits() {
+        const paused: string[] = [], trash: string[] = []
+        if (this.#heldWrites.size) for (const item of this.list()) {
+            if (!this.#heldWrites.has(item.document)) continue
+            if (item.trashed) trash.push(item.metadata.visibleName)
+            else if (item.excluded) paused.push(item.metadata.visibleName)
+        }
+        return { paused, trash }
     }
+
+    get pausedEdits() { return this.heldEdits.paused }
 
     get syncWindow() { return this.#availability && { ...this.#availability } }
 
@@ -680,6 +686,14 @@ export class Library {
         return proof?.file ?? JSON.stringify({ version: 2, ...key, revision: tip })
     }
 
+    // A hosted-only export can omit books that have never left the tablet.
+    // Check the directory online and keep every existing proof. Only
+    // verifiedKeyFile can certify the latest revisions of all notebooks.
+    async hostedExportKey() {
+        await this.refresh()
+        return this.#verified ?? this.keyFile
+    }
+
     // Templates are a separate sealed file in the root journal. A notebook
     // key alone cannot fetch another tablet's collection.
     templates() {
@@ -705,6 +719,20 @@ export class Library {
         return deferred
     }
 
+    // Export and rotation use the same complete inventory, including Trash.
+    async #openForKey({ document, metadata }: Entry) {
+        const child = await this.#open(document)
+        try {
+            if (!(await child.book.pending()).length) return child
+            const { trash, excluded } = this.#current
+            const name = JSON.parse(metadata).visibleName
+            const reason = trash.has(document) ? 'Restore “' + name + '” or its folder from Trash so this browser can sync its edits.'
+                : excluded.has(document) ? 'Resume sync for “' + name + '” in Settings → Storage & sync.'
+                : 'Sync pending edits to “' + name + '” first.'
+            throw Object.assign(Error(reason), { pendingDocument: document })
+        } catch (error) { child.book.close(); throw error }
+    }
+
     // No directory rewrite. Each child is read independently and closed before
     // the next one opens. Failure never returns a partial or downgraded proof.
     async verifiedKeyFile() {
@@ -714,16 +742,8 @@ export class Library {
         let size = 0
         for (const entry of entries) {
             if (!entry.book) continue
-            const { book, library } = await this.#open(entry.document)
+            const { book, library } = await this.#openForKey(entry)
             try {
-                if ((await book.pending()).length) {
-                    if (this.#current.excluded.has(entry.document)) {
-                        const name = JSON.parse(entry.metadata).visibleName
-                        throw Object.assign(Error('Resume sync for “' + name + '” in Settings → Storage & sync before saving a verified key.'),
-                            { pausedDocument: entry.document })
-                    }
-                    throw Error('Sync pending edits before saving')
-                }
                 const pair: [string, string[]] = [library, book.confirmedTips()]
                 size += JSON.stringify(pair).length + 1
                 if (size > recoveryLimit) throw Error('Recovery key too large')
@@ -1154,22 +1174,22 @@ export class Library {
         const pending = new Set(await store.keys(prefix))
         const visits = visitKey(key)
         const viewed = new Set(this.#availability?.free ? await store.keys(visits) : [])
-        const paused = new Set<string>()
+        const held = new Set<string>()
         if (!pending.size && !viewed.size) {
-            this.#pausedWrites = paused
+            this.#heldWrites = held
             return 0
         }
-        // Another client may have created or paused the notebook.
+        // Check the directory before uploading. Another device may have paused sync or moved the notebook to Trash.
         if (!refreshed) await this.refresh(signal)
         let waiting = 0
         const { entries, trash, excluded } = this.#current
         for (const { document, book } of entries) {
-            if (!book || trash.has(document)) continue
+            if (!book) continue
             const writing = pending.has(prefix + book.library), reading = viewed.has(visits + book.library)
             if (!writing && !reading) continue
             signal.throwIfAborted()
-            if (excluded.has(document)) {
-                if (writing) paused.add(document)
+            if (trash.has(document) || excluded.has(document)) {
+                if (writing) held.add(document)
                 continue
             }
             try {
@@ -1194,8 +1214,8 @@ export class Library {
                 if (writing) waiting++
             }
         }
-        this.#pausedWrites = paused
-        return waiting + paused.size
+        this.#heldWrites = held
+        return waiting + held.size
     }
 
     async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
@@ -1334,9 +1354,9 @@ export class Library {
         }
         for (const entry of entries) {
             if (!entry.book) { next.push(entry); continue }
-            const { book } = await this.#open(entry.document)
+            const { book } = await this.#openForKey(entry)
             try {
-                const marker = await book[rotate](entry.book.key)
+                const marker = book[rotate](entry.book.key)
                 add(marker.row)
                 documents.push(entry.document)
                 next.push({ ...entry, book: { ...entry.book, key: marker.key } })
@@ -1346,7 +1366,8 @@ export class Library {
             if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
         }
         check()
-        const marker = await root[rotate](key.key, markers.length
+        if ((await root.pending()).length) throw Error('Sync this device before changing keys')
+        const marker = root[rotate](key.key, markers.length
             ? { before: bytes, after: directory(next, key.library).bytes } : undefined)
         check()
         add(marker.row)
@@ -2273,8 +2294,7 @@ export class Notebook {
         })
     }
 
-    async [rotate](previous: string, directory?: { before: Uint8Array; after: Uint8Array }) {
-        if ((await this.pending()).length) throw Error('Sync this device before changing keys')
+    [rotate](previous: string, directory?: { before: Uint8Array; after: Uint8Array }) {
         const key = this.index.next_key(previous)
         const changes = new Changes()
         if (directory) changes.put('directory', directory.before, directory.after)

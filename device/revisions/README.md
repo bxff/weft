@@ -126,7 +126,7 @@ The bridge uses no API token or connection to Weft. It prints the path to a new 
 
 Check `about.json` for unfinished syncs and tablet-only notebooks. The presence of `complete.json` confirms that the download finished.
 
-By default, recovery stops if any notebook is missing. To recover just the hosted saves, use `--recover-hosted-export` in place of `--recover-export`. Check `coverage.json` against your tablet. It lists omitted titles, unfinished uploads and a count of notebooks that never reached the catalogue. If a first upload stopped partway through, the encrypted parts stay in `history`. Finish syncing and export again to get a readable copy.
+By default, recovery stops if any notebook is missing. If a notebook is only on your tablet and you can’t verify the whole library, choose **Save key for hosted files**. This checks the current library key and keeps existing revision checks. It can’t verify the latest edits in every notebook. To recover just the hosted saves, use `--recover-hosted-export` in place of `--recover-export`. Check `coverage.json` against your tablet. It lists omitted titles, unfinished uploads and a count of notebooks that never reached the catalogue. If a first upload stopped partway through, the encrypted parts stay in `history`. Finish syncing and export again to get a readable copy.
 
 Both modes check the revisions named in the directory and recovery key. They stop if any of those saves are missing.
 

@@ -49,4 +49,4 @@ Back up your tablet over [USB](/install#backup). This saves its native files. To
 
 Store the key file separately. It records which versions your browser had seen. If the archive is missing one, the reader stops. A password alone can open your notes on a new computer, but it can’t tell you whether a backup is up to date.
 
-[Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. If some notebooks never reached Weft, you can recover the ones that did and check the missing titles against your tablet.
+[Open the export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline) to check your files. If a notebook is only on your tablet, **Save key for hosted files** lets you open a partial export. Check the missing titles against your tablet.

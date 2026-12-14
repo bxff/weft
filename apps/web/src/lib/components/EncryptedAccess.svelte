@@ -72,7 +72,7 @@
 
     let paused = $state(false)
     let waiting = $state(false)
-    let pausedEdits = $state.raw<string[]>([])
+    let heldEdits = $state.raw<Library['heldEdits']>({ paused: [], trash: [] })
     let connected = $state(navigator.onLine)
     const mode = () => !access.localOnly && navigator.onLine ? 'prefer-online' : 'local'
     const card = (item: Item) => ({
@@ -172,7 +172,7 @@
 
     function list() {
         policy = library!.syncWindow
-        pausedEdits = library!.pausedEdits
+        heldEdits = library!.heldEdits
         const items = library!.list()
         if (settings) selection = items.filter(item => !item.trashed)
         const live = new Map<string, Item>(), removed = new Map<string, Item>()
@@ -271,10 +271,10 @@
             if (!open || !current()) return
             const retrying = await open.resumeEdits(signal, session, true)
             if (!current()) return
-            pausedEdits = open.pausedEdits
+            heldEdits = open.heldEdits
             if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
             paused = false
-            waiting = retrying > pausedEdits.length
+            waiting = retrying > heldEdits.paused.length + heldEdits.trash.length
         } catch {
             if (current()) paused = true
         }
@@ -1234,9 +1234,15 @@
                 {/if}
             </p>
         {/if}
-        {#if !access.localOnly && !session && pausedEdits.length}
+        {#if !access.localOnly && !session && heldEdits.trash.length}
             <p role="status" class="mb-3 wrap-anywhere text-gray-7">
-                Edits to {pausedEdits.map(name => '“' + name + '”').join(', ')} are saved only in this browser.
+                Edits to {heldEdits.trash.map(name => '“' + name + '”').join(', ')} are saved only in this browser.
+                Restore the notebook or its folder from Trash on your tablet to sync them.
+            </p>
+        {/if}
+        {#if !access.localOnly && !session && heldEdits.paused.length}
+            <p role="status" class="mb-3 wrap-anywhere text-gray-7">
+                Edits to {heldEdits.paused.map(name => '“' + name + '”').join(', ')} are saved only in this browser.
                 Resume sync in {settings ? '' : 'Settings → '}Storage &amp; sync.
             </p>
         {/if}

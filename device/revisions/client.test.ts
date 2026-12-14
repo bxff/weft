@@ -1746,6 +1746,14 @@ test('hosted-only export distinguishes a tablet-only book from missing history a
             const restored = await hosted()
             expect(await Bun.file(join(restored, 'files', synced + '.metadata')).exists()).toBeTrue()
             expect(await Bun.file(join(restored, 'coverage.json')).json()).toMatchObject({ reportedTabletOnly: ['Tablet'], unlisted: 1 })
+            // A new browser has the directory key but no earlier notebook pins.
+            const fresh = await Library.recover(lib.keyFile, url, async () => key, new MemoryStorage())
+            await withBridge(url, '', await fresh.hostedExportKey(), async partial => {
+                const files = await partial('--recover-hosted-export', tar)
+                expect(await Bun.file(join(files, 'files', synced + '.metadata')).exists()).toBeTrue()
+            })
+            fresh.close()
+            expect(await lib.hostedExportKey()).toBe(required)
             await withBridge(url, '', required, async pinned => { await expect(pinned('--recover-hosted-export', tar)).rejects.toThrow() })
             db.run("UPDATE sync_window SET state='returning',device='tablet' WHERE library=?", [scope])
             const upload = (i: number) => relay.store.encrypted.append('u', rows.at(i)!, () => null, 'tablet')
@@ -1961,12 +1969,27 @@ test('pausing a folder stops stale uploads and keeps the pending save and child 
         const { book, tip } = await peer.open(doc)
         const page = (await book.pages(tip))[0]!
         await book.saveText(tip, page, 'Waiting')
+        // Trash can arrive from the tablet before the browser reconnects.
+        const signal = new AbortController().signal
+        const config = JSON.parse(owner.keyFile)
+        const root = await Notebook.open(config, token, new MemoryStorage(), undefined, 'online')
+        const bytes = (await root.read(config.revision, 'directory'))!
+        const entries = JSON.parse(new TextDecoder().decode(bytes))
+        entries.find((e: { document: string }) => e.document === folder).trashed_by = ['ab'.repeat(16)]
+        const trashed = encode(JSON.stringify(entries))
+        const revision = await root.commitDirectory(config.revision, bytes, trashed)
+        expect(await peer.resumeEdits(signal)).toBe(1)
+        expect(peer.heldEdits.trash).toEqual(['Notes'])
+        await expect(peer.verifiedKeyFile()).rejects.toThrow('Restore “Notes”')
+        await expect(peer.prepareRotation()).rejects.toThrow('Restore “Notes”')
+        await root.commitDirectory(revision, trashed, bytes)
+        root.close()
+        await Promise.all([owner.refresh(), peer.refresh()])
         await owner.setSync(doc, false)
         await owner.setSync(folder, false)
         await expect(book.exchangeEditor()).rejects.toMatchObject({ status: 409 })
-        const signal = new AbortController().signal
         expect(await peer.resumeEdits(signal)).toBe(1)
-        expect(peer.pausedEdits).toEqual(['Notes'])
+        expect(peer.heldEdits).toEqual({ paused: ['Notes'], trash: [] })
         await expect(peer.verifiedKeyFile()).rejects.toThrow('Resume sync for “Notes”')
         expect((await book.pending()).length).toBeGreaterThan(0)
         expect(peer.list(true)).toHaveLength(0)
