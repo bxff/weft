@@ -12,6 +12,7 @@ const offlineEnvironmentQuery = `?weft-offline=${encodeURIComponent(version)}`
 const manifestPath = `${base}/_app/offline-notebook.json`
 const stagedHeader = 'x-weft-notebook-staged'
 const activationHeader = 'x-weft-notebook-activated'
+const readersHeader = 'x-weft-notebook-versioned-readers'
 const entryPaths = ['start', 'app'].map(name => build.find(path => path.startsWith(`${base}/_app/immutable/entry/${name}.`)))
 const immutable = new Set(build.filter((path) => path.startsWith(`${base}/_app/immutable/`)))
 const fonts = files.filter((path) => path.startsWith(`${base}/fonts/`) && /\.(?:[ot]tf|woff2?)$/.test(path))
@@ -146,11 +147,23 @@ worker.addEventListener('activate', event => {
         if (!html) throw new Error('Missing offline notebook shell')
         const headers = new Headers(html.headers)
         headers.set(activationHeader, String(Math.max(...builds.map(b => b.order)) + 1))
+        headers.set(readersHeader, '1')
         await (await caches.open(cacheName)).put(shell, new Response(html.body, { headers }))
 
         // Activation order survives a rollback. Leave partial installs alone.
         const older = builds.filter(b => b.key !== cacheName && b.order).sort((a, b) => b.order - a.order)
         const clients = await worker.clients.matchAll({ includeUncontrolled: true })
+        // Older tabs cannot report a build on controllerchange. Pin their
+        // predecessor once, even if they have not loaded the editor yet.
+        // A rollback must not give the same tab another fallback each time.
+        const previous = older[0]
+        if (previous && !previous.html?.headers.has(readersHeader)) {
+            const cache = await caches.open(previous.key)
+            await Promise.all(clients.map(async client => {
+                const path = reader(client.id)
+                if (!await caches.match(path)) await cache.put(path, new Response(''))
+            }))
+        }
         for (const { key } of older.slice(1)) {
             const users = await Promise.all(clients.map(c => caches.match(reader(c.id), { cacheName: key })))
             if (!users.some(Boolean)) await caches.delete(key)
