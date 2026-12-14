@@ -137,6 +137,16 @@ test('the offline copy includes retired pages from just one owner', async () => 
         const different = RmDocument.empty(crypto.randomUUID()).serialize()
         mkdirSync(join(dir, doc))
         writeFileSync(join(dir, doc, page + '.rm'), different)
+        const local = crypto.randomUUID(), unknown = crypto.randomUUID(), photo = local + '.png'
+        const image = await Bun.file('fixtures/test-photo.png').bytes()
+        writeFileSync(join(dir, doc + '.content'), json({ fileType: 'notebook', formatVersion: 2, cPages: {
+            pages: [{ id: page, idx: { value: 'ba' } }, ...[retired, local].map(id => ({ id, deleted: { value: 1 } }))],
+        } }))
+        for (const p of [retired, local, unknown]) {
+            mkdirSync(join(dir, doc, p))
+            writeFileSync(join(dir, doc, p + '.rm'), ink)
+            writeFileSync(join(dir, doc, p, photo), image)
+        }
         const wire = Buffer.from(JSON.stringify({ op: 'earlier', data: 'a'.repeat(512) }))
         try {
             source.putDocuments('owner', JSON.stringify({ documents: [
@@ -174,7 +184,12 @@ test('the offline copy includes retired pages from just one owner', async () => 
         const rows = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line).row)
         expect(rows.find(r => r.file === page + '.rm')?.bytes.base64).toBe(Buffer.from(different).toString('base64'))
         expect(rows.find(r => r.page === page && !r.file)?.bytes.base64).toBe(Buffer.from(ink).toString('base64'))
-        const older = rows.filter(r => r.page === retired)
+        for (const p of [retired, local]) {
+            expect(rows.find(r => r.file === p + '.rm')?.bytes.base64).toBe(Buffer.from(ink).toString('base64'))
+            expect(rows.find(r => r.page === p && r.file === photo)?.bytes.base64).toBe(Buffer.from(image).toString('base64'))
+        }
+        expect(rows.some(r => r.page === unknown)).toBe(false)
+        const older = rows.filter(r => r.page === retired && !r.file)
         expect(older.map(r => (r.bytes ?? r.op).base64).sort()).toEqual([
             Buffer.from(checkpoint).toString('base64'), wire.toString('base64'),
         ].sort())

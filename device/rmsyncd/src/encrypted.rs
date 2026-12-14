@@ -809,6 +809,38 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
     Ok(files)
 }
 
+// Private archives for the directory and its independently running books
+// share the same writer-scoped journal layout and checked manifest.
+fn private_log(
+    home: &File,
+    path: PathBuf,
+    (branch, vault): (String, Vault),
+    changed: bool,
+) -> io::Result<Option<(String, Journal)>> {
+    let parent = Home::Library(home).prepare(&path)?;
+    let slot = path.join(&branch);
+    let existing = !restore::absent(&slot)?;
+    Home::Library(&parent).prepare(&slot)?;
+    if existing && !changed {
+        return Ok(None);
+    }
+    Ok(Some((branch, Journal::open(&slot, vault)?)))
+}
+
+fn archive_files(
+    (branch, mut log): (String, Journal),
+    files: &Files,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
+    let changes = std::iter::once(Ok(("files".into(), manifest)));
+    log.capture(
+        &branch,
+        changes.chain(changed_files(files, &Files::new())),
+        verify,
+    )
+}
+
 impl Notebook {
     // Local enrollment never waits for the network. While one copy is
     // waiting for an editor reload the other can still exchange changes.
@@ -870,7 +902,7 @@ impl Notebook {
         let writer = local.writer;
         let root = &store.xochitl_dir;
         let enrolling = join.is_some();
-        let files = match inventory(root, &self.document) {
+        let mut files = match inventory(root, &self.document) {
             Err(e) if local.stock.is_some() && e.kind() == io::ErrorKind::NotFound => {
                 return Err(io::ErrorKind::WouldBlock.into())
             }
@@ -884,6 +916,7 @@ impl Notebook {
         if !enrolling {
             local.fork(&mut journal, None)?;
         }
+        let mut private = Files::new();
         if self.kind.is_some() {
             let (path, stamp) = files.get("content").ok_or_else(invalid)?;
             let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
@@ -897,15 +930,42 @@ impl Notebook {
                     io::Error::other(e)
                 }
             })?;
+            if local.stock.is_none() && writer.is_some() {
+                let retired = journal.retired_originals(&self.library, &content)?;
+                private = files
+                    .extract_if(.., |k, _| {
+                        k.split_once('/').is_some_and(|(p, _)| retired.contains(p))
+                    })
+                    .collect();
+            }
         }
         let verify = || {
-            if inventory(root, &self.document)? != files
+            let current = inventory(root, &self.document)?;
+            if current.len() != files.len() + private.len()
+                || files
+                    .iter()
+                    .chain(&private)
+                    .any(|(k, stamp)| current.get(k) != Some(stamp))
                 || self.kind.is_some() && store.hidden(&self.document)?
             {
                 return Err(io::Error::other("Notebook changed during capture"));
             }
             local.verify()
         };
+        if !private.is_empty() {
+            let home = journal.local_parent()?;
+            let root = crate::native_capture::directory(home)?;
+            require_private(&root, "Private library required")?;
+            let path = home.join(format!("retired-{}", self.document));
+            let key = journal.local_copy(writer.ok_or_else(invalid)?, &self.document)?;
+            let changed = private.iter().any(|(k, v)| self.stamps.get(k) != Some(v));
+            if let Some(history) = private_log(&root, path, key, changed)? {
+                archive_files(history, &private, || {
+                    journal.check_root()?;
+                    verify()
+                })?;
+            }
+        }
         let inputs = changed_files(&files, &self.stamps).map(|input| {
             let (key, bytes) = input?;
             if self.kind.is_some() {
@@ -1011,6 +1071,7 @@ impl Notebook {
                     Ok((key, read_stamped(path, stamp)?))
                 });
                 journal.capture(writer, inputs, verify)?;
+                files.append(&mut private);
                 self.stamps = files;
                 local.wake.notify_one();
                 return Ok(true);
@@ -1032,6 +1093,7 @@ impl Notebook {
             local.fork(&mut journal, pin)?;
         }
         let captured = journal.ids().len() != start;
+        files.append(&mut private);
         self.stamps = files;
         Ok(captured)
     }
@@ -1217,6 +1279,39 @@ mod tests {
             firmware: String::new(),
             model: String::new(),
         }
+    }
+
+    #[test]
+    fn retired_originals_stay_private_until_a_page_has_history() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let live = "10000000-1111-2222-3333-444444444444";
+        let gone = "20000000-1111-2222-3333-444444444444";
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let mut log = Journal::open(temp.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let content = serde_json::json!({
+            "fileType":"notebook","formatVersion":2,
+            "cPages":{"pages":[{"id":live,"idx":{"value":"ba"}},{"id":gone,"deleted":{"value":1}}]}
+        });
+        log.capture(
+            &main,
+            [Ok(("content".into(), serde_json::to_vec(&content)?))],
+            || Ok(()),
+        )?;
+        assert_eq!(
+            log.retired_originals(&main, &content)?,
+            BTreeSet::from([gone.into()])
+        );
+        let mut mismatch = content.clone();
+        mismatch["cPages"]["pages"][1]["id"] = doc.into();
+        assert!(log.retired_originals(&main, &mismatch)?.is_empty());
+
+        let ink = format!("{gone}/ink");
+        log.fork_writer(&writer, None)?;
+        log.capture(&writer, [Ok((ink, b"edit".to_vec()))], || Ok(()))?;
+        assert!(log.retired_originals(&main, &content)?.is_empty());
+        Ok(())
     }
 
     #[test]

@@ -625,16 +625,12 @@ impl Directory {
         doc: &str,
         changed: bool,
     ) -> io::Result<Option<(String, Journal)>> {
-        let path = self.path.join(format!("{kind}-{doc}"));
-        let parent = Home::Library(&self.home).prepare(&path)?;
-        let (branch, vault) = self.journal.lock().unwrap().local_copy(writer, doc)?;
-        let slot = path.join(&branch);
-        let existing = !restore::absent(&slot)?;
-        Home::Library(&parent).prepare(&slot)?;
-        if existing && !changed {
-            return Ok(None);
-        }
-        Ok(Some((branch, Journal::open(&slot, vault)?)))
+        private_log(
+            &self.home,
+            self.path.join(format!("{kind}-{doc}")),
+            self.journal.lock().unwrap().local_copy(writer, doc)?,
+            changed,
+        )
     }
 }
 

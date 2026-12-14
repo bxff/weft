@@ -556,16 +556,10 @@ impl Directory {
         let changed = saved[stock as usize].get(doc) != Some(&files);
         let editor = relay::Relay::book_writer(&self.relay.writer, &self.library, false);
         let writer = if stock { &self.relay.writer } else { &editor };
-        let Some((branch, mut log)) = self.local_history(kind, writer, doc, changed)? else {
+        let Some(history) = self.local_history(kind, writer, doc, changed)? else {
             return Ok(false);
         };
-        let manifest = serde_json::to_vec(&files.keys().collect::<Vec<_>>())?;
-        let changes = std::iter::once(Ok(("files".into(), manifest)));
-        log.capture(
-            &branch,
-            changes.chain(changed_files(&files, &Files::new())),
-            || verify(&files),
-        )?;
+        archive_files(history, &files, || verify(&files))?;
         let saved = if incomplete {
             &mut self.incomplete
         } else {

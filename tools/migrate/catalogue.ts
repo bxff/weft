@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { document_pages, new_catalogue, valid_asset_filename } from '../../device/target/revisions/weft_revisions.js'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
@@ -157,8 +157,31 @@ export function* tabletOriginals(db: Reader, user: string, snapshot: string, tab
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
     const { held, trashed } = selection(db, user, snapshot, docs)
     if (trashed.size) console.error('Trash uses the saved relay copy. Keep the frozen tablet folder for any unsynced files in Trash.')
-    for (const { id: doc, pages } of docs) {
-        if (held.has(doc) || trashed.has(doc) || !uuid.test(doc)) continue
+    for (const { id: doc, type, pages } of docs) {
+        if (type === 'folder' || held.has(doc) || trashed.has(doc) || !uuid.test(doc)) continue
+        // Retired pages are missing from the v1 active inventory. Preserve
+        // native remnants locally, including photos with no remaining ink.
+        // Never create an active page or publish a tablet-only file.
+        const native = file(root, doc + '.content')
+        if (native) {
+            const content = JSON.parse(text.decode(readFileSync(native)))
+            if (content.formatVersion === 2) for (const row of content.cPages?.pages ?? []) {
+                if (row.deleted?.value !== 1) continue
+                const page = row.id
+                if (typeof page !== 'string' || !uuid.test(page)) throw new Invalid('Invalid retired page')
+                const path = file(root, join(doc, page + '.rm'))
+                if (path) yield { doc, page, file: page + '.rm', bytes: readFileSync(path) }
+                const folder = join(root, doc, page)
+                if (!lstatSync(folder, { throwIfNoEntry: false })) continue
+                if (directory(folder) !== folder) throw new Invalid('Invalid retired page folder')
+                for (const name of readdirSync(folder)) {
+                    if (!valid_asset_filename(name)) continue
+                    const bytes = tabletImage(root, doc, page, name)
+                    if (!bytes) throw new Invalid('Missing retired image')
+                    yield { doc, page, file: name, bytes }
+                }
+            }
+        }
         for (const { id: page } of pages ?? []) {
             if (!uuid.test(page)) throw new Invalid('Invalid page')
             const path = file(root, join(doc, page + '.rm'))

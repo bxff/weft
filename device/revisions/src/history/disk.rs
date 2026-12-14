@@ -200,6 +200,53 @@ impl Journal {
         Ok(())
     }
 
+    /// Only native files retired before the first shared catalogue may
+    /// stay private. Any page save on any branch takes precedence.
+    pub fn retired_originals(
+        &self,
+        library: &str,
+        local: &serde_json::Value,
+    ) -> io::Result<BTreeSet<String>> {
+        fn deleted(content: &serde_json::Value) -> BTreeSet<String> {
+            content["cPages"]["pages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    content["formatVersion"] == 2 && crate::catalogue::deleted(row) == Some(true)
+                })
+                .filter_map(|row| row["id"].as_str().map(str::to_owned))
+                .collect()
+        }
+        let mut ids = deleted(local);
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let Some(head) = self.history.live_head(library) else {
+            return Ok(BTreeSet::new());
+        };
+        let first = self.history.file_saves_since(&head, ROOT, "content").last();
+        for id in first.into_iter().chain([head.as_str()]) {
+            let Some(bytes) = self.read(id, "content")? else {
+                return Ok(BTreeSet::new());
+            };
+            let content = serde_json::from_slice(&bytes)?;
+            crate::catalogue::document_order(&content).ok_or_else(|| io::Error::other(INVALID))?;
+            let retired = deleted(&content);
+            ids.retain(|id| retired.contains(id));
+        }
+        for key in self.history.entries.values().flat_map(|e| e.files.keys()) {
+            ids.remove(page(key));
+        }
+        Ok(ids)
+    }
+
+    /// Locate a private sibling archive only while the journal directory is unchanged.
+    pub fn local_parent(&self) -> io::Result<&Path> {
+        self.check_root()?;
+        self.root.parent().ok_or_else(|| io::Error::other(INVALID))
+    }
+
     fn path(&self, slot: usize, id: &str) -> PathBuf {
         self.root.join(format!("{slot:016x}.{id}"))
     }
