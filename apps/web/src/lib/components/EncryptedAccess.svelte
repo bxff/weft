@@ -49,7 +49,7 @@
     let subject = $state.raw<Item>()
     let syncClose = $state<HTMLButtonElement>()
     let syncError = $state('')
-    const selected = $derived(subject && entries.get(subject.document))
+    const selected = $derived(subject && (subject.trashed ? trash : entries).get(subject.document))
     const kind = $derived(selected?.kind === 'pdf' ? 'PDF' : selected?.kind === 'epub' ? 'book' : 'notebook')
     const allowance = $derived.by(() => {
         const n = policy?.limit ?? 0
@@ -258,7 +258,7 @@
             if (!open || !current()) return
             const retrying = (await open.resumeEdits(signal, session, true)) > 0
             if (!current()) return
-            if (policy && (session || [...entries.values()].some(i => i.availability))) list()
+            if (policy && (session || selected?.availability || [...entries.values()].some(i => i.availability))) list()
             paused = false
             waiting = retrying
         } catch {
@@ -759,11 +759,7 @@
     function visit(item: Item, page?: string) {
         if (item.kind === 'folder') return enter(item.document)
         folder = here(item)
-        if (item.availability) {
-            if (!item.trashed) return showSync(item, page)
-            error = 'Restore this notebook on your tablet to sync it again.'
-            return
-        }
+        if (item.availability) return showSync(item, page)
         return run(async () => {
             if (!session) {
                 const opened = item.trashed ? await library!.previewTrash(item.document, mode())
@@ -954,6 +950,10 @@
             <p>This item is no longer in your library.</p>
         {:else if !selected.availability}
             <p>{canvas ? 'Sync has resumed.' : 'Ready to open.'}</p>
+        {:else if selected.trashed && (!connected || access.localOnly)}
+            <p>Reconnect to Weft to request the last synced copy.</p>
+        {:else if selected.trashed && selected.availability === 'tablet'}
+            <p>Keep your tablet awake and online to retrieve the last synced copy. If this {kind} never synced, restore it on your tablet first.</p>
         {:else if !connected || access.localOnly}
             <p>Open this {kind} on your tablet while it’s online. To request it here, reconnect to Weft.</p>
         {:else if selected.availability === 'requested'}
@@ -965,7 +965,7 @@
         {/if}
         {#if policy?.free && !subject}
             <p class="mt-2 text-(--library-muted)">Weft Free syncs files for 50 days after you last open them. Older files can stop syncing sooner if you reach {allowance}.</p>
-        {:else if policy?.free && selected && !canvas}
+        {:else if policy?.free && selected && !selected.trashed && !canvas}
             <p class="mt-2 text-(--library-muted)">Once it’s ready, open it within five minutes to start another 50 days of sync.</p>
         {/if}
         {#if limited && connected && !access.localOnly && (!selected || selected.availability)}<p class="mt-3">{limited}</p>{/if}

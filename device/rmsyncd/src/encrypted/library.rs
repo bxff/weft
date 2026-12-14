@@ -399,8 +399,15 @@ impl Directory {
         let changed = self.moves.apply(&mut entries) || changed;
         if !offline {
             // The proof must describe the directory the relay already has.
-            self.sync_window(&head, &entries, state, registry, &mut additions, !changed)
-                .await?;
+            self.sync_window(
+                &head,
+                &entries,
+                (state, registry),
+                sync,
+                &mut additions,
+                !changed,
+            )
+            .await?;
         }
         if offline {
             return Ok(false);
@@ -665,6 +672,9 @@ impl Directory {
         for entry in entries {
             let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            if self.recalling(entry, &state.store) {
+                unseen.remove(&entry.document);
+            }
             if meta["deleted"] == true || !visible.contains(parent) {
                 continue;
             }
@@ -741,6 +751,39 @@ impl Directory {
         Ok((changed, live))
     }
 
+    async fn renewed(&mut self, entry: &Entry) -> io::Result<bool> {
+        let doc = &entry.document;
+        if self.renewing.get(doc).is_some_and(|job| !job.is_finished()) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let Some(job) = self.renewing.remove(doc) else {
+            return Ok(false);
+        };
+        if let Some(change) = job.await?? {
+            tokio::task::block_in_place(|| self.install_key(entry, change))?;
+        }
+        Ok(true)
+    }
+
+    fn bootstrap_book(
+        &mut self,
+        doc: &str,
+        journal: Journal,
+        mut remote: relay::Relay,
+        pin: &str,
+    ) -> io::Error {
+        let pin = pin.to_owned();
+        self.renewing.insert(
+            doc.to_owned(),
+            tokio::spawn(async move {
+                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+                remote.bootstrap(&Mutex::new(journal), &pin).await?;
+                Ok(None)
+            }),
+        );
+        io::ErrorKind::WouldBlock.into()
+    }
+
     async fn enroll(
         &mut self,
         entry: &Entry,
@@ -749,14 +792,7 @@ impl Directory {
         registry: &Registry,
     ) -> io::Result<Option<OpenBook>> {
         let doc = &entry.document;
-        if self.renewing.get(doc).is_some_and(|job| !job.is_finished()) {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        if let Some(job) = self.renewing.remove(doc) {
-            if let Some(change) = job.await?? {
-                tokio::task::block_in_place(|| self.install_key(entry, change))?;
-            }
-        }
+        self.renewed(entry).await?;
         let mut transfer = false;
         if let Some((id, local)) = self.local.books.iter_mut().find(|(id, pending)| {
             id.eq_ignore_ascii_case(doc)
@@ -839,17 +875,17 @@ impl Directory {
                 .as_ref()
                 .is_some_and(|pins| !journal.history().has_pin_packets(pins))
             {
-                let mut remote = relay.ok_or_else(invalid)?;
-                let pin = book.revision.clone();
-                self.renewing.insert(
-                    doc.clone(),
-                    tokio::spawn(async move {
-                        let _slot = relay::TRANSFERS.acquire().await.unwrap();
-                        remote.bootstrap(&Mutex::new(journal), &pin).await?;
-                        Ok(None)
-                    }),
-                );
-                return Err(io::ErrorKind::WouldBlock.into());
+                // A replacement may lack the packets of an archived book.
+                // Wait for the return grant instead of polling a locked scope.
+                if self.window.held(&book.library) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Err(self.bootstrap_book(
+                    doc,
+                    journal,
+                    relay.ok_or_else(invalid)?,
+                    &book.revision,
+                ));
             }
             let mut child = tokio::task::block_in_place(|| {
                 // A process can stop just after exchanging journals. Make

@@ -13,7 +13,9 @@ Open **Trash** at the top of [Library](/library) to read the last synced copy of
 
 Restore the item on the tablet that moved it. Once that tablet syncs, you can edit the notebook in Weft again. If you imported an old Weft library, choose **Restore** for items that only the old library marked as deleted.
 
-Weft keeps the earlier history. Changes you make in the tablet’s Trash stay on that tablet. Emptying Trash there won’t erase a copy already saved to Weft.
+If the copy has dropped out of [Free sync](#free-sync), choose **Request sync** and keep your tablet online. If the notebook never synced, restore it on the original tablet first.
+
+Changes you make in the tablet’s Trash stay on that tablet. Emptying Trash there won’t erase a copy already saved to Weft.
 
 ## Recover shapes on a duplicate
 

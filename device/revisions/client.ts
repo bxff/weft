@@ -476,7 +476,7 @@ export class Library {
             if (action) {
                 const item = entries.find(e => e.book?.library === action.request)
                 if (!item || !session.entries.some(e => e.document === item.document && e.book?.library === action.request)) throw error
-                this.#guard(item.document)
+                this.#guard(item.document, true)
             }
             await this.#checkWindow(action, signal, undefined, retries - 1)
             return true
@@ -509,7 +509,7 @@ export class Library {
     }
 
     async requestSync(document: string, signal?: AbortSignal) {
-        this.#guard(document)
+        this.#guard(document, true)
         const entry = this.#current.entries.find(item => item.document === document)
         if (!entry?.book || !this.#unavailable[entry.book.library]) throw Error('Item already available')
         await this.#checkWindow({ request: entry.book.library }, signal)
@@ -912,9 +912,9 @@ export class Library {
         await this.#save(tip, entries.map(item => item === entry ? updated : item))
     }
 
-    #guard(document: string) {
+    #guard(document: string, recall = false) {
         const { key, tip, trash, excluded } = this.#current
-        if (excluded.has(document) || trash.has(document))
+        if (excluded.has(document) || !recall && trash.has(document))
             throw Object.assign(Error('Sync is off for this item'), { status: 423 })
         return key.library + '/' + tip
     }

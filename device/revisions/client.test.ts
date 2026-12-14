@@ -876,9 +876,9 @@ test('the tablet defers old books and rotates verified history, then returns bot
     const before = Object.keys(env).map(k => [k, process.env[k]] as const)
     try {
         writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
-        const prior = add(51)
+        const prior = add(51), trash = add(52)
         child = boot()
-        await until(() => !!entry(prior))
+        await until(() => !!entry(prior) && !!entry(trash))
         await stop()
         const original = await library.open(prior)
         // A backup taken at first visibility includes the tablet writer, too.
@@ -895,21 +895,24 @@ test('the tablet defers old books and rotates verified history, then returns bot
         cloud = startCloud({ port, db })
         const old = add(51), current = add(0)
         child = boot()
-        await until(() => !!entry(current) && [old, prior].every(id => entry(id)?.availability === 'tablet'))
+        await until(() => !!entry(current) && [old, prior, trash].every(id => entry(id)?.availability === 'tablet'))
+        const meta = join(live, trash + '.metadata')
+        writeFileSync(meta, JSON.stringify({ ...await Bun.file(meta).json(), parent: 'trash' }))
+        await until(() => !!entry(trash)?.trashed)
         await stop()
         // A second client can change the directory between pull and availability.
         const disk = new MemoryStorage(), read = disk.getPair.bind(disk)
         const url = 'http://127.0.0.1:' + port
         const peer = await Library.recover(pinned, url, async () => key, disk)
         await expect(peer.verifyPins()).rejects.toBeInstanceOf(TabletRequired)
-        expect(await peer.verifyPins({ deferUnavailable: true })).toBe(1)
+        expect(await peer.verifyPins({ deferUnavailable: true })).toBe(2)
         await expect(peer.verifiedKeyFile()).rejects.toBeInstanceOf(TabletRequired)
         await expect(peer.prepareRotation(() => { throw Error('Premature enrollment') })).rejects.toBeInstanceOf(TabletRequired)
         expect(peer.keyFile).toBe(pinned)
         const missing = JSON.parse(pinned)
-        missing.pins[0][1] = ['0'.repeat(64)]
+        missing.pins.find(([id]: string[]) => id === original.library)[1] = ['0'.repeat(64)]
         const stale = await Library.recover(JSON.stringify(missing), url, async () => key, new MemoryStorage())
-        expect(await stale.verifyPins({ deferUnavailable: true })).toBe(1)
+        expect(await stale.verifyPins({ deferUnavailable: true })).toBe(2)
         disk.getPair = async (path, guard) => {
             if (path.startsWith('availability/')) {
                 disk.getPair = read
@@ -922,16 +925,16 @@ test('the tablet defers old books and rotates verified history, then returns bot
         expect(peer.list().find(x => x.document === old)?.availability).toBe('tablet')
         const anchor = entry(old)!.listingRevision
         expect(cloud.store.encrypted.read('user', original.library, original.tip)).toBeNull()
-        expect(cloud.store.encrypted.markers('user')).toHaveLength(1)
+        expect(cloud.store.encrypted.markers('user')).toHaveLength(2)
         expect([...cloud.store.encrypted.export('user', cloud.store.recovery)].some(x => x.id === anchor)).toBe(false)
         const sibling = await library.open(current)
         sibling.book.close()
-        for (const id of [old, prior]) {
+        for (const id of [old, prior, trash]) {
             await library.requestSync(id)
             expect(entry(id)?.availability).toBe('requested')
-            await expect(library.open(id)).rejects.toBeInstanceOf(TabletRequired)
+            await expect(id === trash ? library.previewTrash(id) : library.open(id)).rejects.toBeInstanceOf(TabletRequired)
         }
-        // Only the archived book can return on an empty replacement.
+        // An empty replacement can recover the archives, including Trash, without installing a deleted notebook.
         cloud.store.revokeDeviceToken('user', cloud.store.deviceId(profile.sync.token)!)
         const pair = async () => cloud.store.mintDeviceToken('user', 'tablet')
         const fresh = join(root, 'replacement')
@@ -939,10 +942,14 @@ test('the tablet defers old books and rotates verified history, then returns bot
         const replacement = await peer.pairTablet(pair)
         const required = replacement.directory.pins!
         expect(required).toContainEqual(JSON.parse(pinned).pins[0])
-        expect(required).toHaveLength(3)
+        expect(required).toHaveLength(4)
         writeFileSync(config, JSON.stringify(replacement))
         child = boot(fresh)
-        await until(() => !entry(prior)?.availability)
+        await until(() => !entry(prior)?.availability && !entry(trash)?.availability)
+        const preview = await library.previewTrash(trash)
+        expect(await preview.book.read(preview.tip, page + '/ink')).toEqual(ink)
+        preview.book.close()
+        expect(await Bun.file(join(fresh, trash + '.metadata')).exists()).toBe(false)
         await peer.refresh()
         await stale.refresh()
         expect(await peer.verifyPins()).toBe(0)
@@ -956,7 +963,7 @@ test('the tablet defers old books and rotates verified history, then returns bot
         writeFileSync(config, JSON.stringify(await library.reconnectTablet(JSON.stringify(profile), pair)))
         child = boot()
         await until(() => [old, prior].every(id => !entry(id)?.availability))
-        expect(library.list()).toHaveLength(3)
+        expect(library.list()).toHaveLength(4)
         expect((await library.prepareRotation()).submitted).toBe(false)
         for (const id of [old, prior]) {
             const { book, tip, library: scope } = await library.open(id)

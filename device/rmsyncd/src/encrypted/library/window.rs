@@ -2,7 +2,9 @@
 //! keeps its ordinary local writer and its original place in the directory.
 use super::*;
 use std::time::{Instant, SystemTime};
-use weft_revisions::relay::window::{Action, Check, Item, Proof, Query, Report, State, SCOPE_BATCH};
+use weft_revisions::relay::window::{
+    Action, Check, Item, Proof, Query, Report, State, SCOPE_BATCH,
+};
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -149,11 +151,12 @@ impl Directory {
         &mut self,
         head: &str,
         entries: &[Entry],
-        state: &AppState,
-        registry: &Registry,
+        clients: (&AppState, &Registry),
+        sync: &relay::Connection,
         additions: &mut Vec<Entry>,
         listed: bool,
     ) -> io::Result<()> {
+        let (state, registry) = clients;
         self.reserve(head, additions).await?;
         if self.dirty {
             self.persist_enrollment()?;
@@ -164,7 +167,8 @@ impl Directory {
                 .checked
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
         {
-            self.survey(head, entries, state, registry, listed).await?;
+            self.survey(head, entries, state, registry, sync, listed)
+                .await?;
             self.window.checked = Some(Instant::now());
         }
         self.window.apply(registry, &self.local);
@@ -177,15 +181,14 @@ impl Directory {
         entries: &[Entry],
         state: &AppState,
         registry: &Registry,
+        sync: &relay::Connection,
         listed: bool,
     ) -> io::Result<()> {
         let mut missing = vec![];
         let mut survey = vec![];
         let mut books = BTreeMap::new();
+        let mut archived = BTreeSet::new();
         for entry in entries {
-            if self.hidden.contains(&entry.document) {
-                continue;
-            }
             let Some(key) = &entry.book else { continue };
             let seen = Item {
                 scope: &key.library,
@@ -194,6 +197,20 @@ impl Directory {
                 action: Action::Seen,
                 parts: &[],
             };
+            if self.hidden.contains(&entry.document) {
+                // Only a listed Trash item may recall its last synced copy.
+                // Never install it or send a local save, open or offload proof.
+                if self.no_install.contains(&entry.document)
+                    && !state.store.excluded(&entry.document)
+                    && !self.local.deferred.contains_key(&key.library)
+                    && !self.local.books.contains_key(&entry.document)
+                {
+                    archived.insert(key.library.as_str());
+                    books.insert(key.library.as_str(), entry);
+                    missing.push(seen);
+                }
+                continue;
+            }
             let Some(Some(book)) = self.opened.get_mut(&entry.document) else {
                 missing.push(seen);
                 continue;
@@ -260,16 +277,14 @@ impl Directory {
             self.window.record(scopes.iter().map(String::as_str), reply);
             // The relay can restore a retired tablet's archive onto an empty
             // replacement. Only a complete local journal can prove the return.
-            survey.extend(
-                batch
-                    .iter()
-                    .copied()
-                    .filter(|i| match self.window.status.get(i.scope) {
-                        Some(Some(State::Tablet)) => !free,
-                        Some(Some(State::Requested | State::Returning)) => true,
-                        _ => false,
-                    }),
-            );
+            survey.extend(batch.iter().copied().filter(
+                |i| match self.window.status.get(i.scope) {
+                    Some(Some(State::Tablet)) => !free,
+                    Some(Some(State::Requested | State::Returning)) => true,
+                    Some(Some(State::Upload)) => archived.contains(i.scope),
+                    _ => false,
+                },
+            ));
         }
         for items in survey.chunks(512) {
             let mut reply = self.relay.window(head, Query::Survey(items)).await?;
@@ -284,12 +299,20 @@ impl Directory {
                 let Some(&entry) = books.get(scope.as_str()) else {
                     continue;
                 };
-                let book = self.opened[&entry.document].as_ref().unwrap();
                 let Ok(slot) = relay::SCANS.try_acquire() else {
                     break;
                 };
-                let proof =
-                    tokio::task::block_in_place(|| self.prove(entry, book, state, registry, check));
+                let proof = if archived.contains(scope.as_str()) {
+                    // A hidden book may only confirm an assigned return. It
+                    // must never prove that a live copy is safe to offload.
+                    if !self.recalling(entry, &state.store) {
+                        continue;
+                    }
+                    self.recall(entry, sync, check).await
+                } else {
+                    let book = self.opened[&entry.document].as_ref().unwrap();
+                    tokio::task::block_in_place(|| self.prove(entry, book, state, registry, check))
+                };
                 drop(slot);
                 let Ok(proof) = proof else { continue };
                 // Nothing, including an editor or stock lock, spans this request.
@@ -303,6 +326,81 @@ impl Directory {
 }
 
 impl Directory {
+    pub(super) fn recalling(&self, entry: &Entry, store: &crate::store::Store) -> bool {
+        self.no_install.contains(&entry.document)
+            && self.hidden.contains(&entry.document)
+            && !store.excluded(&entry.document)
+            && entry
+                .book
+                .as_ref()
+                .is_some_and(|b| self.window.status.get(&b.library) == Some(&Some(State::Upload)))
+    }
+
+    // A replacement tablet can verify a previously uploaded book without
+    // installing it, reading private native edits or starting a writer.
+    async fn recall(
+        &mut self,
+        entry: &Entry,
+        sync: &relay::Connection,
+        check: Check,
+    ) -> io::Result<Proof> {
+        let key = entry.book.as_ref().ok_or_else(invalid)?;
+        let doc = &entry.document;
+        if let Some(Some(book)) = self.opened.get(doc) {
+            let mut log = book
+                .journal
+                .try_lock()
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+            return tokio::task::block_in_place(|| {
+                self.check_history(entry, &mut log, check)
+                    .map(|(_, proof)| proof)
+            });
+        }
+        let ready = self.renewed(entry).await?;
+        let enrollment = Enrollment {
+            document: doc.clone(),
+            library: key.library.clone(),
+            key: key.key.clone(),
+            from: Some(key.revision.clone()),
+        };
+        let (mut log, remote) = tokio::task::block_in_place(|| {
+            enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
+        })?;
+        if !ready {
+            return Err(self.bootstrap_book(doc, log, remote.ok_or_else(invalid)?, &key.revision));
+        }
+        tokio::task::block_in_place(|| {
+            self.check_history(entry, &mut log, check)
+                .map(|(_, proof)| proof)
+        })
+    }
+
+    fn check_history(
+        &self,
+        entry: &Entry,
+        log: &mut Journal,
+        check: Check,
+    ) -> io::Result<(String, Proof)> {
+        let key = entry.book.as_ref().ok_or_else(invalid)?;
+        let h = log.history();
+        let tip = h.live_head(&key.library).ok_or_else(invalid)?;
+        if !h.live_range(
+            &key.library,
+            &key.revision,
+            entry.indexed.as_ref().unwrap_or(&key.revision),
+        ) || !h.replica_tips().map_err(io::Error::other)?.is_empty()
+            || self
+                .pins
+                .as_ref()
+                .is_some_and(|pins| !h.has_pin_packets(pins))
+        {
+            return Err(invalid());
+        }
+        verify_member(log, &tip, &entry.document, Some(&key.kind))?;
+        discover::check_pages(log, &tip)?;
+        Ok((tip, check.prove(log)?))
+    }
+
     fn prove(
         &self,
         entry: &Entry,
@@ -333,16 +431,7 @@ impl Directory {
             .journal
             .try_lock()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let h = log.history();
-        let tip = h.live_head(&key.library).ok_or_else(invalid)?;
-        if !h.live_range(
-            &key.library,
-            &key.revision,
-            entry.indexed.as_ref().unwrap_or(&key.revision),
-        ) || !h.replica_tips().map_err(io::Error::other)?.is_empty()
-        {
-            return Err(invalid());
-        }
+        let (tip, proof) = self.check_history(entry, &mut log, check)?;
         let meta: serde_json::Value =
             serde_json::from_slice(&log.read(&tip, "metadata")?.ok_or_else(invalid)?)?;
         let parent = weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
@@ -351,9 +440,6 @@ impl Directory {
         {
             return Err(invalid());
         }
-        verify_member(&log, &tip, doc, Some(&key.kind))?;
-        let proof = check.prove(&log)?;
-        discover::check_pages(&mut log, &tip)?;
         let verify = |store: &crate::store::Store, stock: bool| -> io::Result<Files> {
             let writer = relay::Relay::book_writer(&self.relay.writer, &key.library, stock);
             if log.history().head(&writer).is_none()
