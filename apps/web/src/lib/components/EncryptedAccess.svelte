@@ -47,6 +47,11 @@
     const here = (item: Item) => item.trashed && !trash.has(item.metadata.parent) ? 'trash' : item.metadata.parent
     let selection = $state.raw<Item[]>([])
     let policy = $state.raw<Library['syncWindow']>()
+    let usage = $derived(account?.usage)
+    function onPlan(free: boolean, current: { bytes: number; limit: number }) {
+        usage = current
+        if (policy) policy = { ...policy, free, limit: current.limit }
+    }
     let syncDialog = $state<HTMLDialogElement>()
     let subject = $state.raw<Item>()
     let syncClose = $state<HTMLButtonElement>()
@@ -1047,7 +1052,7 @@
     <div role="status">
         {#if !subject}
             {#if settings && account}
-                <SyncSelection items={selection.filter(item => !item.trashed)} usage={account.usage} disabled={busy || !connected}
+                <SyncSelection items={selection.filter(item => !item.trashed)} {usage} disabled={busy || !connected}
                     set={changeSync} />
                 {#each selection.filter(item => item.excluded && item.restoreRevision) as item (item.document)}
                     <div class="flex items-center justify-between gap-3 pt-3">
@@ -1375,7 +1380,7 @@
                 <a class="wf-link" href={profile.name === 'tablet.json' ? '/install' : '/docs/self-hosting#install-an-updated-profile'} target="_blank" rel="noopener">Install over USB</a>
             </p>
         {:else if settings && library && account && !access.localOnly}
-            <LibrarySettings {account} {access} {identity} {busy}
+            <LibrarySettings {account} {access} {identity} {busy} {onPlan}
                 pair={() => pairTablet()} manage={() => run(async () => { managing = true })} storage={() => showSync()} />
         {:else}
             {#if status}<p class="mb-3 text-gray-7" role="status">{message}</p>{/if}

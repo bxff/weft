@@ -1,15 +1,20 @@
 <script lang="ts">
     import { onMount, tick } from 'svelte'
     import type { Access } from '$lib/keys'
+    import { formatBytes } from '$lib/utils'
 
-    let { access }: { access: Access } = $props()
+    let { access, onPlan }: {
+        access: Access
+        onPlan?: (free: boolean, usage: { bytes: number; limit: number }) => void
+    } = $props()
     type Period = 'month' | 'annual'
-    type Plan = { manage: boolean; plusLimit: number } & (
+    type Plan = { plusLimit: number } & (
         { plan: 'free'; checkout: boolean; pendingPeriod?: Period } |
         { plan: 'plus'; period: Period; paidThrough: number; ending: boolean }
     )
     let plan = $state<Plan>()
     let message = $state('')
+    let manage = $state(false)
     let busy = $state(false)
     let choosing = $state(false)
     let period = $state<Period>('month')
@@ -45,12 +50,15 @@
                 message = 'Your subscription is updating. Refresh your plan before trying again.'
                 return
             }
-            if (!response.ok) throw Error()
+            if (!response.ok && !(action === 'status' && response.status === 503)) throw Error()
             const result = await response.json()
             if (!access.signedIn() || signal.aborted) return
             if (action === 'status') {
-                if (result.plan !== 'free' && result.plan !== 'plus') throw Error()
+                // The portal can still work while Creem is confirming a payment.
+                manage = result.manage === true
+                if (!response.ok || (result.plan !== 'free' && result.plan !== 'plus')) throw Error()
                 plan = result
+                if (result.usage) onPlan?.(result.plan === 'free', result.usage)
                 choosing = false
             } else {
                 if (choice && choice !== result.period) throw Error()
@@ -70,7 +78,7 @@
     <section bind:this={section} id="weft-plus" aria-label="Weft+ billing" aria-busy={busy}>
         <h2>Plan</h2>
         {#if !message && plan}
-            {@const capacity = new Intl.NumberFormat('en', {maximumFractionDigits: 2}).format(plan.plusLimit / 1024 ** 3) + ' GiB'}
+            {@const capacity = plan.plusLimit ? formatBytes(plan.plusLimit) : 'No account limit'}
             {#if plan.plan === 'plus'}
                 <p>Weft+ · {plan.period === 'month' ? 'Monthly' : 'Annual'} · {capacity}</p>
                 <p>{plan.ending ? 'Your subscription ends' : 'Your next renewal is'} on {new Date(plan.paidThrough).toLocaleDateString(undefined, { dateStyle: 'long' })}.</p>
@@ -85,7 +93,7 @@
                 {#if plan.checkout}
                     {#if choosing}
                         <fieldset disabled={busy}>
-                            <legend>Weft+ keeps your whole library in sync, up to {capacity}.</legend>
+                            <legend>Weft+ keeps your whole library in sync{plan.plusLimit ? ', up to ' + capacity : ''}.</legend>
                             <div class="my-3 flex flex-wrap gap-x-6 gap-y-3">
                                 <label><input type="radio" bind:group={period} value="month" /> US$3.99 a month</label>
                                 <label><input type="radio" bind:group={period} value="annual" /> US$39.99 a year</label>
@@ -104,13 +112,13 @@
                     {/if}
                 {/if}
             {/if}
-            {#if plan.manage && !choosing}
-                <button class="wf-link mr-4" disabled={busy} onclick={() => request('portal')}>Manage subscription</button>
-            {/if}
         {:else if message}
             <p role="status">{message}</p>
         {/if}
-        {#if message || (!choosing && (plan?.plan === 'plus' || plan?.pendingPeriod || plan?.manage))}
+        {#if manage && (!choosing || message)}
+            <button class="wf-link mr-4" disabled={busy} onclick={() => request('portal')}>Manage subscription</button>
+        {/if}
+        {#if message || (!choosing && (plan?.plan === 'plus' || plan?.pendingPeriod || manage))}
             <button class="wf-link" disabled={busy} onclick={() => request('status')}>Refresh plan</button>
         {/if}
     </section>

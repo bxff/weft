@@ -6,7 +6,7 @@
     import RecoveryCode from './RecoveryCode.svelte'
     import { type LibraryAccess, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
 
-    let { account, access, identity, busy, pair, manage, storage }: {
+    let { account, access, identity, busy, pair, manage, storage, onPlan }: {
         account: LibraryAccess
         access: Access
         identity: string | null
@@ -14,6 +14,7 @@
         pair: () => void
         manage: () => void
         storage: () => void
+        onPlan: (free: boolean, usage: { bytes: number; limit: number }) => void
     } = $props()
     type Choice = 'password' | 'passkey' | 'recovery' | 'link' | 'forget'
     let working = $state(false)
@@ -94,7 +95,7 @@
         <a class="wf-link" href="/settings/keys">Devices and API keys</a>
         <button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>
     </section>
-    {#if access.scope.clerkAccount}<CreemBilling {access} />{/if}
+    {#if access.scope.clerkAccount}<CreemBilling {access} {onPlan} />{/if}
     <section>
         <h2>Your tablet</h2>
         <p>Connect your reMarkable to sync notebooks with Weft.</p>

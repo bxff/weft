@@ -66,7 +66,7 @@ async function hostedAccount(page: import('@playwright/test').Page) {
 test('Creem checkout leaves the account on Free until the relay confirms payment', async ({ page }) => {
     await hostedAccount(page)
     await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
-    let paid = false
+    let paid = false, outage = false
     let checkout = ''
     const plan = { plusLimit: 8 * 1024 ** 3 }
     await page.route('**/api/account/creem/*', async route => {
@@ -75,6 +75,7 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
         expect(req.headers().authorization).toMatch(/^Bearer fixture\./)
         switch (new URL(req.url()).pathname.split('/').pop()) {
             case 'status':
+                if (outage) return route.fulfill({ status: 503, json: { plan: 'unknown', manage: true } })
                 return route.fulfill({ json: paid
                     ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true }
                     : { ...plan, plan: 'free', checkout: true, pendingPeriod: checkout || undefined } })
@@ -99,6 +100,10 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
     paid = true
     await button(page, 'Refresh plan').click()
     await expect(page.getByText('Weft+ · Annual · 8 GiB')).toBeVisible()
+    outage = true
+    await page.reload()
+    await expect(page.getByText('Couldn’t check your plan.')).toBeVisible()
+    await expect(button(page, 'Upgrade to Weft+')).toHaveCount(0)
     await button(page, 'Manage subscription').click()
     await expect(page).toHaveURL('https://portal.creem.io/manage')
 })

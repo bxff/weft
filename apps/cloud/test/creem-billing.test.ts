@@ -70,10 +70,10 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
     id: "tran_fixture", subscription: "sub_fixture", customer: "cust_fixture", mode: "test",
     currency: "USD", amount: 399, type: "invoice", status: "paid", period_start: from, period_end: end,
   };
-  const faults = { wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false };
+  const faults = { transactionDown: false, wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false };
   const fakeProvider: CreemProvider = async (path, body) => {
     calls.push({ path, body });
-    if (faults.providerDown) throw new Error("fixture provider is offline");
+    if (faults.providerDown || faults.transactionDown && path.startsWith("transactions?")) throw new Error("fixture provider is offline");
     if (path.startsWith("products?")) {
       const id = path.split("=")[1];
       const monthly = id === "prod_monthly";
@@ -389,6 +389,18 @@ test("checkout enable switch and provider link allowlist block unsafe browser re
 });
 
 
+test("Settings receives current usage when its plan request settles a checkout", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    f.complete();
+    expect(await f.usage()).toMatchObject({ limit: free });
+    expect(await (await f.request("status")).json()).toMatchObject({
+      plan: "plus", plusLimit: plus, usage: { bytes: f.store.usageTotal(owner), limit: plus },
+    });
+  } finally { f.close(); }
+});
+
 test("an upgrade invalidates a Free challenge and recalls archived history through the same tablet proof", async () => {
   const f = fixture();
   try {
@@ -472,6 +484,9 @@ test("Weft+ admits encrypted growth until cancellation and preserves over-limit 
     expect(await f.usage()).toMatchObject({ limit: plus });
     f.store.setUserQuota(owner, 9000);
     expect(await f.usage()).toMatchObject({ limit: 9000 });
+    expect(await (await f.request("status")).json()).toMatchObject({
+      plan: "plus", plusLimit: 9000, usage: { bytes: f.store.usageTotal(owner), limit: 9000 },
+    });
     f.store.setUserQuota(owner, null);
     f.sub.status = "canceled";
     await f.event("subscription.canceled", f.sub);
@@ -619,4 +634,23 @@ test("an early paid renewal never removes an active term or requires a Settings 
     expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
     expect(await f.usage()).toMatchObject({ limit: plus });
   } finally { setSystemTime(); f.close(); }
+});
+
+test("a payment lookup failure leaves only a linked customer's portal available", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    const completed = f.complete();
+    f.faults.transactionDown = true;
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "unknown", checkout: false, manage: false });
+    expect((await f.request("portal")).status).toBe(409);
+    f.faults.transactionDown = false;
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    f.faults.transactionDown = true;
+    const status = await f.request("status");
+    expect(status.status).toBe(503);
+    expect(await (await f.request("portal")).json()).toMatchObject({ url: "https://creem.io/portal/fixture-only" });
+    expect(await (await f.request("status", undefined, auth(stranger))).json()).toMatchObject({ manage: false });
+    expect(await status.json()).toMatchObject({ plan: "unknown", checkout: false, manage: true });
+  } finally { f.close(); }
 });

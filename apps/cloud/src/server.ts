@@ -840,9 +840,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }
         const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);
         if (store.isAccountFenced(user)) return accountClosed();
-        return json(state, billingPath === "portal" && !("url" in state) ? 409 : 200, billingHeaders);
+        // Status can settle a checkout after Settings loaded its account record.
+        if ("plan" in state) return json({ ...state, plusLimit: store.userQuotaOverride(user) ?? creem.plusLimit,
+          usage: { bytes: store.usageTotal(user), limit: quotaFor(user) } }, 200, billingHeaders);
+        return json(state, "url" in state ? 200 : 409, billingHeaders);
       } catch {
-        return json({ plan: "unknown", checkout: false }, 503, billingHeaders);
+        // A failed plan lookup does not unlink an existing billing customer.
+        const manage = billingPath === "status" && !store.isAccountFenced(user) && store.creem.forUser(user).length > 0;
+        return json({ plan: "unknown", checkout: false, manage }, 503, billingHeaders);
       }
     }
 
