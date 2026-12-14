@@ -151,6 +151,10 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
         }
     }
 
+    override onEditStart(): void {
+        this.editor.markHistoryStoppingPoint('reMarkable text')
+    }
+
     override onEditEnd(shape: DeviceTextShape): void {
         editHandlers.get(this.editor)?.commit(shape.props.richText)
     }

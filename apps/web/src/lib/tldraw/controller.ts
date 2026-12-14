@@ -60,7 +60,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { pageText, RefResolver, type ImageMoveOp, type NativeReplacement, type RestoreInk } from '@weft/sync-engine'
+import { inverseTextEdit, pageText, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -72,6 +72,7 @@ import {
     Pen,
     PenColor,
     type Line,
+    type Image,
     type Text,
     writeBlocks,
 } from '@weft/rm-format'
@@ -118,7 +119,7 @@ function shapeAnchor(shape: TLShape): AnchorOffset {
 }
 
 const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
-// tldraw 5.6.1 implements this history check but omits it from its public types.
+// tldraw 5.7.0 implements this history check but omits it from its public types.
 function isReplayingHistory(editor: Editor): boolean {
     return (editor as Editor & { isReplayingHistory(): boolean }).isReplayingHistory()
 }
@@ -126,7 +127,7 @@ function isReplayingHistory(editor: Editor): boolean {
 // tldraw replays whole records, including fields the local gesture never
 // touched. Apply only its own changes against a still-matching predecessor.
 // In particular, Store.applyDiff would recreate a deleted shape on update.
-function guardHistory(editor: Editor) {
+function guardHistory(editor: Editor, replayText: (from: TLRichText, to: TLRichText) => void) {
     const store = editor.store
     const apply = store.applyDiff
     // A skipped delete must not authorize the opposite replay to add it back.
@@ -162,7 +163,16 @@ function guardHistory(editor: Editor) {
                 continue
             }
             // Native geometry has its own anchor and source generation check.
-            if (live.meta.rmBrush || live.type === 'device-text') continue
+            if (live.meta.rmBrush) continue
+            // The column is a projection of the native text journal. Once
+            // typing ends, never replace it with an earlier canvas snapshot.
+            if (from.type === 'device-text' && to.type === 'device-text') {
+                if (editor.getEditingShapeId() !== from.id) {
+                    delete updated[from.id]
+                    if (!isEqual(from.props.richText, to.props.richText)) replayText(from.props.richText, to.props.richText)
+                }
+                continue
+            }
             const target = { ...live }
             if (!isEqual(pose(from), pose(to)) && isEqual(pose(from), pose(live))) Object.assign(target, pose(to))
             for (const key of ['props', 'index', 'opacity', 'isLocked'] as const) {
@@ -238,6 +248,7 @@ export interface NotebookPage {
     asset(name: string): Promise<Uint8Array | undefined>
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
+    committed?(revision: string): void
     pendingText?(pending: boolean): void
     editingText?(active: boolean): void
 }
@@ -304,7 +315,7 @@ export class StudioController {
     private pending = new Map<TLShapeId, ShapeEdit>()
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
-    private erased = new Map<TLShapeId, RestoreInk>()
+    private erased = new Map<TLShapeId, NativePlacement>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -321,7 +332,8 @@ export class StudioController {
     private deviceTextWork: Promise<void> | null = null
 
     private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
-    private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText'] } | null = null
+    private readonly inverseText = new WeakMap<TLRichText, NonNullable<ReturnType<typeof inverseTextEdit>>>()
+    private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText']; from?: TLRichText } | null = null
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
     private releaseHistory?: () => void
@@ -335,7 +347,7 @@ export class StudioController {
         if (this.disposed || !this.opts.notebook.current()) return false
         this.editor = editor
         const { notebook } = this.opts
-        this.session = new OfflineSession(notebook.journal, () => this.refreshPage())
+        this.session = new OfflineSession(notebook.journal, () => this.refreshPage(), notebook.committed)
         // Default link paste fetches a preview. Only accept plain text and asset-free canvas shapes.
         for (const kind of ['url', 'embed', 'svg-text', 'file-replace', 'excalidraw'] as const) {
             editor.registerExternalContentHandler(kind, null)
@@ -355,7 +367,9 @@ export class StudioController {
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
-        this.releaseHistory = guardHistory(editor)
+        this.releaseHistory = guardHistory(editor, (from, richText) => {
+            if (this.canEditDeviceText) void this.queueDeviceTextDraft({ from, richText, base: this.projectedDeviceText }).catch(() => {})
+        })
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
                 if (source !== 'user' || !isReplayingHistory(this.editor) || !previous.meta.rmBrush) return next
@@ -1081,7 +1095,7 @@ export class StudioController {
     }
 
     private readonly inkLineSources = new Map<string, Line>()
-    private readonly inkImageQuads = new Map<string, readonly number[]>()
+    private readonly inkImageSources = new Map<string, Image>()
 
     readonly initialCameraReady = atom('Notebook camera restored', false)
     onPaperProInkImported?: () => void
@@ -1189,7 +1203,7 @@ export class StudioController {
         this.inkShapes.delete(key)
         this.inkShapeOff.delete(key)
         this.inkLineSources.delete(key)
-        this.inkImageQuads.delete(key)
+        this.inkImageSources.delete(key)
     }
 
     private retainNativeGeometry(previous: TLShape, next: TLShape): TLShape {
@@ -1240,7 +1254,7 @@ export class StudioController {
             key: string
             offset: AnchorOffset
             line: Line | undefined
-            imageQuad?: readonly number[]
+            image?: Image
         }[] = []
         const gaps: { start: number; end: number; upper: IndexKey }[] = []
         let pendingStart = 0
@@ -1284,7 +1298,7 @@ export class StudioController {
                     const uuid = bytesToUuidLE(item.uuid.value)
                     const geometryChanged = geometry && (live.x !== geometry.x || live.y !== geometry.y ||
                         live.rotation !== geometry.rotation || live.props.w !== geometry.w || live.props.h !== geometry.h)
-                    const previousQuad = this.inkImageQuads.get(key)
+                    const previousQuad = this.inkImageSources.get(key)?.vertices
                     // Native files store quad coordinates as float32. Compare
                     // the source, not rounding differences in SDK geometry.
                     const sourceGeometryChanged = previousQuad && (previousQuad.length !== item.vertices.length ||
@@ -1297,7 +1311,7 @@ export class StudioController {
                                 ...(sourceGeometryChanged &&
                                     { weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 }) } }
                     }
-                    this.inkImageQuads.set(key, item.vertices)
+                    this.inkImageSources.set(key, item)
                     if (assetId && item.filename) this.loadNativeImage(assetId, item.filename)
                 } else if (lineChanged) {
                     const points = this.nativePointsInParent(item.points, off, live)
@@ -1327,7 +1341,7 @@ export class StudioController {
             // to a local frame or focused group when a remote item arrives.
             record.parentId = page
             records.push({ shape: record, key, offset: off, line: item.kind === 'line' ? item : undefined,
-                ...(item.kind === 'image' && { imageQuad: item.vertices }) })
+                ...(item.kind === 'image' && { image: item }) })
         }
         console.debug(
             `weft:render ink-walk ${records.length} recs ${moves.length} moves +${(performance.now() - _t).toFixed(0)}ms`,
@@ -1366,12 +1380,12 @@ export class StudioController {
 
             const created = this.editor.getCurrentPageShapeIds()
             const unusedAssets: TLAssetId[] = []
-            for (const { shape, key, offset, line, imageQuad } of records) {
+            for (const { shape, key, offset, line, image } of records) {
                 if (created.has(shape.id)) {
                     this.inkShapes.set(key, shape.id)
                     this.inkShapeOff.set(key, offset)
                     if (line) this.inkLineSources.set(key, line)
-                    if (imageQuad) this.inkImageQuads.set(key, imageQuad)
+                    if (image) this.inkImageSources.set(key, image)
                 } else if (shape.type === 'image' && shape.props?.assetId) {
                     unusedAssets.push(shape.props.assetId)
                 }
@@ -1553,7 +1567,9 @@ export class StudioController {
             else this.pending.delete(record.id)
         }
         if (record.meta.rmBrush && !before) {
-            if (prior?.kind !== 'delete' && this.erased.has(record.id)) this.pending.set(record.id, { kind: 'restore' })
+            if (prior?.kind === 'delete') return
+            if (this.erased.has(record.id)) this.pending.set(record.id, { kind: 'restore' })
+            else if (record.meta.weftCopyOf) this.pending.set(record.id, record.type === 'image' ? { kind: 'image' } : { kind: 'ink', before: null })
             return
         }
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
@@ -1572,19 +1588,17 @@ export class StudioController {
             }
             return
         }
-        // A FRAME is a true clipping container: its children are frame-local, so
-        // moving/rotating/resizing the frame updates ONLY the frame record and
-        // the children never re-fire — their tablet strokes would stay put while
-        // the frame moves. Re-enqueue the frame's syncable descendants so their
-        // projection (which composes the frame transform) refreshes. (Groups do
-        // NOT need this: tldraw bakes a group transform into the child records,
-        // which re-fire on their own — device-verified in projection-fidelity.)
-        if (record.type === 'frame') {
+        // Containers can move without a change to any child record. We
+        // store page coordinates, so reproject leaves through the new parent.
+        if (record.type === 'group' || record.type === 'frame') {
+            if (!before || (record.x === before.x && record.y === before.y &&
+                record.rotation === before.rotation && record.parentId === before.parentId)) return
             for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
-                const d = this.editor.getShape(id)
-                if (d && SYNCABLE.has(d.type) && !(d.meta as { rmBrush?: string })?.rmBrush) {
-                    this.editOverlay(d.id).projection = 'content'
-                }
+                const child = this.editor.getShape(id)
+                if (!child || child.meta.detached) continue
+                if (child.meta.rmBrush) {
+                    this.pending.set(id, child.type === 'image' ? { kind: 'image' } : { kind: 'ink', before: null })
+                } else if (SYNCABLE.has(child.type)) this.editOverlay(id).projection = 'content'
             }
             return
         }
@@ -1816,9 +1830,9 @@ export class StudioController {
             }
         }
         if (moving) this.schedule() // pointer release may emit no store change
-        if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
+        const inkTransformKeys = this.projectInkTransforms(ops, inkMoves, replacements)
         for (const op of replacements.values()) ops.push(op)
-        const inkTransformKeys = this.projectInkTransforms(ops, inkMoves)
+        if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
         for (const shapeId of this.projectionOrder(overlay)) {
@@ -2100,10 +2114,25 @@ export class StudioController {
                     // Leaving an unchanged editor should simply show the peer edit.
                     return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
                 }
-                const edit = this.planDeviceTextContent(pageText(this.session.document), lines, !!current,
-                    () => this.rootTextPositions().map(p => p.key))
-                if (edit) stage({ type: 'edit-root-text', ...edit })
-                this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
+                const before = this.session.document
+                const previous = draft.base && richTextToLines(draft.base.richText)
+                const plain = previous?.every(plainParagraph) && lines.every(plainParagraph)
+                const inverse = draft.from && this.inverseText.get(draft.from)
+                if (draft.from && inverse && plain) {
+                    const edit = inverse(before)
+                    if (!edit) return false
+                    stage({ type: 'edit-root-text', ...edit })
+                } else {
+                    if (draft.from && !isEqual(richTextToLines(draft.from), previous)) return false
+                    const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
+                        () => this.rootTextPositions().map(p => p.key))
+                    if (edit) stage({ type: 'edit-root-text', ...edit })
+                    this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
+                }
+                if (plain && before !== this.session.document) {
+                    const undo = inverseTextEdit(before, this.session.document)
+                    if (undo) this.inverseText.set(draft.richText, undo)
+                }
                 return false
             })
             if (conflict && !this.disposed) {
@@ -2447,12 +2476,13 @@ export class StudioController {
     }
 
     /** Project a dragged/resized/rotated rm-image shape to a move-image op. */
-    private projectImageMove(shapeId: string): ImageMoveOp | null {
+    private projectImageMove(shapeId: string): NativeReplacement | null {
         const shape = this.editor.getShape(shapeId as TLShapeId)
         if (!shape || shape.type !== 'image') return null
-        const entry = [...this.inkShapes.entries()].find(([, id]) => id === shape.id)
+        const entries = [...this.inkShapes.entries()]
+        const entry = entries.find(([, id]) => id === shape.id) ?? entries.find(([, id]) => id === shape.meta.weftCopyOf)
         if (!entry) return null
-        const [key] = entry
+        const [key, owner] = entry
         const [authorUuid, clock] = splitKey(key)
         const props = shape.props as { w: number; h: number }
         const t = this.editor.getShapePageTransform(shape)
@@ -2474,7 +2504,10 @@ export class StudioController {
             [0, 1],
         ]
         const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
-        return { type: 'move-image', item: { authorUuid, clock }, vertices }
+        const item = { authorUuid, clock }
+        if (owner === shape.id) return { type: 'move-image', item, vertices }
+        const source = this.inkImageSources.get(key)
+        return source ? { type: 'copy-ink', item, source: { ...source, vertices } } : null
     }
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
@@ -2485,25 +2518,35 @@ export class StudioController {
             const oldKey = itemRefKey(op.item)
             const replacement = this.session.nativeTarget(op)
             const key = replacement && itemRefKey(replacement)
-            if (op.type === 'restore-ink') {
+            if (op.type !== 'move-image') {
                 this.erased.delete(id)
                 if (!key || this.inkShapes.has(key)) {
                     this.remote(() => this.editor.deleteShape(id))
                     continue
                 }
                 const shape = this.editor.getShape(id)
-                if (shape) this.inkShapeOff.set(key, shapeAnchor(shape))
+                if (shape) {
+                    this.inkShapeOff.set(key, shapeAnchor(shape))
+                    // Rapid duplicates share the last bound source until this
+                    // placement gets its own native identity.
+                    if (shape.meta.weftCopyOf) this.remote(() => {
+                        const meta = { ...shape.meta }
+                        delete meta.weftCopyOf
+                        this.editor.store.put([{ ...shape, meta }])
+                    })
+                }
                 if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
-                else this.inkImageQuads.set(key, op.source.vertices)
+                else this.inkImageSources.set(key, op.source)
             } else {
                 if (!key || this.inkShapes.has(key) || this.inkShapes.get(oldKey) !== id) {
                     needsRefresh = true
                     continue
                 }
                 const off = this.inkShapeOff.get(oldKey)
+                const image = this.inkImageSources.get(oldKey)
                 this.dropInkBinding(oldKey)
                 if (off) this.inkShapeOff.set(key, off)
-                this.inkImageQuads.set(key, op.vertices)
+                if (image) this.inkImageSources.set(key, { ...image, vertices: op.vertices })
             }
             this.inkShapes.set(key, id)
         }
@@ -2515,7 +2558,9 @@ export class StudioController {
      *  on-canvas geometry (ink units, anchor offset removed; widths from the
      *  ORIGINAL per-point meta so repeated bakes never compound). Returns the
      *  old item keys for post-apply rebinding. */
-    private projectInkTransforms(ops: LocalOp[], moves: ReadonlyMap<TLShapeId, TLDrawShape | null>): string[] {
+    private projectInkTransforms(
+        ops: LocalOp[], moves: ReadonlyMap<TLShapeId, TLDrawShape | null>, placements: Map<TLShapeId, NativeReplacement>,
+    ): string[] {
         if (!moves.size) return []
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -2533,7 +2578,8 @@ export class StudioController {
         for (const [shapeId, before] of moves) {
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
-            const key = keyByShape.get(shapeId)
+            const old = keyByShape.get(shapeId)
+            const key = old ?? (typeof shape.meta.weftCopyOf === 'string' && keyByShape.get(shape.meta.weftCopyOf))
             if (!key || referenced.has(key)) continue
             const [authorUuid, clock] = splitKey(key)
             const id = resolver.toId({ authorUuid, clock })
@@ -2541,7 +2587,7 @@ export class StudioController {
             if (!block || block.deletedLength > 0 || !block.line) continue
             // Portable replay can represent a plain v2 block exactly.
             // Other native records still use the existing transform path.
-            if (before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
+            if (old && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
                 sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
                 block.extraData.length === 0 && block.extraValueData.length === 0) {
                 const dx = shape.x - before.x
@@ -2601,8 +2647,10 @@ export class StudioController {
                     y: abs.y / RM_SCALE - off.dy,
                 }
             })
-            items.push({ ref: { authorUuid, clock }, points })
-            keys.push(key)
+            if (old) {
+                items.push({ ref: { authorUuid, clock }, points })
+                keys.push(key)
+            } else placements.set(shapeId, { type: 'copy-ink', item: { authorUuid, clock }, source: { ...block.line, points } })
         }
         if (items.length) ops.push({ type: 'transform-ink', items })
         return keys

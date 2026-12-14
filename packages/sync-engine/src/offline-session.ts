@@ -20,7 +20,11 @@ export class OfflineSession {
     private view?: PageView & ApplyResult
     private base: PageView & ApplyResult
 
-    constructor(private readonly journal: PageJournal, private readonly onPatch: () => void) {
+    constructor(
+        private readonly journal: PageJournal,
+        private readonly onPatch: () => void,
+        private readonly committed?: (revision: string) => void,
+    ) {
         this.base = journal
     }
 
@@ -84,9 +88,10 @@ export class OfflineSession {
 
     private async commit(ops = this.pending, photo?: Uint8Array, onApplied?: () => void) {
         if (!ops.length) return onApplied?.()
+        const parent = this.localRevision
         let saved
         try {
-            saved = await this.journal.commit(this.localRevision, ops, photo)
+            saved = await this.journal.commit(parent, ops, photo)
             this.base = saved
             this.pending = []
             this.invalidate()
@@ -94,6 +99,7 @@ export class OfflineSession {
             // Reconcile only after the canvas knows the new native IDs.
             onApplied?.()
         }
+        if (saved.revision !== parent) this.committed?.(saved.revision)
         if (saved.rebased) this.onPatch()
     }
 

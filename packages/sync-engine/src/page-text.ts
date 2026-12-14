@@ -1,6 +1,6 @@
 import {
     assertNoOpaqueRootText, createRootText, deleteText, diffCodePoints, insertText,
-    linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId,
+    crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId,
 } from '@weft/rm-format'
 
 const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
@@ -45,6 +45,36 @@ function characters(doc: RmDocument, text: string) {
         if (!actor) throw new PageTextError(422, 'Unknown native text author')
         return { key: `${actor}:${id.part2}`, id, value: deleted ? null : points[visible++] }
     })
+}
+
+// Undo by native character identity. A peer may have typed the same
+// letters elsewhere, or in the middle of a run we are about to remove.
+export function inverseTextEdit(before: RmDocument, after: RmDocument) {
+    const old = characters(before, pageText(before)).filter(c => c.value !== null)
+    const next = characters(after, pageText(after)).filter(c => c.value !== null)
+    if (old.some(c => c.value === undefined) || next.some(c => c.value === undefined)) return
+    const prior = new Set(old.map(c => c.key))
+    const kept = new Set(next.map(c => c.key))
+    if (prior.size !== old.length || kept.size !== next.length) return
+    const added = next.filter(c => !prior.has(c.key))
+    const removed: { after: string | null; text: string }[] = []
+    let anchor: string | null = null
+    for (const char of old) {
+        const last = removed.at(-1)
+        if (kept.has(char.key)) anchor = char.key
+        else if (last?.after === anchor) last.text += char.value
+        else removed.push({ after: anchor, text: char.value! })
+    }
+    return (current: RmDocument) => {
+        const chars = characters(current, pageText(current))
+        const live = new Map(chars.map(c => [c.key, c]))
+        if (live.size !== chars.length || added.some(c => live.get(c.key)?.value !== c.value) ||
+            removed.some(c => c.after && !live.has(c.after))) return
+        return {
+            deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),
+            inserts: removed.map(c => ({ afterKey: c.after && crdtIdKey(live.get(c.after)!.id), text: c.text })),
+        }
+    }
 }
 
 export function editPageText(base: RmDocument, current: RmDocument, draft: string, authorUuid: string): boolean {

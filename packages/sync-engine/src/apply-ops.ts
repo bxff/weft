@@ -71,7 +71,7 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
-    | { type: 'restore-ink'; item: ItemRef; source: Line | Image }
+    | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image }
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
@@ -117,8 +117,8 @@ export type LocalOp =
       }
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
-export type RestoreInk = Extract<LocalOp, { type: 'restore-ink' }>
-export type NativeReplacement = ImageMoveOp | RestoreInk
+export type NativePlacement = Extract<LocalOp, { type: 'restore-ink' | 'copy-ink' }>
+export type NativeReplacement = ImageMoveOp | NativePlacement
 
 export interface ApplyOptions {
     authorUuid: string
@@ -142,7 +142,7 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
     if (ops.length > 1 && !ops.every(op => 'shapeId' in op || (op.type === 'upsert-shape' && !op.layer))) return false
     const ids = new Set<string>(), items = new Set<string>()
     for (const op of ops) {
-        if (op.type === 'restore-ink') return false
+        if (op.type === 'restore-ink' || op.type === 'copy-ink') return false
         if ('layer' in op && op.layer && !hasLayer(after.doc, op.layer)) return false
         if ('shapeId' in op) ids.add(op.shapeId)
         if (op.type === 'upsert-shape') {
@@ -452,6 +452,7 @@ function applyLocalOps(
                 )
                 break
             }
+            case 'copy-ink':
             case 'restore-ink':
             case 'move-image': {
                 const resolver = new RefResolver(doc)
@@ -461,11 +462,12 @@ function applyLocalOps(
                     resolver.toRef(block.itemId)?.authorUuid === authorUuid,
                 )
                 const [block] = matches
-                if (op.type === 'restore-ink') {
-                    // Undo is a fresh placement in the original layer. Never
-                    // clear a tombstone or reuse the erased item's identity.
+                if (op.type !== 'move-image') {
+                    // Duplicate and Undo create independent placements in the
+                    // original layer. Neither changes the previous item.
                     const { source } = op
-                    if (matches.length !== 1 || !block || !('deletedLength' in block) || !block.deletedLength ||
+                    if (matches.length !== 1 || !block || !('deletedLength' in block) ||
+                        (op.type === 'restore-ink' && !block.deletedLength) ||
                         block.type !== (source.kind === 'line' ? 'sceneLineItem' : 'sceneImageItem')) break
                     groups ??= new Set([...doc.tree().walk()].flatMap(([, item]) =>
                         item.kind === 'group' ? [crdtIdKey(item.nodeId)] : []))

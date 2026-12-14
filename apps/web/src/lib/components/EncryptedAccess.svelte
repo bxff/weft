@@ -3,7 +3,7 @@
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
+    import { ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -476,18 +476,13 @@
             },
             editingText: active => { if (canvas === view) typing = active },
             pendingText: pending => { if (canvas === view) pendingText = pending },
-            journal: {
-                ...journal,
-                async commit(parent, ops, photo) {
-                    const saved = await journal.commit(parent, ops, photo)
-                    if (canvas === view && saved.revision !== parent) {
-                        displayed = saved.revision
-                        if (notice !== 'saving') notice = undefined
-                        status = 'saved'
-                        schedule(650)
-                    }
-                    return saved
-                },
+            journal,
+            committed(revision) {
+                if (canvas !== view) return
+                displayed = revision
+                if (notice !== 'saving') notice = undefined
+                status = 'saved'
+                schedule(650)
             },
         }
         notice = undefined
@@ -912,8 +907,11 @@
 
 {#snippet restoreAction(item: Item)}
     {#if item.restoreRevision && !access.localOnly}
-        <button class="wf-link" aria-label={'Restore ' + item.metadata.visibleName} disabled={busy || !connected}
-            onclick={() => directory(lib => lib.restoreItem(item.document, item.restoreRevision!), 'Couldn’t restore this item. Refresh Trash and try again.')}>Restore</button>
+        <button class="wf-library-tool" aria-label={'Restore ' + item.metadata.visibleName} data-tooltip="Restore"
+            disabled={busy || !connected}
+            onclick={() => directory(lib => lib.restoreItem(item.document, item.restoreRevision!), 'Couldn’t restore this item. Refresh Trash and try again.')}>
+            <ArchiveRestore size={16} aria-hidden="true" />
+        </button>
     {/if}
 {/snippet}
 
@@ -1253,7 +1251,10 @@
                     </p>
                 {/if}
                 {#if inTrash && visible.length}
-                    <p class="mb-4 text-(--library-muted)">You can read the last synced copy here.{#if visible.some(item => !item.restoreRevision)} Restore the original on your tablet to edit it again.{/if}</p>
+                    <p class="mb-4 text-(--library-muted)">
+                        You can read the last synced copy here.
+                        <a class="wf-link" href="/docs/library#trash" target="_blank" rel="noopener">How to restore items</a>
+                    </p>
                 {/if}
                 {#if visible.length}
                     {#key folder}

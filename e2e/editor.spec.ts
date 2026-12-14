@@ -182,6 +182,67 @@ for (const change of ['text', 'delete'] as const) test('undo and redo a move aft
         await check()
     })
 
+async function appendColumn(page: Page, text: string) {
+    await page.getByTestId('tools.device-text').click()
+    await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
+    await page.keyboard.press('End')
+    await page.keyboard.type(text)
+    await page.keyboard.press('Escape')
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+}
+
+test('Undo in the typed column edits just the local characters', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    await createItem(page, 'Column')
+    await openNotebook(page, 'Column')
+    await appendColumn(page, 'Start')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    await appendColumn(page, ' here')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    const peer = await browser.newPage()
+    await login(peer)
+    await unlock(peer, key)
+    await openNotebook(peer, 'Column')
+    await appendColumn(peer, ' today')
+    await expect(peer.getByText('Synced with Weft.')).toBeVisible()
+    await peer.close()
+    await page.bringToFront()
+    const column = page.locator('[data-shape-type=device-text]')
+    await expect(column).toContainText('Start here today', { timeout: 12000 })
+    for (const action of ['Undo', 'Redo', 'Undo'] as const) {
+        await replay(page, action)
+        await expect(column).toContainText(action === 'Undo' ? 'Start today' : 'Start here today')
+    }
+    await appendColumn(page, '!')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Column')
+    await expect(column).toContainText('Start today!')
+})
+
+test('a second offline tab formats the characters created on its branch', async ({ page, context }) => {
+    await createLibrary(page)
+    await createItem(page, 'Tabs')
+    await openNotebook(page, 'Tabs')
+    await appendColumn(page, 'Start')
+    await expect(page.getByText('Synced with Weft.')).toBeVisible()
+    const other = await context.newPage()
+    await other.goto('/library')
+    await openNotebook(other, 'Tabs')
+    await context.setOffline(true)
+    await page.bringToFront()
+    await appendColumn(page, ' A')
+    await other.bringToFront()
+    await appendColumn(other, ' B')
+    await other.getByTestId('tools.device-text').click()
+    await other.keyboard.press('End')
+    await other.keyboard.press('Enter')
+    await other.keyboard.type('# Heading')
+    await other.keyboard.press('Escape')
+    await expect(other.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    await other.getByTestId('tools.device-text').click()
+    await expect(other.locator('[data-shape-type=device-text] .ProseMirror h1')).toHaveText('Heading')
+})
+
 test('draw, undo, redo and download the current native page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Drawing')
@@ -221,7 +282,7 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     await eraseAndRestore(page, 'draw')
     await button(page, 'Close').click()
     await openNotebook(page, 'Native')
-    await expect(stroke).toHaveCount(1)
+    await expect(stroke).toHaveCount(3)
 })
 
 test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
@@ -367,6 +428,11 @@ async function eraseAndRestore(page: Page, kind: 'draw' | 'image') {
         await expect(shape).toHaveCount(action === 'Undo' ? 1 : 0)
         await saved(page)
     }
+    if (kind === 'draw') await page.keyboard.press('ControlOrMeta+a')
+    else await shape.click()
+    await page.keyboard.press('ControlOrMeta+d')
+    await page.keyboard.press('ControlOrMeta+d')
+    await expect(shape).toHaveCount(3)
 }
 
 test('a list and an image survive reopening on another device', async ({ page, browser }) => {
@@ -404,7 +470,7 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await login(other)
     await unlock(other, key)
     await openNotebook(other, 'Field notes')
-    await expect(other.locator('[data-shape-type=image]')).toHaveCount(1)
+    await expect(other.locator('[data-shape-type=image]')).toHaveCount(3)
     await other.getByTestId('tools.device-text').click()
     await expect(other.locator('[data-shape-type="device-text"] .ProseMirror ul ul p')).toHaveText('Child')
     await other.close()

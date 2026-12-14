@@ -21,6 +21,10 @@ type TabletInk = { bounds: Box; element?: ReactElement }
 const f = (v: number) => v.toFixed(2)
 
 export class RmDrawShapeUtil extends DrawShapeUtil {
+    override onBeforeDuplicate(source: TLDrawShape, copy: TLDrawShape) {
+        if (source.meta.rmBrush) return { ...copy, meta: { ...copy.meta, weftCopyOf: source.meta.weftCopyOf ?? source.id } }
+    }
+
     // The SDK also keys shape content by the immutable props and meta. Moving
     // or rotating a stroke keeps its local paint and hit geometry reusable.
     private readonly paintCache = new WeakMap<TLDrawShape['props'], { meta: TLDrawShape['meta']; ink: TabletInk | undefined }>()
