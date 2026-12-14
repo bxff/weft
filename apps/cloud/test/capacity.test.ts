@@ -2,6 +2,8 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CloudStore } from "../src/store";
+import { SyncWindow } from "../src/sync-window";
 import { startCloud } from "../src/server";
 import { HOSTED_STORAGE_RESERVE } from "../src/storage-headroom";
 import { feed, libraryId, revision } from "./revision-fixture";
@@ -18,7 +20,7 @@ function fixture(capacity: number, quota?: number) {
   const keys = new Map(["owner", "other"].map(user => [user, cloud.store.mintApiKey(user, "writer").key]));
   const headers = (user: string) => ({ "x-api-key": keys.get(user)! });
   return {
-    store: cloud.store, db,
+    store: cloud.store, db, base,
     write({ id, bytes, parent }: ReturnType<typeof revision>, user = "owner") {
       return fetch(base + feed + "/" + id + "?branch=" + libraryId, {
         method: "PUT", headers: { ...headers(user), "x-base-revision": parent }, body: bytes,
@@ -75,6 +77,52 @@ test("large uploads leave room for small saves inside the account quota", async 
     expect(store.usageTotal("owner")).toBe(limit);
     expect((await write(bulk)).status).toBe(200);
   } finally { close(); }
+});
+
+test("a frozen notebook can return at its original charge up to the account quota", async () => {
+  const copy = new CloudStore();
+  const mount = spyOn(CloudStore.prototype, "syncWindow").mockImplementation(function (this: CloudStore) {
+    return new SyncWindow(this["db"], this.encrypted, { log: copy.encrypted, path: "", verify() {}, close() {} },
+      { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: "owner" }, true);
+  });
+  try {
+    const { store, base, close } = fixture(0);
+    try {
+      const dir = revision(1), scope = "ab".repeat(16);
+      const book = { ...revision(2, "new", 512 << 10), library: scope, branch: scope };
+      for (const db of [store, copy]) for (const row of [dir, book])
+        db.encrypted.append("owner", row, () => null);
+      const total = store.usageTotal("owner");
+      const token = store.mintDeviceToken("owner", "tablet");
+      const send = async (body: object) => {
+        const res = await fetch(base + feed + "?window", {
+          method: "POST", headers: { "x-device-token": token }, body: JSON.stringify({ head: dir.id, ...body }),
+        });
+        expect(res.status).toBe(200);
+        return res.json();
+      };
+      const items = [[scope, book.id, "cc".repeat(16), Date.now() - 51 * 86_400_000, "seen"]];
+      const prove = async () => {
+        const nonce = (await send({ items })).checks[0][1];
+        const proof = new Bun.CryptoHasher("sha256").update(nonce).update(Buffer.from(book.id, "hex")).update(book.bytes);
+        return send({ confirm: [nonce, proof.digest("hex")] });
+      };
+      expect((await prove()).status).toEqual([[scope, "tablet"]]);
+      await send({ request: scope });
+      store.setUserQuota("owner", total - 1);
+      expect(await send({ items })).toMatchObject({ status: [[scope, "requested"]], paused: true });
+      expect(store.encrypted.read("owner", scope, book.id)).toBeNull();
+      store.setUserQuota("owner", total);
+      const disk = spyOn(store, "hasDatabaseHeadroom").mockReturnValue(false);
+      try {
+        expect(await send({ items })).toMatchObject({ status: [[scope, "requested"]], capacity: true });
+      } finally { disk.mockRestore(); }
+      expect((await send({ items })).status).toEqual([[scope, "upload"]]);
+      expect((await prove()).status).toEqual([]);
+      expect(store.usageTotal("owner")).toBe(total);
+      expect(store.encrypted.read("owner", scope, book.id)?.id).toBe(book.id);
+    } finally { close(); }
+  } finally { mount.mockRestore(); copy.close(); }
 });
 
 test("physical capacity guard checks the DB and WAL directory, leaving prior revisions available", async () => {
