@@ -10,7 +10,7 @@ export const test = base.extend({
     },
 })
 export const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
-    .or(page.getByRole('link', { name, exact: true }).and(page.locator('.wf-library-card-link')))
+    .or(page.getByRole('link', { name, exact: true }).and(page.locator('.wf-library-card-link, .wf-page-arrow')))
 export const canvas = (page: Page) => page.locator('.tl-canvas')
 
 export async function login(page: Page) {
@@ -45,7 +45,7 @@ export async function createItem(page: Page, name: string, kind: 'notebook' | 'f
 }
 
 export async function openNotebook(page: Page, name: string) {
-    await button(page, name).click()
+    await page.getByRole('link', { name, exact: true }).and(page.locator('.wf-library-card-link')).click()
     await expect(canvas(page)).toBeVisible()
     await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
 }

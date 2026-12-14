@@ -340,6 +340,68 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     await expect(stroke).toHaveCount(3)
 })
 
+test('hidden layer survives erasing, Select All and Delete across reopen', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    doc.createLayer('Bottom', { authorUuid })
+    for (const [i, layer] of doc.layers().entries()) {
+        doc.appendLine({
+            kind: 'line', color: i ? PenColor.RED : PenColor.BLUE, tool: Pen.FINELINER_2, thicknessScale: 1,
+            startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+            points: [0, 30, 60].map(dx => ({ x: 300 + i * 300 + dx, y: 360, speed: 1, direction: 2, width: 24, pressure: 128 })),
+        }, { authorUuid, parentId: layer.nodeId })
+    }
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Layers.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Layers')
+    const strokes = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(strokes).toHaveCount(2)
+    const right = await strokes.evaluateAll(nodes => nodes.map(node => {
+        const box = node.getBoundingClientRect()
+        return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    }).sort((a, b) => b.x - a.x)[0]!)
+    const toggle = async () => {
+        await page.getByTestId('layers-toggle').click()
+        await page.getByTestId('layer-eye-Bottom').click()
+        await page.keyboard.press('Escape')
+    }
+    await toggle()
+    await expect(strokes).toHaveCount(1)
+    await page.keyboard.press('e')
+    await page.mouse.click(right.x, right.y)
+    await page.keyboard.press('v')
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await expect(strokes).toHaveCount(0)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Layers')
+    await expect(strokes).toHaveCount(0)
+    await toggle()
+    await expect(strokes).toHaveCount(1)
+    const saved = RmDocument.parse(await downloadPage(page))
+    expect([...saved.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.color] : [])).toEqual([PenColor.RED])
+
+    // Reopening selects the first layer. Moving a label must not move it there.
+    await page.getByTestId('layers-toggle').click()
+    await page.getByTestId('layer-row-Bottom').click()
+    await addText(page, 'Bottom label')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Layers')
+    const label = page.locator('[data-shape-type=text]')
+    const box = (await label.boundingBox())!
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width / 2 + 90, box.y + box.height / 2, { steps: 8 })
+    await page.mouse.up()
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Layers')
+    expect((await label.boundingBox())!.x).toBeGreaterThan(box.x + 50)
+    await toggle()
+    await expect(label).toHaveCount(0)
+})
+
 test('cut a native pen dot and paste it into another notebook', async ({ page }) => {
     await createLibrary(page)
     const authorUuid = crypto.randomUUID()
@@ -508,7 +570,7 @@ test('restore creates a new revision and keeps the later edit in history', async
     await expect(text).toHaveCount(0)
     await addText(page, 'After restore')
     await button(page, 'Close').click()
-    await expect(button(page, 'Versions')).toBeVisible()
+    await expect(page.getByRole('link', { name: 'Versions', exact: true })).toBeVisible()
     await page.reload()
     await expect(button(page, 'Sort documents')).toBeVisible()
     await openNotebook(page, 'Versions')
@@ -731,6 +793,30 @@ test('a notebook held while editing sends its pending changes when the tablet re
     await page.unrouteAll({ behavior: 'wait' })
 })
 
+test('rename an open notebook without losing the current page or pending edits', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Draft')
+    await openNotebook(page, 'Draft')
+    const original = page.url()
+    const title = page.getByTitle('Rename notebook')
+    const field = page.getByRole('textbox', { name: 'Notebook title' })
+    await title.click()
+    await field.fill('Cancelled')
+    await field.press('Escape')
+    await expect(title).toBeFocused()
+    await expect(title).toHaveText('Draft')
+    await addText(page, 'Before')
+    await title.click()
+    await field.fill('Final')
+    await field.press('Enter')
+    await expect(title).toHaveText('Final')
+    await expect(title).toBeFocused()
+    await expect(page).toHaveURL(original)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Final')
+    await expect(page.locator('[data-shape-type=text]')).toHaveText('Before')
+})
+
 test('folder and page links stay local and Back saves the page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Inbox', 'folder')
@@ -740,10 +826,23 @@ test('folder and page links stay local and Back saves the page', async ({ page }
     const requests: string[] = []
     page.on('request', request => requests.push(request.url()))
     await openNotebook(page, 'Journal')
+    const first = page.url()
     await button(page, 'Page 1').click()
     await button(page, 'Create new page').click()
     await expect(button(page, 'Page 2')).toBeVisible()
     const link = page.url()
+    await expect(page.getByRole('link', { name: 'Previous page' })).toHaveAttribute('href', '/library' + new URL(first).hash)
+    await button(page, 'Page 2').click()
+    const row = page.getByRole('link', { name: 'Page 1', exact: true })
+    await page.keyboard.press('Home')
+    await expect(row).toBeFocused()
+    const opened = page.context().waitForEvent('page')
+    await row.click({ modifiers: ['ControlOrMeta'] })
+    const other = await opened
+    await expect(other).toHaveURL(first)
+    await other.close()
+    await expect(page).toHaveURL(link)
+    await page.keyboard.press('Escape')
     const [, , doc, id] = new URL(link).hash.split('/')
     expect(link).toMatch(/#\w+\/app\/[\w-]+\/[\w-]+$/)
     await addText(page, 'A note')

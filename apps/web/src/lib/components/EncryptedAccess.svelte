@@ -174,7 +174,7 @@
         policy = library!.syncWindow
         heldEdits = library!.heldEdits
         const items = library!.list()
-        if (settings) selection = items.filter(item => !item.trashed)
+        if (settings) selection = items
         const live = new Map<string, Item>(), removed = new Map<string, Item>()
         for (const item of items) if (!item.excluded) (item.trashed ? removed : live).set(item.document, item)
         entries = live
@@ -193,6 +193,18 @@
     let inspecting = $state(false)
     const active = $derived(session && (inspecting ? trash : entries).get(session.document))
     const excluded = $derived(!!(library && session && !active))
+    const pageBase = $derived(library && session && !excluded && !active?.availability
+        ? '/library#' + library.id + '/app/' + session.document + '/' : undefined)
+    const renameTitle = $derived.by(() => {
+        // Pin the listing revision when editing starts, including across a peer rename.
+        const item = active
+        if (!item || item.trashed || item.availability || access.localOnly || !connected) return
+        return async (name: string, keyboard: boolean) => {
+            await update(item, { name })
+            // The working indicator temporarily replaces the header.
+            if (keyboard && active?.document === item.document) header?.focusTitle()
+        }
+    })
     let pages = $state<string[]>([])
     let names = $state.raw<Record<string, string>>({})
     let title = $state('')
@@ -497,7 +509,7 @@
                 void labels?.prior().then(copies => {
                     if (canvas === view && access.current()) recovered = copies
                 }).catch(() => {
-                    if (canvas === view) notice = { error: 'Couldn’t check this browser for unsaved labels.' }
+                    if (canvas === view) notice = { error: 'Couldn’t check this browser for unsaved text.' }
                 })
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
@@ -512,7 +524,13 @@
             },
             editingText: active => { if (canvas === view) typing = active },
             hiddenShapes: shapes => { if (canvas === view) hiddenShapes = shapes },
-            pendingText: async text => {
+            pendingText: async (text, final) => {
+                if (final) {
+                    if (canvas !== view || !labels) throw Error('Page closed')
+                    await labels.save(text)
+                    pendingText = false
+                    return
+                }
                 if (canvas !== view || !labels || !text && !pendingText) return
                 pendingText = !!text
                 try { await labels.save(text) }
@@ -744,7 +762,7 @@
             if (editing) dismiss()
             status = ''
             return true as const
-        }, failure)
+        }, failure, { resume: !!canvas })
     }
 
     function create(kind: 'notebook' | 'folder', name: string, document: string) {
@@ -886,8 +904,8 @@
             : 'Couldn’t load history. Sync changes and try again.')
     }
 
-    async function forgetLabels() {
-        if (!confirm('Delete unsaved labels for this page from this browser?')) return
+    async function forgetText() {
+        if (!confirm('Delete unsaved text for this page from this browser?')) return
         const copies = recovered
         try {
             await Promise.all(copies.map(copy => copy.remove()))
@@ -1002,8 +1020,14 @@
     <div role="status">
         {#if !subject}
             {#if settings && account}
-                <SyncSelection items={selection} usage={account.usage} disabled={busy || !connected}
+                <SyncSelection items={selection.filter(item => !item.trashed)} usage={account.usage} disabled={busy || !connected}
                     set={changeSync} />
+                {#each selection.filter(item => item.excluded && item.restoreRevision) as item (item.document)}
+                    <div class="flex items-center justify-between gap-3 pt-3">
+                        <span class="wrap-anywhere">{item.metadata.visibleName} · In Trash, sync paused</span>
+                        {@render restoreAction(item)}
+                    </div>
+                {/each}
             {/if}
         {:else if !selected}
             <p>This item is no longer in your library.</p>
@@ -1064,7 +1088,7 @@
                 <button class="wf-editor-icon" onclick={() => leavePage()} aria-label="Close" data-tooltip="Back to Trash">
                     <ArrowLeft size={18} aria-hidden="true" />
                 </button>
-                <NotebookHeader {pages} {names} {index} {title} {busy} notebook={false} {jump} />
+                <NotebookHeader {pages} {names} {index} {title} {pageBase} busy={busy || excluded} notebook={false} {jump} />
                 <span class="text-xs text-gray-7">Trash · Read only</span>
             {:else if preview}
                 {@const choice = preview.selected ? displayed + '/' + preview.selected.page : displayed}
@@ -1110,7 +1134,7 @@
                 <button class="wf-editor-icon" disabled={busy} onclick={() => leavePage()} aria-label="Close" data-tooltip="Back to Library">
                     <ArrowLeft size={18} aria-hidden="true" />
                 </button>
-                <NotebookHeader bind:this={header} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded} notebook={!canvas.journal.source}
+                <NotebookHeader bind:this={header} {pageBase} {renameTitle} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded} notebook={!canvas.journal.source}
                     {jump} rename={(page, name, previous) => changePage({ page, name, previous })} />
                 <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => history('preview')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
@@ -1134,8 +1158,8 @@
                         </button>
                     {/if}
                     {#if recovered.length}
-                        <button class="wf-link" onclick={() => download('unsaved-labels.txt', recovered.map(c => c.text).join('\n\n'))}>Download unsaved text</button>
-                        <button class="wf-link mx-2" onclick={forgetLabels}>Delete</button>
+                        <button class="wf-link" onclick={() => download('unsaved-text.txt', recovered.map(c => c.text).join('\n\n'))}>Download unsaved text</button>
+                        <button class="wf-link mx-2" onclick={forgetText}>Delete</button>
                     {/if}
                     {error ? '' : pendingText ? notice && notice !== 'saving' ? notice.error : 'This label hasn’t saved yet. Keep the page open.'
                         : typing ? 'Finish editing to save text.'

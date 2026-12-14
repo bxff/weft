@@ -11,7 +11,7 @@ Choose **Sort documents → Synced size** to find large files. Sizes include syn
 
 Open **Trash** at the top of [Library](/library) to read the last synced copy of a notebook. The icon appears when a tablet reports moving a synced item to Trash. Moving a folder keeps its notebooks together.
 
-Restore the item on the tablet that moved it. Once that tablet syncs, you can edit the notebook in Weft again. If you imported an old Weft library, choose **Restore** for items that only the old library marked as deleted.
+Restore the item on the tablet that moved it. Once that tablet syncs, you can edit the notebook in Weft again. If you imported an old Weft library, choose **Restore** for items that only the old library marked as deleted. For a paused item, choose **Restore** in **Settings → Storage & sync**. Sync stays paused until you turn it back on.
 
 If the copy has dropped out of [Free sync](#free-sync), choose **Request sync** and keep your tablet online. If the notebook never synced, restore it on the original tablet first.
 

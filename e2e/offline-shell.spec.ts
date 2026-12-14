@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { randomFillSync } from 'node:crypto'
 import { expect } from '@playwright/test'
 import { onePagePdf } from './pdf-fixture'
@@ -210,4 +211,25 @@ test('signing out in another tab saves the last deletion under the original acco
     await login(page)
     await openNotebook(page, 'Across tabs')
     await expect(shape).toHaveCount(0)
+})
+
+test('signing out in another tab keeps rejected text available to its owner', async ({ context, page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Draft')
+    await openNotebook(page, 'Draft')
+    await page.getByTestId('tools.device-text').click()
+    await expect(page.locator('[data-shape-type=device-text] .ProseMirror')).toBeFocused()
+    const draft = 'Draft '.repeat(5500) + 'end'
+    await page.keyboard.insertText(draft)
+    await page.keyboard.press('Escape')
+    await expect(button(page, 'Edit draft')).toBeVisible()
+    const settings = await context.newPage()
+    await settings.goto('/settings')
+    await button(settings, 'Sign out').click()
+    await page.waitForURL('**/login')
+    await login(page)
+    await openNotebook(page, 'Draft')
+    const download = page.waitForEvent('download')
+    await button(page, 'Download unsaved text').click()
+    expect(await readFile(await (await download).path(), 'utf8')).toBe(draft)
 })

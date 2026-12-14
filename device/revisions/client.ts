@@ -882,7 +882,7 @@ export class Library {
                     listingRevision: indexed ?? book?.revision ?? tip,
                     ...(trash.has(document) && { trashed: true }),
                     ...(entry.trashed_by?.length === 1 && entry.trashed_by[0] === 'legacy' &&
-                        !trash.has(metadata.parent) && !excluded.has(document) && { restoreRevision: tip }),
+                        !trash.has(metadata.parent) && !excluded.has(metadata.parent) && { restoreRevision: tip }),
                     ...(excluded.has(document) && { excluded: entry.excluded ? 'item' as const : 'folder' as const }),
                     ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
                 }
@@ -3163,7 +3163,7 @@ export class Notebook {
         return document_pages(await this.catalogue(tip))
     }
 
-    // Recovery only. Labels that could not be projected are never replayed
+    // Recovery only. Text that could not be committed is never replayed
     // into the journal. Each open page owns a separate encrypted slot.
     localText(page: string) {
         const prefix = this.prefix + 'unsaved-labels/'

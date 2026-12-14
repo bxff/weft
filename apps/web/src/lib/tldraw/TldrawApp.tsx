@@ -73,12 +73,18 @@ import {
     useReadonly,
     useValue,
     type Editor,
+    type TLShape,
     type TLUiCommandPaletteProps,
     type TLUiKeyboardShortcutsDialogProps,
     type TLUiOverrides,
 } from 'tldraw'
 
 const controllers = new WeakMap<Editor, StudioController>()
+
+// The SDK keeps this callback for the lifetime of the editor, across page switches.
+function getShapeVisibility(shape: TLShape, editor: Editor): 'hidden' | 'inherit' {
+    return controllers.get(editor)?.isLayerHidden(shape.id) ? 'hidden' : 'inherit'
+}
 
 function beginDeviceTextEdit(editor: Editor, selectTool: boolean): void {
     const api = controllers.get(editor)
@@ -428,7 +434,7 @@ function CanvasPageChrome() {
 /** Layer list: visibility eyes + active-layer selection + add. */
 function LayersPanel({ controller }: { controller: StudioController }) {
     const editor = useEditor()
-    const [, setOpen] = useNotebookPanel('layers')
+    const [open, setOpen] = useNotebookPanel('layers')
     const [layers, setLayers] = useState<ReturnType<StudioController['listLayers']>>([])
     useEffect(() => {
         const refresh = () => setLayers(controller.listLayers())
@@ -437,7 +443,15 @@ function LayersPanel({ controller }: { controller: StudioController }) {
         return () => { controller.onLayersChanged = null }
     }, [controller])
 
-    return (
+    const hidden = !open && layers.every(layer => !layer.visible) ? layers.find(layer => layer.active) : undefined
+    return <>
+        {hidden && (
+            <button type="button" className="fixed top-[calc(var(--wf-chrome-top)+48px)] left-1/2 -translate-x-1/2
+                cursor-pointer rounded-md bg-gray-0 px-2 py-1 whitespace-nowrap max-sm:mt-10"
+                onClick={() => void controller.setLayerVisible(hidden.ref, true).catch(() => {})}>
+                All layers hidden. <span className="underline">Show active layer</span>
+            </button>
+        )}
         <NotebookPanel id="layers" title="Layers">
             <div className="tlui-menu__group tlui-scrollable wf-layer-list">
                 {layers.length === 0 && <div className="wf-dock-message" role="status">Loading layers…</div>}
@@ -446,6 +460,7 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                         <TldrawUiButton type="menu" aria-pressed={layer.active} data-testid={`layer-row-${layer.label}`}
                             onClick={() => {
                                 controller.setActiveLayer(layer.ref)
+                                if (!layer.visible) void controller.setLayerVisible(layer.ref, true).catch(() => {})
                                 setOpen(false)
                                 editor.focus()
                             }}>
@@ -469,12 +484,12 @@ function LayersPanel({ controller }: { controller: StudioController }) {
                 </TldrawUiButton>
             </div>
         </NotebookPanel>
-    )
+    </>
 }
 
 function DetachedActions({ controller }: { controller: StudioController }) {
     const editor = useEditor()
-    // ANY detached shape on the page surfaces the bar — not just a selected
+    // Any visible detached shape on the page surfaces the bar, even an unselected
     // one. The surviving tablet ink renders on top of the ghost, so a click
     // usually selects loose ink, and a selection-gated bar becomes unreachable
     // exactly when it is needed.
@@ -483,7 +498,7 @@ function DetachedActions({ controller }: { controller: StudioController }) {
         () =>
             editor
                 .getCurrentPageShapes()
-                .filter((s) => (s.meta as { detached?: boolean })?.detached)
+                .filter((s) => (s.meta as { detached?: boolean })?.detached && !editor.isShapeHidden(s))
                 .map((s) => s.id as string),
         [editor],
     )
@@ -723,6 +738,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
+                    getShapeVisibility={getShapeVisibility}
                     options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}

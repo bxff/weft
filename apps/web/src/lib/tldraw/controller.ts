@@ -124,6 +124,7 @@ const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 type OverlayEdit = {
     kind: 'overlay'
     version: OpVersion
+    layer: LayerRef | null
     projection: 'metadata' | 'drawing' | 'content' | 'deferred'
     index?: IndexKey
     opacity?: { opacity: number; opacityVersion: OpVersion }
@@ -190,7 +191,7 @@ export interface NotebookPage {
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     committed?(revision: string): void
-    pendingText?(text: string): Promise<void>
+    pendingText?(text: string, final?: boolean): Promise<void>
     hiddenShapes?(shapes: OverlayShape[]): void
     editingText?(active: boolean): void
 }
@@ -256,7 +257,7 @@ export class StudioController {
     private pending = new Map<TLShapeId, ShapeEdit>()
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
-    private erased = new Map<TLShapeId, NativePlacement>()
+    private erased = new Map<TLShapeId, { placement: NativePlacement; interrupted?: Gesture | undefined }>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -280,6 +281,7 @@ export class StudioController {
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
     private releaseHistory?: () => void
+    private layerGuardUnsub?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
@@ -305,6 +307,17 @@ export class StudioController {
         })
         const drawFont = this.ensureFont()
         this.registerImageDrop()
+        // Select All bypasses the SDK visibility callback. Also guard group
+        // operations, which would otherwise include invisible descendants.
+        this.layerGuardUnsub = editor.sideEffects.registerBeforeChangeHandler('instance_page_state', (prev, next) => {
+            if (!this.hiddenShapes.get().size) return next
+            const selectedShapeIds = prev.selectedShapeIds === next.selectedShapeIds
+                ? next.selectedShapeIds : this.layerTargets(next.selectedShapeIds)
+            const erasingShapeIds = prev.erasingShapeIds === next.erasingShapeIds
+                ? next.erasingShapeIds : this.layerTargets(next.erasingShapeIds)
+            return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
+                ? next : { ...next, selectedShapeIds, erasingShapeIds }
+        })
         this.renderInitial()
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
@@ -499,6 +512,7 @@ export class StudioController {
             // re-projection replaced the surviving device strokes; their
             // loose-ink shapes (rendered while detached) must not linger
             this.pruneInkShapes()
+            if (this.hasHiddenLayers) this.applyLayerVisibility()
         })))
     }
 
@@ -522,6 +536,7 @@ export class StudioController {
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
         this.releaseHistory?.()
+        this.layerGuardUnsub?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
@@ -1093,7 +1108,7 @@ export class StudioController {
         let textBelow = false
         let firstInk: TLShapeId | undefined
         for (const shape of this.editor.getCurrentPageShapesSorted()) {
-            if (!shape.opacity) continue
+            if (!shape.opacity || this.isLayerHidden(shape.id)) continue
             const key = keys.get(shape.id)
             const line = key && this.inkLineSources.get(key)
             if (!line) {
@@ -1517,7 +1532,7 @@ export class StudioController {
             prior.version = version
             return prior
         }
-        const edit: OverlayEdit = { kind: 'overlay', version, projection: 'metadata' }
+        const edit: OverlayEdit = { kind: 'overlay', version, layer: this.activeLayer, projection: 'metadata' }
         this.pending.set(id, edit)
         return edit
     }
@@ -1537,7 +1552,8 @@ export class StudioController {
         }
         if (record.meta.rmBrush && !before) {
             if (prior?.kind === 'delete') return
-            if (this.erased.has(record.id)) this.pending.set(record.id, { kind: 'restore' })
+            const erased = this.erased.get(record.id)
+            if (erased) this.pending.set(record.id, erased.interrupted ?? { kind: 'restore' })
             else if (record.meta.weftCopyOf) this.pending.set(record.id, record.type === 'image' ? { kind: 'image' } : { kind: 'ink', before: null })
             return
         }
@@ -1670,6 +1686,15 @@ export class StudioController {
             !!this.flushing || this.pending.size > 0
     }
 
+    private deferredLabels() {
+        return [...this.pending].flatMap(([id, edit]) => {
+            if (edit.kind !== 'overlay' || edit.projection !== 'deferred') return []
+            const shape = this.editor.getShape(id)
+            const text = shape && extractPlainText(shape.props as { richText?: unknown; text?: string })
+            return text ? [{ id, edit, shape, text }] : []
+        })
+    }
+
     /** Keep the outgoing editor alive until its completed edits reach local storage. */
     async saveBeforeNavigation(): Promise<void> {
         if (!this.session || this.disposed) return
@@ -1680,10 +1705,23 @@ export class StudioController {
                 this.editor.store._flushHistory()
                 if (this.debounce) clearTimeout(this.debounce)
                 if (this.textCommands.length || this.deviceTextWork) await this.flushText()
-                if (this.deviceTextConflict) throw new Error('Copy your text draft before leaving')
+                if (this.deviceTextConflict && this.opts.notebook.current()) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
                 await this.flush()
                 if (this.disposed) return
+                // A sign-out hides the editor before draining it. The owner
+                // can no longer correct rejected text in that tab.
+                const { notebook } = this.opts
+                if (!notebook.current() && notebook.pendingText && (this.deviceTextConflict || this.hasDeferredText)) {
+                    const draft = this.deviceTextConflict
+                    const labels = this.deferredLabels().filter(l => l.shape?.type === 'text')
+                    const text = [draft?.text, ...labels.map(l => l.text)].filter(Boolean).join('\n\n')
+                    if (text) await notebook.pendingText(text, true)
+                    if (draft && this.deviceTextConflict === draft) this.setDeviceTextConflict(null)
+                    for (const { id, edit, shape } of labels) {
+                        if (this.pending.get(id) === edit && this.editor.getShape(id) === shape) this.pending.delete(id)
+                    }
+                }
                 const missingFont = this.missingProjectionFonts().size > 0
                 const gestureInProgress = [...this.pending.values()].some(edit =>
                     edit.kind === 'overlay' ? edit.projection === 'drawing' :
@@ -1766,14 +1804,14 @@ export class StudioController {
                 if (edit.projection === 'drawing') this.pending.set(id, edit)
                 else overlay.set(id, edit)
             } else if (this.editor.getShape(id)) {
-                // Undo creates a fresh native item. A subsequent move must wait
-                // for the new binding and the end of the pointer gesture.
-                const restore = this.erased.get(id)
-                if (restore) replacements.set(id, restore)
-                if (edit.kind === 'restore') continue
-                if (restore || this.editor.inputs.getIsPointing()) {
+                // A move and its erase can share a save. Bake the restored
+                // pose into one replacement, just as for an ordinary move.
+                if (this.editor.inputs.getIsPointing()) {
                     this.pending.set(id, edit)
                     moving = true
+                } else if (edit.kind === 'restore') {
+                    const erased = this.erased.get(id)
+                    if (erased) replacements.set(id, erased.placement)
                 } else if (edit.kind === 'ink') inkMoves.set(id, edit.before)
                 else {
                     const op = this.projectImageMove(id)
@@ -1804,7 +1842,7 @@ export class StudioController {
                 continue
             }
             const op = this.projectionReady(shape)
-                ? this.projectShape(shape, orderVersion, opacity, version)
+                ? this.projectShape(shape, orderVersion, opacity, version, edit.layer)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
                 edit.projection = 'deferred'
@@ -1817,13 +1855,7 @@ export class StudioController {
         if (this.hasDeferredText) {
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
-            const labels: string[] = []
-            for (const [id, edit] of this.pending) {
-                if (edit.kind !== 'overlay' || edit.projection !== 'deferred') continue
-                const shape = this.editor.getShape(id)
-                if (shape) labels.push(extractPlainText(shape.props as { richText?: unknown; text?: string }))
-            }
-            const text = labels.filter(Boolean).join('\n\n')
+            const text = this.deferredLabels().map(label => label.text).join('\n\n')
             if (text) await this.opts.notebook.pendingText?.(text)
         }
 
@@ -1847,6 +1879,11 @@ export class StudioController {
                         (winner.ts === submitted.ts && winner.actor > submitted.actor))
                 })
                 if (wonByPeer) this.reconcileToSessionState()
+                else if (this.hasHiddenLayers) this.applyLayerVisibility()
+                else for (const op of ops) {
+                    // Avoid walking the page on every stroke when all layers are visible.
+                    if (op.type === 'upsert-shape' && op.layer) this.overlayLayers.set(op.shape.shapeId, op.layer)
+                }
                 // The local gesture may introduce or dissolve a paint-index
                 // tie. Our own echo won't request a repaint.
                 if (orderChanged || this.browserOrderNeedsRefresh || this.browserOrderTies.size > 0) {
@@ -1879,8 +1916,12 @@ export class StudioController {
             if (!item) continue
             const key = itemRefKey(item)
             const shape = this.inkShapes.get(key)
-            if (!shape || batch.get(shape)?.kind !== 'delete') continue
-            this.erased.set(shape, { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) })
+            const edit = shape && batch.get(shape)
+            if (!shape || edit?.kind !== 'delete') continue
+            this.erased.set(shape, {
+                placement: { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) },
+                interrupted: edit.interrupted,
+            })
             this.dropInkBinding(key)
             ops.push({ type: 'remove-ink', items: [item] })
         }
@@ -1899,10 +1940,7 @@ export class StudioController {
             const winner = accepted.get(id)
             const live = this.editor.getShape(id)
             if (!winner || !live || live.type !== overlayShapeType(winner)) continue
-            const masked = this.layerMaskedShapes.has(live.id)
-            const shown = displayOpacity(winner)
-            if (masked) this.layerMaskedShapes.set(live.id, shown)
-            const opacity = masked ? 0 : shown
+            const opacity = displayOpacity(winner)
             if (live.opacity !== opacity) updates.push({ id: live.id, type: live.type, opacity })
         }
         if (updates.length) {
@@ -2316,7 +2354,10 @@ export class StudioController {
     }
 
     async createLayer(label: string): Promise<void> {
-        await this.trackCommand(this.applyLocal([{ type: 'create-layer', label }], () => this.onLayersChanged?.()))
+        await this.trackCommand(this.applyLocal([{ type: 'create-layer', label }], () => {
+            this.applyLayerVisibility()
+            this.onLayersChanged?.()
+        }))
     }
 
     async setLayerVisible(ref: LayerRef, visible: boolean): Promise<void> {
@@ -2326,23 +2367,66 @@ export class StudioController {
         }))
     }
 
-    private layerMaskedShapes = new Map<TLShapeId, number>()
+    private hasHiddenLayers = false
+    private readonly overlayLayers = new Map<string, LayerRef>()
+    private readonly hiddenShapes = atom<ReadonlySet<TLShapeId>>('Hidden notebook shapes', new Set())
+
+    isLayerHidden(id: TLShapeId): boolean {
+        return this.hiddenShapes.get().has(id)
+    }
+
+    private layerTargets(ids: TLShapeId[]): TLShapeId[] {
+        const allowed = ids.filter(id => {
+            if (this.isLayerHidden(id)) return false
+            if (this.editor.getShape(id)?.type !== 'group') return true
+            for (const child of this.editor.getShapeAndDescendantIds([id])) {
+                if (this.isLayerHidden(child)) return false
+            }
+            return true
+        })
+        return allowed.length === ids.length ? ids : allowed
+    }
+
+    private setHiddenShapes(ids: Set<TLShapeId>): void {
+        const previous = this.hiddenShapes.get()
+        if (previous.size === ids.size && [...ids].every(id => previous.has(id))) return
+        this.hiddenShapes.set(ids)
+        // Visibility is display state. Leave the stored opacity, bindings and
+        // Undo history untouched, including for an edit waiting to be saved.
+        if (ids.size) this.editor.run(() => {
+            this.editor.setSelectedShapes(this.layerTargets(this.editor.getSelectedShapeIds()))
+            this.editor.setErasingShapes(this.layerTargets(this.editor.getErasingShapeIds()))
+        }, { history: 'ignore' })
+        this.onPaperProInkImported?.()
+    }
 
     /** Hide/show every editor shape according to its layer's visibility. */
     private applyLayerVisibility(): void {
         const doc = this.session.document
-        const hidden = new Set(
-            doc
-                .layers()
-                .filter((l) => !l.visible)
-                .map((l) => crdtIdKey(l.nodeId)),
-        )
-        // Use live group links to expand hidden layers to every descendant.
-        const children = hidden.size ? new Map<string, string[]>() : undefined
+        const layers = doc.layers()
+        this.hasHiddenLayers = layers.some(layer => !layer.visible)
+        if (!this.hasHiddenLayers && layers.length < 2) {
+            this.overlayLayers.clear()
+            return this.setHiddenShapes(new Set())
+        }
+        // Resolve each native group to its containing layer once for the page.
+        const owners = new Map(layers.map(layer => [crdtIdKey(layer.nodeId), {
+            ref: layerIdToRef(doc, layer.nodeId), visible: layer.visible,
+        }]))
+        // Only new drawings follow the active layer. Keep the user's
+        // selection unless it is hidden and another layer can accept ink.
+        if (this.hasHiddenLayers) {
+            const active = this.activeLayer
+            const roots = [...owners.values()]
+            const selected = active ? roots.find(({ ref }) =>
+                ref.authorUuid === active.authorUuid && ref.clock === active.clock) : roots[0]
+            if (!selected?.visible) this.activeLayer = roots.find(layer => layer.visible)?.ref ?? active
+        }
+        const children = new Map<string, string[]>()
         const parentOf = new Map<string, string>()
         const resolver = new RefResolver(doc)
         for (const block of doc.blocks) {
-            if (children && block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
+            if (block.type === 'sceneGroupItem' && !block.deletedLength && block.nodeId) {
                 const parent = crdtIdKey(block.parentId)
                 const group = crdtIdKey(block.nodeId)
                 const siblings = children.get(parent)
@@ -2360,52 +2444,32 @@ export class StudioController {
                 parentOf.set(itemRefKey(ref), crdtIdKey(block.parentId))
             }
         }
-        if (children) {
-            const pending = [...hidden]
-            while (pending.length) {
-                const parent = pending.pop()!
-                for (const group of children.get(parent) ?? []) {
-                    if (hidden.has(group)) continue
-                    hidden.add(group)
-                    pending.push(group)
-                }
+        const pending = [...owners.keys()]
+        while (pending.length) {
+            const parent = pending.pop()!
+            for (const group of children.get(parent) ?? []) {
+                if (owners.has(group)) continue
+                owners.set(group, owners.get(parent)!)
+                pending.push(group)
             }
         }
-        this.remote(() => {
-            const updates: { id: TLShapeId; type: string; opacity: number }[] = []
-            const maskedShapes = new Map<TLShapeId, number>()
-            const apply = (shapeId: TLShapeId, itemKey: string | undefined, shown = 1) => {
-                if (!itemKey) return
-                const parent = parentOf.get(itemKey)
-                if (!parent) return
-                const shape = this.editor.getShape(shapeId)
-                if (!shape) return
-                // Keep the editor's unsent value through an unrelated peer repaint,
-                // including a hide/show before the edit reaches the overlay.
-                const visibleOpacity = this.deferOpacityWhilePending(shapeId)
-                    ? (shape.opacity === 0 ? this.layerMaskedShapes.get(shapeId) ?? 0 : shape.opacity)
-                    : shown
-                const masked = hidden.has(parent)
-                if (masked) maskedShapes.set(shapeId, visibleOpacity)
-                const want = masked ? 0 : visibleOpacity
-                if (shape.opacity !== want) {
-                    updates.push({ id: shape.id, type: shape.type, opacity: want })
-                }
+        const masked = new Set<TLShapeId>()
+        const layerOf = (key: string) => owners.get(parentOf.get(key) ?? '')
+        for (const [key, id] of this.inkShapes) {
+            if (layerOf(key)?.visible === false) masked.add(id)
+        }
+        // An overlay edit can replace all of its native parts together.
+        for (const shape of this.session.currentOverlay.shapes) {
+            // Refresh live placements, leaving erased shapes for local Undo.
+            this.overlayLayers.delete(shape.shapeId)
+            for (const part of shape.rendered) for (const item of part.items) {
+                const owner = layerOf(itemRefKey(item))
+                if (!owner) continue
+                if (!this.overlayLayers.has(shape.shapeId)) this.overlayLayers.set(shape.shapeId, owner.ref)
+                if (!owner.visible) masked.add(shape.shapeId as TLShapeId)
             }
-            for (const [itemKey, shapeId] of this.inkShapes) apply(shapeId, itemKey)
-            for (const overlayShape of this.session.currentOverlay.shapes) {
-                const firstItem = overlayShape.rendered[0]?.items[0]
-                apply(
-                    overlayShape.shapeId as TLShapeId,
-                    firstItem ? itemRefKey(firstItem) : undefined,
-                    displayOpacity(overlayShape),
-                )
-            }
-            this.layerMaskedShapes = maskedShapes
-            if (updates.length) {
-                this.editor.run(() => this.editor.updateShapes(updates as never), { ignoreShapeLock: true })
-            }
-        })
+        }
+        this.setHiddenShapes(masked)
     }
 
     /** The image bytes and placement commit in one notebook revision. */
@@ -2465,7 +2529,10 @@ export class StudioController {
                 this.insertingPhotos.add(filename)
                 try {
                     await this.session.insertJournalImage(placement, bytes)
-                    if (ownerIsCurrent()) this.renderInkItems(this.ownedItemKeys(), filename)
+                    if (ownerIsCurrent()) {
+                        this.renderInkItems(this.ownedItemKeys(), filename)
+                        if (this.hasHiddenLayers) this.applyLayerVisibility()
+                    }
                 } finally {
                     this.insertingPhotos.delete(filename)
                 }
@@ -2477,19 +2544,20 @@ export class StudioController {
     }
 
     /** Project a dragged/resized/rotated rm-image shape to a move-image op. */
-    private projectImageMove(shapeId: string): NativeReplacement | null {
-        const shape = this.editor.getShape(shapeId as TLShapeId)
+    private projectImageMove(shapeId: TLShapeId): NativeReplacement | null {
+        const shape = this.editor.getShape(shapeId)
         if (!shape || shape.type !== 'image') return null
         const entries = [...this.inkShapes.entries()]
         const entry = entries.find(([, id]) => id === shape.id) ?? entries.find(([, id]) => id === shape.meta.weftCopyOf)
-        if (!entry) return null
-        const [key, owner] = entry
-        const item = itemFromKey(key)
-        const source = this.inkImageSources.get(key)
-        if (!source) return null
+        const restore = this.erased.get(shape.id)?.placement
+        const item = restore?.item ?? (entry && itemFromKey(entry[0]))
+        if (!item) return null
+        const key = itemRefKey(item)
+        const source = restore?.source ?? this.inkImageSources.get(key)
+        if (source?.kind !== 'image') return null
         const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
-        const off = this.inkShapeOff.get(key) ?? NO_ANCHOR
+        const off = this.inkShapeOff.get(key) ?? shapeAnchor(shape)
         const corners = mapToRmSpace(
             [
                 { x: 0, y: 0 },
@@ -2501,8 +2569,8 @@ export class StudioController {
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
         const vertices = imageVertices(source.vertices, corners, props)
-        if (owner === shape.id) return { type: 'move-image', item, vertices }
-        return { type: 'copy-ink', item, source: { ...source, vertices } }
+        if (entry?.[1] === shape.id) return { type: 'move-image', item, vertices }
+        return { type: restore ? 'restore-ink' : 'copy-ink', item, source: { ...source, vertices } }
     }
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
@@ -2574,6 +2642,7 @@ export class StudioController {
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
+            const restore = this.erased.get(shapeId)?.placement
             if (key && referenced.has(key)) continue
             const ref = key ? itemFromKey(key) : null
             const id = ref && resolver.toId(ref)
@@ -2618,11 +2687,11 @@ export class StudioController {
             }
             if (!rel.length) continue
             const xf = this.editor.getShapePageTransform(shape)
-            const off = key ? this.inkShapeOff.get(key) : undefined
+            const off = key ? this.inkShapeOff.get(key) : restore && shapeAnchor(shape)
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
-            const orig = block?.line?.points ?? rm
+            const orig = block?.line?.points ?? (restore?.source.kind === 'line' ? restore.source.points : rm)
             if (!orig.length) continue
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
@@ -2645,6 +2714,8 @@ export class StudioController {
             if (key && ref) {
                 items.push({ ref, points })
                 keys.push(key)
+            } else if (restore?.source.kind === 'line') {
+                placements.set(shapeId, { ...restore, source: { ...restore.source, points } })
             } else if (shape.meta.weftCopyOf) {
                 // Clipboard data outlives the original page, author slots and anchors.
                 const pen = penStyle(shape.meta)
@@ -2725,6 +2796,7 @@ export class StudioController {
         orderVersion?: OpVersion,
         opacityWrite?: { opacity: number; opacityVersion: OpVersion },
         version = this.shapeEditVersion(shape.id),
+        target = this.activeLayer,
     ): LocalOp | null | typeof RETRY_TEXT_PROJECTION {
         const kind = shape.type === 'draw' ? 'draw-native' : shape.type as OverlayShape['kind']
         const prior = this.session.currentOverlay.shapes.find(record => record.shapeId === shape.id && record.kind === kind)
@@ -2752,6 +2824,10 @@ export class StudioController {
         base.propsVersion = sameProps ? prior.propsVersion ?? prior.version : version
         base.poseVersion = samePose ? prior.poseVersion ?? prior.version : version
 
+        // The selected layer is for new shapes. A move or a bound arrow
+        // redraw must keep the original placement, even after a page switch.
+        const existing = prior || this.session.currentOverlay.tombstones?.[shape.id]
+        const layer = this.overlayLayers.get(shape.id) ?? (existing ? undefined : target)
         switch (shape.type) {
             case 'draw': {
                 const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper(shape))
@@ -2773,14 +2849,14 @@ export class StudioController {
                             partKey: `contour:${i}`,
                             strokes: [stroke],
                         })),
-                        ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                        ...(layer && { layer }),
                     }
                 }
                 return {
                     type: 'upsert-shape',
                     shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'highlight': {
@@ -2802,7 +2878,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'text': {
@@ -2853,7 +2929,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'geo':
@@ -2890,7 +2966,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             case 'note': {
@@ -2914,7 +2990,7 @@ export class StudioController {
                     type: 'upsert-shape',
                     shape: base,
                     parts,
-                    ...(this.activeLayer ? { layer: this.activeLayer } : {}),
+                    ...(layer && { layer }),
                 }
             }
             default:
