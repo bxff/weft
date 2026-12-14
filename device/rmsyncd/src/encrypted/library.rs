@@ -521,10 +521,7 @@ impl Directory {
                     if a.library == b.library
                         && a.kind == b.kind
                         && a.revision == b.revision
-                        && (a.key == b.key || extends_key(&b.key, &a.key)) =>
-                {
-                    ()
-                }
+                        && (a.key == b.key || extends_key(&b.key, &a.key)) => {}
                 _ => return Err(invalid()),
             }
             remaining -= 1;
