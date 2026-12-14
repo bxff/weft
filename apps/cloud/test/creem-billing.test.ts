@@ -533,3 +533,23 @@ test("an old manual Free opt-in cannot freeze a subscriber during a billing outa
     expect(await result.json()).toMatchObject({ checks: [] });
   } finally { f.close(); }
 });
+
+test("an early paid renewal never removes an active term or requires a Settings visit", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    expect((await f.event("checkout.completed", f.complete())).status).toBe(204);
+    expect(await f.usage()).toMatchObject({ limit: plus });
+    setSystemTime(f.end - 10_000);
+    f.tx.id = f.sub.last_transaction_id = "tran_early_renewal";
+    f.tx.period_start = f.end;
+    f.tx.period_end = f.sub.current_period_end_date = f.end + 30 * 86400_000;
+    f.sub.updated_at = Date.now();
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(503);
+    expect(await f.usage()).toMatchObject({ limit: plus });
+    setSystemTime(f.end + 10_000);
+    f.restart();
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect(await f.usage()).toMatchObject({ limit: plus });
+  } finally { setSystemTime(); f.close(); }
+});

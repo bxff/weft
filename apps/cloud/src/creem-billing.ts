@@ -217,7 +217,10 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
           throw new Error("Invalid Creem subscription payment state");
         }
         invoice = { id: transactionId, periodStart: from, reversed: !paidInvoiceStates.has(paymentState) };
-        if (!invoice.reversed && from <= Date.now()) {
+        if (!invoice.reversed) {
+          // A paid invoice may arrive just before our clock reaches its
+          // start. Keep the current term and let the webhook retry.
+          if (from > Date.now()) throw new Error("Creem payment period has not started");
           paidUntil = Math.min(through, time(sub.current_period_end_date) || through);
         }
       }

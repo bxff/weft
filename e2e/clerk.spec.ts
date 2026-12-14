@@ -47,7 +47,7 @@ test('the library still offers sign-in when Clerk is unavailable', async ({ page
     expect(contacted).toBe(true)
 })
 
-test('hosted account deletion confirms the selected account email', async ({ page }) => {
+async function hostedAccount(page: import('@playwright/test').Page) {
     const claims = { sub: 'user_mock', iss: 'https://clerk.example.com', exp: Date.now() / 1000 + 3600 }
     await page.addInitScript(token => {
         localStorage.setItem('weft-clerk-pk', 'pk_test_mock')
@@ -61,6 +61,50 @@ test('hosted account deletion confirms the selected account email', async ({ pag
     }, 'fixture.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.signature')
     await page.route('**/api/keys', route => route.fulfill({ json: { keys: [] } }))
     await page.route('**/api/devices', route => route.fulfill({ json: { devices: [] } }))
+}
+
+test('Creem checkout leaves the account on Free until the relay confirms payment', async ({ page }) => {
+    await hostedAccount(page)
+    await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
+    let paid = false
+    let checkout = ''
+    const plan = { plusLimit: 8 * 1024 ** 3 }
+    await page.route('**/api/account/creem/*', async route => {
+        const req = route.request()
+        expect(req.method()).toBe('POST')
+        expect(req.headers().authorization).toMatch(/^Bearer fixture\./)
+        switch (new URL(req.url()).pathname.split('/').pop()) {
+            case 'status':
+                return route.fulfill({ json: paid
+                    ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true }
+                    : { ...plan, plan: 'free', checkout: true, pendingPeriod: checkout || undefined } })
+            case 'checkout':
+                checkout = req.postDataJSON().period
+                return route.fulfill({ json: { period: checkout, url: 'https://checkout.creem.io/annual' } })
+            case 'portal':
+                return route.fulfill({ json: { url: 'https://portal.creem.io/manage' } })
+            default: throw Error('Unexpected billing request')
+        }
+    })
+    await page.route('https://*.creem.io/**', route => route.fulfill({ body: 'Creem fixture' }))
+    await page.goto('/settings/keys')
+    await button(page, 'Upgrade to Weft+').click()
+    await expect(page.getByLabel('US$3.99 a month')).toBeChecked()
+    await page.getByLabel('US$39.99 a year').check()
+    await button(page, 'Continue to Creem').click()
+    await expect(page).toHaveURL('https://checkout.creem.io/annual')
+    expect(checkout).toBe('annual')
+    await page.goto('/settings/keys')
+    await expect(page.getByText(/Free · Your annual/)).toBeVisible()
+    paid = true
+    await button(page, 'Refresh plan').click()
+    await expect(page.getByText('Weft+ · Annual · 8 GiB')).toBeVisible()
+    await button(page, 'Manage subscription').click()
+    await expect(page).toHaveURL('https://portal.creem.io/manage')
+})
+
+test('hosted account deletion confirms the selected account email', async ({ page }) => {
+    await hostedAccount(page)
     await page.goto('/settings/keys')
     await expect(page.getByText('clerk@example.com', { exact: true })).toBeVisible()
     const open = page.getByRole('button', { name: 'Delete account', exact: true })
