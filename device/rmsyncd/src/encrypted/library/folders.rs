@@ -425,7 +425,7 @@ impl Directory {
                             Some(Ancestor::Trash | Ancestor::Excluded) => {
                                 next.parent.clone_from(&proposal.parent)
                             }
-                            None => return Ok(installed),
+                            Some(Ancestor::Missing) | None => return Ok(installed),
                         }
                     }
                     proposal = next;

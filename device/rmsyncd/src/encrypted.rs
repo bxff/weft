@@ -740,7 +740,7 @@ fn inventory(root: &Path, doc: &str) -> io::Result<Files> {
 
 fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
     // A page directory without a catalogue must be accounted for in full.
-    let loose = files.is_empty();
+    let loose = files.keys().all(|key| key.starts_with("remote/"));
     let folder = root.join(doc);
     if restore::absent(&folder)? {
         return Ok(files);
@@ -775,7 +775,10 @@ fn scan_pages(mut files: Files, root: &Path, doc: &str) -> io::Result<Files> {
                     return Err(invalid());
                 }
             }
-        } else if loose {
+        } else if loose
+            && !name.strip_suffix(".rm.remote")
+                .is_some_and(|id| files.contains_key(&format!("remote/{id}/ink")))
+        {
             return Err(invalid());
         }
     }

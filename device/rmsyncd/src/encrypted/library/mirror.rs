@@ -3,6 +3,11 @@
 //! existing journal and connection.
 use super::*;
 
+// A partial download is safe to archive. A failed OS lock is not.
+fn incomplete(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock && error.raw_os_error().is_none()
+}
+
 impl Directory {
     #[cfg(target_os = "linux")]
     pub(super) async fn project(
@@ -110,7 +115,7 @@ impl Directory {
                     inactive.insert(doc.clone());
                 }
                 Ok(false) => (),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(e) if incomplete(&e) => {
                     waiting.insert(doc.clone());
                 }
                 Err(e) => {
@@ -235,7 +240,7 @@ impl Directory {
                     deliver: baseline,
                 };
                 match book.project(doc, copy, files, deferred).await {
-                    Err(e) if files.is_some() && e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) if files.is_some() && incomplete(&e) => continue,
                     result => result,
                 }
             } else {
@@ -454,10 +459,14 @@ fn trash_files(
     // Stock can leave a directory of pages after moving a book to Trash.
     // Keep the bytes privately. Only an actual marker proves deletion.
     if !native.metadata {
-        if native.backing || !native.siblings.is_empty() {
+        if native.backing {
             return Err(invalid());
         }
-        let mut files = scan_pages(Files::new(), root, doc)?;
+        let mut files = Files::new();
+        for (key, (path, _)) in &native.siblings {
+            add(&mut files, format!("remote/{key}"), path.clone())?;
+        }
+        let mut files = scan_pages(files, root, doc)?;
         if files.is_empty() && markers.is_empty() {
             return Err(invalid());
         }
@@ -474,28 +483,27 @@ fn trash_files(
     let mut trash = deleted || !native.markers.is_empty();
     if !hidden && !trash {
         use crate::store::Ancestor;
-        let parent = meta["parent"].as_str().ok_or_else(invalid)?;
-        match store.ancestor(doc, parent) {
-            None if uuid(parent) && restore::absent(&root.join(format!("{parent}.metadata")))? => {
-                return Err(io::ErrorKind::WouldBlock.into())
-            }
-            Some(Ancestor::Trash) => trash = true,
-            Some(Ancestor::Excluded) => (),
-            Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => return Err(invalid()),
-            Some(Ancestor::Live | Ancestor::Cycle) => {
-                // A move into a held folder can arrive on the stock sidecar
-                // first. Keep the complete set together until it can merge.
+        let location = |meta: &serde_json::Value| match store
+            .ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?)
+        {
+            Some(Ancestor::Missing) => Err(io::ErrorKind::WouldBlock.into()),
+            Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => Err(invalid()),
+            Some(place) => Ok(place),
+            None => Err(invalid()),
+        };
+        match location(&meta)? {
+            Ancestor::Trash => trash = true,
+            Ancestor::Excluded => (),
+            _ => {
+                // The destination of either move may still be downloading.
                 let Some((path, stamp)) = native.siblings.get("metadata") else {
                     return Ok(None);
                 };
-                let other: serde_json::Value = serde_json::from_slice(&read_stamped(path, stamp)?)?;
-                let parent = other["parent"].as_str().ok_or_else(invalid)?;
-                match store.ancestor(doc, parent).ok_or_else(invalid)? {
-                    Ancestor::Excluded | Ancestor::Trash => (),
-                    _ => return Ok(None),
+                let other = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+                if !matches!(location(&other)?, Ancestor::Excluded | Ancestor::Trash) {
+                    return Ok(None);
                 }
             }
-            _ => return Err(invalid()),
         }
     }
     let mut files = match meta["type"].as_str() {
@@ -814,7 +822,22 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
     assert!(saved
         .ids()
         .any(|id| saved.matches_entry(id, &format!("{page}/ink"), b"revised")));
+    drop(saved);
     fs::write(ink.with_extension("rm.remote"), b"pending")?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    let (_, saved) = dir
+        .local_history("trash", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved.ids().any(|id| saved.matches_entry(
+        id,
+        &format!("remote/{page}/ink"),
+        b"pending"
+    )));
+    drop(saved);
+    fs::write(ink.with_extension("unknown"), b"unrecognized")?;
     assert!(dir
         .mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
         .await
@@ -1168,6 +1191,44 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
             assert_eq!(fs::read(&path)?, remote.as_bytes());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_fetches_missing_ancestors_before_offering_moves() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let id = |n| format!("00000000-1111-2222-3333-44444444444{n}");
+    let path = |n| live.path().join(format!("{}.metadata", id(n)));
+    let data = |parent: &str| {
+        serde_json::json!({"type":"CollectionType","parent": parent,"visibleName":"Work"})
+            .to_string()
+    };
+    fs::write(path(1), data(&id(2)))?;
+    fs::write(path(2), data(&id(3)))?;
+    fs::write(path(4), data(""))?;
+    let other = path(4).with_extension("metadata.remote");
+    fs::write(&other, fs::read(path(1))?)?;
+    for ready in [false, false, true] {
+        if ready {
+            fs::write(path(3), data(""))?;
+        }
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        let mut added = Vec::new();
+        assert!(
+            !dir.mirror(
+                &[],
+                &Registry::default(),
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut added)
+            )
+            .await?
+        );
+        assert_eq!(added.len(), if ready { 4 } else { 0 });
+        assert!(other.exists());
     }
     Ok(())
 }

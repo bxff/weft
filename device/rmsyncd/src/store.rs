@@ -19,6 +19,7 @@ pub(crate) enum Ancestor {
     Trash,
     Excluded,
     Cycle,
+    Missing,
 }
 
 #[derive(Clone)]
@@ -322,7 +323,7 @@ impl Store {
         match self.ancestor(doc, parent)? {
             Ancestor::Live => Some(false),
             Ancestor::Trash | Ancestor::Excluded => Some(true),
-            Ancestor::Cycle => None,
+            Ancestor::Cycle | Ancestor::Missing => None,
         }
     }
 
@@ -351,7 +352,12 @@ impl Store {
                 }
             }
             let path = self.xochitl_dir.join(format!("{ancestor}.metadata"));
-            let metadata = read_inventory_metadata(&path).ok()?;
+            let metadata = match read_inventory_metadata(&path) {
+                Ok(value) => value,
+                Err(e) if e.kind() == io::ErrorKind::NotFound && weft_revisions::catalogue::uuid(&ancestor) =>
+                    return Some(Ancestor::Missing),
+                Err(_) => return None,
+            };
             if metadata["type"] != "CollectionType" {
                 return None;
             }

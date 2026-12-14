@@ -207,8 +207,10 @@ impl Journal {
                     let key = format!("{}/{name}", page(key));
                     if h.version(last, &key).is_none() {
                         let seen = h.version(&primary, &key);
+                        // The image may already be on the primary writer
+                        // while the relay is offline. Its binding must wait.
                         if seen != h.version(&live, &key) {
-                            return Err(stale());
+                            return Ok(Pending);
                         }
                         missing.insert(key, seen);
                     }

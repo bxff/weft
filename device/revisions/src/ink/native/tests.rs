@@ -757,6 +757,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     assert_eq!(observe(&mut log, page(0).data, &[])?, Pending);
     assert_eq!(observe(&mut log, photo(), &[])?, Captured);
     log.capture(&stock, [Ok((asset.clone(), png.clone()))], || Ok(()))?;
+    assert_eq!(observe(&mut log, photo(), &png)?, Pending);
     merge(&mut log, &stock)?;
     confirm(&mut log)?;
     assert!(observe(&mut log, photo(), b"changed").is_err());

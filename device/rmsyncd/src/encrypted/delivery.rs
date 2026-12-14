@@ -248,7 +248,9 @@ impl Notebook {
                             || expected.is_some_and(|id| id != d.source)
                     })
                 {
-                    return Err(io::Error::other("Waiting for a confirmed page"));
+                    // No install has started. Preserve the observed files locally
+                    // while this particular delivery waits for the relay.
+                    return Err(io::ErrorKind::WouldBlock.into());
                 }
                 next
             };
