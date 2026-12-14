@@ -72,7 +72,8 @@ impl Directory {
                         return Ok(false);
                     }
                 }
-                if !restore::absent(&root.join(format!("{doc}.content")))? {
+                if !available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?.is_empty()
+                {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 if restore::absent(&folder)? {
@@ -332,7 +333,8 @@ impl OpenBook {
                     .map_err(io::Error::other)?
                     .is_empty()
             {
-                return Err(io::ErrorKind::WouldBlock.into());
+                // With no stock files to preserve, only this install has to wait.
+                return Ok(false);
             }
             if !book.join(copy, &self.key.revision, deferred).await? {
                 return if files.is_some() {
@@ -1143,7 +1145,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let doc = "00000000-1111-2222-3333-444444444444";
     let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"12","version":1,"lastModified":"10"}"#;
     let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
-    for stage in 0..3 {
+    for stage in 0..5 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1170,9 +1172,25 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         let pin = log.history().head(&scope).unwrap();
         log.receive(&pin, &log.packet(&pin)?, &scope, "new")?;
         let folder = root.join(doc);
-        fs::create_dir(&folder)?;
-        fs::write(folder.join(format!(".weft-enroll-{writer}")), &pin)?;
-        if stage >= 1 {
+        if stage < 3 {
+            fs::create_dir(&folder)?;
+            fs::write(folder.join(format!(".weft-enroll-{writer}")), &pin)?;
+        } else if stage == 3 {
+            let editor = "03".repeat(16);
+            log.fork_writer(&editor, None)?;
+            log.capture(
+                &editor,
+                [Ok((
+                    "metadata".into(),
+                    metadata.replace("12", "13").into_bytes(),
+                ))],
+                || Ok(()),
+            )?;
+            assert!(!log.history().replica_tips().unwrap().is_empty());
+        } else {
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+        }
+        if matches!(stage, 1 | 2) {
             fs::write(root.join(format!("{doc}.content")), content)?;
             fs::write(
                 folder.join(format!(".weft-enroll-{writer}.part")),
@@ -1210,6 +1228,16 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
+        if stage >= 3 {
+            // An unpublished editor change or only the first downloaded file
+            // should defer this installation without blocking the stock worker.
+            assert!(
+                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await?
+            );
+            assert!(!root.join(format!("{doc}.metadata")).exists());
+            continue;
+        }
         let mut pass = async || {
             dir.mirror(
                 &entries,
