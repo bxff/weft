@@ -640,7 +640,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       }
       if (!id && (req.method === "GET" || req.method === "POST")) {
         if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
-        const body = req.method === "POST" ? await readJson(req, rotate ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
+        const body = req.method === "POST" ? await readJson(req, rotate || (commit && device && directory) ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
         if ("error" in body) return body.error;
         if (store.isAccountFenced(user)) return accountClosed();
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);

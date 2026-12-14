@@ -576,7 +576,7 @@ export class EncryptedRevisions {
     const registration = device && directory && Array.isArray(last) &&
       typeof last[0] === "string" && typeof last[2] === "string" &&
       last[0] === last[1] && directory === last[0] + "/" + last[2];
-    if (!rotate && input.length > (registration ? 2048 : 128)) return invalid();
+    if (!rotate && !registration && input.length > 128) return invalid();
     const records: Stored[] = [];
     const frontiers = new Map<string, string[]>();
     let staged = 0;

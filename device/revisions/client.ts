@@ -2214,24 +2214,18 @@ export class Notebook {
 
     async flushDraft(writer: string, signal?: AbortSignal) {
         const rows: Upload[] = []
-        let batch = true
         const flush = async () => {
             if (rows.length > 1) {
-                try {
-                    await this.commit(rows, signal)
-                } catch (error) {
-                    if ((error as { status?: number }).status !== 404) throw error
-                    batch = false
-                }
+                await this.commit(rows, signal)
                 // One verified pull covers this whole chain of parents.
-                if (batch) await this.confirm(rows.at(-1)![3], signal, true)
-            }
-            for (const [, , , id] of rows.splice(0)) if (this.unsent.has(id)) await this.publish(id, signal)
+                await this.confirm(rows.at(-1)![3], signal, true)
+            } else if (rows.length && this.unsent.has(rows[0]![3])) await this.publish(rows[0]![3], signal)
+            rows.length = 0
         }
         for (const id of [...this.unsent.keys()]) {
             if (this.unsent.get(id) !== writer) continue
-            const sealed = batch ? await this.required(id) : undefined
-            if (!sealed || sealed.length > INLINE_LIMIT) {
+            const sealed = await this.required(id)
+            if (sealed.length > INLINE_LIMIT) {
                 await flush()
                 if (this.unsent.has(id)) await this.publish(id, signal)
                 continue

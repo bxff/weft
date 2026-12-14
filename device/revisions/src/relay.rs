@@ -336,7 +336,6 @@ impl Feed {
         writers: &[&str],
         mut initial: bool,
     ) -> io::Result<bool> {
-        let mut batch = true;
         let mut rows = Vec::new();
         for slot in range {
             let pending = disk.with(|log| {
@@ -354,13 +353,13 @@ impl Feed {
                 Row::local(log, id).map(Some)
             })?;
             let Some(row) = pending else { continue };
-            if batch && row.packet.len() <= SMALL {
+            if row.packet.len() <= SMALL {
                 rows.push(row);
                 if rows.len() == 128 {
-                    batch = self.flush(&mut rows).await?;
+                    self.flush(&mut rows).await?;
                 }
             } else {
-                batch &= self.flush(&mut rows).await?;
+                self.flush(&mut rows).await?;
                 self.put(&row.id, &row.branch, &row.parent, row.packet)
                     .await?;
             }
@@ -383,26 +382,16 @@ impl Feed {
         Ok(())
     }
 
-    // Older relays accept ordinary edits one at a time. Never split a
-    // registration, even when the relay doesn't recognize the batch route.
-    async fn flush(&self, rows: &mut Vec<Row<Vec<u8>>>) -> io::Result<bool> {
-        let group = rows.len() > 1;
-        if group {
-            let body: Vec<_> = rows.iter().map(|r| r.upload(&self.live)).collect();
-            match self.commit(&body, None).await {
-                Ok(()) => {
-                    rows.clear();
-                    return Ok(true);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
-            }
-        }
-        for row in rows.drain(..) {
+    async fn flush(&self, rows: &mut Vec<Row<Vec<u8>>>) -> io::Result<()> {
+        if rows.len() == 1 {
+            let row = rows.pop().unwrap();
             self.put(&row.id, &row.branch, &row.parent, row.packet)
                 .await?;
+        } else if !rows.is_empty() {
+            let body: Vec<_> = rows.drain(..).map(|r| r.upload(&self.live)).collect();
+            self.commit(&body, None).await?;
         }
-        Ok(!group)
+        Ok(())
     }
 
     fn new(relay: &str, library: &str, auth: Auth, client: Client) -> io::Result<Self> {
@@ -831,17 +820,19 @@ impl Relay {
         let book = entry.book.as_ref().ok_or_else(invalid)?;
         let FirstSave { through, proposal } = initial;
         let end = through + usize::from(proposal.is_some());
-        // A long offline history gets its own transaction. Keep inline
-        // packets and references under the relay's 1 MiB request limit.
+        // A long offline history gets its own transaction.
         if !registration.rows.is_empty() && registration.rows.len() + end >= 128 {
             return Ok(false);
         }
-        if end >= 2048 {
-            return Err(io::Error::other(
-                "Initial history exceeds the registration limit",
-            ));
-        }
-        let inline = if end >= 128 { (384 << 10) / end } else { SMALL };
+        // Reserve 8 KiB for the directory. Each row has at most 192 hex
+        // digits and 18 JSON separators. Stage data exceeding its share
+        // of the 32 MiB request instead of buffering it on the tablet.
+        let per_row = ((32_usize << 20) - 8192) / end.max(1);
+        let inline = per_row.checked_sub(210).ok_or_else(|| {
+            io::Error::other("Initial history exceeds the registration request size")
+        })? / 4
+            * 3;
+        let inline = inline.min(SMALL);
         let mut rows = Vec::with_capacity(end);
         let mut staged = registration.staged_bytes;
         let prefix =
