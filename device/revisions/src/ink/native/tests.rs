@@ -806,6 +806,24 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
     cleared.items.insert((2, 16), second.erase(second.header));
     let cleared = cleared.write(&table, &table, 0).unwrap();
     let shifted_pair = place(place(cleared.clone(), 2, 17, 40.), 2, 18, 60.);
+    // A duplicate shares image bytes, but moving one placement must not
+    // prevent another writer from editing the other.
+    let mut without_second = read(&copy);
+    without_second
+        .items
+        .insert((2, 16), second.erase(second.header));
+    let without_second = without_second.write(&table, &table, 0).unwrap();
+    let moved_second = place(without_second.clone(), 1, 17, 50.);
+    let third = place(copy.clone(), 1, 17, 70.);
+    for other in [&without_second, &moved_second, &third] {
+        for (a, b) in [(&shifted, other), (other, &shifted)] {
+            let merged = merge(&copy, a, b, false, &assets).unwrap();
+            let result = read(&merged);
+            assert!(matches!(result.items[&(2, 17)].value, Value::Image(_)));
+            assert!(result.items[&(2, 16)] == read(other).items[&(2, 16)]);
+            assert!(result.items.get(&(1, 17)) == read(other).items.get(&(1, 17)));
+        }
+    }
     for (prior, draft, count) in [
         (&blank, &copy, 2),
         (&registered, &twice, 2),

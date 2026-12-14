@@ -343,7 +343,23 @@ impl<'a> Page<'a> {
                 if current.get(&id) == next.get(&id) {
                     continue;
                 }
-                require(current.get(&id) == prior.get(&id))?;
+                if current.get(&id) != prior.get(&id) {
+                    // The file can appear several times. Two writers can edit
+                    // separate placements if each preserves the other's input.
+                    // A missing item is not a verified erase.
+                    require(!observed && current.contains_key(&id) && next.contains_key(&id))?;
+                    for (key, &item) in prior.get(&id)? {
+                        let a = local.items.get(key)?;
+                        let b = live_page.items.get(key)?;
+                        let other = if a == item {
+                            b
+                        } else {
+                            require(b == item)?;
+                            a
+                        };
+                        require(other == item || *other == item.erase(item.header))?;
+                    }
+                }
                 if !placed.remove(&id) {
                     continue;
                 }
