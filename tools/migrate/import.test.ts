@@ -338,6 +338,31 @@ test('a tablet image can link to one regular file within its own page', async ()
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('a newer web open preserves a native catalogue without a lastOpened register', async () => {
+    const { CloudStore } = await reader()
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-open-')), snapshot = join(dir, 'source')
+    const db = new CloudStore(snapshot)
+    try {
+        const id = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID()
+        const doc = { id, type: 'notebook', name: 'Notes', parent: '', createdTime: 1, pages: [{ id: first }, { id: second }] }
+        db.putDocuments('owner', JSON.stringify({ documents: [doc] }))
+        db.recordWebOpen('owner', id, second)
+        const [meta, content] = JSON.parse(Buffer.from(new_catalogue(json(doc))).toString())
+        writeFileSync(join(dir, id + '.metadata'), json(meta))
+        const read = async () => {
+            writeFileSync(join(dir, id + '.content'), json(content))
+            const [item] = await Array.fromAsync(catalogue(db, 'owner', snapshot, dir))
+            expect(JSON.parse(item!.metadata).lastOpenedPage).toBe(1)
+            return Buffer.from(item!.book!.content)
+        }
+        const timestamp = content.cPages.lastOpened.timestamp
+        expect(JSON.parse((await read()).toString()).cPages.lastOpened).toEqual({ timestamp, value: second })
+        delete content.cPages.lastOpened
+        expect(await read()).toEqual(json(content))
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('private tablet files never fill a gap in a direct or inherited exclusion', async () => {
     const { CloudStore } = await reader()
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })

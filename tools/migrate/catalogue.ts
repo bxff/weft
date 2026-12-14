@@ -262,8 +262,9 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
         }
         const catalogue = check(doc, content, pdfPages, () => !!(src || doc.importedPdfSha256 ||
             doc.importedPdfPageCount || doc.pdfPageMapVerified || file(root, id + '.pdf') || file(root, id + '.epub')))
-        if (native && webPage >= 0 && catalogue.cPages) {
-            catalogue.cPages.lastOpened = { ...catalogue.cPages.lastOpened, value: pages[webPage]!.id }
+        // Without a native clock, metadata.lastOpenedPage carries the web open.
+        if (native && webPage >= 0 && catalogue.cPages?.lastOpened) {
+            catalogue.cPages.lastOpened.value = pages[webPage]!.id
             content = json(catalogue)
         }
         const data = file(root, id + '.pagedata')
