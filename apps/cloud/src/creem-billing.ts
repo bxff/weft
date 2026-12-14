@@ -269,6 +269,16 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
   return {
     origin, plusLimit, checkoutEnabled,
     plan: (userId: string) => ledger.plan(userId),
+    // Offline operator recovery. A lost create response can leave no
+    // provider ID to poll, even after checkout has been disabled.
+    async recoverCheckout(requestId: string, remoteId: string) {
+      const pending = ledger.checkoutBy(requestId);
+      if (!pending || pending.remote_id || !checkoutIdOf(remoteId) || !isOpen(pending.user_id))
+        throw new Error("Expected an unresolved checkout");
+      const state = await settle(pending, remoteId);
+      if (state.status === "pending" || state.status === "processing") ledger.attachCheckout(requestId, remoteId);
+      return state.status;
+    },
     async refresh(userId: string) {
       const pending = ledger.checkoutFor(userId);
       if (pending?.remote_id) {

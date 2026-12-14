@@ -9,7 +9,7 @@ import { provisionLedger, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/o
 import { libraryId, revision, seedRevision } from "./revision-fixture";
 import { REVISION_OVERHEAD } from "../src/encrypted-revisions";
 import { startCloud } from "../src/server";
-import type { CreemProvider } from "../src/creem-billing";
+import { createCreemBilling, type CreemProvider } from "../src/creem-billing";
 
 const origin = "https://weft-fixture.example";
 const issuer = "https://clerk-fixture.example";
@@ -129,7 +129,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
     tx.amount = checkout.product === "prod_annual" ? 3999 : 399;
     return { id, request_id: checkout.request_id };
   }
-  return { request, event, complete, sub, tx, calls, faults, checkouts, requests, end,
+  return { request, event, complete, sub, tx, calls, faults, checkouts, requests, end, fakeProvider,
     get store() { return relay.store; },
     child, root, head,
     raw(path: string, method = "GET", body?: string | Uint8Array<ArrayBuffer>, headers = {}) {
@@ -701,3 +701,38 @@ test("a payment lookup failure leaves only a linked customer's portal available"
     expect(await status.json()).toMatchObject({ plan: "unknown", checkout: false, manage: true });
   } finally { f.close(); }
 });
+
+test("recover a lost checkout response while sales stay paused", async () => {
+  for (const state of ["expired", "pending", "completed"]) {
+    const f = fixture();
+    try {
+      f.faults.lostCheckout = true;
+      expect((await f.request("checkout", { period: "month" })).status).toBe(503);
+      process.env.WEFT_CREEM_CHECKOUT_ENABLED = "0";
+      f.restart();
+      const request = f.store.creem.checkoutFor(owner)!;
+      const remote = f.requests.get(request.id)!;
+      const checkout = f.checkouts.get(remote)!;
+      const billing = createCreemBilling(process.env, f.store.creem, id => !f.store.isAccountFenced(id), true, f.fakeProvider)!;
+      expect(billing.checkoutEnabled).toBe(false);
+      expect(request.remote_id).toBeNull();
+      checkout.request_id = "other";
+      await expect(billing.recoverCheckout(request.id, remote)).rejects.toThrow("Invalid Creem checkout binding");
+      expect(f.store.creem.checkoutFor(owner)).toEqual(request);
+      checkout.request_id = request.id;
+      if (state === "completed") f.complete(remote);
+      else checkout.status = state;
+      expect(await billing.recoverCheckout(request.id, remote)).toBe(state);
+      if (state === "pending") {
+        expect(f.store.creem.checkoutFor(owner)?.remote_id).toBe(remote);
+        expect(f.store.creem.plan(owner)).toBe("unknown");
+        checkout.status = "expired";
+      }
+      await f.request("status");
+      expect(f.store.creem.plan(owner)).toBe(state === "completed" ? "plus" : "free");
+      expect(f.store.creem.pending(owner)).toBe(state === "completed");
+      expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+      expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(1);
+    } finally { f.close(); }
+  }
+}, 20_000);

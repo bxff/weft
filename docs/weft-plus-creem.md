@@ -28,3 +28,21 @@ Billing applies the Free window to every account without a subscription. The def
 3. Before accepting payments, switch to a separate live database and matching production credentials and products. Set `WEFT_CAPACITY_BYTES` high enough for the paid allowance to fit below 85% of capacity.
 
 To pause sales, turn off checkout only. Keep the webhook and customer portal running. After a database restore, [reconcile purchases](account-deletion-recovery.md#reconcile-hosted-billing) before reopening the relay.
+
+## Recover a missing checkout ID
+
+If checkout timed out, retry the same plan. When sales are paused, an operator can check a [Creem checkout](https://docs.creem.io/skills/creem-api/REFERENCE#retrieve-checkout) without starting a new one.
+
+Stop the relay, back up the primary and load its environment. Keep checkout disabled. Find the missing IDs on the primary.
+
+```sql
+SELECT id, period FROM creem_checkouts WHERE remote_id IS NULL;
+```
+
+Match the row ID to the exact request ID in the same Creem store. If Creem can’t confirm the match, leave the hold in place. From the repository root, run the following with that request ID and Creem’s checkout ID.
+
+```sh
+bun --no-env-file apps/cloud/src/recover-checkout.ts --offline "$REQUEST_ID" "$CHECKOUT_ID"
+```
+
+The command verifies the product, store mode and request. It settles expired or completed checkouts and links unfinished ones for later checks. Restart the relay and refresh the plan in Settings. A [post-restore hold](account-deletion-recovery.md#reconcile-hosted-billing) stays in place.
