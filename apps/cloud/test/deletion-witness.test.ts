@@ -35,7 +35,7 @@ function fixture(path: string) {
     WEFT_DELETION_WITNESS_URL: endpoint, WEFT_DELETION_WITNESS_TOKEN: "fixture_bearer_token_with_more_than_forty_three_bytes",
     WEFT_DELETION_WITNESS_KEY: Buffer.alloc(32, 91).toString("base64url"),
   };
-  const previous = new Map(Object.keys(config).map(k => [k, process.env[k]]));
+  const previous = new Map([...Object.keys(config), "WEFT_SYNC_WINDOW_RESTORE"].map(k => [k, process.env[k]] as const));
   Object.assign(process.env, config);
   const rows: Stored[] = [];
   const queries: URLSearchParams[] = [];
@@ -225,3 +225,67 @@ for (const scenario of ["acknowledged", "lost receipt", "retry after a lost rece
     } finally { stop(); remote.close(); rmSync(root, { recursive: true, force: true }); }
   });
 }
+
+test("fresh hosted restore needs a separate verified copy of archived Free history after deletion replay", async () => {
+  const root = mkdtempSync(join(tmpdir(), "weft-cold-restore-"));
+  const ledger = join(root, "ledger.db"), live = join(root, "live.db");
+  const remote = fixture(ledger);
+  try {
+    provisionLedger(ledger, deployment);
+    new CloudStore(live).close();
+    const witness = deletionWitnessConfig(process.env)!;
+    const initial = { binding: witness.binding, rows: await witness.list() };
+    enrollDeletionWitness(live, process.env, initial);
+    const store = new CloudStore(live);
+    let archive: string, stale: string;
+    const first = seedRevision(store, peer, 1);
+    try {
+      seedRevision(store, owner, 2);
+      stale = store.backup(join(root, "old"));
+      seedRevision(store, peer, 3, first.id);
+      store.mount(restoreWithLedger({ archive: store.backup(join(root, "online")), finalDir: join(root, "mount"),
+        ledger, deployment, minimumGeneration: 0, witness: initial }));
+      const db = store["db"];
+      db.run(`INSERT INTO sync_window(user_id,library,root,anchor,used,opened,state) VALUES (?,?,?,?,1,1,'online')`,
+        [peer, Buffer.from(first.library, "hex"), "ab".repeat(16), first.id]);
+      db.transaction(() => store.encrypted.freeze(store.recovery!, peer, first.library, "cd".repeat(16), "old-device")).immediate();
+      archive = store.backup(join(root, "cold"));
+    } finally { store.close(); }
+
+    // The replacement host has the published capture and an empty mirror.
+    // A deletion accepted after the capture must reach both restored copies.
+    await witness.append(owner);
+    const mirror = join(root, "replacement-ledger.db");
+    provisionLedger(mirror, deployment);
+    const options = { ledger: mirror, deployment, minimumGeneration: 1, archive };
+    const finalDir = join(root, "primary");
+    expect(() => restoreWithLedger({ ...options, finalDir, witness: initial })).toThrow("below the trusted generation");
+    const current = { ...initial, rows: await witness.list() };
+    const restore = (finalDir: string, capture = archive) =>
+      restoreWithLedger({ ...options, archive: capture, finalDir, witness: current });
+    const db = restore(finalDir);
+    process.env.WEFT_ACCOUNT_DELETION = "0";
+    process.env.WEFT_DELETION_LEDGER_PATH = mirror;
+    process.env.WEFT_DELETION_MIN_GENERATION = "1";
+    const boot = () => startCloudWithDeletionWitness({ port: 0, db, testClerkJwtKey: jwtKey });
+    delete process.env.WEFT_SYNC_WINDOW_RESTORE;
+    await expect(boot()).rejects.toThrow("Missing recovery snapshot");
+    process.env.WEFT_SYNC_WINDOW_RESTORE = db;
+    await expect(boot()).rejects.toThrow("Invalid recovery file");
+    process.env.WEFT_SYNC_WINDOW_RESTORE = restore(join(root, "stale"), stale);
+    await expect(boot()).rejects.toThrow("Recovery mismatch");
+    process.env.WEFT_SYNC_WINDOW_RESTORE = restore(join(root, "independent"));
+    const relay = await boot();
+    try {
+      expect((await fetch("http://127.0.0.1:" + relay.port + "/api/health")).ok).toBe(true);
+      expect(relay.store.isAccountFenced(owner)).toBe(true);
+      expect([...relay.store.recovery!.log.export(owner)]).toEqual([]);
+      const log = relay.store.encrypted;
+      expect(log.read(peer, first.library, first.id)).toBeNull();
+      const retained = [...log.export(peer, relay.store.recovery)];
+      expect(retained).toHaveLength(2);
+      expect(retained[0]).toEqual(first);
+      expect(retained[1]!.parent).toBe(first.id);
+    } finally { relay.stop(); relay.store.close(); }
+  } finally { remote.close(); rmSync(root, { recursive: true, force: true }); }
+});

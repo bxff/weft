@@ -40,6 +40,36 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
   --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
 ```
 
-The command checks the copied database and encrypted history, replays deletion intents and publishes `relay.db` with `relay.db-files/`. Set `CLOUD_DB` to the restored `relay.db`, retain the witness and external ledger settings, and verify readiness before reopening access. The offline restore clears tablet and API grants and browser sign-in methods that might have been revoked since the capture. Owners can verify the key saved in a previously signed-in browser or use the matching `.weft-key` file in Settings. A read-only mount for Free sync does not change access on the primary.
+The command checks the copied database and encrypted history, replays deletion intents and publishes `relay.db` with `relay.db-files/`. Keep the witness and external ledger settings for startup.
+
+### Restore archived Free notebooks before startup
+
+If the deployment uses the Free sync window or still has archived notebooks, restore the **same complete backup a second time** to a fresh directory on independent storage outside primary storage and backup rotation. Published backups include archived packets. The primary checks a separate copy before releasing those packets from active storage. This check also applies after removing an account from `WEFT_FREE_SYNC_WINDOW_ACCOUNTS`.
+
+Run the same command with the same deletion witness, ledger, trusted minimum generation and any verified adoption option. Change only `--destination`.
+
+```sh
+bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
+  --archive /path/to/backup \
+  --destination /independent/free-restore \
+  --ledger "$WEFT_DELETION_LEDGER_PATH" \
+  --deployment "$WEFT_DELETION_DEPLOYMENT" \
+  --minimum-generation "$WEFT_DELETION_MIN_GENERATION"
+```
+
+Mount that second restore read-only. Set these absolute paths in the relay's environment, using paths visible inside the container.
+
+```sh
+export CLOUD_DB=/path/to/fresh-restore/relay.db
+export WEFT_SYNC_WINDOW_RESTORE=/independent/free-restore/relay.db
+```
+
+Keep the independent database unchanged while the relay runs. Never point both settings at the same file. If startup reports a missing recovery snapshot, a deployment mismatch or mismatched history, keep public access closed. Check the mounts and repeat the verified restore to a fresh destination. Preserve the archive and the sync window records.
+
+### Verify the replacement
+
+Start the relay with the trusted settings and the restored `CLOUD_DB`. Check `/api/health` for Clerk mode and encrypted storage. Check that the deletion ledger covers the trusted minimum generation and that any previously deleted accounts remain closed. If exports are enabled, have a test account owner [open an archived notebook offline with its matching saved key](../device/revisions/README.md#open-an-account-export-offline). Reopen access only after verifying recovery.
+
+Offline restore clears tablet and API grants and browser sign-in methods that might have been revoked since the capture. Owners can verify the key saved in a previously signed-in browser or use the matching `.weft-key` file in Settings.
 
 Boot old disk images in isolation so an earlier service cannot serve accounts before replay.
