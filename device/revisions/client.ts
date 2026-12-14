@@ -123,6 +123,7 @@ const duplicate = Symbol()
 export type ShapeMatch = { source: string; target: string; shapes: number; pages: number }
 type NewBook = { entry: Entry; initial: Upload[]; parts: Uint8Array[] }
 const transfer = Symbol()
+const cacheImport = Symbol()
 
 async function prepareBook(library: Library, key: NotebookKey, document: string, name: string, parent: string, signal: AbortSignal, media?: Media): Promise<NewBook> {
     const page = crypto.randomUUID()
@@ -224,6 +225,12 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
         profile: { encrypted: [{ document, library, key }], sync: tabletConnection(relay, token) },
         keyFile: JSON.stringify({ version: 1, relay, library, key, document, revision: null }),
     }
+}
+
+function receiptId(header: Uint8Array): string {
+    const { id } = decode(header)
+    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid local receipt')
+    return id
 }
 
 class NativeConflict extends Error {}
@@ -998,17 +1005,8 @@ export class Library {
         }
         if (media && prepared) {
             this.#imports.delete(media.file)
-            const { store, key: { relay } } = this.#current
-            // A confirmed import is already durable. Running out of browser
-            // space while warming its local cache must not prompt a re-upload.
-            try {
-                for (const [i, body] of prepared.parts.entries()) {
-                    lifetime.throwIfAborted()
-                    const [scope, , , id] = prepared.initial[i]!
-                    await store.set(relay + '/api/encrypted/' + scope + '/' + id, body)
-                }
-                ;(await this.open(document)).book.close()
-            } catch { lifetime.throwIfAborted() }
+            // A confirmed import is already durable if it won't fit offline.
+            await Notebook[cacheImport](prepared, this.#current, lifetime).catch(() => lifetime.throwIfAborted())
         } else if (kind === 'notebook') (await this.open(document)).book.close()
         return document
     }
@@ -1431,6 +1429,16 @@ export class Notebook {
         } finally { book.close() }
     }
 
+    // Feed the uploaded bytes through the ordinary receipt transaction.
+    // A quota abort can never leave a large packet without a receipt.
+    static async [cacheImport]({ entry, parts, initial }: NewBook, session: OpenLibrary, signal: AbortSignal) {
+        const { key, library } = entry.book!
+        const book = await Notebook.open({ relay: session.key.relay, library, key }, session.token, session.store, signal)
+        try {
+            await book.receive(true, signal, new Map(parts.map((bytes, i) => [initial[i]![3], bytes])))
+        } finally { book.close() }
+    }
+
     // At quota during a key change, the browser may still have the
     // pre-rotation packets. Inspect only that authenticated prefix for
     // eviction. Opening the book still requires the supplied key and pins.
@@ -1479,21 +1487,42 @@ export class Notebook {
         const prefix = url + '/'
         const [editor, outbox] = await store.getPair(prefix + 'editor', 'outbox/' + url)
         if (outbox || !sameBytes(await store.get(prefix + 'view'), view)) return false
-        const book = await Notebook[cached]({ relay: session.key.relay, key, library }, session.token, store, session.signal)
+        const [cursor, first] = await store.getPair(prefix + 'cursor', prefix + 'entry/0')
+        if (!cursor || !first) return false
+        const { count, last } = decode(cursor)
+        if (!Number.isSafeInteger(count) || count < 1) return false
+        const cold = !await store.has(prefix + receiptId(first))
+        const credential = { relay: session.key.relay, key, library }
+        const book = cold ? new Notebook(credential, session.token, store)
+            : await Notebook[cached](credential, session.token, store, session.signal)
         try {
-            if (!active() || !book.cursor || !book.coversProof(session.proof) || !book.covers(revision, entry.indexed ?? revision) ||
-                book.forks().length || book.index.replica_tips().length || editor && !decodeTips(editor).every(tip => book.hasRevision(tip))) return false
-            const all = Array.from(book.trace(), row => row.revision)
+            const all: string[] = []
+            if (cold) {
+                // A refill writes the last packet first. Its receipts were
+                // retained by an earlier eviction, including all trust pins.
+                if (view || !await store.has(prefix + last)) return false
+                for (let i = 0; i < count; i++) all.push(receiptId(await book.required('entry/' + i)))
+            } else {
+                const rows = [...book.trace()]
+                const partial = !editor && !view && rows.every(row => row.action === 'Part')
+                if (!partial && (!book.coversProof(session.proof) || !book.covers(revision, entry.indexed ?? revision) ||
+                    book.forks().length || book.index.replica_tips().length)) return false
+                for (const row of rows) all.push(row.revision)
+            }
             const ids = new Set(all)
-            if (!ids.size || ids.size !== book.count) return false
+            if (ids.size !== count || all.at(-1) !== last || editor && !decodeTips(editor).every(t => ids.has(t))) return false
             // A relay restored from an older backup may lack earlier packets.
             for (let i = 0; i < all.length; i += 128) {
                 if (!active()) return false
-                const response = await book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })
+                const verify = () => book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })
+                const response = await verify().catch(error => {
+                    if (!(error instanceof RelayUnavailable) || !active()) throw error
+                    return verify()
+                })
                 if ((await response.json()).verified !== true) return false
             }
             return await store.removeIf(prefix, [
-                [prefix + 'cursor', book.cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
+                [prefix + 'cursor', cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
             ], names => {
                 if (!active()) return []
                 const drop = []
@@ -1512,17 +1541,12 @@ export class Notebook {
     private async refill(store: IdbStorage, mode: Access) {
         const first = await store.get(this.prefix + 'entry/0')
         if (!first) return
-        const id = (header: Uint8Array) => {
-            const value = decode(header).id
-            if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw Error('Invalid local receipt')
-            return value
-        }
-        if (await store.has(this.prefix + id(first))) return
+        if (await store.has(this.prefix + receiptId(first))) return
         if (mode === 'local') throw Error('Reconnect to open this document')
         const { count } = decode(await this.required('cursor'))
         if (!Number.isSafeInteger(count) || count < 1) throw Error('Invalid history cursor')
         for (let i = count - 1; i >= 0; i--) {
-            const receipt = id(await this.required('entry/' + i))
+            const receipt = receiptId(await this.required('entry/' + i))
             if (await store.has(this.prefix + receipt)) continue
             const packet = new Uint8Array(await (await this.request('/' + receipt)).arrayBuffer())
             if (Vault.id(packet) !== receipt) throw Error('Missing accepted revision')
@@ -2426,7 +2450,7 @@ export class Notebook {
         return sync
     }
 
-    private async receive(inline: boolean, signal?: AbortSignal) {
+    private async receive(inline: boolean, signal?: AbortSignal, imported?: Map<string, Uint8Array>) {
         feedLoop: while (true) {
             let expected = this.count
             const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
@@ -2436,7 +2460,7 @@ export class Notebook {
                 if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
                     typeof parent !== 'string' || typeof branch !== 'string') throw Error('Invalid revision header')
                 const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
-                let sealed = local ?? staged
+                let sealed = local ?? staged ?? imported?.get(id)
                 if (packet !== undefined) {
                     if (typeof packet !== 'string' || packet.length > 4 * Math.ceil(INLINE_LIMIT / 3)) throw Error('Invalid inline revision')
                     const decoded = atob(packet)

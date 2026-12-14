@@ -74,14 +74,33 @@ test.describe('storage', () => {
     // Keep the app bundle out of the test quota.
     test.use({ serviceWorkers: 'block' })
 
+    function source(mib: number) {
+        const size = mib * 1024 * 1024
+        const pdf = onePagePdf(120, 120, 0, size)
+        // Keep the PDF large after compression.
+        randomFillSync(pdf, pdf.indexOf(' '.repeat(1024)), size)
+        return pdf
+    }
+
+    test('a PDF that only partly fits leaves room for the next import', async ({ page, context, baseURL }) => {
+        const cdp = await context.newCDPSession(page)
+        const origin = new URL(baseURL!).origin
+        await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 18 * 1024 * 1024 })
+        await createLibrary(page)
+        for (const [name, size] of [['Large', 19], ['Small', 3]] as const) {
+            await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: source(size) })
+            await expect(button(page, name)).toBeEnabled()
+        }
+        await openNotebook(page, 'Small')
+        await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+    })
+
     test('keeps recently read PDFs offline and downloads an evicted PDF on demand', async ({ page, context, baseURL }) => {
         const cdp = await context.newCDPSession(page)
         const origin = new URL(baseURL!).origin
         await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: 7 * 1024 * 1024 })
         await createLibrary(page)
-        const pdf = onePagePdf(120, 120, 0, 3 * 1024 * 1024)
-        // Keep the PDF large after compression.
-        randomFillSync(pdf, pdf.indexOf(' '.repeat(1024)), 3 * 1024 * 1024)
+        const pdf = source(3)
         const read = async (name: string) => {
             await openNotebook(page, name)
             await expect(page.getByTestId('pdf-underlay')).toBeVisible()
@@ -97,6 +116,7 @@ test.describe('storage', () => {
         await context.setOffline(true)
         await read('Recent')
         await context.setOffline(false)
+        await page.route('**/*?verify=1', route => route.abort(), { times: 1 })
         await importPdf('Latest')
         await context.setOffline(true)
         await read('Recent')
