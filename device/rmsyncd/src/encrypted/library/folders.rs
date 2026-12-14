@@ -78,11 +78,15 @@ pub(super) struct Moves {
 }
 
 impl Moves {
-    pub(super) fn register(&mut self, entry: &Entry, stock: bool) -> io::Result<()> {
+    pub(super) fn register(&mut self, entry: &Entry, stock: Option<String>) -> io::Result<()> {
         let value = serde_json::from_str(&entry.metadata)?;
         let base = Listing::read(&value).ok_or_else(invalid)?;
-        self.offers
-            .push((entry.document.clone(), stock as usize, base, None));
+        self.offers.push((
+            entry.document.clone(),
+            usize::from(stock.is_some()),
+            base,
+            stock,
+        ));
         Ok(())
     }
 
@@ -128,6 +132,21 @@ impl Moves {
 }
 
 impl Directory {
+    // Both installation and registration establish the first agreed file.
+    // Keep the exact bytes before the next stock pass can replace them.
+    pub(super) fn stock_folder_base(&self, entry: &Entry) -> io::Result<String> {
+        let writer = relay::Relay::book_writer(&self.relay.writer, &self.library, true);
+        let (branch, mut log) = self
+            .local_history("folder", &writer, &entry.document, true)?
+            .ok_or_else(invalid)?;
+        log.capture(
+            &branch,
+            [Ok(("installed".into(), entry.metadata.as_bytes().to_vec()))],
+            || Ok(()),
+        )?;
+        log.history().head(&branch).ok_or_else(invalid)
+    }
+
     pub(super) fn validate_folder(root: &Path, doc: &str) -> io::Result<()> {
         for suffix in ["", ".content", ".pdf", ".epub", ".pagedata"] {
             if !restore::absent(&root.join(format!("{doc}{suffix}")))? {
@@ -269,7 +288,7 @@ impl Directory {
             .get(doc)
             .and_then(|copies| copies[side].as_ref());
         let head = self.journal.lock().unwrap().history().head(&self.library);
-        let mark = Seen {
+        let mut mark = Seen {
             parent_at: head.clone(),
             replaced: known.and_then(|m| m.replaced.clone()),
             offered: None,
@@ -280,6 +299,9 @@ impl Directory {
         if restore::absent(&path)? {
             if !deliver || known.is_some_and(|m| !matches!(m.pending, Some((Until::Created, _)))) {
                 return Ok(installed);
+            }
+            if stock {
+                mark.replaced = Some(self.stock_folder_base(entry)?);
             }
             self.remember(
                 doc,
@@ -390,9 +412,11 @@ impl Directory {
             let mut proposal = primary.clone();
             // The primary wins ties. Either file may return in the other role
             // after a stock retry. Only suppress a superseded observation.
-            if let (Some((other, data)), Some(mark)) = (incoming, known) {
-                // Registration alone doesn't establish the sibling's prior state.
-                if !mark.hidden && mark.replaced.as_ref().is_some_and(|id| !old(id, data)) {
+            if let Some((other, data)) = incoming {
+                // A missing receipt cannot establish that the incoming name
+                // was superseded. Use the last agreed listing to rebase it.
+                let mark = known.unwrap_or(&mark);
+                if !mark.hidden && mark.replaced.as_ref().is_none_or(|id| !old(id, data)) {
                     let mut next = other.rebase(&mark.base, &proposal);
                     if next.parent != proposal.parent {
                         match store.ancestor(doc, &next.parent) {

@@ -670,6 +670,42 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rename_immediately_after_install_survives_restart() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let mut entries = [Entry {
+        excluded: false,
+        document: doc.into(),
+        book: None,
+        indexed: None,
+        metadata: r#"{"visibleName":"Work","type":"CollectionType","parent":""}"#.into(),
+    }];
+    for install in [true, false] {
+        let (mut directory, sync, stock) = test_stock(tmp.path(), live.path())?;
+        directory.moves.begin(&entries)?;
+        let remote = live.path().join(format!("{doc}.metadata.remote"));
+        if !install {
+            fs::write(&remote, entries[0].metadata.replace("Work", "Archive"))?;
+        }
+        directory
+            .mirror(
+                &entries,
+                &Registry::default(),
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut vec![]),
+            )
+            .await?;
+        assert_eq!(directory.moves.apply(&mut entries), !install);
+        assert_eq!(remote.exists(), !install);
+    }
+    assert!(entries[0].metadata.contains("Archive"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;

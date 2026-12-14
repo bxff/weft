@@ -654,7 +654,8 @@ impl Directory {
             .filter(|e| stock.is_none_or(|f| f(&e.document)))
         {
             if entry.book.is_none() {
-                self.moves.register(&entry, stock.is_some())?;
+                let base = stock.map(|_| self.stock_folder_base(&entry)).transpose()?;
+                self.moves.register(&entry, base)?;
             }
             ready.push(entry);
         }
