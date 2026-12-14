@@ -94,13 +94,16 @@ function check(doc: Entry, content: Uint8Array, native: boolean, count: number |
     }
     const mismatch = 'Page order differs from the snapshot'
     if (!implicit && data.fileType !== doc.type || ids.length !== doc.pages.length) throw new Invalid(mismatch)
-    if (native && doc.type === 'notebook' && data.formatVersion === 2 && doc.pages.every(p => p.nativeIndex)) {
-        // The old tablet listed live rows in file order. Check both the
-        // original order and the saved positions, including ties.
+    const sameOrder = doc.pages.every((page, i) => page.id === ids[i])
+    // V1 enumerated every v2 document in stored row order. Only notebooks
+    // supplied native positions. On a reordered source, require that same
+    // row order and verify every redirection by page ID below.
+    const positionsSaved = doc.type === 'notebook' && doc.pages.every(p => p.nativeIndex)
+    if (native && data.formatVersion === 2 && (positionsSaved || !sameOrder && doc.type !== 'notebook')) {
         const rows = data.cPages.pages.filter((p: { deleted?: { value: number } }) => p.deleted?.value !== 1)
-        if (doc.pages.some((p, i) => p.id !== rows[i].id || p.nativeIndex !== rows[i].idx.value))
+        if (doc.pages.some((p, i) => p.id !== rows[i].id || positionsSaved && p.nativeIndex !== rows[i].idx.value))
             throw new Invalid(mismatch)
-    } else if (doc.pages.some((p, i) => p.id !== ids[i])) throw new Invalid(mismatch)
+    } else if (!sameOrder) throw new Invalid(mismatch)
     if (doc.type === 'notebook') return { data, ids }
     if (count !== undefined && (!Number.isSafeInteger(count) || count < 1)) throw new Invalid('Invalid page count')
     if (doc.type === 'pdf' && data.originalPageCount > 0 && data.originalPageCount !== count)
@@ -110,7 +113,7 @@ function check(doc: Entry, content: Uint8Array, native: boolean, count: number |
     for (const [i, page] of doc.pages.entries()) {
         const position = data.formatVersion === 2 ? positions.get(page.id) : data.redirectionPageMap?.[i] ?? i
         if (position === undefined || count !== undefined && position >= count ||
-            (doc.pdfPageMapVerified || page.fileIndex !== undefined) && position !== (page.fileIndex ?? -1))
+            (!sameOrder || doc.pdfPageMapVerified || page.fileIndex !== undefined) && position !== (page.fileIndex ?? -1))
             throw new Invalid('PDF page map changed')
     }
     return { data, ids }

@@ -565,3 +565,36 @@ test('legacy notebooks with implicit type keep their original catalogue and reje
         rmSync(dir, { recursive: true, force: true })
     }
 })
+
+test('a reordered PDF keeps its native page positions and the source for each annotation', async () => {
+    const { CloudStore } = await reader()
+    const { colorPagesPdf } = await import('../../e2e/pdf-fixture')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-pdf-order-')), snapshot = join(dir, 'source')
+    const db = new CloudStore(snapshot)
+    try {
+        const id = crypto.randomUUID(), first = crypto.randomUUID(), second = crypto.randomUUID()
+        const pages = [{ id: first, fileIndex: 0 }, { id: second, fileIndex: 1 }]
+        const doc = { id, type: 'pdf', name: 'Notes', parent: '', createdTime: 1, pages, pdfPageMapVerified: true }
+        db.putDocuments('owner', JSON.stringify({ documents: [doc] }))
+        db.putFile('owner', id, colorPagesPdf(['1 0 0', '0 0 1']))
+        db.putPage('owner', id, first, '', RmDocument.empty(first).serialize(), 'tablet')
+        const [meta, content] = JSON.parse(Buffer.from(new_catalogue(json({ ...doc, pdfPages: 2 }))).toString())
+        writeFileSync(join(dir, id + '.metadata'), json(meta))
+        const read = async () => {
+            writeFileSync(join(dir, id + '.content'), json(content))
+            return Array.fromAsync(catalogue(db, 'owner', snapshot, dir))
+        }
+        expect(await read()).toHaveLength(1)
+        // The v1 tablet lists live rows in their stored order, with a source
+        // index on each PDF page. Only notebooks carry nativeIndex.
+        content.cPages.pages[0].idx.value = 'bz'
+        const items = await read()
+        expect(Buffer.from(items[0]!.book!.content)).toEqual(json(content))
+        await prepare('https://relay.invalid', join(dir, 'cache'), join(dir, 'key'), items)
+        content.cPages.pages[0].redir.value = 1
+        await expect(read()).rejects.toThrow('PDF page map changed')
+        content.cPages.pages[0].id = crypto.randomUUID()
+        await expect(read()).rejects.toThrow('Page order differs')
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
