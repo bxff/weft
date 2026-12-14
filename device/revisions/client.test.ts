@@ -2226,7 +2226,13 @@ test('a new browser can restore a save from the middle of an offline edit sessio
         expect(await reader.text(restored, page)).toBe('Note 6')
         expect(await reader.text(parent, page)).toBe('Note 13')
         expect(await reader.syncEditor()).toEqual([held])
-        const sibling = await open(), asleep = await open()
+        let onUpload: (() => Promise<unknown>) | undefined
+        const sibling = await open(), asleep = await Notebook.open(key, async () => {
+            const next = onUpload
+            onUpload = undefined
+            await next?.()
+            return token
+        }, disk)
         const author = writer.editorAuthor
         expect(await writer.exchangeEditor()).toEqual([held])
         expect(writer.editorTip()).toBe(held)
@@ -2244,9 +2250,14 @@ test('a new browser can restore a save from the middle of an offline edit sessio
         earlier.close()
         const reopened = await open()
         expect(reopened.editorTip()).toBe(target)
-        await reopened.saveText(target, page, 'post-restore')
-        await expect(asleep.syncEditor()).rejects.toThrow()
-        expect((await reopened.pending()).length).toBeGreaterThan(0)
+        // The waking tab can deliver a sibling's queued revision, but its
+        // receipt cannot clear an edit made while that upload was in flight.
+        const first = await reopened.saveText(target, page, 'post')
+        onUpload = () => reopened.saveText(first, page, 'post-restore')
+        await expect(asleep.syncEditor()).rejects.toThrow('other tab')
+        expect(await disk.get('outbox/' + key.relay + '/api/encrypted/' + live))
+            .toEqual(encode(JSON.stringify(reopened.editorTip())))
+        expect(reopened.editorTip()).not.toBe(first)
         const active = reopened.editorAuthor
         expect(await reopened.syncEditor()).toEqual([held])
         expect(await reopened.syncEditor()).toEqual([held])
@@ -2724,6 +2735,15 @@ test('a saved replacement key opens the same history after a lost reply', async 
     }
 })
 
+function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
+    const points = polylineToPoints([{ x, y: 20 }, { x, y: 40 }], { width: 40 })
+    return {
+        type: 'upsert-shape' as const, parts: [{ partKey: 'glyph:0', strokes: [{ points, color: 'black' }] }],
+        shape: { shapeId, kind, props: { text: 'I' }, x, y: 20, rotation: 0,
+            renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
+    }
+}
+
 test('offline tabs append independent canvas shapes to one durable editor', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const { key } = cloud.store.mintApiKey('user', 'script')
@@ -2731,28 +2751,22 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
     const disk = new MemoryStorage(), page = crypto.randomUUID()
     const open = (store = disk) => Notebook.open(profile, async () => key, store)
     const a = await open()
-    const points = polylineToPoints([{ x: 10, y: 20 }, { x: 10, y: 40 }], { width: 40 })
-    const label = (shapeId: string, kind: 'text' | 'arrow' = 'text') => ({
-        type: 'upsert-shape' as const, parts: [{ partKey: 'glyph:0', strokes: [{ points, color: 'black' }] }],
-        shape: { shapeId, kind, props: { text: 'I' }, x: 10, y: 20, rotation: 0,
-            renderRevision: 'I', version: { ts: 1, actor: 'a' } },
-    })
     try {
         const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Tabs', '', page))
         await a.publish(root)
         const b = await open()
         const first = await a.editorPage(page), second = await b.editorPage(page)
-        const x = await first.commit(root, [label('one')])
-        await expect(second.commit(root, [label('one')])).rejects.toThrow('Cannot advance draft')
+        const x = await first.commit(root, [canvasLabel('one')])
+        await expect(second.commit(root, [canvasLabel('one')])).rejects.toThrow('Cannot advance draft')
         expect(b.editorTip()).toBe(root)
         let patches = 0
         const session = new OfflineSession(second, () => { patches++ })
-        await session.apply([label('two', 'arrow')])
+        await session.apply([canvasLabel('two', 'arrow')])
         expect(patches).toBe(1)
         expect(session.currentOverlay.shapes.map(s => s.shapeId)).toEqual(['one', 'two'])
-        await expect(second.commit(root, [label('two')])).rejects.toThrow('Page changed')
-        await session.apply([label('three')])
-        const next = await first.commit(x.revision, [label('four')])
+        await expect(second.commit(root, [canvasLabel('two')])).rejects.toThrow('Page changed')
+        await session.apply([canvasLabel('three')])
+        const next = await first.commit(x.revision, [canvasLabel('four')])
         expect(b.editorAuthor).toBe(first.authorUuid)
         expect(next.overlay.shapes.map(s => s.rendered[0]!.items[0]!.authorUuid)).toEqual([
             first.authorUuid, second.authorUuid, second.authorUuid, first.authorUuid,
@@ -2772,9 +2786,9 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         const peer = await open()
         const left = new OfflineSession(await reopened.editorPage(page), () => {})
         const right = new OfflineSession(await peer.editorPage(page), () => {})
-        await left.apply([label('new')])
-        await right.apply([{ type: 'remove-shape', shapeId: 'one', version: { ts: 2, actor: 'b' } }, label('end')])
-        await left.apply([label('last', 'arrow')])
+        await left.apply([canvasLabel('new')])
+        await right.apply([{ type: 'remove-shape', shapeId: 'one', version: { ts: 2, actor: 'b' } }, canvasLabel('end')])
+        await left.apply([canvasLabel('last', 'arrow')])
         expect(left.pendingCount + right.pendingCount).toBe(0)
         const ids = ['end', 'four', 'last', 'new', 'three', 'two']
         expect(left.currentOverlay.shapes.map(s => s.shapeId).sort()).toEqual(ids)
@@ -2786,21 +2800,60 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         // advances the local feed and editor pointer while this tab is offline.
         const waiting = await open()
         const journal = await waiting.editorPage(page)
-        await fresh.saveOps(fresh.editorTip(), page, [label('five')])
+        await fresh.saveOps(fresh.editorTip(), page, [canvasLabel('five')])
         await fresh.syncEditor()
         await reopened.syncEditor()
-        const sixth = await journal.commit(journal.revision, [label('six')])
+        const sixth = await journal.commit(journal.revision, [canvasLabel('six')])
         expect(sixth.overlay.shapes.map(s => s.shapeId).sort()).toEqual([...ids, 'five', 'six'].sort())
         await waiting.syncEditor()
         await reopened.syncEditor()
         const old = await waiting.editorPage(page)
         await reopened.restorePage(page, reopened.head(profile.library)!, root)
         await reopened.syncEditor()
-        await expect(old.commit(old.revision, [label('late')])).rejects.toThrow()
+        await expect(old.commit(old.revision, [canvasLabel('late')])).rejects.toThrow()
         waiting.close()
         fresh.close()
         reopened.close()
     } finally { cloud.stop() }
+})
+
+for (const reconnect of ['first', 'second', 'restart']) test('offline moves of one label survive reconnect via ' + reconnect, async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const { key } = relay.store.mintApiKey('user', 'script')
+    const profile = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const disk = new MemoryStorage(), page = crypto.randomUUID()
+    const open = (store = disk) => Notebook.open(profile, async () => key, store, undefined, 'online')
+    const move = (x: number, shapeId = 'label') => canvasLabel(shapeId, 'text', x)
+    try {
+        const a = await open()
+        const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Tabs', '', page))
+        await a.publish(root)
+        await a.saveOps(root, page, [move(10)])
+        await a.syncEditor()
+        const b = await open()
+        const left = new OfflineSession(await a.editorPage(page), () => {})
+        const right = new OfflineSession(await b.editorPage(page), () => {})
+        await left.apply([move(20)])
+        await right.apply([move(30)])
+        await left.apply([move(40, 'left')])
+        await right.apply([move(50, 'right')])
+        if (reconnect !== 'first') a.close()
+        if (reconnect !== 'second') b.close()
+        const client = reconnect === 'restart' ? await open() : reconnect === 'first' ? a : b
+        expect(await client.syncEditor()).toEqual([])
+        await client.exchangeEditor()
+        client.close()
+        expect((await disk.keys('')).filter(k => k.startsWith('outbox/') || k.includes('/draft/'))).toEqual([])
+        const fresh = await open(new MemoryStorage())
+        const { doc, overlay } = await fresh.page(fresh.editorTip(), page)
+        expect(overlay.shapes.map(s => s.x).sort()).toEqual([30, 40, 50])
+        expect(auditOverlay(doc, overlay)).toEqual([])
+        expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(3)
+        const history = await fresh.editorHistory(page)
+        const views = await Promise.all(history.versions.map(id => fresh.page(id, page)))
+        expect(views.some(v => v.overlay.shapes.some(s => s.x === 20))).toBe(true)
+        fresh.close()
+    } finally { relay.stop() }
 })
 
 test('encrypted page names follow the page, independently of ink and native order', async () => {

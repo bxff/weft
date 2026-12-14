@@ -1649,6 +1649,13 @@ impl History {
         self.tip(branch).filter(|_| self.current_key()).cloned()
     }
 
+    /// The live revision an editor actually opened. A later merge may
+    /// have incorporated its edits without that editor seeing the result.
+    #[cfg(target_arch = "wasm32")]
+    pub fn editor_origin(&self, tip: &str) -> Result<String, &'static str> {
+        self.origin(tip).map(|(_, live)| live.to_owned())
+    }
+
     // Merging and adopting are both durable, even after a live restore.
     pub fn merge_base(&self, source: &str) -> Result<String, &'static str> {
         self.base_at(source, self.tip(&self.live).ok_or(STALE)?)

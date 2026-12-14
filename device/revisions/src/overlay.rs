@@ -85,7 +85,12 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn merge(mut self, other: Self) -> Option<Self> {
+    fn merge(
+        mut self,
+        other: Self,
+        originals: &BTreeMap<String, Shape<'_>>,
+        obsolete: &mut HashSet<crate::ink::Portable>,
+    ) -> Option<Self> {
         for (id, stamp) in other.tombstones {
             self.retire(id, stamp);
         }
@@ -99,6 +104,19 @@ impl<'a> Overlay<'a> {
                     && !winner.same_projection(&s)
                 {
                     return None;
+                }
+                // Only a move of an existing shape can retire the other
+                // rendering. An intervening deletion breaks its identity.
+                if originals.get(&s.id).is_some_and(|old| {
+                    old.moved_to(winner)
+                        && old.moved_to(&s)
+                        && newer(&winner.data["version"], &s.data["version"])
+                        && self
+                            .tombstones
+                            .get(&s.id)
+                            .is_none_or(|v| newer(&old.data["version"], v))
+                }) {
+                    s.projections(|id| obsolete.insert(id))?;
                 }
                 *peer = Some(s.data);
             } else {
@@ -119,6 +137,17 @@ impl<'a> Overlay<'a> {
 }
 
 impl Shape<'_> {
+    fn moved_to(&self, next: &Self) -> bool {
+        self.data["state"] == "live"
+            && next.data["state"] == "live"
+            && self.data["kind"] == next.data["kind"]
+            && self.props.get() == next.props.get()
+            && newer(&next.data["version"], &self.data["version"])
+            && ["x", "y", "rotation"]
+                .iter()
+                .any(|k| self.data[k] != next.data[k])
+    }
+
     fn same_projection(&self, other: &Self) -> bool {
         fn content(data: &Value) -> impl Iterator<Item = (&String, &Value)> {
             data.as_object().into_iter().flatten().filter(|(k, _)| {
@@ -308,14 +337,17 @@ pub fn merge_overlay(
     prior: Option<&[u8]>,
     incoming: Option<&[u8]>,
     current: Option<&[u8]>,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, HashSet<crate::ink::Portable>)> {
     let mut left = Overlay::read(current)?;
     let same = current == incoming;
     let mut right = Overlay::read(incoming.filter(|_| !same))?;
     // Either a tablet can retire a partial projection or a browser can
     // release it as native ink. Both require the original shape's identity.
     let mut inherited = BTreeMap::new();
-    if !left.tombstones.is_empty() || !right.tombstones.is_empty() {
+    if !left.tombstones.is_empty()
+        || !right.tombstones.is_empty()
+        || !same && prior != incoming && prior != current
+    {
         for s in Overlay::read(prior)?.shapes {
             inherited.insert(s.id.clone(), s);
         }
@@ -398,12 +430,13 @@ pub fn merge_overlay(
             }
         }
     }
+    let mut obsolete = HashSet::new();
     let (page, original) = if same || prior == incoming {
         (left, current)
     } else if prior == current {
         (right, incoming)
     } else {
-        (left.merge(right)?, None)
+        (left.merge(right, &inherited, &mut obsolete)?, None)
     };
     if page.shapes.iter().any(|s| s.data["state"] != "live") {
         return None;
@@ -412,12 +445,13 @@ pub fn merge_overlay(
     for shape in &page.shapes {
         shape.projections(|item| visible.remove(&item))?;
     }
-    if !visible.is_empty() {
+    if !visible.is_subset(&obsolete) {
         return None;
     }
-    original
+    let bytes = original
         .map(|b| b.to_vec())
-        .or_else(|| serde_json::to_vec(&page).ok())
+        .or_else(|| serde_json::to_vec(&page).ok())?;
+    Some((bytes, visible))
 }
 
 #[cfg(test)]
@@ -461,12 +495,12 @@ fn release_leaves_native_ink_even_with_concurrent_opacity() {
             Some(current),
         )
     };
-    assert_eq!(merge(old.as_bytes(), released).unwrap(), released);
+    assert_eq!(merge(old.as_bytes(), released).unwrap().0, released);
     for (a, b) in [
         (edit.as_bytes(), released.as_slice()),
         (released.as_slice(), edit.as_bytes()),
     ] {
-        let bytes = merge(a, b).unwrap();
+        let (bytes, _) = merge(a, b).unwrap();
         let page = Overlay::read(Some(&bytes)).unwrap();
         assert!(page.shapes.is_empty());
         assert_eq!(page.tombstones["a"]["ts"], 3);
@@ -489,11 +523,11 @@ fn opacity_cannot_revive_a_partially_erased_shape() {
     let changed = edit.replace(r#""x":1"#, r#""x":2"#);
     let edit = edit.as_bytes();
     let expected = reconcile_overlay(&both, ink, edit).unwrap();
-    assert_eq!(merge(ink, edit).unwrap(), expected);
+    assert_eq!(merge(ink, edit).unwrap().0, expected);
     assert!(merge(&both, edit).is_none());
     assert!(merge(ink, changed.as_bytes()).is_none());
     let intact = merge_overlay(&both, &both, &both, Some(old), Some(edit), Some(old));
-    assert_eq!(intact.unwrap(), edit);
+    assert_eq!(intact.unwrap().0, edit);
     // Neither a new claim on unrelated ink nor reuse of a replaced
     // glyph under the same author and clock proves shape ownership.
     assert!(merge_overlay(&both, &both, &both, None, Some(edit), None).is_none());
@@ -525,7 +559,7 @@ fn conflicting_stamps_hold_and_recreation_starts_without_old_order() {
     let new = r#"{"shapes":[{"shapeId":"a","kind":"text","state":"live","props":{},
         "x":2,"y":0,"rotation":0,"rendered":[],"renderRevision":"s",
         "version":{"ts":3,"actor":"a"}}],"tombstones":{"a":{"ts":2,"actor":"a"}}}"#;
-    let merged = merge(new, old).unwrap();
+    let (merged, _) = merge(new, old).unwrap();
     let page = Overlay::read(Some(&merged)).unwrap();
     assert!(page.shapes[0].data.get("browserIndex").is_none());
 }
@@ -543,14 +577,14 @@ fn shape_order_and_opacity_have_independent_clocks() {
         (older.as_slice(), newer.as_slice()),
         (newer.as_slice(), older.as_slice()),
     ] {
-        let merged = merge_overlay(&[], &[], &[], None, Some(a), Some(b)).unwrap();
+        let (merged, _) = merge_overlay(&[], &[], &[], None, Some(a), Some(b)).unwrap();
         let page = Overlay::read(Some(&merged)).unwrap();
         let shape = &page.shapes[0];
         assert_eq!(shape.props.get(), r#"{"z":1,"a":2}"#);
         assert_eq!(shape.data["browserIndex"], "a2");
         assert_eq!(shape.data["opacity"], 0.5);
         let deleted = br#"{"shapes":[],"tombstones":{"a":{"ts":4,"actor":"b"}}}"#;
-        let erased = merge_overlay(&[], &[], &[], None, Some(deleted), Some(&merged)).unwrap();
+        let (erased, _) = merge_overlay(&[], &[], &[], None, Some(deleted), Some(&merged)).unwrap();
         assert!(Overlay::read(Some(&erased)).unwrap().shapes.is_empty());
     }
 }

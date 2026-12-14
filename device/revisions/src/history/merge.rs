@@ -393,7 +393,7 @@ impl PageMerge {
         if self.overlays != [&prior, &incoming, &current].map(|bytes| hash(bytes.as_deref())) {
             return Err(STALE);
         }
-        let ink = self
+        let mut ink = self
             .result
             .or_else(|| self.observation?.finish())
             .ok_or(OVERLAP)?;
@@ -419,7 +419,7 @@ impl PageMerge {
                     overlay::reconcile_overlay(&self.live, &ink, bytes).ok_or(conflict)?;
                 changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
             } else {
-                let result = overlay::merge_overlay(
+                let (result, obsolete) = overlay::merge_overlay(
                     &self.live,
                     &self.draft,
                     &ink,
@@ -428,6 +428,9 @@ impl PageMerge {
                     current.as_deref(),
                 )
                 .ok_or(conflict)?;
+                if !obsolete.is_empty() {
+                    ink::retire_projection(&mut ink, obsolete).ok_or(conflict)?;
+                }
                 changes.patch(overlay, current.as_deref(), Some(&result), true)?;
             }
         }

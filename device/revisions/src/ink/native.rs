@@ -450,6 +450,22 @@ pub(crate) fn offline_undo(
     Some(())
 }
 
+// Retire only the losing rendering of a browser shape. Keep the CRDT
+// links so later strokes can still refer to these positions.
+pub(crate) fn retire_projection(ink: &mut Vec<u8>, mut obsolete: HashSet<Portable>) -> Option<()> {
+    let table = authors(ink)?;
+    let mut page = Page::read(ink, &Slots::new(&table, &table)?)?;
+    for (&id, line) in &mut page.items {
+        if id.0 != 0 && obsolete.remove(&(uuid(*table.get(&id.0)?), id.1)) {
+            require(matches!(line.value, Value::Line(..)) && !page.unbound.contains_key(&id))?;
+            *line = line.erase(line.header);
+        }
+    }
+    require(obsolete.is_empty())?;
+    *ink = page.write(&table, &table, ink.len())?;
+    Some(())
+}
+
 pub(crate) type Moves<T = Portable> = HashMap<T, (T, [f64; 2])>;
 
 // A move must be a new line naming a single, explicitly erased predecessor.

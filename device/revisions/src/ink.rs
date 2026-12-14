@@ -658,8 +658,8 @@ mod native;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new};
 pub(crate) use native::{
-    live_lines, merge as reconcile, merge_recording, moves, offline_undo, unused_aliases,
-    uuid_string, Moves, Origin, Portable,
+    live_lines, merge as reconcile, merge_recording, moves, offline_undo, retire_projection,
+    unused_aliases, uuid_string, Moves, Origin, Portable,
 };
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
