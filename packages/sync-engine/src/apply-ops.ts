@@ -116,6 +116,8 @@ export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
 
 export interface ApplyOptions {
     authorUuid: string
+    /** On a fork the canvas planned new IDs for its previous writer. */
+    plannedAuthor?: string
     pen?: Pen | undefined
 }
 
@@ -129,6 +131,9 @@ type Inputs = { doc: RmDocument; overlay: OverlayDocument }
  * connects. Compare those objects and their native strokes as one set.
  * Mint new IDs only when applying the edit to the latest page. */
 export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
+    // A batch can refer to IDs that its first operation will allocate.
+    // Use its exact starting page when a concurrent save could change them.
+    if (ops.length > 1 && !ops.every(op => 'shapeId' in op || (op.type === 'upsert-shape' && !op.layer))) return false
     const ids = new Set<string>(), items = new Set<string>()
     for (const op of ops) {
         if ('layer' in op && op.layer && !hasLayer(after.doc, op.layer)) return false
@@ -192,6 +197,12 @@ function applyLocalOps(
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
+    // The fork starts on the same page, so clocks are unchanged. Rebind
+    // only references minted within this batch. Keep all older authors.
+    const high = opts.plannedAuthor ? doc.maxClock() : Infinity
+    const planned = opts.plannedAuthor && [...doc.authorTable()].find(([, name]) => name === opts.plannedAuthor)?.[0]
+    const resolve = <T extends LayerRef>(ref: T) =>
+        ref.clock > high && ref.authorUuid === opts.plannedAuthor ? { ...ref, authorUuid: opts.authorUuid } : ref
     const upsert = (shape: OverlayShape, existing: OverlayShape | undefined) => {
         if (existing) overlay.shapes = overlay.shapes.map(current => current === existing ? shape : current)
         else overlay.shapes.push(shape)
@@ -242,7 +253,7 @@ function applyLocalOps(
                     }
                     break
                 }
-                const parentId = op.layer ? (layerRefToId(doc, op.layer) ?? undefined) : undefined
+                const parentId = op.layer ? (layerRefToId(doc, resolve(op.layer)) ?? undefined) : undefined
                 // PER-PART incremental re-mint: a part
                 // whose contentHash is unchanged REUSES its already-minted
                 // strokes — no tombstone, no re-add — so a one-character text
@@ -425,7 +436,7 @@ function applyLocalOps(
                         filename: op.filename,
                     },
                     (() => {
-                        const parentId = op.layer ? layerRefToId(doc, op.layer) : null
+                        const parentId = op.layer ? layerRefToId(doc, resolve(op.layer)) : null
                         return { authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}) }
                     })(),
                 )
@@ -433,7 +444,7 @@ function applyLocalOps(
             }
             case 'move-image': {
                 const resolver = new RefResolver(doc)
-                const authorUuid = op.item.authorUuid.toLowerCase()
+                const authorUuid = resolve(op.item).authorUuid.toLowerCase()
                 const matches = doc.blocks.filter(block =>
                     'itemId' in block && block.itemId?.part2 === op.item.clock &&
                     resolver.toRef(block.itemId)?.authorUuid === authorUuid,
@@ -453,7 +464,7 @@ function applyLocalOps(
             case 'edit-root-text': {
                 const parseKey = (key: string): CrdtId => {
                     const [a, b] = key.split(':').map(Number)
-                    return crdtId(a!, b!)
+                    return crdtId(b! > high && a === planned ? doc.resolveAuthor(opts.authorUuid) : a!, b!)
                 }
                 // Resolve every input against the starting view, before any
                 // writes. Internally chained format codes mint their own ids.
@@ -491,14 +502,14 @@ function applyLocalOps(
                 break
             }
             case 'set-layer-visible': {
-                const id = layerRefToId(doc, op.layer)
+                const id = layerRefToId(doc, resolve(op.layer))
                 if (id) doc.setLayerVisible(id, op.visible, { authorUuid: opts.authorUuid })
                 break
             }
             case 'remove-ink': {
                 const resolver = new RefResolver(doc)
                 for (const ref of op.items) {
-                    const id = resolver.toId(ref)
+                    const id = resolver.toId(resolve(ref))
                     if (id) doc.tombstone(id)
                 }
                 break
@@ -515,7 +526,7 @@ function applyLocalOps(
                         // current intent keeps its starting author table.
                         const sourceRefs = resolver
                         for (const it of move.items) {
-                            const id = sourceRefs.toId(it.ref)
+                            const id = sourceRefs.toId(resolve(it.ref))
                             if (!id) continue
                             const block = doc.findLineItem(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue

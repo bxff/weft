@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { serve, serveApiKey, localProof } from './examples/http'
 import { History, Vault, Kind, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
-import { crdtId, Pen, PenColor, RmDocument } from '../../packages/rm-format/src/index'
+import { crdtId, crdtIdKey, linearizeRootText, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
@@ -2806,6 +2806,21 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         const sixth = await journal.commit(journal.revision, [canvasLabel('six')])
         expect(sixth.overlay.shapes.map(s => s.shapeId).sort()).toEqual([...ids, 'five', 'six'].sort())
         await waiting.syncEditor()
+        await reopened.syncEditor()
+        // The heading refers to a newline minted by the first operation in
+        // the batch. Another writer allocates the same clock for a stroke.
+        const column = new OfflineSession(await waiting.editorPage(page), () => {})
+        await reopened.saveOps(reopened.editorTip(), page, [canvasLabel('pen')])
+        await column.applyStableLocalBatch(stage => {
+            stage({ type: 'edit-root-text', create: {}, inserts: [{ afterKey: null, text: 'α🖋\nTitle' }] })
+            const line = rootTextCharPositions(column.document.rootTextBlock!.text).find(c => c.offset === -1)!
+            stage({ type: 'edit-root-text', styles: [[crdtIdKey(line.id), ParagraphStyle.HEADING]] })
+        })
+        expect(await waiting.syncEditor()).toEqual([])
+        await fresh.syncEditor()
+        const view = await fresh.page(fresh.editorTip(), page)
+        expect(linearizeRootText(view.doc.rootTextBlock!.text)[1]!.style).toBe(ParagraphStyle.HEADING)
+        expect(view.overlay.shapes.some(s => s.shapeId === 'pen')).toBe(true)
         await reopened.syncEditor()
         const old = await waiting.editorPage(page)
         await reopened.restorePage(page, reopened.head(profile.library)!, root)

@@ -2825,7 +2825,9 @@ export class Notebook {
             }
             overlay = parseOverlay(prior)
             const original = encode(overlay)
-            imageMoves = applyOps(doc, overlay, edit, { authorUuid }).imageMoves
+            imageMoves = applyOps(doc, overlay, edit, {
+                authorUuid, ...(author && author !== authorUuid && { plannedAuthor: author }),
+            }).imageMoves
             const updated = encode(overlay)
             if (!sameBytes(original, updated)) next = updated
             overlay = parseOverlay(next ?? prior)
