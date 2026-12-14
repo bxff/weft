@@ -1763,6 +1763,29 @@ fn concurrent_appends_preserve_both_authors_and_order() {
 }
 
 #[test]
+fn reconstruct_large_pdf_order_without_native_positions() {
+    let pages: Vec<_> = (0..851)
+        .map(|i| {
+            json!({
+                "id": format!("{i:08}-1111-4111-8111-111111111111"), "fileIndex": 850-i
+            })
+        })
+        .collect();
+    let spec = json!({"name":"A","parent":"","createdTime":1,"pdfPages":851,"pages":pages});
+    let bytes = new_catalogue(spec.to_string().as_bytes()).unwrap();
+    let (_, doc): (Value, Value) = serde_json::from_slice(&bytes).unwrap();
+    let ids = document_order(&doc).unwrap();
+    assert_eq!(ids.len(), pages.len());
+    for (i, page) in pages.iter().enumerate() {
+        assert_eq!(page["id"], ids[i]);
+        assert_eq!(
+            page["fileIndex"],
+            doc["cPages"]["pages"][i]["redir"]["value"]
+        );
+    }
+}
+
+#[test]
 fn a_native_page_addition_can_include_the_new_reading_position() {
     let [a, b] = [1, 2].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
     let files = new_catalogue(

@@ -66,7 +66,7 @@ pub fn create(
     pages: &[PageEntry],
     pdf: Option<PdfCatalogue<'_>>,
 ) -> Option<(Value, Value)> {
-    if pages.is_empty() {
+    if pages.is_empty() || pages.len() > super::MAX_PAGES {
         return None;
     }
     let mut seen = HashSet::new();
@@ -86,20 +86,18 @@ pub fn create(
         })
         .collect();
     let positions = positions.filter(|keys| keys.windows(2).all(|pair| pair[0] < pair[1]));
-    if positions.is_none() && pages.len() > 25 * 26 {
-        // Old relay catalogues carry page order but no native positions.
-        // Only use the known two-letter key range ba–zz. Do not invent a
-        // native encoding or silently drop the remaining pages.
-        return None;
-    }
-    let entries: Vec<_> = pages
+    // An old relay may have kept the sheet order without the position keys.
+    // Leave room for every sheet, then advance just as a native append does.
+    let first = if pages.len() > 25 * 26 { "baa" } else { "ba" };
+    let mut generated =
+        std::iter::successors(Some(first.to_owned()), |key| super::next_position(key));
+    let entries = pages
         .iter()
         .enumerate()
         .map(|(i, page)| {
             let position = match &positions {
                 Some(keys) => keys[i].to_owned(),
-                None => String::from_utf8(vec![b'b' + (i / 26) as u8, b'a' + (i % 26) as u8])
-                    .expect("lowercase ASCII position key"),
+                None => generated.next()?,
             };
             let template = page
                 .template
@@ -115,9 +113,9 @@ pub fn create(
             } else {
                 entry["template"] = json!({ "timestamp": "1:1", "value": template });
             }
-            entry
+            Some(entry)
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     let first = &pages[0].id;
     let now = created.to_string();
     // Pairing another device does not edit the notebook. Keep the relay

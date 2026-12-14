@@ -18,7 +18,7 @@ const tables = [
     'page_asset_lineage', 'page_native_ink_reanchors', 'document_imports', 'duplicate_recoveries',
 ]
 type ReadOp = (row: { op: Uint8Array; rawLength: number | null }) => Uint8Array
-function* originals(snapshot: string, user: string, readStoredOp: ReadOp, templates: Templates) {
+function* originals(snapshot: string, user: string, readStoredOp: ReadOp, templates: Templates, archiveOnly?: string) {
     let photos = false, skipped = 0
     const db = new Database(snapshot, { readonly: true })
     try {
@@ -26,6 +26,10 @@ function* originals(snapshot: string, user: string, readStoredOp: ReadOp, templa
         for (const table of tables) {
             const rows = db.query<Record<string, unknown>, [string]>(`SELECT * FROM ${table} WHERE user_id = ?`)
             for (const row of rows.iterate(user)) {
+                // Require a bare catalogue marker. Check every page, including
+                // retired pages, recovery drafts, images and old checkpoints.
+                if (archiveOnly && (row.doc === archiveOnly || row.source_doc === archiveOnly))
+                    throw new Invalid('The selected Trash item has saved data. Keep it in the library.')
                 delete row.user_id
                 // A retired page or a newer checkpoint can hide a damaged packed operation.
                 if (table === 'page_ops' && 'stored_op' in row) {
@@ -73,8 +77,15 @@ function env(name: string) {
 
 async function main() {
     const [command, extra] = Bun.argv.slice(2)
-    if (extra !== undefined || command !== '--prepare' && command !== '--extract-originals')
-        throw new Invalid('Choose --prepare or --extract-originals')
+    const browser = command === '--prepare-browser-view'
+    const upgrade = command === '--prepare-tablet-upgrade' ? {
+        archive: process.env.WEFT_ARCHIVE_EMPTY_TRASH_PDF, pause: process.env.WEFT_PAUSE_RELAY_PDF,
+    } : undefined
+    if (upgrade) env('WEFT_TABLET')
+    if (extra !== undefined || !upgrade && !browser && command !== '--prepare' && command !== '--extract-originals')
+        throw new Invalid('Choose --prepare, --prepare-tablet-upgrade, --prepare-browser-view or --extract-originals')
+    if (browser && process.env.WEFT_TABLET) throw new Invalid('Unset WEFT_TABLET for browser-only recovery')
+    if (browser) console.error('Recovering the saved browser view. EPUBs become static PDFs. Keep the old backups and do not pair an existing tablet with this copy.')
     if (process.env.WEFT_API_KEY || process.env.WEFT_API_KEY_FILE) throw new Invalid('Unset WEFT_API_KEY and WEFT_API_KEY_FILE for offline conversion')
     const root = resolve(env('WEFT_LEGACY_ROOT'), 'apps/cloud/src')
     const load = (name: string) => import(pathToFileURL(join(root, name + '.ts')).href)
@@ -113,7 +124,7 @@ async function main() {
         checkAccount(db, user)
         const templates = Templates.open('', new Uint8Array())
         function* frames() {
-            yield* originals(snapshot, user, readStoredOp, templates)
+            yield* originals(snapshot, user, readStoredOp, templates, upgrade?.archive)
             if (!process.env.WEFT_TABLET) return
             let count = 0
             for (const { bytes, ...row } of tabletOriginals(db, user, snapshot, process.env.WEFT_TABLET)) {
@@ -122,7 +133,7 @@ async function main() {
             }
             if (count) console.error(`Kept ${count} separate tablet files in the local originals. Review them before switching.`)
         }
-        const items = catalogue(db, user, snapshot, process.env.WEFT_TABLET)
+        const items = catalogue(db, user, snapshot, process.env.WEFT_TABLET, browser, upgrade)
         console.log(await prepare(env('WEFT_RELAY'), cache, key, items, templates, () => {
             const capsule = writeCapsule(...args, frames())
             verify(capsule)

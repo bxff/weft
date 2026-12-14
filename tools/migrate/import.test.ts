@@ -40,6 +40,9 @@ test('a detached original keeps only surviving bindings at the imported tip', as
     const rows = () => [...history(db, ['owner', crypto.randomUUID(), page], doc.serialize())].map(row =>
         JSON.parse(Buffer.from(Object.fromEntries(JSON.parse(row))[page + '/overlay'], 'base64').toString()))
     expect(rows()).toEqual([{ shapes: [shape] }])
+    shape.kind = 'draw'
+    expect(rows()).toEqual([{ shapes: [{ ...shape, kind: 'draw-native' }] }])
+    shape.kind = 'arrow'
     doc.tombstone({ part1: doc.resolveAuthor(authorUuid), part2: refs[1]!.clock })
     expect(rows()).toEqual([{ shapes: [shape] }, { shapes: [{ ...shape,
         rendered: [{ partKey: 'head', contentHash: '', items: [refs[0]] }],
@@ -566,6 +569,178 @@ test('legacy notebooks with implicit type keep their original catalogue and reje
     }
 })
 
+test('browser recovery reopens the saved PDF sheets, rendered EPUB and Trash with their original IDs', async () => {
+    const { root, CloudStore, encodeSnapshot } = await reader()
+    const { colorPagesPdf } = await import('../../e2e/pdf-fixture')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-browser-view-'))
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const relay = 'http://127.0.0.1:' + cloud.port
+    const cache = join(dir, 'cache'), key = join(dir, 'key'), snapshot = join(dir, 'snapshot')
+    const db = new CloudStore(join(dir, 'source'))
+    try {
+        const sheet = () => ({ id: crypto.randomUUID() })
+        const docs = ['pdf', 'epub', 'pdf'].map((type, i) => ({
+            id: crypto.randomUUID(), type, name: 'Saved ' + i, parent: '', deleted: i === 2,
+            pages: [{ ...sheet(), fileIndex: 1 }, { ...sheet(), name: 'Note' }, { ...sheet(), fileIndex: 0 }],
+        }))
+        db.putDocuments('owner', JSON.stringify({ documents: docs }))
+        const ink = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+        const sources = docs.map((_, i) => colorPagesPdf(['1 0 0', '0 0 ' + (i + 1) / 4]))
+        for (const [i, doc] of docs.entries()) {
+            db.putFile('owner', doc.id, sources[i]!)
+            db.putSnapshot('owner', doc.id, doc.pages[1]!.id, encodeSnapshot(ink, { shapes: [] }))
+        }
+        db.db.run('VACUUM INTO ?', [snapshot])
+        cpSync(join(dir, 'source-files'), snapshot + '-files', { recursive: true })
+        const run = (command: string, tablet = '') => Bun.spawnSync([process.execPath, '--no-env-file', '--no-install',
+            'tools/migrate/index.ts', command], { env: { WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: snapshot, WEFT_ACCOUNT: 'owner',
+                WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_KEY_FILE: key, WEFT_TABLET: tablet } })
+        expect(run('--prepare').stderr.toString()).toContain('Trash')
+        expect(run('--prepare-browser-view', dir).stderr.toString()).toContain('Unset WEFT_TABLET')
+        const prepared = run('--prepare-browser-view')
+        expect(prepared.exitCode, prepared.stderr.toString()).toBe(0)
+        expect(prepared.stderr.toString()).toContain('static PDFs')
+        const api = cloud.store.mintApiKey('owner', 'migration').key
+        const pack = await importApiKey(Bun.file(key), relay)
+        const upload = Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
+            env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
+            stdin: new Blob([pack(api), '\n']),
+        })
+        expect((await new Response(upload.stdout).text()).trim()).toBe(prepared.stdout.toString().trim())
+        expect(await upload.exited).toBe(0)
+        const view = await Library.recover(await Bun.file(key).text(), relay, async () => api, new MemoryStorage())
+        try {
+            expect(view.list(true)).toHaveLength(2)
+            for (const [i, doc] of docs.entries()) {
+                const item = view.list().find(it => it.document === doc.id)!
+                expect(item.kind).toBe('pdf')
+                expect(item.metadata.visibleName).toBe(doc.name)
+                expect(!!item.trashed).toBe(doc.deleted)
+                const { book, tip } = doc.deleted ? await view.previewTrash(doc.id) : await view.open(doc.id)
+                try {
+                    expect(await book.read(tip, 'pdf')).toEqual(new Uint8Array(sources[i]!))
+                    expect(await book.read(tip, 'epub')).toBeFalsy()
+                    expect(await book.pages(tip)).toEqual(doc.pages.map(p => p.id))
+                    const note = doc.pages[1]!.id
+                    expect((await book.pageNames(tip))[note]).toBe('Note')
+                    expect(await book.read(tip, note + '/ink')).toEqual(ink)
+                    for (const [n, p] of doc.pages.entries())
+                        expect((await book.page(tip, p.id, true)).source?.fileIndex).toBe([1, null, 0][n])
+                } finally { book.close() }
+                if (doc.deleted) await view.restoreItem(doc.id, item.restoreRevision!)
+            }
+            expect(view.list(true)).toHaveLength(3)
+        } finally { view.close() }
+    } finally { db.close(); cloud.stop(); cloud.store.close(); rmSync(dir, { recursive: true, force: true }) }
+}, 20000)
+
+test('browser recovery never invents a PDF mapping or an absent source', async () => {
+    const { CloudStore } = await reader()
+    const { onePagePdf } = await import('../../e2e/pdf-fixture')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-browser-map-')), snapshot = join(dir, 'source')
+    const db = new CloudStore(snapshot)
+    try {
+        const id = crypto.randomUUID(), page = crypto.randomUUID()
+        const set = (pages: object[]) => db.putDocuments('owner', JSON.stringify({ documents: [
+            { id, type: 'pdf', name: 'Book', parent: '', pages },
+        ] }))
+        const read = (browser = true) => Array.fromAsync(catalogue(db, 'owner', snapshot, undefined, browser))
+        set([{ id: page, fileIndex: 0 }])
+        await expect(read()).rejects.toThrow('Original source required')
+        db.putFile('owner', id, onePagePdf())
+        await expect(read(false)).rejects.toThrow('Original catalogue required')
+        expect(await read()).toHaveLength(1)
+        for (const fileIndex of [undefined, -1, 0.5, 1, '0', null]) {
+            set([{ id: page, fileIndex }])
+            await expect(read()).rejects.toThrow('browser page map')
+        }
+        set([{ id: page, fileIndex: 0 }, { id: crypto.randomUUID(), template: 'Grid' }])
+        await expect(read()).rejects.toThrow('browser page map')
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('tablet upgrade limits the Trash exception to an explicitly archived, empty PDF marker', async () => {
+    const { root, CloudStore, encodeSnapshot } = await reader()
+    const { onePagePdf } = await import('../../e2e/pdf-fixture')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-tablet-trash-'))
+    const tablet = join(dir, 'tablet'), cache = join(dir, 'sealed'), key = join(dir, 'key')
+    const db = new CloudStore(join(dir, 'source'))
+    const make = (name: string, deleted: boolean) => ({
+        id: crypto.randomUUID(), name, type: 'pdf', deleted, parent: '', pages: [{ id: crypto.randomUUID(), fileIndex: 0 }],
+    })
+    const kept = make('Saved', true), empty = make('Unsynced', true), paused = make('Only on relay', false)
+    const active = { id: crypto.randomUUID(), name: 'Folder', parent: '', type: 'folder' }
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const relay = 'http://127.0.0.1:' + cloud.port
+    const snapshot = () => {
+        const path = join(dir, crypto.randomUUID())
+        db.db.run('VACUUM INTO ?', [path])
+        cpSync(join(dir, 'source-files'), path + '-files', { recursive: true })
+        return path
+    }
+    const run = (source: string, mode = '--prepare-tablet-upgrade', archive: string = empty.id) =>
+        Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', 'tools/migrate/index.ts', mode], { env: {
+            WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: source, WEFT_ACCOUNT: 'owner', WEFT_TABLET: tablet,
+            WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_KEY_FILE: key, WEFT_OUTPUT: join(dir, 'originals'),
+            WEFT_ARCHIVE_EMPTY_TRASH_PDF: archive, WEFT_PAUSE_RELAY_PDF: paused.id,
+        } })
+    try {
+        mkdirSync(tablet)
+        const pdf = onePagePdf(), ink = RmDocument.empty(crypto.randomUUID()).serialize()
+        const page = kept.pages[0]!.id
+        db.putDocuments('owner', JSON.stringify({ documents: [active, kept, empty, paused] }))
+        for (const doc of [kept, paused]) db.putFile('owner', doc.id, pdf)
+        db.putSnapshot('owner', kept.id, page, encodeSnapshot(ink, { shapes: [] }))
+        // Neither a newer private page nor an unusable local source may
+        // contribute bytes to the imported Trash document.
+        for (const item of [kept, empty]) {
+            mkdirSync(join(tablet, item.id))
+            writeFileSync(join(tablet, item.id, item.pages[0]!.id + '.rm'), 'private')
+            writeFileSync(join(tablet, item.id + '.pdf'), 'private')
+            writeFileSync(join(tablet, item.id + '.metadata'), 'private')
+        }
+        const input = snapshot()
+        expect(run(input, '--prepare').exitCode).toBe(1)
+        expect(run(input, '--prepare-tablet-upgrade', '').exitCode).toBe(1)
+        writeFileSync(join(tablet, paused.id + '.metadata'), 'present')
+        expect(run(input).stderr.toString()).toContain('relay-only PDF')
+        rmSync(join(tablet, paused.id + '.metadata'))
+        db.putDocuments('owner', JSON.stringify({ documents: [active, { ...kept, pages: [{ id: page }] }, empty, paused] }))
+        expect(run(snapshot()).stderr.toString()).toContain('explicit source index')
+        db.putPage('owner', empty.id, crypto.randomUUID(), '', ink, 'tablet')
+        expect(run(snapshot()).stderr.toString()).toContain('has saved data')
+        expect(existsSync(key)).toBe(false)
+        const prepared = run(input)
+        expect(prepared.exitCode, prepared.stderr.toString()).toBe(0)
+        expect(run(input, '--extract-originals').exitCode).toBe(0)
+        const rows = readFileSync(join(dir, 'originals'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+        expect(JSON.parse(rows.find(r => r.table === 'documents').row.json).documents).toContainEqual(empty)
+        expect(rows.some(r => r.table === 'tablet_files')).toBe(false)
+        const pack = await importApiKey(Bun.file(key), relay)
+        const api = cloud.store.mintApiKey('owner', 'migration').key
+        expect(await Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
+            env: { WEFT_RELAY: relay, WEFT_CACHE: cache, WEFT_API_KEY_FILE: '-' },
+            stdin: new Blob([pack(api), '\n']), stdout: 'ignore',
+        }).exited).toBe(0)
+        const view = await Library.recover(await Bun.file(key).text(), relay, async () => api, new MemoryStorage())
+        try {
+            expect(view.list().some(e => e.document === empty.id)).toBe(false)
+            expect(view.list().find(e => e.document === paused.id)?.excluded).toBe('item')
+            const { book, tip } = await view.previewTrash(kept.id)
+            try {
+                expect(await book.read(tip, 'pdf')).toEqual(new Uint8Array(pdf))
+                expect(await book.read(tip, page + '/ink')).toEqual(ink)
+                expect((await book.page(tip, page)).source?.fileIndex).toBe(0)
+            } finally { book.close() }
+            await view.setSync(paused.id, true)
+            expect(view.list(true).map(e => e.document)).toContain(paused.id)
+        } finally { view.close() }
+    } finally { db.close(); cloud.stop(); cloud.store.close(); rmSync(dir, { recursive: true, force: true }) }
+}, 20000)
+
 test('a reordered PDF keeps its native page positions and the source for each annotation', async () => {
     const { CloudStore } = await reader()
     const { colorPagesPdf } = await import('../../e2e/pdf-fixture')
@@ -596,5 +771,61 @@ test('a reordered PDF keeps its native page positions and the source for each an
         await expect(read()).rejects.toThrow('PDF page map changed')
         content.cPages.pages[0].id = crypto.randomUUID()
         await expect(read()).rejects.toThrow('Page order differs')
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('matching Trash PDFs retain tablet clocks and layout without importing a private edit', async () => {
+    const { CloudStore, encodeSnapshot } = await reader()
+    const { onePagePdf } = await import('../../e2e/pdf-fixture')
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-trash-'))
+    const source = join(dir, 'source'), db = new CloudStore(source)
+    const id = crypto.randomUUID(), page = crypto.randomUUID()
+    const doc = { id, name: 'PDF', type: 'pdf', deleted: true, parent: '', pages: [{ id: page, fileIndex: 0 }] }
+    const [meta, native] = JSON.parse(Buffer.from(new_catalogue(json({ ...doc, pdfPages: 1, createdTime: 2 }))).toString())
+    const pdf = onePagePdf(), ink = RmDocument.empty(page).serialize()
+    const content = join(dir, id + '.content'), rm = join(dir, id, page + '.rm')
+    const layout = join(dir, id + '.pagedata')
+    async function read() {
+        const items = await Array.fromAsync(catalogue(db, 'owner', source, dir, false, {}))
+        const file = items.find(item => item.document === id)!
+        const files = new Map(Array.from(file.book!.history).flatMap(line => JSON.parse(line)))
+        expect(files.get(page + '/ink')).toBe(Buffer.from(ink).toString('base64'))
+        return { body: JSON.parse(Buffer.from(file.book!.content).toString()), metadata: JSON.parse(file.metadata), files }
+    }
+    try {
+        db.putDocuments('owner', JSON.stringify({ documents: [doc,
+            { id: crypto.randomUUID(), name: 'Work', type: 'folder', parent: '' }] }))
+        db.putFile('owner', id, pdf)
+        db.putSnapshot('owner', id, page, encodeSnapshot(ink, { shapes: [] }))
+        mkdirSync(join(dir, id))
+        writeFileSync(join(dir, id + '.metadata'), json({ ...meta, parent: 'trash' }))
+        writeFileSync(join(dir, id + '.pdf'), pdf)
+        writeFileSync(rm, ink)
+        writeFileSync(layout, 'Blank\n')
+        const v1 = { formatVersion: 1, fileType: 'pdf', pages: [page], redirectionPageMap: [0], coverPageNumber: 0 }
+        native.cPages.pages[0].idx.timestamp = '1:73'
+        for (const body of [v1, native]) {
+            writeFileSync(content, json(body))
+            const saved = await read()
+            expect(saved.body).toEqual(body)
+            expect(saved.metadata).toEqual(meta)
+            expect(saved.files.get('pagedata')).toBe(Buffer.from('Blank\n').toString('base64'))
+        }
+        const privateRow = { id: crypto.randomUUID(), deleted: { value: 1 } }
+        for (const body of [{ ...v1, redirectionPageMap: [-1] }, { ...native, tags: ['private'] },
+            { ...native, cPages: { ...native.cPages, pages: [...native.cPages.pages, privateRow] } }]) {
+            writeFileSync(content, json(body))
+            expect((await read()).body.coverPageNumber).toBe(-1)
+        }
+        writeFileSync(content, json(native))
+        for (const path of [layout, rm, join(dir, id + '.pdf')]) {
+            const original = readFileSync(path)
+            writeFileSync(path, 'private')
+            const saved = await read()
+            expect(saved.body.coverPageNumber).toBe(-1)
+            expect(saved.files.has('pagedata')).toBe(false)
+            writeFileSync(path, original)
+        }
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
