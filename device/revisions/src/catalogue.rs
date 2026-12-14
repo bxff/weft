@@ -69,9 +69,44 @@ pub fn deleted(page: &Value) -> Option<bool> {
     }
 }
 
+// Some old tablet catalogues omit the notebook type or write it as "".
+// Never infer it from a source page map. complete() also checks the actual
+// backing files and every listed page before a tablet can register the book.
+pub fn document_kind(content: &Value) -> Option<&str> {
+    match content.as_object()?.get("fileType") {
+        Some(value) if value != "" => match value.as_str()? {
+            kind @ ("notebook" | "pdf" | "epub") => Some(kind),
+            _ => None,
+        },
+        _ => {
+            let cp = &content["cPages"];
+            if content
+                .get("originalPageCount")
+                .is_some_and(|n| n != 0 && n != -1)
+                || content.get("redirectionPageMap").is_some_and(|map| {
+                    !map.is_null()
+                        && map
+                            .as_array()
+                            .is_none_or(|rows| rows.iter().any(|i| i != -1))
+                })
+                || cp
+                    .get("original")
+                    .is_some_and(|r| r["value"] != -1 && r["value"] != 0)
+                || cp["pages"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|p| p.get("redir").is_some_and(|r| r["value"] != -1))
+                })
+            {
+                return None;
+            }
+            Some("notebook")
+        }
+    }
+}
+
 /// Native position registers determine notebook order.
 pub fn ordered_pages(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
-    if content["fileType"] != "notebook" {
+    if document_kind(content)? != "notebook" {
         return None;
     }
     positioned(content)
@@ -99,7 +134,8 @@ fn positioned(content: &Value) -> Option<impl Iterator<Item = (&str, &Value)>> {
     // array order. A source document also needs an unambiguous page map.
     order.sort_by_key(|entry| entry.0);
     if order.is_empty()
-        || content["fileType"] != "notebook" && order.windows(2).any(|pair| pair[0].0 == pair[1].0)
+        || document_kind(content)? != "notebook"
+            && order.windows(2).any(|pair| pair[0].0 == pair[1].0)
     {
         return None;
     }
@@ -125,9 +161,7 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
 // Source documents and v1 notebooks can be read without granting the
 // v2 notebook editor permission to rewrite their page lists.
 pub(crate) fn layout(content: &Value) -> Option<Vec<(&str, i64)>> {
-    if !matches!(content["fileType"].as_str()?, "notebook" | "pdf" | "epub") {
-        return None;
-    }
+    document_kind(content)?;
     let valid = |v: &Value| {
         v.as_i64()
             .is_some_and(|n| (-1..=i32::MAX as i64).contains(&n))
@@ -176,7 +210,7 @@ pub fn document_order(content: &Value) -> Option<Vec<String>> {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn page_index(content: &[u8], page: &str) -> Result<i32, &'static str> {
     let doc: Value = serde_json::from_slice(content).map_err(|_| crate::INVALID)?;
-    if doc["fileType"] == "notebook" && doc["formatVersion"] != 2 {
+    if document_kind(&doc) == Some("notebook") && doc["formatVersion"] != 2 {
         return Err("Unsupported notebook catalogue");
     }
     layout(&doc)
@@ -204,13 +238,14 @@ pub(crate) fn same_background<'a>(
         .ok_or(crate::history::OVERLAP)?
         .into_iter()
         .collect::<HashMap<_, _>>();
+    let (prior, current) = (document_kind(&old), document_kind(&new));
     for id in pages {
         let Some(index) = b.get(id) else {
             return Err(crate::history::RETIRED);
         };
         if !a.contains_key(id)
-            || old["fileType"] != new["fileType"]
-            || (new["fileType"] != "notebook" && a.get(id) != Some(index))
+            || prior != current
+            || (current != Some("notebook") && a.get(id) != Some(index))
         {
             return Err(crate::history::OVERLAP);
         }
@@ -519,6 +554,9 @@ fn pen_setting(key: &str) -> bool {
 // changing any page. Keep the original bytes in the writer's history.
 fn structure(mut doc: Value, canonical: bool) -> Option<(Value, HashSet<String>)> {
     let order = document_order(&doc)?;
+    if document_kind(&doc) == Some("notebook") {
+        doc["fileType"] = "notebook".into();
+    }
     if let Some(cover) = doc.get("coverPageNumber") {
         if !(-1..order.len() as i64).contains(&cover.as_i64()?) {
             return None;
@@ -681,23 +719,70 @@ pub(crate) fn same_catalogue(left: &[u8], right: &[u8]) -> bool {
     matches!(views(left, right), Ok(Some(_)))
 }
 
-// One editor changed the page list, while the other only read the
-// notebook. Only carry registers across a proven, unchanged slot mapping.
+// A page turn can overtake the installation of a joined catalogue.
+// The writer's own structural registers and author slots must be intact.
+pub(crate) fn same_native_structure(left: &[u8], right: &[u8]) -> bool {
+    let parse = |bytes| structure(serde_json::from_slice(bytes).ok()?, false);
+    left == right || parse(left).zip(parse(right)).is_some_and(|(a, b)| a == b)
+}
+
+// A join can move a writer to a new author slot. Translate only reading
+// registers. Leave the joined pages and their structural clocks untouched.
+fn translate_view(view: &mut Value, joined: &Value) -> Option<()> {
+    let (target, _) = authors(joined["cPages"]["uuids"].as_array()?)?;
+    let (original, _) = authors(view["cPages"]["uuids"].as_array()?)?;
+    let slots = original
+        .iter()
+        .map(|(id, old)| Some((*old, *target.get(id)?)))
+        .collect::<Option<HashMap<_, _>>>()?;
+    let update = |obj: &mut Value, field: &str| {
+        if let Some(register) = obj.get_mut(field) {
+            let (owner, clock) = revision(register)?;
+            if owner != 0 {
+                register["timestamp"] = format!("{}:{clock}", slots.get(&owner)?).into();
+            }
+        }
+        Some(())
+    };
+    let cp = &mut view["cPages"];
+    update(cp, "lastOpened")?;
+    for page in cp["pages"].as_array_mut()? {
+        update(page, "scrollTime")?;
+        update(page, "verticalScroll")?;
+    }
+    Some(())
+}
+
+// One editor changed the page list, while the other only read the notebook.
 pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Vec<u8>> {
     if !same_catalogue(base, view) {
         return None;
     }
-    let changes = check_catalogue(base, structure)?;
-    let prior: Value = serde_json::from_slice(base).ok()?;
+    let mut prior: Value = serde_json::from_slice(base).ok()?;
     let mut result: Value = serde_json::from_slice(structure).ok()?;
-    let seen: Value = serde_json::from_slice(view).ok()?;
-    if prior["cPages"]["uuids"] != seen["cPages"]["uuids"]
-        || !result["cPages"]["uuids"]
-            .as_array()?
-            .starts_with(prior["cPages"]["uuids"].as_array()?)
-    {
+    let mut seen: Value = serde_json::from_slice(view).ok()?;
+    if prior["cPages"]["uuids"] != seen["cPages"]["uuids"] {
         return None;
     }
+    let changes = check_catalogue(base, structure);
+    let joined = changes.is_none();
+    let changes = if let Some(changes) = changes {
+        if !result["cPages"]["uuids"]
+            .as_array()?
+            .starts_with(prior["cPages"]["uuids"].as_array()?)
+        {
+            return None;
+        }
+        changes
+    } else {
+        let additions = installed_appends(base, structure)?;
+        if !same_native_structure(base, view) {
+            return None;
+        }
+        translate_view(&mut prior, &result)?;
+        translate_view(&mut seen, &result)?;
+        additions
+    };
     let carry = |to: &mut Value, old: &Value, from: &Value, fields: &[&str]| {
         for &key in fields {
             if to.get(key) == old.get(key) && from.get(key) != old.get(key) {
@@ -747,7 +832,11 @@ pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Ve
     }
     let bytes = serde_json::to_vec(&result).ok()?;
     check_catalogue(structure, &bytes)?;
-    check_catalogue(view, &bytes)?;
+    if joined {
+        installed_appends(view, &bytes)?;
+    } else {
+        check_catalogue(view, &bytes)?;
+    }
     Some(bytes)
 }
 
@@ -1006,7 +1095,7 @@ pub fn complete(
 ) -> Result<(), &'static str> {
     let pages = document_order(content).ok_or(crate::INVALID)?;
     let (pdf, epub) = (has("pdf"), has("epub"));
-    let actual = content["fileType"].as_str().ok_or(crate::INVALID)?;
+    let actual = document_kind(content).ok_or(crate::INVALID)?;
     let ready = match actual {
         "notebook" => {
             // The counter may lag an insertion. Check every listed file,
@@ -1240,6 +1329,15 @@ fn a_partial_notebook_is_not_a_complete_inventory() {
     ] {
         let ready = |v: &Value| complete(v, None, |k| k == ink).is_ok();
         assert!(ready(&doc));
+        let explicit = doc.clone();
+        doc.as_object_mut().unwrap().remove("fileType");
+        assert!(ready(&doc));
+        assert!(complete(&doc, None, |key| key == ink || key == "epub").is_err());
+        doc["fileType"] = json!("");
+        assert!(ready(&doc));
+        doc["fileType"] = json!("unknown");
+        assert!(!ready(&doc));
+        doc = explicit;
         doc["pageCount"] = json!(1);
         assert!(ready(&doc));
         doc["pageCount"] = json!(2);

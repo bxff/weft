@@ -50,7 +50,9 @@ pub(super) fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
     let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
     weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
         .map_err(io::Error::other)?;
-    Ok(content["fileType"].as_str().ok_or_else(invalid)?.into())
+    Ok(weft_revisions::catalogue::document_kind(&content)
+        .ok_or_else(invalid)?
+        .into())
 }
 
 fn documents(root: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>> {
@@ -383,10 +385,13 @@ impl Directory {
         let path = store.xochitl_dir.join(format!("{doc}.metadata"));
         let bytes = read(&path)?;
         let meta: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let Some(parent) = parent(&meta) else {
+        if meta["deleted"] == true || meta["parent"] == "trash" || store.excluded(&doc) {
             return Ok(None);
-        };
-        if !store.can_apply_parent(&doc, parent) {
+        }
+        // A parent can arrive after its children. Preserve a partial copy
+        // and report it pending until the native path can be verified.
+        let parent = parent(&meta).ok_or_else(invalid)?;
+        if store.parent_trashed(&doc, parent).ok_or_else(invalid)? {
             return Ok(None);
         }
         match meta["type"].as_str() {
@@ -697,5 +702,42 @@ fn an_entirely_excluded_import_still_needs_a_matching_tablet() -> io::Result<()>
             .join(format!("{}.metadata", entries[1].document)),
     )?;
     check(&entries)?;
+    Ok(())
+}
+
+#[test]
+fn import_verifies_implicit_notebooks_without_changing_tablet_files() -> io::Result<()> {
+    let live = tempfile::tempdir()?;
+    let root = live.path();
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let page = "10000000-1111-2222-3333-444444444444";
+    let entry = Entry {
+        document: doc.into(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        indexed: None,
+        metadata: r#"{"type":"DocumentType","parent":"","visibleName":"Work"}"#.into(),
+        book: Some(Book {
+            library: "a".repeat(32),
+            key: "b".repeat(64),
+            revision: "c".repeat(64),
+            kind: "notebook".into(),
+        }),
+    };
+    fs::write(root.join(format!("{doc}.metadata")), &entry.metadata)?;
+    fs::create_dir(root.join(doc))?;
+    fs::write(root.join(doc).join(format!("{page}.rm")), b"original")?;
+    let check = || check_import(root.to_owned(), std::slice::from_ref(&entry));
+    let file = root.join(format!("{doc}.content"));
+    for bytes in [
+        format!(r#"{{"pages":["{page}"]}}"#),
+        format!(r#"{{"fileType":"","pages":["{page}"]}}"#),
+    ] {
+        fs::write(&file, &bytes)?;
+        check()?;
+        assert_eq!(fs::read(&file)?, bytes.as_bytes());
+    }
+    fs::write(root.join(format!("{doc}.pdf")), b"source")?;
+    assert!(check().is_err());
     Ok(())
 }

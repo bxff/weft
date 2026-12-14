@@ -853,7 +853,9 @@ impl Journal {
         before: &[u8],
         after: &[u8],
     ) -> Option<crate::catalogue::PageChanges> {
-        use crate::catalogue::{check_catalogue, installed_appends, join_appends};
+        use crate::catalogue::{
+            check_catalogue, installed_appends, join_appends, same_native_structure,
+        };
         if let Some(changes) = check_catalogue(before, after) {
             return Some(changes);
         }
@@ -876,17 +878,25 @@ impl Journal {
             }
             let live = read(&header.parent)?;
             let draft = read(&header.source)?;
-            let prior = if draft == before { &draft } else { &live };
-            let step = check_catalogue(prior, &merged).or_else(|| {
-                let base = h.base_at(&header.source, &header.parent).ok()?;
-                if join_appends(&read(&base)?, &live, &draft)? != merged {
-                    return None;
-                }
-                installed_appends(prior, &merged)
-            })?;
+            let step = |prior: &[u8]| {
+                check_catalogue(prior, &merged).or_else(|| {
+                    let base = h.base_at(&header.source, &header.parent).ok()?;
+                    if join_appends(&read(&base)?, &live, &draft)? != merged {
+                        return None;
+                    }
+                    installed_appends(prior, &merged)
+                })
+            };
+            // A later merge can publish just the page turn. Walk past it
+            // to the actual join before allowing a change of author slots.
+            let fork = same_native_structure(&draft, before)
+                .then(|| step(&draft))
+                .flatten();
+            let reached = fork.is_some() || same_native_structure(&live, before);
+            let step = fork.or_else(|| step(&live))?;
             changes.added.extend(step.added);
             changes.retired.extend(step.retired);
-            if prior == before {
+            if reached {
                 return changes
                     .added
                     .is_disjoint(&changes.retired)
@@ -1801,6 +1811,104 @@ fn a_template_and_a_page_turn_merge_in_both_orders() -> io::Result<()> {
         assert_eq!(out["cPages"]["pages"][0]["template"]["value"], "Grid");
         assert!(crate::catalogue::check_catalogue(second, &bytes).is_some());
         assert!(log.prepare_merge(&source)?.is_none());
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
+    use crate::catalogue::{document_pages, revise_pages};
+    use serde_json::{json, Value};
+    let [a, b, c] = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let base = serde_json::to_vec(&json!({
+        "fileType":"notebook", "formatVersion":2, "coverPageNumber":0, "pageCount":1,
+        "cPages":{"uuids":[], "pages":[{"id":a,"idx":{"timestamp":"0:1","value":"aa"}}]}
+    }))?;
+    let (live, first, second) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let ink = |id: &str| Ok((format!("{id}/ink"), crate::ink::empty_page(id).unwrap()));
+    let merge = |j: &mut Journal, branch: &str| -> io::Result<()> {
+        let (_, bytes) = j.prepare_merge(&j.history.head(branch).unwrap())?.unwrap();
+        let id = Vault::id(&bytes);
+        j.submission(&id, &bytes)?;
+        j.append(&id, &bytes)
+    };
+    // Both writers initially own slot 1. The join assigns slot 2 to the second.
+    for (writer, own, other, timestamp) in [(&first, &b, &c, "1:9"), (&second, &c, &b, "2:9")] {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        log.capture(
+            &live,
+            [Ok(("content".into(), base.clone())), ink(&a)],
+            || Ok(()),
+        )?;
+        for (branch, id) in [(&first, &b), (&second, &c)] {
+            log.fork_writer(branch, None)?;
+            let next = revise_pages(
+                &base,
+                vec![a.clone(), id.clone()],
+                id,
+                Some(id.clone()),
+                None,
+            )
+            .unwrap();
+            log.capture(branch, [Ok(("content".into(), next)), ink(id)], || Ok(()))?;
+        }
+        merge(&mut log, &first)?;
+        merge(&mut log, &second)?;
+        let draft = log.history.head(writer).unwrap();
+        let prior = log.read(&draft, "content")?.unwrap();
+        let mut doc: Value = serde_json::from_slice(&prior)?;
+        doc["cPages"]["lastOpened"] = json!({"timestamp":"1:9","value":own});
+        doc["cPages"]["pages"][1]["verticalScroll"] = json!({"timestamp":"1:9","value":50});
+        let turned = serde_json::to_vec(&doc)?;
+        let merged = log
+            .read(&log.history.head(&live).unwrap(), "content")?
+            .unwrap();
+        let delivery = log.delivery(writer, false)?.unwrap();
+        assert!(log.installation_pages(&delivery, &prior, &merged).is_some());
+        doc["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
+        let structural = serde_json::to_vec(&doc)?;
+        assert!(Changes::new()
+            .resolve_catalogue(&prior, &structural, &merged)
+            .is_err());
+        assert!(log
+            .installation_pages(&delivery, &structural, &merged)
+            .is_none());
+        save(&mut log, writer, &draft, Action::Edit, ("content", &turned));
+        merge(&mut log, writer)?;
+        drop(log);
+        let mut log = open()?;
+        let delivery = log.delivery(writer, false)?.unwrap();
+        let after = log.read(&delivery.source, "content")?.unwrap();
+        let changes = log.installation_pages(&delivery, &turned, &after).unwrap();
+        let doc: Value = serde_json::from_slice(&after)?;
+        assert_eq!(
+            doc["cPages"]["lastOpened"],
+            json!({"timestamp":timestamp,"value":own})
+        );
+        let entry = doc["cPages"]["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == *own)
+            .unwrap();
+        assert_eq!(
+            entry["verticalScroll"],
+            json!({"timestamp":timestamp,"value":50})
+        );
+        assert_eq!(
+            changes.added,
+            std::collections::HashSet::from([other.clone()])
+        );
+        assert_eq!(
+            document_pages(&after).unwrap(),
+            [a.clone(), b.clone(), c.clone()]
+        );
+        log.stage_delivery(&delivery)?;
+        log.finish_delivery(&delivery, || Ok(()))?;
+        assert!(log.delivery(writer, false)?.is_none());
     }
     Ok(())
 }

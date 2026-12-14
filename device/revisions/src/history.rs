@@ -1005,11 +1005,11 @@ impl History {
         if base == source {
             return Err(STALE);
         }
-        // Keep an annotation made against an older PDF with that PDF. The
+        // Keep an annotation with its original PDF or EPUB. The
         // source and the annotated page have different file keys.
-        if proposal && self.background(parent) != self.background(source) {
+        if proposal && !self.same_sources(parent, source) {
             for (replacement, other) in [(parent, source), (source, parent)] {
-                if self.background(replacement) != self.background(&base)
+                if !self.same_sources(replacement, &base)
                     && self.latest_since(other, &base).iter().any(|(key, file)| {
                         crate::catalogue::uuid(page(key))
                             && file.value != self.version(&base, key)
@@ -1948,6 +1948,22 @@ impl History {
             }
             if crate::catalogue::check_catalogue(live, bytes).is_none() {
                 if let Some([left, right]) = crate::catalogue::appends(live, bytes) {
+                    // The writer can turn a page before it installs a join.
+                    // Its previous tip must already have been published.
+                    // resolve_catalogue then checks the exact view-only delta.
+                    if !left.is_empty()
+                        && right.is_empty()
+                        && self.path(parent).any(|(_, e)| {
+                            e.header.action == Action::Merge && e.header.source == base
+                        })
+                    {
+                        crate::catalogue::same_background(
+                            bytes,
+                            live,
+                            changed(source, parent).into_iter(),
+                        )?;
+                        return Ok(vec![]);
+                    }
                     if !left.is_empty() && !right.is_empty() {
                         for (tip, peer, additions, content) in [
                             (source, parent, right, bytes.as_slice()),
@@ -2068,7 +2084,7 @@ impl History {
             // A page can be retired and reintroduced under the same ID.
             // Inspect just the intervening changes to paper and page order.
             if id != tip
-                && ["content", "pdf", "pdf.parts"]
+                && ["content", "pdf", "pdf.parts", "epub", "epub.parts"]
                     .iter()
                     .any(|k| entry.files.contains_key(*k))
             {
@@ -2156,7 +2172,7 @@ impl History {
             .map(|p| p.0)
     }
 
-    // For an older page save, a matching PDF alone is insufficient. A
+    // For an older page save, matching source files are insufficient. A
     // catalogue edit can redirect the same page ID to a different sheet.
     pub fn check_restore(
         &self,
@@ -2167,7 +2183,7 @@ impl History {
         earlier: Option<Vec<u8>>,
     ) -> Result<(), &'static str> {
         if !pages.is_empty()
-            && (self.background(parent) != self.background(source)
+            && (!self.same_sources(parent, source)
                 || (self.version(parent, "content").is_some()
                     || self.version(source, "content").is_some())
                     && self
@@ -2545,16 +2561,18 @@ impl History {
             saves.push(id.to_owned());
         }
         saves.reverse();
-        // The original sheet is a version too, even if an offline writer
-        // made the first annotation. Only offer a verified live predecessor.
+        // The first annotation can share a save with a page turn. The
+        // reader checks sheet membership and mapping in the two catalogues
+        // before offering this live predecessor as an original sheet.
         if let Some(first) = saves.last() {
             let prior = self
                 .path(first)
                 .skip(1)
                 .find(|(_, e)| e.header.branch == self.live);
             if let Some((prior, _)) = prior.filter(|(id, _)| {
-                self.version(id, "content") == self.version(first, "content")
-                    && self.sparse(id, &format!("{group}/ink"))
+                self.sparse(id, &format!("{group}/ink"))
+                    && self.same_sources(id, first)
+                    && !self.same_page(first, id, group)
             }) {
                 saves.push(prior.into());
             }
@@ -2590,10 +2608,19 @@ impl History {
     }
 
     pub fn same_page(&self, parent: &str, source: &str, group: &str) -> bool {
-        parent == source
-            || self
-                .restore_files(parent, source, &BTreeSet::from([group]))
-                .is_empty()
+        if parent == source {
+            return true;
+        }
+        // Restore materializes the implicit blank only on its target side.
+        // Compare a sparse original and its materialized copy consistently
+        // regardless of which version is open.
+        let (from, to) = if self.sparse(parent, &format!("{group}/ink")) {
+            (source, parent)
+        } else {
+            (parent, source)
+        };
+        self.restore_files(from, to, &BTreeSet::from([group]))
+            .is_empty()
     }
 
     pub fn page_restore(

@@ -428,19 +428,17 @@ impl Directory {
         // One refused upload must not hold up folder moves or another
         // registration. Retry individually until the backlog clears.
         if let Some(after) = &self.retry_after {
-            additions.sort_by_key(|e| (e.book.is_some(), e.document <= *after));
-            let separate = changed || additions.iter().any(|e| e.book.is_none());
-            if separate {
-                additions.retain(|e| e.book.is_none());
-            } else {
-                additions.truncate(1);
-            }
+            retry_registration(&mut additions, changed, after);
         }
         let mut registration = weft_revisions::relay::Registration::default();
         for entry in additions {
             if let Some(book) = &entry.book {
                 if !self.local.deferred.contains_key(&book.library) {
-                    let pending = self.local.books.get_mut(&entry.document).ok_or_else(invalid)?;
+                    let pending = self
+                        .local
+                        .books
+                        .get_mut(&entry.document)
+                        .ok_or_else(invalid)?;
                     let upload = pending.upload.take().ok_or_else(invalid)?;
                     let log = pending.log.as_ref().ok_or_else(invalid)?;
                     self.retry_after = Some(entry.document.clone());
@@ -944,4 +942,57 @@ impl Directory {
         }
         Ok(None)
     }
+}
+
+fn retry_registration(additions: &mut Vec<Entry>, changed: bool, after: &str) {
+    if changed || additions.iter().any(|e| e.book.is_none()) {
+        additions.retain(|e| e.book.is_none());
+    } else if let Some((index, _)) = additions
+        .iter()
+        .enumerate()
+        // Editor and stock scans each produce their own sorted run. Take
+        // the next document across both, wrapping only after the last ID.
+        .min_by_key(|(_, e)| (e.document.as_str() <= after, &e.document))
+    {
+        additions.swap(0, index);
+        additions.truncate(1);
+    }
+}
+
+#[test]
+fn registration_retries_rotate_across_editor_and_stock() {
+    let entry = |id: &str| Entry {
+        document: id.into(),
+        metadata: String::new(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        book: Some(Book {
+            library: String::new(),
+            key: String::new(),
+            revision: String::new(),
+            kind: "notebook".into(),
+        }),
+        indexed: None,
+    };
+    // Two editor uploads were denied. A stock book sorts before both.
+    let candidates = ["b", "c", "a"].map(entry);
+    let mut after = String::from("c");
+    for expected in ["a", "b", "c", "a"] {
+        let mut next = candidates.to_vec();
+        retry_registration(&mut next, false, &after);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].document, expected);
+        after = next.remove(0).document;
+    }
+    let mut next = candidates.to_vec();
+    retry_registration(&mut next, true, &after);
+    assert!(next.is_empty());
+    let mut next = candidates.to_vec();
+    next.push(Entry {
+        book: None,
+        ..entry("d")
+    });
+    retry_registration(&mut next, false, &after);
+    assert_eq!(next.len(), 1);
+    assert!(next[0].book.is_none());
 }

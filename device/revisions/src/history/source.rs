@@ -213,6 +213,10 @@ impl History {
         self.background(tip).map(|file| hex::encode(file.digest))
     }
 
+    pub fn epub_id(&self, tip: &str) -> Option<String> {
+        self.epub(tip).map(|file| hex::encode(file.digest))
+    }
+
     pub fn pdf_pages(&self, tip: &str, bytes: &[u8]) -> Result<String, &'static str> {
         if self.background(tip).is_none() || self.version(tip, "content") != hash(Some(bytes)) {
             return Err(STALE);
@@ -247,10 +251,24 @@ impl History {
 }
 
 impl History {
-    pub(super) fn background(&self, tip: &str) -> Option<Fingerprint> {
-        self.version(tip, "pdf.parts")
+    fn source_version(&self, tip: &str, name: &str, parts: &str) -> Option<Fingerprint> {
+        self.version(tip, parts)
             .filter(|record| record.len != 0)
-            .or_else(|| self.version(tip, "pdf").filter(|file| file.len != 0))
+            .or_else(|| self.version(tip, name).filter(|file| file.len != 0))
+    }
+
+    pub(super) fn background(&self, tip: &str) -> Option<Fingerprint> {
+        self.source_version(tip, "pdf", "pdf.parts")
+    }
+
+    fn epub(&self, tip: &str) -> Option<Fingerprint> {
+        self.source_version(tip, "epub", "epub.parts")
+    }
+
+    // An EPUB can have a rendered PDF beside it. Either file changing
+    // invalidates annotations made on the previous paper.
+    pub(super) fn same_sources(&self, left: &str, right: &str) -> bool {
+        self.background(left) == self.background(right) && self.epub(left) == self.epub(right)
     }
 }
 
@@ -309,4 +327,61 @@ fn a_source_is_visible_only_as_a_complete_file() {
     assert_eq!(log.read(&short, "pdf").unwrap().unwrap(), bytes[..CHUNK]);
     file.as_file().set_len(MAX_SOURCE_BYTES + 1).unwrap();
     assert!(source_files("epub", file.reopen().unwrap()).is_err());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn epub_replacement_keeps_annotations_with_their_original_source() -> std::io::Result<()> {
+    let page = "00000001-1111-4111-8111-111111111111";
+    let content = serde_json::to_vec(&serde_json::json!({"fileType":"epub","pages":[page]}))?;
+    let (live, writer) = ("01".repeat(16), "02".repeat(16));
+    for size in [12, 3 * CHUNK + 7] {
+        let dir = tempfile::tempdir()?;
+        let file = tempfile::NamedTempFile::new()?;
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let source = |last| {
+            let mut bytes = vec![3; size];
+            *bytes.last_mut().unwrap() = last;
+            std::fs::write(file.path(), bytes)?;
+            source_files("epub", file.reopen()?)
+        };
+        let mut files = vec![Ok(("content".into(), content.clone()))];
+        if size > CHUNK {
+            files.push(Ok(("pdf".into(), b"rendered PDF".to_vec())));
+        }
+        log.capture(&live, source(1)?.chain(files), || Ok(()))?;
+        let base = log.history().head(&live).unwrap();
+        log.fork_writer(&writer, None)?;
+        log.capture(
+            &writer,
+            [Ok((
+                format!("{page}/ink"),
+                crate::ink::empty_page(page).unwrap(),
+            ))],
+            || Ok(()),
+        )?;
+        let draft = log.history().head(&writer).unwrap();
+        assert!(log.prepare_merge(&draft)?.is_some());
+        log.capture(&live, source(2)?, || Ok(()))?;
+        let current = log.history().head(&live).unwrap();
+        assert_eq!(log.prepare_merge(&draft).unwrap_err().to_string(), OVERLAP);
+        assert_eq!(
+            log.history().check_restore(
+                &current,
+                &base,
+                vec![page.into()],
+                Some(content.clone()),
+                Some(content.clone())
+            ),
+            Err("Page background changed")
+        );
+        assert_ne!(
+            log.history().epub_id(&base),
+            log.history().epub_id(&current)
+        );
+        assert_eq!(log.history().pdf_id(&current).is_some(), size > CHUNK);
+        assert_eq!(log.history().pdf_id(&base), log.history().pdf_id(&current));
+        assert_eq!(log.read(&base, "epub")?.unwrap()[size - 1], 1);
+    }
+    Ok(())
 }

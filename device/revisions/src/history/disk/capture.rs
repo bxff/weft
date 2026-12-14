@@ -192,7 +192,7 @@ impl Journal {
         let content = |id| self.read(id, "content")?.ok_or_else(stale);
         let current = content(&primary)?;
         let pages = crate::catalogue::document_pages(&current).map_err(io::Error::other)?;
-        if h.background(&primary) != h.background(&live)
+        if !h.same_sources(&primary, &live)
             || keys.clone().any(|key| {
                 !matches!(key, "metadata" | "content")
                     && (!native_ink(key) || !pages.iter().any(|p| p == page(key)))

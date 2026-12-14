@@ -23,6 +23,9 @@ async function convert(relay: string, cache: string, { book, ...entry }: Item) {
     let kind: string
     try { kind = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(book.content)).fileType }
     catch { throw Error('Invalid notebook catalogue') }
+    // The bridge checks every ink file and rejects a missing source.
+    // Keep the original catalogue bytes for the tablet's enrollment.
+    if (kind === undefined || kind === '') kind = 'notebook'
     const proc = Bun.spawn([bridge, '--prepare-initial'], {
         env: { WEFT_RELAY: relay, WEFT_CACHE: join(cache, key.library), WEFT_KEY_FILE: '-',
             ...(book.source ? { WEFT_SOURCE: book.source } : {}),

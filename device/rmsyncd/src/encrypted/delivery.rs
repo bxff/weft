@@ -620,7 +620,7 @@ impl Notebook {
         let bytes = read_stamped(path, stamp)?;
         let content: serde_json::Value = serde_json::from_slice(&bytes)?;
         let order = document_order(&content).ok_or_else(invalid)?;
-        let source = content["fileType"].as_str().ok_or_else(invalid)?;
+        let source = weft_revisions::catalogue::document_kind(&content).ok_or_else(invalid)?;
         // A pending receipt can outlive the process. A matching page ID
         // alone doesn't prove the annotation belongs on this background.
         if !delivery.keys.iter().any(|k| k == "content")

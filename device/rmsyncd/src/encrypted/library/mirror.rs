@@ -1386,3 +1386,40 @@ async fn private_downloads_can_fetch_missing_files() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn missing_editor_ancestry_keeps_local_bytes_pending() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let (mut dir, sync, mut editor) = test_stock(tmp.path(), live.path())?;
+    editor.store.stock_owns_index = false;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let folder = "00000000-1111-2222-3333-444444444445";
+    let metadata =
+        serde_json::json!({"type":"DocumentType","parent":folder,"visibleName":"Book"}).to_string();
+    fs::write(live.path().join(format!("{doc}.metadata")), &metadata)?;
+    let registry = Registry::default();
+    let scan = |dir: &mut Directory| -> io::Result<_> {
+        let mut added = vec![];
+        dir.scan(&[], &sync, &editor, &registry, None, &mut added)?;
+        assert!(!added.iter().any(|e| e.document == doc));
+        assert!(!dir.local.books.contains_key(doc));
+        assert!(registry.lock().unwrap().is_empty());
+        let mut health = serde_json::json!({});
+        dir.offline.report(&mut health);
+        Ok(health["historyPending"].clone())
+    };
+    assert_eq!(scan(&mut dir)?, 1);
+    let (path, stamp) = &dir.incomplete[0][doc]["metadata"];
+    assert_eq!(read_stamped(path, stamp)?, metadata.as_bytes());
+    // The catalogue is still missing after the parent appears.
+    for (parent, pending) in [("", 1), ("trash", 0)] {
+        fs::write(
+            live.path().join(format!("{folder}.metadata")),
+            serde_json::json!({"type":"CollectionType","parent":parent,"visibleName":"Work"})
+                .to_string(),
+        )?;
+        assert_eq!(scan(&mut dir)?, pending);
+    }
+    Ok(())
+}

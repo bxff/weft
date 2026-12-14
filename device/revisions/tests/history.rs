@@ -13,6 +13,56 @@ fn page(from: Option<&[u8]>, to: Option<&[u8]>) -> Changes {
 }
 
 #[test]
+fn sparse_sheet_history_compares_the_original_in_both_directions() {
+    let live = "01".repeat(16);
+    let sheet = "11111111-2222-4333-8444-555555555555";
+    let ink = format!("{sheet}/ink");
+    let save = |log: &mut History, parent: &str, changes| {
+        let sealed = log
+            .prepare(live.clone(), parent.into(), Edit, String::new(), changes)
+            .unwrap();
+        let id = Vault::id(&sealed);
+        log.receive(&live, parent, &id, &sealed).unwrap();
+        id
+    };
+    for kind in ["blank", "turn", "replacement"] {
+        let mut log = history();
+        let mut initial = Changes::new();
+        let content = format!(r#"{{"fileType":"pdf","pages":["{sheet}"]}}"#).into_bytes();
+        initial
+            .put("content".into(), None, Some(content.clone()))
+            .unwrap();
+        initial.put("pdf".into(), None, Some(vec![1])).unwrap();
+        let root = save(&mut log, "new", initial);
+        let mut change = Changes::new();
+        let mut data = log.blank_annotation(&root, &ink).unwrap();
+        if kind != "blank" {
+            data.push(1);
+        }
+        change.put(ink.clone(), None, Some(data)).unwrap();
+        if kind == "replacement" {
+            change
+                .put("pdf".into(), Some(vec![1]), Some(vec![2]))
+                .unwrap();
+        } else if kind == "turn" {
+            let next = format!(r#"{{"fileType":"pdf","pages":["{sheet}"],"lastOpenedPage":0}}"#);
+            change
+                .put("content".into(), Some(content), Some(next.into_bytes()))
+                .unwrap();
+        }
+        let first = save(&mut log, &root, change);
+        assert_eq!(log.same_page(&first, &root, sheet), kind == "blank");
+        assert_eq!(log.same_page(&root, &first, sheet), kind == "blank");
+        let saves = log.page_saves(&first, sheet).unwrap();
+        if kind == "turn" {
+            assert_eq!(saves, [first, root]);
+        } else {
+            assert_eq!(saves, [first]);
+        }
+    }
+}
+
+#[test]
 fn a_restore_keeps_the_merge_and_the_exact_old_photo() {
     let mut log = history();
     let live = "01".repeat(16);

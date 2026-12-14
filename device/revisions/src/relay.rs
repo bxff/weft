@@ -1227,8 +1227,9 @@ impl Notebook {
         if let Some(entry) = listing {
             let content: serde_json::Value =
                 serde_json::from_slice(&log.read(&pin, "content")?.ok_or_else(invalid)?)?;
+            let kind = &entry.book.as_ref().ok_or_else(invalid)?.kind;
             if log.read(&pin, "metadata")?.as_deref() != Some(entry.metadata.as_bytes())
-                || content["fileType"] != entry.book.as_ref().ok_or_else(invalid)?.kind
+                || crate::catalogue::document_kind(&content) != Some(kind.as_str())
             {
                 return Err(invalid());
             }

@@ -293,7 +293,8 @@ test('the same prepared library resumes with a replacement Settings key', async 
         const original = { metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }
         const revision = await prepare(relay, cache, key, [
             { ...original, document: crypto.randomUUID(), excluded: true },
-            { ...original, document, trashed_by: ['legacy'] },
+            { ...original, document, trashed_by: ['legacy'],
+                book: { ...original.book, content: json({ ...content, fileType: '' }) } },
         ])
         const pack = await importApiKey(Bun.file(key), relay)
         const issue = () => cloud.store.mintApiKey('owner', 'migration')
@@ -331,6 +332,8 @@ test('the same prepared library resumes with a replacement Settings key', async 
             await expect(view.restoreItem(document, item.restoreRevision!)).rejects.toMatchObject({ status: 409 })
             const restored = await view.open(document)
             expect(restored.tip).toBe(saved.tip)
+            expect(Buffer.from((await restored.book.read(restored.tip, 'content'))!).toString())
+                .toBe(JSON.stringify({ ...content, fileType: '' }))
             // An old preview cannot modify the restored notebook or deliver another tab's draft.
             await expect(saved.book.updateText(saved.tip, page, 'private')).rejects.toThrow('Read-only')
             await expect(saved.book.publish(saved.tip)).rejects.toThrow('Read-only')
@@ -345,4 +348,35 @@ test('the same prepared library resumes with a replacement Settings key', async 
             restored.book.close()
         } finally { view.close() }
     } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('legacy notebooks with implicit type keep their original catalogue and reject ambiguous sources', async () => {
+    const { CloudStore } = await reader()
+    await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+    const dir = mkdtempSync(join(tmpdir(), 'weft-legacy-notebook-'))
+    const snapshot = join(dir, 'source')
+    const db = new CloudStore(snapshot)
+    const id = crypto.randomUUID(), page = crypto.randomUUID()
+    const content = join(dir, id + '.content')
+    const read = () => Array.fromAsync(catalogue(db, 'owner', snapshot, dir))
+    try {
+        db.putDocuments('owner', JSON.stringify({ documents: [{ id, type: 'notebook', name: 'Notes', pages: [{ id: page }] }] }))
+        db.putPage('owner', id, page, '', RmDocument.empty(page).serialize(), 'tablet')
+        for (const fileType of [undefined, '']) {
+            const bytes = JSON.stringify({ fileType, pages: [page] }, null, 2)
+            writeFileSync(content, bytes)
+            const [item] = await read()
+            expect(Buffer.from(item!.book!.content).toString()).toBe(bytes)
+            expect(readFileSync(content, 'utf8')).toBe(bytes)
+        }
+        await prepare('https://relay.invalid', join(dir, 'cache'), join(dir, 'key'), await read())
+        writeFileSync(content, json({ pages: [page], redirectionPageMap: [0] }))
+        await expect(read()).rejects.toThrow('original document type')
+        writeFileSync(content, json({ pages: [page] }))
+        writeFileSync(join(dir, id + '.pdf'), 'original')
+        await expect(read()).rejects.toThrow('original document type')
+    } finally {
+        db.close()
+        rmSync(dir, { recursive: true, force: true })
+    }
 })

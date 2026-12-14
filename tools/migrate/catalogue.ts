@@ -53,10 +53,18 @@ async function pageCount(source: string) {
     finally { await task.destroy() }
 }
 
-function check(doc: Entry, content: Uint8Array, count?: number) {
-    const ids = document_pages(content)
+function check(doc: Entry, content: Uint8Array, count: number | undefined, hasSource: () => boolean) {
     const data = JSON.parse(text.decode(content))
-    if (data.fileType !== doc.type || ids.length !== doc.pages.length ||
+    const implicit = data.fileType === undefined || data.fileType === ''
+    const unclear = 'Cannot verify the original document type. Restore the matching catalogue and source files on the old tablet, sync and make a new backup.'
+    if (implicit && (doc.type !== 'notebook' || hasSource())) throw new Invalid(unclear)
+    let ids: string[]
+    try { ids = document_pages(content) }
+    catch (error) {
+        if (implicit) throw new Invalid(unclear)
+        throw error
+    }
+    if (!implicit && data.fileType !== doc.type || ids.length !== doc.pages.length ||
         doc.pages.some((page, i) => ids[i] !== page.id)) throw new Invalid('Page order differs from the snapshot')
     if (doc.type === 'notebook') return data
     if (count !== undefined && (!Number.isSafeInteger(count) || count < 1)) throw new Invalid('Invalid page count')
@@ -224,7 +232,8 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             metadata ??= JSON.stringify({ ...base, ...fields })
             content = json(body)
         }
-        const catalogue = check(doc, content, pdfPages)
+        const catalogue = check(doc, content, pdfPages, () => !!(src || doc.importedPdfSha256 ||
+            doc.importedPdfPageCount || doc.pdfPageMapVerified || file(root, id + '.pdf') || file(root, id + '.epub')))
         if (native && webPage >= 0 && catalogue.cPages) {
             catalogue.cPages.lastOpened = { ...catalogue.cPages.lastOpened, value: pages[webPage]!.id }
             content = json(catalogue)
