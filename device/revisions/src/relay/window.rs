@@ -67,12 +67,22 @@ impl Check {
     /// journal lock before submitting the proof. A stale proof requires a new survey.
     pub fn prove(self, log: &Journal) -> io::Result<Proof> {
         log.check_pending(&self.0, &[])?;
-        if !log.history().can_rotate() || log.history().live_head(&self.0).is_none() {
+        if !log.history().can_rotate() {
+            return Err(invalid());
+        }
+        self.prove_return(log)
+    }
+
+    /// Returning an archive attests only to bytes the relay already has.
+    /// Local edits made before Trash stay private and keep their own writer.
+    pub fn prove_return(self, log: &Journal) -> io::Result<Proof> {
+        let h = log.history();
+        if !h.live_head(&self.0).is_some_and(|id| h.is_confirmed(&id)) {
             return Err(invalid());
         }
         let mut hash = Sha256::new();
         hash.update(self.1.as_bytes());
-        let mut ids: Vec<_> = log.ids().collect();
+        let mut ids: Vec<_> = log.ids().filter(|id| h.is_confirmed(id)).collect();
         ids.sort_unstable();
         for id in ids {
             hash.update(hex::decode(id).map_err(|_| invalid())?);
@@ -214,6 +224,15 @@ fn proof_requires_each_complete_edit_and_hashes_raw_ids_in_order() {
         expected.extend(packet);
     }
     assert_eq!(check().prove(&b).unwrap().1, crate::Vault::id(&expected));
-    std::fs::write(peer.path().join(format!(".pending-delivery-{writer}")), []).unwrap();
+    let pending = peer.path().join(format!(".pending-delivery-{writer}"));
+    std::fs::write(&pending, []).unwrap();
     assert!(check().prove(&b).is_err());
+    std::fs::remove_file(pending).unwrap();
+    b.capture(&writer, [Ok(("q/ink".into(), vec![4]))], || Ok(()))
+        .unwrap();
+    assert!(check().prove(&b).is_err());
+    assert_eq!(
+        check().prove_return(&b).unwrap().1,
+        crate::Vault::id(&expected)
+    );
 }

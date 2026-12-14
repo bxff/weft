@@ -336,8 +336,8 @@ impl Directory {
                 .is_some_and(|b| self.window.status.get(&b.library) == Some(&Some(State::Upload)))
     }
 
-    // A replacement tablet can verify a previously uploaded book without
-    // installing it, reading private native edits or starting a writer.
+    // Verify a previously uploaded book without installing it, reading
+    // private native edits or starting a writer.
     async fn recall(
         &mut self,
         entry: &Entry,
@@ -346,15 +346,18 @@ impl Directory {
     ) -> io::Result<Proof> {
         let key = entry.book.as_ref().ok_or_else(invalid)?;
         let doc = &entry.document;
+        let verify = |dir: &Self, log: &mut Journal| {
+            tokio::task::block_in_place(|| {
+                dir.verified_tip(entry, log)?;
+                check.prove_return(log)
+            })
+        };
         if let Some(Some(book)) = self.opened.get(doc) {
             let mut log = book
                 .journal
                 .try_lock()
                 .map_err(|_| io::ErrorKind::WouldBlock)?;
-            return tokio::task::block_in_place(|| {
-                self.check_history(entry, &mut log, check)
-                    .map(|(_, proof)| proof)
-            });
+            return verify(self, &mut log);
         }
         let ready = self.renewed(entry).await?;
         let enrollment = Enrollment {
@@ -369,18 +372,10 @@ impl Directory {
         if !ready {
             return Err(self.bootstrap_book(doc, log, remote.ok_or_else(invalid)?, &key.revision));
         }
-        tokio::task::block_in_place(|| {
-            self.check_history(entry, &mut log, check)
-                .map(|(_, proof)| proof)
-        })
+        verify(self, &mut log)
     }
 
-    fn check_history(
-        &self,
-        entry: &Entry,
-        log: &mut Journal,
-        check: Check,
-    ) -> io::Result<(String, Proof)> {
+    fn verified_tip(&self, entry: &Entry, log: &mut Journal) -> io::Result<String> {
         let key = entry.book.as_ref().ok_or_else(invalid)?;
         let h = log.history();
         let tip = h.live_head(&key.library).ok_or_else(invalid)?;
@@ -388,17 +383,16 @@ impl Directory {
             &key.library,
             &key.revision,
             entry.indexed.as_ref().unwrap_or(&key.revision),
-        ) || !h.replica_tips().map_err(io::Error::other)?.is_empty()
-            || self
-                .pins
-                .as_ref()
-                .is_some_and(|pins| !h.has_pin_packets(pins))
+        ) || self
+            .pins
+            .as_ref()
+            .is_some_and(|pins| !h.has_pin_packets(pins))
         {
             return Err(invalid());
         }
         verify_member(log, &tip, &entry.document, Some(&key.kind))?;
         discover::check_pages(log, &tip)?;
-        Ok((tip, check.prove(log)?))
+        Ok(tip)
     }
 
     fn prove(
@@ -431,7 +425,16 @@ impl Directory {
             .journal
             .try_lock()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let (tip, proof) = self.check_history(entry, &mut log, check)?;
+        if !log
+            .history()
+            .replica_tips()
+            .map_err(io::Error::other)?
+            .is_empty()
+        {
+            return Err(invalid());
+        }
+        let tip = self.verified_tip(entry, &mut log)?;
+        let proof = check.prove(&log)?;
         let meta: serde_json::Value =
             serde_json::from_slice(&log.read(&tip, "metadata")?.ok_or_else(invalid)?)?;
         let parent = weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;

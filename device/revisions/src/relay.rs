@@ -747,9 +747,17 @@ impl Relay {
     }
 
     pub async fn bootstrap(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
+        self.pull_pinned(disk, pin).await?;
+        if !disk.lock().unwrap().history().fully_confirmed() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    /// Fetch an existing archive without publishing or adopting pending local edits.
+    pub async fn pull_pinned(&mut self, disk: &Mutex<Journal>, pin: &str) -> io::Result<()> {
         let window = self.pull(disk).await?;
-        let log = disk.lock().unwrap();
-        if !log.history().is_confirmed(pin) || !log.history().fully_confirmed() {
+        if !disk.lock().unwrap().history().is_confirmed(pin) {
             return Err(invalid());
         }
         self.window_enabled = window;

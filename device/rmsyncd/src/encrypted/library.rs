@@ -773,11 +773,17 @@ impl Directory {
         pin: &str,
     ) -> io::Error {
         let pin = pin.to_owned();
+        let archived = self.no_install.contains(doc);
         self.renewing.insert(
             doc.to_owned(),
             tokio::spawn(async move {
                 let _slot = relay::TRANSFERS.acquire().await.unwrap();
-                remote.bootstrap(&Mutex::new(journal), &pin).await?;
+                let disk = Mutex::new(journal);
+                if archived {
+                    remote.pull_pinned(&disk, &pin).await?;
+                } else {
+                    remote.bootstrap(&disk, &pin).await?;
+                }
                 Ok(None)
             }),
         );
