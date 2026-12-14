@@ -133,7 +133,8 @@ type OverlayEdit = {
     opacity?: { opacity: number; opacityVersion: OpVersion }
     repaint?: boolean
 }
-type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | { kind: 'ink'; before: TLDrawShape | null }
+type InkGesture = { kind: 'ink'; before: TLDrawShape | null; layer: LayerRef | null }
+type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | InkGesture
 type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Gesture | undefined }
 
 const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
@@ -287,7 +288,7 @@ export class StudioController {
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
     private releaseHistory?: () => void
-    private layerGuardUnsub?: () => void
+    private canvasGuardUnsub?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
@@ -314,14 +315,14 @@ export class StudioController {
         })
         const drawFont = this.ensureFont()
         this.registerImageDrop()
-        // Select All bypasses the SDK visibility callback. Also guard group
-        // operations, which would otherwise include invisible descendants.
-        this.layerGuardUnsub = editor.sideEffects.registerBeforeChangeHandler('instance_page_state', (prev, next) => {
-            if (!this.hiddenShapes.get().size) return next
+        // Select All bypasses the SDK visibility callback. Keep canvas
+        // operations off hidden layers and the page's single text column.
+        // The text tool and double-click edit it through editingShapeId.
+        this.canvasGuardUnsub = editor.sideEffects.registerBeforeChangeHandler('instance_page_state', (prev, next) => {
             const selectedShapeIds = prev.selectedShapeIds === next.selectedShapeIds
-                ? next.selectedShapeIds : this.layerTargets(next.selectedShapeIds)
+                ? next.selectedShapeIds : this.canvasTargets(next.selectedShapeIds)
             const erasingShapeIds = prev.erasingShapeIds === next.erasingShapeIds
-                ? next.erasingShapeIds : this.layerTargets(next.erasingShapeIds)
+                ? next.erasingShapeIds : this.canvasTargets(next.erasingShapeIds)
             return selectedShapeIds === next.selectedShapeIds && erasingShapeIds === next.erasingShapeIds
                 ? next : { ...next, selectedShapeIds, erasingShapeIds }
         })
@@ -543,7 +544,7 @@ export class StudioController {
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
         this.releaseHistory?.()
-        this.layerGuardUnsub?.()
+        this.canvasGuardUnsub?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
@@ -1572,6 +1573,14 @@ export class StudioController {
         if (arrow?.type === 'arrow' && !arrow.meta.detached) this.editOverlay(id).projection = 'content'
     }
 
+    private queueInk(id: TLShapeId, before: TLDrawShape | null): void {
+        const edit = this.pending.get(id)
+        // A pasted stroke belongs to the layer selected at the gesture.
+        // A later group transform needs the full pose but keeps that layer.
+        if (edit?.kind !== 'ink') this.pending.set(id, { kind: 'ink', before, layer: this.activeLayer })
+        else if (!before) edit.before = null
+    }
+
     private noteChange(record: TLShape, before?: TLShape): void {
         if (record.typeName !== 'shape') return
         const prior = this.pending.get(record.id)
@@ -1584,7 +1593,10 @@ export class StudioController {
             if (prior?.kind === 'delete') return
             const erased = this.erased.get(record.id)
             if (erased) this.pending.set(record.id, erased.interrupted ?? { kind: 'restore' })
-            else if (record.meta.weftCopyOf) this.pending.set(record.id, record.type === 'image' ? { kind: 'image' } : { kind: 'ink', before: null })
+            else if (record.meta.weftCopyOf) {
+                if (record.type === 'image') this.pending.set(record.id, { kind: 'image' })
+                else this.queueInk(record.id, null)
+            }
             return
         }
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
@@ -1594,8 +1606,8 @@ export class StudioController {
         if (record.meta.rmBrush) {
             if (record.type === 'image' && record.meta.rmBrush === 'rm-image') {
                 this.pending.set(record.id, { kind: 'image' })
-            } else if (record.type === 'draw' && this.pending.get(record.id)?.kind !== 'ink') {
-                this.pending.set(record.id, { kind: 'ink', before: before?.type === 'draw' ? before : null })
+            } else if (record.type === 'draw') {
+                this.queueInk(record.id, before?.type === 'draw' ? before : null)
             }
             return
         }
@@ -1608,7 +1620,8 @@ export class StudioController {
                 const child = this.editor.getShape(id)
                 if (!child || child.meta.detached) continue
                 if (child.meta.rmBrush) {
-                    this.pending.set(id, child.type === 'image' ? { kind: 'image' } : { kind: 'ink', before: null })
+                    if (child.type === 'image') this.pending.set(id, { kind: 'image' })
+                    else this.queueInk(id, null)
                 } else if (SYNCABLE.has(child.type)) this.editOverlay(id).projection = 'content'
             }
             return
@@ -1821,7 +1834,7 @@ export class StudioController {
         this.pending = new Map()
         const overlay = new Map<TLShapeId, OverlayEdit>()
         const replacements = new Map<TLShapeId, NativeReplacement>()
-        const inkMoves = new Map<TLShapeId, TLDrawShape | null>()
+        const inkMoves = new Map<TLShapeId, InkGesture>()
         let deleting = false
         let moving = false
         for (const [id, edit] of batch) {
@@ -1842,7 +1855,7 @@ export class StudioController {
                 } else if (edit.kind === 'restore') {
                     const erased = this.erased.get(id)
                     if (erased) replacements.set(id, erased.placement)
-                } else if (edit.kind === 'ink') inkMoves.set(id, edit.before)
+                } else if (edit.kind === 'ink') inkMoves.set(id, edit)
                 else {
                     const op = this.projectImageMove(id)
                     if (op) replacements.set(id, op)
@@ -2379,6 +2392,7 @@ export class StudioController {
     }
 
     setActiveLayer(ref: LayerRef): void {
+        this.editor.store._flushHistory()
         this.activeLayer = ref
         this.onLayersChanged?.()
     }
@@ -2405,9 +2419,12 @@ export class StudioController {
         return this.hiddenShapes.get().has(id)
     }
 
-    private layerTargets(ids: TLShapeId[]): TLShapeId[] {
+    private canvasTargets(ids: TLShapeId[]): TLShapeId[] {
+        const hidden = this.hiddenShapes.get()
+        if (!hidden.size && !ids.includes('shape:device-text' as TLShapeId)) return ids
         const allowed = ids.filter(id => {
-            if (this.isLayerHidden(id)) return false
+            if (id === 'shape:device-text' || hidden.has(id)) return false
+            if (!hidden.size) return true
             if (this.editor.getShape(id)?.type !== 'group') return true
             for (const child of this.editor.getShapeAndDescendantIds([id])) {
                 if (this.isLayerHidden(child)) return false
@@ -2424,8 +2441,8 @@ export class StudioController {
         // Visibility is display state. Leave the stored opacity, bindings and
         // Undo history untouched, including for an edit waiting to be saved.
         if (ids.size) this.editor.run(() => {
-            this.editor.setSelectedShapes(this.layerTargets(this.editor.getSelectedShapeIds()))
-            this.editor.setErasingShapes(this.layerTargets(this.editor.getErasingShapeIds()))
+            this.editor.setSelectedShapes(this.canvasTargets(this.editor.getSelectedShapeIds()))
+            this.editor.setErasingShapes(this.canvasTargets(this.editor.getErasingShapeIds()))
         }, { history: 'ignore' })
         this.onPaperProInkImported?.()
     }
@@ -2577,17 +2594,21 @@ export class StudioController {
     private projectImageMove(shapeId: TLShapeId): NativeReplacement | null {
         const shape = this.editor.getShape(shapeId)
         if (!shape || shape.type !== 'image') return null
-        const entries = [...this.inkShapes.entries()]
-        const entry = entries.find(([, id]) => id === shape.id) ?? entries.find(([, id]) => id === shape.meta.weftCopyOf)
-        const restore = this.erased.get(shape.id)?.placement
-        const item = restore?.item ?? (entry && itemFromKey(entry[0]))
-        if (!item) return null
-        const key = itemRefKey(item)
-        const source = restore?.source ?? this.inkImageSources.get(key)
-        if (source?.kind !== 'image') return null
+        // Undo and Duplicate can share one flush. The source may still
+        // be a tombstone, but only the original gets its old paint slot.
+        const entries = [...this.inkShapes]
+        const live = entries.find(([, id]) => id === shapeId)
+        const restore = this.erased.get(shapeId)?.placement
+        const copy = shape.meta.weftCopyOf
+        const origin = !live && !restore && typeof copy === 'string' && isShapeId(copy) ? copy : undefined
+        const erased = restore ?? (origin && this.erased.get(origin)?.placement)
+        const entry = live ?? (origin && entries.find(([, id]) => id === origin))
+        const item = erased?.item ?? (entry && itemFromKey(entry[0]))
+        const source = erased?.source ?? (entry && this.inkImageSources.get(entry[0]))
+        if (!item || source?.kind !== 'image') return null
         const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
-        const off = this.inkShapeOff.get(key) ?? shapeAnchor(shape)
+        const off = (live && this.inkShapeOff.get(live[0])) ?? shapeAnchor(shape)
         const corners = mapToRmSpace(
             [
                 { x: 0, y: 0 },
@@ -2599,7 +2620,7 @@ export class StudioController {
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
         const vertices = imageVertices(source.vertices, corners, props)
-        if (entry?.[1] === shape.id) return { type: 'move-image', item, vertices }
+        if (live) return { type: 'move-image', item, vertices }
         return { type: restore ? 'restore-ink' : 'copy-ink', item, source: { ...source, vertices } }
     }
 
@@ -2651,7 +2672,7 @@ export class StudioController {
      *  ORIGINAL per-point meta so repeated bakes never compound). Returns the
      *  operations for post-apply rebinding. */
     private projectInkTransforms(
-        ops: LocalOp[], moves: ReadonlyMap<TLShapeId, TLDrawShape | null>, placements: Map<TLShapeId, NativeReplacement>,
+        ops: LocalOp[], moves: ReadonlyMap<TLShapeId, InkGesture>, placements: Map<TLShapeId, NativeReplacement>,
     ): InkTransform[] {
         if (!moves.size) return []
         const doc = this.session.document
@@ -2667,7 +2688,7 @@ export class StudioController {
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: InkTransform[] = []
         for (const shapeId of this.projectionOrder(moves)) {
-            const before = moves.get(shapeId)
+            const { before, layer } = moves.get(shapeId)!
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
@@ -2749,7 +2770,7 @@ export class StudioController {
                 const argb = shape.meta.rmArgb
                 if (pen) placements.set(shapeId, {
                     type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
-                    ...(this.activeLayer && { layer: this.activeLayer }),
+                    ...(layer && { layer }),
                     source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
                 })
             }

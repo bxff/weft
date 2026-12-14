@@ -383,9 +383,15 @@ test('hidden layer survives erasing, Select All and Delete across reopen', async
     const saved = RmDocument.parse(await downloadPage(page))
     expect([...saved.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.color] : [])).toEqual([PenColor.RED])
 
-    // Reopening selects the first layer. Moving a label must not move it there.
-    await page.getByTestId('layers-toggle').click()
-    await page.getByTestId('layer-row-Bottom').click()
+    // Duplicate into the active first layer, then switch layers before
+    // the journal flushes. Later edits should retain their own layers too.
+    await page.keyboard.press('ControlOrMeta+a')
+    await publish(page, async () => {
+        await page.keyboard.press('ControlOrMeta+d')
+        await page.getByTestId('layers-toggle').click()
+        await page.getByTestId('layer-row-Bottom').click()
+    })
+    await expect(strokes).toHaveCount(2)
     await addText(page, 'Bottom label')
     await button(page, 'Close').click()
     await openNotebook(page, 'Layers')
@@ -400,6 +406,7 @@ test('hidden layer survives erasing, Select All and Delete across reopen', async
     expect((await label.boundingBox())!.x).toBeGreaterThan(box.x + 50)
     await toggle()
     await expect(label).toHaveCount(0)
+    await expect(strokes).toHaveCount(1)
 })
 
 test('cut a native pen dot and paste it into another notebook', async ({ page }) => {
@@ -674,12 +681,13 @@ async function eraseAndRestore(page: Page, kind: 'draw' | 'image') {
     await page.keyboard.press('ControlOrMeta+a')
     await publish(page, () => page.keyboard.press('Delete'))
     await expect(shape).toHaveCount(0)
-    for (const action of ['Undo', 'Redo', 'Undo'] as const) {
+    for (const action of ['Undo', 'Redo'] as const) {
         await publish(page, () => replay(page, action))
         await expect(shape).toHaveCount(action === 'Undo' ? 1 : 0)
     }
-    if (kind === 'draw') await page.keyboard.press('ControlOrMeta+a')
-    else await shape.click()
+    // Duplicate twice while Undo still has only the deleted placement.
+    await page.keyboard.press('ControlOrMeta+z')
+    await page.keyboard.press('ControlOrMeta+a')
     await page.keyboard.press('ControlOrMeta+d')
     await page.keyboard.press('ControlOrMeta+d')
     await expect(shape).toHaveCount(3)
@@ -724,6 +732,8 @@ test('a list and an image survive reopening on another device', async ({ page, b
     const photo = [...RmDocument.parse(await downloadPage(page)).tree().walk()].find(([, item]) => item.kind === 'image')?.[1]
     expect(photo?.kind === 'image' && photo.vertices.filter((_, i) => i % 4 === 2)).toEqual([1, 0, 0, 1])
     await eraseAndRestore(page, 'image')
+    // Select All, Delete and Duplicate should only affect the photo.
+    await expect(page.locator('[data-shape-type=device-text]')).toHaveCount(1)
     await button(page, 'Close').click()
     await expect(button(page, 'Field notes')).toBeVisible()
     const other = await browser.newPage()
@@ -731,6 +741,10 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await unlock(other, key)
     await openNotebook(other, 'Field notes')
     await expect(other.locator('[data-shape-type=image]')).toHaveCount(3)
+    const copies = [...RmDocument.parse(await downloadPage(other)).tree().walk()]
+        .flatMap(([, item]) => item.kind === 'image' ? [item.vertices] : [])
+    expect(copies.map(v => v.filter((_, i) => i % 4 === 2))).toEqual(Array(3).fill([1, 0, 0, 1]))
+    expect(new Set(copies.map(v => v[0])).size).toBe(3)
     await other.getByTestId('tools.device-text').click()
     await expect(other.locator('[data-shape-type="device-text"] .ProseMirror ul ul p')).toHaveText('Child')
     await other.close()
