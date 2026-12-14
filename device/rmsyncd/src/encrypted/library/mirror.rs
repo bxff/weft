@@ -72,18 +72,6 @@ impl Directory {
                         return Ok(false);
                     }
                 }
-                if !available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?.is_empty()
-                {
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
-                if restore::absent(&folder)? {
-                    if native.unknown {
-                        return Err(invalid());
-                    }
-                    // A late sidecar is a new partial download, even when
-                    // an earlier generation has already been archived.
-                    return Err(io::ErrorKind::WouldBlock.into());
-                }
             }
             let hidden = self.hidden.contains(doc);
             let Some((files, trash)) = trash_files(store, doc, native, hidden)? else {
@@ -96,6 +84,12 @@ impl Directory {
             // outlive its last file. Neither establishes a trash record.
             if files.is_empty() {
                 return Ok(true);
+            }
+            // Keep loose pages and sidecars in the partial journal. Only
+            // a deletion marker can justify suppressing a future install
+            // when there is no metadata.
+            if !native.metadata && !trash {
+                return Err(io::ErrorKind::WouldBlock.into());
             }
             captured |= self.archive(doc, store, false, files, |files| {
                 if !current()
@@ -841,7 +835,8 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
             .any(|id| log.matches_entry(id, &format!("{page}/ink"), bytes)));
     }
     assert!(!live.path().join(doc).join(format!("{doc}.rm")).exists());
-    // After a move to Trash, stock can leave only the page directory.
+    drop(log);
+    // A page directory without metadata or a deletion marker stays partial.
     for ext in ["metadata", "content"] {
         fs::remove_file(live.path().join(format!("{doc}.{ext}")))?;
     }
@@ -852,7 +847,7 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
     );
     assert!(added.is_empty() && reg.lock().unwrap().is_empty());
     let (_, saved) = dir
-        .local_history("trash", &dir.relay.writer, doc, true)?
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
         .unwrap();
     assert!(saved
         .ids()
@@ -864,7 +859,7 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
             .await?
     );
     let (_, saved) = dir
-        .local_history("trash", &dir.relay.writer, doc, true)?
+        .local_history("stock-partial", &dir.relay.writer, doc, true)?
         .unwrap();
     assert!(saved.ids().any(|id| saved.matches_entry(
         id,
@@ -1215,13 +1210,35 @@ async fn retained_private_stock_rename() -> io::Result<()> {
 async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Result<()> {
     let doc = "00000000-1111-2222-3333-444444444444";
     let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"12","version":1,"lastModified":"10"}"#;
-    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
+    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444","20000000-1111-2222-3333-444444444444"]}"#;
+    let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..6 {
+    for stage in 0..7 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
+        if stage == 6 {
+            // Stock removes a partial download before the first confirmed
+            // install. Reopen the same private journals on the next scan.
+            let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+            fs::create_dir(root.join(doc))?;
+            let remote = root.join(format!("{doc}.metadata.remote"));
+            fs::write(&remote, metadata)?;
+            assert!(
+                !dir.mirror(
+                    &[],
+                    &Registry::default(),
+                    &stock,
+                    &|| true,
+                    false,
+                    (&sync, &mut vec![])
+                )
+                .await?
+            );
+            fs::remove_file(remote)?;
+            fs::remove_dir(root.join(doc))?;
+        }
         let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
         let scope = "01".repeat(16);
         let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, true);
@@ -1262,7 +1279,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(!log.history().replica_tips().unwrap().is_empty());
-        } else {
+        } else if stage != 6 {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -1303,6 +1320,25 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
+        if stage == 6 {
+            assert!(
+                dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await?
+            );
+            assert_eq!(
+                fs::read(root.join(format!("{doc}.metadata")))?,
+                metadata.as_bytes()
+            );
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                "remote/metadata",
+                metadata.as_bytes()
+            )));
+            continue;
+        }
         if stage == 5 {
             fs::write(root.join(format!("{doc}.metadata")), metadata)?;
             fs::write(root.join(format!("{doc}.content")), content)?;
@@ -1317,10 +1353,38 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", pdf)));
             drop(saved);
             fs::create_dir_all(&folder)?;
+            // An annotation on another sheet is safe to preserve while
+            // waiting, but one outside the pinned catalogue must still fail.
+            let unknown = folder.join(format!("{doc}.rm"));
+            fs::write(&unknown, ink)?;
+            assert!(dir
+                .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                .await
+                .is_err());
+            assert_eq!(fs::read(&unknown)?, ink);
+            fs::rename(unknown, folder.join(format!("{second}.rm")))?;
+            assert!(
+                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await?
+            );
+            assert!(log.lock().unwrap().history().head(&writer).is_none());
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved
+                .ids()
+                .any(|id| saved.matches_entry(id, &format!("{second}/ink"), ink)));
+            drop(saved);
             fs::write(folder.join(format!("{page}.rm")), ink)?;
             dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
                 .await?;
             let tip = log.lock().unwrap().history().head(&writer).unwrap();
+            for id in [page, second] {
+                assert!(log
+                    .lock()
+                    .unwrap()
+                    .matches_entry(&tip, &format!("{id}/ink"), ink));
+            }
             // Cloud can return a stale PDF without rolling back its ink.
             let stale = b"%PDF-1.7 stale";
             fs::write(root.join(format!("{doc}.pdf")), stale)?;

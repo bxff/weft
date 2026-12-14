@@ -942,9 +942,11 @@ impl Notebook {
                 // copy can have an annotation still in transit. Check every
                 // present byte before allowing stock to fetch missing files.
                 let partial = !expected.is_subset(&keys);
-                if partial && (local.stock.is_none() || !keys.is_subset(&expected)) {
+                if partial && local.stock.is_none() {
                     continue;
                 }
+                // Stock may already have annotated a different sheet. Check
+                // additions even while the missing files prevent enrollment.
                 let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
                 if !added.is_empty() {
                     if self.kind.is_none()
