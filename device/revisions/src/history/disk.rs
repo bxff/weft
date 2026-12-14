@@ -2181,14 +2181,7 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
 fn concurrent_inserts_keep_both_pages_cover_and_reading_slot() -> io::Result<()> {
     use crate::catalogue::{document_pages, revise_pages};
     use serde_json::{json, Value};
-    let [a, b, c, d] = [1, 2, 3, 4].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
-    let base = serde_json::to_vec(&json!({
-        "fileType":"notebook", "formatVersion":2, "coverPageNumber":1, "pageCount":2,
-        "cPages":{"uuids":[], "pages":[
-            {"id":a,"idx":{"timestamp":"0:1","value":"aa"}},
-            {"id":d,"idx":{"timestamp":"0:2","value":"ab"}}
-        ]}
-    }))?;
+    let [a, b, c, d] = [6, 2, 3, 1].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
     let (live, first, second) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
     let ink = |id: &str| Ok((format!("{id}/ink"), crate::ink::empty_page(id).unwrap()));
     let metadata = |clock: &str, slot: usize| {
@@ -2199,7 +2192,16 @@ fn concurrent_inserts_keep_both_pages_cover_and_reading_slot() -> io::Result<()>
             }))?,
         ))
     };
-    for same_gap in [false, true] {
+    // Even if both adjacent pages tie, a later insertion must stay
+    // between them. The outer UUIDs deliberately sort in reverse.
+    for (right, at) in [("ab", 1), ("ab", 2), ("aa", 1), ("aaa", 2)] {
+        let base = serde_json::to_vec(&json!({
+            "fileType":"notebook", "formatVersion":2, "coverPageNumber":1, "pageCount":2,
+            "cPages":{"uuids":[], "pages":[
+                {"id":a,"idx":{"timestamp":"0:1","value":"aa"}},
+                {"id":d,"idx":{"timestamp":"0:2","value":right}}
+            ]}
+        }))?;
         for reverse in [false, true] {
             let dir = tempfile::tempdir()?;
             let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
@@ -2215,7 +2217,6 @@ fn concurrent_inserts_keep_both_pages_cover_and_reading_slot() -> io::Result<()>
                 ],
                 || Ok(()),
             )?;
-            let at = if same_gap { 1 } else { 2 };
             for (branch, id, slot, clock) in [(&first, &b, 1, "11"), (&second, &c, at, "12")] {
                 log.fork_writer(branch, None)?;
                 let mut pages = vec![a.clone(), d.clone()];
@@ -2266,6 +2267,55 @@ fn concurrent_inserts_keep_both_pages_cover_and_reading_slot() -> io::Result<()>
                     .is_some());
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_metadata_only_reading_position_follows_its_page() -> io::Result<()> {
+    use crate::catalogue::{metadata_parent, revise_pages};
+    use serde_json::{json, Value};
+    let [a, b, c] = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let base = serde_json::to_vec(&json!({
+        "fileType":"notebook", "formatVersion":2, "coverPageNumber":0, "pageCount":2,
+        "cPages":{"uuids":[], "pages":[
+            {"id":a,"idx":{"timestamp":"0:1","value":"aa"}},
+            {"id":b,"idx":{"timestamp":"0:2","value":"ab"}}
+        ]}
+    }))?;
+    let metadata = br#"{"type":"DocumentType","visibleName":"A","parent":"","lastOpened":"10","lastOpenedPage":1}"#;
+    for (pages, add, retire, slot) in [
+        (
+            vec![a.clone(), c.clone(), b.clone()],
+            Some(c.clone()),
+            None,
+            2,
+        ),
+        (vec![b.clone(), a.clone()], None, None, 0),
+        (vec![b.clone()], None, Some(a.clone()), 0),
+    ] {
+        let next = revise_pages(&base, pages, &c, add, retire).unwrap();
+        let mut changes = Changes::new();
+        changes
+            .resolve_metadata(metadata, metadata, metadata.to_vec(), 0)
+            .unwrap();
+        changes.resolve_catalogue(&base, &next, &base).unwrap();
+        let saved = changes
+            .apply("metadata", Some(metadata.to_vec()))
+            .unwrap()
+            .unwrap();
+        let meta: Value = serde_json::from_slice(&saved)?;
+        assert_eq!(meta["lastOpenedPage"], slot);
+        assert_eq!(meta["lastOpened"], "10");
+        assert_eq!(
+            changes
+                .apply("content", Some(base.clone()))
+                .unwrap()
+                .unwrap(),
+            next
+        );
+        assert!(metadata_parent(metadata, &saved).is_some());
     }
     Ok(())
 }

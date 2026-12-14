@@ -461,8 +461,8 @@ pub fn revise(
         }
     }
     keys.sort_unstable();
-    // Preserve existing positions on append or a single insertion. Keep the
-    // validated rewrite for a reorder, retirement or exhausted gap.
+    // An insertion keeps the old page clocks. If the neighbours are tied
+    // or no key fits, native array order breaks the tie as in positioned().
     let at = pages
         .iter()
         .zip(before)
@@ -474,12 +474,9 @@ pub fn revise(
                 .iter()
                 .map(|p| p.0)
                 .eq(before[at..].iter().map(String::as_str));
-        let gap = at
-            .checked_sub(1)
-            .filter(|_| inserted)
-            .and_then(|i| between(&keys[i], &keys[at]));
-        if let Some(key) = gap {
-            keys.insert(at, key);
+        if inserted {
+            let left = &keys[at.saturating_sub(1)];
+            keys.insert(at, between(left, &keys[at]).unwrap_or_else(|| left.clone()));
         } else {
             keys.dedup();
         }
@@ -1367,6 +1364,17 @@ impl Reading {
         }
         let mut source: Value = serde_json::from_slice(from).ok()?;
         let mut result: Value = serde_json::from_slice(chosen).ok()?;
+        // Older notebooks store only the numeric slot. Resolve it in the
+        // winning catalogue before indexing the new one. Never invent a
+        // reading register or infer a replacement for a retired page.
+        if source["cPages"].get("lastOpened").is_none()
+            && result["cPages"].get("lastOpened").is_none()
+        {
+            let old = usize::try_from(self.slot?).ok()?;
+            let id = ordered_pages(&source)?.nth(old)?.0;
+            let slot = ordered_pages(&result)?.position(|(page, _)| page == id)?;
+            return (slot != old).then(|| (chosen.to_vec(), Some(slot)));
+        }
         let id = source["cPages"]["lastOpened"]["value"].as_str()?;
         // Never reinstate a retired page, or transplant an unrelated register.
         let slot = positioned(&result)?.position(|(page, _)| page == id)?;
