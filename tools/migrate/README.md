@@ -56,7 +56,7 @@ Some older browser shapes refer to strokes that have since been erased on the ta
 
 Save the printed revision ID as `REVISION`. Back up the key file, its `.originals` companion and the cache. The key opens the new library. The second file unlocks a local archive of the original page records, edits, checkpoints and drafts, including retired pages.
 
-If a synced page or image differs on the tablet, the archive keeps the tablet copy in `tablet_files`. Compare it with the relay copy before switching. Keep the frozen folder for excluded notebooks, unlisted pages and other native files.
+If a synced page or image differs on the tablet, the archive keeps the tablet copy in `tablet_files`. Compare it with the relay copy before switching. Keep the frozen folder for excluded notebooks, items in Trash, unlisted pages and other native files.
 
 Deleted items appear in **Library → Trash**. The importer uses the saved Weft copy for these items, even if the tablet has newer files in Trash. Restore the original on the tablet first if you need those edits. For a notebook deleted only in the old library, choose **Restore** in Weft.
 

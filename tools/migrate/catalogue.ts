@@ -112,9 +112,10 @@ function selection(db: Reader, user: string, snapshot: string, docs: Entry[]) {
 export function* tabletOriginals(db: Reader, user: string, snapshot: string, tablet: string) {
     const root = directory(tablet)
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
-    const { held } = selection(db, user, snapshot, docs)
+    const { held, trashed } = selection(db, user, snapshot, docs)
+    if (trashed.size) console.error('Trash uses the saved relay copy. Keep the frozen tablet folder for any unsynced files in Trash.')
     for (const { id: doc, pages } of docs) {
-        if (held.has(doc) || !uuid.test(doc)) continue
+        if (held.has(doc) || trashed.has(doc) || !uuid.test(doc)) continue
         for (const { id: page } of pages ?? []) {
             if (!uuid.test(page)) throw new Invalid('Invalid page')
             const path = file(root, join(doc, page + '.rm'))

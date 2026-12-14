@@ -242,11 +242,14 @@ test('private tablet files never fill a gap in a direct or inherited exclusion',
         const first = Object.fromEntries(JSON.parse(Array.from(direct.book!.history)[0]!))
         expect(first[page + '/ink']).toBe(Buffer.from(saved).toString('base64'))
         db.setSyncExclusions('owner', [])
+        writeFileSync(join(dir, doc, page + '.rm'), 'unreadable tablet page')
+        expect(() => [...tabletOriginals(db, 'owner', snapshot, dir)]).toThrow()
         db.putDocuments('owner', JSON.stringify({ documents: [
             { id: doc, type: 'notebook', name: 'Saved', pages: [{ id: page }], parent: folder, deleted: true },
             { id: folder, type: 'folder', name: 'Private' },
         ] }))
         writeFileSync(join(dir, doc + '.metadata'), json({ visibleName: 'Saved', type: 'DocumentType', parent: 'trash' }))
+        expect([...tabletOriginals(db, 'owner', snapshot, dir)]).toEqual([])
         const removed = (await read())[0]!
         expect(removed.trashed_by).toEqual(['legacy'])
         expect(JSON.parse(removed.metadata).parent).toBe(folder)
@@ -255,6 +258,7 @@ test('private tablet files never fill a gap in a direct or inherited exclusion',
             { id: doc, type: 'epub', name: 'Book', pages: [{ id: page }], parent: folder },
             { id: folder, type: 'folder', name: 'Private', deleted: true },
         ] }))
+        expect([...tabletOriginals(db, 'owner', snapshot, dir)]).toEqual([])
         await expect(read()).rejects.toThrow('Restore the EPUBs and PDFs in Trash')
         db.setSyncExclusions('owner', [crypto.randomUUID()])
         await expect(read()).rejects.toThrow('excluded item')
