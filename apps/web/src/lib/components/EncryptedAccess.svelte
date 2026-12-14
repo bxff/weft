@@ -202,7 +202,17 @@
         }
     })
 
+    // Revoking the account stops network work immediately. The open
+    // notebook keeps its own lifetime for the last encrypted local save.
+    const journal = new AbortController()
+    export function finishEditing() {
+        clearTimeout(timer)
+        background?.stop.abort()
+        if (editor && !preview) return editor.save()
+    }
+
     onDestroy(() => {
+        journal.abort()
         clearTimeout(timer)
         background?.stop.abort()
         pdf.close()
@@ -1109,7 +1119,7 @@
             </p>
         {/if}
         {#if !library && !session}
-            <LibrarySignIn {access} {identity} {settings} {recovering} ready={(result, state) => {
+            <LibrarySignIn {access} journal={journal.signal} {identity} {settings} {recovering} ready={(result, state) => {
                 recovering = false
                 account = state
                 if ('book' in result) session = result

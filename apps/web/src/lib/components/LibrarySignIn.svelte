@@ -7,8 +7,9 @@
     import type { openBrowser, Library } from '../../../../../device/revisions/client'
 
     type Opened = Awaited<ReturnType<typeof openBrowser>>
-    let { access, identity, settings, recovering, ready }: {
+    let { access, journal, identity, settings, recovering, ready }: {
         access: Access
+        journal: AbortSignal
         identity: string | null
         settings: boolean
         recovering: boolean
@@ -36,9 +37,9 @@
     }
 
     async function recover(file: string, online = false) {
-        const { scope, signal, token } = access
+        const { scope, token } = access
         const mode = access.localOnly || !navigator.onLine ? 'local' : online ? 'online' : 'prefer-online'
-        const opened = await (await client()).openBrowser(file, scope.relay, token, signal, scope.key, mode)
+        const opened = await (await client()).openBrowser(file, scope.relay, token, journal, scope.key, mode)
         if (!online && !('book' in opened)) {
             try { await account!.remember() }
             catch (cause) { opened.close(); throw cause }
@@ -81,8 +82,8 @@
                 opened = imported.library
                 imported = undefined
             } else {
-                const { scope, token, signal } = access
-                opened = await (await client()).openBrowser(undefined, scope.relay, token, signal, scope.key, 'online',
+                const { scope, token } = access
+                opened = await (await client()).openBrowser(undefined, scope.relay, token, journal, scope.key, 'online',
                     file => account!.prepare(file, method, key))
                 if ('book' in opened) throw Error()
                 await account.confirm(opened.keyFile)
