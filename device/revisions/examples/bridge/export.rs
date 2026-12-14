@@ -40,7 +40,8 @@ enum State {
 
 #[derive(Deserialize)]
 struct Manifest {
-    documents: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "documents")]
+    _documents: [serde::de::IgnoredAny; 0],
     #[serde(default)]
     window: Vec<(String, String, String, State)>,
 }
@@ -72,13 +73,12 @@ fn index(file: &File) -> io::Result<(Index, Manifest)> {
         return Err(invalid());
     }
     let documents = next()?;
-    if documents.path_bytes() != b"documents.json".as_slice() || documents.size() > 2 << 20 {
+    if documents.path_bytes() != b"documents.json".as_slice() {
         return Err(invalid());
     }
-    let manifest: Manifest = serde_json::from_reader(documents).map_err(|_| invalid())?;
-    if !manifest.documents.is_empty() || manifest.window.len() > 8193 {
-        return Err(invalid());
-    }
+    // One account export spans every Free sync survey. Read directly from
+    // the bounded tar entry, without imposing a single survey’s row limit.
+    let manifest = serde_json::from_reader(io::BufReader::new(documents)).map_err(|_| invalid())?;
     for n in 0usize.. {
         let header = next()?;
         if header.path_bytes() == b"complete.json".as_slice() {
