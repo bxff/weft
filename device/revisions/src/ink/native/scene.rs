@@ -149,6 +149,26 @@ fn pen_tail(
     Some(start)
 }
 
+// During delivery the editor may have extended the old file. Only
+// withdraw the install if these are fresh pens unique to that copy and
+// the normal scene merge can retain them alongside the delivered page.
+#[cfg(unix)]
+pub(crate) fn extended_parent(parent: &[u8], installed: &[u8], after: &[u8]) -> Option<()> {
+    let names = authors(after)?;
+    let scene = Page::read(after, &Slots::new(&names, &names)?)?;
+    let first = pen_tail((parent, &authors(parent)?), (&scene, after, &names))?;
+    let pens: Vec<_> = scene
+        .items
+        .keys()
+        .skip(first)
+        .map(|&(slot, clock)| (uuid(names[&slot]), clock))
+        .collect();
+    require(pens.iter().all(|id| id.0 == pens[0].0))?;
+    unused_aliases(installed, &pens)?;
+    super::merge(parent, after, installed, Origin::Writer, &[])?;
+    Some(())
+}
+
 // Prove that a save after an interrupted delivery includes the installed ink.
 #[cfg(unix)]
 pub(crate) fn appended_to(parent: Option<&[u8]>, target: &[u8], after: &[u8]) -> Option<()> {
@@ -228,6 +248,7 @@ fn reanchored<'a>(
         names,
         Origin::Mirror,
         &[],
+        false,
     )?;
     Some(())
 }
@@ -244,10 +265,11 @@ fn rows(data: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub(super) fn merge<'a>(
     base: Page<'a>,
     mut local: Page<'a>,
-    live: Page<'a>,
+    mut live: Page<'a>,
     table: &Table,
     origin: Origin,
     verified: &[String],
+    shared: bool,
 ) -> Option<Page<'a>> {
     let observed = matches!(origin, Origin::Mirror | Origin::Recheck);
     if [&base, &local, &live]
@@ -268,6 +290,11 @@ pub(super) fn merge<'a>(
         local.input_ranges(&[&base.items, &live.items])?;
     } else {
         local.infer_undo(&base, &live)?;
+        // Either writer can Undo by dropping a line. Keep its identity as
+        // an origin for the other writer only when both saw this page.
+        if shared {
+            live.infer_undo(&base, &local)?;
+        }
     }
     let mut result = live.clone();
     let mut touched = HashSet::new();
@@ -611,6 +638,7 @@ impl<'a> Page<'a> {
             if live.items.contains_key(&id) {
                 parents.insert(item.parent);
                 self.items.insert(id, item.erase(item.header));
+                self.order.push(Record::Item(id));
             }
         }
         self.verify(&[], parents)

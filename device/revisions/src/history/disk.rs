@@ -835,16 +835,15 @@ impl Journal {
         let parent = self.read_entry(&d.parent, key)?;
         let installed = self.read_entry(&d.source, key)?.ok_or_else(stale)?;
         let shapes = self.read_entry(&d.source, &overlay)?;
-        if let Some(prior) = parent.as_deref() {
-            if shapes.is_none() && self.history.version(&d.parent, &overlay).is_none() {
-                if let Some(adopted) = crate::ink::continued(prior, &installed, after) {
-                    return Ok(adopted);
-                }
-            }
-        }
         if crate::ink::appended_to(parent.as_deref(), &installed, after).is_none() {
-            crate::ink::erased_new(parent.as_deref().ok_or_else(stale)?, &installed, after)
-                .ok_or_else(stale)?;
+            let prior = parent.as_deref().ok_or_else(stale)?;
+            if crate::ink::erased_new(prior, &installed, after).is_none() {
+                if shapes.is_some() || self.history.version(&d.parent, &overlay).is_some() {
+                    return Err(stale());
+                }
+                crate::ink::extended_parent(prior, &installed, after).ok_or_else(stale)?;
+                return Ok(false);
+            }
         }
         if let Some(shapes) = shapes {
             crate::overlay::reconcile_overlay(&installed, after, &shapes).ok_or_else(stale)?;

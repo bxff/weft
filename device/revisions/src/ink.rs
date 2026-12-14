@@ -1,5 +1,5 @@
-//! Merge independent strokes, erases and native Undo on the default v6 layer.
-//! Preserve record identities, including erased origins of subsequent strokes.
+//! Native page framing and evidence from older stock saves. All writers
+//! use the same scene merger, including pages containing only ink.
 const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 type Id = (u8, u32);
 const END: Id = (0, 0);
@@ -99,7 +99,6 @@ fn id(data: &mut &[u8], tag: u8) -> Option<Id> {
 #[derive(Clone, Copy)]
 struct Frontier {
     left: Id,
-    clock: u32,
     moved: Option<Id>,
 }
 
@@ -132,14 +131,12 @@ impl Origins {
 impl Frontier {
     const EMPTY: Self = Self {
         left: END,
-        clock: 13,
         moved: None,
     };
 
     fn line(
         &mut self,
         data: &mut &[u8],
-        base: bool,
         output: Option<(&mut Vec<u8>, &[u8; 256])>,
     ) -> Option<(Id, Id, usize)> {
         let start = *data;
@@ -150,10 +147,7 @@ impl Frontier {
         let item = id(&mut body, 0x2f)?;
         let left_at = record.len() - body.len() + 1;
         let left = id(&mut body, 0x3f)?;
-        if item.0 == 0
-            || (!base && (item.1 <= self.clock || left != self.left))
-            || id(&mut body, 0x4f)? != END
-        {
+        if item.0 == 0 || id(&mut body, 0x4f)? != END {
             return None;
         }
         let mark = record.len() - body.len();
@@ -161,14 +155,14 @@ impl Frontier {
         let deleted = number(&mut body)?;
         self.moved = None;
         let mut stamped = None;
-        if !(base && deleted > 0 && body.is_empty()) {
+        if !(deleted > 0 && body.is_empty()) {
             tag(&mut body, 0x6c)?;
             require(deleted == 0 && number(&mut body)? as usize == body.len())?;
             pen(&mut body)?;
             let stamp_at = record.len() - body.len() + 1;
             let stamp = id(&mut body, 0x6f)?;
             // A move already in the common prefix refers back to older ink.
-            if base && !body.is_empty() {
+            if !body.is_empty() {
                 let moved = id(&mut body, 0x7f)?;
                 self.moved = Some(moved);
                 if output.is_some() || moved.0 != item.0 || moved.1 >= item.1 {
@@ -194,7 +188,6 @@ impl Frontier {
         }
         let last = item.1.checked_add(deleted.saturating_sub(1))?;
         self.left = (item.0, last);
-        self.clock = self.clock.max(last);
         Some((item, left, mark))
     }
 }
@@ -309,114 +302,6 @@ fn retained<'a>(side: &mut &'a [u8], original: &'a [u8], mark: usize) -> Option<
     Some(erased)
 }
 
-#[cfg(unix)]
-/// Which file did the editor extend? The author table can grow at the
-/// front as well as the ink at the end. Check the incoming edit too.
-pub(crate) fn continued(parent: &[u8], target: &[u8], after: &[u8]) -> Option<bool> {
-    merge_ink(parent, parent, target, false)?;
-    let current = scene(after)?.1;
-    let length = |base: &[u8]| {
-        let prefix = scene(base)?.1;
-        require(!current.strip_prefix(prefix)?.is_empty())?;
-        merge_ink(base, base, after, false).map(|_| prefix.len())
-    };
-    let (old, new) = (length(parent), length(target));
-    if old > new {
-        // A stale editor can reuse the incoming author's clock. Only let
-        // the ordinary exchange take over when both strokes fit together.
-        merge_ink(parent, after, target, false)?;
-    }
-    (old != new).then_some(new > old)
-}
-
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
-pub fn merge_ink(base: &[u8], draft: &[u8], live: &[u8], shared: bool) -> Option<Vec<u8>> {
-    let (old, scene_bytes) = scene(base)?;
-    let (prefix, group, _) = layer(scene_bytes, &old)?;
-    let mut data = &scene_bytes[prefix.len() + group.len()..];
-    let branch = |bytes| {
-        let (authors, body) = scene(bytes)?;
-        require(old.iter().all(|(k, v)| authors.get(k) == Some(v)))?;
-        let mut items = body.strip_prefix(prefix)?;
-        // The default group has four three-byte IDs after the block header.
-        let visible = retained(&mut items, group, 8 + 4 * 3)? == group;
-        Some((authors, items, visible, body.len()))
-    };
-    let (head, mut current, shown, length) = branch(live)?;
-    let (local, mut incoming, kept, _) = branch(draft)?;
-    let mut result = Vec::with_capacity(live.len());
-    result.extend(&live[..live.len() - length]);
-    result.extend(prefix);
-    result.extend(group);
-    // A previous merge can leave siblings at the same origin. Check the
-    // old references separately from the frontier for the next append.
-    let mut end = Frontier::EMPTY;
-    let mut origins = Origins::new();
-    while !data.is_empty() {
-        let start = data;
-        let ((slot, first), left, mark) = end.line(&mut data, true, None)?;
-        require(old.contains_key(&slot))?;
-        origins.record(end, (slot, first), left)?;
-        let record = &start[..start.len() - data.len()];
-        // Native Undo may drop the last line blocks altogether. Preserve
-        // each ID as an erase so the other writer can still append after it.
-        if shared && shown && kept && incoming.is_empty() != current.is_empty() {
-            let other = if incoming.is_empty() {
-                &mut current
-            } else {
-                &mut incoming
-            };
-            retained(other, record, mark)?;
-            let start = result.len();
-            result.extend_from_slice(&record[..mark + 5]);
-            erase(&mut result[start..], mark)?;
-            continue;
-        }
-        let a = retained(&mut incoming, record, mark)?;
-        let b = retained(&mut current, record, mark)?;
-        result.extend_from_slice(if a != record { a } else { b });
-    }
-    // Keep the membership when the other writer added ink through it.
-    // No new stroke may come from the side that removed the layer.
-    require(
-        (shown || (current.is_empty() && !incoming.is_empty()))
-            && (kept || (incoming.is_empty() && !current.is_empty())),
-    )?;
-    require(
-        result
-            .len()
-            .checked_add(current.len())?
-            .checked_add(incoming.len() + 33)?
-            <= 32 * 1024 * 1024,
-    )?;
-    result.extend_from_slice(current);
-    let writer = |mut tail: &[u8], authors: &Authors| {
-        let mut cursor = end;
-        let mut author = None;
-        while !tail.is_empty() {
-            let (slot, _) = cursor.line(&mut tail, false, None)?.0;
-            require(authors.contains_key(&slot) && *author.get_or_insert(slot) == slot)?;
-        }
-        let added = author.is_some_and(|slot| !old.contains_key(&slot));
-        require(authors.len() == old.len() + usize::from(added))?;
-        Some(author)
-    };
-    let peer = writer(current, &head)?.map(|slot| head[&slot]);
-    // A UUIDv8 may identify a cloned pen. Let the scene merge compare its
-    // full identity before appending anything to that author's strokes.
-    require(peer.is_none_or(|name| name[7] >> 4 != 8))?;
-    let Some(slot) = writer(incoming, &local)? else {
-        return Some(result);
-    };
-    let uuid = local[&slot];
-    require(peer != Some(uuid))?;
-    let slots = align(&mut result, head, &local)?;
-    while !incoming.is_empty() {
-        end.line(&mut incoming, false, Some((&mut result, &slots)))?;
-    }
-    Some(result)
-}
-
 // IDs use a one-byte slot in the file, but the author UUID is the identity.
 fn align<'a>(out: &mut Vec<u8>, mut head: Authors<'a>, other: &Authors<'a>) -> Option<[u8; 256]> {
     let mut slots = [0; 256];
@@ -493,7 +378,7 @@ pub(crate) fn observe_from(base: &[u8], current: &[u8], incoming: &[u8]) -> Opti
     let mut cursor = Frontier::EMPTY;
     while !a.is_empty() && !b.is_empty() {
         let mut tail = a;
-        let ((slot, first), left, _) = cursor.line(&mut tail, true, None)?;
+        let ((slot, first), left, _) = cursor.line(&mut tail, None)?;
         let Some(rest) = b.strip_prefix(&a[..a.len() - tail.len()]) else {
             break;
         };
@@ -539,7 +424,7 @@ pub(crate) fn observe_from(base: &[u8], current: &[u8], incoming: &[u8]) -> Opti
         };
         while !data.is_empty() {
             let start = records.len();
-            let (item, left, mark) = cursor.line(&mut data, true, Some((&mut records, &slots)))?;
+            let (item, left, mark) = cursor.line(&mut data, Some((&mut records, &slots)))?;
             let key = mapped(item)?;
             let clock = &mut seen[key.0 as usize];
             require(cursor.left == item && item.1 > left.1.max(*clock))?;
@@ -631,7 +516,7 @@ impl Observation {
         let mut cursor = Frontier::EMPTY;
         while !data.is_empty() {
             let mut before = data;
-            let ((author, clock), _, mark) = cursor.line(&mut data, true, None)?;
+            let ((author, clock), _, mark) = cursor.line(&mut data, None)?;
             let slot = slots[author as usize];
             let key = (slot, clock);
             let Some((_, edit)) = self.edits.range_mut(key..=(slot, cursor.left.1)).next() else {
@@ -639,7 +524,7 @@ impl Observation {
             };
             require(cursor.left.1 == clock && mark == edit.mark)?;
             mapped.clear();
-            cursor.line(&mut before, true, Some((&mut mapped, &slots)))?;
+            cursor.line(&mut before, Some((&mut mapped, &slots)))?;
             let line = &self.records[self.order[edit.position].1.clone()];
             let mut older = &mapped[..];
             retained(&mut older, line, mark)?;
@@ -656,7 +541,7 @@ impl Observation {
 
 mod native;
 #[cfg(unix)]
-pub(crate) use native::{appended_to, erased_new};
+pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
     live_lines, merge as reconcile, merge_recording, moves, offline_undo, retire_projection,
     unused_aliases, uuid_string, Moves, Origin, Portable,

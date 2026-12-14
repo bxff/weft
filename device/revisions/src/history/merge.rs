@@ -226,7 +226,7 @@ impl History {
             // but the page may still need to retire a browser projection.
             Some(draft.clone())
         } else {
-            ink::merge_ink(&prior, &draft, &live, self.shared_page(&base, &key))
+            None
         };
         let mut retry = None;
         let mut aliases = Vec::new();
@@ -254,8 +254,15 @@ impl History {
             } else {
                 ink::Origin::Writer
             };
-            let mut merged =
-                ink::merge_recording(&prior, &draft, &live, origin, &assets, &mut aliases);
+            let mut merged = ink::merge_recording(
+                &prior,
+                &draft,
+                &live,
+                origin,
+                &assets,
+                &mut aliases,
+                self.shared_page(&base, &key),
+            );
             if merged.is_none() && observed && !check.is_empty() {
                 // Stock can return a pen after we adopted its erase. Require
                 // a retained copy with the same ID, origins and payload.
@@ -374,6 +381,7 @@ impl PageMerge {
                     origin,
                     &self.assets,
                     &mut self.aliases,
+                    false,
                 )
                 .ok_or(OVERLAP)?,
             );

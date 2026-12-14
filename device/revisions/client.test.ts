@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { serve, serveApiKey, localProof } from './examples/http'
-import { History, Vault, Kind, merge_ink, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
+import { History, Vault, Kind, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
 import { crdtId, crdtIdKey, linearizeRootText, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
 import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
@@ -672,12 +672,11 @@ test('the companion captures offline undo and image replacements, then reconcile
             const draftInk = browserPage.serialize(), localInk = tablet.serialize()
             const mergedInk = merge_scene(drawn, draftInk, localInk, false, [])!
             expect(mergedInk).toBeDefined()
-            expect(merge_ink(drawn, draftInk, localInk, false)).toEqual(mergedInk)
             expect(RmDocument.parse(mergedInk).findLineItem(previous.itemId)?.deletedLength).toBe(1)
-            expect(merge_ink(drawn, draftInk, draftInk, false)).toBeUndefined()
+            expect(merge_scene(drawn, draftInk, draftInk, false, [])).toEqual(draftInk)
             const invalid = draftInk.slice()
             new DataView(invalid.buffer).setUint32(invalid.length - 17, 0x7f800001, true) // NaN in the last stroke
-            expect(merge_ink(drawn, invalid, localInk, false)).toBeUndefined()
+            expect(merge_scene(drawn, invalid, localInk, false, [])).toBeUndefined()
             const change = new Changes()
             change.put(page + '/ink', drawn, draftInk)
             const pending = await web.saveEdit(web.editorTip(), change)
@@ -1152,20 +1151,18 @@ test('an erased layer keeps concurrent ink and honours the stroke erased with it
     const undo = RmDocument.parse(base)
     undo.blocks.pop()
     const shorter = undo.serialize()
-    expect(merge_ink(base, ink, shorter, false)).toBeUndefined()
     for (const [a, b] of [[ink, shorter], [shorter, ink]] as const) {
-        const merged = RmDocument.parse(merge_ink(base, a, b, true)!)
+        const merged = RmDocument.parse(merge_scene(base, a, b, false, [])!)
         expect(merged.findLineItem(first.itemId)?.deletedLength).toBe(1)
         expect(merged.blocks.filter(b => b.type === 'sceneLineItem' && b.line)).toHaveLength(1)
     }
     for (const [draft, head] of [[ink, erase], [erase, ink]] as const) {
-        const merged = merge_ink(base, draft, head, false)!
-        expect(merge_scene(base, draft, head, false, [])).toEqual(merged)
+        const merged = merge_scene(base, draft, head, false, [])!
         const doc = RmDocument.parse(merged)
         expect([...doc.tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])).toEqual([20])
     }
     deleted.findLineItem(first.itemId)!.deletedLength = 2
-    expect(merge_ink(base, deleted.serialize(), ink, false)).toBeUndefined()
+    expect(merge_scene(base, deleted.serialize(), ink, false, [])).toBeUndefined()
 })
 
 test('a cloned tablet keeps its own stroke identity until adoption, including across restart', async () => {

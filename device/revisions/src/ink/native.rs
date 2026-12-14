@@ -4,7 +4,7 @@ mod clones;
 pub(super) mod images;
 mod scene;
 #[cfg(unix)]
-pub(crate) use scene::appended_to;
+pub(crate) use scene::{appended_to, extended_parent};
 mod text;
 
 use super::{block, field, number, pen_payload, require, tag, HEADER};
@@ -1211,7 +1211,15 @@ pub(crate) fn merge(
     origin: Origin,
     verified: &[String],
 ) -> Option<Vec<u8>> {
-    merge_recording(base, incoming, live, origin, verified, &mut Vec::new())
+    merge_recording(
+        base,
+        incoming,
+        live,
+        origin,
+        verified,
+        &mut Vec::new(),
+        origin == Origin::Writer,
+    )
 }
 
 pub(crate) fn merge_recording(
@@ -1221,6 +1229,7 @@ pub(crate) fn merge_recording(
     origin: Origin,
     verified: &[String],
     aliases: &mut Vec<Portable>,
+    shared: bool,
 ) -> Option<Vec<u8>> {
     let (old, current) = (base, live);
     let previous = authors(base)?;
@@ -1252,7 +1261,7 @@ pub(crate) fn merge_recording(
         (&mut live, current, &head),
     )?;
     clones::align(&mut base, &mut local, &live, &mut table, origin, aliases)?;
-    let result = scene::merge(base, local, live, &table, origin, verified)?;
+    let result = scene::merge(base, local, live, &table, origin, verified, shared)?;
     result.write(&head, &table, size)
 }
 

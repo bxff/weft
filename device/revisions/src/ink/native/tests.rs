@@ -1,5 +1,5 @@
 use super::*;
-use crate::ink::{merge_ink, merge_scene as merge, observe_from};
+use crate::ink::{merge_scene as merge, observe_from};
 
 // The standard first layer and pen payload as written by RmDocument.empty
 // and appendLine. Feed both the narrow and full readers the same bytes.
@@ -212,7 +212,7 @@ fn trailing_pen_attribute_survives_merge_and_changes_the_projection() {
 }
 
 #[test]
-fn fast_and_full_merge_keep_identical_bytes_and_projection_ids() {
+fn writer_and_observed_merges_keep_identical_bytes_and_projection_ids() {
     let mut base = page(0);
     let first = (1, 14);
     stroke(&mut base, first, END, 0, false);
@@ -228,10 +228,6 @@ fn fast_and_full_merge_keep_identical_bytes_and_projection_ids() {
             stroke(&mut head, id, left, color, false);
         }
         let merged = merge(&base.data, &draft.data, &head.data, false, &[]).unwrap();
-        assert_eq!(
-            merge_ink(&base.data, &draft.data, &head.data, true).unwrap(),
-            merged
-        );
         assert_eq!(
             merge(&base.data, &draft.data, &head.data, true, &[]).unwrap(),
             merged
@@ -280,7 +276,7 @@ fn same_author_may_replay_but_cannot_reuse_a_clock() {
             .unwrap(),
         draft.data
     );
-    assert!(merge_ink(&base, &draft.data, &conflict.data, true).is_none());
+    assert!(merge(&base, &draft.data, &conflict.data, false, &[]).is_none());
     for cut in 1..draft.data.len() {
         let bytes = &draft.data[..cut];
         if !super::super::framed(bytes) {
@@ -365,7 +361,6 @@ fn an_unmatched_erase_cannot_hide_a_new_or_restored_line() {
         (&restored.data, &erased.data),
     ] {
         assert!(observe_from(&base, head, draft).is_none());
-        assert!(merge_ink(&base, draft, head, true).is_none());
         assert!(merge(&base, draft, head, true, &[]).is_none());
     }
     assert!(observe_from(&erased.data, &base, &restored.data).is_none());
@@ -383,7 +378,6 @@ fn an_unmatched_erase_cannot_hide_a_new_or_restored_line() {
     stroke(&mut later, (1, 14), END, 0, true);
     stroke(&mut later, (2, 15), (1, 14), 2, false);
     assert!(observe_from(&erased.data, &restored.data, &later.data).is_none());
-    assert!(merge_ink(&erased.data, &later.data, &restored.data, true).is_none());
     let out = merge(&erased.data, &later.data, &restored.data, true, &[]).unwrap();
     assert_eq!(live_lines(&out).unwrap().len(), 2);
 }
@@ -426,8 +420,18 @@ fn only_proven_undo_may_remove_an_omitted_stroke() {
     let erased = merge(&base.data, &draft, &live.data, false, &[]).unwrap();
     assert_eq!(
         erased,
-        merge_ink(&base.data, &draft, &live.data, true).unwrap()
+        merge(&base.data, &live.data, &draft, false, &[]).unwrap()
     );
+    assert!(merge_recording(
+        &base.data,
+        &live.data,
+        &draft,
+        Origin::Writer,
+        &[],
+        &mut Vec::new(),
+        false
+    )
+    .is_none());
     assert_eq!(read(&erased).items[&first].links.deleted, 1);
     assert_eq!(live_lines(&erased).unwrap().len(), 1);
 }
@@ -467,7 +471,6 @@ fn layer_erase_detaches_old_ink_but_cannot_hide_a_fresh_projection() {
     for (a, b) in [(&draft.data, &erased), (&erased, &draft.data)] {
         let out = merge(&original.data, a, b, false, &[]).unwrap();
         assert_eq!(live_lines(&out).unwrap().len(), 2);
-        assert_eq!(merge_ink(&original.data, a, b, false).unwrap(), out);
     }
 }
 
@@ -923,6 +926,11 @@ fn pen_after_first_annotation_with_an_api_receipt() -> std::io::Result<()> {
     let mut other = page(2);
     stroke(&mut other, (2, 15), END, 1, false);
     assert!(log.continued_ink(&delivery, key, &other.data).is_err());
+    // A prior page makes a stale-editor extension distinguishable from
+    // a pen made on the delivered version. Reused identities are ambiguous.
+    let prior = page(0).data;
+    assert!(extended_parent(&prior, &first.data, &other.data).is_some());
+    assert!(extended_parent(&prior, &first.data, &first.data).is_none());
     stroke(&mut first, (2, 15), (1, 14), 1, false);
     assert!(log.continued_ink(&delivery, key, &first.data)?);
     Ok(())

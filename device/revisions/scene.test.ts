@@ -62,6 +62,27 @@ test('a stale omission never erases relay ink and a stale copy cannot resurrect 
     expect(merged.findLineItem(erased.itemId)?.deletedLength).toBe(1)
 })
 
+test('an appended stroke keeps its origin when either writer undoes the preceding stroke', () => {
+    for (const background of ['plain', 'text', 'layer']) {
+        const d = RmDocument.empty(owner)
+        if (background === 'layer') d.createLayer('Overlay', { authorUuid: owner })
+        if (background === 'text') {
+            createRootText(d)
+            insertText(d, null, 'base', { authorUuid: owner })
+        }
+        const before = d.serialize()
+        const pen = d.appendLine(line(10), { authorUuid: owner })
+        const base = d.serialize()
+        d.appendLine(line(20), { authorUuid: relay })
+        const after = d.serialize()
+        for (const [left, right] of [[after, before], [before, after]] as const) {
+            const merged = RmDocument.parse(merge_scene(base, left, right, false, [])!)
+            expect(live(merged).map(b => b.line!.points[0]!.x)).toEqual([20])
+            expect(merged.findLineItem(pen.itemId)?.deletedLength).toBe(1)
+        }
+    }
+})
+
 test('a missing layer declaration cannot prove a physical undo', () => {
     const draft = RmDocument.empty(owner)
     const live = RmDocument.parse(draft.serialize())
