@@ -397,6 +397,12 @@ unlock_setup() {
 }
 trap unlock_setup 0`
 
+// Parse the entire activation, including its final health checks, before
+// stopping a service. EOF on an SSH stream can otherwise look like success.
+function activationScript(script: string) {
+    return "trap 'exit 1' 0\n{\n" + script + "}\n"
+}
+
 /** Activate either setup mode in one remote operation; a failure restores the old install. */
 function activateSetup(
     config: string | undefined, autoReinstall: boolean, stageDir: string,
@@ -503,15 +509,17 @@ stock_stop_attempted=0
 weft_attempted=0
 xochitl_attempted=0
 files_changed=0
+activated=0
 rollback() {
     result=$?
     trap - 0
     trap '' HUP INT TERM
-    if [ "$result" -eq 0 ]; then
+    if [ "$activated" -eq 1 ] && [ "$result" -eq 0 ]; then
         rm -rf "$backup"
         unlock_setup
         return
     fi
+    if [ "$result" -eq 0 ]; then result=1; fi
     set +e
     failed=0
     if [ "$weft_attempted" -eq 1 ]; then systemctl stop weft.service || failed=1; fi
@@ -579,14 +587,14 @@ fi
 ${migration ? `weft_attempted=1
 systemctl stop weft.service
 ` : ''}files_changed=1
-rm -f ${INSTALL_DIR}/rmsyncd
-mv ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
+test ! -d ${INSTALL_DIR}/rmsyncd
+mv -f ${stageDir}/rmsyncd.new ${INSTALL_DIR}/rmsyncd
 chmod +x ${INSTALL_DIR}/rmsyncd
-rm -f ${INSTALL_DIR}/boot-guard.sh
-mv ${stageDir}/boot-guard.sh.new ${INSTALL_DIR}/boot-guard.sh
+test ! -d ${INSTALL_DIR}/boot-guard.sh
+mv -f ${stageDir}/boot-guard.sh.new ${INSTALL_DIR}/boot-guard.sh
 chmod +x ${INSTALL_DIR}/boot-guard.sh
-${config ? `rm -f ${INSTALL_DIR}/cloud.json
-mv ${stageDir}/cloud.json.new ${INSTALL_DIR}/cloud.json
+${config ? `test ! -d ${INSTALL_DIR}/cloud.json
+mv -f ${stageDir}/cloud.json.new ${INSTALL_DIR}/cloud.json
 ` : ''}mkdir -p /usr/lib/systemd/system/multi-user.target.wants /usr/lib/systemd/system/xochitl.service.d
 rm -f /usr/lib/systemd/system/weft.service /usr/lib/systemd/system/xochitl.service.d/weft.conf
 cat > /usr/lib/systemd/system/weft.service <<'WEFT_UNIT'
@@ -619,9 +627,9 @@ xochitl_attempted=1
 systemctl restart xochitl
 ${release ? `printf '%s %s %s\n' '${release.tag}' '${release.commit}' '${release.sha256}' > ${stageDir}/receipt.new
 mv ${stageDir}/receipt.new ${receipt}
-` : ''}
+` : ''}activated=1
 `
-    setupStep('activate setup', run([...sshBase(), 'sh -s'], activate))
+    setupStep('activate setup', run([...sshBase(), 'sh -s'], activationScript(activate)))
 }
 
 function setupStep(label: string, result: { ok: boolean; out: string }): void {
@@ -870,7 +878,7 @@ echo 'Weft did not become ready. Check the weft.service journal.' >&2
 exit 1
 `
     openMux()
-    setupStep(paired ? 'start paired sync' : 'restore Weft-only sync', run([...sshBase(), 'sh -s'], activate, 300_000))
+    setupStep(paired ? 'start paired sync' : 'restore Weft-only sync', run([...sshBase(), 'sh -s'], activationScript(activate), 300_000))
 }
 
 /** A bus name can be owned by either implementation during handover. */
@@ -926,7 +934,8 @@ function doctor(): void {
         ['daemon healthy', health],
         ['weft owns sync bus name', ownsSyncName('weft')],
         ['xochitl active', 'systemctl is-active xochitl'],
-        ['stock rm-sync masked', 'systemctl is-enabled rm-sync 2>&1 | grep -q masked && echo masked || systemctl is-enabled rm-sync'],
+        ['stock rm-sync masked', `mask=$(systemctl is-enabled rm-sync 2>&1) || :
+            case "$mask" in masked|masked-runtime) ;; *) echo "$mask"; exit 1 ;; esac`],
         ['store timeout drop-in', 'systemctl cat xochitl.service | grep -q XOCHITL_STORE_TIMEOUT'],
         // the env must be in the RUNNING xochitl, not just the config
         ['store timeout LIVE in xochitl', 'tr "\\0" "\\n" < /proc/$(pidof xochitl)/environ | grep -q XOCHITL_STORE_TIMEOUT && echo live || (echo "MISSING - restart xochitl"; false)'],

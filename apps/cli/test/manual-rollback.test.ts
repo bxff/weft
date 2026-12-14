@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlin
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-test.each(['profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
+test.each(['truncated', 'profile', 'profile-update', 'profile-refused', 'profile-health', 'release-profile', 'success', 'mask', 'stop', 'restart', 'health', 'stock-failed-health', 'upgrade', 'xochitl', 'wrong-owner', 'delayed-owner', 'auto-success', 'auto-health', 'auto-upgrade-health', 'auto-xochitl', 'auto-no-config-health', 'auto-config-stage', 'auto-activation-busy', 'auto-flock-busy', 'auto-stale-activation', 'auto-runtime-mask-health', 'auto-missing-owner', 'release', 'release-health', 'release-downgrade', 'release-retag', 'release-replaced-binary', 'release-same', 'release-untrusted', 'release-old-source', 'release-wrong-arch', 'release-draft', 'release-copy-corrupt', 'release-activation-busy', 'release-flock-busy', 'release-xochitl', 'release-receipt', 'auto-vs-release', 'release-vs-auto'])('setup activates or restores the previous tablet state on failure (%s)', failure => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-manual-rollback-'))
     const path = (name: string) => join(dir, name)
     try {
@@ -159,7 +159,13 @@ rewrite() {
 }
 case "$remote" in
     "uname -m"*) echo aarch64; exit 0 ;;
-    "sh -s") rewrite | /bin/sh -s; exit $? ;;
+    "sh -s")
+        if [ "$FAILURE" = truncated ]; then
+            sed '/^mv .*cloud.json.new /,$d' | rewrite | /bin/sh -s
+        else
+            rewrite | /bin/sh -s
+        fi
+        exit $? ;;
     *cloud.json.new*) if [ "$FAILURE" = auto-config-stage ]; then exit 1; fi ;;
 
 esac

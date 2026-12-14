@@ -6,16 +6,21 @@ import { join } from 'node:path'
 test('doctor fails and shows the reason when the firmware guard left a marker', () => {
     const dir = mkdtempSync(join(tmpdir(), 'weft-doctor-'))
     try {
-        // Run just the marker check in the fixture. The other checks pass.
+        writeFileSync(join(dir, 'systemctl'), '#!/bin/sh\necho "$STOCK_STATE"\n[ "$STOCK_STATE" = enabled ]', { mode: 0o755 })
         writeFileSync(join(dir, 'ssh'), `#!/bin/sh
 for arg do remote=$arg; done
 case "$remote" in
+    *is-enabled*rm-sync*) /bin/sh -c "$remote" ;;
     *firmware-mismatch*) cd "$MOCK_BIN" && printf '%s\\n' "$remote" | sed 's|/home/root/weft/|./|g' | /bin/sh ;;
 esac`, { mode: 0o755 })
-        const run = () => Bun.spawnSync([process.execPath, join(import.meta.dir, '../src/cli.ts'), 'doctor', '--host', 'fixture.invalid'], {
-            env: { ...process.env, RM_SSH_PASS: '', PATH: dir + ':' + process.env.PATH, MOCK_BIN: dir },
+        const run = (STOCK_STATE = 'masked') => Bun.spawnSync([process.execPath, join(import.meta.dir, '../src/cli.ts'), 'doctor', '--host', 'fixture.invalid'], {
+            env: { ...process.env, RM_SSH_PASS: '', PATH: dir + ':' + process.env.PATH, MOCK_BIN: dir, STOCK_STATE },
         })
         expect(run().exitCode).toBe(0)
+        expect(run('masked-runtime').exitCode).toBe(0)
+        const enabled = run('enabled')
+        expect(enabled.exitCode).toBe(1)
+        expect(enabled.stdout.toString()).toContain('✗ stock rm-sync masked')
         const reason = 'unrecognized stock sync D-Bus interface'
         writeFileSync(join(dir, 'firmware-mismatch'), reason)
         const result = run()
