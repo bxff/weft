@@ -277,6 +277,13 @@ impl Notebook {
                 .finish(local, &delivery, &changes)
                 .map(|_| !changes.is_empty());
         }
+        if !resume {
+            for change in &changes {
+                if let Target::Metadata(parent) = &change.target_file {
+                    restore::check_destination(store, doc, parent)?;
+                }
+            }
+        }
         let cancel =
             resume && local.stock.is_none() && self.resume_edits(&delivery, &mut changes)?;
         let check = |ack_only| {

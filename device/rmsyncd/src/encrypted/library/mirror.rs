@@ -229,7 +229,9 @@ impl Directory {
                     }
                 }
                 match book.project(doc, copy, files, deferred).await {
-                    Err(e) if files.is_some() && incomplete(&e) => continue,
+                    // An absent book can also be waiting for its parent.
+                    // Any files already here go through keep_partial below.
+                    Err(e) if incomplete(&e) => continue,
                     result => result,
                 }
             } else {
@@ -368,9 +370,7 @@ impl Notebook {
                     serde_json::from_slice(&log.read(&live, "metadata")?.ok_or_else(invalid)?)?;
                 let parent =
                     weft_revisions::catalogue::document_parent(&meta).ok_or_else(invalid)?;
-                if !copy.state.store.can_apply_parent(&self.document, parent) {
-                    return Err(invalid());
-                }
+                restore::check_destination(&copy.state.store, &self.document, parent)?;
             }
             let result = log.capture_siblings(
                 writer,
@@ -1203,7 +1203,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..9 {
+    for stage in 0..10 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1275,7 +1275,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(!log.history().replica_tips().unwrap().is_empty());
-        } else if !matches!(stage, 6 | 7) {
+        } else if !matches!(stage, 6 | 7 | 9) {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -1316,9 +1316,10 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
-        let scan = async |dir: &mut Directory, baseline| {
+        let project = async |dir: &mut Directory, items: &[Entry], baseline| {
+            dir.moves.begin(items)?;
             dir.mirror(
-                &entries,
+                items,
                 &reg,
                 &stock,
                 &|| true,
@@ -1327,6 +1328,81 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             )
             .await
         };
+        let scan = async |dir: &mut Directory, baseline| project(dir, &entries, baseline).await;
+        if stage == 9 {
+            // The notebook moved into a new folder. Its feed can arrive
+            // before the directory, even while stock is still at the root.
+            let parent = "30000000-1111-2222-3333-444444444444";
+            let moved =
+                weft_revisions::directory::edit_listing(metadata, "Book", parent, false, 15)
+                    .unwrap();
+            let key = entries[0].book.as_ref().unwrap();
+            let tip = {
+                let mut log = log.lock().unwrap();
+                log.capture(
+                    &key.library,
+                    [Ok(("metadata".into(), moved.as_bytes().to_vec()))],
+                    || Ok(()),
+                )?;
+                let tip = log.history().head(&key.library).unwrap();
+                let packet = log.packet(&tip)?;
+                log.receive(&tip, &packet, &key.library, &key.revision)?;
+                tip
+            };
+            let latest = [
+                Entry {
+                    document: parent.into(),
+                    metadata:
+                        r#"{"type":"CollectionType","parent":"","visibleName":"Destination"}"#
+                            .into(),
+                    book: None,
+                    ..entries[0].clone()
+                },
+                Entry {
+                    metadata: moved.clone(),
+                    indexed: Some(tip),
+                    ..entries[0].clone()
+                },
+            ];
+            // A new install waits without publishing even a staging marker.
+            let path = root.join(format!("{doc}.metadata"));
+            assert!(!scan(&mut dir, true).await?);
+            assert!(!path.exists() && !folder.exists());
+            // An existing copy joins at its exact older pin before baseline.
+            fs::write(&path, metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::write(root.join(format!("{doc}.pdf")), pdf)?;
+            assert!(!project(&mut dir, &latest, false).await?);
+            assert!(log.lock().unwrap().history().head(&writer).is_some());
+            let destination = root.join(format!("{parent}.metadata"));
+            assert!(!destination.exists());
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().delivery(&writer, true)?.is_none());
+            let remote = path.with_extension("metadata.remote");
+            let sibling = metadata.replace("12", "13");
+            fs::write(&remote, &sibling)?;
+            assert!(!scan(&mut dir, true).await?);
+            let (branch, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            let copy = saved.history().head(&branch).unwrap();
+            assert!(saved.matches_entry(&copy, "metadata", metadata.as_bytes()));
+            assert!(saved.matches_entry(&copy, "remote/metadata", sibling.as_bytes()));
+            assert_eq!(fs::read(&remote)?, sibling.as_bytes());
+            fs::remove_file(remote)?;
+            // A cycle is not an incomplete download.
+            fs::write(
+                &destination,
+                serde_json::json!({"type":"CollectionType","parent":doc}).to_string(),
+            )?;
+            assert!(scan(&mut dir, true).await.is_err());
+            assert_eq!(fs::read(&path)?, metadata.as_bytes());
+            fs::remove_file(destination)?;
+            assert!(project(&mut dir, &latest, true).await?);
+            assert_eq!(fs::read(&path)?, moved.as_bytes());
+            assert_eq!(fs::read(root.join(format!("{doc}.pdf")))?, pdf);
+            continue;
+        }
         if matches!(stage, 6 | 7) {
             if stage == 6 {
                 // Stock gets its first pass. An empty sheet directory still

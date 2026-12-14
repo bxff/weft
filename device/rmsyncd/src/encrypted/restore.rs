@@ -4,6 +4,21 @@ use crate::{native_capture::rename_new, server::AppState, store::install_new_fil
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
 
+// Before staging a write, a missing stock folder can wait for another
+// download. Once staged, the ordinary installation guards stay strict.
+pub(super) fn check_destination(
+    store: &crate::store::Store,
+    doc: &str,
+    parent: &str,
+) -> io::Result<()> {
+    use crate::store::Ancestor;
+    match store.ancestor(doc, parent) {
+        Some(Ancestor::Live) => Ok(()),
+        Some(Ancestor::Missing) if store.stock_owns_index => Err(io::ErrorKind::WouldBlock.into()),
+        _ => Err(invalid()),
+    }
+}
+
 pub(super) fn absent(path: &Path) -> io::Result<bool> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -134,9 +149,6 @@ impl Notebook {
         let metadata = read("metadata")?;
         let value: serde_json::Value = serde_json::from_slice(&metadata)?;
         let parent = document_parent(&value).ok_or_else(invalid)?;
-        if !store.can_apply_parent(doc, parent) {
-            return Err(invalid());
-        }
         let content: serde_json::Value = serde_json::from_slice(&read("content")?)?;
         let mut keys = native_keys(log, pin, log.keys(pin))?;
         keys.remove("document");
@@ -147,12 +159,22 @@ impl Notebook {
             if !absent(&root.join(&ready))? {
                 return Err(invalid());
             }
-            // Existing copies go through exact enrollment, never repair.
+            // Library capture validates the native parent at the matching
+            // revision. A later move may target a folder still in transit.
+            // Standalone enrollment only accepts this exact pin.
+            if self.kind.is_none() {
+                check_destination(store, doc, parent)?;
+            }
             if !absent(&folder.join(&marker))? {
                 owned(&folder, &marker, pin)?;
                 sync_directory(root)?;
             }
             return Ok(false);
+        }
+        if absent(&folder.join(&marker))? {
+            check_destination(store, doc, parent)?;
+        } else if !store.can_apply_parent(doc, parent) {
+            return Err(invalid());
         }
         let mut targets = BTreeMap::new();
         for key in keys {
