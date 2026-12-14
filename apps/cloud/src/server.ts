@@ -687,6 +687,14 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         }, req.headers.get("if-none-match") === "*");
         return refusal ? failure(refusal) : new Response(null, { status: 204, headers });
       }
+      // A tablet can outlive a pending checkout or a missed renewal webhook.
+      // Keep Free limits and defer offload until the payment is confirmed.
+      const windowRequest = match && !id && req.method === "POST" && url.searchParams.has("window");
+      if (creem && (windowRequest || commit || rotate || req.method === "PUT") &&
+          creem.plan(user) === "unknown" && !store.creem.restoring() &&
+          rateLimited(`plan:${user}`, 1 / 60, 1) === null) {
+        await creem.refresh(user).catch(() => {});
+      }
       if (!id && (req.method === "GET" || req.method === "POST")) {
         if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
         const body = req.method === "POST" ? await readJson(req, rotate || (commit && device && directory) ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
@@ -694,7 +702,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (store.isAccountFenced(user)) return accountClosed();
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
         const have = body.value;
-        if (match && req.method === "POST" && url.searchParams.has("window")) {
+        if (windowRequest) {
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
             (n, scope) => storageGuard(user, scope, n, { useReserve: true })));
           return result instanceof Response ? failure(result) : json(result, 200, headers);

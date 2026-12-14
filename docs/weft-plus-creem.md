@@ -17,7 +17,9 @@ Set these values in the relay environment. Keep the API key and webhook secret o
 | `WEFT_CREEM_PLUS_CREATED_BYTES` | Paid allowance in bytes, above the Free limit |
 | `WEFT_CREEM_CHECKOUT_ENABLED` | `1` to accept new subscriptions |
 
-Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Mount an [independent verified restore](account-deletion-recovery.md) at `WEFT_SYNC_WINDOW_RESTORE`. Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it.
+Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` and the exact HTTPS site origin in `WEFT_ACCOUNT_AUTHORIZED_ORIGIN`. Mount an [independent verified restore](account-deletion-recovery.md) at `WEFT_SYNC_WINDOW_RESTORE`. Refresh it from a verified backup while the relay is stopped. Preserve every archived revision when you replace the snapshot.
+
+Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it.
 
 ## Check a subscription
 

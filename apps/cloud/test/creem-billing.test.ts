@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { provisionLedger, restoreWithLedger, RESTORE_LEDGER_KEY } from "../src/offline-restore-ledger";
 import { libraryId, revision, seedRevision } from "./revision-fixture";
+import { REVISION_OVERHEAD } from "../src/encrypted-revisions";
 import { startCloud } from "../src/server";
 import type { CreemProvider } from "../src/creem-billing";
 
@@ -399,6 +400,52 @@ test("Settings receives current usage when its plan request settles a checkout",
       plan: "plus", plusLimit: plus, usage: { bytes: f.store.usageTotal(owner), limit: plus },
     });
   } finally { f.close(); }
+});
+
+test("a tablet can resume Free offload after checkout expires without a Settings visit", async () => {
+  const f = fixture();
+  try {
+    const token = f.store.mintDeviceToken(owner, "Tablet");
+    const items = [[libraryId, f.child.id, "cd".repeat(16), Date.now() - 51 * 86400_000, "seen"]];
+    const survey = async () => (await f.raw("/api/encrypted/" + f.root + "?window=1", "POST",
+      JSON.stringify({ head: f.head.id, items }), { "x-device-token": token })).json();
+    await f.request("checkout", { period: "month" });
+    f.restart();
+    const lookups = () => f.calls.filter(c => c.path.startsWith("checkouts?")).length;
+    for (let i = 0; i < 4; i++) expect(await survey()).toMatchObject({ limit: free, checks: [] });
+    expect(lookups()).toBe(1);
+    f.checkouts.get("ch_fixture_1")!.status = "expired";
+    setSystemTime(Date.now() + 61_000);
+    expect((await survey()).checks).toHaveLength(1);
+    expect(f.store.creem.pending(owner)).toBe(false);
+    expect(lookups()).toBe(2);
+    expect(f.calls.filter(c => c.body)).toHaveLength(1);
+  } finally { setSystemTime(); f.close(); }
+});
+
+test("a write can confirm a missed renewal up to the exact paid limit", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    await f.event("checkout.completed", f.complete());
+    setSystemTime(f.end);
+    f.sub.updated_at = f.tx.period_start = f.end;
+    f.tx.id = f.sub.last_transaction_id = "tran_renewed";
+    f.tx.period_end = f.sub.current_period_end_date = f.end + 30 * 86400_000;
+    const write = (row: ReturnType<typeof revision>) => f.raw("/api/encrypted/" + libraryId + "/" + row.id +
+      "?branch=" + libraryId, "PUT", row.bytes, { "x-base-revision": row.parent });
+    const exact = revision(5, f.child.id, plus - f.store.usageTotal(owner) - REVISION_OVERHEAD);
+    f.faults.transactionDown = true;
+    expect((await write(exact)).status).toBe(507);
+    expect(f.store.creem.plan(owner)).toBe("unknown");
+    f.faults.transactionDown = false;
+    setSystemTime(f.end + 61_000);
+    expect((await write(exact)).status).toBe(200);
+    expect(f.store.usageTotal(owner)).toBe(plus);
+    const count = f.calls.length;
+    expect((await write(revision(6, exact.id))).status).toBe(507);
+    expect(f.calls).toHaveLength(count);
+  } finally { setSystemTime(); f.close(); }
 });
 
 test("an upgrade invalidates a Free challenge and recalls archived history through the same tablet proof", async () => {
