@@ -297,6 +297,32 @@ fn next_position(position: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+// Inserting a page should allocate one position. Shifting the suffix
+// turns every independent addition into a competing edit of a shared page.
+fn between(left: &str, right: &str) -> Option<String> {
+    if left >= right {
+        return None;
+    }
+    if let Some(next) = next_position(left).filter(|key| key.as_str() < right) {
+        return Some(next);
+    }
+    // Adjacent positions (ba, bb) have room below the left prefix (bam).
+    // Repeated inserts at the same boundary may need a longer prefix.
+    let mut key = left.to_owned();
+    while key.len() < 64 {
+        key.push('m');
+        if key.as_str() < right {
+            return Some(key);
+        }
+        key.pop();
+        key.push('a');
+        if key.as_str() >= right {
+            return None;
+        }
+    }
+    None
+}
+
 fn revision(register: &Value) -> Option<(u64, u64)> {
     let (author, counter) = register["timestamp"].as_str()?.split_once(':')?;
     Some((author.parse().ok()?, counter.parse().ok()?))
@@ -435,14 +461,28 @@ pub fn revise(
         }
     }
     keys.sort_unstable();
-    // Appending must not move pages that already share a position.
-    if !pages
+    // Preserve existing positions on append or a single insertion. Keep the
+    // validated rewrite for a reorder, retirement or exhausted gap.
+    let at = pages
         .iter()
-        .map(|p| p.0)
-        .take(before.len())
-        .eq(before.iter().map(String::as_str))
-    {
-        keys.dedup();
+        .zip(before)
+        .take_while(|(page, id)| page.0 == **id)
+        .count();
+    if at < before.len() {
+        let inserted = pages.len() == before.len() + 1
+            && pages[at + 1..]
+                .iter()
+                .map(|p| p.0)
+                .eq(before[at..].iter().map(String::as_str));
+        let gap = at
+            .checked_sub(1)
+            .filter(|_| inserted)
+            .and_then(|i| between(&keys[i], &keys[at]));
+        if let Some(key) = gap {
+            keys.insert(at, key);
+        } else {
+            keys.dedup();
+        }
     }
     while keys.len() < pages.len() {
         keys.push(next_position(keys.last()?)?);
@@ -981,7 +1021,14 @@ pub(crate) fn join_appends(base: &[u8], live: &[u8], draft: &[u8]) -> Option<Vec
             .then_with(|| order(a).cmp(&order(b)))
             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
     });
-    out["pageCount"] = live_order(&out)?.len().into();
+    // The agreed cover is a page ID. An incoming insertion can move it.
+    let order = live_order(&out)?;
+    if let Some(index) = out["coverPageNumber"].as_u64() {
+        let prior = document_pages(live).ok()?;
+        let cover = prior.get(index as usize)?;
+        out["coverPageNumber"] = order.iter().position(|id| id == cover)?.into();
+    }
+    out["pageCount"] = order.len().into();
     let joined = serde_json::to_vec(&out).ok()?;
     installed_appends(live, &joined)?;
     installed_appends(draft, &joined)?;

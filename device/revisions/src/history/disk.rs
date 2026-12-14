@@ -2175,3 +2175,97 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn concurrent_inserts_keep_both_pages_cover_and_reading_slot() -> io::Result<()> {
+    use crate::catalogue::{document_pages, revise_pages};
+    use serde_json::{json, Value};
+    let [a, b, c, d] = [1, 2, 3, 4].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let base = serde_json::to_vec(&json!({
+        "fileType":"notebook", "formatVersion":2, "coverPageNumber":1, "pageCount":2,
+        "cPages":{"uuids":[], "pages":[
+            {"id":a,"idx":{"timestamp":"0:1","value":"aa"}},
+            {"id":d,"idx":{"timestamp":"0:2","value":"ab"}}
+        ]}
+    }))?;
+    let (live, first, second) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let ink = |id: &str| Ok((format!("{id}/ink"), crate::ink::empty_page(id).unwrap()));
+    let metadata = |clock: &str, slot: usize| {
+        Ok((
+            "metadata".into(),
+            serde_json::to_vec(&json!({
+                "type":"DocumentType","visibleName":"A","parent":"","lastOpened":clock,"lastOpenedPage":slot
+            }))?,
+        ))
+    };
+    for same_gap in [false, true] {
+        for reverse in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+            let mut log = open()?;
+            log.capture(
+                &live,
+                [
+                    Ok(("document".into(), a.as_bytes().to_vec())),
+                    Ok(("content".into(), base.clone())),
+                    metadata("10", 0),
+                    ink(&a),
+                    ink(&d),
+                ],
+                || Ok(()),
+            )?;
+            let at = if same_gap { 1 } else { 2 };
+            for (branch, id, slot, clock) in [(&first, &b, 1, "11"), (&second, &c, at, "12")] {
+                log.fork_writer(branch, None)?;
+                let mut pages = vec![a.clone(), d.clone()];
+                pages.insert(slot, id.clone());
+                let next = revise_pages(&base, pages, id, Some(id.clone()), None).unwrap();
+                let mut doc: Value = serde_json::from_slice(&next)?;
+                doc["cPages"]["lastOpened"] = json!({"timestamp":"1:8","value":id});
+                log.capture(
+                    branch,
+                    [
+                        Ok(("content".into(), serde_json::to_vec(&doc)?)),
+                        metadata(clock, slot),
+                        ink(id),
+                    ],
+                    || Ok(()),
+                )?;
+            }
+            for branch in if reverse {
+                [&second, &first]
+            } else {
+                [&first, &second]
+            } {
+                let (_, sealed) = log
+                    .prepare_merge(&log.history.head(branch).unwrap())?
+                    .unwrap();
+                let id = Vault::id(&sealed);
+                log.submission(&id, &sealed)?;
+                log.append(&id, &sealed)?;
+            }
+            drop(log);
+            let log = open()?;
+            let tip = log.history.head(&live).unwrap();
+            let content = log.read(&tip, "content")?.unwrap();
+            let pages = document_pages(&content).unwrap();
+            let mut expected = vec![a.clone(), b.clone(), d.clone()];
+            expected.insert(at + 1, c.clone());
+            assert_eq!(pages, expected);
+            let doc: Value = serde_json::from_slice(&content)?;
+            let meta: Value = serde_json::from_slice(&log.read(&tip, "metadata")?.unwrap())?;
+            assert_eq!(pages[doc["coverPageNumber"].as_u64().unwrap() as usize], d);
+            assert_eq!(pages[meta["lastOpenedPage"].as_u64().unwrap() as usize], c);
+            assert_eq!(doc["cPages"]["lastOpened"]["value"], c);
+            for writer in [&first, &second] {
+                let delivery = log.delivery(writer, false)?.unwrap();
+                let prior = log.read(&delivery.parent, "content")?.unwrap();
+                assert!(log
+                    .installation_pages(&delivery, &prior, &content)
+                    .is_some());
+            }
+        }
+    }
+    Ok(())
+}
