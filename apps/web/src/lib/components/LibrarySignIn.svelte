@@ -49,9 +49,12 @@
         return opened
     }
 
+    // Svelte teardown can see the previous reactive value of imported
+    // when ready() unmounts this form in the same update.
+    let handedOff = false
     onMount(() => {
         void resume(recovering)
-        return () => imported?.library.close()
+        return () => { if (!handedOff) imported?.library.close() }
     })
 
     async function resume(manual = false) {
@@ -97,6 +100,7 @@
             } else if (imported) {
                 await account.prepare(imported.file, method, key, false)
                 opened = imported.library
+                handedOff = true
                 imported = undefined
             } else {
                 const { scope, token } = access

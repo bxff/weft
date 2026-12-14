@@ -349,3 +349,23 @@ test('a Weft password opens encrypted notes on a new computer and stays local', 
     expect(transmitted).toBe(false)
     await other.close()
 })
+
+test('file recovery hands Settings a usable library without a reload', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Recover this notebook')
+    await page.goto('/settings')
+    await button(page, 'Advanced recovery').click()
+    const download = page.waitForEvent('download')
+    await button(page, 'Save recovery key').click()
+    const key = await download
+    await button(page, 'Recover from a file').click()
+    await page.locator('input[type=file][accept*=".weft-key"]').setInputFiles(await key.path())
+    await page.getByLabel('Weft password').fill('Recovery test password')
+    await page.getByLabel('Confirm password').fill('Recovery test password')
+    await button(page, 'Open library').click()
+    await button(page, 'Advanced recovery').click()
+    await expect(button(page, 'Save recovery key')).toBeVisible()
+    const verified = page.waitForEvent('download')
+    await button(page, 'Save recovery key').click()
+    expect((await verified).suggestedFilename()).toBe('library.weft-key')
+})
