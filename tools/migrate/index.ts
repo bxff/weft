@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync 
 import { join, resolve, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { init } from '../../device/revisions/client'
+import { Templates } from '../../device/target/revisions/weft_revisions.js'
 import { catalogue, checkAccount, directory, file, tabletOriginals, type Reader } from './catalogue'
 import { digest, Invalid, json } from './history'
 import { prepare, save } from './library'
@@ -17,7 +18,8 @@ const tables = [
     'page_asset_lineage', 'page_native_ink_reanchors', 'document_imports', 'duplicate_recoveries',
 ]
 type ReadOp = (row: { op: Uint8Array; rawLength: number | null }) => Uint8Array
-function* originals(snapshot: string, user: string, readStoredOp: ReadOp) {
+function* originals(snapshot: string, user: string, readStoredOp: ReadOp, templates: Templates) {
+    let photos = false, skipped = 0
     const db = new Database(snapshot, { readonly: true })
     try {
         let root: string | undefined
@@ -46,12 +48,20 @@ function* originals(snapshot: string, user: string, readStoredOp: ReadOp) {
                     const expected = table === 'pages' ? row.revision : row.sha256 ?? row.etag
                     if (row.size != null && row.size !== bytes.length || expected != null && expected !== digest(bytes))
                         throw new Invalid('Damaged backup data')
+                    if (table === 'assets') photos = true
+                    if (table === 'templates' && row.name !== 'Blank') {
+                        const mime = String(row.mime).split(';')[0]
+                        const kind = mime === 'application/json' ? 'template' : mime === 'image/svg+xml' ? 'svg' : mime === 'image/png' ? 'png' : ''
+                        if (!templates.add(String(row.name), kind, bytes)) skipped++
+                    }
                 }
                 for (const [key, value] of Object.entries(row))
                     if (value instanceof Uint8Array) row[key] = { base64: Buffer.from(value).toString('base64') }
                 yield { kind: 2, bytes: json({ table, row }) }
             }
         }
+        if (photos) console.error('The old relay kept one image per filename. Earlier pages can show a newer photo if the file was replaced.')
+        if (skipped) console.error(`Kept ${skipped} unsupported or oversized templates in the local originals only.`)
     } finally { db.close() }
 }
 
@@ -101,8 +111,9 @@ async function main() {
     const db: Reader & { close(): void } = new CloudStore(snapshot, { readOnly: true })
     try {
         checkAccount(db, user)
+        const templates = Templates.open('', new Uint8Array())
         function* frames() {
-            yield* originals(snapshot, user, readStoredOp)
+            yield* originals(snapshot, user, readStoredOp, templates)
             if (!process.env.WEFT_TABLET) return
             let count = 0
             for (const { bytes, ...row } of tabletOriginals(db, user, snapshot, process.env.WEFT_TABLET)) {
@@ -117,7 +128,7 @@ async function main() {
             save(archive, json(capsule))
             yield* catalogue(db, user, snapshot, process.env.WEFT_TABLET)
         }
-        console.log(await prepare(env('WEFT_RELAY'), cache, key, library()))
+        console.log(await prepare(env('WEFT_RELAY'), cache, key, library(), templates))
     } finally { db.close() }
 }
 

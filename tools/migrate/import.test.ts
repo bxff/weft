@@ -70,6 +70,8 @@ test('the offline copy includes retired pages from just one owner', async () => 
                 { id: doc, name: 'V1', type: 'notebook', pages: [{ id: page }] },
             ] }))
             source.putPage('owner', doc, page, '', ink, 'tablet')
+            source.putTemplate('owner', 'Grid', 'image/svg+xml', Buffer.from('<svg/>'))
+            source.putTemplate('other', 'Private', 'image/svg+xml', Buffer.from('<svg/>'))
             source.putSnapshot('owner', doc, retired, checkpoint)
             source.putSnapshot('other', doc, retired, checkpoint)
             source.appendOps('owner', doc, retired, [wire], 'browser')
@@ -85,7 +87,16 @@ test('the offline copy includes retired pages from just one owner', async () => 
         expect(existsSync(key)).toBe(false)
         rmSync(cache, { recursive: true })
         expect(await run('--prepare')).toBe(0)
-        expect((await Bun.file(key).json()).revision).toMatch(/^[a-f0-9]{64}$/)
+        await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
+        const library = await Bun.file(key).json()
+        const log = new History(Vault.from_hex(library.library, library.key))
+        try {
+            const bytes = await Bun.file(join(cache, 'directory')).bytes()
+            log.receive(library.library, 'new', library.revision, bytes)
+            expect(log.directory_head(library.revision)).toBe(library.revision)
+            expect(JSON.parse(Buffer.from(log.apply(library.revision, bytes, 'templates')!).toString()))
+                .toEqual({ Grid: ['', 'svg', Buffer.from('<svg/>').toString('base64')] })
+        } finally { log.free() }
         expect(await run('--extract-originals')).toBe(0)
         const rows = readFileSync(output, 'utf8').trim().split('\n').map(line => JSON.parse(line).row)
         expect(rows.find(r => r.file === page + '.rm')?.bytes.base64).toBe(Buffer.from(different).toString('base64'))

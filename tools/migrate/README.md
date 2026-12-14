@@ -57,6 +57,8 @@ Save the printed revision ID as `REVISION`. Back up the key file, its `.original
 
 If a synced page or image differs on the tablet, the archive keeps the tablet copy in `tablet_files`. Compare it with the relay copy before switching. Keep the frozen folder for excluded notebooks, unlisted pages and other native files.
 
+The old relay kept the latest photo for each filename. If someone replaced a photo in place, an older revision can show the replacement. The importer copies custom paper into the encrypted library, up to 512 KiB per template and 4 MiB for the encoded collection. It reports any templates it could only keep in the archive.
+
 To inspect that archive, set `WEFT_OUTPUT` to a new private filename and run `bun --no-env-file --no-install tools/migrate/index.ts --extract-originals`. The output contains readable JSON lines with binary fields in base64.
 
 ## Publish

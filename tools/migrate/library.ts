@@ -2,7 +2,7 @@
 // file, kept separately, opens the directory and each notebook it contains.
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { Action, Changes, History, Vault, read_directory } from '../../device/target/revisions/weft_revisions.js'
+import { Action, Changes, History, Vault, read_directory, type Templates } from '../../device/target/revisions/weft_revisions.js'
 import { newNotebookKey } from '../../device/revisions/client'
 import { json, record } from './history'
 
@@ -57,7 +57,7 @@ export function save(path: string, bytes: Uint8Array) {
     sync(dirname(path))
 }
 
-export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item> | AsyncIterable<Item>) {
+export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item> | AsyncIterable<Item>, templates?: Templates) {
     const key = newNotebookKey(relay)
     // The output directory must be new. Its key must live elsewhere.
     realpathSync(dirname(file))
@@ -73,6 +73,8 @@ export async function prepare(relay: string, cache: string, file: string, items:
     try {
         const change = new Changes()
         change.put('directory', undefined, bytes)
+        const paper = templates?.finish()
+        if (paper) change.put('templates', undefined, paper)
         const packet = log.prepare(key.library, 'new', Action.Edit, '', change)
         const revision = Vault.id(packet)
         log.receive(key.library, 'new', revision, packet)

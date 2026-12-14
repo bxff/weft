@@ -1646,16 +1646,24 @@ impl History {
         (self.is_confirmed(&head)
             && self.on_branch(&self.live, pin)
             && self.entries.values().all(|e| {
-                e.header.branch == self.live
-                    && (e.header.action == Action::Rotate && e.files.is_empty()
-                        || matches!(e.header.action, Action::Edit | Action::Rotate)
-                            && e.files.len() == 1
-                            && (e.files.get("directory").is_some_and(|f| f.value.is_some())
-                                || e.header.action == Action::Edit
-                                    && e.parent.is_some()
-                                    && e.files.get("templates").and_then(|f| f.value).is_some_and(
-                                        |v| v.len as usize <= crate::directory::TEMPLATE_LIMIT,
-                                    )))
+                if e.header.branch != self.live {
+                    return false;
+                }
+                let directory = e.files.get("directory").is_some_and(|f| f.value.is_some());
+                let templates = e
+                    .files
+                    .get("templates")
+                    .and_then(|f| f.value)
+                    .is_some_and(|v| v.len as usize <= crate::directory::TEMPLATE_LIMIT);
+                match e.header.action {
+                    Action::Rotate => e.files.is_empty() || directory && e.files.len() == 1,
+                    // An imported library can carry its paper from the first revision.
+                    Action::Edit if e.parent.is_none() => {
+                        directory && (e.files.len() == 1 || e.files.len() == 2 && templates)
+                    }
+                    Action::Edit => e.files.len() == 1 && (directory || templates),
+                    _ => false,
+                }
             }))
         .then_some(head)
     }

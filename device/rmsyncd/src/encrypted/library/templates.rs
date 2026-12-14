@@ -1,75 +1,34 @@
-//! A bounded library attachment, independent of both listings and notebook edits.
-//! Only the original publishing tablet updates a given stem. Peers may add
-//! custom stems, but different firmware bundles must not replace each other.
+//! Publish one bounded attachment independently of notebook edits.
 use super::*;
-use base64::{engine::general_purpose::STANDARD, Engine};
-use std::{io::Read, time::Instant};
-use weft_revisions::{
-    catalogue::{template_name, valid_image},
-    directory::TEMPLATE_LIMIT,
-};
-
-type Bundle = BTreeMap<String, (String, String, String)>;
+use std::time::Instant;
+use weft_revisions::directory::templates::{Templates, FILE_LIMIT};
 
 fn collect(path: &Path, publisher: &str, prior: Option<&[u8]>) -> Option<Vec<u8>> {
     let dir = crate::native_capture::directory(path).ok()?;
-    let mut files: Bundle = match prior {
-        Some(b) => serde_json::from_slice(b).ok()?,
-        None => BTreeMap::new(),
-    };
-    let mut used = prior.map_or(2, <[u8]>::len);
+    let mut templates = Templates::open(publisher, prior.unwrap_or_default()).ok()?;
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(path).ok()?.take(1024).flatten() {
         let file = entry.file_name();
         if let Some((name, "template" | "svg" | "png")) =
             file.to_str().and_then(|f| f.rsplit_once('.'))
         {
-            if template_name(name) && name != "Blank" {
-                names.insert(name.to_string());
+            if templates.accepts(name) {
+                names.insert(name.to_owned());
             }
         }
     }
     for name in names {
-        let previous = files.get(&name);
-        if previous.is_some_and(|(owner, _, _)| owner != publisher) {
-            continue;
-        }
-        let file = ["template", "svg", "png"].into_iter().find_map(|kind| {
-            let file = regular_file(&dir, format!("{name}.{kind}").as_ref(), 512 * 1024).ok()?;
-            let mut bytes = Vec::new();
-            file.take(512 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > 512 * 1024 {
-                return None;
+        for kind in ["template", "svg", "png"] {
+            let path = format!("{name}.{kind}");
+            let data = regular_file(&dir, path.as_ref(), FILE_LIMIT as u64)
+                .and_then(|f| crate::store::read_stable(&f, FILE_LIMIT as u64, None));
+            if data.is_ok_and(|bytes| templates.add(&name, kind, &bytes)) {
+                break;
             }
-            let valid = match kind {
-                "template" => {
-                    serde_json::from_slice::<serde_json::Value>(&bytes).ok()?["items"].is_array()
-                }
-                "svg" => std::str::from_utf8(&bytes).ok()?.contains("<svg"),
-                _ => valid_image("page.png", &bytes),
-            };
-            valid.then(|| {
-                (
-                    publisher.to_owned(),
-                    kind.to_owned(),
-                    STANDARD.encode(bytes),
-                )
-            })
-        });
-        let Some(file) = file else { continue };
-        let size = |v| serde_json::to_vec(v).ok().map(|b| b.len());
-        let next = if let Some(previous) = previous {
-            used - size(previous)?
-        } else {
-            used + serde_json::to_vec(&name).ok()?.len() + 2
-        } + size(&file)?;
-        if next <= TEMPLATE_LIMIT {
-            used = next;
-            files.insert(name, file);
         }
     }
-    let next = serde_json::to_vec(&files).ok()?;
-    (!files.is_empty() && Some(next.as_slice()) != prior).then_some(next)
+    let next = templates.finish()?;
+    (Some(next.as_slice()) != prior).then_some(next)
 }
 
 impl Directory {
@@ -98,6 +57,7 @@ impl Directory {
 
 #[test]
 fn templates_use_one_source_per_stem_and_bound_the_collection() -> io::Result<()> {
+    use weft_revisions::directory::{templates::Bundle, TEMPLATE_LIMIT};
     let scratch = tempfile::tempdir()?;
     let root = scratch.path().canonicalize()?;
     let grid = root.join("Grid.template");
@@ -105,7 +65,8 @@ fn templates_use_one_source_per_stem_and_bound_the_collection() -> io::Result<()
     fs::write(root.join("Grid.svg"), "<svg/>")?;
     fs::write(root.join("Blank.svg"), "<svg/>")?;
     std::os::unix::fs::symlink(&grid, root.join("Linked.template"))?;
-    let first = collect(&root, "one", None).unwrap();
+    let imported = collect(&root, "", None).unwrap();
+    let first = collect(&root, "one", Some(&imported)).unwrap();
     let files: Bundle = serde_json::from_slice(&first)?;
     assert_eq!(files.len(), 1);
     assert_eq!(files["Grid"].1, "template");
