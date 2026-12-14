@@ -107,6 +107,8 @@ Use the new recovery code in your other browsers. Set up your password or passke
 
 After reconnecting a tablet or changing the library key, use the newly downloaded `updated-tablet.json` on that same tablet. If your browser added a number to the filename, use the actual path below. Connect over USB and [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) if you use paired sync.
 
+Setup replaces the tablet’s sync settings. The command below uses a 500 ms stroke save delay and disables automatic reinstall after firmware updates. To keep a custom delay, add `--store-timeout` followed by your previous value in milliseconds. Omit `--no-auto-reinstall` only if you already used automatic reinstall with a source build and the tablet has no separate firmware guard.
+
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor

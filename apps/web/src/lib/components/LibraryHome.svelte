@@ -55,9 +55,9 @@
             <p role="alert">Couldn’t save the last edit in this browser. Keep this tab open and try again.</p>
             <button class="wf-link" onclick={() => select(incoming)}>Retry save</button>
         {/if}
-        <main hidden={!!leaving} inert={!!leaving}>
+        <main class:updating={updateWaiting && !leaving} hidden={!!leaving} inert={!!leaving}>
             {#if updateWaiting}
-                <p role="status" class="mb-3 text-gray-7">An offline update is ready. Finish saving your edits, then close all Weft tabs and reopen Weft before going offline.</p>
+                <p role="status" class="mb-3 text-sm text-gray-7">Offline update ready. Save your edits, then close all Weft tabs and reopen Weft before going offline.</p>
             {/if}
             {#if access}
                 {#key access.signal}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
@@ -71,3 +71,22 @@
         </main>
     </div>
 </div>
+
+<style>
+    main.updating:has(:global(.wf-notebook.fixed)) {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+    }
+    main.updating:has(:global(.wf-notebook.fixed)) > p {
+        margin: 0;
+        padding: 4px 12px;
+    }
+    /* Keep the fixed canvas and its controls below the notice, even when it wraps. */
+    main.updating :global(.wf-notebook.fixed) {
+        position: relative;
+        flex: 1;
+        contain: layout;
+    }
+</style>

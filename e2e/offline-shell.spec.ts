@@ -11,7 +11,14 @@ test('a waiting notebook update asks users to finish their edits and close Weft'
     })
     await createLibrary(page)
     await expect.poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.ready).waiting)).toBe(true)
-    await expect(page.getByText(/close all Weft tabs/)).toBeVisible()
+    const notice = page.getByText(/close all Weft tabs/)
+    await expect(notice).toBeVisible()
+    await createItem(page, 'Updating')
+    await openNotebook(page, 'Updating')
+    await page.reload()
+    await expect(page.locator('.tl-canvas')).toBeVisible()
+    // A full-screen canvas can cover a notice that still passes toBeVisible().
+    await notice.click({ trial: true })
     expect(await page.evaluate(() => navigator.serviceWorker.controller?.scriptURL)).toContain('?previous')
 })
 
