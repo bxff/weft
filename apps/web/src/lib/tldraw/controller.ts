@@ -12,6 +12,7 @@ import {
     defaultHandleExternalTldrawContent,
     getDisplayValues,
     isShapeId,
+    isEqual,
     Mat,
     T,
     getIndexBelow,
@@ -59,7 +60,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { pageText, RefResolver, type ImageMoveOp } from '@weft/sync-engine'
+import { pageText, RefResolver, type ImageMoveOp, type NativeReplacement, type RestoreInk } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -121,6 +122,70 @@ const STROKE_SIZES: Record<string, number> = { s: 2, m: 3.5, l: 5, xl: 10 }
 function isReplayingHistory(editor: Editor): boolean {
     return (editor as Editor & { isReplayingHistory(): boolean }).isReplayingHistory()
 }
+
+// tldraw replays whole records, including fields the local gesture never
+// touched. Apply only its own changes against a still-matching predecessor.
+// In particular, Store.applyDiff would recreate a deleted shape on update.
+function guardHistory(editor: Editor) {
+    const store = editor.store
+    const apply = store.applyDiff
+    // A skipped delete must not authorize the opposite replay to add it back.
+    const skipped = new WeakSet<TLShape>()
+    const pose = ({ x, y, rotation, parentId }: TLShape) => ({ x, y, rotation, parentId })
+    const fields = (shape: TLShape) => ({ type: shape.type, ...pose(shape), props: shape.props, opacity: shape.opacity, index: shape.index })
+    const guarded: typeof apply = (diff, options) => {
+        if (!isReplayingHistory(editor)) return apply.call(store, diff, options)
+        const { added, updated, removed } = diff
+        for (const next of Object.values(added)) {
+            if (next.typeName === 'shape' && (skipped.has(next) || editor.getShape(next.id))) {
+                skipped.add(next)
+                delete added[next.id]
+            }
+        }
+        for (const prior of Object.values(removed)) {
+            if (prior.typeName !== 'shape') continue
+            const live = editor.getShape(prior.id)
+            if (skipped.has(prior) || !live || live.meta.detached || !isEqual(fields(live), fields(prior))) {
+                skipped.add(prior)
+                delete removed[prior.id]
+            }
+        }
+        for (const [from, to] of Object.values(updated)) {
+            if (from.typeName !== 'shape' || to.typeName !== 'shape') continue
+            const live = editor.getShape(from.id)
+            if (!live || live.type !== from.type || live.meta.detached) {
+                delete updated[from.id]
+                continue
+            }
+            // Native geometry has its own anchor and source generation check.
+            if (live.meta.rmBrush || live.type === 'device-text') continue
+            const target = { ...live }
+            if (!isEqual(pose(from), pose(to)) && isEqual(pose(from), pose(live))) Object.assign(target, pose(to))
+            for (const key of ['props', 'index', 'opacity', 'isLocked'] as const) {
+                if (!isEqual(from[key], to[key]) && isEqual(from[key], live[key])) Object.assign(target, { [key]: to[key] })
+            }
+            if (isEqual(target, live)) delete updated[from.id]
+            else updated[from.id] = [live, target]
+        }
+        apply.call(store, diff, options)
+    }
+    store.applyDiff = guarded
+    return () => { if (store.applyDiff === guarded) store.applyDiff = apply }
+}
+
+// One gesture can update content, opacity and paint order together. Retain
+// the first stroke's metadata until completion and the original edit clocks
+// across projection retries. Native moves use their original geometry instead.
+type OverlayEdit = {
+    kind: 'overlay'
+    version: OpVersion
+    projection: 'metadata' | 'drawing' | 'content' | 'deferred'
+    index?: IndexKey
+    opacity?: { opacity: number; opacityVersion: OpVersion }
+    repaint?: boolean
+}
+type Gesture = OverlayEdit | { kind: 'restore' } | { kind: 'image' } | { kind: 'ink'; before: TLDrawShape | null }
+type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Gesture | undefined }
 
 const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
 const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note'])
@@ -222,17 +287,10 @@ export class StudioController {
     onLayersChanged: (() => void) | null = null
     /** Refresh the page size after journal and text updates. */
     onMetaChanged: (() => void) | null = null
-    private pendingShapeIds = new Set<string>()
-    private deferredTextProjection = new Set<string>()
-    private readonly deferredOpacityRepaints = new Set<string>()
-    private readonly pendingOpacityWrites = new Map<string, { opacity: number; opacityVersion: OpVersion }>()
-    private pendingBrowserOrder = new Map<string, IndexKey>()
-    private metadataOnlyShapeIds = new Set<string>()
+    private pending = new Map<TLShapeId, ShapeEdit>()
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
-    private pendingImageMoves = new Set<TLShapeId>()
-    private pendingDeletes = new Map<string, OpVersion>()
-    private pendingShapeVersions = new Map<string, OpVersion>()
+    private erased = new Map<TLShapeId, RestoreInk>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -241,9 +299,6 @@ export class StudioController {
     /** Anchor offset (ink units) each rendered ink shape was placed with —
      *  renderInkItems shifts the shape by the DELTA when the text reflows. */
     private inkShapeOff = new Map<string, { dx: number; dy: number }>()
-    /** Tablet-ink strokes the user moved/resized in the editor; flush bakes
-     *  the transform into the doc (tombstone + re-add with moveId). */
-    private pendingInkTransforms = new Map<string, TLDrawShape | null>()
     private disposed = false
     private flushing: Promise<void> | null = null
     private sceneRebuildPending = false
@@ -255,6 +310,7 @@ export class StudioController {
     private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText'] } | null = null
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
+    private releaseHistory?: () => void
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
@@ -285,6 +341,7 @@ export class StudioController {
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
+        this.releaseHistory = guardHistory(editor)
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
                 if (source !== 'user' || !isReplayingHistory(this.editor) || !previous.meta.rmBrush) return next
@@ -338,9 +395,12 @@ export class StudioController {
                     }
                 }
                 for (const record of Object.values(changes.removed)) {
-                    const shape = record as TLShape
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
-                    if (shape.typeName === 'shape') this.pendingDeletes.set(shape.id, this.shapeEditVersion(shape.id))
+                    if (record.typeName !== 'shape') continue
+                    const prior = this.pending.get(record.id)
+                    if (prior?.kind !== 'delete') {
+                        this.pending.set(record.id, { kind: 'delete', version: this.shapeEditVersion(record.id), interrupted: prior })
+                    }
                 }
                 this.schedule()
             },
@@ -366,11 +426,9 @@ export class StudioController {
     }
 
     private hasOnlyFreshCompletedDraws(): boolean {
-        if (!this.pendingShapeIds.size || this.pendingDeletes.size ||
-            this.pendingImageMoves.size || this.pendingInkTransforms.size ||
-            [...this.pendingOpacityWrites.keys()].some(id => !this.pendingShapeIds.has(id))) return false
-        return [...this.pendingShapeIds].every(id => {
-            const shape = this.editor.getShape(id as TLShapeId)
+        return this.pending.size > 0 && [...this.pending].every(([id, edit]) => {
+            if (edit.kind !== 'overlay') return false
+            const shape = this.editor.getShape(id)
             return shape?.type === 'draw' && (shape as TLDrawShape).props.isComplete &&
                 !shape.meta.rmBrush && !this.projectedShapeIds.has(id)
         })
@@ -413,7 +471,7 @@ export class StudioController {
         }
         const toDelete: TLShapeId[] = []
         for (const [key, id] of this.inkShapes) {
-            if (!loose.has(key) && !this.pendingImageMoves.has(id)) {
+            if (!loose.has(key) && this.pending.get(id)?.kind !== 'image') {
                 toDelete.push(id)
                 this.dropInkBinding(key)
             }
@@ -436,8 +494,9 @@ export class StudioController {
 
     private missingProjectionFonts(): Set<ProjectionFontKey> {
         const missing = new Set<ProjectionFontKey>()
-        for (const id of this.pendingShapeIds) {
-            const shape = this.editor.getShape(id as TLShapeId)
+        for (const [id, edit] of this.pending) {
+            if (edit.kind !== 'overlay' || edit.projection === 'drawing' || edit.projection === 'metadata') continue
+            const shape = this.editor.getShape(id)
             if (!shape) continue
             for (const key of projectionKeys(shape)) {
                 if (!this.fonts.get(key)) missing.add(key)
@@ -489,6 +548,7 @@ export class StudioController {
         this.disposed = true
         // editor is shared and persistent: drop the store listener so a
         // switched-away controller stops reacting to the next page's edits
+        this.releaseHistory?.()
         this.anchorHistoryUnsub?.()
         this.anchorHistoryUnsub = null
         this.storeUnsub?.()
@@ -684,7 +744,7 @@ export class StudioController {
         // Drain its listeners now, and don't yield between this check and the
         // wipe: moves/deletes still need their original native ink bindings.
         this.editor.store._flushHistory()
-        if (this.hasQueuedShapeEdits) return false
+        if (this.pending.size > 0) return false
         this.sceneRebuildPending = false
         this.refreshTextLayout()
         this.syncDeviceTextShape()
@@ -728,18 +788,17 @@ export class StudioController {
             // an un-flushed local edit lives only in the editor until its
             // debounce projects it: never wipe it. The device-text shape is
             // owned by syncDeviceTextShape, not here.
-            if (this.hasUnprojectedShape(s.id) || s.id === ('shape:device-text' as TLShapeId)) continue
+            if (s.id === ('shape:device-text' as TLShapeId)) continue
             const inkKey = inkIdToKey.get(s.id)
             if (inkKey !== undefined) {
                 // tablet ink whose item left the doc (erase / re-key), except an
                 // rm-image being moved/resized now: leave it under the pointer
                 // until the flush can resolve its exact source.
-                if (!wantInk.has(inkKey) && !this.pendingImageMoves.has(s.id)) toDelete.push(s.id)
+                if (!wantInk.has(inkKey) && this.pending.get(s.id)?.kind !== 'image') toDelete.push(s.id)
                 continue
             }
-            // a stroke being drawn now is neither pending (enqueues on
-            // isComplete) nor in the overlay; deleting it chops the stroke
-            // under the pen (echoes land every 1-2s while drawing).
+            if (this.pending.has(s.id)) continue
+            // The first stroke event may not have reached our listener yet.
             if (
                 (s.type === 'draw' || s.type === 'highlight') &&
                 !(s as TLDrawShape).props.isComplete
@@ -762,7 +821,7 @@ export class StudioController {
         // keep inkShapes consistent with the new doc for renderInkItems' has()
         // (spare a mid-move rm-image's binding for the same reason as above)
         for (const [key, id] of [...this.inkShapes]) {
-            if (!wantInk.has(key) && !this.pendingImageMoves.has(id)) this.dropInkBinding(key)
+            if (!wantInk.has(key) && this.pending.get(id)?.kind !== 'image') this.dropInkBinding(key)
         }
         this.remote(() => {
             if (toDelete.length) this.editor.deleteShapes(toDelete)
@@ -831,7 +890,7 @@ export class StudioController {
     private restoreOverlayArrowLinks(): void {
         for (const shape of this.session.currentOverlay.shapes) {
             const id = shape.shapeId as TLShapeId
-            if (shape.kind === 'arrow' && shape.state === 'live' && !this.hasUnprojectedShape(id) &&
+            if (shape.kind === 'arrow' && shape.state === 'live' && !this.pending.has(id) &&
                 shape.props && typeof shape.props === 'object') {
                 restoreArrowLinks(this.editor, id, shape.props)
             }
@@ -880,7 +939,7 @@ export class StudioController {
         const indices = [...orderWrites.values()]
         const persisted = new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
         for (const [shapeId, { accepted, displayed }] of this.browserOrderTies) {
-            if (orderWrites.has(shapeId) || this.pendingBrowserOrder.has(shapeId) ||
+            if (orderWrites.has(shapeId) || this.pending.has(shapeId as TLShapeId) ||
                 !indices.some(index => index > accepted && index < displayed)) continue
             const stored = persisted.get(shapeId)
             const live = this.editor.getShape(shapeId as TLShapeId)
@@ -892,15 +951,15 @@ export class StudioController {
     /** SDK keys can coincide on concurrent writers. Resolve only the display
      * keys, with a stable tie-break and without changing native records. */
     private applyBrowserOrderTies(): void {
-        this.browserOrderNeedsRefresh = this.pendingShapeIds.size > 0 || this.pendingDeletes.size > 0
+        this.browserOrderNeedsRefresh = this.pending.size > 0
         const keys = new Map<IndexKey, TLShape[]>()
         const bounds = new Set<IndexKey>()
         const acceptedIds = new Set<string>()
         const retained = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
-        const pendingSlots = [...this.pendingBrowserOrder.values()]
+        const pendingSlots = [...this.pending.values()].flatMap(edit => edit.kind === 'overlay' && edit.index ? [edit.index] : [])
         let differs = false
         for (const { shapeId, browserIndex } of this.session.currentOverlay.shapes) {
-            if (this.pendingShapeIds.has(shapeId) || this.pendingDeletes.has(shapeId)) {
+            if (this.pending.has(shapeId as TLShapeId)) {
                 const tie = this.browserOrderTies.get(shapeId)
                 if (tie) retained.set(shapeId, tie)
                 continue
@@ -1192,7 +1251,7 @@ export class StudioController {
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
                     (!lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
-                if (selected?.has(existing) || this.pendingInkTransforms.has(existing) || this.pendingImageMoves.has(existing)) {
+                if (selected?.has(existing) || this.pending.has(existing)) {
                     if (lineChanged || prev.dx !== off.dx || prev.dy !== off.dy || item.kind === 'image') {
                         this.pendingAnchorReflow = true
                         this.schedule()
@@ -1454,17 +1513,35 @@ export class StudioController {
 
     // ----- local edits -> engine -----
 
+    private editOverlay(id: TLShapeId): OverlayEdit {
+        const prior = this.pending.get(id)
+        const version = this.shapeEditVersion(id)
+        if (prior?.kind === 'overlay') {
+            prior.version = version
+            return prior
+        }
+        const edit: OverlayEdit = { kind: 'overlay', version, projection: 'metadata' }
+        this.pending.set(id, edit)
+        return edit
+    }
+
     private queueArrow(id: TLShapeId): void {
         const arrow = this.editor.getShape(id)
-        if (arrow?.type !== 'arrow' || arrow.meta.detached) return
-        this.metadataOnlyShapeIds.delete(id)
-        this.pendingShapeIds.add(id)
-        this.pendingShapeVersions.set(id, this.shapeEditVersion(id))
+        if (arrow?.type === 'arrow' && !arrow.meta.detached) this.editOverlay(id).projection = 'content'
     }
 
     private noteChange(record: TLShape, before?: TLShape): void {
         if (record.typeName !== 'shape') return
-        const canceledDelete = this.pendingDeletes.delete(record.id)
+        const prior = this.pending.get(record.id)
+        if (prior?.kind === 'delete') {
+            // Undo before the erase flushes resumes any earlier gesture.
+            if (prior.interrupted) this.pending.set(record.id, prior.interrupted)
+            else this.pending.delete(record.id)
+        }
+        if (record.meta.rmBrush && !before) {
+            if (prior?.kind !== 'delete' && this.erased.has(record.id)) this.pending.set(record.id, { kind: 'restore' })
+            return
+        }
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
             record.rotation === before.rotation && record.parentId === before.parentId) {
             if (record.type === 'draw' && before.type === 'draw' &&
@@ -1473,14 +1550,12 @@ export class StudioController {
             if (record.type === 'image' && before.type === 'image' &&
                 record.props.w === before.props.w && record.props.h === before.props.h) return
         }
-        if (
-            record.type === 'image' &&
-            (record.meta as { rmBrush?: string })?.rmBrush === 'rm-image'
-        ) {
-            // Restoring a deletion that never reached the document keeps the
-            // original native item. A real move already in the queue still runs.
-            if (!before && canceledDelete) return
-            this.pendingImageMoves.add(record.id)
+        if (record.meta.rmBrush) {
+            if (record.type === 'image' && record.meta.rmBrush === 'rm-image') {
+                this.pending.set(record.id, { kind: 'image' })
+            } else if (record.type === 'draw' && this.pending.get(record.id)?.kind !== 'ink') {
+                this.pending.set(record.id, { kind: 'ink', before: before?.type === 'draw' ? before : null })
+            }
             return
         }
         // A FRAME is a true clipping container: its children are frame-local, so
@@ -1494,49 +1569,33 @@ export class StudioController {
             for (const id of this.editor.getShapeAndDescendantIds([record.id])) {
                 const d = this.editor.getShape(id)
                 if (d && SYNCABLE.has(d.type) && !(d.meta as { rmBrush?: string })?.rmBrush) {
-                    this.pendingShapeIds.add(d.id)
-                    this.pendingShapeVersions.set(d.id, this.shapeEditVersion(d.id))
+                    this.editOverlay(d.id).projection = 'content'
                 }
             }
             return
         }
         if (!SYNCABLE.has(record.type)) return
-        if ((record.meta as { rmBrush?: string })?.rmBrush) {
-            // tablet ink is engine-owned EXCEPT a user move/resize/rotate:
-            // bake that transform back into the doc on the next flush
-            if (record.type === 'draw' && !this.pendingInkTransforms.has(record.id)) {
-                this.pendingInkTransforms.set(record.id, before?.type === 'draw' ? before : null)
-            }
-            return
-        }
         // a detached shape is FROZEN: re-projecting it would re-render stale
         // props over the tablet's diverged ink and push erased strokes back
         // to the device. Only an explicit RE-ATTACH re-projects it.
         if ((record.meta as { detached?: boolean })?.detached) return
         // Store user intent before any display mask or asynchronous projection.
-        const stamp = this.shapeEditVersion(record.id)
-        const changedOpacity = !before || before.opacity !== record.opacity
-        if (changedOpacity) {
-            this.pendingOpacityWrites.set(record.id, { opacity: record.opacity, opacityVersion: stamp })
+        const edit = this.editOverlay(record.id)
+        if (!before || before.opacity !== record.opacity) {
+            edit.opacity = { opacity: record.opacity, opacityVersion: edit.version }
         }
-        // The first freehand event sets the index. Completion only updates the stroke.
-        const changedOrder = isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)
-        if (changedOrder) this.pendingBrowserOrder.set(record.id, record.index)
-        // freehand shapes (draw, highlight) only sync once the stroke is done
-        if (
-            (record.type === 'draw' || record.type === 'highlight') &&
-            !(record as TLDrawShape).props.isComplete
-        )
+        if (isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)) {
+            edit.index = record.index
+        }
+        if ((record.type === 'draw' || record.type === 'highlight') && !(record as TLDrawShape).props.isComplete) {
+            edit.projection = 'drawing'
             return
-        if (changedOrder || changedOpacity || this.metadataOnlyShapeIds.has(record.id)) {
-            const sameProjection = before && before.parentId === record.parentId && before.type === record.type &&
-                before.x === record.x && before.y === record.y && before.rotation === record.rotation &&
-                (before.props === record.props || JSON.stringify(before.props) === JSON.stringify(record.props))
-            if (!sameProjection) this.metadataOnlyShapeIds.delete(record.id)
-            else if (!this.pendingShapeIds.has(record.id)) this.metadataOnlyShapeIds.add(record.id)
         }
-        this.pendingShapeIds.add(record.id)
-        this.pendingShapeVersions.set(record.id, stamp)
+        // A metadata change never cancels an earlier content projection.
+        if (edit.projection === 'metadata' && (edit.index || edit.opacity) && before &&
+            before.parentId === record.parentId && before.type === record.type && before.x === record.x &&
+            before.y === record.y && before.rotation === record.rotation && isEqual(before.props, record.props)) return
+        edit.projection = 'content'
     }
 
     private schedule(): void {
@@ -1545,19 +1604,14 @@ export class StudioController {
         this.debounce = setTimeout(() => void this.flush().catch(() => {}), EDIT_DEBOUNCE_MS)
     }
 
-    private hasUnprojectedShape(shapeId: string): boolean {
-        return this.pendingShapeIds.has(shapeId) || this.pendingDeletes.has(shapeId)
-    }
-
     private deferOpacityWhilePending(id: string): boolean {
-        if (!this.hasUnprojectedShape(id)) return false
-        this.deferredOpacityRepaints.add(id)
-        return true
+        const edit = this.pending.get(id as TLShapeId)
+        if (edit?.kind === 'overlay') edit.repaint = true
+        return edit?.kind === 'overlay' || edit?.kind === 'delete'
     }
 
-    private get hasQueuedShapeEdits(): boolean {
-        return this.pendingShapeIds.size > 0 || this.pendingDeletes.size > 0 ||
-            this.pendingImageMoves.size > 0 || this.pendingInkTransforms.size > 0
+    private get hasDeferredText(): boolean {
+        return [...this.pending.values()].some(edit => edit.kind === 'overlay' && edit.projection === 'deferred')
     }
 
     private trackCommand(work: Promise<void>): Promise<void> {
@@ -1620,7 +1674,7 @@ export class StudioController {
         this.editor?.store._flushHistory()
         return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== null ||
             !!this.deviceTextConflict || !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
-            !!this.flushing || this.hasQueuedShapeEdits
+            !!this.flushing || this.pending.size > 0
     }
 
     /** Keep the outgoing editor alive until its completed edits reach local storage. */
@@ -1644,8 +1698,10 @@ export class StudioController {
                 await this.flush()
                 if (this.disposed) return
                 const missingFont = this.missingProjectionFonts().size > 0
-                const gestureInProgress = (this.pendingInkTransforms.size || this.pendingImageMoves.size) && this.editor.inputs.getIsPointing()
-                if (missingFont || this.deferredTextProjection.size || gestureInProgress) throw new Error('Some edits could not be projected yet')
+                const gestureInProgress = [...this.pending.values()].some(edit =>
+                    edit.kind === 'overlay' ? edit.projection === 'drawing' :
+                        (edit.kind === 'ink' || edit.kind === 'image') && this.editor.inputs.getIsPointing())
+                if (missingFont || this.hasDeferredText || gestureInProgress) throw new Error('Some edits could not be projected yet')
                 const failure = this.saveFailure
                 await this.session.savePending()
                 if (this.disposed) return
@@ -1664,12 +1720,12 @@ export class StudioController {
         if (this.flushing) return this.flushing.then(
             () => this.flush(stageDraw),
             (error) => {
-                if (stageDraw && !this.disposed && this.hasQueuedShapeEdits) this.schedule()
+                if (stageDraw && !this.disposed && this.pending.size > 0) this.schedule()
                 throw error
             },
         )
         if (stageDraw && !this.hasOnlyFreshCompletedDraws()) {
-            if (this.hasQueuedShapeEdits) this.schedule()
+            if (this.pending.size > 0) this.schedule()
             return Promise.resolve()
         }
         const work = this.flushBatch(stageDraw)
@@ -1677,7 +1733,7 @@ export class StudioController {
         const clear = () => { if (this.flushing === work) this.flushing = null }
         void work.then(() => {
             clear()
-            if (!this.disposed && !this.deferredTextProjection.size) this.opts.notebook.pendingText?.(false)
+            if (!this.disposed && !this.hasDeferredText) this.opts.notebook.pendingText?.(false)
             this.rebuildSceneWhenIdle()
             this.finishDrawStageIfDrained()
         }, clear).catch(() => {})
@@ -1689,7 +1745,7 @@ export class StudioController {
         // if mixed work joins while a prior write commits. A resolved fast
         // path is not a durability signal. Only a successful drain is.
         if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
-            this.flushing || this.hasQueuedShapeEdits) return
+            this.flushing || this.pending.size > 0) return
         this.drawStagePending = false
         this.opts.notebook.status('Saved in this browser.')
     }
@@ -1711,124 +1767,87 @@ export class StudioController {
         }
         const ops: LocalOp[] = []
 
-        for (const [shapeId, version] of this.pendingDeletes) {
-            this.deferredOpacityRepaints.delete(shapeId)
-            this.pendingShapeIds.delete(shapeId)
-            this.deferredTextProjection.delete(shapeId)
-            this.pendingShapeVersions.delete(shapeId)
-            this.pendingOpacityWrites.delete(shapeId)
-            this.pendingBrowserOrder.delete(shapeId)
-            this.metadataOnlyShapeIds.delete(shapeId)
-            // overlay shape?
-            if (this.session.currentOverlay.shapes.some((s) => s.shapeId === shapeId)) {
-                ops.push({ type: 'remove-shape', shapeId, version })
-                continue
-            }
-            // tablet ink?
-            const entry = [...this.inkShapes.entries()].find(([, id]) => id === shapeId)
-            if (entry) {
-                const [key] = entry
-                this.dropInkBinding(key)
-                const [authorUuid, clock] = splitKey(key)
-                ops.push({ type: 'remove-ink', items: [{ authorUuid, clock }] })
+        // Detach the batch before any journal await. New gestures always
+        // enter a fresh queue. Deferred edits keep all their fields.
+        const batch = this.pending
+        this.pending = new Map()
+        const overlay = new Map<TLShapeId, OverlayEdit>()
+        const replacements = new Map<TLShapeId, NativeReplacement>()
+        const inkMoves = new Map<TLShapeId, TLDrawShape | null>()
+        let deleting = false
+        let moving = false
+        for (const [id, edit] of batch) {
+            if (edit.kind === 'delete') {
+                deleting = true
+                if (this.session.currentOverlay.shapes.some(s => s.shapeId === id)) {
+                    ops.push({ type: 'remove-shape', shapeId: id, version: edit.version })
+                }
+            } else if (edit.kind === 'overlay') {
+                if (edit.projection === 'drawing') this.pending.set(id, edit)
+                else overlay.set(id, edit)
+            } else if (this.editor.getShape(id)) {
+                // Undo creates a fresh native item. A subsequent move must wait
+                // for the new binding and the end of the pointer gesture.
+                const restore = this.erased.get(id)
+                if (restore) replacements.set(id, restore)
+                if (edit.kind === 'restore') continue
+                if (restore || this.editor.inputs.getIsPointing()) {
+                    this.pending.set(id, edit)
+                    moving = true
+                } else if (edit.kind === 'ink') inkMoves.set(id, edit.before)
+                else {
+                    const op = this.projectImageMove(id)
+                    if (op) replacements.set(id, op)
+                }
             }
         }
-        this.pendingDeletes.clear()
-
-        // Wait for the end of a native gesture before capturing its geometry.
-        // Reflow may have arrived while the SDK still held its start positions.
-        const imageMoves = new Map<string, ImageMoveOp>()
-        let inkTransformKeys: string[] = []
-        if (!this.editor.inputs.getIsPointing()) {
-            for (const shapeId of this.pendingImageMoves) {
-                const op = this.projectImageMove(shapeId)
-                if (!op) continue
-                ops.push(op)
-                imageMoves.set(shapeId, op)
-            }
-            this.pendingImageMoves.clear()
-            inkTransformKeys = this.projectInkTransforms(ops)
-            this.pendingInkTransforms.clear()
-        } else if (this.pendingInkTransforms.size || this.pendingImageMoves.size) {
-            // Release need not produce a store change of its own.
-            this.schedule()
-        }
-
-        // Snapshot the queue after any pending font load so projection uses
-        // current editor records.
-        const batch = this.pendingShapeIds
-        this.pendingShapeIds = new Set()
-        const versions = this.pendingShapeVersions
-        this.pendingShapeVersions = new Map()
-        const opacityBatch = new Map<string, { opacity: number; opacityVersion: OpVersion }>()
-        for (const id of batch) {
-            const write = this.pendingOpacityWrites.get(id)
-            if (write) opacityBatch.set(id, write)
-            this.pendingOpacityWrites.delete(id)
-        }
-        const orderBatch = new Map(this.pendingBrowserOrder)
-        const metadataOnly = this.metadataOnlyShapeIds
-        this.metadataOnlyShapeIds = new Set()
-        const orders = orderBatch.size > 0
-            ? new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape])) : undefined
-        let retries = 0
+        if (moving) this.schedule() // pointer release may emit no store change
+        if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
+        for (const op of replacements.values()) ops.push(op)
+        const inkTransformKeys = this.projectInkTransforms(ops, inkMoves)
         const projected: string[] = []
-        for (const shapeId of this.projectionOrder(batch)) {
-            const shape = this.editor.getShape(shapeId as TLShapeId)
-            this.deferredTextProjection.delete(shapeId)
-            if (!shape) continue
-            const opacityWrite = opacityBatch.get(shapeId)
-            const editVersion = versions.get(shapeId) ?? this.shapeEditVersion(shapeId)
-            // noteChange skips detached shapes at ENQUEUE time, but a detach
-            // arriving inside the debounce window slips past it — projecting
-            // then re-renders stale props over the tablet's diverged ink and
-            // silently re-attaches (the D8 hazard the skip exists for).
-            if ((shape.meta as { detached?: boolean })?.detached) continue
-            const index = orderBatch.get(shapeId)
-            const captureOrder = index === shape.index && this.pendingBrowserOrder.get(shapeId) === index
-            const stored = orders?.get(shapeId)
-            const orderVersion = captureOrder && isPageId(shape.parentId) ? editVersion : undefined
-            if (metadataOnly.has(shapeId)) {
-                if (opacityWrite) ops.push({ type: 'set-opacity', shapeId, opacity: opacityWrite.opacity, version: opacityWrite.opacityVersion })
-                if (stored && orderVersion && index !== undefined && stored.browserIndex !== index) {
-                    ops.push({ type: 'set-browser-index', shapeId, index, version: orderVersion })
+        let orders: Map<string, OverlayShape> | undefined
+        for (const shapeId of this.projectionOrder(overlay)) {
+            const shape = this.editor.getShape(shapeId)
+            // A tablet detach can arrive between capture and projection.
+            if (!shape || shape.meta.detached) continue
+            const edit = overlay.get(shapeId)!
+            const { index, version, opacity } = edit
+            const orderVersion = index === shape.index && isPageId(shape.parentId) ? version : undefined
+            if (edit.projection === 'metadata') {
+                if (opacity) ops.push({ type: 'set-opacity', shapeId, opacity: opacity.opacity, version: opacity.opacityVersion })
+                if (orderVersion && index !== undefined) {
+                    orders ??= new Map(this.session.currentOverlay.shapes.map(s => [s.shapeId, s]))
+                    const stored = orders.get(shapeId)
+                    if (stored && stored.browserIndex !== index) ops.push({ type: 'set-browser-index', shapeId, index, version })
                 }
                 continue
             }
             const op = this.projectionReady(shape)
-                ? this.projectShape(shape, orderVersion, opacityWrite, editVersion)
+                ? this.projectShape(shape, orderVersion, opacity, version)
                 : RETRY_TEXT_PROJECTION
             if (op === RETRY_TEXT_PROJECTION) {
-                this.deferredTextProjection.add(shapeId)
-                this.pendingShapeIds.add(shapeId)
-                this.pendingShapeVersions.set(shapeId, editVersion)
-                if (opacityWrite && !this.pendingOpacityWrites.has(shapeId)) this.pendingOpacityWrites.set(shapeId, opacityWrite)
-                retries++
-                continue
-            }
-            if (op) {
+                edit.projection = 'deferred'
+                this.pending.set(shapeId, edit)
+            } else if (op) {
                 ops.push(op)
                 projected.push(shapeId)
             }
         }
-        if (retries > 0) {
+        if (this.hasDeferredText) {
             this.opts.notebook.pendingText?.(true)
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
         }
 
-        for (const id of batch) {
-            if (!this.pendingShapeIds.has(id) && this.pendingBrowserOrder.get(id) === orderBatch.get(id)) {
-                this.pendingBrowserOrder.delete(id)
-            }
-        }
         if (ops.length && !this.disposed) {
             const orderChanged = ops.some(op => op.type === 'set-browser-index' ||
                 (op.type === 'upsert-shape' && op.shape.browserIndex !== undefined))
             if (orderChanged) this.collectSplitBrowserTies(ops)
             await this.applyLocal(ops, () => {
                 if (this.disposed) return
-                if (imageMoves.size) this.rebindMovedImages(imageMoves)
+                if (inkTransformKeys.length) this.rebindTransformedInk(inkTransformKeys)
+                if (replacements.size) this.rebindNative(replacements)
                 for (const id of projected) this.projectedShapeIds.add(id)
                 const accepted = this.session.currentOverlay
                 const wonByPeer = ops.some(op => {
@@ -1846,10 +1865,9 @@ export class StudioController {
                 if (orderChanged || this.browserOrderNeedsRefresh || this.browserOrderTies.size > 0) {
                     this.remote(() => this.applyBrowserOrderTies())
                 }
-                if (inkTransformKeys.length > 0) this.rebindTransformedInk(inkTransformKeys)
             })
         }
-        if (!this.disposed && this.deferredOpacityRepaints.size) this.applyDeferredOpacity(batch)
+        if (!this.disposed) this.applyDeferredOpacity(overlay)
         if (!this.disposed && this.pendingAnchorReflow) {
             if (this.editor.inputs.getIsPointing()) {
                 this.schedule()
@@ -1862,21 +1880,36 @@ export class StudioController {
         }
     }
 
-    private applyDeferredOpacity(batch: ReadonlySet<string>): void {
-        // A peer patch skipped during a local edit may not be sent again.
-        this.editor.store._flushHistory()
-        const ready: string[] = []
-        for (const id of batch) {
-            if (!this.deferredOpacityRepaints.has(id) || this.hasUnprojectedShape(id) || this.pendingDeletes.has(id)) continue
-            this.deferredOpacityRepaints.delete(id)
-            ready.push(id)
+    /** A tombstone no longer carries a value. Keep the original samples
+     * or placement for Undo on this canvas. */
+    private eraseNative(batch: ReadonlyMap<TLShapeId, ShapeEdit>, ops: LocalOp[]): void {
+        const doc = this.session.document
+        const resolver = new RefResolver(doc)
+        for (const [id, source] of doc.tree().walk()) {
+            if (source.kind !== 'image' && source.kind !== 'line') continue
+            const item = resolver.toRef(id)
+            if (!item) continue
+            const key = itemRefKey(item)
+            const shape = this.inkShapes.get(key)
+            if (!shape || batch.get(shape)?.kind !== 'delete') continue
+            this.erased.set(shape, { type: 'restore-ink', source, item })
+            this.dropInkBinding(key)
+            ops.push({ type: 'remove-ink', items: [item] })
         }
+    }
+
+    private applyDeferredOpacity(batch: ReadonlyMap<TLShapeId, OverlayEdit>): void {
+        // A peer patch skipped during a local edit may not be sent again.
+        const deferred = [...batch].flatMap(([id, edit]) => edit.repaint ? [id] : [])
+        if (!deferred.length) return
+        this.editor.store._flushHistory()
+        const ready = deferred.filter(id => !this.deferOpacityWhilePending(id))
         if (!ready.length) return
         const accepted = new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape]))
         const updates: { id: TLShapeId; type: string; opacity: number }[] = []
         for (const id of ready) {
             const winner = accepted.get(id)
-            const live = this.editor.getShape(id as TLShapeId)
+            const live = this.editor.getShape(id)
             if (!winner || !live || live.type !== overlayShapeType(winner)) continue
             const masked = this.layerMaskedShapes.has(live.id)
             const shown = displayOpacity(winner)
@@ -2430,27 +2463,36 @@ export class StudioController {
         return { type: 'move-image', item: { authorUuid, clock }, vertices }
     }
 
-    /** Keep the editor shape (and its Undo history) bound to the exact
-     * replacement minted for its move. One asset may have many placements. */
-    private rebindMovedImages(moves: ReadonlyMap<string, ImageMoveOp>): void {
+    /** Keep the exact replacement bound to its editor ID and Undo history.
+     * One asset may have many placements. Never borrow a sibling's ID. */
+    private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
         let needsRefresh = false
-        for (const [shapeId, op] of moves) {
+        for (const [id, op] of replacements) {
             const oldKey = itemRefKey(op.item)
-            const replacement = this.session.imageMoveTarget(op)
-            const newKey = replacement && itemRefKey(replacement)
-            const boundShape = this.inkShapes.get(oldKey)
-            if (!newKey || boundShape !== shapeId || this.inkShapes.has(newKey)) {
-                needsRefresh = true
-                continue
+            const replacement = this.session.nativeTarget(op)
+            const key = replacement && itemRefKey(replacement)
+            if (op.type === 'restore-ink') {
+                this.erased.delete(id)
+                if (!key || this.inkShapes.has(key)) {
+                    this.remote(() => this.editor.deleteShape(id))
+                    continue
+                }
+                const shape = this.editor.getShape(id)
+                if (shape) this.inkShapeOff.set(key, shapeAnchor(shape))
+                if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
+                else this.inkImageQuads.set(key, op.source.vertices)
+            } else {
+                if (!key || this.inkShapes.has(key) || this.inkShapes.get(oldKey) !== id) {
+                    needsRefresh = true
+                    continue
+                }
+                const off = this.inkShapeOff.get(oldKey)
+                this.dropInkBinding(oldKey)
+                if (off) this.inkShapeOff.set(key, off)
+                this.inkImageQuads.set(key, op.vertices)
             }
-            const off = this.inkShapeOff.get(oldKey)
-            this.dropInkBinding(oldKey)
-            this.inkShapes.set(newKey, boundShape)
-            this.inkImageQuads.set(newKey, op.vertices)
-            if (off) this.inkShapeOff.set(newKey, off)
+            this.inkShapes.set(key, id)
         }
-        // If the source disappeared, render the current document without
-        // borrowing a shape ID from some other placement of the same photo.
         if (needsRefresh) this.reconcileToSessionState()
     }
 
@@ -2459,8 +2501,8 @@ export class StudioController {
      *  on-canvas geometry (ink units, anchor offset removed; widths from the
      *  ORIGINAL per-point meta so repeated bakes never compound). Returns the
      *  old item keys for post-apply rebinding. */
-    private projectInkTransforms(ops: LocalOp[]): string[] {
-        if (this.pendingInkTransforms.size === 0) return []
+    private projectInkTransforms(ops: LocalOp[], moves: ReadonlyMap<TLShapeId, TLDrawShape | null>): string[] {
+        if (!moves.size) return []
         const doc = this.session.document
         const resolver = new RefResolver(doc)
         const keyByShape = new Map<string, string>()
@@ -2474,8 +2516,8 @@ export class StudioController {
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: Extract<LocalOp, { type: 'transform-ink' }>['items'] = []
         const keys: string[] = []
-        for (const [shapeId, before] of this.pendingInkTransforms) {
-            const shape = this.editor.getShape(shapeId as TLShapeId)
+        for (const [shapeId, before] of moves) {
+            const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
             if (!key || referenced.has(key)) continue
@@ -2595,21 +2637,21 @@ export class StudioController {
         return shapeOpacity(this.session.currentOverlay.shapes.find(shape => shape.shapeId === shapeId)?.opacity) ?? 1
     }
 
-    private projectionOrder(batch: Set<string>): Iterable<string> {
-        if (batch.size < 2) return batch
-        const fresh = new Set(batch)
+    private projectionOrder(batch: ReadonlyMap<TLShapeId, OverlayEdit>): Iterable<TLShapeId> {
+        if (batch.size < 2) return batch.keys()
+        const fresh = new Set<string>(batch.keys())
         for (const shape of this.session.currentOverlay.shapes) fresh.delete(shape.shapeId)
-        if (fresh.size < 2) return batch
+        if (fresh.size < 2) return batch.keys()
 
         // New strokes append to the native layer. The SDK's event order can
         // differ from its paint order, especially when duplicating groups.
         const ordered = this.editor.getCurrentPageShapesSorted()
             .filter((shape) => fresh.has(shape.id))
             .map((shape) => shape.id)
-        if (ordered.length < 2) return batch
+        if (ordered.length < 2) return batch.keys()
         const reordered = new Set<string>(ordered)
         let next = 0
-        return Array.from(batch, (id) => reordered.has(id) ? ordered[next++]! : id)
+        return Array.from(batch.keys(), (id) => reordered.has(id) ? ordered[next++]! : id)
     }
 
     private projectShape(

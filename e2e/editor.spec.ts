@@ -1,4 +1,4 @@
-import { expect } from '@playwright/test'
+import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import { RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
@@ -78,6 +78,67 @@ test('revise a PDF and carry annotated pages onto unique and manually chosen bac
     await expect(page.locator('[data-shape-type=text]')).toContainText('Review this')
 })
 
+async function replay(page: Page, action: 'Undo' | 'Redo') {
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'Edit', exact: true }).hover()
+    await page.getByRole('menuitem', { name: new RegExp('^' + action + '\\b') }).click()
+}
+
+async function saved(page: Page) {
+    await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
+    await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
+}
+
+for (const change of ['text', 'delete'] as const) test('undo and redo a move after a peer ' +
+    (change === 'delete' ? 'deletes the label' : 'edits the label'),
+    async ({ page, browser }) => {
+        const key = await createLibrary(page)
+        await createItem(page, 'Labels')
+        await openNotebook(page, 'Labels')
+        await addText(page, 'Original')
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Labels')
+        const label = page.locator('.tl-shape[data-shape-type=text]')
+        const box = (await label.boundingBox())!
+        const x = box.x + box.width / 2, y = box.y + box.height / 2
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x - 100, y + 70, { steps: 8 })
+        await page.mouse.up()
+        await saved(page)
+
+        const other = await browser.newPage()
+        await login(other)
+        await unlock(other, key)
+        await openNotebook(other, 'Labels')
+        const peer = other.locator('.tl-shape[data-shape-type=text]')
+        if (change === 'delete') {
+            await peer.click()
+            await other.keyboard.press('Delete')
+        } else {
+            await peer.dblclick()
+            await other.keyboard.type('Peer')
+            await other.keyboard.press('Escape')
+        }
+        await saved(other)
+        await other.close()
+        await page.bringToFront()
+        const check = () => change === 'delete' ? expect(label).toHaveCount(0, { timeout: 12000 })
+            : expect(label).toContainText('Peer', { timeout: 12000 })
+        await check()
+        for (const action of ['Undo', 'Redo'] as const) {
+            await replay(page, action)
+            if (change === 'text') {
+                await saved(page)
+                expect((await label.boundingBox())!.x).toBeCloseTo(box.x - (action === 'Redo' ? 100 : 0), 0)
+            }
+            await check()
+        }
+        await button(page, 'Close').click()
+        await openNotebook(page, 'Labels')
+        await check()
+    })
+
 test('draw, undo, redo and download the current native page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Drawing')
@@ -92,10 +153,10 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     await page.mouse.up()
     const stroke = page.locator('.tl-shape[data-shape-type=draw]')
     await expect(stroke).toHaveCount(1)
+    await button(page, 'Sync').click()
+    await expect(button(page, 'Sync')).toBeEnabled()
     for (const [label, count] of [['Undo', 0], ['Redo', 1]] as const) {
-        await menu.click()
-        await page.getByRole('menuitem', { name: 'Edit', exact: true }).hover()
-        await page.getByRole('menuitem', { name: new RegExp('^' + label + '\\b') }).click()
+        await replay(page, label)
         await expect(stroke).toHaveCount(count)
     }
 
@@ -109,6 +170,15 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     expect(bytes.subarray(0, 43).toString('latin1')).toContain('reMarkable .lines file, version=6')
     const lines = RmDocument.parse(bytes).blocks.filter(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength)
     expect(lines).toHaveLength(1)
+    // In a standalone .rm file this is a native stroke with no browser overlay.
+    await button(page, 'Close').click()
+    await expect(page.getByLabel('Import files')).toBeEnabled()
+    await page.getByLabel('Import files').setInputFiles({ name: 'Native.rm', mimeType: 'application/octet-stream', buffer: bytes })
+    await openNotebook(page, 'Native')
+    await eraseAndRestore(page, 'draw')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Native')
+    await expect(stroke).toHaveCount(1)
 })
 
 test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
@@ -242,6 +312,20 @@ test.describe('on a phone', () => {
     })
 })
 
+async function eraseAndRestore(page: Page, kind: 'draw' | 'image') {
+    const shape = page.locator('.tl-shape[data-shape-type=' + kind + ']')
+    await expect(shape).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('Delete')
+    await expect(shape).toHaveCount(0)
+    await saved(page)
+    for (const action of ['Undo', 'Redo', 'Undo'] as const) {
+        await replay(page, action)
+        await expect(shape).toHaveCount(action === 'Undo' ? 1 : 0)
+        await saved(page)
+    }
+}
+
 test('a list and an image survive reopening on another device', async ({ page, browser }) => {
     const key = await createLibrary(page)
     await createItem(page, 'Field notes')
@@ -268,6 +352,9 @@ test('a list and an image survive reopening on another device', async ({ page, b
         dataTransfer, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2,
     })
     await expect(page.locator('[data-shape-type=image]')).toHaveCount(1)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Field notes')
+    await eraseAndRestore(page, 'image')
     await button(page, 'Close').click()
     await expect(button(page, 'Field notes')).toBeVisible()
     const other = await browser.newPage()

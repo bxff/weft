@@ -14,6 +14,8 @@ import {
     type CrdtId,
     type Point,
     type Line,
+    type Image,
+    bytesToUuidLE,
     type SceneLineItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
@@ -69,6 +71,7 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
+    | { type: 'restore-ink'; item: ItemRef; source: Line | Image }
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
@@ -114,6 +117,8 @@ export type LocalOp =
       }
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
+export type RestoreInk = Extract<LocalOp, { type: 'restore-ink' }>
+export type NativeReplacement = ImageMoveOp | RestoreInk
 
 export interface ApplyOptions {
     authorUuid: string
@@ -123,7 +128,7 @@ export interface ApplyOptions {
 }
 
 export interface ApplyResult {
-    imageMoves?: Map<ImageMoveOp, ItemRef>
+    nativeIds?: Map<NativeReplacement, ItemRef>
 }
 
 type Inputs = { doc: RmDocument; overlay: OverlayDocument }
@@ -137,6 +142,7 @@ export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
     if (ops.length > 1 && !ops.every(op => 'shapeId' in op || (op.type === 'upsert-shape' && !op.layer))) return false
     const ids = new Set<string>(), items = new Set<string>()
     for (const op of ops) {
+        if (op.type === 'restore-ink') return false
         if ('layer' in op && op.layer && !hasLayer(after.doc, op.layer)) return false
         if ('shapeId' in op) ids.add(op.shapeId)
         if (op.type === 'upsert-shape') {
@@ -197,7 +203,8 @@ function applyLocalOps(
     opts: ApplyOptions,
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
-    let imageMoves: Map<ImageMoveOp, ItemRef> | undefined
+    const result: ApplyResult = {}
+    let groups: Set<string> | undefined
     // The fork starts on the same page, so clocks are unchanged. Rebind
     // only references minted within this batch. Keep all older authors.
     const high = opts.plannedAuthor ? doc.maxClock() : Infinity
@@ -445,6 +452,7 @@ function applyLocalOps(
                 )
                 break
             }
+            case 'restore-ink':
             case 'move-image': {
                 const resolver = new RefResolver(doc)
                 const authorUuid = resolve(op.item).authorUuid.toLowerCase()
@@ -453,6 +461,24 @@ function applyLocalOps(
                     resolver.toRef(block.itemId)?.authorUuid === authorUuid,
                 )
                 const [block] = matches
+                if (op.type === 'restore-ink') {
+                    // Undo is a fresh placement in the original layer. Never
+                    // clear a tombstone or reuse the erased item's identity.
+                    const { source } = op
+                    if (matches.length !== 1 || !block || !('deletedLength' in block) || !block.deletedLength ||
+                        block.type !== (source.kind === 'line' ? 'sceneLineItem' : 'sceneImageItem')) break
+                    groups ??= new Set([...doc.tree().walk()].flatMap(([, item]) =>
+                        item.kind === 'group' ? [crdtIdKey(item.nodeId)] : []))
+                    if (!groups.has(crdtIdKey(block.parentId))) break
+                    if (source.kind === 'image' && !doc.blocks.some(b => b.type === 'sceneImageInfo' &&
+                        b.images.some(i => i.uuid === bytesToUuidLE(source.uuid.value) && i.filename.value === source.filename))) break
+                    const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
+                    const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
+                        : doc.appendImage(source, owner)
+                    result.nativeIds ??= new Map()
+                    result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: restored.itemId.part2 })
+                    break
+                }
                 if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
                 const image = block.image
                 const moved = doc.appendImage(
@@ -460,8 +486,8 @@ function applyLocalOps(
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
                 doc.tombstone(block.itemId)
-                imageMoves ??= new Map()
-                imageMoves.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
+                result.nativeIds ??= new Map()
+                result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: moved.itemId.part2 })
                 break
             }
             case 'edit-root-text': {
@@ -564,7 +590,7 @@ function applyLocalOps(
             }
         }
     }
-    return imageMoves ? { imageMoves } : {}
+    return result
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

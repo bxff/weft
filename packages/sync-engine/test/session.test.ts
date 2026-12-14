@@ -170,7 +170,7 @@ test('photo bytes and placement commit together, then a moved photo keeps its re
     }
     let bound = move.item
     const drag = (op: typeof move) => session.apply([op], () => {
-        bound = session.imageMoveTarget(op)!
+        bound = session.nativeTarget(op)!
     })
     fail(true)
     await expect(drag(move)).rejects.toThrow('Storage full')

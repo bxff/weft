@@ -1,5 +1,5 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
-import { applyOps, type ApplyResult, type ImageMoveOp, type LocalOp } from './apply-ops'
+import { applyOps, type ApplyResult, type NativeReplacement, type LocalOp } from './apply-ops'
 import type { ItemRef, OverlayDocument } from './types'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
@@ -30,8 +30,8 @@ export class OfflineSession {
     get document() { return this.current().doc }
     get currentOverlay() { return this.current().overlay }
 
-    imageMoveTarget(op: ImageMoveOp): ItemRef | undefined {
-        return this.current().imageMoves?.get(op)
+    nativeTarget(op: NativeReplacement): ItemRef | undefined {
+        return this.current().nativeIds?.get(op)
     }
 
     // Planning formatting after an insertion needs the just-minted character
@@ -82,12 +82,18 @@ export class OfflineSession {
         }
     }
 
-    private async commit(ops = this.pending, photo?: Uint8Array) {
-        if (!ops.length) return
-        const saved = await this.journal.commit(this.localRevision, ops, photo)
-        this.base = saved
-        this.pending = []
-        this.invalidate()
+    private async commit(ops = this.pending, photo?: Uint8Array, onApplied?: () => void) {
+        if (!ops.length) return onApplied?.()
+        let saved
+        try {
+            saved = await this.journal.commit(this.localRevision, ops, photo)
+            this.base = saved
+            this.pending = []
+            this.invalidate()
+        } finally {
+            // Reconcile only after the canvas knows the new native IDs.
+            onApplied?.()
+        }
         if (saved.rebased) this.onPatch()
     }
 
@@ -105,11 +111,7 @@ export class OfflineSession {
             for (const op of ops) this.validate(op)
             this.pending.push(...ops)
             this.invalidate()
-            try {
-                await this.commit()
-            } finally {
-                onApplied?.()
-            }
+            await this.commit(this.pending, undefined, onApplied)
         })
     }
 

@@ -2854,7 +2854,7 @@ export class Notebook {
         if (before && !sameBytes(before, originalPage)) throw Error('Unsupported native page')
         const authorUuid = join?.fork ? bytesToUuidLE(bytes(join.writer)) : author ?? this.editorAuthor
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
-        let imageMoves: ApplyResult['imageMoves']
+        let bindings: ApplyResult = {}
         if (typeof edit === 'string') {
             editPageText(doc, doc, edit, authorUuid)
         } else {
@@ -2873,9 +2873,9 @@ export class Notebook {
             }
             overlay = parseOverlay(prior)
             const original = encode(overlay)
-            imageMoves = applyOps(doc, overlay, edit, {
+            bindings = applyOps(doc, overlay, edit, {
                 authorUuid, ...(author && author !== authorUuid && { plannedAuthor: author }),
-            }).imageMoves
+            })
             const updated = encode(overlay)
             if (!sameBytes(original, updated)) next = updated
             overlay = parseOverlay(next ?? prior)
@@ -2900,7 +2900,7 @@ export class Notebook {
             // A no-op can still advance the canvas to another tab's save.
             this.useEditor(join.previous)
         }
-        return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
+        return { revision, doc: saved, overlay, ...bindings }
     }
 
     async pageNames(tip: string, pages?: string[]) {

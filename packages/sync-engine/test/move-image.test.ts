@@ -120,15 +120,15 @@ describe('move-image', () => {
             type: 'move-image', item, vertices: source.image!.vertices,
         }))
 
-        const { imageMoves } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
+        const { nativeIds } = applyOps(doc, { shapes: [] }, ops, { authorUuid: AUTHOR })
         const resolver = new RefResolver(doc)
         const live = doc.blocks.flatMap(block => block.type === 'sceneImageItem' && !block.deletedLength
             ? [resolver.toRef(block.itemId)!] : [])
         expect(live).toHaveLength(2)
         expect(live.map(ref => ref?.clock)).not.toContain(first.clock)
         expect(live.map(ref => ref?.clock)).not.toContain(second.clock)
-        expect(ops.map(op => imageMoves?.get(op))).toEqual(live)
-        expect(imageMoves?.get(ops[0]!)).not.toEqual(imageMoves?.get(ops[1]!))
+        expect(ops.map(op => nativeIds?.get(op))).toEqual(live)
+        expect(nativeIds?.get(ops[0]!)).not.toEqual(nativeIds?.get(ops[1]!))
     })
 
     test('leaves ambiguous native item references alone', () => {
@@ -137,10 +137,10 @@ describe('move-image', () => {
         doc.blocks.push({ ...source })
         const vertices = [...source.image!.vertices]
         const before = doc.serialize()
-        const { imageMoves } = applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }], {
+        const { nativeIds } = applyOps(doc, { shapes: [] }, [{ type: 'move-image', item: itemRef, vertices }], {
             authorUuid: AUTHOR,
         })
-        expect(imageMoves).toBeUndefined()
+        expect(nativeIds).toBeUndefined()
         expect(doc.serialize()).toEqual(before)
     })
 

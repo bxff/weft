@@ -269,7 +269,8 @@
 
     async function exchange(opened: Session, view: NotebookPage, parent: string, signal: AbortSignal) {
         const { book } = opened
-        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent && !busy
+        const foreground = busy
+        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent && busy === foreground
         try {
             const held = await book.exchangeEditor(undefined, signal)
             if (!current() || !editor?.idleNotebook()) return
@@ -313,13 +314,14 @@
                     }
                     throw Error()
                 } finally {
-                    busy = false
+                    busy = foreground
                     address()
                 }
             }
             status = syncStatus(held)
             if (!visited && !held.length && !book.editorUpdate()) viewed()
         } catch (cause) {
+            if (foreground) throw cause
             if (!current()) return
             if ([409, 423].includes((cause as { status?: number })?.status ?? 0)) {
                 if (status === 'Synced with Weft.') status = ''
@@ -709,6 +711,8 @@
                 await readPage()
             } else if (preview && typeof action === 'number') {
                 await readPage(index, preview, preview.versions[action] ?? preview.separate[action - preview.versions.length])
+            } else if (action === 'sync' && canvas) {
+                await exchange(session!, canvas, displayed, AbortSignal.timeout(12_000))
             } else if (action === 'sync' || action === 'history' || action === 'restore') {
                 const { book } = session!
                 const page = pages[index]!
@@ -794,7 +798,7 @@
                 : 'Couldn’t open this page.'
         } finally {
             busy = saving = false
-            if (typeof action === 'object' && ('page' in action || 'template' in action) && current()) {
+            if (current() && (action === 'sync' || typeof action === 'object' && ('page' in action || 'template' in action))) {
                 await tick()
                 editor?.resumeInput()
             }
