@@ -6,12 +6,15 @@ use crate::{
     store::{read_stable, Store},
 };
 use std::sync::atomic::Ordering::Acquire;
+use std::time::Instant;
 use weft_revisions::{
     catalogue::{document_order, valid_image},
     Kind,
 };
 
 const LIMIT: u64 = 4 << 20;
+const RETRY: Duration = Duration::from_secs(60);
+const RECHECK: Duration = Duration::from_secs(60 * 60);
 
 fn selected(content: &serde_json::Value, meta: &serde_json::Value) -> Option<String> {
     let order = document_order(content)?;
@@ -39,7 +42,35 @@ pub(super) struct Seen {
     content: FileStamp,
     metadata: FileStamp,
     image: FileStamp,
-    check_receipt: bool,
+    check_receipt: Instant,
+}
+
+impl Seen {
+    // Leave a retry scheduled until the relay confirms presence or accepts
+    // a repair. A busy transfer or directory change can end the batch early.
+    fn probe(&mut self, now: Instant) -> bool {
+        if now < self.check_receipt {
+            return false;
+        }
+        self.check_receipt = now + RETRY;
+        true
+    }
+
+    fn needs_repair(
+        &mut self,
+        now: Instant,
+        scope: &str,
+        missing: &io::Result<Vec<String>>,
+    ) -> bool {
+        let Ok(ids) = missing else {
+            return false;
+        };
+        if ids.iter().any(|id| id == scope) {
+            return true;
+        }
+        self.check_receipt = now + RECHECK;
+        false
+    }
 }
 
 fn stamp(file: &File) -> io::Result<FileStamp> {
@@ -109,7 +140,7 @@ impl Job {
             content: cs,
             metadata: ms,
             image: stamp(&png)?,
-            check_receipt: false,
+            check_receipt: Instant::now() + RECHECK,
         };
         let bytes = read_stable(&png, LIMIT, Some(&seen.image))?;
         if !valid_image("cover.png", &bytes) {
@@ -132,7 +163,7 @@ impl Job {
             let cached = !log.begin_cover(&hash)?;
             if cached && !missing {
                 let mut old = self.seen.lock().unwrap();
-                seen.check_receipt = old.is_none();
+                seen.check_receipt = old.as_ref().map_or_else(Instant::now, |s| s.check_receipt);
                 *old = Some(seen);
                 return Ok(None);
             }
@@ -174,7 +205,10 @@ impl Directory {
         store: &Store,
         registry: &Registry,
     ) {
-        if live.is_empty() || self.covers.job.as_ref().is_some_and(|j| !j.is_finished()) {
+        if live.is_empty()
+            || self.covers.job.as_ref().is_some_and(|j| !j.is_finished())
+            || relay::TRANSFERS.available_permits() == 0
+        {
             return;
         }
         let clients = registry.lock().unwrap();
@@ -216,18 +250,21 @@ impl Directory {
         let sync = sync.clone();
         let store = store.clone();
         self.covers.job = Some(tokio::spawn(async move {
-            // On reconnect, check matching durable receipts once in batches.
-            // A failed probe leaves the normal image-change path untouched.
+            // Recheck durable receipts after reconnect and occasionally on
+            // existing wakeups: a restore can omit the optional preview.
+            let now = Instant::now();
             let mut scopes = Vec::new();
             for item in &jobs {
-                if let Some(seen) = item.seen.lock().unwrap().as_mut() {
-                    if std::mem::take(&mut seen.check_receipt) {
-                        scopes.push(item.key.library.clone());
-                    }
+                let due = {
+                    let mut seen = item.seen.lock().unwrap();
+                    seen.as_mut().is_some_and(|s| s.probe(now))
+                };
+                if due && tokio::task::block_in_place(|| item.current(&store)) {
+                    scopes.push(item.key.library.clone());
                 }
             }
             scopes.sort_unstable();
-            let missing = sync.missing_covers(&scopes).await.unwrap_or_default();
+            let missing = sync.missing_covers(&scopes).await;
             for item in jobs {
                 if *root.directory.lock().unwrap() != listed {
                     break;
@@ -235,15 +272,19 @@ impl Directory {
                 if relay::TRANSFERS.available_permits() == 0 {
                     break;
                 }
+                let scope = &item.key.library;
+                let repair_missing = scopes.contains(scope) && {
+                    let mut seen = item.seen.lock().unwrap();
+                    seen.as_mut()
+                        .is_some_and(|s| s.needs_repair(now, scope, &missing))
+                };
                 let Ok(Some(Upload {
                     seen,
                     tip,
                     hash,
                     sealed,
                     repair,
-                })) = tokio::task::block_in_place(|| {
-                    item.prepare(&store, missing.contains(&item.key.library))
-                })
+                })) = tokio::task::block_in_place(|| item.prepare(&store, repair_missing))
                 else {
                     continue;
                 };
@@ -265,6 +306,38 @@ impl Directory {
             }
         }));
     }
+}
+
+#[test]
+fn receipt_retries_after_failure_or_busy_transfer_and_rechecks_after_restore() -> io::Result<()> {
+    let file = tempfile::tempfile()?;
+    let now = Instant::now();
+    let mut seen = Seen {
+        page: String::new(),
+        content: stamp(&file)?,
+        metadata: stamp(&file)?,
+        image: stamp(&file)?,
+        check_receipt: now,
+    };
+    let scope = "ab".repeat(16);
+    assert!(seen.probe(now));
+    assert!(!seen.needs_repair(now, &scope, &Err(io::ErrorKind::TimedOut.into())));
+    assert!(!seen.probe(now + RETRY / 2));
+    let retry = now + RETRY;
+    assert!(seen.probe(retry));
+    // Transfers became busy after the query. No response was applied.
+    assert!(!seen.probe(retry));
+    let next = retry + RETRY;
+    assert!(seen.probe(next));
+    assert!(!seen.needs_repair(next, &scope, &Ok(vec![])));
+    assert!(!seen.probe(next + RETRY));
+    let restored = next + RECHECK;
+    assert!(seen.probe(restored));
+    assert!(seen.needs_repair(restored, &scope, &Ok(vec![scope.clone()])));
+    // A refused upload leaves another bounded opportunity for repair.
+    assert!(!seen.probe(restored));
+    assert!(seen.probe(restored + RETRY));
+    Ok(())
 }
 
 #[test]

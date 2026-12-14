@@ -257,8 +257,14 @@ test('a damaged cover is omitted only from the backup, preserving both owners’
                 [owner, Buffer.from(book.library, 'hex'), book.id, cover.id, cover.bytes])
         }
         live['db'].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes)) WHERE user_id='a'")
+        const liveCover = () => live['db'].query("SELECT * FROM encrypted_covers WHERE user_id='a'").get()
+        const damagedCover = liveCover()
+        expect(damagedCover).not.toBeNull()
         const archive = live.backup(join(root, 'archive'))
-        expect(live.encrypted.cover('a', a.library, null)).not.toBeNull()
+        // Only a subsequent preview read evicts the damaged live row.
+        expect(liveCover()).toEqual(damagedCover)
+        expect(live.encrypted.cover('a', a.library, null)).toBeNull()
+        expect(liveCover()).toBeNull()
         const copy = new CloudStore(restoreCapture({ archive, finalDir: join(root, 'restored') }))
         try {
             expect([...copy.encrypted.export('a')]).toEqual([a])
