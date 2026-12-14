@@ -205,45 +205,50 @@ impl Shape {
         Some(())
     }
 
-    // A suffix of complete letters can be removed without reflowing the
-    // surviving ink. A gap or a half-erased letter keeps its native strokes
-    // and an editable original that the user can reattach.
+    // Keep the surviving bindings for reattachment on any partial erase.
+    // Only a suffix of whole glyphs can also update the original. Intact
+    // decorations (such as highlights) do not participate in glyph order.
     fn erase(&mut self, erased: &HashSet<Portable>) -> Option<()> {
+        let mut repair = self.data["kind"] == "text" && self.data["state"] == "live";
         let parts = self.data["rendered"].as_array_mut()?;
         let mut cut = HashSet::new();
         let mut last = None;
-        let mut whole = true;
         for part in parts.iter_mut() {
+            let glyph = part["partKey"]
+                .as_str()?
+                .strip_prefix("glyph:")
+                .and_then(|key| key.parse::<usize>().ok());
             let items = part["items"].as_array_mut()?;
             let n = items.len();
             items.retain(|item| !erased.contains(&reference(item).unwrap()));
-            let gone = items.is_empty();
-            whole &= gone || n == items.len();
-            let glyph = part["partKey"]
-                .as_str()?
-                .strip_prefix("glyph:")?
-                .parse::<usize>()
-                .ok()?;
-            if gone {
-                cut.insert(glyph);
-            } else {
-                last = Some(glyph.max(last.unwrap_or(0)));
+            if n != items.len() {
+                match glyph {
+                    Some(i) if items.is_empty() => {
+                        cut.insert(i);
+                    }
+                    _ => repair = false,
+                }
+                part["contentHash"] = "".into();
+            } else if let Some(i) = glyph {
+                last = Some(i.max(last.unwrap_or(0)));
             }
         }
-        let last = last?;
         parts.retain(|p| !p["items"].as_array().unwrap().is_empty());
-        let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
-        let text = props.get_mut("richText")?;
-        if self.data["state"] == "live"
-            && whole
-            && cut.iter().all(|&i| i > last)
-            && erase_glyphs(text, &mut cut)
-        {
-            self.props = serde_json::value::to_raw_value(&props).ok()?;
-        } else {
-            self.data["state"] = "detached".into();
+        if parts.is_empty() {
+            return None;
         }
         self.data["renderRevision"] = "".into();
+        if repair && last.is_some_and(|end| cut.iter().all(|&i| i > end)) {
+            let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
+            if props
+                .get_mut("richText")
+                .is_some_and(|text| erase_glyphs(text, &mut cut))
+            {
+                self.props = serde_json::value::to_raw_value(&props).ok()?;
+                return Some(());
+            }
+        }
+        self.data["state"] = "detached".into();
         Some(())
     }
 
@@ -391,13 +396,14 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
         let moved = |from: Portable, id: Portable| {
             before.contains_key(&from) && after.contains_key(&id) && !before.contains_key(&id)
         };
-        if !bound.contains(&shape.id)
-            && (shape.data["state"] == "live" && shape.translate(&changes.moved, moved).is_some()
-                || shape.data["kind"] == "text"
-                    && missing
-                        .iter()
-                        .all(|id| changes.erased.contains(id) && before.contains_key(id))
-                    && shape.erase(&changes.erased).is_some())
+        let translated = !bound.contains(&shape.id)
+            && shape.data["state"] == "live"
+            && shape.translate(&changes.moved, moved).is_some();
+        if translated
+            || missing
+                .iter()
+                .all(|id| changes.erased.contains(id) && before.contains_key(id))
+                && shape.erase(&changes.erased).is_some()
         {
             page.shapes.push(shape)
         } else {
@@ -588,6 +594,41 @@ fn only_a_whole_suffix_can_shorten_a_label() {
 }
 
 #[test]
+fn partial_erases_keep_the_original_and_only_surviving_lines() {
+    let (both, first, old) = two_strokes();
+    let mut original: Value = serde_json::from_str(old).unwrap();
+    let shape = &mut original["shapes"][0];
+    let items = shape["rendered"][0]["items"].take();
+    for (kind, keys) in [
+        ("arrow", ["contour:0", "contour:1"]),
+        ("geo", ["fill:0", "contour:0"]),
+        ("text", ["glyph:0", "highlight:0"]),
+    ] {
+        let shape = &mut original["shapes"][0];
+        shape["kind"] = kind.into();
+        shape["rendered"] = Value::Array(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| serde_json::json!({"partKey":k,"contentHash":"x","items":[items[i]]}))
+                .collect(),
+        );
+        let next =
+            reconcile_overlay(&both, &first, &serde_json::to_vec(&original).unwrap()).unwrap();
+        let page: Value = serde_json::from_slice(&next).unwrap();
+        let detached = &page["shapes"][0];
+        assert_eq!(detached["state"], "detached");
+        assert_eq!(
+            detached["rendered"],
+            serde_json::json!([original["shapes"][0]["rendered"][0]])
+        );
+        assert_eq!(reconcile_overlay(&first, &first, &next).unwrap(), next);
+        let empty = &first[..43 + 33]; // v6 header plus the author table
+        let gone = reconcile_overlay(&first, empty, &next).unwrap();
+        assert!(Overlay::read(Some(&gone)).unwrap().shapes.is_empty());
+    }
+}
+
+#[test]
 fn release_leaves_native_ink_even_with_concurrent_opacity() {
     let (ink, _, old) = two_strokes();
     let edit = old
@@ -631,8 +672,14 @@ fn opacity_cannot_revive_a_partially_erased_shape() {
     };
     let changed = edit.replace(r#""x":1"#, r#""x":2"#);
     let edit = edit.as_bytes();
-    let expected = reconcile_overlay(&both, ink, edit).unwrap();
-    assert_eq!(merge(ink, edit).unwrap().0, expected);
+    let merged = merge(ink, edit).unwrap().0;
+    let result = Overlay::read(Some(&merged)).unwrap();
+    let shape = &result.shapes[0].data;
+    assert_eq!(shape["state"], "detached");
+    assert_eq!(shape["opacity"], 0.4);
+    assert_eq!(shape["opacityVersion"]["ts"], 2);
+    assert_eq!(shape["version"]["ts"], 1);
+    assert_eq!(reconcile_overlay(ink, ink, &merged).unwrap(), merged);
     assert!(merge(&both, edit).is_none());
     assert!(merge(ink, changed.as_bytes()).is_none());
     let intact = merge_overlay(&both, &both, &both, Some(old), Some(edit), Some(old));

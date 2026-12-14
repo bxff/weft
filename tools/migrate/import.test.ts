@@ -8,7 +8,7 @@ import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { importApiKey, init } from '../../device/revisions/client'
 import { History, Vault, new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { startCloud } from '../../apps/cloud/src/server'
-import { json, record } from './history'
+import { history, json, record } from './history'
 import { prepare } from './library'
 import { catalogue, tabletOriginals } from './catalogue'
 
@@ -19,6 +19,32 @@ async function reader() {
     const { encodeSnapshot } = await import(join(root, 'packages/sync-engine/src/snapshot.ts'))
     return { root, CloudStore, encodeSnapshot }
 }
+
+test('a detached original keeps only surviving bindings at the imported tip', async () => {
+    const authorUuid = crypto.randomUUID(), page = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    const source = RmDocument.parse(await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes())
+    const stroke = source.blocks.find(b => b.type === 'sceneLineItem' && b.line)
+    if (stroke?.type !== 'sceneLineItem' || !stroke.line) throw Error('Missing stroke fixture')
+    const refs = [0, 1].map(() => ({ authorUuid, clock: doc.appendLine(stroke.line!, { authorUuid }).itemId.part2 }))
+    const shape = {
+        shapeId: 'shape:arrow', kind: 'arrow', props: {}, state: 'detached', x: 0, y: 0, rotation: 0,
+        renderRevision: 'rev', version: { ts: 1, actor: authorUuid },
+        rendered: [{ partKey: 'head', contentHash: 'old', items: refs }],
+    }
+    const db = {
+        truncationFloor: () => 0, assetCatalogue: () => ({ files: [], digests: {} }), historyPoints: () => [],
+        readRecoveryPage: () => null, getOverlay: () => JSON.stringify({ shapes: [shape] }),
+        getSnapshotBytes: () => null, getAsset: () => null, stateWithErasesAt: () => { throw Error() },
+    }
+    const rows = () => [...history(db, ['owner', crypto.randomUUID(), page], doc.serialize())].map(row =>
+        JSON.parse(Buffer.from(Object.fromEntries(JSON.parse(row))[page + '/overlay'], 'base64').toString()))
+    expect(rows()).toEqual([{ shapes: [shape] }])
+    doc.tombstone({ part1: doc.resolveAuthor(authorUuid), part2: refs[1]!.clock })
+    expect(rows()).toEqual([{ shapes: [shape] }, { shapes: [{ ...shape,
+        rendered: [{ partKey: 'head', contentHash: '', items: [refs[0]] }],
+    }] }])
+})
 
 test('the offline copy includes retired pages from just one owner', async () => {
     const { root, CloudStore, encodeSnapshot } = await reader()

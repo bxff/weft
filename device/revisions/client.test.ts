@@ -804,11 +804,14 @@ test('the companion captures offline undo and image replacements, then reconcile
                 await web.pull()
                 const tip = web.head(library)!
                 return web.mergeBase(text) === text && await web.text(tip, added) === 'After the erase' &&
-                    !(await web.page(tip, added)).overlay.shapes.length &&
+                    (await web.page(tip, added)).overlay.shapes[0]?.state === 'detached' &&
                     Buffer.from(await Bun.file(paper).bytes()).equals((await web.read(tip, added + '/ink'))!)
             })
             await stop()
             const final = await web.page(web.head(library)!, added)
+            expect(final.overlay.shapes).toHaveLength(1)
+            expect(final.overlay.shapes[0]).toMatchObject({ shapeId: 'shape:ii', state: 'detached', props: { text: 'ii' } })
+            expect(final.overlay.shapes[0]!.rendered[0]!.items).toHaveLength(1)
             expect([...final.doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(3)
             expect(await web.read(web.head(library)!, added + '/' + placement.filename)).toEqual(image)
             expect((await web.page(label, added)).overlay.shapes).toHaveLength(1)

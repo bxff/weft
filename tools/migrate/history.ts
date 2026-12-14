@@ -35,7 +35,6 @@ function unbindMissing(live: Set<string>, overlay: OverlayDocument) {
     const copy = structuredClone(overlay)
     let changed = false
     for (const shape of copy.shapes) {
-        if (shape.state !== 'live') continue
         shape.rendered = shape.rendered.filter(part => {
             const remaining = part.items.filter(item => {
                 if (item.clock < 0 || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.authorUuid))
@@ -68,7 +67,7 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
     let previous: Page | undefined, lines: Set<string> | undefined
     function save(point: Point | null, state: Page, fromTablet = false) {
         if (!isPageOverlay(state.overlay)) throw Error('Invalid overlay')
-        const native = recoveryPage(state.rm, state.overlay.shapes.some(s => s.state === 'live' && s.rendered.length))
+        const native = recoveryPage(state.rm, state.overlay.shapes.some(s => s.rendered.length))
         lines = native.lines
         for (const name of native.images) {
             const saved = photos.get(name)
