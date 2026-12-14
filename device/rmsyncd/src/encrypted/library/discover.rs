@@ -347,33 +347,43 @@ impl Directory {
         Ok(())
     }
 
-    // A native download can stop after the catalogue arrives. Preserve
-    // exactly what exists before the stock worker runs again. Never list a
-    // partial book, create empty pages or use this copy as a merge base.
-    fn keep_partial(&mut self, doc: &str, store: &Store) -> io::Result<()> {
+    // Record exactly the files we saw, even before metadata, pages or the
+    // backing PDF arrive. This private record never creates a live page.
+    pub(super) fn keep_partial(
+        &mut self,
+        doc: &str,
+        store: &Store,
+        siblings: &Files,
+        current: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
         let root = &store.xochitl_dir;
-        let files = inventory(root, doc)?;
-        let json = |key: &str| -> io::Result<serde_json::Value> {
-            let (path, stamp) = &files[key];
-            Ok(serde_json::from_slice(&read_stamped(path, stamp)?)?)
+        let scan = || {
+            let mut files = available_files(
+                root,
+                doc,
+                &["metadata", "content", "pagedata", "pdf", "epub"],
+            )?;
+            for (key, (path, _)) in siblings {
+                add(&mut files, format!("remote/{key}"), path.clone())?;
+            }
+            scan_pages(files, root, doc)
         };
-        let meta = json("metadata")?;
-        let content = json("content")?;
-        if meta["type"] != "DocumentType"
-            || !parent(&meta).is_some_and(|p| store.can_apply_parent(doc, p))
-            || content["fileType"] != "notebook"
-            || files.contains_key("pdf")
-            || files.contains_key("epub")
-            || !weft_revisions::catalogue::document_order(&content).is_some_and(|pages| {
-                pages
-                    .iter()
-                    .any(|id| !files.contains_key(&format!("{id}/ink")))
-            })
-        {
+        let files = scan()?;
+        if files.is_empty() || !current() {
             return Err(invalid());
         }
+        if store.stock_owns_index
+            && self
+                .local
+                .books
+                .get(doc)
+                .is_some_and(|p| p.stock && p.stock_files == files)
+        {
+            // The ordinary writer already holds this exact generation.
+            return Ok(());
+        }
         self.archive(doc, store, true, files, |saved| {
-            if &inventory(root, doc)? != saved {
+            if !current() || &scan()? != saved {
                 return Err(invalid());
             }
             Ok(())
@@ -429,8 +439,7 @@ impl Directory {
         registry: &Registry,
         stock: Option<&(dyn Fn(&str) -> bool + Sync)>,
         ready: &mut Vec<Entry>,
-    ) -> io::Result<Vec<String>> {
-        let mut captured = Vec::new();
+    ) -> io::Result<()> {
         let mut skipped = BTreeMap::new();
         if state.store.stock_owns_index != stock.is_some() {
             return Err(invalid());
@@ -483,19 +492,23 @@ impl Directory {
                 Ok(Some(folder)) => additions.push(folder),
                 Err(e) => {
                     skipped.insert(doc.clone(), e.kind() == io::ErrorKind::FileTooLarge);
-                    if self.keep_partial(&doc, &state.store).is_ok() {
-                        partial.insert(doc.clone());
-                        if stock.is_some_and(|active| active(&doc)) {
-                            captured.push(doc);
+                    if stock.is_none() {
+                        if self
+                            .keep_partial(&doc, &state.store, &Files::new(), &|| true)
+                            .is_ok()
+                        {
+                            partial.insert(doc);
+                        } else {
+                            eprintln!("Encrypted discovery pending: {e}");
                         }
-                    } else {
-                        eprintln!("Encrypted discovery pending: {e}");
                     }
                 }
                 _ => (),
             }
         }
-        self.incomplete[side].retain(|doc, _| partial.contains(doc));
+        if stock.is_none() {
+            self.incomplete[side].retain(|doc, _| partial.contains(doc));
+        }
         if self.dirty {
             self.persist_enrollment()?;
         }
@@ -569,11 +582,6 @@ impl Directory {
                     );
                 }
             }
-            // Waiting for a directory write or a photo doesn't make the
-            // already recorded generation unsafe for the next stock pass.
-            if pending.stock && pending.target.is_none() {
-                captured.push(doc.clone());
-            }
             match pending.candidate(doc) {
                 Ok(Some(entry)) => additions.push(entry),
                 Err(e) => {
@@ -588,7 +596,7 @@ impl Directory {
             progress.skipped[side] = skipped;
         }
         if additions.is_empty() {
-            return Ok(captured);
+            return Ok(());
         }
         additions.retain(|entry| {
             let Ok(meta) = serde_json::from_str(&entry.metadata) else {
@@ -659,7 +667,7 @@ impl Directory {
             }
             ready.push(entry);
         }
-        Ok(captured)
+        Ok(())
     }
 }
 

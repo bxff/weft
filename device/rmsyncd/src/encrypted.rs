@@ -716,10 +716,18 @@ fn document_files(root: &Path, doc: &str) -> io::Result<Files> {
 }
 
 fn backing_files(root: &Path, doc: &str) -> io::Result<Files> {
+    let files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
+    if !files.contains_key("content") {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(files)
+}
+
+fn available_files(root: &Path, doc: &str, names: &[&str]) -> io::Result<Files> {
     let mut files = Files::new();
-    for ext in ["content", "pagedata", "pdf", "epub"] {
+    for &ext in names {
         let path = root.join(format!("{doc}.{ext}"));
-        if ext == "content" || !restore::absent(&path)? {
+        if !restore::absent(&path)? {
             add(&mut files, ext.into(), path)?;
         }
     }
@@ -835,7 +843,12 @@ impl Notebook {
         let writer = local.writer;
         let root = &store.xochitl_dir;
         let enrolling = join.is_some();
-        let files = inventory(root, &self.document)?;
+        let files = match inventory(root, &self.document) {
+            Err(e) if local.stock.is_some() && e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
+            result => result?,
+        };
         if files == self.stamps {
             return Ok(false);
         }
@@ -850,7 +863,13 @@ impl Notebook {
             weft_revisions::catalogue::complete(&content, self.kind.as_deref(), |key| {
                 files.contains_key(key)
             })
-            .map_err(io::Error::other)?;
+            .map_err(|e| {
+                if local.stock.is_some() {
+                    io::Error::from(io::ErrorKind::WouldBlock)
+                } else {
+                    io::Error::other(e)
+                }
+            })?;
         }
         let verify = || {
             if inventory(root, &self.document)? != files

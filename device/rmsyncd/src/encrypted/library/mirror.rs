@@ -51,18 +51,12 @@ impl Directory {
         let store = &state.store;
         let root = &store.xochitl_dir;
         let mut inactive = BTreeSet::new();
+        let mut waiting = BTreeSet::new();
         let mut trashed = BTreeSet::new();
         let mut captured = false;
         let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
             if !native.metadata && native.markers.is_empty() {
                 let folder = root.join(doc);
-                if restore::absent(&folder)? {
-                    let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
-                    if tagged && native.backing {
-                        return Err(invalid());
-                    }
-                    return Ok(tagged);
-                }
                 // Metadata is the last file installed. Route a partial
                 // enrollment back through join, which verifies the marker,
                 // pinned revision and every staged file before publishing.
@@ -72,6 +66,16 @@ impl Directory {
                     if !restore::absent(&folder.join(format!(".weft-enroll-{writer}")))? {
                         return Ok(false);
                     }
+                }
+                if !restore::absent(&root.join(format!("{doc}.content")))? {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if restore::absent(&folder)? {
+                    let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
+                    if tagged && native.backing {
+                        return Err(invalid());
+                    }
+                    return Ok(tagged);
                 }
             }
             let hidden = self.hidden.contains(doc);
@@ -106,6 +110,9 @@ impl Directory {
                     inactive.insert(doc.clone());
                 }
                 Ok(false) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    waiting.insert(doc.clone());
+                }
                 Err(e) => {
                     // Leave the failed document in the uncaptured set. Do
                     // not restore over it or stop other books being saved.
@@ -133,6 +140,7 @@ impl Directory {
         for doc in &inactive {
             local.remove(doc);
         }
+        inactive.extend(waiting);
         Ok(inactive)
     }
 
@@ -152,8 +160,11 @@ impl Directory {
         let (mut local, inactive) = tokio::task::block_in_place(|| {
             let mut files = documents(root)?;
             let inactive = self.keep_trash(state, &mut files, current)?;
-            let allowed =
-                |doc: &str| current() && files.get(doc).is_some_and(|f| f.metadata && !f.blocked);
+            let allowed = |doc: &str| {
+                current()
+                    && !inactive.contains(doc)
+                    && files.get(doc).is_some_and(|f| f.metadata && !f.blocked)
+            };
             // An unlisted stock book has no editor writer checking its ancestry.
             // Only this stopped generation may release the pending upload.
             for (doc, p) in self.local.books.iter().filter(|(_, p)| p.stock) {
@@ -163,15 +174,7 @@ impl Directory {
                     }
                 }
             }
-            let captured = self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
-            for doc in captured {
-                if files
-                    .get(&doc)
-                    .is_some_and(|f| f.siblings.is_empty() && f.markers.is_empty())
-                {
-                    files.remove(&doc);
-                }
-            }
+            self.scan(entries, sync, state, registry, Some(&allowed), additions)?;
             Ok::<_, io::Error>((files, inactive))
         })?;
         let mut visible = BTreeSet::from([String::new()]);
@@ -231,7 +234,10 @@ impl Directory {
                     wake: &signal.wake,
                     deliver: baseline,
                 };
-                book.project(doc, copy, files, deferred).await
+                match book.project(doc, copy, files, deferred).await {
+                    Err(e) if files.is_some() && e.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => result,
+                }
             } else {
                 visible.insert(doc.clone());
                 if !baseline && files.is_none_or(|f| !f.metadata) {
@@ -261,9 +267,31 @@ impl Directory {
         if self.dirty {
             self.persist_enrollment()?;
         }
-        if !local.is_empty() || !current() {
-            return Err(io::Error::other("Uncaptured stock documents"));
-        }
+        // Registration and merge eligibility can depend on a later stock
+        // pass. Release this pass only after every remaining input is safe.
+        tokio::task::block_in_place(|| {
+            self.incomplete[1].retain(|doc, _| local.contains_key(doc));
+            for (doc, native) in &local {
+                if native.blocked || !native.markers.is_empty() {
+                    return Err(invalid());
+                }
+                if let Some(Some(book)) = self.opened.get_mut(doc) {
+                    book.stock_pending = true;
+                }
+                self.keep_partial(doc, &state.store, &native.siblings, current)?;
+            }
+            if !current()
+                || !local.is_empty() && {
+                    let after = documents(root)?;
+                    local
+                        .iter()
+                        .any(|(doc, native)| after.get(doc) != Some(native))
+                }
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
         Ok(changed)
     }
 }
@@ -446,7 +474,11 @@ fn trash_files(
     let mut trash = deleted || !native.markers.is_empty();
     if !hidden && !trash {
         use crate::store::Ancestor;
-        match store.ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?) {
+        let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+        match store.ancestor(doc, parent) {
+            None if uuid(parent) && restore::absent(&root.join(format!("{parent}.metadata")))? => {
+                return Err(io::ErrorKind::WouldBlock.into())
+            }
             Some(Ancestor::Trash) => trash = true,
             Some(Ancestor::Excluded) => (),
             Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => return Err(invalid()),
@@ -732,6 +764,23 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
         );
         assert!(added.is_empty() && reg.lock().unwrap().is_empty());
     }
+    // A new folder needs no relay acknowledgement before the next pass.
+    let folder = live.path().join(format!("{page}.metadata"));
+    let name = br#"{"type":"CollectionType","parent":"","visibleName":"Work"}"#;
+    fs::write(&folder, name)?;
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert_eq!(added[0].document, page);
+    let (_, saved) = dir
+        .local_history("stock-partial", &dir.relay.writer, page, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "metadata", name)));
+    fs::remove_file(folder)?;
     // The same incomplete book can also be in the editor's library.
     let mut editor = stock.clone();
     editor.store.stock_owns_index = false;
@@ -833,8 +882,10 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     assert!(health.get("sourceOversized").is_none());
     // Discovery can prepare the listing, but the child cannot upload on its own.
     assert!(reg.lock().unwrap()[doc].1.paused());
-    fs::write(&remote, fs::read(&meta)?)?;
-    assert!(pass().await.is_err());
+    let snapshot = fs::read(&meta)?;
+    fs::write(&remote, &snapshot)?;
+    pass().await?;
+    assert_eq!(fs::read(&remote)?, fs::read(&meta)?);
     fs::remove_file(remote)?;
     fs::remove_file(&meta)?;
     fs::remove_file(&content)?;
@@ -846,6 +897,12 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     create("12345678-0000-4000-a000-000000000002")?;
     pass().await?;
     assert!(!reg.lock().unwrap()[doc].1.hidden());
+    let (_, saved) = directory
+        .local_history("stock-partial", &directory.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "remote/metadata", &snapshot)));
     // Receipts alone must not publish the older copy before the new one merges.
     let log = directory.local.books[doc].log.as_ref().unwrap().clone();
     {
@@ -1082,6 +1139,17 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             fs::read(root.join(format!("{doc}.metadata")))?,
             metadata.as_bytes()
         );
+        for (part, bytes) in [
+            ("pdf", pdf.as_slice()),
+            ("content", content.as_slice()),
+            ("metadata", metadata.as_bytes()),
+        ] {
+            let path = root.join(format!("{doc}.{part}"));
+            fs::remove_file(&path)?;
+            assert!(!pass().await?);
+            fs::write(&path, bytes)?;
+            assert!(!pass().await?);
+        }
         let path = root.join(format!("{doc}.metadata.remote"));
         // A PDF's first annotation can arrive before any local .rm exists.
         let page = "10000000-1111-2222-3333-444444444444";
