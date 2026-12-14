@@ -135,7 +135,7 @@ Keep the originals archive and its companion separate. Never include transfer
 files in snapshots, logs or backups. Remove other copies of the temporary library
 key after verifying staging. Keep the current transfer directory mounted read-write
 on a single relay, including across restores. Preserve the empty `.used` receipts. Their names contain the library ID and a hash binding the owner to that library. Startup requires each matching rotation or a recorded deletion of that owner.
-A pre-upgrade database must never replace an account with later encrypted edits.
+Once an owner finishes setup, take a fresh backup. Reverting the deployment to v1 would lose the new keys and any subsequent edits. A receipt proves the first rotation only. Check the latest revision before restoring a backup.
 
 A recently signed-in owner chooses a Weft password locally. Keep the browser online
 while it verifies each notebook and rotates all keys. After a quota refusal the owner can retry. If the connection drops, reload
@@ -155,6 +155,8 @@ Keep the original tablet backup until encrypted enrollment and native files have
 
 ## Switch an existing tablet
 
+If you use paired sync, [switch to Weft alone](https://weft.page/docs/paired-sync#return-to-weft-alone) first. Keep the paired copy until you have verified the new installation.
+
 Before editing anything, open the imported library and choose **Add tablet**. Save the profile outside your checkout. Use the revision from the **new** profile. A hosted password upgrade changes it, so the revision printed by the importer will no longer match. Use the [companion built from this checkout](../../device/revisions/README.md#install-on-a-test-tablet).
 
 ```sh
@@ -171,7 +173,7 @@ Keep the old relay stopped. Open the library on a second device. Check the folde
 
 Restore an encrypted backup on an isolated host and open it with the saved key. If you accept account deletions, [replay the deletion ledger](../../docs/account-deletion-recovery.md#restore-a-backup) before starting the restored relay.
 
-Before the first new edit, you can roll back by stopping the new clients and relay and returning to the frozen installation. Once someone edits the imported library, use its encrypted backups for recovery. The old relay can’t read those edits.
+You can return to the frozen installation only before anyone has set up a password, linked a new device or made an encrypted edit. After that, recover from the encrypted deployment. The old relay can’t read the new keys or edits.
 
 After verifying every account, retire the old database, its files and any recovery capsules. Keep earlier backups private until they expire. They can contain readable notes.
 

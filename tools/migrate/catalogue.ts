@@ -156,7 +156,7 @@ function trashCatalogue(db: Reader, user: string, doc: Entry, root: string, hash
     return { metadata: JSON.stringify(listing), content, pageData }
 }
 
-type TabletUpgrade = { archive?: string; pause?: string }
+type TabletUpgrade = { archive?: string | undefined; pause?: string | undefined }
 
 export async function* catalogue(db: Reader, user: string, snapshot: string, tablet?: string, browser = false, upgrade?: TabletUpgrade): AsyncGenerator<Item> {
     try { yield* inventory(db, user, snapshot, tablet, browser, upgrade) }
