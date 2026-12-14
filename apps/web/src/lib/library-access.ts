@@ -1,3 +1,4 @@
+import { temporarilyUnavailable } from '../../../../device/revisions/offline'
 import { passwordKey } from './password'
 import type { Access } from './keys'
 import type { Enrollment } from '../../../../device/revisions/client'
@@ -121,7 +122,7 @@ export class LibraryAccess {
         else try { record = await account(session) }
         catch (cause) {
             if (!device.cache || !session.current() ||
-                !(cause instanceof TypeError || (cause as Error).name === 'TimeoutError' || (cause as { status?: number }).status === 503)) throw cause
+                !(cause instanceof TypeError || (cause as Error).name === 'TimeoutError' || temporarilyUnavailable(cause))) throw cause
             record = cached()
         }
         // Restoring a backup clears enrollment, including revoked methods.

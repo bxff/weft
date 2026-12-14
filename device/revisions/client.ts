@@ -1,5 +1,6 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
+import { temporarilyUnavailable } from './offline'
 import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
@@ -614,8 +615,7 @@ export class Library {
             const opened = new Library({ root, key, token, store, signal, proof, ...snapshot })
             try { await opened.#checkWindow() }
             catch (error) {
-                const status = (error as { status?: number }).status
-                if (mode !== 'prefer-online' || !(error instanceof RelayUnavailable || status === 503 || status === 429)) throw error
+                if (mode !== 'prefer-online' || !(error instanceof RelayUnavailable)) throw error
                 await opened.#readWindow()
             }
             if (!proof) parsed.free()
@@ -887,7 +887,8 @@ export class Library {
                     },
                 }))
                 data = new Uint8Array(await new Response(stream).arrayBuffer())
-            } else if (result && (result.status !== 204 || result.headers.get('etag') !== '"' + id + '"')) return
+            } else if (result && !(mode === 'prefer-online' && temporarilyUnavailable(result)) &&
+                (result.status !== 204 || result.headers.get('etag') !== '"' + id + '"')) return
         }
         lifetime.throwIfAborted()
         if (!id || !data || data.length > (4 << 20) + 57 || !eligible()) return
@@ -1891,7 +1892,9 @@ export class Notebook {
         }
         if (!response.ok) {
             const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
-            throw Object.assign(Error('Notebook sync failed'), { status: response.status, capacity })
+            const lookup = path === '' || path.startsWith('?')
+            const Failure = lookup && temporarilyUnavailable(response) ? RelayUnavailable : Error
+            throw Object.assign(new Failure('Notebook sync failed'), { status: response.status, capacity })
         }
         if (!path.startsWith('/')) this.windowEnabled = response.headers.get('x-weft-window') === '1'
         return response
@@ -2698,7 +2701,8 @@ export class Notebook {
     // when another tab saves a newer version.
     async editorHistory(page: string, held: readonly string[] = []) {
         const parent = this.head(this.library)
-        if (!parent || !(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
+        const live = new Set(parent ? await this.pages(parent) : [])
+        if (!parent || !live.has(page)) throw Error('Page is no longer in this notebook')
         const writer = await this.checkEditor()
         const pending = writer && this.index.needs_merge(writer)
         if (parent !== this.head(this.library) || this.editorUpdate() || pending && !held.includes(writer)) {
@@ -2714,7 +2718,18 @@ export class Notebook {
         // A separate writer can be behind on unrelated pages. Compare its
         // own work to its merge base, never to today's live page.
         const separate = held.filter(id => !this.index.same_page(this.mergeBase(id), id, page))
-        return { parent, versions, sources, separate, pending, template, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
+        // A removed page has no live History button. Offer its retained edit
+        // from any page, numbered by the catalogue that the writer saw.
+        const removed: { revision: string; page: string; number: number }[] = []
+        for (const revision of held) {
+            const missing = new Set(this.index.changed_pages(parent, revision).filter(id => !live.has(id)))
+            if (!missing.size) continue
+            const order = await this.pages(revision)
+            order.forEach((id, i) => {
+                if (missing.has(id)) removed.push({ revision, page: id, number: i + 1 })
+            })
+        }
+        return { parent, versions, sources, separate, removed, pending, template, matchesPaper, matchesCurrent: (id: string) => this.index.same_page(parent, id, page) }
     }
 
     async [duplicate](original: Notebook, approved?: ShapeMatch): Promise<ShapeMatch> {

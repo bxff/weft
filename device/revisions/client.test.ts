@@ -36,9 +36,10 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const token = async () => key
     const disk = new MemoryStorage()
     const open = () => Notebook.open(credential, token, disk)
-    let drop = true, corrupt = true, damaged = ''
+    let drop = true, corrupt = true, damaged = '', unavailable = 0
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
         const url = new URL(request.url)
+        if (unavailable) return new Response(null, { status: unavailable })
         if (damaged && request.method === 'GET' && url.pathname.endsWith(damaged)) return new Response('bad data')
         const response = await fetch(endpoint + url.pathname + url.search, request)
         if ((request.method === 'PUT' || url.pathname === '/api/encrypted/commit') && response.ok && drop) {
@@ -73,6 +74,15 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         expect(await reloaded.pending()).toEqual([root])
         await reloaded.publish(root)
         expect(await reloaded.pending()).toEqual([])
+        const reopen = () => Notebook.open(credential, token, disk, undefined, 'prefer-online')
+        for (unavailable of [503, 429]) {
+            const cached = await reopen()
+            expect(await cached.read(root, 'page/text')).toEqual(encode('private notes'))
+            cached.close()
+        }
+        unavailable = 403
+        await expect(reopen()).rejects.toMatchObject({ status: 403 })
+        unavailable = 0
         await b.pull()
         expect(await b.read(root, 'page/text')).toEqual(encode('private notes'))
         const stale = await b.stage(main, root, edit('private notes', 'other edit'))
@@ -2470,6 +2480,7 @@ test('a PDF gains its first annotation without changing the source or following 
         expect(held).toEqual([stale])
         const preview = await a.editorHistory(page, held)
         expect(preview.separate).toEqual([stale])
+        expect(preview.removed).toEqual([])
         expect(preview.versions).not.toContain(stale)
         expect((await a.editorHistory(note, held)).separate).toEqual([])
         await expect(a.restorePage(page, replacement, stale)).rejects.toThrow()
@@ -2739,9 +2750,25 @@ test('offline text writers keep distinct authors and preserve the native ink', a
         expect(a.head(live)).toBe(retired)
         expect(await a.text(offline, page)).toBe(before + 'α offline')
         const kept = await gesture.commit(offline, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text: 'λ' }] }])
-        expect(await a.syncEditor()).toEqual([kept.revision])
+        const held = await a.syncEditor()
+        expect(held).toEqual([kept.revision])
         expect(await a.text(kept.revision, page)).toContain('λ')
+        const current = await a.editorHistory(other.id, held)
+        expect(current.separate).toEqual([])
+        expect(current.removed).toEqual([{ page, revision: kept.revision, number: 1 }])
+        const copy = current.removed[0]!
+        const retained = await a.editorPage(copy.page, copy.revision)
+        expect(pageText(retained.doc)).toContain('λ')
+        await expect(retained.commit(retained.revision, [])).rejects.toThrow('Read-only page')
+        await expect(a.restorePage(other.id, current.parent, copy.revision)).rejects.toThrow('Page history changed')
+        expect(a.editorTip()).toBe(current.parent)
         expect(await a.pages(a.head(live)!)).toEqual([other.id])
+        const fresh = await open()
+        try {
+            const history = await fresh.editorHistory(other.id, await fresh.syncEditor())
+            expect(history.removed).toEqual([copy])
+            expect(await fresh.text(copy.revision, copy.page)).toContain('λ')
+        } finally { fresh.close() }
     } finally {
         a.close()
         b.close()

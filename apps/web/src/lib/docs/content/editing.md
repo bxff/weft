@@ -29,6 +29,8 @@ Retrying a save won’t duplicate your strokes. If two tablets give different st
 
 An offline tablet might send back an edit to a page you’ve since restored. If Weft can’t apply that edit without undoing the restore, it keeps the version separately. Open **History** and choose **Saved separately** to read it. You can still edit the current page.
 
+If someone removed the page while you were editing offline, open **History** on any remaining page. Choose **Saved separately · Removed page** with the page number from your saved copy. The preview is read-only. **Back** returns to the page you were on.
+
 [How paired sync handles conflicts](/docs/paired-sync#when-edits-conflict)
 
 ## Restore a page

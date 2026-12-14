@@ -27,6 +27,7 @@
     type Library = Awaited<ReturnType<Client['Library']['recover']>>
     type Session = Awaited<ReturnType<Client['Notebook']['recover']>>
     type PageHistory = Awaited<ReturnType<Session['book']['editorHistory']>>
+    type RemovedPage = PageHistory['removed'][number]
     type Item = ReturnType<Library['list']>[number]
 
     let { access, settings }: { access: Access; settings: boolean } = $props()
@@ -185,7 +186,7 @@
     let title = $state('')
     let index = $state(0)
     let displayed = $state('')
-    let preview = $state.raw<PageHistory>()
+    let preview = $state.raw<PageHistory & { selected: RemovedPage | undefined }>()
     let menuTarget = $state<HTMLSpanElement>()
     let canvas = $state.raw<NotebookPage>()
     let editor = $state.raw<ReturnType<typeof Editor>>()
@@ -416,21 +417,24 @@
         index = 0
     }
 
-    async function readPage(requested?: number | string, history?: PageHistory, version?: string) {
+    async function readPage(requested?: number | string, history?: PageHistory, choice?: string | RemovedPage) {
         const book = session!.book
         const parent = inspecting ? session!.tip : history?.parent ?? book.editorTip()
-        if (inspecting) version = parent
+        const selected = typeof choice === 'object' ? choice : undefined
+        const version = inspecting ? parent : typeof choice === 'string' ? choice : selected?.revision ?? history?.versions[0]
         // Validate the exact target against a pulled update before replacing the canvas.
         const update = !inspecting && typeof requested === 'string' ? book.editorUpdate() : undefined
         const nav = await book.navigation(update ?? parent)
         const order = nav.pages
         const next = typeof requested === 'string' ? order.indexOf(requested)
             : requested ?? (pages.length ? Math.max(0, order.indexOf(pages[index]!)) : nav.index)
-        const page = order[next]
+        // Keep the live page and its address for Back. Only the read-only
+        // journal and its assets use the removed page's identity.
+        const page = selected?.page ?? order[next]
         if (!page) throw Error('Page link unavailable')
         if (update) await book.adoptEditor(parent, update)
-        const saved = version ?? history?.versions[0] ?? book.editorTip()
-        const journal = await book.editorPage(page, version ?? history?.versions[0]).catch(async cause => {
+        const saved = version ?? book.editorTip()
+        const journal = await book.editorPage(page, version).catch(async cause => {
             // An unreadable browser shape must never be saved as an empty
             // overlay. Offer the exact native file from this revision.
             if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413) {
@@ -445,7 +449,7 @@
             ? await pdf.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), access.signal)
             : undefined
         if (!access.current() || session?.book !== book) return pdf.close()
-        preview = history
+        preview = history && { ...history, selected }
         displayed = journal.revision
         index = next
         pages = order
@@ -1008,13 +1012,14 @@
                 <NotebookHeader {pages} {names} {index} {title} {busy} notebook={false} {jump} />
                 <span class="text-xs text-gray-7">Trash · Read only</span>
             {:else if preview}
+                {@const choice = preview.selected ? displayed + '/' + preview.selected.page : displayed}
                 <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run(() => readPage(), 'Couldn’t reopen this page.', { exit: true })}>Back</button>
-                <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
+                <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={choice}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
-                        event.currentTarget.value = displayed
+                        event.currentTarget.value = choice
                         const history = preview!
-                        const version = history.versions[next] ?? history.separate[next - history.versions.length]
+                        const version = [...history.versions, ...history.separate, ...history.removed][next]
                         void run(() => readPage(index, history, version))
                     }}>
                     {#each preview.versions as id, i}
@@ -1027,10 +1032,13 @@
                     {#each preview.separate as id, i}
                         <option value={id}>Saved separately{preview.separate.length > 1 ? ' ' + (i + 1) : ''}</option>
                     {/each}
+                    {#each preview.removed as copy}
+                        <option value={copy.revision + '/' + copy.page}>Saved separately · Removed page {copy.number}</option>
+                    {/each}
                 </select>
                 {#if excluded}
                     <span class="text-xs">Sync is off in Settings.</span>
-                {:else if preview.pending || preview.separate.includes(displayed)}
+                {:else if preview.selected || preview.pending || preview.separate.includes(displayed)}
                     <span class="text-xs">Read only</span>
                 {:else if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
                     {#if !preview.matchesPaper(canvas.journal.source)}
@@ -1078,7 +1086,7 @@
         </header>
         <div inert={busy || excluded} translate="no" spellcheck="false" {...{ autocorrect: 'off', writingsuggestions: 'false' }} autocapitalize="off">
             {#key canvas}
-                <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} {menuTarget} />
+                <Editor bind:this={editor} docId={session.document} pageId={preview?.selected?.page ?? pages[index]!} notebook={canvas} {menuTarget} />
             {/key}
         </div>
         {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{@render pageError()}</p>{/if}
