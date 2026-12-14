@@ -78,7 +78,7 @@ impl Directory {
                 }
                 if restore::absent(&folder)? {
                     let tagged = !restore::absent(&self.path.join(format!("trash-{doc}")))?;
-                    if tagged && native.backing {
+                    if tagged && native.unknown {
                         return Err(invalid());
                     }
                     return Ok(tagged);
@@ -90,6 +90,11 @@ impl Directory {
             };
             if !current() {
                 return Err(invalid());
+            }
+            // An empty page directory may precede the first download or
+            // outlive its last file. Neither establishes a trash record.
+            if files.is_empty() {
+                return Ok(true);
             }
             captured |= self.archive(doc, store, false, files, |files| {
                 if !current()
@@ -462,17 +467,14 @@ fn trash_files(
     // Stock can leave a directory of pages after moving a book to Trash.
     // Keep the bytes privately. Only an actual marker proves deletion.
     if !native.metadata {
-        if native.backing {
+        if native.unknown {
             return Err(invalid());
         }
-        let mut files = Files::new();
+        let mut files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
         for (key, (path, _)) in &native.siblings {
             add(&mut files, format!("remote/{key}"), path.clone())?;
         }
         let mut files = scan_pages(files, root, doc)?;
-        if files.is_empty() && markers.is_empty() {
-            return Err(invalid());
-        }
         let deleted = !markers.is_empty();
         files.extend(markers);
         return Ok(Some((files, deleted)));
@@ -535,7 +537,7 @@ fn trash_files(
 #[derive(Default, PartialEq, Eq)]
 struct Native {
     metadata: bool,
-    backing: bool,
+    unknown: bool,
     blocked: bool,
     siblings: Files,
     markers: BTreeSet<String>,
@@ -559,7 +561,18 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             files.markers.insert(marker.into());
             continue;
         }
-        files.backing |= name != doc;
+        files.unknown |= name.split_once('.').is_some_and(|(_, ext)| {
+            !matches!(
+                ext,
+                "metadata"
+                    | "content"
+                    | "pagedata"
+                    | "pdf"
+                    | "epub"
+                    | "metadata.remote"
+                    | "content.remote"
+            )
+        });
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
@@ -867,6 +880,38 @@ async fn partial_download_stays_private_while_stock_fetches_the_rest() -> io::Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_directory_and_deleted_pdf_do_not_hold_stock() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let root = live.path();
+    let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let reg = Registry::default();
+    fs::create_dir(root.join(doc))?;
+    let mut added = vec![];
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(!dir.path.join(format!("trash-{doc}")).exists());
+    fs::write(root.join(format!("{doc}.tombstone")), b"deleted")?;
+    fs::write(root.join(format!("{doc}.pdf")), b"original")?;
+    assert!(
+        !dir.mirror(&[], &reg, &stock, &|| true, true, (&sync, &mut added))
+            .await?
+    );
+    assert!(added.is_empty() && reg.lock().unwrap().is_empty());
+    let (_, saved) = dir
+        .local_history("trash", &dir.relay.writer, doc, true)?
+        .unwrap();
+    assert!(saved
+        .ids()
+        .any(|id| saved.matches_entry(id, "tombstone", b"deleted")
+            && saved.matches_entry(id, "pdf", b"original")));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let live = tempfile::tempdir()?;
@@ -1153,7 +1198,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let doc = "00000000-1111-2222-3333-444444444444";
     let metadata = r#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"12","version":1,"lastModified":"10"}"#;
     let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
-    for stage in 0..5 {
+    let page = "10000000-1111-2222-3333-444444444444";
+    let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
+    for stage in 0..6 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1174,7 +1221,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 ("content", content),
                 ("pdf", pdf),
             ]
-            .map(|(k, v)| Ok((k.into(), v.to_vec()))),
+            .map(|(k, v)| Ok((k.into(), v.to_vec())))
+            .into_iter()
+            .chain((stage == 5).then(|| Ok((format!("{page}/ink"), ink.to_vec())))),
             || Ok(()),
         )?;
         let pin = log.history().head(&scope).unwrap();
@@ -1236,6 +1285,25 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
+        if stage == 5 {
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            assert!(
+                !dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                    .await?
+            );
+            assert!(log.lock().unwrap().history().head(&writer).is_none());
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(id, "pdf", pdf)));
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join(format!("{page}.rm")), ink)?;
+            dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                .await?;
+            assert!(log.lock().unwrap().history().head(&writer).is_some());
+            continue;
+        }
         if stage >= 3 {
             // An unpublished editor change or only the first downloaded file
             // should defer this installation without blocking the stock worker.
@@ -1283,8 +1351,6 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         }
         let path = root.join(format!("{doc}.metadata.remote"));
         // A PDF's first annotation can arrive before any local .rm exists.
-        let page = "10000000-1111-2222-3333-444444444444";
-        let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
         fs::write(folder.join(format!("{page}.rm.remote")), ink)?;
         for time in ["13", "14", "14"] {
             let remote = metadata.replace("12", time);

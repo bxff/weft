@@ -644,18 +644,18 @@ fn capture_file(key: &str, path: &Path, stamp: &FileStamp) -> io::Result<Inputs>
 // yesterday's ink and today's metadata may match neither revision.
 fn matching_snapshot<'a>(
     log: &Journal,
-    pins: Vec<(&'a str, BTreeSet<&str>)>,
+    pins: Vec<(&'a str, BTreeSet<&str>, bool)>,
     inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
     allow_independent: bool,
 ) -> io::Result<(&'a str, Vec<String>)> {
     let mut candidates = pins
         .into_iter()
-        .map(|(pin, added)| (pin, added, Vec::new()))
+        .map(|(pin, added, partial)| (pin, added, partial, Vec::new()))
         .collect::<Vec<_>>();
     for item in inputs {
         let (key, bytes) = item?;
         for i in (0..candidates.len()).rev() {
-            let (pin, added, independent) = &mut candidates[i];
+            let (pin, added, _, independent) = &mut candidates[i];
             if !log.verify_entry(pin, &key, &bytes)? {
                 if allow_independent
                     && (added.contains(key.as_str())
@@ -672,15 +672,18 @@ fn matching_snapshot<'a>(
             break;
         }
     }
-    candidates
+    let (pin, _, partial, independent) = candidates
         .into_iter()
-        .min_by_key(|(_, _, independent)| !independent.is_empty())
-        .map(|(pin, _, independent)| (pin, independent))
-        .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))
+        .min_by_key(|(_, _, partial, independent)| (*partial, !independent.is_empty()))
+        .ok_or_else(|| io::Error::other("Tablet differs from the recovery revision"))?;
+    if partial {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok((pin, independent))
 }
 
 fn verify_capture(log: &Journal, pin: &str, inputs: Inputs) -> io::Result<()> {
-    matching_snapshot(log, vec![(pin, BTreeSet::new())], inputs, false).map(drop)
+    matching_snapshot(log, vec![(pin, BTreeSet::new(), false)], inputs, false).map(drop)
 }
 
 fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
@@ -935,7 +938,11 @@ impl Notebook {
                     continue;
                 }
                 let expected = native_keys(&journal, pin, journal.keys(pin))?;
-                if !expected.is_subset(&keys) {
+                // A sparse PDF is complete without ink, but the registered
+                // copy can have an annotation still in transit. Check every
+                // present byte before allowing stock to fetch missing files.
+                let partial = !expected.is_subset(&keys);
+                if partial && (local.stock.is_none() || !keys.is_subset(&expected)) {
                     continue;
                 }
                 let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
@@ -951,7 +958,7 @@ impl Notebook {
                     // The new pages and their checked catalogue travel together.
                     added.insert("content");
                 }
-                pins.push((pin, added));
+                pins.push((pin, added, partial));
             }
             let (selected, independent) =
                 matching_snapshot(&journal, pins, inputs, self.kind.is_some())?;
