@@ -70,6 +70,7 @@ fn pen_payload(data: &mut &[u8], version: u8, erasers: bool) -> Option<()> {
 }
 
 mod native;
+pub(crate) use native::images::PhotoErases;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{

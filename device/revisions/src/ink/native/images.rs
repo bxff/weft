@@ -202,6 +202,57 @@ fn verified_entry((header, extra, e): &Registration, verified: &HashSet<&str>) -
     require(name == uuid_string(uuid(e.id)))
 }
 
+// New registrations with no surviving placement need proof from their
+// own insert revision. Keep only their stamps and candidate tombstones,
+// in the same author slots as the merge. Never retain the prior pages.
+#[derive(Default)]
+pub(crate) struct PhotoErases {
+    table: Table,
+    pending: BTreeMap<String, (Uuid, Key, Key)>,
+    erased: HashMap<Key, (Key, Links)>,
+}
+
+impl PhotoErases {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.pending.keys().map(String::as_str)
+    }
+
+    pub(crate) fn check(&mut self, bytes: &[u8], names: &[String]) -> Option<()> {
+        let prior = Page::read(bytes, &Slots::new(&authors(bytes)?, &self.table)?)?;
+        prior.distinct(ranges(&prior.items)?)?;
+        let registry = prior.registry()?;
+        let files = names.iter().map(String::as_str).collect();
+        let ids = names
+            .iter()
+            .map(|name| self.pending.get(name).map(|r| r.0))
+            .collect::<Option<_>>()?;
+        let placements = prior.placements(&ids);
+        for name in names {
+            let &(id, filename, flags) = self.pending.get(name)?;
+            let entry = registry.get(&id)?;
+            verified_entry(entry, &files)?;
+            let e = entry.2;
+            require(e.name == name && e.filename.stamp == filename && e.flags.stamp == flags)?;
+            let items = placements.get(&id)?;
+            require(items.len() == 1)?;
+            let (key, item) = items.iter().next()?;
+            let Value::Image(p) = item.value else {
+                return None;
+            };
+            p.verify()?;
+            require(
+                item.header == [0, 2, 2, 15]
+                    && p.time == *key
+                    && p.origin.is_none()
+                    && item.links.right == END
+                    && self.erased.remove(key)
+                        == Some((item.parent, item.erase(item.header).links)),
+            )?;
+        }
+        Some(())
+    }
+}
+
 impl<'a> Page<'a> {
     fn registry(&self) -> Option<Entries<'a>> {
         require(!self.opaque.iter().any(|r| matches!(r, Opaque::Raw(_))))?;
@@ -241,8 +292,8 @@ impl<'a> Page<'a> {
         local: &Self,
         live_page: &Self,
         new: &[Key],
-        verified: &[String],
-        observed: bool,
+        (verified, mut proof): (&[String], Option<&mut PhotoErases>),
+        (observed, table): (bool, &Table),
     ) -> Option<()> {
         let mut placed = HashSet::new();
         for id in new {
@@ -403,16 +454,40 @@ impl<'a> Page<'a> {
                 continue;
             }
             let e = r.2;
-            require(
-                !old.contains_key(&id)
-                    && !live.contains_key(&id)
-                    && !names.contains(e.name)
-                    && placed.remove(&id),
-            )?;
+            require(!old.contains_key(&id) && !live.contains_key(&id) && !names.contains(e.name))?;
             verified_entry(r, &verified)?;
+            if !placed.remove(&id) {
+                proof
+                    .as_mut()?
+                    .pending
+                    .insert(e.name.to_owned(), (id, e.filename.stamp, e.flags.stamp));
+            }
             added.push(e);
         }
         require(placed.is_empty())?;
+        if let Some(proof) = proof.filter(|p| !p.pending.is_empty()) {
+            // A newly registered name must never activate an orphan. Its
+            // original placement must be a fresh, exact erase on this writer.
+            let ids = proof.pending.values().map(|entry| entry.0).collect();
+            require(
+                base.placements(&ids).is_empty()
+                    && live_page.placements(&ids).is_empty()
+                    && self.placements(&ids).is_empty(),
+            )?;
+            proof.table = table.clone();
+            for key in new {
+                let item = &self.items[key];
+                if item.header == [0, 2, 2, 15]
+                    && item.value == Value::Empty
+                    && !base.items.contains_key(key)
+                    && !live_page.items.contains_key(key)
+                    && local.items.get(key) == Some(item)
+                {
+                    proof.erased.insert(*key, (item.parent, item.links));
+                }
+            }
+            require(proof.erased.len() >= proof.pending.len())?;
+        }
         if added.is_empty() {
             return Some(());
         }

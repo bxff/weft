@@ -1325,6 +1325,56 @@ test('page reads gate staged and automatic merges, receipt failures retry', asyn
     } finally { book.close(); cloud.stop() }
 })
 
+test('offline photo erases use each insert revision when a peer adds ink', async () => {
+    const cloud = startCloud({ port: 0, testLocal: true })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const image = await Bun.file('fixtures/test-photo.png').bytes()
+    try {
+        for (const peerFirst of [false, true]) for (const scenario of ['keep second', 'erase separately', 'erase together']) {
+            const profile = newNotebookKey('http://127.0.0.1:' + cloud.port)
+            const page = crypto.randomUUID()
+            const open = () => Notebook.open(profile, async () => key, new MemoryStorage())
+            const a = await open(), b = await open()
+            try {
+                const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Photos', '', page))
+                await a.publish(root)
+                await b.pull()
+                const journal = await a.editorPage(page)
+                const session = new OfflineSession(journal, () => {})
+                const insert = async () => {
+                    const assetUuid = crypto.randomUUID()
+                    await session.insertJournalImage({ type: 'insert-image', assetUuid, filename: assetUuid + '.png',
+                        vertices: [0, 0, 0, 0, 80, 0, 1, 0, 80, 60, 1, 1, 0, 60, 0, 1] }, image)
+                    const id = session.document.appendFrontier(session.document.defaultLayerId()!)
+                    return { ref: { authorUuid: journal.authorUuid, clock: id.part2 }, filename: assetUuid + '.png' }
+                }
+                const first = await insert()
+                if (scenario !== 'erase together') await session.apply([{ type: 'remove-ink', items: [first.ref] }])
+                const second = await insert()
+                if (scenario !== 'keep second') await session.apply([{
+                    type: 'remove-ink', items: scenario === 'erase together' ? [first.ref, second.ref] : [second.ref],
+                }])
+                const pen = (x: number) => ({ type: 'paste-ink' as const, source: draw(RmDocument.empty(page), x).line! })
+                await session.apply([pen(10)])
+                await session.disposeAndDrainLocalWrites()
+                await b.saveOps(root, page, [pen(20)])
+                for (const book of peerFirst ? [b, a] : [a, b]) expect(await book.syncEditor()).toEqual([])
+                const reader = await open()
+                try {
+                    await reader.pull()
+                    const head = reader.head(profile.library)!
+                    const { doc } = await reader.page(head, page)
+                    const items = [...doc.tree().walk()].map(([, item]) => item)
+                    expect(items.flatMap(item => item.kind === 'line' ? [item.points[0]!.x] : []).sort()).toEqual([10, 20])
+                    expect(items.flatMap(item => item.kind === 'image' ? [item.filename] : []))
+                        .toEqual(scenario === 'keep second' ? [second.filename] : [])
+                    for (const photo of [first, second]) expect(await reader.read(head, page + '/' + photo.filename)).toEqual(image)
+                } finally { reader.close() }
+            } finally { a.close(); b.close() }
+        }
+    } finally { cloud.stop(); cloud.store.close() }
+})
+
 test('a page waits for its image without losing the earlier save', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const { key } = cloud.store.mintApiKey('user', 'script')

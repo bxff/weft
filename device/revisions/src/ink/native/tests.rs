@@ -633,7 +633,7 @@ fn only_proven_undo_may_remove_an_omitted_stroke() {
         &live.data,
         &draft,
         Origin::Writer,
-        &[],
+        (&[], None),
         &mut Vec::new(),
         false
     )
@@ -796,6 +796,11 @@ fn text_keeps_unicode_ids_and_rejects_reuse_inside_a_run() {
     assert!(merge(&base, &a, &ink.data, true, &[]).is_none());
 }
 
+#[cfg(unix)]
+fn photo_png() -> Vec<u8> {
+    hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap()
+}
+
 fn photo() -> Vec<u8> {
     let mut w = page(2);
     // Registration and placement from a browser photo insert.
@@ -861,6 +866,33 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
         .insert((2, 15), original.erase(original.header));
     let table = authors(&registered).unwrap();
     let erased = erased.write(&table, &table, 0).unwrap();
+    // With no image in the base, only an exact witnessed insert and erase
+    // may carry the inactive registration across a concurrent edit.
+    let replay = |prior: &[u8], peer: &[u8], names: &[String]| {
+        let mut photos = images::PhotoErases::default();
+        let bytes = merge_recording(
+            &blank,
+            &erased,
+            peer,
+            Origin::Replica {
+                scope: [1; 32],
+                raw: false,
+                bare: true,
+                previous: None,
+            },
+            (names, Some(&mut photos)),
+            &mut Vec::new(),
+            false,
+        )?;
+        photos.check(prior, &assets)?;
+        Some(bytes)
+    };
+    assert!(merge(&blank, &erased, &blank, false, &assets).is_none());
+    assert!(replay(&registered, &blank, &assets).is_some());
+    assert!(replay(&erased, &blank, &assets).is_none());
+    assert!(replay(&blank, &blank, &assets).is_none());
+    assert!(replay(&registered, &blank, &[]).is_none());
+    assert!(replay(&registered, &orphan.data, &assets).is_none());
     let deleted = merge(&registered, &erased, &live.data, true, &[]).unwrap();
     assert_eq!(read(&deleted).items[&(2, 15)].links.deleted, 1);
     let place = |data: Vec<u8>, slot: u8, clock: u8, x: f32| {
@@ -879,6 +911,8 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
         out.data
     };
     let copy = place(registered.clone(), 2, 16, 0.);
+    // A second placement in the insert revision makes its erase ambiguous.
+    assert!(replay(&copy, &blank, &assets).is_none());
     // Move the lower photo, or Undo an already published erase. Concurrent
     // ink stays on top and the next append still sees the correct frontier.
     for (prior, upper) in [(&copy, (2, 16)), (&live.data, (1, 16))] {
@@ -1082,7 +1116,7 @@ fn a_stock_sibling_waits_for_its_image_and_merge_across_restart() -> std::io::Re
     let content = format!(r#"{{"fileType":"notebook","pages":["{id}"]}}"#);
     let view = format!(r#"{{"fileType":"notebook","pages":["{id}"],"sizeInBytes":"10249"}}"#);
     let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
-    let png = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
+    let png = photo_png();
     let confirm = |log: &mut Journal| {
         for id in log.ids().cloned().collect::<Vec<_>>() {
             if !log.history().is_confirmed(&id) {
@@ -1422,10 +1456,131 @@ fn stock_undo_needs_an_exact_pen_and_free_clock() {
             &stock.data,
             live,
             Origin::UndoWitness,
-            &[],
+            (&[], None),
             &mut Vec::new(),
             false
         )
         .is_none());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_photo_erase_with_concurrent_ink() -> std::io::Result<()> {
+    use crate::{Journal, Vault};
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let key = format!("{id}/ink");
+    let content = format!(r#"{{"fileType":"notebook","pages":["{id}"]}}"#);
+    let asset = format!("{id}/de000000-0000-4000-a000-000000000001.png");
+    let png = photo_png();
+    let (live, writer, peer) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let merge = |log: &mut Journal, branch: &str| -> std::io::Result<()> {
+        let (_, bytes) = log
+            .prepare_merge(&log.history().head(branch).unwrap())?
+            .unwrap();
+        let id = Vault::id(&bytes);
+        log.submission(&id, &bytes)?;
+        log.append(&id, &bytes)
+    };
+    let overlay = format!("{id}/overlay");
+    let deleted = br#"{"shapes":[],"tombstones":{"shape:a":{"ts":4,"actor":"b"}}}"#;
+    let cases = [
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ];
+    for (with_overlay, (erased, peer_first, collision)) in [false, true]
+        .into_iter()
+        .flat_map(|with| cases.map(|case| (with, case)))
+    {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        log.capture(
+            &live,
+            [
+                Ok(("content".into(), content.as_bytes().to_vec())),
+                Ok((key.clone(), page(0).data)),
+            ]
+            .into_iter()
+            .chain(with_overlay.then(|| Ok((overlay.clone(), deleted.to_vec())))),
+            || Ok(()),
+        )?;
+        log.fork_writer(&writer, None)?;
+        log.fork_writer(&peer, None)?;
+        let new = photo();
+        log.capture(
+            &writer,
+            [
+                Ok((key.clone(), new.clone())),
+                Ok((asset.clone(), png.clone())),
+            ],
+            || Ok(()),
+        )?;
+        let table = authors(&new).unwrap();
+        let mut hidden = read(&new);
+        let orig = hidden.items[&(2, 15)];
+        if erased {
+            hidden.items.insert((2, 15), orig.erase(orig.header));
+            let bytes = hidden.write(&table, &table, 0).unwrap();
+            log.capture(&writer, [Ok((key.clone(), bytes))], || Ok(()))?;
+        }
+        let mut local = Writer {
+            data: hidden.write(&table, &table, 0).unwrap(),
+            ..Default::default()
+        };
+        stroke(&mut local, (2, 16), (2, 15), 0, false);
+        log.capture(&writer, [Ok((key.clone(), local.data))], || Ok(()))?;
+        let mut other = page(0);
+        if collision {
+            // The peer has a live item with the same author and clock.
+            other.data = new.clone();
+        }
+        stroke(
+            &mut other,
+            (1, 16),
+            if collision { (2, 15) } else { END },
+            5,
+            false,
+        );
+        log.capture(
+            &peer,
+            [Ok((key.clone(), other.data))]
+                .into_iter()
+                .chain(collision.then(|| Ok((asset.clone(), png.clone())))),
+            || Ok(()),
+        )?;
+        let order = if peer_first {
+            [&peer, &writer]
+        } else {
+            [&writer, &peer]
+        };
+        merge(&mut log, order[0])?;
+        drop(log);
+        let mut log = open()?;
+        if collision {
+            let before = log.history().head(&live);
+            assert!(merge(&mut log, order[1]).is_err());
+            assert_eq!(log.history().head(&live), before);
+            continue;
+        }
+        merge(&mut log, order[1])?;
+        drop(log);
+        let log = open()?;
+        let head = log.history().head(&live).unwrap();
+        let body = log.read(&head, &key)?.unwrap();
+        let lines = live_lines(&body).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.contains_key(&([1; 16], 16)));
+        assert!(lines.contains_key(&([2; 16], 16)));
+        assert_eq!(crate::ink::images(&body).unwrap().is_empty(), erased);
+        assert_eq!(read(&body).items[&(2, 15)].links.deleted, u32::from(erased));
+        assert!(log.matches_entry(&head, &asset, &png));
+        if with_overlay {
+            assert!(log.matches_entry(&head, &overlay, deleted));
+        }
+    }
+    Ok(())
 }

@@ -1293,7 +1293,7 @@ pub(crate) fn merge(
         incoming,
         live,
         origin,
-        verified,
+        (verified, None),
         &mut Vec::new(),
         origin == Origin::Writer,
     )
@@ -1304,7 +1304,7 @@ pub(crate) fn merge_recording(
     incoming: &[u8],
     live: &[u8],
     origin: Origin,
-    verified: &[String],
+    verified: (&[String], Option<&mut images::PhotoErases>),
     recorded: &mut Vec<Portable>,
     shared: bool,
 ) -> Option<Vec<u8>> {

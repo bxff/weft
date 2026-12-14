@@ -282,7 +282,7 @@ fn reanchored<'a>(
         installed,
         names,
         Origin::Mirror,
-        &[],
+        (&[], None),
         false,
     )?;
     Some(())
@@ -303,7 +303,7 @@ pub(super) fn merge<'a>(
     mut live: Page<'a>,
     table: &Table,
     origin: Origin,
-    verified: &[String],
+    verified: (&[String], Option<&mut images::PhotoErases>),
     shared: bool,
 ) -> Option<Page<'a>> {
     let observed = matches!(origin, Origin::Mirror | Origin::Recheck);
@@ -336,7 +336,7 @@ pub(super) fn merge<'a>(
     result.structure(&base, &local, table, observed, &mut touched)?;
     let mut new = result.merge_items(&base, &local, &live, origin)?;
     result.follow_erases(&base, &local, &live, origin)?;
-    result.images(&base, &local, &live, &new, verified, observed)?;
+    result.images(&base, &local, &live, &new, verified, (observed, table))?;
     result.keep_edited_layers(&base, &local, &live, &mut touched)?;
     // A changed selection or group link must be reachable, whichever
     // input supplied it. Unchanged, deliberately retired layers can stay.

@@ -20,6 +20,8 @@ pub struct PageMerge {
     check: Vec<(String, Fingerprint)>,
     baseline: Option<Vec<u8>>,
     retry: Option<([u8; 32], bool)>,
+    photos: ink::PhotoErases,
+    photo_checks: BTreeMap<String, (Fingerprint, Vec<String>)>,
     aliases: Vec<ink::Portable>,
     needs_original: bool,
     undo: Option<Undo>,
@@ -251,6 +253,7 @@ impl History {
             None
         };
         let mut retry = None;
+        let mut photos = ink::PhotoErases::default();
         let mut aliases = Vec::new();
         let mut needs_original = false;
         let result = if observation.is_some() || quick.is_some() {
@@ -281,10 +284,16 @@ impl History {
                 &draft,
                 &live,
                 origin,
-                &assets,
+                (
+                    &assets,
+                    matches!(origin, ink::Origin::Replica { .. }).then_some(&mut photos),
+                ),
                 &mut aliases,
                 self.shared_page(&base, &key),
             );
+            if merged.is_none() {
+                photos = ink::PhotoErases::default();
+            }
             if merged.is_none() && observed && !check.is_empty() {
                 // Stock can return a pen after we adopted its erase. Require
                 // a retained copy with the same ID, origins and payload.
@@ -299,8 +308,7 @@ impl History {
                 merged = Some(live.clone());
             }
             let witness = if merged.is_none() {
-                // A tablet can save a conflicting stroke and erase it offline.
-                // Only one intervening version can prove that erase unambiguously.
+                // Only one intervening save on a bare page can prove a pen alias.
                 let ink::Origin::Replica {
                     scope,
                     raw,
@@ -330,7 +338,29 @@ impl History {
             check.extend(witness);
             merged
         };
+        // Verify each erased insert at the save that introduced its asset.
+        // Several photos can share that save, or have disjoint lifetimes.
+        let mut photo_checks = BTreeMap::new();
+        for name in photos.names() {
+            let asset = format!("{group}/{name}");
+            if self.version(&base, &asset).is_some() || self.version(parent, &asset).is_some() {
+                return Err(OVERLAP);
+            }
+            let id = self
+                .file_saves_since(source, &base, &asset)
+                .next()
+                .ok_or(OVERLAP)?;
+            let files = &self.entries[id].files;
+            files[&asset].value.ok_or(OVERLAP)?;
+            let page = files.get(&key).and_then(|f| f.value).ok_or(OVERLAP)?;
+            let (_, names) = photo_checks
+                .entry(id.to_owned())
+                .or_insert_with(|| (page, Vec::new()));
+            names.push(name.to_owned());
+        }
         Ok(PageMerge {
+            photos,
+            photo_checks,
             key,
             tips: (parent.to_owned(), source.to_owned()),
             overlays,
@@ -356,10 +386,21 @@ impl History {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl PageMerge {
     pub fn predecessor(&self) -> Option<String> {
-        self.check.last().map(|(id, _)| id.clone())
+        self.photo_checks
+            .last_key_value()
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.check.last().map(|(id, _)| id.clone()))
     }
 
     pub fn check(&mut self, previous: &[u8]) -> Result<(), &'static str> {
+        if let Some((_, (print, names))) = self.photo_checks.last_key_value() {
+            if hash(Some(previous)) != Some(*print) {
+                return Err(STALE);
+            }
+            self.photos.check(previous, names).ok_or(OVERLAP)?;
+            self.photo_checks.pop_last();
+            return Ok(());
+        }
         if hash(Some(previous)) != self.check.last().map(|(_, print)| *print) {
             return Err(STALE);
         }
@@ -402,7 +443,7 @@ impl PageMerge {
                     &self.draft,
                     &self.live,
                     origin,
-                    &self.assets,
+                    (&self.assets, None),
                     &mut self.aliases,
                     false,
                 )
@@ -429,7 +470,7 @@ impl PageMerge {
                 &self.draft,
                 &self.live,
                 origin,
-                &self.assets,
+                (&self.assets, None),
                 &mut pens,
                 false,
             )
@@ -458,7 +499,7 @@ impl PageMerge {
         incoming: Option<Vec<u8>>,
         current: Option<Vec<u8>>,
     ) -> Result<(), &'static str> {
-        if self.needs_original || !self.check.is_empty() {
+        if self.needs_original || !self.check.is_empty() || !self.photo_checks.is_empty() {
             return Err(OVERLAP);
         }
         if self.overlays != [&prior, &incoming, &current].map(|bytes| hash(bytes.as_deref())) {
