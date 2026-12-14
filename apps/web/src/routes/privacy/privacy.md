@@ -3,7 +3,7 @@ title: Privacy Notice
 description: How hosted Weft handles sign-in, synced notebooks, and privacy requests.
 ---
 
-Last revised 14 December 2026.
+Last revised 15 December 2026.
 
 ## Who runs Weft and what this notice covers
 
@@ -17,13 +17,15 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Account and sign-in information.** Clerk handles sign-in, including Google sign-in. The relay uses your Clerk account ID to associate your synced notebooks with your account. When you’re signed in, Weft displays your primary email address, or your username or account ID if no primary email address is available.
 
-- **Your synced library.** This version of the browser and tablet software encrypts notebook names, folders, handwriting, text, images, cover thumbnails, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer. Earlier versions stored readable notebooks. Those copies remain readable until the old storage and backups are retired.
+- **Your synced library.** This version of the browser and tablet software encrypts notebook names, folders, handwriting, text, images, cover thumbnails, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer.
+
+- **Moving an existing account to encrypted sync.** Earlier versions stored readable notebooks. To move them, Weft encrypts the old library and holds a temporary key for your account. After a fresh sign-in, your browser downloads that key over HTTPS, checks the library and creates new keys. Weft retires the temporary key when you finish setup. Until then, Weft can read the imported notes. Earlier copies and backups can also contain readable notes until they’re retired.
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 
 - **Tablet progress.** The relay keeps the latest encrypted progress report from each tablet in memory. It can see when the tablet last reported. Your browser decrypts the file counts.
 
-- **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and, for returning customers, a Creem customer ID. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft sends no notebook data or library keys to Creem.
+- **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and, for returning customers, a Creem customer ID. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft saves the checkout link so you can resume payment. It removes the link once it confirms the checkout is complete or expired. Weft sends no notebook data or library keys to Creem.
 
 - **Library access.** Your browser uses your Weft password to open an encrypted copy of your library key. The relay stores that copy, a random salt, browser identifiers and the sign-in methods you’ve set up. If you save a passkey, it stores the public credential ID. The relay never receives your Weft password, recovery code, link code or passkey secret. Anyone with a copy of the encrypted key can try to guess your password. Use a long, unique password.
 
@@ -39,17 +41,17 @@ We use account and device information to sign you in and pair your tablet. We st
 
 Where data protection law requires a lawful basis, I use account and sync information as necessary to provide the service you request under our agreement. Where appropriate, I rely on legitimate interests to manage beta access, keep the service secure and reliable, and respond to requests. I process information to comply with legal obligations when required. Weft does not use notebook contents for advertising or to train AI models.
 
-**The relay can’t decrypt your encrypted library.** When you use the hosted editor, you trust the code Weft sends to your browser to handle your key and notes locally. Keep an independent backup and store its key file separately. Do not use hosted Weft to store clinical records or regulated third-party files.
+Once you set up your password, the relay doesn’t have the keys for new edits. When you use the hosted editor, you trust the code Weft sends to your browser to handle your key and notes locally. Keep an independent backup and store its key file separately. Do not use hosted Weft to store clinical records or regulated third-party files.
 
 ## Information about other people
 
-Your encrypted notebooks may contain information about someone else. I can’t search their contents for names. If you believe a notebook contains information about you, you can make a privacy request even if you don’t use Weft. Please describe the request without attaching a notebook or sensitive files.
+Your encrypted notebooks may contain information about someone else. I can’t search end-to-end encrypted notes for names. If you believe a notebook contains information about you, you can make a privacy request even if you don’t use Weft. Please describe the request without attaching a notebook or sensitive files.
 
 ## Providers and storage locations
 
 - **Netcup** hosts the notebook relay in Nürnberg, Germany.
 
-- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including encrypted notebook revisions. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the key for those deletion records.
+- **Cloudflare** delivers the website and proxies traffic to and from the relay. It terminates HTTPS at its network edge and can process connection information, request headers, and the contents of traffic it forwards, including encrypted notebook revisions and, during an account upgrade, the temporary key for your old library. Cloudflare also stores an encrypted account ID and a reference for each deletion request. Weft holds the key for those deletion records.
 
 - **Clerk** handles account authentication. If you sign in with Google, **Google** handles that part of sign-in.
 
