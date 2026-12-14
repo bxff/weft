@@ -29,7 +29,7 @@ try {
         await seed.mouse.move(x + width / 2 + 150, y + 300, { steps: 48 })
         await seed.mouse.up()
         await button(seed, 'Close').click()
-        await seed.locator('button:enabled').filter({ hasText: 'Sketch' }).waitFor()
+        await button(seed, 'Sketch').click({ trial: true })
         await seed.close()
 
         const samples = []

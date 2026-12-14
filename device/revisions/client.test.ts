@@ -2949,7 +2949,7 @@ test('a saved replacement key opens the same history after a lost reply', async 
         const other = await Library.create(relay, auth, new MemoryStorage())
         await other.add([original])
         const draftTip = await book.saveDraft(draft, tip, edit('', 'private'))
-        await expect(library.prepareRotation()).rejects.toThrow('Sync this device')
+        await expect(library.prepareRotation()).rejects.toThrow('Sync pending edits to “Practice” first.')
         await expect(stale.activate(stale.keyFile)).rejects.toMatchObject({ status: 409 })
         await book.flushDraft(draft)
         const change = await library.prepareRotation()
