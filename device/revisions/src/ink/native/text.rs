@@ -233,7 +233,7 @@ impl Runs<'_> {
 
     // A deletion cuts a native string into runs. The two editors need
     // not cut at the same clocks. Keep the wire bytes for every intact run.
-    fn partition(&self, cuts: &BTreeSet<Key>) -> Option<Self> {
+    fn partition(&self, cuts: &BTreeSet<Key>, stored: bool) -> Option<Self> {
         let mut result = Self::default();
         for mut run in self.0.values().copied() {
             let start = run.links.id;
@@ -242,7 +242,8 @@ impl Runs<'_> {
                 let len = id.1 - run.links.id.1;
                 let mut front = run;
                 front.len = len;
-                front.links.right = id;
+                // Display-order snapshots use the tablet's left-only split.
+                front.links.right = if stored { END } else { id };
                 run.len -= len;
                 run.links.id = id;
                 run.links.left = (id.0, id.1 - 1);
@@ -283,7 +284,8 @@ impl Runs<'_> {
             return Some(self.clone());
         }
         head.validate(old)?;
-        require(!head.stored(table) && !self.stored(table))?;
+        let (live_order, draft_order) = (head.stored(table), self.stored(table));
+        let stored = live_order || draft_order;
         let cuts = [old, self, head]
             .into_iter()
             .flat_map(|page| {
@@ -293,8 +295,27 @@ impl Runs<'_> {
             })
             .collect();
         let spans: Ranges = old.0.iter().map(|(&id, r)| (id, r.end())).collect();
-        let mut result = head.partition(&cuts)?;
-        for (id, run) in self.partition(&cuts)?.0 {
+        let mut result = head.partition(&cuts, stored)?;
+        let mut edits = self.partition(&cuts, stored)?;
+        // Splitting a prefix can put a page in physical display order.
+        // Preserve it. If both editors use display order, their shared
+        // runs must occur in the same order before any peer additions.
+        if draft_order && !live_order {
+            std::mem::swap(&mut result, &mut edits);
+        } else if draft_order && live_order {
+            let prefix = |page: &Self, peer: &Self| {
+                let mut ids = peer.0.keys();
+                page.0
+                    .keys()
+                    .filter(|id| peer.0.contains_key(*id))
+                    .all(|id| ids.next() == Some(id))
+            };
+            if !prefix(&result, &edits) {
+                require(prefix(&edits, &result))?;
+                std::mem::swap(&mut result, &mut edits);
+            }
+        }
+        for (id, run) in edits.0 {
             if let Some(peer) = result.0.get(&id) {
                 if peer == &run {
                     continue;
@@ -305,12 +326,26 @@ impl Runs<'_> {
                 if peer.links.deleted > 0 || run.links.deleted == 0 {
                     continue;
                 }
+            } else if stored {
+                // Deletions keep their position. Only a direct text append
+                // can add to this order without guessing an insertion gap.
+                let tail = result.0.last()?.1;
+                require(
+                    run.links.left == (tail.links.id.0, tail.end() - 1)
+                        && run.links.right == END
+                        && !run.value.is_empty()
+                        && !run.opaque,
+                )?;
             }
             result.0.insert(id, run);
         }
-        result
-            .0
-            .sort_by_cached_key(|&(slot, clock), _| (clock, table[&slot]));
+        if stored {
+            require(result.stored(table))?;
+        } else {
+            result
+                .0
+                .sort_by_cached_key(|&(slot, clock), _| (clock, table[&slot]));
+        }
         result.validate(old)?;
         Some(result)
     }

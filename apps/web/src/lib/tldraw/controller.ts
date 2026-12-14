@@ -60,7 +60,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { inverseTextEdit, pageText, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
+import { TextHistory, pageText, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -332,7 +332,7 @@ export class StudioController {
     private deviceTextWork: Promise<void> | null = null
 
     private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
-    private readonly inverseText = new WeakMap<TLRichText, NonNullable<ReturnType<typeof inverseTextEdit>>>()
+    private readonly textHistory = new TextHistory()
     private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText']; from?: TLRichText } | null = null
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
@@ -2107,7 +2107,9 @@ export class StudioController {
             const lines = richTextToLines(draft.richText)
             await this.prepareRootTextEdit()
             if (this.disposed) return
-            const conflict = await this.session.applyStableLocalBatch((stage) => {
+            const previous = draft.base && richTextToLines(draft.base.richText)
+            const plain = previous?.every(plainParagraph) && lines.every(plainParagraph)
+            const { result: conflict, saved } = await this.session.applyStableLocalBatch((stage) => {
                 if (this.disposed) return false
                 const current = this.session.document.rootTextBlock
                 if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
@@ -2115,13 +2117,10 @@ export class StudioController {
                     return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
                 }
                 const before = this.session.document
-                const previous = draft.base && richTextToLines(draft.base.richText)
-                const plain = previous?.every(plainParagraph) && lines.every(plainParagraph)
-                const inverse = draft.from && this.inverseText.get(draft.from)
-                if (draft.from && inverse && plain) {
-                    const edit = inverse(before)
-                    if (!edit) return false
-                    stage({ type: 'edit-root-text', ...edit })
+                const inverse = plain && draft.from ? this.textHistory.inverse(draft.from, before) : undefined
+                if (inverse === null) return false
+                if (inverse) {
+                    stage({ type: 'edit-root-text', ...inverse })
                 } else {
                     if (draft.from && !isEqual(richTextToLines(draft.from), previous)) return false
                     const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
@@ -2129,12 +2128,9 @@ export class StudioController {
                     if (edit) stage({ type: 'edit-root-text', ...edit })
                     this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
                 }
-                if (plain && before !== this.session.document) {
-                    const undo = inverseTextEdit(before, this.session.document)
-                    if (undo) this.inverseText.set(draft.richText, undo)
-                }
                 return false
             })
+            if (saved && plain) this.textHistory.remember(draft.richText, saved, draft.from)
             if (conflict && !this.disposed) {
                 this.setDeviceTextConflict({ richText: draft.richText, text: lines.map(line => line.text).join('\n') })
             }

@@ -127,17 +127,21 @@ export class OfflineSession {
 
     /** The controller retains the rich text draft for retry. Roll back only
      * its provisional operations if planning or the atomic write fails. */
-    applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T): Promise<T> {
+    applyStableLocalBatch<T>(plan: (stage: (op: LocalOp) => void) => T) {
         return this.enqueue(async () => {
             const start = this.pending.length
             try {
+                const before = this.document
                 const result = plan(op => {
                     this.validate(op)
                     this.pending.push(op)
                     this.invalidate()
                 })
-                if (this.pending.length > start) await this.commit()
-                return result
+                if (this.pending.length === start) return { result }
+                await this.commit()
+                // A concurrent tab can force a different writer at commit.
+                // Only this saved pair contains the final character IDs.
+                return { result, saved: { before, after: this.base.doc } }
             } catch (error) {
                 this.pending.splice(start)
                 this.invalidate()

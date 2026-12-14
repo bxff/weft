@@ -142,6 +142,20 @@ test('concurrent root text additions retain the original clocks and implicit cha
     expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
 })
 
+test('a split prefix keeps its display order when a peer appends text', () => {
+    const initial = RmDocument.empty(owner)
+    createRootText(initial)
+    const start = insertText(initial, null, 'Start', { authorUuid: owner })
+    const { base, local, head } = branches(initial)
+    const first = insertText(local, null, 'AB', { authorUuid: tablet })
+    deleteText(local, [first])
+    insertText(head, crdtId(start.part1, start.part2 + 4), 'ABC', { authorUuid: relay })
+    for (const result of [merge(base, local, head), merge(base, head, local)]) {
+        expect(linearizeRootText(result.rootTextBlock!.text)[0]!.spans.map(s => s.text).join('')).toBe('BStartABC')
+        expect(merge(base, local, result).serialize()).toEqual(result.serialize())
+    }
+})
+
 test('two offline deletions can split the same native text at different character IDs', () => {
     const doc = RmDocument.empty(owner)
     createRootText(doc)

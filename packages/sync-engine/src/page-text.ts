@@ -47,29 +47,55 @@ function characters(doc: RmDocument, text: string) {
     })
 }
 
-// Undo by native character identity. A peer may have typed the same
-// letters elsewhere, or in the middle of a run we are about to remove.
-export function inverseTextEdit(before: RmDocument, after: RmDocument) {
-    const old = characters(before, pageText(before)).filter(c => c.value !== null)
-    const next = characters(after, pageText(after)).filter(c => c.value !== null)
-    if (old.some(c => c.value === undefined) || next.some(c => c.value === undefined)) return
-    const prior = new Set(old.map(c => c.key))
-    const kept = new Set(next.map(c => c.key))
-    if (prior.size !== old.length || kept.size !== next.length) return
-    const added = next.filter(c => !prior.has(c.key))
-    const removed: { after: string | null; text: string }[] = []
-    let anchor: string | null = null
-    for (const char of old) {
-        const last = removed.at(-1)
-        if (kept.has(char.key)) anchor = char.key
-        else if (last?.after === anchor) last.text += char.value
-        else removed.push({ after: anchor, text: char.value! })
+type TextRun = { after: string | null; text: string; keys: string[] }
+type TextChange = { added: { key: string; value: string }[]; removed: TextRun[] }
+
+// Local Undo follows the committed characters, including when a previous
+// Undo recreated a deleted character with a new native ID.
+export class TextHistory {
+    private changes = new WeakMap<object, TextChange>()
+    private origins = new Map<string, string>()
+
+    private visible(doc: RmDocument) {
+        return characters(doc, pageText(doc)).flatMap(({ key, id, value }) =>
+            value == null ? [] : [{ key: this.origins.get(key) ?? key, id, value }])
     }
-    return (current: RmDocument) => {
-        const chars = characters(current, pageText(current))
+
+    remember(mark: object, { before, after }: { before: RmDocument; after: RmDocument }, replay?: object) {
+        const old = this.visible(before), next = this.visible(after)
+        const prior = new Set(old.map(c => c.key)), kept = new Set(next.map(c => c.key))
+        if (prior.size !== old.length || kept.size !== next.length) return
+        const added = next.filter(c => !prior.has(c.key))
+        const removed: TextRun[] = []
+        let anchor: string | null = null
+        for (const char of old) {
+            const last = removed.at(-1)
+            if (kept.has(char.key)) anchor = char.key
+            else if (last?.after === anchor) {
+                last.text += char.value
+                last.keys.push(char.key)
+            } else removed.push({ after: anchor, text: char.value, keys: [char.key] })
+        }
+        const restored = replay && this.changes.get(replay)?.removed
+        if (restored) {
+            const keys = restored.flatMap(r => r.keys)
+            if (added.length !== keys.length || added.map(c => c.value).join('') !== restored.map(r => r.text).join('')) return
+            added.forEach((char, i) => {
+                this.origins.set(char.key, keys[i]!)
+                char.key = keys[i]!
+            })
+        }
+        this.changes.set(mark, { added, removed })
+    }
+
+    inverse(mark: object, doc: RmDocument) {
+        const change = this.changes.get(mark)
+        if (!change) return
+        const { added, removed } = change
+        const chars = this.visible(doc)
         const live = new Map(chars.map(c => [c.key, c]))
         if (live.size !== chars.length || added.some(c => live.get(c.key)?.value !== c.value) ||
-            removed.some(c => c.after && !live.has(c.after))) return
+            removed.some(c => c.after && !live.has(c.after))) return null
         return {
             deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),
             inserts: removed.map(c => ({ afterKey: c.after && crdtIdKey(live.get(c.after)!.id), text: c.text })),
