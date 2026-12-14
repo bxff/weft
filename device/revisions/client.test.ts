@@ -28,6 +28,73 @@ beforeAll(async () => {
     await init({ module_or_path: await Bun.file(new URL('../target/revisions/weft_revisions_bg.wasm', import.meta.url)).arrayBuffer() })
 })
 
+test('local label text stays encrypted, page-specific and separate across offline tabs', async () => {
+    const key = newNotebookKey('https://example.org')
+    const disk = new MemoryStorage()
+    const open = () => Notebook.open(key, async () => { throw Error('offline') }, disk)
+    const page = crypto.randomUUID()
+    const a = await open(), b = await open()
+    const first = a.localText(page), second = b.localText(page)
+    const secret = 'unprojected canvas text'
+    await Promise.all([first.save('initial'), second.save('other tab'), first.save(secret)])
+    expect((await first.prior()).map(d => d.text)).toEqual(['other tab'])
+    expect(await b.localText(crypto.randomUUID()).prior()).toEqual([])
+    const keys = await disk.keys('')
+    expect(keys).toHaveLength(2)
+    for (const name of keys) {
+        expect(name).toContain('/unsaved-labels/')
+        const stored = name + new TextDecoder().decode((await disk.get(name))!)
+        expect(stored).not.toContain(page)
+        expect(stored).not.toContain(secret)
+    }
+    const [stale] = await second.prior()
+    await first.save('new copy')
+    await stale!.remove()
+    await second.save('')
+    a.close()
+    b.close()
+
+    const restored = await open()
+    const prior = await restored.localText(page).prior()
+    expect(prior.map(d => d.text)).toEqual(['new copy'])
+    await prior[0]!.remove()
+    expect(await disk.keys('')).toEqual([])
+    restored.close()
+})
+
+test('local label text survives failed writes, retries and delayed cleanup', async () => {
+    class Disk extends MemoryStorage {
+        attempts = 0
+        beforeCommit?: () => Promise<void>
+        async commitSave(commit: Parameters<MemoryStorage['commitSave']>[0]) {
+            if (++this.attempts === 2) throw Error('full')
+            const run = this.beforeCommit
+            delete this.beforeCommit
+            await run?.()
+            return super.commitSave(commit)
+        }
+    }
+    const disk = new Disk(), key = newNotebookKey('https://example.org')
+    const open = () => Notebook.open(key, async () => { throw Error('offline') }, disk)
+    const book = await open()
+    const draft = book.localText('page')
+    await Promise.all([draft.save('one'), draft.save('one')])
+    expect(disk.attempts).toBe(1)
+    await expect(draft.save('two')).rejects.toThrow('full')
+    const other = await open()
+    const recovery = other.localText('page')
+    const [saved] = await recovery.prior()
+    expect(saved!.text).toBe('one')
+    // The original tab retries between the read and the dismissal transaction.
+    disk.beforeCommit = () => draft.save('two')
+    await saved!.remove()
+    const clear = draft.save('')
+    book.close()
+    await expect(clear).rejects.toThrow('closed')
+    expect((await recovery.prior()).map(d => d.text)).toEqual(['two'])
+    other.close()
+})
+
 test('a deferred packet outage keeps a verified notebook readable until the next open', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let failure = 0

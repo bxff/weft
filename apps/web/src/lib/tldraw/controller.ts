@@ -100,7 +100,7 @@ import {
 import { computeAnchorOffsets } from './text-anchor-layout'
 import { imageTexture, imageVertices } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
-import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
+import type { ProjectionFontLoader, ProjectionFamily, ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
@@ -190,14 +190,15 @@ export interface NotebookPage {
     status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     committed?(revision: string): void
-    pendingText?(pending: boolean): void
+    pendingText?(text: string): Promise<void>
+    hiddenShapes?(shapes: OverlayShape[]): void
     editingText?(active: boolean): void
 }
 
 export interface ControllerOptions {
     notebook: NotebookPage
     clientId: string
-    fontUrl?: string
+    fonts: ProjectionFontLoader
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
@@ -242,7 +243,6 @@ export class StudioController {
     private completedDrawUnsub: (() => void) | undefined
     private drawStagePending = false
     private drawSaveFailed = false
-    private readonly loadingProjectionFonts = new Set<ProjectionFontKey>()
     private debounce: ReturnType<typeof setTimeout> | null = null
     /** Font-not-ready flush retry (see flush). Cancelled on dispose so it
      *  never fires on a disposed controller. */
@@ -283,7 +283,7 @@ export class StudioController {
     private anchorHistoryUnsub: (() => void) | null = null
     private storeUnsub: (() => void) | null = null
     constructor(private readonly opts: ControllerOptions) {
-        this.fonts = new ProjectionFontLoader(opts.fontUrl)
+        this.fonts = opts.fonts
     }
 
     async start(editor: Editor): Promise<boolean> {
@@ -306,7 +306,6 @@ export class StudioController {
         const drawFont = this.ensureFont()
         this.registerImageDrop()
         this.renderInitial()
-        if (this.hasUnreadableShapes) throw Error('Unsupported page')
         // first render measured wraps before the RM webfonts were resident;
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
@@ -418,13 +417,12 @@ export class StudioController {
         this.editor.store.mergeRemoteChanges(fn)
     }
 
-    /** Item keys rendered by attached overlay shapes. A detached shape no
-     *  longer owns its ink: surviving device strokes render as raw ink, and
-     *  re-attach reclaims them via pruneInkShapes. */
+    /** Only a readable detached shape releases its surviving ink for editing.
+     *  Erasing an unreadable shape's last stroke would retire its saved record. */
     private ownedItemKeys(): Set<string> {
         const owned = new Set<string>()
         for (const s of this.session.currentOverlay.shapes) {
-            if (s.state === 'detached' || !this.canRenderOverlayShape(s)) continue
+            if (s.state === 'detached' && this.canRenderOverlayShape(s)) continue
             for (const part of s.rendered) for (const i of part.items) owned.add(itemRefKey(i))
         }
         return owned
@@ -577,8 +575,10 @@ export class StudioController {
         return check(type === 'arrow' ? unpackArrowProps(shape.props).props : shape.props)
     }
 
-    get hasUnreadableShapes(): boolean {
-        return this.session?.currentOverlay.shapes.some(shape => !this.canRenderOverlayShape(shape)) ?? false
+    private unreadableShapes() {
+        const shapes = this.session.currentOverlay.shapes.filter(shape => !this.canRenderOverlayShape(shape))
+        this.opts.notebook.hiddenShapes?.(shapes)
+        return new Set(shapes.map(s => s.shapeId))
     }
 
     private centered?: boolean
@@ -741,15 +741,14 @@ export class StudioController {
 
     private hideUnreadableShapes(ids: TLShapeId[]): void {
         if (!ids.length) return
-        // An old projection can be locked. It must leave the view before
-        // painting its raw tablet ink, regardless of local edit permissions.
+        // Remote changes can supersede even a locally locked projection.
         this.editor.run(() => this.editor.deleteShapes(ids), { ignoreShapeLock: true, history: 'ignore' })
     }
 
     /** Reconcile in place so a new revision preserves selection and undo history. */
     private reconcileToSessionState(): void {
         const overlay = this.session.currentOverlay
-        const unreadable = new Set(overlay.shapes.filter(s => !this.canRenderOverlayShape(s)).map(s => s.shapeId))
+        const unreadable = this.unreadableShapes()
         const wantOverlay = new Set(overlay.shapes.filter(s => !unreadable.has(s.shapeId)).map(s => s.shapeId))
         const excluded = this.ownedItemKeys()
         const doc = this.session.document
@@ -777,7 +776,10 @@ export class StudioController {
                 // tablet ink whose item left the doc (erase / re-key), except an
                 // rm-image being moved/resized now: leave it under the pointer
                 // until the flush can resolve its exact source.
-                if (!wantInk.has(inkKey) && this.pending.get(s.id)?.kind !== 'image') toDelete.push(s.id)
+                if (!wantInk.has(inkKey) && this.pending.get(s.id)?.kind !== 'image') {
+                    if (excluded.has(inkKey)) toHide.push(s.id)
+                    else toDelete.push(s.id)
+                }
                 continue
             }
             if (this.pending.has(s.id)) continue
@@ -809,13 +811,13 @@ export class StudioController {
         this.remote(() => {
             if (toDelete.length) this.editor.deleteShapes(toDelete)
             this.hideUnreadableShapes(toHide)
-            this.renderSceneShapes()
+            this.renderSceneShapes(unreadable)
         })
     }
 
     /** Create the ink + overlay shapes for the current session state. Caller
      *  owns the remote() wrapper (so it composes inside onPatch). */
-    private renderSceneShapes(): void {
+    private renderSceneShapes(unreadable = this.unreadableShapes()): void {
         const _t = performance.now()
         const _lap = (l: string) =>
             console.debug(`weft:render ${l} +${(performance.now() - _t).toFixed(0)}ms`)
@@ -829,7 +831,7 @@ export class StudioController {
         //    preserved it in the editor, and overwriting it with session state
         //    would clobber the pending edit before the debounce projects it.
         const defs = overlay.shapes
-            .filter(shape => this.canRenderOverlayShape(shape) && !this.deferOpacityWhilePending(shape.shapeId))
+            .filter(shape => !unreadable.has(shape.shapeId) && !this.deferOpacityWhilePending(shape.shapeId))
             .map((shape) => ({
                 id: shape.shapeId as TLShapeId,
                 type: overlayShapeType(shape),
@@ -1680,10 +1682,6 @@ export class StudioController {
                 if (this.textCommands.length || this.deviceTextWork) await this.flushText()
                 if (this.deviceTextConflict) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
-                // Background projection can defer a missing face. On an
-                // explicit navigation retry, let that face finish loading
-                // before deciding whether the editor can leave.
-                await Promise.all([...this.missingProjectionFonts()].map(key => this.ensureFont(key)))
                 await this.flush()
                 if (this.disposed) return
                 const missingFont = this.missingProjectionFonts().size > 0
@@ -1722,7 +1720,6 @@ export class StudioController {
         const clear = () => { if (this.flushing === work) this.flushing = null }
         void work.then(() => {
             clear()
-            if (!this.disposed && !this.hasDeferredText) this.opts.notebook.pendingText?.(false)
             this.rebuildSceneWhenIdle()
             this.finishDrawStageIfDrained()
         }, clear).catch(() => {})
@@ -1743,16 +1740,10 @@ export class StudioController {
         if (this.disposed) return
         // A pending refresh can fire between pointer-up and the next frame.
         if (this.pendingAnchorReflow && !stageDraw) this.editor.store._flushHistory()
-        const missingFonts = this.missingProjectionFonts()
-        if (missingFonts.size) {
-            for (const key of missingFonts) {
-                if (this.loadingProjectionFonts.has(key)) continue
-                this.loadingProjectionFonts.add(key)
-                void this.ensureFont(key).then(font => {
-                    this.loadingProjectionFonts.delete(key)
-                    if (font && !this.disposed) this.schedule()
-                })
-            }
+        const missing = this.missingProjectionFonts()
+        if (missing.size) {
+            await Promise.all([...missing].map(key => this.ensureFont(key)))
+            if (this.disposed) return
         }
         const ops: LocalOp[] = []
 
@@ -1824,9 +1815,16 @@ export class StudioController {
             }
         }
         if (this.hasDeferredText) {
-            this.opts.notebook.pendingText?.(true)
             if (this.retryTimer) clearTimeout(this.retryTimer)
             this.retryTimer = setTimeout(() => void this.schedule(), 2000)
+            const labels: string[] = []
+            for (const [id, edit] of this.pending) {
+                if (edit.kind !== 'overlay' || edit.projection !== 'deferred') continue
+                const shape = this.editor.getShape(id)
+                if (shape) labels.push(extractPlainText(shape.props as { richText?: unknown; text?: string }))
+            }
+            const text = labels.filter(Boolean).join('\n\n')
+            if (text) await this.opts.notebook.pendingText?.(text)
         }
 
         if (ops.length && !this.disposed) {
@@ -1856,6 +1854,7 @@ export class StudioController {
                 }
             })
         }
+        if (!this.disposed && !this.pending.size && !this.session.pendingCount) await this.opts.notebook.pendingText?.('')
         if (!this.disposed) this.applyDeferredOpacity(overlay)
         if (!this.disposed && this.pendingAnchorReflow) {
             if (this.editor.inputs.getIsPointing()) {
@@ -3379,7 +3378,6 @@ export class StudioController {
 
     private refreshPage(): void {
         if (this.disposed || !this.opts.notebook.current()) return
-        if (this.hasUnreadableShapes) throw Error('Unsupported page')
         if (this.activeLayer && !hasLayer(this.session.document, this.activeLayer)) this.activeLayer = null
         this.editor.store._flushHistory()
         this.editor.run(() => this.remote(() => {

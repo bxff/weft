@@ -3144,6 +3144,49 @@ export class Notebook {
         return document_pages(await this.catalogue(tip))
     }
 
+    // Recovery only. Labels that could not be projected are never replayed
+    // into the journal. Each open page owns a separate encrypted slot.
+    localText(page: string) {
+        const prefix = this.prefix + 'unsaved-labels/'
+        const slot = prefix + crypto.randomUUID()
+        const hint = (key: string) => 'unsaved-labels/' + key.slice(prefix.length) + '/' + page
+        const cursor = this.prefix + 'cursor'
+        const change = (key: string, text: string, seen?: Uint8Array) => this.write(() => keyLock(this.store, false, async () => {
+            this.requireWriter()
+            for (;;) {
+                const [previous, head] = await this.store.getPair(key, cursor)
+                this.checkOpen()
+                // Dismiss only the exact copy that was offered for download.
+                if (seen && !sameBytes(previous, seen)) return
+                if (previous ? this.index.open_position(hint(key), previous) === text : !text) return
+                const value = text ? this.index.seal_position(hint(key), text) : null
+                // Compare the cursor without writing it, even if a different
+                // tab advanced the notebook while we were reading this slot.
+                const result = await this.store.commitSave?.({
+                    expected: [previous, head], checkpoint: [[key, value], [cursor, head]],
+                    strict: true, writes: [],
+                    mayWrite: () => !this.closed && !this.signal?.aborted && !changing.has(this.store),
+                })
+                if (result === 'committed') return
+                if (result !== 'conflict') throw Error('Cannot update local text')
+            }
+        }))
+        return {
+            save: (text: string) => change(slot, text),
+            prior: () => this.write(async () => {
+                const drafts = []
+                for (const key of await this.store.keys(prefix)) {
+                    if (key === slot) continue
+                    const packet = await this.store.get(key)
+                    const text = packet && this.index.open_position(hint(key), packet)
+                    if (packet && text) drafts.push({ text, remove: () => change(key, '', packet) })
+                }
+                this.checkOpen()
+                return drafts
+            }),
+        }
+    }
+
     async navigation(tip: string) {
         // A cached editor branch may still predate a newly pulled tablet open.
         const live = this.head(this.library) ?? tip

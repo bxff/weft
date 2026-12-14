@@ -40,13 +40,10 @@ export function withNotebookOfflineManifest(adapter) {
                         if (/\/(?:react|react-dom)\//.test(child)) add(child)
                     }
                 }
-                if (/\/(?:pdf(?:\.worker\.min)?\.mjs(?:\?url)?|opentype\.mjs)$/.test(key)) add(key)
+                if (/\/pdf(?:\.worker\.min)?\.mjs(?:\?url)?$/.test(key)) add(key)
             }
-            assets.add(`${fontPath}ShantellSans.ttf`)
-            for (const [directory, extension] of [['rm', '.woff2'], ['projection', '.woff']]) {
-                for (const font of await readdir(`static/fonts/${directory}`)) {
-                    if (font.endsWith(extension)) assets.add(`${fontPath}${directory}/${font}`)
-                }
+            for (const font of await readdir('static/fonts/rm')) {
+                if (font.endsWith('.woff2')) assets.add(`${fontPath}rm/${font}`)
             }
             const workers = await readdir('build/_app/immutable/workers')
             const rendererWorkers = []

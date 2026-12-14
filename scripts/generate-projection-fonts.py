@@ -12,7 +12,7 @@ from fontTools.ttLib import TTFont
 
 root = Path(__file__).resolve().parent.parent
 package = root / 'apps/web/node_modules/@tldraw/assets'
-if json.loads((package / 'package.json').read_text())['version'] != '5.6.1':
+if json.loads((package / 'package.json').read_text())['version'] != '5.7.0':
     raise SystemExit('Review the font faces and update provenance for the new SDK first.')
 
 out = root / 'apps/web/static/fonts/projection'

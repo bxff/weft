@@ -1,4 +1,5 @@
-import type { Font } from 'opentype.js'
+import { parse, type Font } from 'opentype.js'
+import type { editorAssets } from './editor-assets'
 
 const families = ['draw', 'sans', 'serif', 'mono'] as const
 const styles = ['bold', 'italic', 'bold-italic'] as const
@@ -11,10 +12,9 @@ export function projectionFontKey(family: ProjectionFamily, bold = false, italic
 
 function faceOf(key: ProjectionFontKey) {
     const [family, variant] = key.split(':') as [ProjectionFamily, (typeof styles)[number]?]
-    const suffix = variant === 'bold-italic' ? 'BoldItalic' : variant === 'bold' ? 'Bold' : variant === 'italic' ? 'Italic' : ''
-    const name = family.charAt(0).toUpperCase() + family.slice(1)
+    const suffix = variant === 'bold-italic' ? '_italic_bold' : variant === 'bold' ? '_bold' : variant === 'italic' ? '_italic' : ''
     return {
-        url: `/fonts/projection/WeftOverlay${name}${suffix}.woff`,
+        asset: `tldraw_${family}${suffix}` as const,
         family: `tldraw_${family}`,
         style: variant?.includes('italic') ? 'italic' : 'normal',
         weight: variant?.includes('bold') ? 'bold' : 'normal',
@@ -36,24 +36,19 @@ function matchingLoadedFace(doc: Document, face: Face): boolean {
 
 async function ensureBrowserFace(doc: Document, face: Face, bytes: ArrayBuffer): Promise<void> {
     if (matchingLoadedFace(doc, face)) return
-    // The SDK caches a failed FontFace and its ensure method resolves even on
-    // failure. Recover independently with the exact same contours and metrics
-    // already fetched for projection. Never measure using a failed asset.
+    // The SDK can report a failed FontFace as ready.
     const instance = new FontFace(face.family, bytes, { style: face.style, weight: face.weight })
     await instance.load()
     if (instance.status !== 'loaded') throw new Error('Projection browser face is not loaded')
     if (!matchingLoadedFace(doc, face)) doc.fonts.add(instance)
 }
 
-/** Per-controller ready faces and in-flight requests. On a failure, leave the
- * face unavailable so the caller can retain edits and retry, rather than
- * writing tablet ink using a substitute font. The browser's existing WOFF2
- * faces and any repaired ones remain available for the lifetime of its document. */
+// Decode outlines on first use. Do not measure browser text in a fallback face.
 export class ProjectionFontLoader {
     private readonly loaded = new Map<ProjectionFontKey, Font>()
     private readonly pending = new Map<ProjectionFontKey, Promise<Font | null>>()
 
-    constructor(private readonly drawFontUrl = '/fonts/ShantellSans.ttf') {}
+    constructor(private readonly sources: typeof editorAssets.fonts) {}
 
     get(key: ProjectionFontKey): Font | undefined {
         return this.loaded.get(key)
@@ -73,12 +68,8 @@ export class ProjectionFontLoader {
 
     private async load(key: ProjectionFontKey, face: Face, doc: Document): Promise<Font | null> {
         try {
-            const response = await fetch(key === 'draw' ? this.drawFontUrl : face.url, {
-                signal: AbortSignal.timeout(15_000),
-            })
-            if (!response.ok) return null
-            const bytes = await response.arrayBuffer()
-            const { parse } = await import('opentype.js')
+            const url = this.sources[face.asset]
+            const bytes = Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), c => c.charCodeAt(0)).buffer
             const font = parse(bytes)
             await ensureBrowserFace(doc, face, bytes)
             this.loaded.set(key, font)

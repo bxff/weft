@@ -187,7 +187,7 @@
     let busy = $state(false)
     let saving = $state(false)
     let error = $state('')
-    let nativePage = $state.raw<{ name: string; file: Blob }>()
+    let pageFiles = $state.raw<{ page: string; ink: Blob | null; shapes: Blob | null }>()
 
     let session = $state.raw<Session>()
     let inspecting = $state(false)
@@ -207,6 +207,8 @@
     const message = $derived(status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
     let notice = $state<'saving' | { error: string }>()
     let pendingText = $state(false)
+    let hiddenShapes = $state.raw<unknown[]>([])
+    let recovered = $state.raw<{ text: string, remove(): Promise<void> }[]>([])
     let typing = $state(false)
 
     const pdf = new NotebookPdf()
@@ -428,6 +430,8 @@
         session?.book.close()
         inspecting = false
         session = canvas = preview = undefined
+        recovered = []
+        hiddenShapes = []
         displayed = ''
         pages = []
         names = {}
@@ -453,12 +457,16 @@
         if (update) await book.adoptEditor(parent, update)
         const saved = version ?? book.editorTip()
         const journal = await book.editorPage(page, version).catch(async cause => {
-            // An unreadable browser shape must never be saved as an empty
-            // overlay. Offer the exact native file from this revision.
+            // Keep both original files available even if the saved page
+            // cannot be parsed far enough to render a read-only preview.
             if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413) {
-                const bytes = await book.read(saved, page + '/ink')
-                if (bytes && access.current() && session?.book === book)
-                    nativePage = { name: page + '.rm', file: new Blob([bytes as BlobPart]) }
+                const file = async (name: string) => {
+                    const bytes = await book.read(saved, page + '/' + name).catch(() => undefined)
+                    return bytes ? new Blob([bytes as BlobPart]) : null
+                }
+                const [ink, shapes] = await Promise.all([file('ink'), file('overlay')])
+                if ((ink || shapes) && access.current() && session?.book === book)
+                    pageFiles = { page, ink, shapes }
             }
             throw cause
         })
@@ -474,6 +482,7 @@
         names = nav.names
         title = nav.title
         const owner = library
+        const labels = history || inspecting ? undefined : book.localText(page)
         const view: NotebookPage = {
             preview: !!history || inspecting, paper,
             camera: history || inspecting ? undefined : nav.camera(page),
@@ -485,6 +494,11 @@
             current: access.current,
             ready: () => {
                 if (canvas !== view || !access.current()) return
+                void labels?.prior().then(copies => {
+                    if (canvas === view && access.current()) recovered = copies
+                }).catch(() => {
+                    if (canvas === view) notice = { error: 'Couldn’t check this browser for unsaved labels.' }
+                })
                 if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
@@ -497,7 +511,15 @@
                 } else notice = message
             },
             editingText: active => { if (canvas === view) typing = active },
-            pendingText: pending => { if (canvas === view) pendingText = pending },
+            hiddenShapes: shapes => { if (canvas === view) hiddenShapes = shapes },
+            pendingText: async text => {
+                if (canvas !== view || !labels || !text && !pendingText) return
+                pendingText = !!text
+                try { await labels.save(text) }
+                catch {
+                    if (canvas === view) notice = { error: text ? 'Couldn’t save a local copy of this label.' : 'Couldn’t clear the local copy.' }
+                }
+            },
             journal,
             committed(revision) {
                 if (canvas !== view) return
@@ -510,6 +532,8 @@
         notice = undefined
         pendingText = typing = false
         canvas = view
+        recovered = []
+        hiddenShapes = []
         schedule(650)
     }
 
@@ -574,7 +598,7 @@
         if (!current() || busy || (excluded && !options.exit)) return
         busy = true
         error = ''
-        nativePage = undefined
+        pageFiles = undefined
         saving = !!canvas && !canvas.preview
         try {
             background?.stop.abort()
@@ -595,7 +619,7 @@
                     return void showSync(options.item, options.page)
             }
             const reason = cause instanceof Error ? cause.message : undefined
-            error = nativePage ? 'Weft can’t edit this page. You can still open it on your tablet.'
+            error = pageFiles ? 'Weft can’t open this page. You can download its files.'
                 : code === 423 ? 'Open this item on your tablet while it’s online to sync it.'
                 : reason === 'Page link unavailable' ? 'This page is no longer available.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
@@ -862,6 +886,17 @@
             : 'Couldn’t load history. Sync changes and try again.')
     }
 
+    async function forgetLabels() {
+        if (!confirm('Delete unsaved labels for this page from this browser?')) return
+        const copies = recovered
+        try {
+            await Promise.all(copies.map(copy => copy.remove()))
+            if (copies === recovered) recovered = []
+        } catch {
+            if (copies === recovered) notice = { error: 'Couldn’t remove the local copy.' }
+        }
+    }
+
     function download(name: string, contents: string | Blob) {
         if (!access.current()) return
         const link = document.createElement('a')
@@ -874,9 +909,10 @@
 
 {#snippet pageError()}
     {error}
-    {#if nativePage}
-        {@const page = nativePage}
-        <button class="wf-link" onclick={() => download(page.name, page.file)}>Download .rm</button>
+    {#if pageFiles}
+        {@const { page, ink, shapes } = pageFiles}
+        {#if ink}<button class="wf-link" onclick={() => download(page + '.rm', ink)}>Download .rm</button>{/if}
+        {#if shapes}<button class="wf-link" onclick={() => download(page + '.json', shapes)}>Download shapes</button>{/if}
     {/if}
 {/snippet}
 
@@ -1091,7 +1127,17 @@
                     </button>
                 {/if}
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
-                    {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
+                    {#if hiddenShapes.length}
+                        <button class="wf-link mr-2" title="Download shapes this editor can’t display" aria-label="Download hidden shapes"
+                            onclick={() => download(pages[index] + '.json', JSON.stringify({ shapes: hiddenShapes }))}>
+                            {hiddenShapes.length === 1 ? '1 hidden shape' : hiddenShapes.length + ' hidden shapes'}
+                        </button>
+                    {/if}
+                    {#if recovered.length}
+                        <button class="wf-link" onclick={() => download('unsaved-labels.txt', recovered.map(c => c.text).join('\n\n'))}>Download unsaved text</button>
+                        <button class="wf-link mx-2" onclick={forgetLabels}>Delete</button>
+                    {/if}
+                    {error ? '' : pendingText ? notice && notice !== 'saving' ? notice.error : 'This label hasn’t saved yet. Keep the page open.'
                         : typing ? 'Finish editing to save text.'
                         : excluded && trash.has(session.document) ? 'Moved to Trash. Unsynced edits stay in this browser.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'

@@ -6,6 +6,7 @@ import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
 import { env } from '$env/dynamic/public'
 import { editorAssets } from './editor-assets'
+import { ProjectionFontLoader } from './projection-fonts'
 import {
     ArrowDownToolbarItem,
     ArrowLeftToolbarItem,
@@ -552,8 +553,11 @@ export interface TldrawAppProps {
     menuTarget?: HTMLElement | undefined
 }
 
+const fonts = new ProjectionFontLoader(editorAssets.fonts)
+
 export function TldrawApp({ pageId, notebook, onController, menuTarget }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
+    const preview = !!notebook.preview
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [canvasPage, setCanvasPage] = useState<PageGeometry | null>(null)
@@ -562,7 +566,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         // Tabs can share a native author, but their object edits need
         // different tie breakers when both observe the same timestamp.
         notebook, clientId: crypto.randomUUID(),
-        fontUrl: '/fonts/ShantellSans.ttf',
+        fonts,
         onDeviceTextConflict: draft => {
             setConflict(draft)
             setDraftCopied(false)
@@ -640,7 +644,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
 
     const components = useMemo(
         () => ({
-            InFrontOfTheCanvas: () => <DetachedActions controller={controller} />,
+            InFrontOfTheCanvas: preview ? null : () => <DetachedActions controller={controller} />,
             OnTheCanvas: CanvasPageChrome,
             SharePanel: null,
             // weft edits ONE reMarkable page per editor instance (RM pages are
@@ -659,7 +663,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             // The notebook header supplies the editor menu.
             MenuPanel: null,
         }),
-        [controller],
+        [controller, preview],
     )
 
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
@@ -722,7 +726,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
                     options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}
-                    hideUi={!!notebook.preview}
+                    hideUi={preview}
                     components={components}
                     overrides={uiOverrides}
                     acceptedImageMimeTypes={ACCEPTED_IMAGE_MIME_TYPES}
@@ -730,27 +734,29 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
                 >
                     {/* SDK layout slots unmount in focus mode. Notebook actions
                         and save status stay accessible through our header. */}
-                    {!notebook.preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
+                    {!preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
                 </Tldraw>
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>
             </div>
-            {pageBlocked && (failure ? (
+            {failure ? (
                 <div role="alert" className="wf-editor-opening wf-editor-surface z-[10000]">
                     <span>{failure}</span>
-                    <button className="wf-link" onClick={async () => {
-                        const bytes = await notebook.asset('ink').catch(() => undefined)
-                        if (!notebook.current()) return
-                        if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
-                        else setFailure('Couldn’t download the native page. Try again.')
-                    }}>Download .rm</button>
+                    {['ink', 'overlay'].map(name => (
+                        <button key={name} className="wf-link" onClick={async () => {
+                            const bytes = await notebook.asset(name).catch(() => undefined)
+                            if (!notebook.current()) return
+                            if (bytes) downloadBytes(bytes, pageId + (name === 'ink' ? '.rm' : '.json'), 'application/octet-stream')
+                            else notebook.status({ error: 'Couldn’t download this file.' })
+                        }}>{name === 'ink' ? 'Download .rm' : 'Download shapes'}</button>
+                    ))}
                     <a className="wf-link" href="/library">Back to library</a>
                 </div>
-            ) : (
+            ) : pageBlocked && (
                 <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">
                     <span>Opening this page</span>
                 </div>
-            ))}
+            )}
         </div>
     )
 }
