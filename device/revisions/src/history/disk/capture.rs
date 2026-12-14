@@ -80,7 +80,7 @@ impl Journal {
         if matches!(key, "metadata" | "content") {
             return Ok(self.read_entry(pin, key)?.is_some_and(|before| {
                 if key == "metadata" {
-                    crate::catalogue::independent_metadata(&before, bytes)
+                    crate::catalogue::matching_listing(&before, bytes) == Some(true)
                 } else {
                     crate::catalogue::same_catalogue(&before, bytes)
                 }
@@ -247,6 +247,7 @@ impl Journal {
         // Compare before adopting, or replay would upload them again.
         let mut inputs = Vec::new();
         let mut saved = true;
+        let mut conflict = false;
         for key in keys {
             let bytes = read(key)?;
             if key == "content" {
@@ -275,17 +276,28 @@ impl Journal {
                     }
                 }
             }
-            let reorder = key == "content"
-                && current == published
-                && crate::catalogue::check_catalogue(&current, &bytes)
-                    .is_some_and(|c| c.added.is_empty() && c.retired.is_empty());
             let first_ink = h.sparse(&live, key) && crate::ink::framed(&bytes);
-            if !reorder && !first_ink && !self.independent_file(&live, key, &bytes)? {
-                return Err(stale());
+            if key == "metadata" {
+                let prior = self.read(&live, key)?.ok_or_else(stale)?;
+                conflict |=
+                    !crate::catalogue::matching_listing(&prior, &bytes).ok_or_else(stale)?;
+            } else if !first_ink && !self.independent_file(&live, key, &bytes)? {
+                if key != "content" {
+                    return Err(stale());
+                }
+                // Merge a plain reorder. A different page set needs the
+                // other files, so keep all the validated sidecars together.
+                let change =
+                    crate::catalogue::check_catalogue(&published, &bytes).ok_or_else(stale)?;
+                conflict |=
+                    current != published || !change.added.is_empty() || !change.retired.is_empty();
             }
             saved &= self.verify_entry(last, key, &bytes)?;
             // If another page is new, adoption replaces this page's base too.
             inputs.push(key);
+        }
+        if conflict {
+            return Ok(Pending);
         }
         if pending {
             // Stock can change a sidecar again while fetching a photo.
@@ -1220,5 +1232,35 @@ fn a_restarted_tablet_cannot_restore_an_old_source_under_new_ink() -> io::Result
         assert_eq!(log.read(&adopted, key)?.unwrap(), b"second");
         assert_eq!(log.read(&adopted, &ink)?.unwrap(), marks);
     }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn stock_keeps_a_competing_page_list_private() -> io::Result<()> {
+    use crate::catalogue::revise_pages;
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let (live, stock) = ("01".repeat(16), "02".repeat(16));
+    let [a, b] = [1, 2].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let base = serde_json::to_vec(&serde_json::json!({
+        "fileType":"notebook", "formatVersion":2, "coverPageNumber":0, "pageCount":1,
+        "cPages":{"uuids":[], "pages":[{"id":a,"idx":{"timestamp":"0:1","value":"aa"}}]}
+    }))?;
+    log.capture(&live, [Ok(("content".into(), base.clone()))], || Ok(()))?;
+    log.received_locally(&log.history.head(&live).unwrap())?;
+    log.fork_mirror(&stock, None)?;
+    let next = revise_pages(&base, vec![a, b.clone()], &b, Some(b.clone()), None).unwrap();
+    let mut observe = |bytes: &[u8]| {
+        log.capture_siblings(
+            &stock,
+            ["content"].into_iter(),
+            |_| Ok(bytes.to_vec()),
+            || Ok(()),
+        )
+    };
+    assert_eq!(observe(&next)?, SiblingCapture::Pending);
+    assert!(observe(b"{}").is_err());
+    assert_eq!(log.ids().len(), 2);
     Ok(())
 }

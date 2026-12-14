@@ -1228,26 +1228,37 @@ pub fn metadata_parent(prior: &[u8], next: &[u8]) -> Option<String> {
 // An enrollment or cloud sidecar carries a complete file. Only reading
 // clocks may differ without evidence of the original rename or move.
 fn same_document(left: &Value, right: &Value) -> Option<()> {
+    same_listing(left, right)?.then_some(())
+}
+
+const LISTING: [&str; 4] = ["parent", "visibleName", "pinned", "new"];
+
+// Validate both documents even when their clocks move independently.
+// A different listing is a valid competing copy. Other changes need
+// their own proof before either registration or private capture.
+fn same_listing(left: &Value, right: &Value) -> Option<bool> {
     let identity = |m: &Value| {
         update(m, m)?;
         let mut identity = m.as_object()?.clone();
-        for k in ["lastOpened", "lastOpenedPage", "version", "lastModified"] {
+        for k in ["lastOpened", "lastOpenedPage", "version", "lastModified"]
+            .into_iter()
+            .chain(LISTING)
+        {
             identity.remove(k);
         }
         Some(identity)
     };
-    (identity(left)? == identity(right)?).then_some(())
+    (identity(left)? == identity(right)?)
+        .then(|| LISTING.iter().all(|k| left.get(*k) == right.get(*k)))
 }
 
 #[cfg(unix)]
-pub(crate) fn independent_metadata(prior: &[u8], incoming: &[u8]) -> bool {
-    let parse = |bytes| serde_json::from_slice(bytes).ok();
-    parse(prior)
-        .zip(parse(incoming))
-        .is_some_and(|(a, b)| same_document(&a, &b).is_some())
+pub(crate) fn matching_listing(prior: &[u8], incoming: &[u8]) -> Option<bool> {
+    same_listing(
+        &serde_json::from_slice(prior).ok()?,
+        &serde_json::from_slice(incoming).ok()?,
+    )
 }
-
-const LISTING: [&str; 4] = ["parent", "visibleName", "pinned", "new"];
 
 // Remember which fields changed between two identical-looking listings.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]

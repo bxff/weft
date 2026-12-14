@@ -1513,6 +1513,39 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             let path = folder.join(format!("{page}.rm"));
             fs::write(&path, ink)?;
             assert!(!scan(&mut dir, true).await?);
+            // A competing rename has no common listing receipt. Keep it and
+            // the other sidecars together without publishing either version.
+            let alternate = root.join(format!("{doc}.metadata.remote"));
+            let other =
+                weft_revisions::directory::edit_listing(metadata, "Stock conflict", "", false, 15)
+                    .unwrap();
+            fs::write(&alternate, &other)?;
+            let sibling = folder.join(format!("{second}.rm.remote"));
+            fs::write(&sibling, ink)?;
+            let branch = relay::Relay::sibling_writer(&writer);
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert_eq!(fs::read(&alternate)?, other.as_bytes());
+                assert_eq!(fs::read(&sibling)?, ink);
+                assert!(log.lock().unwrap().history().head(&branch).is_none());
+                let (id, saved) = dir
+                    .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                    .unwrap();
+                let tip = saved.history().head(&id).unwrap();
+                assert!(saved.matches_entry(&tip, "metadata", metadata.as_bytes()));
+                assert!(saved.matches_entry(&tip, "remote/metadata", other.as_bytes()));
+                assert!(saved.matches_entry(&tip, &format!("remote/{second}/ink"), ink));
+            }
+            fs::write(&sibling, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&sibling)?;
+            fs::write(
+                &alternate,
+                other.replace(r#""version":2"#, r#""version":false"#),
+            )?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&alternate)?;
+            assert!(!scan(&mut dir, true).await?);
             let edit = include_bytes!("../../../../../fixtures/ferrari-text-sizes-numbered.rm");
             let key = entries[0].book.as_ref().unwrap();
             {
