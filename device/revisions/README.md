@@ -13,14 +13,14 @@ bun install --frozen-lockfile
 sh device/revisions/build.sh
 (cd device && cargo build --release --locked -p rmsyncd)
 cargo build --manifest-path device/Cargo.toml --locked -p weft-revisions --example bridge
-HOST=127.0.0.1 bun test device/revisions/*.test.ts
+HOST=127.0.0.1 bun --no-env-file test device/revisions/*.test.ts
 ```
 
 The site builds the WebAssembly client automatically. Leave `PUBLIC_CLOUD_URL`, `PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY` empty. Export `WEFT_PASSWORD` in the relay shell.
 
 ```sh
 bun run --cwd apps/web build
-HOST=127.0.0.1 bun apps/cloud/src/server.ts \
+WEFT_BACKUP_DIR= HOST=127.0.0.1 bun --no-env-file apps/cloud/src/server.ts \
   --static-dir apps/web/build --db "$(mktemp -d)/encrypted.db"
 ```
 

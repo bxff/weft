@@ -5,11 +5,11 @@
  */
 
 import { afterAll, beforeAll, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { startCloud, type CloudServer } from '../src/server'
 
-const environment = ['WEFT_PASSWORD', 'CLERK_SECRET_KEY', 'WEFT_JWT_SECRET', 'HOST']
+const environment = ['WEFT_PASSWORD', 'CLERK_SECRET_KEY', 'WEFT_JWT_SECRET', 'HOST', 'WEFT_BACKUP_DIR']
     .map(key => [key, process.env[key]] as const)
 const root = mkdtempSync(tmpdir() + '/weft-auth-')
 const PASSWORD = 'correct horse battery staple'
@@ -22,8 +22,12 @@ beforeAll(() => {
     delete process.env.CLERK_SECRET_KEY
     delete process.env.WEFT_JWT_SECRET
     process.env.HOST = '127.0.0.1'
+    process.env.WEFT_BACKUP_DIR = root + '/backups'
     server = startCloud({ port: 0, db: root + '/primary.db' })
     base = `http://127.0.0.1:${server.port}`
+})
+test('an embedded relay leaves the service backup directory alone', () => {
+    expect(existsSync(root + '/backups')).toBe(false)
 })
 afterAll(() => {
     server.stop()

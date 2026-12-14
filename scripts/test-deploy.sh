@@ -22,6 +22,8 @@ export WEFT_TEST_HEAD=$GITHUB_SHA
 # local stale release binaries must not be included.
 printf 'untested modification\n' > apps/cloud/src/server.ts
 printf 'untracked secret\n' > .env
+mkdir -p .weft-upgrade/backups/test/data
+touch .env.local example.weft-key .weft-upgrade/backups/test/data/weft.db
 mkdir -p device/target/test
 printf 'local binary\n' > device/target/test/rmsyncd
 
@@ -140,6 +142,7 @@ if [[ "$1" == --no-env-file ]]; then shift; exec node "$@"; fi
 if [[ "$PWD" == */weft/src ]]; then
     grep -Fqx 'untested modification' apps/cloud/src/server.ts
     test ! -e .env
+    test ! -e .env.local && test ! -e example.weft-key && test ! -e .weft-upgrade || exit 1
     echo 'installed from working tree' >> "$WEFT_TEST_LOG"
     exit 0
 fi

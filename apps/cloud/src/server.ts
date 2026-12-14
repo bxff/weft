@@ -178,7 +178,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
 
   // Publish one verified archive at boot and rotate only confirmed archives.
   let backupTimer: ReturnType<typeof setInterval> | null = null;
-  const backupDir = process.env.WEFT_BACKUP_DIR;
+  // Only the service entry point owns the backup schedule. Embedded
+  // previews and tests can inherit the service environment.
+  const backupDir = import.meta.main && process.env.WEFT_BACKUP_DIR;
   if (backupDir && dbPath !== ":memory:") {
     const intervalMin = envInt("WEFT_BACKUP_INTERVAL_MIN", 60);
     const keep = envInt("WEFT_BACKUP_KEEP", 24) || 24;

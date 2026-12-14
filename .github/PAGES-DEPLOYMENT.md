@@ -35,5 +35,6 @@ exact tested commit and checks that it is still the current head of `main`
 before uploading.
 
 Confirm in the Pages dashboard that the new deployment is marked Production
-and that the custom domain still serves the app. For a rollback, use the
-previous known-good production deployment in the Pages dashboard.
+and that the custom domain still serves the app. Roll back only to a Pages
+build compatible with the running relay. After the first encrypted
+deployment, the previous plaintext client cannot open the library.
