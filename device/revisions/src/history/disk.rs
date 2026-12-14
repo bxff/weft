@@ -391,6 +391,14 @@ impl Journal {
         Ok(true)
     }
 
+    // A replacement can leave empty tail chunks in history. Neither
+    // these nor browser-only records are present in a native snapshot.
+    fn native_value(key: &str, file: &super::File) -> Option<Fingerprint> {
+        file.value.filter(|v| {
+            !crate::catalogue::private_file(key) && (v.len > 0 || source::logical(key) == key)
+        })
+    }
+
     /// Find one published snapshot for the entire tablet copy. Prefer an
     /// exact match. The same set of known files is a candidate even if the
     /// reader updated the page list. The caller verifies each file and any
@@ -400,18 +408,26 @@ impl Journal {
         first: &str,
         tip: &str,
         inputs: impl Iterator<Item = io::Result<(String, Vec<u8>)>>,
-        private: impl Fn(&str) -> bool,
     ) -> io::Result<Option<&str>> {
-        let h = &self.history;
-        if !h.live_range(&h.live, first, tip) || !h.is_confirmed(tip) {
-            return Err(io::Error::other(STALE));
-        }
         let mut wanted = BTreeMap::new();
         for input in inputs {
             let (key, bytes) = input?;
             if !source::unused(&key, &bytes) {
                 wanted.insert(key, hash(Some(&bytes)).unwrap());
             }
+        }
+        self.match_enrollment(first, tip, &wanted)
+    }
+
+    fn match_enrollment(
+        &self,
+        first: &str,
+        tip: &str,
+        wanted: &BTreeMap<String, Fingerprint>,
+    ) -> io::Result<Option<&str>> {
+        let h = &self.history;
+        if !h.live_range(&h.live, first, tip) || !h.is_confirmed(tip) {
+            return Err(io::Error::other(STALE));
         }
         let mut different: BTreeSet<_> = wanted.keys().map(String::as_str).collect();
         // Exclude genuinely new files, but require every file that appeared
@@ -428,12 +444,7 @@ impl Journal {
         for (id, save) in h.path(tip).collect::<Vec<_>>().into_iter().rev() {
             eligible |= id == first;
             for (key, file) in &save.files {
-                if private(key) {
-                    continue;
-                }
-                let value = file
-                    .value
-                    .filter(|v| v.len > 0 || source::logical(key) == key);
+                let value = Self::native_value(key, file);
                 if wanted.contains_key(key) == value.is_some() {
                     unmatched.remove(key.as_str());
                 } else {

@@ -216,7 +216,7 @@ impl Pending {
                 return Err(invalid());
             }
             verify_member(&target, &key.revision, &child.document, Some(&key.kind))?;
-            target.enroll_from(&writer, &key.revision, &prior, &old)?;
+            target.enroll_from(&writer, &key.revision, listed, &prior, &old)?;
             let task = self.task.as_ref().ok_or_else(invalid)?;
             task.abort();
             let count = prior.ids().len();

@@ -54,6 +54,14 @@ pub fn named_page(key: &str) -> Option<&str> {
         .filter(|id| uuid(id))
 }
 
+// Keep page names, browser shapes and script receipts in the encrypted journal.
+// Only native files appear in either tablet library.
+pub fn private_file(key: &str) -> bool {
+    matches!(key, "origin/point" | "api/text" | "api/pdf")
+        || named_page(key).is_some()
+        || key.strip_suffix("/overlay").is_some_and(uuid)
+}
+
 pub fn position(page: &Value) -> Option<&str> {
     page.pointer("/idx/value")?.as_str().filter(|key| {
         (2..=64).contains(&key.len()) && key.bytes().all(|byte| byte.is_ascii_lowercase())

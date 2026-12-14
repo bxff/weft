@@ -360,6 +360,7 @@ impl Journal {
         &mut self,
         writer: &str,
         pin: &str,
+        listed: &str,
         prior: &Self,
         old: &str,
     ) -> io::Result<()> {
@@ -382,11 +383,38 @@ impl Journal {
         {
             return Err(stale());
         }
+        // The first registration may already include later edits. Match
+        // the entire initial capture as on reinstall. Resume an interrupted
+        // transfer from its original fork even if the directory advanced.
+        let history = &self.history;
+        let selected = if let Some(tip) = history.tip(writer) {
+            history
+                .path(tip)
+                .find(|(_, e)| e.header.branch != writer)
+                .map(|(id, _)| id)
+                .filter(|id| {
+                    history.live_range(&history.live, pin, id)
+                        && history.live_range(&history.live, id, listed)
+                })
+                .ok_or_else(stale)?
+        } else if pin != listed {
+            let wanted = initial
+                .files
+                .iter()
+                .filter_map(|(key, file)| Some((key.clone(), Self::native_value(key, file)?)))
+                .collect();
+            self.match_enrollment(pin, listed, &wanted)?.unwrap_or(pin)
+        } else {
+            pin
+        }
+        .to_owned();
+        let pin = selected.as_str();
         let mut source = prior.local_saves(old, first)?;
         let read = |id, key: &str| prior.read_entry(id, key)?.ok_or_else(stale);
         // Compare physical keys as well as logical names. A large PDF can
         // begin with exactly the bytes of a smaller one.
-        let target = self.history.latest_since(pin, ROOT);
+        let mut target = self.history.latest_since(pin, ROOT);
+        target.retain(|key, file| Self::native_value(key, file).is_some());
         if !["document", "metadata", "content"]
             .iter()
             .all(|k| target.contains_key(k))
@@ -403,7 +431,16 @@ impl Journal {
             .filter(|key| !target.contains_key(key))
             .collect();
         if !added.is_empty() {
-            if !self.enrollment_additions(pin, &added, |key| read(first, key))? {
+            // Once a save exists its receipt may be in the published
+            // history. Match the transferred prefix below before appending.
+            let original = |key: &str| read(first, key);
+            let valid = match history.tip(writer) {
+                Some(id) if history.entries[id].header.action == Action::Edit => {
+                    self.check_additions(pin, &added, original)?
+                }
+                _ => self.enrollment_additions(pin, &added, original)?,
+            };
+            if !valid {
                 return Err(stale());
             }
             added.insert("content");
@@ -459,14 +496,18 @@ impl Journal {
                 let mut changes = Files::new();
                 for (key, file) in files {
                     let bytes = read(id, key)?;
-                    if !valid_addition(key, &bytes) {
-                        return Err(stale());
-                    }
                     if missing.remove(key.as_str()) {
-                        if !self.verify_entry(pin, key, &bytes)? {
+                        if !valid_addition(key, &bytes) || !self.verify_entry(pin, key, &bytes)? {
                             return Err(stale());
                         }
-                    } else if pages.contains(page(key)) && !filling.contains(page(key)) {
+                    } else if match key.as_str() {
+                        "metadata" | "content" => prior.independent_file(first, key, &bytes)?,
+                        _ => {
+                            pages.contains(page(key))
+                                && !filling.contains(page(key))
+                                && valid_addition(key, &bytes)
+                        }
+                    } {
                         changes.insert(key.clone(), file.clone());
                     } else {
                         return Err(stale());
@@ -766,7 +807,7 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
             Ok((format!("{a}/ink"), crate::ink::empty_page(a).unwrap())),
             Ok((ink.clone(), bytes)),
         ];
-        log.enrollment_point(&tip, &last, files.into_iter(), |_| false)
+        log.enrollment_point(&tip, &last, files.into_iter())
     };
     assert_eq!(
         point(crate::ink::empty_page(b).unwrap())?,
@@ -800,7 +841,7 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         Ok((ink, vec![1])),
     ];
     assert_eq!(
-        log.enrollment_point(&tip, &end, files.into_iter(), |_| false)?,
+        log.enrollment_point(&tip, &end, files.into_iter())?,
         Some(last.as_str())
     );
     Ok(())
@@ -912,27 +953,40 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
         let tmp = tempfile::tempdir()?;
         let mut prior = seed(tmp.path(), 1, source, Some((key, bytes)))?;
         prior.fork_writer(&old, None)?;
-        assert!(target.enroll_from(&writer, &pin, &prior, &old).is_err());
+        assert!(target
+            .enroll_from(&writer, &pin, &pin, &prior, &old)
+            .is_err());
         assert!(target.history.head(&writer).is_none());
     }
     let mut prior = seed(home.path(), 1, paper, Some((&sheet, &ink)))?;
     prior.fork_writer(&old, None)?;
-    target.enroll_from(&writer, &pin, &prior, &old)?;
+    target.enroll_from(&writer, &pin, &pin, &prior, &old)?;
     let tip = target.history.head(&writer).unwrap();
     drop(target);
     let mut target = Journal::open(remote.path(), Vault::new(&[2; 16], &[2; 32]).unwrap())?;
-    target.enroll_from(&writer, &pin, &prior, &old)?;
+    target.enroll_from(&writer, &pin, &pin, &prior, &old)?;
     assert_eq!(target.history.head(&writer).unwrap(), tip);
     let (_, packet) = target.prepare_merge(&tip)?.unwrap();
     let merged = Vault::id(&packet);
     target.append(&merged, &packet)?;
     assert!(target.matches_entry(&merged, &sheet, &ink));
+    // The winning tablet can publish both the blank PDF and its first
+    // annotation before the other tablet registers the identical book.
+    target.history.confirm(&merged);
+    target.enroll_from(&writer, &pin, &merged, &prior, &old)?;
+    assert_eq!(target.history.head(&writer).unwrap(), tip);
+    let same = "10".repeat(16);
+    target.enroll_from(&same, &pin, &merged, &prior, &old)?;
+    assert!(target.matches_entry(&target.history.head(&same).unwrap(), &sheet, &ink));
+    target.enroll_from(&same, &pin, &merged, &prior, &old)?;
     // The opposite direction must not acknowledge a page the tablet lacks.
     let tmp = tempfile::tempdir()?;
     let mut blank = seed(tmp.path(), 1, paper, None)?;
     blank.fork_writer(&old, None)?;
     let other = "05".repeat(16);
-    assert!(target.enroll_from(&other, &merged, &blank, &old).is_err());
+    assert!(target
+        .enroll_from(&other, &merged, &merged, &blank, &old)
+        .is_err());
     assert!(target.history.head(&other).is_none());
     // Even if the final bytes match, do not skip an intervening save.
     for (key, value) in [
@@ -955,20 +1009,22 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
             ],
             || Ok(()),
         )?;
-        assert!(target.enroll_from(&other, &merged, &changed, &old).is_err());
+        assert!(target
+            .enroll_from(&other, &merged, &merged, &changed, &old)
+            .is_err());
         assert!(target.history.head(&other).is_none());
     }
     blank.capture(&old, [Ok((sheet.clone(), ink.clone()))], || Ok(()))?;
-    target.enroll_from(&other, &merged, &blank, &old)?;
+    target.enroll_from(&other, &merged, &merged, &blank, &old)?;
     let joined = target.history.head(&other).unwrap();
     assert!(target.matches_entry(&joined, &sheet, &ink));
     let edited = crate::ink::empty_page(doc).unwrap();
     blank.capture(&old, [Ok((sheet.clone(), edited.clone()))], || Ok(()))?;
-    target.enroll_from(&other, &merged, &blank, &old)?;
+    target.enroll_from(&other, &merged, &merged, &blank, &old)?;
     let tip = target.history.head(&other).unwrap();
     assert_ne!(joined, tip);
     assert!(target.matches_entry(&tip, &sheet, &edited));
-    target.enroll_from(&other, &merged, &blank, &old)?;
+    target.enroll_from(&other, &merged, &merged, &blank, &old)?;
     assert_eq!(target.history.head(&other).unwrap(), tip);
     // The other tablet can finish downloading A while already holding its
     // own first annotation on B. Neither save supersedes the other.
@@ -990,14 +1046,17 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
         pending.fork_mirror(&old, None)?;
         let replica = slot.repeat(16);
         assert!(target
-            .enroll_from(&replica, &merged, &pending, &old)
+            .enroll_from(&replica, &merged, &merged, &pending, &old)
             .is_err());
         let other_sheet = || Ok((b.clone(), ink_b.clone()));
+        let opened = br#"{"type":"DocumentType","parent":"","visibleName":"Book","lastOpened":"1714111149999","lastOpenedPage":1}"#;
+        let turned = || Ok(("metadata".into(), opened.to_vec()));
         if timing == "earlier" {
-            pending.capture(&old, [other_sheet()], || Ok(()))?;
+            pending.capture(&old, [other_sheet(), turned()], || Ok(()))?;
         }
         let files = std::iter::once(Ok((sheet.clone(), ink.clone())))
-            .chain((timing == "together").then(other_sheet));
+            .chain((timing == "together").then(other_sheet))
+            .chain((timing == "together").then(turned));
         pending.capture(&old, files, || Ok(()))?;
         if timing == "later" {
             pending.capture(&old, [other_sheet()], || Ok(()))?;
@@ -1008,12 +1067,15 @@ fn registration_keeps_a_first_annotation_already_in_the_initial_capture() -> io:
                 .unwrap();
             pending.append(&Vault::id(&packet), &packet)?;
         }
-        target.enroll_from(&replica, &merged, &pending, &old)?;
+        target.enroll_from(&replica, &merged, &merged, &pending, &old)?;
         let branch = target.history.head(&replica).unwrap();
-        target.enroll_from(&replica, &merged, &pending, &old)?;
+        target.enroll_from(&replica, &merged, &merged, &pending, &old)?;
         assert_eq!(target.history.head(&replica).unwrap(), branch);
         assert!(target.matches_entry(&branch, &sheet, &ink));
         assert!(target.matches_entry(&branch, &b, &ink_b));
+        if matches!(timing, "earlier" | "together") {
+            assert!(target.matches_entry(&branch, "metadata", opened));
+        }
         if timing == "later" {
             let (_, packet) = target.prepare_merge(&branch)?.unwrap();
             let tip = Vault::id(&packet);
@@ -1057,19 +1119,19 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
     a.fork_mirror(&old, None).unwrap();
     draw(&mut a, &old, 5);
     let newer = b.history.head(&live).unwrap();
-    assert!(b.enroll_from(&writer, &newer, &a, &old).is_err());
-    assert!(b.enroll_from(&writer, &first, &a, &writer).is_err());
+    assert!(b.enroll_from(&writer, &newer, &newer, &a, &old).is_err());
+    assert!(b.enroll_from(&writer, &first, &first, &a, &writer).is_err());
     assert!(b.history.head(&writer).is_none());
-    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    b.enroll_from(&writer, &first, &first, &a, &old).unwrap();
     let imported = b.history.head(&writer).unwrap();
     assert!(b.history.observed(&imported));
     assert!(b.fork_writer(&writer, None).is_err());
     drop(b);
     draw(&mut a, &old, 6);
     let mut b = Journal::open(remote.path(), Vault::new(&[2; 16], &[2; 32]).unwrap()).unwrap();
-    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    b.enroll_from(&writer, &first, &first, &a, &old).unwrap();
     let last = b.history.head(&writer).unwrap();
-    b.enroll_from(&writer, &first, &a, &old).unwrap();
+    b.enroll_from(&writer, &first, &first, &a, &old).unwrap();
     assert_eq!(
         b.history
             .revisions_since(&last, Some(imported.clone()))
@@ -1082,7 +1144,7 @@ fn registration_replays_only_the_unsaved_suffix_at_a_shared_anchor() {
     }
     draw(&mut b, &writer, 7);
     draw(&mut a, &old, 9);
-    assert!(b.enroll_from(&writer, &first, &a, &old).is_err());
+    assert!(b.enroll_from(&writer, &first, &first, &a, &old).is_err());
 }
 
 #[test]

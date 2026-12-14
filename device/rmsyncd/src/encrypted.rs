@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use weft_revisions::{source_files, Journal, Vault, MAX_SOURCE_BYTES};
+use weft_revisions::{catalogue::private_file, source_files, Journal, Vault, MAX_SOURCE_BYTES};
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -713,14 +713,6 @@ fn read_stamped(path: &Path, stamp: &FileStamp) -> io::Result<Vec<u8>> {
     crate::store::read_stable(&file, MAX_PAGE_BYTES, Some(stamp))
 }
 
-// Keep page names, browser shapes and script receipts in the encrypted journal.
-// Verify their bytes before adopting the revision. Project only native files.
-fn private_file(key: &str) -> bool {
-    matches!(key, "origin/point" | "api/text" | "api/pdf")
-        || weft_revisions::catalogue::named_page(key).is_some()
-        || key.strip_suffix("/overlay").is_some_and(uuid)
-}
-
 fn native_keys<'a>(
     log: &Journal,
     tip: &str,
@@ -943,7 +935,7 @@ impl Notebook {
                 let prior = Files::new();
                 let local = std::iter::once(Ok(document)).chain(changed_files(&files, &prior));
                 journal
-                    .enrollment_point(first, &candidates.selected, local, private_file)?
+                    .enrollment_point(first, &candidates.selected, local)?
                     .filter(|id| *id != first && *id != candidates.selected)
             } else {
                 None
