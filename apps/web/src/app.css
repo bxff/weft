@@ -656,6 +656,12 @@
     font-size: 0.8125rem;
 }
 
+.wf-editor-opening[role="alert"] {
+    flex-direction: column;
+    gap: 12px;
+    pointer-events: auto;
+}
+
 .wf-editor-switching .tl-canvas,
 .wf-editor-switching .wf-dock .wf-panel,
 .wf-editor-switching .tlui-popover__content:has(.wf-dock-popover) {

@@ -3,7 +3,7 @@ title: Privacy Notice
 description: How hosted Weft handles sign-in, synced notebooks, and privacy requests.
 ---
 
-Last revised 13 December 2026.
+Last revised 14 December 2026.
 
 ## Who runs Weft and what this notice covers
 
@@ -17,7 +17,7 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Account and sign-in information.** Clerk handles sign-in, including Google sign-in. The relay uses your Clerk account ID to associate your synced notebooks with your account. When you’re signed in, Weft displays your primary email address, or your username or account ID if no primary email address is available.
 
-- **Your synced library.** Your browser and tablet encrypt notebook names, folders, handwriting, text, images, cover thumbnails, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer.
+- **Your synced library.** This version of the browser and tablet software encrypts notebook names, folders, handwriting, text, images, cover thumbnails, source files and edit history before uploading them. The relay stores encrypted revisions. It sees your account and device identifiers, when you sync, upload sizes and which revisions follow one another. It can group saves from the same writer. Earlier versions stored readable notebooks. Those copies remain readable until the old storage and backups are retired.
 
 - **Free sync.** For accounts using the [50-day window](/docs/library#free-sync), the relay records which encrypted items belong to a library, when you last opened them, requests to sync them and which tablet confirmed a copy. It uses these records to decide what to keep available in the browser.
 

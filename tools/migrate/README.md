@@ -1,6 +1,6 @@
 # Import a library
 
-The importer reads one account from a local backup. It can’t see unsent edits.
+The importer reads one account from a local backup. It can’t see unsent edits. It preserves both v1 and v2 notebook catalogues. The browser editor needs v2. Open older notebooks on the tablet.
 
 1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.
 2. If you enabled the 50-day window, back up the relay and the directory set in `WEFT_RETENTION_CAPSULE_DIR`. Retrieve all tablet-only notebooks. If one is in Trash, restore it, let it sync, then put it back in Trash.

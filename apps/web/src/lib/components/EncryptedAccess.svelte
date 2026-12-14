@@ -166,6 +166,7 @@
     let busy = $state(false)
     let saving = $state(false)
     let error = $state('')
+    let nativePage = $state.raw<{ name: string; file: Blob }>()
 
     let session = $state.raw<Session>()
     const active = $derived(session && entries.get(session.document))
@@ -414,7 +415,17 @@
         const page = order[next]
         if (!page) throw Error('Page link unavailable')
         if (update) await book.adoptEditor(parent, update)
-        const journal = await book.editorPage(page, version ?? history?.versions[0])
+        const saved = version ?? history?.versions[0] ?? book.editorTip()
+        const journal = await book.editorPage(page, version ?? history?.versions[0]).catch(async cause => {
+            // An unreadable browser shape must never be saved as an empty
+            // overlay. Offer the exact native file from this revision.
+            if (cause?.message === 'Invalid page overlay' || cause?.status === 422 || cause?.status === 413) {
+                const bytes = await book.read(saved, page + '/ink')
+                if (bytes && access.current() && session?.book === book)
+                    nativePage = { name: page + '.rm', file: new Blob([bytes as BlobPart]) }
+            }
+            throw cause
+        })
         const { source, revision } = journal
         const paper = source && source.fileIndex !== null
             ? await pdf.render(source.pdfId!, source.fileIndex, () => book.read(revision, 'pdf'), access.signal)
@@ -545,6 +556,7 @@
         if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
         busy = true
         error = ''
+        nativePage = undefined
         const { pair, current, signal } = access
         saving = !!canvas && !preview
         try {
@@ -737,7 +749,8 @@
                 if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
                     return void showSync(action, linkedPage)
             }
-            error = (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
+            error = nativePage ? 'Weft can’t edit this page. You can still open it on your tablet.'
+                : (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
                 : cause instanceof Error && cause.message === 'Page link unavailable' ? 'This page is no longer available.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
@@ -799,6 +812,14 @@
         setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     }
 </script>
+
+{#snippet pageError()}
+    {error}
+    {#if nativePage}
+        {@const page = nativePage}
+        <button class="wf-link" onclick={() => download(page.name, page.file)}>Download .rm</button>
+    {/if}
+{/snippet}
 
 {#snippet actions(item: Item, select: () => void)}
     <DropdownMenu.Root>
@@ -1000,7 +1021,7 @@
                 <Editor bind:this={editor} docId={session.document} pageId={pages[index]!} notebook={canvas} {menuTarget} />
             {/key}
         </div>
-        {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{error}</p>{/if}
+        {#if error}<p role="alert" class="fixed top-14 left-3 z-[500] bg-gray-0 p-2 text-sm text-red">{@render pageError()}</p>{/if}
     </div>
 {/if}
 {#if managing && library}
@@ -1196,7 +1217,7 @@
                 match={editing.match} recover={source => run({ recover: source })}
                 close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ move: [item], parent })} />
         {:else if error && !grid?.inDialog()}
-            <p role="alert" class="mt-3 text-red">{error}</p>
+            <p role="alert" class="mt-3 text-red">{@render pageError()}</p>
         {/if}
     </section>
 {/if}

@@ -478,7 +478,7 @@ export interface TldrawAppProps {
 }
 
 export function TldrawApp({ pageId, notebook, onController, menuTarget }: TldrawAppProps) {
-    const [failed, setFailed] = useState(false)
+    const [failure, setFailure] = useState('')
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [canvasPage, setCanvasPage] = useState<PageGeometry | null>(null)
@@ -491,7 +491,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             setDraftCopied(false)
         },
     }), [notebook])
-    const pageBlocked = !canvasPage || failed
+    const pageBlocked = !canvasPage || !!failure
     // Native text remains in the editor until onEditEnd commits the paragraph.
     const typing = useValue('editing device text', () => editor?.getEditingShapeId() === 'shape:device-text', [editor])
     useEffect(() => notebook.editingText?.(typing), [notebook, typing])
@@ -546,7 +546,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             grow = setInterval(updateBounds, 2000)
             if (!notebook.preview) notebook.ready?.()
         }).catch(() => {
-            if (!cancelled) setFailed(true)
+            if (!cancelled) setFailure('Couldn’t open this page.')
         })
         return () => {
             cancelled = true
@@ -650,10 +650,16 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>
             </div>
-            {pageBlocked && (failed ? (
+            {pageBlocked && (failure ? (
                 <div role="alert" className="wf-editor-opening wf-editor-surface z-[10000]">
-                    <span>Couldn’t open this page.</span>
-                    <a href="/library">Back to library</a>
+                    <span>{failure}</span>
+                    <button className="wf-link" onClick={async () => {
+                        const bytes = await notebook.asset('ink').catch(() => undefined)
+                        if (!notebook.current()) return
+                        if (bytes) downloadBytes(bytes, `${pageId}.rm`, 'application/octet-stream')
+                        else setFailure('Couldn’t download the native page. Try again.')
+                    }}>Download .rm</button>
+                    <a className="wf-link" href="/library">Back to library</a>
                 </div>
             ) : (
                 <div role="status" className="wf-editor-opening wf-editor-surface z-[10000]">

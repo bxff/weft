@@ -40,7 +40,7 @@ You can keep your Connect subscription. Paper Pro users can try [experimental pa
 
 ### Who can read my notes?
 
-Your browser and tablet encrypt your notebooks before sending them to Weft. Hosted Weft stores the encrypted copy in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
+On this version of Weft, your browser and tablet encrypt your notebooks before upload. Older installations can still hold readable copies until you [migrate](/docs/self-hosting) and retire their backups. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
 
 Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 
@@ -60,7 +60,7 @@ Weft leaves the tablet’s editor and sync programs in place. A firmware change 
 
 ### What happens after 50 days?
 
-If you see **Settings → Storage & sync** in [Library](/library), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in the list. Open it on your connected tablet or choose **Request sync** in Weft. [What stays available](/docs/library#free-sync).
+If your account uses the [Free sync window](/docs/library#free-sync), a notebook, PDF or book you haven’t opened for 50 days can stop syncing. It stays on your tablet and in your library list. Open it on your connected tablet or choose **Request sync** in Weft.
 
 [reMarkable Cloud has its own 50-day rule without Connect](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription).
 
