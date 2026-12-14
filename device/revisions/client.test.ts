@@ -1047,6 +1047,77 @@ test('tablet discovery registers the other notebook while a first page waits for
     }
 }, 45_000)
 
+test('a refused multipart replacement costs nothing and retries after a tablet restart', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-parts-')), live = join(root, 'tablet'), config = join(root, 'profile')
+    const cloud = startCloud({ port: 0, testLocal: true })
+    let refused = false
+    const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+        const response = await cloud.fetch(request)
+        if (response.status === 507) refused = true
+        return response
+    } })
+    const { key } = cloud.store.mintApiKey('user', 'script')
+    const library = await Library.create('http://127.0.0.1:' + proxy.port, async () => key, new MemoryStorage())
+    const profile = library.tabletProfile(cloud.store.mintDeviceToken('user', 'tablet'))
+    const boot = () => Bun.spawn([process.env.WEFT_RMSYNCD ?? 'device/target/release/rmsyncd',
+        '--no-dbus', '--port', '0', '--xochitl-dir', live, '--cloud-config', config])
+    let child: ReturnType<typeof boot> | undefined
+    const stop = async () => { child?.kill(); await child?.exited; child = undefined }
+    const until = async (ready: () => boolean) => {
+        for (let i = 0; i < 450 && child?.exitCode === null; i++) {
+            if (ready()) return
+            await Bun.sleep(100)
+        }
+        throw Error('Tablet sync stalled')
+    }
+    try {
+        const doc = crypto.randomUUID(), path = join(live, doc)
+        mkdirSync(live)
+        writeFileSync(config, JSON.stringify(profile), { mode: 0o600 })
+        writeFileSync(path + '.metadata', JSON.stringify({ type: 'DocumentType', parent: '', visibleName: 'Notes' }))
+        writeFileSync(path + '.content', JSON.stringify({ fileType: 'pdf', pages: [crypto.randomUUID()] }))
+        writeFileSync(path + '.pdf', '%PDF-1.7\n%%EOF')
+        const log = cloud.store.encrypted, usage = () => cloud.store.usageTotal('user')
+        const initial = usage()
+        child = boot()
+        await until(() => usage() > initial)
+        await stop()
+        await library.refresh()
+        const first = await library.open(doc)
+        first.book.close()
+        const before = usage(), count = log.sequence('user', first.library)
+
+        // The first 16 MiB packet fits, but its successor does not.
+        const pdf = new Uint8Array(20 << 20)
+        for (let i = 0; i < pdf.length; i += 65536) crypto.getRandomValues(pdf.subarray(i, i + 65536))
+        pdf.set(encode('%PDF-1.7\n'))
+        pdf.set(encode('%%EOF'), pdf.length - 5)
+        writeFileSync(path + '.pdf', pdf)
+        cloud.store.setUserQuota('user', before + (18 << 20))
+        child = boot()
+        await until(() => refused)
+        await stop()
+        expect(usage()).toBe(before)
+        expect(log.sequence('user', first.library)).toBe(count)
+        expect((await library.prepareRotation()).submitted).toBe(false)
+
+        cloud.store.setUserQuota('user', null)
+        child = boot()
+        await until(() => log.head('user', first.library) !== first.tip)
+        await stop()
+        const fresh = await library.open(doc)
+        expect(await fresh.book.read(fresh.tip, 'pdf')).toEqual(pdf)
+        fresh.book.close()
+    } finally {
+        await stop()
+        library.close()
+        proxy.stop(true)
+        cloud.stop()
+        cloud.store.close()
+        rmSync(root, { recursive: true, force: true })
+    }
+}, 120_000)
+
 test('page reads gate staged and automatic merges, receipt failures retry', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })
     const { key } = cloud.store.mintApiKey('user', 'script')

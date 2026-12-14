@@ -218,6 +218,11 @@ impl Journal {
         Some((&h.branch, &h.parent))
     }
 
+    #[cfg(feature = "relay")]
+    pub(crate) fn is_part(&self, id: &str) -> bool {
+        self.history.entries[id].header.action == Action::Part
+    }
+
     // Enrollment may pin an older live revision whose exact files were
     // verified on disk. Like an offline fork it can arrive after a newer edit.
     pub fn fork_writer(&mut self, writer: &str, pin: Option<&str>) -> io::Result<()> {

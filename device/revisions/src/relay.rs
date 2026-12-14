@@ -337,6 +337,7 @@ impl Feed {
         mut initial: bool,
     ) -> io::Result<bool> {
         let mut rows = Vec::new();
+        let mut parts: Vec<Upload> = Vec::new();
         for slot in range {
             let pending = disk.with(|log| {
                 let id = &log.ids()[slot];
@@ -350,10 +351,25 @@ impl Feed {
                 if !writers.contains(&branch) && !initial {
                     return Err(invalid());
                 }
-                Row::local(log, id).map(Some)
+                Ok(Some((Row::local(log, id)?, log.is_part(id))))
             })?;
-            let Some(row) = pending else { continue };
-            if row.packet.len() <= SMALL {
+            let Some((row, part)) = pending else { continue };
+            // One capture is a contiguous chain of Parts and its final Edit.
+            // A refused suffix must never leave a charged, unusable prefix.
+            if part || !parts.is_empty() {
+                if let Some(last) = parts.last() {
+                    if last.1 != row.branch || last.3 != row.parent {
+                        return Err(invalid());
+                    }
+                } else {
+                    self.flush(&mut rows).await?;
+                }
+                parts.push(self.stage(&self.live, row, SMALL, None).await?);
+                if !part {
+                    self.commit(&parts, None).await?;
+                    parts.clear();
+                }
+            } else if row.packet.len() <= SMALL {
                 rows.push(row);
                 if rows.len() == 128 {
                     self.flush(&mut rows).await?;
@@ -364,18 +380,18 @@ impl Feed {
                     .await?;
             }
         }
+        if !parts.is_empty() {
+            return Err(invalid());
+        }
         self.flush(&mut rows).await?;
         Ok(initial)
     }
 
     async fn commit(&self, rows: &[Upload], directory: Option<&str>) -> io::Result<()> {
         let url = format!("{}commit", self.url.strip_suffix(&self.live).unwrap());
-        let mut request = self.client.post(url).body(serde_json::to_vec(rows)?);
-        if let Some(head) = directory {
-            request = request.header("x-weft-directory", format!("{}/{head}", self.live));
-        }
+        let request = self.client.post(url).body(serde_json::to_vec(rows)?);
         let ids: Vec<String> =
-            serde_json::from_slice(&self.write(request, 67 * rows.len() + 1).await?)?;
+            serde_json::from_slice(&self.write(request, 67 * rows.len() + 1, directory).await?)?;
         if !ids.iter().eq(rows.iter().map(|r| &r.3)) {
             return Err(invalid());
         }
@@ -408,8 +424,15 @@ impl Feed {
         })
     }
 
-    async fn write(&self, mut request: RequestBuilder, limit: usize) -> io::Result<Vec<u8>> {
-        if let Some(directory) = &self.directory {
+    async fn write(
+        &self,
+        mut request: RequestBuilder,
+        limit: usize,
+        head: Option<&str>,
+    ) -> io::Result<Vec<u8>> {
+        if let Some(head) = head {
+            request = request.header("x-weft-directory", format!("{}/{head}", self.live));
+        } else if let Some(directory) = &self.directory {
             request = request.header("x-weft-directory", directory()?);
         }
         self.request(request, limit).await
@@ -491,11 +514,17 @@ impl Feed {
             .put(format!("{}/{id}?branch={branch}", self.url))
             .header("x-base-revision", parent)
             .body(bytes);
-        self.receipt(request, id).await
+        self.receipt(request, id, None).await
     }
 
-    async fn receipt(&self, request: RequestBuilder, id: &str) -> io::Result<()> {
-        let receipt: serde_json::Value = serde_json::from_slice(&self.write(request, 1024).await?)?;
+    async fn receipt(
+        &self,
+        request: RequestBuilder,
+        id: &str,
+        head: Option<&str>,
+    ) -> io::Result<()> {
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&self.write(request, 1024, head).await?)?;
         if receipt["id"] != id {
             return Err(invalid());
         }
@@ -507,17 +536,16 @@ impl Feed {
         scope: &str,
         mut row: Row<Vec<u8>>,
         inline: usize,
-        head: &str,
+        head: Option<&str>,
     ) -> io::Result<Upload> {
         if row.packet.len() > inline {
             let base = self.url.strip_suffix(&self.live).unwrap();
             let request = self
                 .client
                 .put(format!("{base}{scope}/{}?stage=1", row.id))
-                .header("x-weft-directory", format!("{}/{head}", self.live))
                 .header("x-base-revision", &row.parent)
                 .body(std::mem::take(&mut row.packet));
-            self.receipt(request, &row.id).await?;
+            self.receipt(request, &row.id, head).await?;
         }
         Ok(row.upload(scope))
     }
@@ -853,7 +881,11 @@ impl Relay {
                     return Ok(false);
                 }
             }
-            rows.push(self.feed.stage(&book.library, row, inline, head).await?);
+            rows.push(
+                self.feed
+                    .stage(&book.library, row, inline, Some(head))
+                    .await?,
+            );
         }
         registration.rows.extend(rows);
         registration.staged_bytes = staged;
@@ -890,7 +922,7 @@ impl Relay {
             };
             registration
                 .rows
-                .push(self.feed.stage(branch, row, SMALL, &parent).await?);
+                .push(self.feed.stage(branch, row, SMALL, Some(&parent)).await?);
             self.feed.commit(&registration.rows, Some(&parent)).await
         };
         self.confirm(disk, &[id], result).await?;

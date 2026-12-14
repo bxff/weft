@@ -279,6 +279,33 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
   }
 });
 
+test("one long writer chain commits together without relaxing limits for mixed batches", () => {
+  const store = new CloudStore();
+  try {
+    const log = store.encrypted, accept = () => null;
+    let parent = "new";
+    const rows = Array.from({ length: 129 }, (_, i) => {
+      const bytes = packet(i), id = digest(bytes);
+      expect(log.stage("u", library, id, bytes, accept)).toEqual({ id });
+      const row = [library, draft, parent, id, ""];
+      parent = id;
+      return row;
+    });
+    const mixed = rows.slice(0, 13);
+    mixed[12] = [library, main, ...mixed[12]!.slice(2)];
+    expect(log.commit("u", mixed, accept)).toMatchObject({ status: 400 });
+    const refuse = () => new Response(null, { status: 507 });
+    expect(() => log.commit("u", rows, refuse)).toThrow();
+    expect(log.sequence("u", library)).toBe(0);
+    const ids = rows.map(row => row[3]);
+    expect(log.commit("u", rows, accept)).toEqual(ids);
+    expect(log.commit("u", rows, refuse)).toEqual(ids);
+    expect(log.sequence("u", library)).toBe(rows.length);
+  } finally {
+    store.close();
+  }
+});
+
 test("a key change includes dormant branches and switches every notebook together", () => {
   const store = new CloudStore();
   const db = store["db"];

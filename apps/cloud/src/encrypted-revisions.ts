@@ -588,7 +588,6 @@ export class EncryptedRevisions {
     const registration = device && directory && Array.isArray(last) &&
       typeof last[0] === "string" && typeof last[2] === "string" &&
       last[0] === last[1] && directory === last[0] + "/" + last[2];
-    if (!rotate && !registration && input.length > 128) return invalid();
     const records: Stored[] = [];
     const frontiers = new Map<string, string[]>();
     let staged = 0;
@@ -599,7 +598,7 @@ export class EncryptedRevisions {
           !/^[a-f0-9]{32}$/.test(library) || !/^[a-f0-9]{32}$/.test(branch) ||
           parent !== "new" && !/^[a-f0-9]{64}$/.test(parent) || !/^[a-f0-9]{64}$/.test(id)) return invalid();
       if (!rotate && packet === "") {
-        if (!registration && ++staged > 12) return invalid();
+        staged++;
         records.push({ library, branch, parent, id, bytes: new Uint8Array() });
         continue;
       }
@@ -613,6 +612,11 @@ export class EncryptedRevisions {
       }
       records.push({ library, branch, parent, id, bytes });
     }
+    // A single native save can span many photos. Keep the ordinary batch
+    // limits for independent edits, but never split a single writer chain.
+    if (!rotate && !registration && (records.length > 128 || staged > 12) &&
+        records.some((row, i) => i > 0 && (row.library !== records[i - 1]!.library ||
+          row.branch !== records[i - 1]!.branch || row.parent !== records[i - 1]!.id))) return invalid();
     this.publish(user, records, admit, device, directory, rotate ? frontiers : undefined, access);
     return records.map(row => row.id);
   }
