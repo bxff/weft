@@ -118,7 +118,7 @@ impl Journal {
         let last = previous.as_deref().unwrap_or(&live);
         let settled =
             h.is_confirmed(&primary) && !h.needs_merge(&primary).map_err(io::Error::other)?;
-        if !h.is_confirmed(&live) || !h.is_confirmed(last) {
+        if !h.is_confirmed(&live) {
             // Publication may be offline. Release the stock generation
             // only for the exact inputs already in the durable journal.
             for key in keys {
@@ -181,7 +181,8 @@ impl Journal {
                 && current == published
                 && crate::catalogue::check_catalogue(&current, &bytes)
                     .is_some_and(|c| c.added.is_empty() && c.retired.is_empty());
-            if !reorder && !self.independent_file(&live, key, &bytes)? {
+            let first_ink = h.sparse(&live, key) && crate::ink::framed(&bytes);
+            if !reorder && !first_ink && !self.independent_file(&live, key, &bytes)? {
                 return Err(stale());
             }
             saved &= self.verify_entry(last, key, &bytes)?;
@@ -213,27 +214,37 @@ impl Journal {
                     }
                 }
             }
-            if missing.is_empty() || missing.values().any(Option::is_none) {
-                verify()?;
+            if !missing.is_empty() {
+                if missing.values().any(Option::is_none) {
+                    verify()?;
+                } else {
+                    let images = missing.into_iter().map(|(key, version)| {
+                        let bytes = read(&key)?;
+                        if hash(Some(&bytes)) != version {
+                            return Err(stale());
+                        }
+                        Ok((key, bytes))
+                    });
+                    self.capture(&writer, images, verify)?;
+                }
                 return Ok(if saved { Captured } else { Pending });
             }
-            let images = missing.into_iter().map(|(key, version)| {
-                let bytes = read(&key)?;
-                if hash(Some(&bytes)) != version {
-                    return Err(stale());
-                }
-                Ok((key, bytes))
-            });
-            self.capture(&writer, images, verify)?;
-            return Ok(if saved { Captured } else { Pending });
         }
         if saved {
             verify()?;
-            return Ok(if settled { Merged(live) } else { Captured });
+            return Ok(if !pending && settled && h.is_confirmed(last) {
+                Merged(live)
+            } else {
+                Captured
+            });
         }
-        self.fork_mirror(&writer, Some(&live))?;
-        if let Some(d) = self.delivery(&writer, false)? {
-            self.append(&Vault::id(&d.sealed), &d.sealed)?;
+        // A second observation extends the same local writer. Adoption
+        // would reset its base before the previous edit reached the relay.
+        if !pending {
+            self.fork_mirror(&writer, Some(&live))?;
+            if let Some(d) = self.delivery(&writer, false)? {
+                self.append(&Vault::id(&d.sealed), &d.sealed)?;
+            }
         }
         let inputs = inputs
             .into_iter()

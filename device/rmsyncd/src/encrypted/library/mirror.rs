@@ -332,13 +332,15 @@ impl Notebook {
         let writer = copy.writer.ok_or_else(invalid)?;
         let pending = || io::Error::new(io::ErrorKind::WouldBlock, "Waiting for stock pages");
         let ready = tokio::task::block_in_place(|| {
-            if !files.keys().all(|k| self.stamps.contains_key(k)) {
+            let mut log = self.journal.lock().unwrap();
+            let live = log.history().head(&self.library).ok_or_else(invalid)?;
+            if files.keys().any(|k| {
+                !self.stamps.contains_key(k) && log.history().blank_annotation(&live, k).is_none()
+            }) {
                 return Err(invalid());
             }
-            let mut log = self.journal.lock().unwrap();
             let start = log.ids().len();
             if files.contains_key("metadata") {
-                let live = log.history().head(&self.library).ok_or_else(invalid)?;
                 let meta =
                     serde_json::from_slice(&log.read(&live, "metadata")?.ok_or_else(invalid)?)?;
                 let parent =
@@ -1044,18 +1046,24 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             fs::read(root.join(format!("{doc}.metadata")))?,
             metadata.as_bytes()
         );
-        let remote = metadata.replace("12", "13");
         let path = root.join(format!("{doc}.metadata.remote"));
-        fs::write(&path, &remote)?;
-        assert!(!pass().await?);
-        assert!(!pass().await?);
-        let log = log.lock().unwrap();
-        let tip = log
-            .history()
-            .head(&relay::Relay::sibling_writer(&writer))
-            .unwrap();
-        assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
-        assert_eq!(fs::read(&path)?, remote.as_bytes());
+        // A PDF's first annotation can arrive before any local .rm exists.
+        let page = "10000000-1111-2222-3333-444444444444";
+        let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
+        fs::write(folder.join(format!("{page}.rm.remote")), ink)?;
+        for time in ["13", "14", "14"] {
+            let remote = metadata.replace("12", time);
+            fs::write(&path, &remote)?;
+            assert!(!pass().await?);
+            let log = log.lock().unwrap();
+            let tip = log
+                .history()
+                .head(&relay::Relay::sibling_writer(&writer))
+                .unwrap();
+            assert!(log.matches_entry(&tip, &format!("{page}/ink"), ink));
+            assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
+            assert_eq!(fs::read(&path)?, remote.as_bytes());
+        }
     }
     Ok(())
 }
