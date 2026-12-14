@@ -713,6 +713,13 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
     const { image, panel } = useTemplates(notebook.templates, canvasPage)
     const underlay = useMemo(() => canvasPage && { geo: canvasPage, visiblePdf: notebook.paper?.data, template: image },
         [canvasPage, notebook, image])
+    const textNotice = hiddenText && (
+        <div role="status" className="wf-panel">
+            <div className="wf-panel-body" style={panelProse}>
+                This page has too many text edits to display Device text. The text stays in the .rm file.
+            </div>
+        </div>
+    )
     const dock = (
         <div className="wf-dock" role="document" inert={pageBlocked}>
         {conflictDraft && (
@@ -743,11 +750,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
                 </div>
             </div>
         )}
-        {hiddenText && <div role="status" className="wf-panel">
-            <div className="wf-panel-body" style={panelProse}>
-                This page has too many text edits to display Device text. You can still edit the ink. The text stays in the .rm file.
-            </div>
-        </div>}
+        {textNotice}
         <LayersPanel controller={controller} />
         {panel}
         </div>
@@ -785,6 +788,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
                     {/* SDK layout slots unmount in focus mode. Notebook actions
                         and save status stay accessible through our header. */}
                     {!preview && !pageBlocked && <><WeftMainMenu />{dock}</>}
+                    {preview && textNotice && <div className="wf-dock">{textNotice}</div>}
                 </Tldraw>
             </CanvasPageContext.Provider>
             </InkControllerContext.Provider>

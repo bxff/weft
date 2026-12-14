@@ -67,7 +67,18 @@ impl Directory {
     pub(super) fn report_status(&self, entries: &[Entry], publishing: bool) {
         let progress = self.offline.0.lock().unwrap();
         if !progress.scanned || progress.stock_pending {
-            return self.status.checking();
+            // An oversized stock file can prevent a complete inventory.
+            // Report the cause without claiming a total for the library.
+            let blocked = progress
+                .skipped
+                .iter()
+                .any(|s| s.values().any(|&large| large));
+            self.status.latest.send_replace(blocked.then_some(Counts {
+                scanned: 0,
+                pending: 0,
+                oversized: true,
+            }));
+            return;
         }
         // Count the union. A missing source may appear in both locations
         // and may already have a writer waiting for a first upload.

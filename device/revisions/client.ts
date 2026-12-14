@@ -507,10 +507,11 @@ export class Library {
                 if (data.length !== 9 || data[0]! > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
                 const scanned = view.getUint32(1), pending = view.getUint32(5)
-                if (pending > scanned || data[0] === 2 && !pending) continue
+                if (pending > scanned || data[0] === 2 && scanned > 0 && !pending) continue
                 const phase = ageMs > 150_000 ? 'disconnected' : !data[0] ? 'checking'
                     : data[0] === 2 ? 'oversized' : pending ? 'syncing' : scanned ? 'synced' : 'empty'
-                result.push({ device, ageMs, phase, ...(data[0] && { scanned, confirmed: scanned - pending, pending }) })
+                const counted = data[0] === 1 || scanned > 0 && data[0] === 2
+                result.push({ device, ageMs, phase, ...(counted && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result
         } finally { vault.free() }
@@ -2995,8 +2996,11 @@ export class Notebook {
         let authorUuid = this.editorAuthor
         let live = this.head(this.library)!, retry: string | undefined
         if (!preview && !this.head(this.editorId)) this.displayed = revision
+        // History opens on the current page. Apply the same layout budget
+        // there without offering to restore a page we cannot fully preview.
+        const current = preview === undefined || this.index.same_page(live, revision, page)
         return {
-            revision, ...await this.page(revision, page, preview === undefined), get authorUuid() { return authorUuid },
+            revision, ...await this.page(revision, page, current), get authorUuid() { return authorUuid },
             commit: async (parent, ops, photo) => {
                 if (preview !== undefined) throw Error('Read-only page')
                 return this.edit(async () => {

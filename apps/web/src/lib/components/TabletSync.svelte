@@ -49,7 +49,8 @@
                     <Tablet size={16} /> {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
                     Keep your tablet awake and on Wi-Fi.
                 {:else if phase === 'oversized'}
-                    <Tablet size={16} /> {name} · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.
+                    <Tablet size={16} /> {name} ·
+                    {#if scanned}{confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.{/if}
                     A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
                     <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
                 {:else if phase === 'synced'}
