@@ -13,6 +13,7 @@
     import { DropdownMenu } from 'bits-ui'
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import NotebookHeader from './NotebookHeader.svelte'
+    import TabletSync from './TabletSync.svelte'
     import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
@@ -1379,6 +1380,11 @@
         {:else}
             {#if status}<p class="mb-3 text-gray-7" role="status">{message}</p>{/if}
             {#if library}
+                {#if !folder && connected && !access.localOnly}
+                    {#key library}
+                        <TabletSync {library} {access} empty={!visible.length && !imports.length} />
+                    {/key}
+                {/if}
                 {#if imports[0]}
                     <div class="mb-3 flex flex-wrap items-center gap-3">
                         <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
@@ -1407,9 +1413,8 @@
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}
-                {:else}
-                    <p class="text-gray-7">{folder === 'trash' ? 'Trash is empty.' : folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
-                        : 'Create a notebook or add your tablet in Settings.'}</p>
+                {:else if folder || access.localOnly || !connected}
+                    <p class="text-gray-7">{folder === 'trash' ? 'Trash is empty.' : folder ? 'This folder is empty.' : 'No notes were saved in this browser.'}</p>
                 {/if}
             {:else}
                 <div class="flex flex-wrap gap-4">

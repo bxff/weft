@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore};
 pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 
@@ -16,6 +16,7 @@ pub(super) struct Signal {
     pub directory: Mutex<String>,
     pub received: Notify,
     ready: AtomicBool,
+    confirmed: AtomicUsize,
     paused: AtomicBool,
     hidden: AtomicBool,
     pub(super) recording: AtomicBool,
@@ -32,6 +33,7 @@ impl Signal {
             directory: Mutex::default(),
             received: Notify::new(),
             ready: AtomicBool::new(false),
+            confirmed: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
             recording: AtomicBool::new(false),
@@ -67,6 +69,28 @@ impl Signal {
 
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+
+    // Record the exact append-only journal boundary that cleared the
+    // normal exchange checks. Any later capture invalidates this count.
+    fn pending(&self, relay: &Relay, log: &Journal, held: &[String]) -> bool {
+        let pending = relay.pending(log, held);
+        let confirmed = if !pending && held.is_empty() && relay.ready(log) {
+            log.ids().len()
+        } else {
+            0
+        };
+        self.confirmed.store(confirmed, Ordering::Release);
+        pending
+    }
+
+    pub fn caught_up(&self, log: &Journal) -> bool {
+        let end = self.confirmed.load(Ordering::Acquire);
+        end != 0
+            && end == log.ids().len()
+            && !self.paused()
+            && self.recording.load(Ordering::Acquire)
+            && !self.held.load(Ordering::Acquire)
     }
 
     pub fn report(&self, log: &Journal) -> bool {
@@ -129,7 +153,7 @@ pub(super) async fn run(
         let log = journal.lock().unwrap();
         let ready = relay.ready(&log);
         signal.ready.store(ready, Ordering::Release);
-        relay.pending(&log, &[]) || (!ready && relay.from.is_some())
+        signal.pending(&relay, &log, &[]) || (!ready && relay.from.is_some())
     };
     loop {
         if !active || signal.paused() {
@@ -161,6 +185,8 @@ pub(super) async fn run(
         *signal.refused.lock().unwrap() = result.as_ref().err().and_then(StorageLimit::from_error);
         if result.is_ok() {
             signal.ready.store(true, Ordering::Release);
+        } else {
+            signal.confirmed.store(0, Ordering::Release);
         }
         if signal.report(&journal.lock().unwrap()) {
             // Publish a new title or hand a revision to the stock worker.
@@ -176,7 +202,7 @@ pub(super) async fn run(
                 if !held.is_empty() {
                     eprintln!("Encrypted merge waiting for another edit");
                 }
-                relay.pending(&journal.lock().unwrap(), &held)
+                signal.pending(&relay, &journal.lock().unwrap(), &held)
             }
             Err(_) if signal.hidden() => false,
             Err(e) => {

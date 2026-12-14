@@ -6,6 +6,7 @@ mod folders;
 #[cfg(any(test, target_os = "linux"))]
 mod mirror;
 mod rotation;
+mod status;
 mod templates;
 mod window;
 use super::*;
@@ -123,6 +124,7 @@ impl OpenBook {
 
 pub(super) struct Directory {
     pub(super) offline: OfflineHistory,
+    status: status::Reports,
     path: PathBuf,
     home: File,
     library: String,
@@ -190,6 +192,7 @@ impl Key {
         let home = Home::Standalone(live).prepare(&path)?;
         let dir = path.join("directory");
         Home::Library(&home).prepare(&dir)?;
+        let status = status::Reports::new(vault.clone());
         let journal = Journal::open(&dir, vault)?;
         let local = match journal.enrollment(&relay.writer)? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
@@ -197,6 +200,7 @@ impl Key {
         };
         Ok(Directory {
             offline: OfflineHistory::default(),
+            status,
             path,
             home,
             library: self.library,
@@ -260,6 +264,12 @@ impl Directory {
         state: AppState,
         registry: Registry,
     ) {
+        #[cfg(target_os = "linux")]
+        if self.paired.is_some() {
+            // Wait for the first successful stopped-stock inventory too.
+            self.offline.0.lock().unwrap().stock_pending = true;
+        }
+        self.status.start(&self.library, sync.clone());
         let signal = relay::Signal::new(&self.journal.lock().unwrap());
         registry
             .lock()
@@ -295,6 +305,9 @@ impl Directory {
                         .as_ref()
                         .err()
                         .and_then(relay::StorageLimit::from_error);
+                }
+                if pull || result.is_err() {
+                    self.status.checking();
                 }
                 match result {
                     Ok(true) => {
@@ -441,6 +454,7 @@ impl Directory {
         if offline {
             return Ok(false);
         }
+        self.report_status(&entries, changed || !additions.is_empty());
         if !changed && additions.is_empty() {
             self.scan_covers(visible, sync, &state.store, registry);
             return if batch || !self.renewing.is_empty() {

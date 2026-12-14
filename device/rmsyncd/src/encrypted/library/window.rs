@@ -28,6 +28,10 @@ impl Window {
         }
     }
 
+    pub fn tablet_only(&self, scope: &str) -> bool {
+        self.may_defer() && matches!(self.status.get(scope), Some(Some(State::Tablet)))
+    }
+
     pub fn available(&self, scope: &str) -> bool {
         !self.may_defer() || matches!(self.status.get(scope), Some(None))
     }

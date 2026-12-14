@@ -129,6 +129,8 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 expect(profile.sync.relay).toBe(hosted)
                 await expect(page.locator('body')).not.toContainText(profile.sync.token)
                 expect(calls).toBe(1)
+                await page.goto('/library')
+                await expect(page.getByText(/Waiting for your tablet/)).toBeVisible()
                 return profile
             } finally {
                 await context.close()

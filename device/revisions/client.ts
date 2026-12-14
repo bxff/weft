@@ -305,6 +305,14 @@ function directory(entries: Entry[], library: string) {
 }
 
 export type TabletStatus = 'tablet' | 'requested' | 'returning'
+export type TabletSyncStatus = {
+    device: string
+    ageMs?: number
+    phase: 'waiting' | 'checking' | 'syncing' | 'synced' | 'empty' | 'disconnected'
+    scanned?: number
+    confirmed?: number
+    pending?: number
+}
 export type SyncWindow = { free: boolean; limit: number; paused: boolean; capacity: boolean }
 type Availability = SyncWindow & { status: [string, TabletStatus][] }
 // A notebook can belong to two libraries, or be opened with its own key.
@@ -462,6 +470,51 @@ export class Library {
     get pausedEdits() { return this.heldEdits.paused }
 
     get syncWindow() { return this.#availability && { ...this.#availability } }
+
+    // Independent of refresh. An old or offline relay must never block a
+    // directory update, and a report is not a backup or a save receipt.
+    async tabletStatus(signal?: AbortSignal): Promise<TabletSyncStatus[]> {
+        const session = this.#current
+        const { key, token } = session
+        const lifetime = AbortSignal.any([this.#children.signal, ...[session.signal, signal].filter(s => !!s)])
+        const authorization = 'Bearer ' + await credential(token, lifetime)
+        const response = await fetch(key.relay + '/api/encrypted/' + key.library + '/status', {
+            headers: { authorization }, signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
+        })
+        if (!response.ok) throw Error('Tablet status unavailable')
+        const reports = await response.json()
+        lifetime.throwIfAborted()
+        if (this.#session !== session || !Array.isArray(reports)) return []
+        const vault = Vault.from_hex(key.library, key.key)
+        const result: TabletSyncStatus[] = []
+        try {
+            for (const report of reports) {
+                const { device, ageMs, sealed } = report ?? {}
+                if (typeof device !== 'string' || !uuid.test(device)) continue
+                if (sealed == null && ageMs == null) {
+                    result.push({ device, phase: 'waiting' })
+                    continue
+                }
+                if (!Number.isSafeInteger(ageMs) || ageMs < 0 ||
+                    typeof sealed !== 'string' || !/^(?:01[0-9a-f]{98}|02[0-9a-f]{130})$/.test(sealed)) continue
+                const packet = bytes(sealed)
+                let data
+                try { data = vault.open(Kind.TabletStatus, Vault.id(packet), packet) } catch {
+                    // A previous key generation is no longer a current report.
+                    result.push({ device, phase: 'waiting' })
+                    continue
+                }
+                if (data.length !== 9 || data[0]! > 1) continue
+                const view = new DataView(data.buffer, data.byteOffset, data.length)
+                const scanned = view.getUint32(1), pending = view.getUint32(5)
+                if (pending > scanned) continue
+                const phase = ageMs > 150_000 ? 'disconnected' : !data[0] ? 'checking'
+                    : pending ? 'syncing' : scanned ? 'synced' : 'empty'
+                result.push({ device, ageMs, phase, ...(data[0] && { scanned, confirmed: scanned - pending, pending }) })
+            }
+            return result
+        } finally { vault.free() }
+    }
 
     #apply(value: Holds) {
         const plan = value.plans[this.#current.key.library]

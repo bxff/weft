@@ -19,6 +19,7 @@ pub enum Kind {
     Revision = 1,
     Data = 2,
     Cover = 3,
+    TabletStatus = 4,
 }
 
 // A recovery key is the original 32-byte key followed by one
@@ -123,9 +124,10 @@ impl Vault {
     }
 
     pub fn open(&self, kind: Kind, id: &str, object: &[u8]) -> Result<Vec<u8>, &'static str> {
-        // A disposable preview, unlike history, expires on key rotation.
+        // Disposable reports and previews expire on key rotation.
         if Self::id(object) != id
-            || matches!(kind, Kind::Cover) && self.generation(object)? + 1 != self.keys.len()
+            || matches!(kind, Kind::Cover | Kind::TabletStatus)
+                && self.generation(object)? + 1 != self.keys.len()
         {
             return Err(INVALID);
         }

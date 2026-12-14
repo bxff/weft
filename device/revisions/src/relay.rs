@@ -70,6 +70,17 @@ pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 }
 
 impl Connection {
+    /// Advisory only. No revision or receipt changes when a report is lost.
+    pub async fn put_status(&self, scope: &str, sealed: Vec<u8>) -> io::Result<()> {
+        let feed = self.connect(scope, None)?.feed;
+        let request = feed
+            .client
+            .put(format!("{}/status", feed.url))
+            .timeout(Duration::from_secs(5))
+            .body(sealed);
+        feed.request(request, 0).await.map(drop)
+    }
+
     /// A restored relay can lack optional covers despite a local receipt.
     pub async fn missing_covers(&self, scopes: &[String]) -> io::Result<Vec<String>> {
         let Some(first) = scopes.first() else {

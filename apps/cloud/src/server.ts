@@ -151,6 +151,9 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   const accountExport = process.env.WEFT_ACCOUNT_EXPORT === "1" &&
     !!secretKey && !!providerIssuer && !!accountOrigin && !!opts.db && opts.db !== ":memory:";
   const billingHeaders = { "cache-control": "private, no-store", "referrer-policy": "no-referrer" };
+  // Keep only the latest opaque heartbeat per device. It is never part
+  // of a backup, a sync receipt, or the account's storage allowance.
+  const tabletReports = new Map<string, { user: string; library: string; at: number; sealed: string }>();
   const activeExports = new Set<string>();
   // One outstanding ticket per account, consumed before its browser download.
   // Standard browser downloads cannot attach an Authorization header.
@@ -199,6 +202,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
   }
 
   const closeAccountAccess = (user: string) => {
+    for (const [id, report] of tabletReports) if (report.user === user) tabletReports.delete(id);
     for (const [ticket, grant] of accountExports) if (grant.userId === user) accountExports.delete(ticket);
   };
 
@@ -603,7 +607,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     if (path.startsWith("/api/encrypted/")) {
       const revisions = store.encrypted;
       const device = auth.via === "device" ? store.deviceId(req.headers.get("x-device-token")!) : undefined;
-      const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}|cover))?$/.exec(path);
+      const match = /^\/api\/encrypted\/([a-f0-9]{32})(?:\/([a-f0-9]{64}|cover|status))?$/.exec(path);
       const probe = path === "/api/encrypted/changes" && req.method === "POST";
       const commit = path === "/api/encrypted/commit" && req.method === "POST";
       const rotate = path === "/api/encrypted/rotate" && req.method === "POST";
@@ -622,6 +626,33 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       };
       const expired = () => (auth.via === "apikey" && store.userForApiKey(apiKeyOf(req)!) !== user) ||
         (auth.via === "device" && store.userForDeviceToken(req.headers.get("x-device-token")!) !== user);
+      if (id === "status") {
+        if (req.method === "GET") {
+          if (auth.via !== "selfhost" && !(auth.via === "clerk" && auth.clerkOwner))
+            return json({ error: "Sign in to see tablets" }, 403, headers);
+          const now = performance.now();
+          return json(store.listDeviceTokens(user).flatMap<{ device: string; ageMs?: number; sealed?: string }>(({ id }) => {
+            const report = tabletReports.get(id);
+            if (!report) return [{ device: id }];
+            return report.user === user && report.library === library
+              ? [{ device: id, ageMs: Math.floor(now - report.at), sealed: report.sealed }] : [];
+          }), 200, headers);
+        }
+        if (req.method !== "PUT") return json({ error: "method not allowed" }, 405, headers);
+        if (!device) return json({ error: "Tablet required" }, 403, headers);
+        const body = await readBytes(req, 66);
+        if ("error" in body) return body.error;
+        if (store.isAccountFenced(user)) return accountClosed();
+        if (expired()) return json({ error: "unauthorized" }, 401, headers);
+        const { bytes } = body;
+        if (!validEnvelope(bytes) || bytes.length !== (bytes[0] === 1 ? 50 : 66))
+          return json({ error: "Invalid tablet report" }, 400, headers);
+        if (!revisions.head(user, library)) return json({ error: "Unknown library" }, 404, headers);
+        tabletReports.delete(device);
+        if (tabletReports.size >= 16384) tabletReports.delete(tabletReports.keys().next().value!);
+        tabletReports.set(device, { user, library, at: performance.now(), sealed: Buffer.from(bytes).toString("hex") });
+        return new Response(null, { status: 204, headers });
+      }
       if (id === "cover") {
         if (req.method === "GET") {
           const cover = revisions.cover(user, library, req.headers.get("if-none-match"));
@@ -916,6 +947,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     }
     if (revoke) {
       const ok = revoke[1] === "keys" ? store.revokeApiKey(user, revoke[2]!) : store.revokeDeviceToken(user, revoke[2]!);
+      if (ok && revoke[1] === "devices") tabletReports.delete(revoke[2]!);
       return json({ ok }, ok ? 200 : 404, privateHeaders);
     }
     return json({ error: "not found" }, 404);
