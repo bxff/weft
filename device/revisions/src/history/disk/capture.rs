@@ -94,12 +94,14 @@ impl Journal {
     }
 
     /// First enrollment can extend a verified snapshot, never remove files.
-    /// Accept only added pages, first annotations and their bound images.
+    /// Accept added pages, first annotations and their bound images.
+    /// A stopped stock inventory can also prove an independent page order.
     /// A missing page (NotFound) or photo on a listed sheet can be in
     /// transit. WouldBlock still requires verification of every present file.
     pub fn enrollment_additions(
         &self,
         pin: &str,
+        stock_base: Option<&str>,
         added: &BTreeSet<&str>,
         read: impl Fn(&str) -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
@@ -112,12 +114,13 @@ impl Journal {
         if added.iter().any(|key| self.history.ever_saved(tip, key)) {
             return Ok(false);
         }
-        self.check_additions(pin, added, read)
+        self.check_additions(pin, stock_base, added, read)
     }
 
     fn check_additions(
         &self,
         pin: &str,
+        stock_base: Option<&str>,
         added: &BTreeSet<&str>,
         read: impl Fn(&str) -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
@@ -126,19 +129,31 @@ impl Journal {
             .ok_or_else(|| io::Error::other(INVALID))?;
         let content = read("content")?;
         let pages = crate::catalogue::document_pages(&content).map_err(io::Error::other)?;
+        let mut pending = false;
         let inserted = if old == content || crate::catalogue::same_catalogue(&old, &content) {
             std::collections::HashSet::new()
         } else {
             let Some(changes) = crate::catalogue::check_catalogue(&old, &content) else {
                 return Ok(false);
             };
-            if !changes.retired.is_empty()
-                || changes.added.is_empty()
-                || changes
-                    .added
-                    .iter()
-                    .any(|p| !added.contains(format!("{p}/ink").as_str()))
+            if changes
+                .added
+                .iter()
+                .any(|p| !added.contains(format!("{p}/ink").as_str()))
             {
+                return Ok(false);
+            }
+            // An independent order or cover needs the registered catalogue.
+            // A later pin can still anchor extra sheets in their existing order.
+            if let Some(base) = stock_base {
+                pending = !changes.retired.is_empty();
+                if !self.matches_entry(base, "content", &old) {
+                    let before =
+                        crate::catalogue::document_pages(&old).map_err(io::Error::other)?;
+                    let retained = pages.iter().filter(|id| !changes.added.contains(*id));
+                    pending |= changes.added.is_empty() || retained.ne(before.iter());
+                }
+            } else if !changes.retired.is_empty() || changes.added.is_empty() {
                 return Ok(false);
             }
             changes.added
@@ -185,7 +200,7 @@ impl Journal {
         {
             return Ok(false);
         }
-        if missing_image || !missing_ink.is_empty() {
+        if pending || missing_image || !missing_ink.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         Ok(true)
@@ -492,9 +507,9 @@ impl Journal {
             let original = |key: &str| read(first, key);
             let valid = match history.tip(writer) {
                 Some(id) if history.entries[id].header.action == Action::Edit => {
-                    self.check_additions(pin, &added, original)?
+                    self.check_additions(pin, None, &added, original)?
                 }
-                _ => self.enrollment_additions(pin, &added, original)?,
+                _ => self.enrollment_additions(pin, None, &added, original)?,
             };
             if !valid {
                 return Err(stale());
@@ -536,7 +551,7 @@ impl Journal {
             if independent.keys().any(|key| filling.contains(page(key)))
                 // This is a replay from the first capture. A later local
                 // merge can already include the exact files checked below.
-                || !prior.check_additions(first, &missing, |key| {
+                || !prior.check_additions(first, None, &missing, |key| {
                     self.read_entry(pin, key)?.ok_or_else(stale)
                 })?
             {
@@ -827,7 +842,7 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         crate::catalogue::revise_pages(&old, vec![a.into(), b.into()], a, Some(b.into()), None)
             .unwrap();
     let check = |log: &Journal, content: &[u8], added| {
-        log.enrollment_additions(&tip, &added, |key| match key {
+        log.enrollment_additions(&tip, None, &added, |key| match key {
             "content" => Ok(content.to_vec()),
             _ => Ok(crate::ink::empty_page(b).unwrap()),
         })
@@ -881,6 +896,36 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         None,
     )
     .unwrap();
+    let check_order = |base, bytes: &[u8], added| {
+        log.enrollment_additions(&middle, Some(base), &added, |key| match key {
+            "content" => Ok(bytes.to_vec()),
+            _ => Ok(crate::ink::empty_page(c).unwrap()),
+        })
+    };
+    let order =
+        crate::catalogue::revise_pages(&new, vec![b.into(), a.into()], a, None, None).unwrap();
+    assert!(check_order(&middle, &order, BTreeSet::new())?);
+    assert_eq!(
+        check_order(&tip, &order, BTreeSet::new())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let extra = format!("{c}/ink");
+    let added = BTreeSet::from([extra.as_str()]);
+    assert!(check_order(&tip, &third, added.clone())?);
+    let moved = crate::catalogue::revise_pages(
+        &new,
+        vec![b.into(), a.into(), c.into()],
+        a,
+        Some(c.into()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        check_order(&tip, &moved, added).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     log.capture(
         &branch,
         [
@@ -900,6 +945,35 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         log.enrollment_point(&tip, &end, files.into_iter())?,
         Some(last.as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn a_stock_cover_change_can_include_first_ink() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let branch = "01".repeat(16);
+    let [a, b] = [1, 2].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let mut content = serde_json::json!({"fileType":"pdf","pages":[a,b],"coverPageNumber":0});
+    log.capture(
+        &branch,
+        [
+            Ok(("content".into(), serde_json::to_vec(&content)?)),
+            Ok(("pdf".into(), b"%PDF".to_vec())),
+        ],
+        || Ok(()),
+    )?;
+    let tip = log.history.head(&branch).unwrap();
+    let key = format!("{a}/ink");
+    content["coverPageNumber"] = 1.into();
+    for added in [BTreeSet::new(), BTreeSet::from([key.as_str()])] {
+        assert!(
+            log.enrollment_additions(&tip, Some(&tip), &added, |k| match k {
+                "content" => Ok(serde_json::to_vec(&content)?),
+                _ => Ok(crate::ink::empty_page(&a).unwrap()),
+            })?
+        );
+    }
     Ok(())
 }
 

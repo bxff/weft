@@ -961,11 +961,13 @@ impl Notebook {
                 // Stock may already have annotated a different sheet. Check
                 // additions even while the missing files prevent enrollment.
                 let mut added: BTreeSet<_> = keys.difference(&expected).copied().collect();
-                if !added.is_empty() {
+                let stock_base = (local.stock.is_some() && self.kind.is_some())
+                    .then(|| candidates.first.as_deref().unwrap_or(&candidates.selected));
+                if !added.is_empty() || stock_base.is_some() {
                     if self.kind.is_none() {
                         continue;
                     }
-                    match journal.enrollment_additions(pin, &added, |key| {
+                    match journal.enrollment_additions(pin, stock_base, &added, |key| {
                         let (path, stamp) = files.get(key).ok_or(io::ErrorKind::NotFound)?;
                         read_stamped(path, stamp)
                     }) {
