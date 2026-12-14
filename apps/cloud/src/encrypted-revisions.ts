@@ -449,10 +449,17 @@ export class EncryptedRevisions {
   cover(user: string, library: string, etag: string | null) {
     return this.db.transaction(() => {
       if (this.blocked(user, library)) return this.unavailable();
-      return this.db.query<{ id: string; tip: string; bytes: Uint8Array | null }, (Identifier | null)[]>(`
+      const cover = this.db.query<{ id: string; tip: string; bytes: Uint8Array | null }, (Identifier | null)[]>(`
         SELECT tip,id,CASE WHEN '"'||id||'"'=? THEN NULL ELSE bytes END bytes
         FROM encrypted_covers WHERE user_id=? AND library=?
       `).get(etag, user, this.key(library));
+      // Evict damaged previews when read so the next tablet probe sees a
+      // missing entry without fetching and hashing every blob in a batch.
+      if (cover?.bytes && !intact({ id: cover.id, bytes: cover.bytes })) {
+        this.db.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", [user, this.key(library)]);
+        return null;
+      }
+      return cover;
     })();
   }
 
@@ -469,8 +476,12 @@ export class EncryptedRevisions {
       if (directory.startsWith(library + "/") || this.guard(user, directory) ||
           this.head(user, library) !== tip || generation(bytes) !== this.generation(user, scope))
         return Response.json({ error: "Notebook changed" }, { status: 409 });
-      if (onlyMissing && this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=?").get(user, scope))
-        return new Response(null, { status: 412 });
+      if (onlyMissing) {
+        const current = this.db.query<Pick<Cover, "id" | "bytes">, Identifier[]>(
+          "SELECT id,bytes FROM encrypted_covers WHERE user_id=? AND library=?"
+        ).get(user, scope);
+        if (current && intact(current)) return new Response(null, { status: 412 });
+      }
       if (this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=? AND id=? AND tip=? AND bytes=?")
         .get(user, scope, id, tip, bytes)) return null;
 

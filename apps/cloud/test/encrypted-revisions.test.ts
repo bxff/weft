@@ -445,6 +445,13 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     const etag = '"' + digest(packet(3)) + '"';
     expect(cover.headers.get("etag")).toBe(etag);
     store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
+    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
+    expect((await put(packet(3), b, directory, repair)).status).toBe(412);
+    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
+    expect((await get()).status).toBe(404);
+    expect(await missing()).toEqual([main]);
+    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
+    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
     expect((await put()).status).toBe(204);
     expect(new Uint8Array(await (await get()).arrayBuffer())).toEqual(packet(3));
     const cached = { ...client, "if-none-match": etag };
@@ -454,7 +461,10 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     store.setUserQuota("u", used);
     expect((await put()).status).toBe(204);
     expect((await put(packet(4))).status).toBe(507);
+    store["db"].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))");
+    expect((await put(packet(3), b, directory, repair)).status).toBe(507);
     store.setUserQuota("u", used + 10000);
+    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
     append(main, 5, b);
     const c = digest(packet(5));
     expect((await put()).status).toBe(409);
@@ -467,6 +477,7 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     expect((await get(tablet)).status).toBe(423);
     expect(log.syncedSizes("u", [main])).toEqual([null]);
     expect((await put(packet(4), c)).status).toBe(423);
+    expect((await put(packet(4), c, directory, repair)).status).toBe(423);
     db.run("UPDATE sync_window SET state='online'");
     const marker = Buffer.alloc(64, 2), next = digest(marker);
     const rotate = () => log.commit("u", [[main, main, c, next, marker.toString("base64"), [c]]], () => null, true);
