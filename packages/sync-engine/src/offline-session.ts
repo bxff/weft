@@ -1,6 +1,6 @@
 import { assertNoOpaqueRootText, RmDocument } from '@weft/rm-format'
 import { applyOps, type ApplyResult, type InkTransform, type NativeReplacement, type LocalOp } from './apply-ops'
-import { checkText } from './page-text'
+import { checkText, requireTextLayout, textFits } from './page-text'
 import { itemRefKey, type ItemRef, type OverlayDocument } from './types'
 
 type PageView = { revision: string; doc: RmDocument; overlay: OverlayDocument }
@@ -34,6 +34,8 @@ export class OfflineSession {
     get pendingCount() { return this.pending.length }
     get viewKey() { return this.generation }
     get document() { return this.current().doc }
+    get canEditText() { return textFits(this.document) }
+    get visibleText() { return this.canEditText ? this.document.rootTextBlock?.text : undefined }
     get currentOverlay() { return this.current().overlay }
 
     nativeTarget(op: NativeReplacement | InkTransform): ItemRef | undefined {
@@ -89,6 +91,7 @@ export class OfflineSession {
     private validate(op: LocalOp) {
         if (op.type === 'insert-image') throw Error('An image requires its file')
         if (op.type === 'edit-root-text') {
+            requireTextLayout(this.base.doc)
             if (op.create && !this.base.doc.rootTextBlock) assertNoOpaqueRootText(this.base.doc)
             for (const run of op.inserts ?? []) if (run.text !== undefined) checkText(run.text)
         }

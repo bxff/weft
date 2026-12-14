@@ -2756,7 +2756,7 @@ export class Notebook {
         return { source }
     }
 
-    private async nativePage(tip: string, page: string) {
+    private async nativePage(tip: string, page: string, allowInkOnly = false) {
         const info = await this.pageInfo(tip, page)
         const key = page + '/ink'
         const before = await this.read(tip, key)
@@ -2764,15 +2764,15 @@ export class Notebook {
         // file in a notebook or a previously saved page is never a blank.
         const ink = before ?? (info.source && this.index.blank_annotation(tip, key))
         if (!ink) throw Error('Missing native page')
-        return { key, before, ...info, doc: parseTextPage(ink) }
+        return { key, before, ...info, doc: parseTextPage(ink, allowInkOnly) }
     }
 
     async text(tip: string, page: string) {
         return pageText((await this.nativePage(tip, page)).doc)
     }
 
-    async page(tip: string, page: string) {
-        const { doc, source, template } = await this.nativePage(tip, page)
+    async page(tip: string, page: string, allowInkOnly = false) {
+        const { doc, source, template } = await this.nativePage(tip, page, allowInkOnly)
         return { doc, source, template, overlay: parseOverlay(await this.read(tip, page + '/overlay')) }
     }
 
@@ -2996,7 +2996,7 @@ export class Notebook {
         let live = this.head(this.library)!, retry: string | undefined
         if (!preview && !this.head(this.editorId)) this.displayed = revision
         return {
-            revision, ...await this.page(revision, page), get authorUuid() { return authorUuid },
+            revision, ...await this.page(revision, page, preview === undefined), get authorUuid() { return authorUuid },
             commit: async (parent, ops, photo) => {
                 if (preview !== undefined) throw Error('Read-only page')
                 return this.edit(async () => {
@@ -3037,7 +3037,7 @@ export class Notebook {
         if (peer) {
             const follows = async (from: string, to: string) => from === to ||
                 this.index.follows_page(from, to, page) && (this.index.same_page(from, to, page) ||
-                    sameEditInputs(await this.page(from, page), await this.page(to, page), ops))
+                    sameEditInputs(await this.page(from, page, true), await this.page(to, page, true), ops))
             if (!switched && this.head(peer.writer) === peer.tip &&
                 await follows(live, this.head(this.library)!) && await follows(parent, peer.tip))
                 return { previous, writer: peer.writer, parent: peer.tip }
@@ -3054,7 +3054,8 @@ export class Notebook {
 
     private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: CanvasSave) {
         const fromCanvas = author !== undefined
-        const { key, before, doc } = await this.nativePage(parent, page)
+        const inkOnly = typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
+        const { key, before, doc } = await this.nativePage(parent, page, inkOnly)
         const shapes = page + '/overlay'
         const prior = await this.read(parent, shapes)
         const live = this.head(this.library)!
@@ -3097,7 +3098,7 @@ export class Notebook {
             overlay = parseOverlay(next ?? prior)
         }
         const after = doc.serialize()
-        const saved = parseTextPage(after)
+        const saved = parseTextPage(after, inkOnly)
         if (typeof edit === 'string' && pageText(saved) !== edit) throw Error('Native text did not round-trip')
         if (!sameBytes(after, saved.serialize())) throw Error('Native page did not round-trip')
         let revision = parent

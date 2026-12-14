@@ -574,6 +574,7 @@ const fonts = new ProjectionFontLoader(editorAssets.fonts)
 export function TldrawApp({ pageId, notebook, onController, menuTarget, suspended }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
     const preview = !!notebook.preview
+    const [hiddenText, setHiddenText] = useState(false)
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
     const [canvasPage, setCanvasPage] = useState<PageGeometry | null>(null)
@@ -583,6 +584,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
         // different tie breakers when both observe the same timestamp.
         notebook, clientId: crypto.randomUUID(),
         fonts,
+        onHiddenText: setHiddenText,
         onDeviceTextConflict: draft => {
             setConflict(draft)
             setDraftCopied(false)
@@ -741,6 +743,11 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
                 </div>
             </div>
         )}
+        {hiddenText && <div role="status" className="wf-panel">
+            <div className="wf-panel-body" style={panelProse}>
+                This page has too many text edits to display Device text. You can still edit the ink. The text stays in the .rm file.
+            </div>
+        </div>}
         <LayersPanel controller={controller} />
         {panel}
         </div>

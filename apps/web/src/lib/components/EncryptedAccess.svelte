@@ -338,7 +338,7 @@
             const order = await book.pages(target)
             const labels = await book.pageNames(target, order)
             const next = order.indexOf(page)
-            const data = next < 0 ? undefined : await book.page(target, page)
+            const data = next < 0 ? undefined : await book.page(target, page, true)
             const idle = editor?.idleNotebook()
             if (!current() || header?.picking() || idle?.localRevision !== parent) return
             const foreground = busy

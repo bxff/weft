@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { serve, serveApiKey, localProof } from './examples/http'
 import { History, Vault, Kind, merge_scene, revise_pages } from '../target/revisions/weft_revisions.js'
-import { crdtId, crdtIdKey, linearizeRootText, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions } from '../../packages/rm-format/src/index'
+import { createRootText, insertText, lww, writeBlocks, crdtId, crdtIdKey, linearizeRootText, ParagraphStyle, Pen, PenColor, RmDocument, rootTextCharPositions } from '../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../packages/rm-ink/src/points'
-import { editPageText, pageText } from '../../packages/sync-engine/src/page-text'
+import { editPageText, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { itemRefKey } from '../../packages/sync-engine/src/types'
 import { OfflineSession } from '../../packages/sync-engine/src/offline-session'
@@ -3391,6 +3391,63 @@ function canvasLabel(shapeId: string, kind: 'text' | 'arrow' = 'text', x = 10) {
             renderRevision: 'I' + x, version: { ts: x / 10, actor: 'a' } },
     }
 }
+
+test('ink survives a merge beyond the native text layout budget without expanding deleted runs', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const credential = newNotebookKey('http://127.0.0.1:' + relay.port)
+    const { key } = relay.store.mintApiKey('user', 'text')
+    const open = () => Notebook.open(credential, async () => key, new MemoryStorage())
+    const a = await open(), b = await open()
+    try {
+        const page = crypto.randomUUID(), live = credential.library
+        const doc = RmDocument.empty(page)
+        createRootText(doc)
+        insertText(doc, null, 'x', { authorUuid: page })
+        const run = doc.rootTextBlock!.textItems[0]!
+        run.value = null
+        run.deletedLength = 131070
+        const seed = new Changes()
+        seed.put('content', undefined, encode(JSON.stringify({ fileType: 'notebook', formatVersion: 2,
+            cPages: { pages: [{ id: page, idx: { value: 'aa' } }] } })))
+        seed.put(page + '/ink', undefined, doc.serialize())
+        const root = await a.stage(live, 'new', seed)
+        await a.publish(root)
+        await b.pull()
+        for (const [book, text] of [[a, 'AA'], [b, 'BB']] as const)
+            await book.saveOps(root, page, [{ type: 'edit-root-text', inserts: [{ afterKey: null, text }] }])
+        await a.syncEditor(live)
+        await b.syncEditor(live)
+        await a.pull()
+        const c = await open()
+        try {
+            await c.pull()
+            const session = new OfflineSession(await c.editorPage(page), () => {})
+            const text = writeBlocks([session.document.rootTextBlock!])
+            expect(session.visibleText).toBeUndefined()
+            expect(() => pageText(session.document)).toThrow('Page exceeds the text editing limit')
+            expect(session.canEditText).toBe(false)
+            await expect(c.saveText(session.localRevision, page, 'replace')).rejects.toMatchObject({ status: 413 })
+            await expect(session.apply([{ type: 'edit-root-text' }])).rejects.toMatchObject({ status: 413 })
+            await session.apply([{ type: 'paste-ink', source: draw(RmDocument.empty(page), 42).line! }])
+            await c.syncEditor(live)
+            const reopened = await open()
+            try {
+                await reopened.pull()
+                const { doc } = await reopened.editorPage(page)
+                expect(writeBlocks([doc.rootTextBlock!])).toEqual(text)
+                const group = doc.blocks.find(b => b.type === 'treeNode')!
+                if (group.type !== 'treeNode') throw Error('Missing group')
+                const stamp = crdtId(1, 200000)
+                group.anchorId = lww(stamp, run.itemId)
+                group.anchorType = lww(stamp, 2)
+                group.anchorThreshold = lww(stamp, 35)
+                group.anchorOriginX = lww(stamp, -464)
+                expect(() => parseTextPage(doc.serialize(), true)).toThrow('Page exceeds the text editing limit')
+                expect(doc.blocks.some(b => b.type === 'sceneLineItem' && b.itemId.part2 > 131070)).toBe(true)
+            } finally { reopened.close() }
+        } finally { c.close() }
+    } finally { a.close(); b.close(); relay.stop(); relay.store.close() }
+})
 
 test('a failed canvas move keeps the selected ink when another tab takes its provisional clocks', async () => {
     const cloud = startCloud({ port: 0, testLocal: true })

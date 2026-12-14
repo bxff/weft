@@ -19,7 +19,15 @@ export function checkText(draft: string) {
         throw new PageTextError(413, 'Paste up to 32,768 characters at a time.')
 }
 
-export function parseTextPage(bytes: Uint8Array) {
+// Compact deletions can exceed the layout budget after two valid edits
+// merge. Ink still needs the original runs to allocate collision-free IDs.
+export function textFits(doc: RmDocument, expandDeleted = true) {
+    const size = doc.rootTextBlock?.textItems.reduce((n, item) =>
+        n + Math.max(expandDeleted ? item.deletedLength : 1, typeof item.value === 'string' ? item.value.length : 1), 0)
+    return (size ?? 0) <= MAX_NATIVE_POSITIONS
+}
+
+export function parseTextPage(bytes: Uint8Array, allowInkOnly = false) {
     let doc
     try {
         doc = RmDocument.parse(bytes)
@@ -29,17 +37,20 @@ export function parseTextPage(bytes: Uint8Array) {
     }
     const roots = doc.blocks.filter(block => block.type === 'rootText')
     if (roots.length > 1) throw new PageTextError(422, 'Page has multiple native text blocks')
-    // A compact tombstone can represent many characters. Bound expansion before
-    // the codec allocates one position per character, including deleted ones.
-    const size = roots[0]?.textItems.reduce((n, item) =>
-        n + Math.max(item.deletedLength, typeof item.value === 'string' ? item.value.length : 1), 0) ?? 0
-    if (size > MAX_NATIVE_POSITIONS) throw new PageTextError(413, 'Page exceeds the text editing limit')
+    // Never draw text-anchored ink without its layout.
+    requireTextLayout(doc, allowInkOnly)
     return doc
 }
 
+export function requireTextLayout(doc: RmDocument, allowInkOnly = false) {
+    if (textFits(doc)) return doc.rootTextBlock?.text
+    if (allowInkOnly && textFits(doc, false) && !doc.anchoredGroups().length) return undefined
+    throw new PageTextError(413, 'Page exceeds the text editing limit')
+}
+
 export function pageText(doc: RmDocument): string {
-    const root = doc.rootTextBlock
-    return root ? linearizeRootText(root.text).map(p => p.spans.map(s => s.text).join('')).join('\n') : ''
+    const text = requireTextLayout(doc)
+    return text ? linearizeRootText(text).map(p => p.spans.map(s => s.text).join('')).join('\n') : ''
 }
 
 function characters(doc: RmDocument, text: string) {

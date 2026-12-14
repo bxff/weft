@@ -67,7 +67,7 @@ import {
     type ShapeTransform,
     type GlyphPart,
 } from '@weft/rm-ink'
-import { TextHistory, pageText, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
+import { TextHistory, pageText, requireTextLayout, PageTextError, RefResolver, type NativeReplacement, type NativePlacement } from '@weft/sync-engine'
 import {
     crdtIdKey,
     type Point,
@@ -207,6 +207,7 @@ export interface ControllerOptions {
     notebook: NotebookPage
     clientId: string
     fonts: ProjectionFontLoader
+    onHiddenText?: (hidden: boolean) => void
     onDeviceTextConflict?: (draft: DeviceTextConflict | null) => void
 }
 
@@ -651,7 +652,7 @@ export class StudioController {
         try {
             const cacheKey = `${this.session.viewKey}|f${this.layoutGen}`
             if (this.textBottomCache?.key !== cacheKey) {
-                const text = this.session.document.tree().rootText
+                const text = this.session.visibleText
                 let bottom = -Infinity
                 if (text) {
                     const paragraphs = linearizeRootText(text)
@@ -723,7 +724,7 @@ export class StudioController {
      *  device text, or there is no FontFaceSet (tests). */
     private readonly settlingDeviceFonts = new Set<string>()
     private async settleDeviceFonts(): Promise<void> {
-        const text = this.session?.document.tree().rootText
+        const text = this.session?.visibleText
         if (!text || typeof document === 'undefined' || !document.fonts) return
         const specs = [...nativeTextFontSpecs(linearizeRootText(text))]
             .filter(spec => !this.settlingDeviceFonts.has(spec) && !document.fonts.check(spec))
@@ -2019,7 +2020,7 @@ export class StudioController {
      *  device-text commit diff aligns against the editor string (one entry
      *  per visible code point). */
     rootTextPositions(): { key: string }[] {
-        const text = this.session.document.tree().rootText
+        const text = this.session.visibleText
         if (!text) return []
         return rootTextCharPositions(text)
             .filter((c) => !c.deleted)
@@ -2039,7 +2040,8 @@ export class StudioController {
         // A rejected draft keeps its rich text and the revision it was typed against.
         if (this.editor.getEditingShapeId() === id || this.textCommands.length || this.deviceTextConflict?.editable) return
         const doc = this.session.document
-        const text = doc.tree().rootText
+        const text = this.session.visibleText
+        this.opts.onHiddenText?.(!this.session.canEditText)
         const block = doc.rootTextBlock
         const existing = this.editor.getShape(id)
         if (!text || !block) {
@@ -2115,7 +2117,7 @@ export class StudioController {
     }
 
     get canEditDeviceText(): boolean {
-        return !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
+        return !!this.session?.canEditText && !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
@@ -2197,6 +2199,7 @@ export class StudioController {
         const result = await this.session.applyStableLocalBatch(stage => {
             if (this.disposed) return false
             const before = this.session.document
+            requireTextLayout(before)
             const current = before.rootTextBlock
             if ('from' in command) {
                 const inverse = this.textHistory.inverse(command.from, richText, before)
@@ -2213,7 +2216,7 @@ export class StudioController {
                     () => this.rootTextPositions().map(p => p.key))
                 if (edit) stage({ type: 'edit-root-text', ...edit })
             }
-            this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
+            this.stageDeviceFormatting(requireTextLayout(this.session.document), lines, stage)
             return false
         }).catch((error: unknown) => {
             // An invalid edit needs a correction. Retrying only helps if
