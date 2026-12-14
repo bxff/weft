@@ -881,7 +881,10 @@ impl Journal {
             let step = |prior: &[u8]| {
                 check_catalogue(prior, &merged).or_else(|| {
                     let base = h.base_at(&header.source, &header.parent).ok()?;
-                    if join_appends(&read(&base)?, &live, &draft)? != merged {
+                    // The merge may also carry the winning reading position.
+                    // Require the exact joined pages, clocks and author slots.
+                    let joined = join_appends(&read(&base)?, &live, &draft)?;
+                    if !same_native_structure(&joined, &merged) {
                         return None;
                     }
                     installed_appends(prior, &merged)
@@ -1878,6 +1881,13 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
     }))?;
     let (live, first, second) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
     let ink = |id: &str| Ok((format!("{id}/ink"), crate::ink::empty_page(id).unwrap()));
+    let meta = |time: &str, slot: usize| {
+        let bytes = serde_json::to_vec(&json!({
+            "type":"DocumentType","visibleName":"A","parent":"",
+            "lastOpened":time,"lastOpenedPage":slot
+        }))?;
+        Ok(("metadata".into(), bytes))
+    };
     let merge = |j: &mut Journal, branch: &str| -> io::Result<()> {
         let (_, bytes) = j.prepare_merge(&j.history.head(branch).unwrap())?.unwrap();
         let id = Vault::id(&bytes);
@@ -1891,7 +1901,7 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
         let mut log = open()?;
         log.capture(
             &live,
-            [Ok(("content".into(), base.clone())), ink(&a)],
+            [Ok(("content".into(), base.clone())), meta("10", 0), ink(&a)],
             || Ok(()),
         )?;
         for (branch, id) in [(&first, &b), (&second, &c)] {
@@ -1904,7 +1914,15 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
                 None,
             )
             .unwrap();
-            log.capture(branch, [Ok(("content".into(), next)), ink(id)], || Ok(()))?;
+            // The browser adds a page. The tablet also opens its new page.
+            if branch == &second {
+                let mut doc: Value = serde_json::from_slice(&next)?;
+                doc["cPages"]["lastOpened"] = json!({"timestamp":"1:8","value":id});
+                let content = Ok(("content".into(), serde_json::to_vec(&doc)?));
+                log.capture(branch, [content, meta("12", 1), ink(id)], || Ok(()))?;
+            } else {
+                log.capture(branch, [Ok(("content".into(), next)), ink(id)], || Ok(()))?;
+            }
         }
         merge(&mut log, &first)?;
         merge(&mut log, &second)?;
@@ -1917,7 +1935,15 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
         let merged = log
             .read(&log.history.head(&live).unwrap(), "content")?
             .unwrap();
+        let joined: Value = serde_json::from_slice(&merged)?;
+        assert_eq!(
+            joined["cPages"]["lastOpened"],
+            json!({"timestamp":"2:8","value":c})
+        );
         let delivery = log.delivery(writer, false)?.unwrap();
+        let listing: Value =
+            serde_json::from_slice(&log.read(&delivery.source, "metadata")?.unwrap())?;
+        assert_eq!(listing["lastOpenedPage"], 2);
         assert!(log.installation_pages(&delivery, &prior, &merged).is_some());
         doc["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
         let structural = serde_json::to_vec(&doc)?;
@@ -1927,7 +1953,11 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
         assert!(log
             .installation_pages(&delivery, &structural, &merged)
             .is_none());
-        save(&mut log, writer, &draft, Action::Edit, ("content", &turned));
+        log.capture(
+            writer,
+            [Ok(("content".into(), turned.clone())), meta("13", 1)],
+            || Ok(()),
+        )?;
         merge(&mut log, writer)?;
         drop(log);
         let mut log = open()?;
