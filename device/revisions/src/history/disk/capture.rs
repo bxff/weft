@@ -634,6 +634,36 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         Some(middle.as_str())
     );
     assert_eq!(point(vec![2])?, Some(last.as_str()));
+    let mut later = serde_json::from_slice::<serde_json::Value>(&new)?;
+    later["sizeInBytes"] = "200".into();
+    let c = "33333333-0000-3333-0000-333333333333";
+    let third = crate::catalogue::revise_pages(
+        &new,
+        vec![a.into(), b.into(), c.into()],
+        a,
+        Some(c.into()),
+        None,
+    )
+    .unwrap();
+    log.capture(
+        &branch,
+        [
+            Ok(("content".into(), third)),
+            Ok((format!("{c}/ink"), crate::ink::empty_page(c).unwrap())),
+        ],
+        || Ok(()),
+    )?;
+    let end = log.history.head(&branch).unwrap();
+    log.history.confirm(&end);
+    let files = [
+        Ok(("content".into(), serde_json::to_vec(&later)?)),
+        Ok((format!("{a}/ink"), vec![3])),
+        Ok((ink, vec![1])),
+    ];
+    assert_eq!(
+        log.enrollment_point(&tip, &end, files.into_iter(), |_| false)?,
+        Some(last.as_str())
+    );
     Ok(())
 }
 

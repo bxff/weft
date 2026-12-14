@@ -392,8 +392,9 @@ impl Journal {
     }
 
     /// Find one published snapshot for the entire tablet copy. Prefer an
-    /// exact match. A matching page list is only a candidate for the same
-    /// per-file checks as the first and latest revisions.
+    /// exact match. The same set of known files is a candidate even if the
+    /// reader updated the page list. The caller verifies each file and any
+    /// additions together before accepting it.
     pub fn enrollment_point(
         &self,
         first: &str,
@@ -413,8 +414,16 @@ impl Journal {
             }
         }
         let mut different: BTreeSet<_> = wanted.keys().map(String::as_str).collect();
+        // Exclude genuinely new files, but require every file that appeared
+        // in the published history, even if it was subsequently removed.
+        let mut unmatched: BTreeSet<_> = h
+            .latest_since(tip, ROOT)
+            .into_keys()
+            .filter(|key| wanted.contains_key(*key))
+            .collect();
         let mut eligible = false;
-        let mut selected = None;
+        let mut exact = None;
+        let mut layout = None;
         let mut catalogue = None;
         for (id, save) in h.path(tip).collect::<Vec<_>>().into_iter().rev() {
             eligible |= id == first;
@@ -425,21 +434,28 @@ impl Journal {
                 let value = file
                     .value
                     .filter(|v| v.len > 0 || source::logical(key) == key);
+                if wanted.contains_key(key) == value.is_some() {
+                    unmatched.remove(key.as_str());
+                } else {
+                    unmatched.insert(key);
+                }
                 if wanted.get(key) == value.as_ref() {
                     different.remove(key.as_str());
                 } else {
                     different.insert(key);
                 }
             }
-            if eligible && h.revision(id).is_some() {
-                if different.is_empty() {
-                    selected = Some(id);
-                } else if wanted.contains_key("content") && !different.contains("content") {
+            if eligible && unmatched.is_empty() && h.revision(id).is_some() {
+                layout = Some(id);
+                if !different.contains("content") {
                     catalogue = Some(id);
+                }
+                if different.is_empty() {
+                    exact = Some(id);
                 }
             }
         }
-        Ok(selected.or(catalogue))
+        Ok(exact.or(catalogue).or(layout))
     }
 
     /// A fresh install has no writer record for a local rename or move.
