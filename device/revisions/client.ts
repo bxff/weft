@@ -2329,6 +2329,19 @@ export class Notebook {
         return [...this.unsent.keys(), ...(await this.store.keys(path)).map(key => key.slice(path.length))]
     }
 
+    /** Drop a superseded stage() proposal after reviewing the new head.
+     * Editor saves and draft chains never live under pending/. */
+    async discardStaged(id: string) {
+        if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid revision')
+        const name = 'pending/' + id
+        const packet = await this.required(name)
+        const [branch, parent] = this.index.routing(id, packet, false)
+        const head = this.head(branch!)
+        if (!head || !this.hasRevision(head) || head === parent || this.index.contains(id))
+            throw Error('No superseded proposal')
+        await this.store.delete(this.prefix + name)
+    }
+
     async publish(id: string, signal?: AbortSignal) {
         const local = this.unsent.has(id)
         if (!local && this.index.contains(id)) {

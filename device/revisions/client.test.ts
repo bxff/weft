@@ -76,6 +76,7 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         await b.pull()
         expect(await b.read(root, 'page/text')).toEqual(encode('private notes'))
         const stale = await b.stage(main, root, edit('private notes', 'other edit'))
+        await expect(b.discardStaged(stale)).rejects.toThrow('No superseded proposal')
         const fork = await b.stage(draft, root, edit('private notes', 'draft'), Action.Fork)
         const current = await reloaded.stage(main, root, edit('private notes', 'current'))
         // A page read pinned before the next commit still sees its original bytes.
@@ -101,11 +102,14 @@ test('two encrypted clients can retry, fork and read history offline', async () 
         await expect(b.publish(fork)).rejects.toMatchObject({ status: 502 })
         await b.pull()
         damaged = fork
+        await expect(b.discardStaged(fork)).rejects.toThrow('No superseded proposal')
         await expect(b.publish(fork)).rejects.toThrow('Missing accepted revision')
         expect(await b.pending()).toContain(fork)
         damaged = ''
         await b.publish(fork)
         expect(await b.pending()).toEqual([stale])
+        await b.discardStaged(stale)
+        expect(await b.pending()).toEqual([])
         expect(await b.sync(main)).toEqual([]) // a private fork stays separate
         expect(b.mergeBase(fork)).toBe(root)
         await expect(b.stageMerge(main, current, fork)).rejects.toBe('Overlapping edits')

@@ -276,6 +276,8 @@ const merge = await book.stageMerge(live, parent, revision)
 if (merge) await book.publish(merge)
 ```
 
+If a publish returns `409`, pull and review the newer version. After saving any work you need, call `await book.discardStaged(id)` to remove the rejected proposal from `book.pending()`. If you lost the reply, retry `publish(id)` with the same ID first.
+
 `book.drafts()` lists names, branch IDs and current revisions. To close a draft, call `await book.retireDraft(branch, revision)` with its last confirmed revision, then `await book.flushDraft(branch)`. Retry the flush after a disconnect. Closing a draft keeps earlier revisions in history. A merge that another device prepared before it saw the closure can still go through if the live notebook hasn’t changed.
 
 ### What sync transfers
