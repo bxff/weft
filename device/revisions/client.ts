@@ -229,7 +229,18 @@ export function createTabletEnrollment(trustedRelay: string, document: string, t
 class NativeConflict extends Error {}
 class EditorConflict extends Error {}
 type EditorTip = { writer: string; tip: string }
-type CanvasSave = { previous: EditorTip; writer: string; parent: string; fork?: true }
+type CanvasSave = { previous: EditorTip[]; writer: string; parent: string; fork?: true }
+
+function encodeTips(tips: EditorTip[]) {
+    return encode(tips.length === 1 ? tips[0]!.tip : tips.map(s => s.tip))
+}
+
+function decodeTips(value: Uint8Array): string[] {
+    const saved = decode(value)
+    const tips = Array.isArray(saved) ? saved : [saved]
+    if (!tips.length || !tips.every(id => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id))) throw Error('Invalid draft tip')
+    return tips
+}
 
 function samePaper(a?: PageSource, b?: PageSource) {
     return a?.docType === b?.docType && a?.fileIndex === b?.fileIndex && a?.pdfId === b?.pdfId
@@ -1280,7 +1291,7 @@ export class Library {
                     throw Object.assign(Error('Publish staged changes first'), { status: 409 })
                 for (const name of [prefix + 'editor', ...await store.keys(prefix + 'draft/')]) {
                     const value = await store.get(name)
-                    if (value && !tips.includes(decode(value))) throw Object.assign(Error('Draft changed'), { status: 409 })
+                    if (value && !decodeTips(value).every(t => tips.includes(t))) throw Object.assign(Error('Draft changed'), { status: 409 })
                 }
             }
             check()
@@ -1386,6 +1397,7 @@ export class Notebook {
     private release?: () => void
     private cursor: Uint8Array | null = null
     private editorId = crypto.randomUUID().replaceAll('-', '')
+    private editors: EditorTip[] = []
     private readonly tips = new Map<string, string>()
     private readonly unsent = new Map<string, string>()
     private count = 0
@@ -1470,7 +1482,7 @@ export class Notebook {
         const book = await Notebook[cached]({ relay: session.key.relay, key, library }, session.token, store, session.signal)
         try {
             if (!active() || !book.cursor || !book.coversProof(session.proof) || !book.covers(revision, entry.indexed ?? revision) ||
-                book.forks().length || book.index.replica_tips().length || editor && !book.hasRevision(decode(editor))) return false
+                book.forks().length || book.index.replica_tips().length || editor && !decodeTips(editor).every(tip => book.hasRevision(tip))) return false
             const all = Array.from(book.trace(), row => row.revision)
             const ids = new Set(all)
             if (!ids.size || ids.size !== book.count) return false
@@ -1793,7 +1805,7 @@ export class Notebook {
 
     // Walk authenticated parents back to the local journal. Two offline
     // tabs can share an unpublished prefix, including new pages and photos.
-    private async resumeDraft({ writer, tip }: EditorTip, replay: DraftReplay | undefined, written: string[]) {
+    private async resumeDraft({ writer, tip }: EditorTip, replay: DraftReplay | undefined, writes: [string, Uint8Array | null][]) {
         if (typeof tip !== 'string') throw Error('Invalid draft tip')
         const chain: [string, string, string][] = []
         for (let id = tip; !this.history.contains(id) && !replay?.replacement(id);) {
@@ -1808,11 +1820,7 @@ export class Notebook {
             const replacement = replay?.reseal(this.index, id, sealed)
             const next = replacement ? Vault.id(replacement) : id
             this.history.ingest(branch, replay?.replacement(parent) ?? parent, next, replacement ?? sealed)
-            if (replacement) {
-                if (!this.store.setStrict) throw Error('Durable saves unavailable')
-                written.push(this.prefix + next)
-                await this.store.setStrict(this.prefix + next, replacement)
-            }
+            if (replacement) writes.push([this.prefix + id, null], [this.prefix + next, replacement])
             this.unsent.set(next, branch)
         }
         const next = replay?.replacement(tip) ?? tip
@@ -1820,80 +1828,66 @@ export class Notebook {
         return next
     }
 
-    // Read the editor first. A handoff changes that pointer and moves the
-    // displaced writer in the same transaction. Re-key the same set together.
+    // All tabs publish one set of tips. The first tip selects the version to
+    // reopen. The rest are independent writers still awaiting a receipt.
     private async resumeWriters(follow = false) {
-        const editor = await this.savedEditor()
-        const parked: EditorTip[] = []
-        const prefix = this.prefix + 'draft/'
-        const replay = follow ? undefined : new DraftReplay()
-        const writes: [string, Uint8Array][] = [], written: string[] = []
-        const prior: [string, Uint8Array][] = []
-        try {
+        const saved = await this.savedEditors()
+        if (!follow) {
+            const prefix = this.prefix + 'draft/'
             for (const name of await this.store.keys(prefix)) {
-                const writer = name.slice(prefix.length)
-                if (writer === editor?.writer) continue
                 const bytes = await this.store.get(name)
                 if (!bytes) continue
-                const tip = decode(bytes)
-                prior.push([name, bytes])
-                const next = await this.resumeDraft({ writer, tip }, replay, written)
-                if (this.index.is_replica(writer)) {
-                    parked.push({ writer, tip: next })
-                    if (next !== tip) writes.push([name, encode(next)])
-                } else if (!follow) {
-                    if (next !== tip) {
-                        // Named SDK drafts each have their own pointer.
-                        await this.persist('draft/' + writer, bytes, encode(next))
-                    }
-                    this.tips.set(writer, next)
-                }
+                const writer = name.slice(prefix.length)
+                const [draft] = await this.resumeGroup('draft/' + writer, [{ writer, tip: decode(bytes) }])
+                this.tips.set(writer, draft!.tip)
             }
-            if (editor) {
-                const { writer, tip } = editor
-                prior.push([this.prefix + 'editor', encode(tip)])
-                let next = await this.resumeDraft(editor, replay, written)
+        }
+        if (!saved.length) return saved
+        const tips = await this.resumeGroup('editor', saved, follow)
+        if (!follow) this.useEditor(tips)
+        return tips
+    }
+
+    private async resumeGroup(pointer: string, saved: EditorTip[], follow = false) {
+        const replay = follow ? undefined : new DraftReplay()
+        const writes: [string, Uint8Array | null][] = []
+        const tips: EditorTip[] = []
+        try {
+            for (const entry of saved) {
+                const { writer } = entry
+                let tip = await this.resumeDraft(entry, replay, writes)
                 const head = this.head(writer)
-                if (!head || !this.index.is_replica(writer)) throw Error('Invalid editor writer')
-                if (!follow) {
-                    // Another tab may have confirmed a newer save.
-                    if (this.history.is_confirmed(head)) next = head
-                    if (tip !== next || writes.length) await this.persist('editor', encode(tip), encode(next), writes)
-                    this.useEditor(writer, next)
-                }
-            } else if (writes.length) throw Error('Missing editor writer')
-            return { editor, parked }
-        } catch (error) {
-            // A failed pointer write can have an ambiguous result. Retain
-            // its packets if any replacement may have become visible.
-            if (written.length && (await Promise.all(prior.map(async ([name, bytes]) =>
-                sameBytes(await this.store.get(name).catch(() => null), bytes)))).every(Boolean)) {
-                for (let i = 0; i < written.length; i += 256)
-                    await this.store.delete(written[i]!, ...written.slice(i + 1, i + 256)).catch(() => {})
+                if (!head || this.index.is_replica(writer) !== (pointer === 'editor')) throw Error('Invalid draft writer')
+                if (!follow && pointer === 'editor' && this.history.is_confirmed(head)) tip = head
+                tips.push({ writer, tip })
             }
-            throw error
+            // Replace the packets, their only pointers and the outbox in
+            // one durable transaction, even when two writers share a prefix.
+            if (writes.length || tips.some((entry, i) => entry.tip !== saved[i]!.tip))
+                await this.persist(pointer, encodeTips(saved), encodeTips(tips), writes)
+            return tips
         } finally { replay?.free() }
     }
 
-    private async savedEditor() {
+    private async savedEditors() {
         const bytes = await this.store.get(this.prefix + 'editor')
-        if (!bytes) return
-        const tip = decode(bytes)
-        if (typeof tip !== 'string' || !/^[0-9a-f]{64}$/.test(tip)) throw Error('Invalid editor tip')
-        const packet = await this.required(tip)
-        const [writer] = this.index.routing(tip, packet, false)
-        if (!writer) throw Error('Invalid editor writer')
-        return { tip, writer }
+        const tips: EditorTip[] = []
+        if (bytes) for (const tip of decodeTips(bytes)) {
+            const [writer] = this.index.routing(tip, await this.required(tip), false)
+            if (!writer || tips.some(s => s.writer === writer)) throw Error('Invalid editor writer')
+            tips.push({ tip, writer })
+        }
+        return tips
     }
 
-    private useEditor(writer: string, tip: string) {
+    private useEditor(tips: EditorTip[]) {
+        const { writer, tip } = tips[0]!
         this.tips.delete(this.editorId)
         this.editorId = writer
+        this.editors = tips
         this.tips.set(writer, tip)
     }
 
-    // All tabs compete for one durable editor pointer. The first successful
-    // save chooses the writer ID, which is authenticated inside that packet.
     editorTip(live = this.library) {
         const head = this.head(live)
         if (!head || !this.index.live_contains(live, head)) throw Error('Missing live branch')
@@ -1953,25 +1947,24 @@ export class Notebook {
                 await this.resumeHistory()
                 return this.resumeWriters(true)
             })
-            if (batch?.editor) {
-                const tips = [...batch.parked, batch.editor]
-                const writers = new Set(tips.map(t => t.writer))
+            if (batch?.length) {
+                const writers = new Set(batch.map(t => t.writer))
                 // Ingestion orders parents before children, even if the
                 // shared prefix belongs to the last tab to save.
                 for (const writer of new Set(this.unsent.values()))
                     if (writers.has(writer)) await this.flushDraft(writer, signal)
-                if (!tips.every(t => this.index.is_confirmed(t.tip))) throw Error('Missing editor receipt')
+                if (!batch.every(t => this.index.is_confirmed(t.tip))) throw Error('Missing editor receipt')
             }
             const held = await this.sync(live, signal)
-            if (batch?.editor) {
-                const cursor = this.cursor!, tip = encode(batch.editor.tip)
-                await this.store.commitSave?.({
-                    expected: [tip, cursor],
+            if (batch?.length) {
+                const cursor = this.cursor!, tip = encode(batch[0]!.tip)
+                const result = await this.store.commitSave?.({
+                    expected: [encodeTips(batch), cursor],
                     checkpoint: [[this.prefix + 'editor', tip], [this.prefix + 'cursor', cursor]],
-                    writes: [['outbox/' + this.url, null], ...batch.parked.map(({ writer }) =>
-                        [this.prefix + 'draft/' + writer, null] as const)],
+                    writes: [['outbox/' + this.url, null]],
                     mayWrite: () => !this.closed && !this.signal?.aborted,
                 })
+                if (result === 'committed' && this.editors[0]?.tip === batch[0]!.tip) this.editors = [batch[0]!]
             }
             // Keep the writer through an in-flight gesture. Only an idle
             // editor may switch to live after its exact tip is held.
@@ -2015,15 +2008,16 @@ export class Notebook {
                     if (result !== 'conflict' || !sameBytes(saved, cursor)) throw Error('Sync your changes in the other tab')
                     if (raw) {
                         // A replacement author may have synced before this tab woke.
-                        const peer = await this.savedEditor()
+                        const [peer] = await this.savedEditors()
                         if (!peer || peer.writer === this.editorId || !this.index.is_replica(peer.writer) ||
                             this.head(peer.writer) !== peer.tip || !this.index.is_confirmed(peer.tip) ||
                             this.index.needs_merge(peer.tip)) throw Error('Sync your changes in the other tab')
-                        this.useEditor(peer.writer, peer.tip)
+                        this.useEditor([peer])
                         return peer.tip
                     }
                 }
                 this.tips.delete(this.editorId)
+                this.editors = []
                 this.editorId = crypto.randomUUID().replaceAll('-', '')
                 this.displayed = target
                 return target
@@ -2074,7 +2068,7 @@ export class Notebook {
 
     async saveDraft(writer: string, parent: string, changes: Changes) {
         if (writer === this.editorId || this.index.is_replica(writer) ||
-            !this.tips.has(writer) && (await this.savedEditor())?.writer === writer) {
+            !this.tips.has(writer) && (await this.savedEditors()).some(t => t.writer === writer)) {
             throw Error('Reserved editor branch')
         }
         return this.write(() => this.append(writer, parent, changes, this.tips.has(writer) ? Action.Edit : Action.Fork, ''))
@@ -2092,23 +2086,22 @@ export class Notebook {
         return this.index.prepare(writer, parent, action, source, changes)
     }
 
-    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string, join?: EditorTip) {
+    private async append(writer: string, parent: string, changes: Changes, action: Action, source: string, join?: EditorTip[]) {
         const sealed = await this.prepare(writer, parent, changes, action, source)
         const id = Vault.id(sealed)
-        const tip = join?.tip ?? this.tips.get(writer)
-        const pointer = join || writer === this.editorId ? 'editor' : 'draft/' + writer
+        const editor = join !== undefined || writer === this.editorId
+        const pointer = editor ? 'editor' : 'draft/' + writer
+        const before = join ?? (editor ? this.editors : [])
+        const previous = editor ? (before.length ? encodeTips(before) : null) :
+            this.tips.has(writer) ? encode(this.tips.get(writer)) : null
+        const next = [{ writer, tip: id }, ...before.filter(t => t.writer !== writer && !this.index.is_confirmed(t.tip))]
         const writes: [string, Uint8Array | null][] = [[this.prefix + id, sealed]]
-        // Switching tabs moves the previous unsent tip into the draft
-        // index in the same transaction as the new packet and outbox.
-        const parked = join && join.writer !== writer && !this.index.is_confirmed(join.tip) ? join : undefined
-        if (parked) writes.push([this.prefix + 'draft/' + parked.writer, encode(parked.tip)])
-        if (join && join.writer !== writer && writer === this.editorId) writes.push([this.prefix + 'draft/' + writer, null])
-        if (pointer === 'editor' && action !== Action.Adopt && this.store instanceof IdbStorage)
+        if (editor && action !== Action.Adopt && this.store instanceof IdbStorage)
             writes.push([this.prefix + 'cache/modified', encode(Date.now())])
-        await this.persist(pointer, tip ? encode(tip) : null, encode(id), writes)
+        await this.persist(pointer, previous, encodeTips(next), writes)
         if (this.closed) throw Error('Notebook is closed')
         this.history.ingest(writer, parent, id, sealed)
-        if (join) this.useEditor(writer, id)
+        if (editor) this.useEditor(next)
         else this.tips.set(writer, id)
         this.unsent.set(id, writer)
         return id
@@ -2218,7 +2211,7 @@ export class Notebook {
             return branch === this.editorId ? this.edit(append) : this.write(append)
         }
         if (!this.index.live_contains(branch, parent) &&
-            (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditor())?.writer === branch)) {
+            (await this.store.get(this.prefix + 'draft/' + branch) || (await this.savedEditors()).some(t => t.writer === branch))) {
             throw Error('Reopen this draft')
         }
         if (this.unsent.has(parent) || this.unsent.has(source)) throw Error('Publish the draft first')
@@ -2597,13 +2590,13 @@ export class Notebook {
         const previous = this.tips.get(this.editorId)
         const stale = Error('Sync your changes in the other tab')
         if (!sameBytes(cursor, this.cursor)) throw stale
-        if (this.head(this.editorId) === previous && sameBytes(raw, previous ? encode(previous) : null)) return previous
+        if (this.head(this.editorId) === previous && sameBytes(raw, previous ? encodeTips(this.editors) : null)) return previous
         // A second tab may already have synced the revision we're about to
         // display. Join its writer only after the relay accepted that exact tip.
-        const saved = follow && await this.savedEditor()
+        const saved = follow && (await this.savedEditors())[0]
         if (!saved || this.head(saved.writer) !== saved.tip ||
             !this.index.is_replica(saved.writer) || this.unsent.has(saved.tip) || this.index.needs_merge(saved.tip)) throw stale
-        this.useEditor(saved.writer, saved.tip)
+        this.useEditor([saved])
         return saved.tip
     }
 
@@ -2762,27 +2755,36 @@ export class Notebook {
     private async followCanvas(parent: string, live: string, page: string, ops: LocalOp[]): Promise<CanvasSave> {
         const stale = Error('Cannot advance draft')
         await this.resumeHistory()
-        const { editor: peer } = await this.resumeWriters(true)
-        if (!peer || this.head(peer.writer) !== peer.tip) throw stale
-        const switched = this.tips.has(this.editorId) && this.editorId !== peer.writer
+        const previous = await this.resumeWriters(true)
+        const peer = previous[0]
+        if (peer && this.head(peer.writer) !== peer.tip) throw stale
+        const switched = this.tips.has(this.editorId) && this.editorId !== peer?.writer
         const advanced = this.head(this.library)!
         let fork = switched
         const comparisons: [string, string, string][] = [[live, advanced, this.library]]
-        if (!switched) comparisons.push([parent, peer.tip, peer.writer])
+        if (peer && !switched) comparisons.push([parent, peer.tip, peer.writer])
         for (const [from, to, branch] of comparisons) {
             if (from === to) continue
             for (const id of this.index.revisions_since(to, from)) {
                 if (!this.index.on_branch(branch, id)) throw stale
                 const changes = this.index.changed_keys(id)
-                if (changes.includes('content') || this.index.restored_from(id) &&
-                    changes.some(key => key.startsWith(page + '/'))) throw stale
+                if (this.index.restored_from(id) && changes.some(key => key.startsWith(page + '/'))) throw stale
+                // A page may have moved or changed paper. Let the native
+                // merger check the exact original instead of retargeting it.
+                if (changes.includes('content')) fork = true
             }
-            if (!this.index.same_page(from, to, page) &&
+            if (peer && !fork && !this.index.same_page(from, to, page) &&
                 !sameEditInputs(await this.page(from, page), await this.page(to, page), ops)) fork = true
+        }
+        // Another tab can advance the receipt cursor without creating
+        // a writer. The first save still starts from the displayed page.
+        if (!peer) {
+            const writer = switched ? crypto.randomUUID().replaceAll('-', '') : this.editorId
+            return { previous, writer, parent, fork: true }
         }
         // Once two tabs diverge, each continues its own chain. Alternating
         // between them must not create one new branch per gesture.
-        if (switched && this.head(this.editorId) === parent) return { previous: peer, writer: this.editorId, parent }
+        if (switched && this.head(this.editorId) === parent) return { previous, writer: this.editorId, parent }
         if (fork) {
             // A new object cannot borrow another object's identity.
             const prior = parseOverlay(await this.read(parent, page + '/overlay'))
@@ -2790,9 +2792,9 @@ export class Notebook {
             for (const op of ops) if (op.type === 'upsert-shape' &&
                 !prior.shapes.some(s => s.shapeId === op.shape.shapeId) &&
                 next.shapes.some(s => s.shapeId === op.shape.shapeId)) throw stale
-            return { previous: peer, writer: crypto.randomUUID().replaceAll('-', ''), parent, fork: true }
+            return { previous, writer: crypto.randomUUID().replaceAll('-', ''), parent, fork: true }
         }
-        return { previous: peer, writer: peer.writer, parent: peer.tip }
+        return { previous, writer: peer.writer, parent: peer.tip }
     }
 
     private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: CanvasSave) {

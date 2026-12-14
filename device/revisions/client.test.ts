@@ -2686,6 +2686,7 @@ test('a saved replacement key opens the same history after a lost reply', async 
         const updated = await openPeer(change.keyFile)
         const { book: unsent } = await updated.open(doc)
         expect(unsent.editorAuthor).toBe(author)
+        expect((await offline.keys('')).some(key => key.endsWith('/' + saved))).toBe(false)
         await unsent.discardStaged(abandoned)
         expect((await unsent.pending()).length).toBe(4)
         const [resumed] = unsent.drafts()
@@ -2921,6 +2922,23 @@ for (const reconnect of ['first', 'second', 'restart']) test('offline moves of o
         const history = await fresh.editorHistory(page)
         const views = await Promise.all(history.versions.map(id => fresh.page(id, page)))
         expect(views.some(v => v.overlay.shapes.some(s => s.x === 20))).toBe(true)
+        if (reconnect === 'restart') {
+            // A fresh browser has no writer. One tab pulls page two
+            // between opening page one and making the first local mark.
+            const shared = new MemoryStorage()
+            const tab = await open(shared), sibling = await open(shared)
+            const canvas = await tab.editorPage(first)
+            await fresh.saveOps(fresh.editorTip(), page, [move(60, 'peer')])
+            await fresh.syncEditor()
+            await sibling.pull()
+            await canvas.commit(canvas.revision, [move(70, 'local')])
+            tab.close()
+            expect(await sibling.syncEditor()).toEqual([])
+            sibling.close()
+            await fresh.syncEditor()
+            expect((await fresh.page(fresh.editorTip(), first)).overlay.shapes[0]?.x).toBe(70)
+            expect((await fresh.page(fresh.editorTip(), page)).overlay.shapes).toHaveLength(4)
+        }
         fresh.close()
     } finally { relay.stop() }
 })
