@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 const LIMIT: usize = 1 << 20;
+pub const SCOPE_BATCH: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,6 +17,7 @@ pub enum Action {
     Resume,
 }
 
+#[derive(Clone, Copy)]
 pub struct Item<'a> {
     pub scope: &'a str,
     pub anchor: &'a str,
@@ -96,7 +98,7 @@ impl Relay {
         let mut body = json!({ "head": head });
         match query {
             Query::Status(scopes)
-                if scopes.len() <= 8192 && scopes.iter().all(|s| identifier(s, 32)) =>
+                if scopes.len() <= SCOPE_BATCH && scopes.iter().all(|s| identifier(s, 32)) =>
             {
                 body["scopes"] = json!(scopes)
             }
@@ -154,7 +156,7 @@ impl Relay {
         let bytes = self.feed.request(req, LIMIT).await?;
         let result: Report = serde_json::from_slice(&bytes)?;
         let mut unique = HashSet::new();
-        if result.status.len() > 8192
+        if result.status.len() > SCOPE_BATCH
             || result.checks.len() > 8
             || result
                 .status

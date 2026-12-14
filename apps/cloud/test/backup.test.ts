@@ -206,6 +206,8 @@ test('Free requests wait for refused edits and start at most one batch until pro
         send({ request, scopes: [request] }, alias)
         for (const row of old) send({ request: row.library })
         expect(send({}).status).toHaveLength(9)
+        expect(send({ scopes: [request] }).status).toEqual([[request, 'requested']])
+        expect(send({ scopes: [current.library] }).status).toEqual([])
         expect(() => send({ open: [current.library, warm.id, current.id] })).toThrow()
         limit = store.usageTotal('u')
         const write = () => store.encrypted.append('u', { ...revision(99, current.id),

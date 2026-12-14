@@ -93,7 +93,6 @@ export class SyncWindow {
     // A library is never eligible as a child, including through another registration.
     if (scope === root || this.db.query("SELECT 1 FROM sync_window WHERE user_id=? AND root=?").get(user, scope))
       throw invalid();
-    if (this.db.query("SELECT 1 FROM sync_window WHERE user_id=? LIMIT 1 OFFSET 8191").get(user)) throw invalid();
     this.db.run(`INSERT INTO sync_window (user_id,library,root,anchor,used,opened,state,replica,prefix)
       VALUES (?,?,?,?,?,?,?,?,?)`, [user, key(scope), root, anchor, action === "open" ? Date.now() : opened || Date.now(), opened,
       exists ? "online" : "tablet", exists ? null : replica, exists ? null : JSON.stringify([...parts, anchor])]);
@@ -142,6 +141,7 @@ export class SyncWindow {
       }
     }
     if (expires <= Date.now()) throw retry();
+    return scope;
   }
 
   handle(user: string, device: string | undefined, root: string, input: unknown, limit: number, admit: Admission) {
@@ -158,19 +158,21 @@ export class SyncWindow {
       const visible = new Set(scopes ?? []);
       if (confirm !== undefined) {
         if (!device || !Array.isArray(confirm) || confirm.length !== 2 || !id(confirm[0]) || !id(confirm[1], 64)) throw invalid();
-        this.confirm(user, device, root, head, confirm[0], confirm[1], limit);
+        visible.add(this.confirm(user, device, root, head, confirm[0], confirm[1], limit));
       } else if (open !== undefined) {
         if (!Array.isArray(open) || open.length !== 3 || !id(open[0]) || !id(open[1], 64) || !id(open[2], 64)) throw invalid();
         const [scope, anchor, tip] = open;
         if (this.log.head(user, scope) !== tip || !this.anchored(user, scope, anchor) ||
             this.member(user, root, scope, anchor, 0, null, "open")?.state !== "online")
           throw retry();
+        visible.add(scope);
         this.db.run("UPDATE sync_window SET used=max(used+1,?) WHERE user_id=? AND library=?", [Date.now(), user, key(scope)]);
       } else if (request !== undefined) {
         if (!id(request)) throw invalid();
         const book = this.book(user, request);
         // A second directory may list the same notebook under a later pin.
         if (!book || book.root !== root && !visible.has(request)) throw invalid();
+        visible.add(request);
         this.db.run(`UPDATE sync_window SET state='requested' WHERE user_id=? AND library=? AND state='tablet'`,
           [user, key(request)]);
       } else if (items !== undefined) {
@@ -279,10 +281,16 @@ export class SyncWindow {
           if (checks.length === BATCH) break;
         }
       }
-      const status = this.db.query<{ scope: string; state: string; root: string; device: string | null }, [string]>(
-        "SELECT lower(hex(library)) scope,root,state,device FROM sync_window WHERE user_id=? AND state!='online'"
-      ).all(user).filter(row => row.root === root || visible.has(row.scope))
-        .map(row => [row.scope, row.state === "returning" && row.device === device ? "upload" : row.state]);
+      // Bound each response by the requested scopes, including the tablet's
+      // proof or survey. A large library can span several such requests.
+      const all = scopes === undefined && items === undefined && !visible.size;
+      const filter = all ? "root=?" : "library IN (SELECT unhex(value) FROM json_each(?))";
+      const held = this.db.query<{ scope: string; state: string; device: string | null }, [string, string]>(
+        `SELECT lower(hex(library)) scope,state,device FROM sync_window
+          WHERE user_id=? AND state!='online' AND ${filter} LIMIT 8193`
+      ).all(user, all ? root : JSON.stringify([...visible]));
+      if (held.length > 8192) throw invalid();
+      const status = held.map(row => [row.scope, row.state === "returning" && row.device === device ? "upload" : row.state]);
       return { free, limit, status, checks, paused: !!this.waiting(user, limit), capacity: (this.capacity.get(user) ?? 0) > Date.now() };
     }).immediate());
   }

@@ -558,7 +558,9 @@ export class EncryptedRevisions {
 
   commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown, directory?: string | null) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
-    if (!Array.isArray(input) || !input.length || input.length > (rotate ? 4096 : 128)) return invalid();
+    // A key change covers the entire directory in one transaction.
+    // The route bounds its encoded size, including all writer receipts.
+    if (!Array.isArray(input) || !input.length || (!rotate && input.length > 128)) return invalid();
     const records: Stored[] = [];
     const frontiers = new Map<string, string[]>();
     let staged = 0;

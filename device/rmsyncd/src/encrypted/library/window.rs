@@ -2,7 +2,7 @@
 //! keeps its ordinary local writer and its original place in the directory.
 use super::*;
 use std::time::{Instant, SystemTime};
-use weft_revisions::relay::window::{Action, Check, Item, Proof, Query, Report, State};
+use weft_revisions::relay::window::{Action, Check, Item, Proof, Query, Report, State, SCOPE_BATCH};
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -34,8 +34,7 @@ impl Window {
         self.may_defer() && !matches!(self.status.get(scope), Some(None | Some(State::Upload)))
     }
 
-    // The server also includes siblings. A partial survey can clear a hold
-    // only for an item we actually asked about.
+    // A partial survey can only clear a hold on a book in that batch.
     fn record<'a>(&mut self, queried: impl IntoIterator<Item = &'a str>, report: Report) {
         for scope in queried {
             self.status.insert(scope.to_owned(), None);
@@ -266,16 +265,17 @@ impl Directory {
                 ..seen
             });
         }
-        if !missing.is_empty() {
-            let scopes: Vec<_> = missing.iter().map(|i| i.scope.to_owned()).collect();
+        for batch in missing.chunks(SCOPE_BATCH) {
+            let scopes: Vec<_> = batch.iter().map(|i| i.scope.to_owned()).collect();
             let reply = self.relay.window(head, Query::Status(&scopes)).await?;
             let free = reply.free;
             self.window.record(scopes.iter().map(String::as_str), reply);
             // The relay can restore a retired tablet's archive onto an empty
             // replacement. Only a complete local journal can prove the return.
             survey.extend(
-                missing
-                    .into_iter()
+                batch
+                    .iter()
+                    .copied()
                     .filter(|i| match self.window.status.get(i.scope) {
                         Some(Some(State::Tablet)) => !free,
                         Some(Some(State::Requested | State::Returning)) => true,

@@ -345,6 +345,8 @@ async function cacheCover(store: KeyValueStorage, path: string, old: Uint8Array 
 const windowKey = (relay: string) => 'availability/' + origin(relay)
 const holds = (bytes: Uint8Array | null): Holds => bytes ? decode(bytes) : { plans: {}, status: {} }
 const visitKey = (key: NotebookKey) => 'visited/' + key.relay + '/' + key.library + '/'
+const scopeBatch = 8192
+type WindowAction = { request: string } | { open: string[] }
 const windowControl = Symbol()
 const usage = Symbol()
 
@@ -352,7 +354,7 @@ function availability(value: unknown): Availability {
     const { free, limit, paused, capacity, status } = value as Availability
     if (typeof free !== 'boolean' || !Number.isSafeInteger(limit) || limit < 0 ||
         typeof paused !== 'boolean' || typeof capacity !== 'boolean' ||
-        !Array.isArray(status) || status.length > 8192 || status.some(row =>
+        !Array.isArray(status) || status.length > scopeBatch || status.some(row =>
             !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
             !/^[0-9a-f]{32}$/.test(row[0]) || !['tablet','requested','returning'].includes(row[1])))
         throw Error('Invalid notebook availability')
@@ -454,7 +456,7 @@ export class Library {
         return changed
     }
 
-    async #checkWindow(action?: { request: string } | { open: string[] }, signal?: AbortSignal,
+    async #checkWindow(action?: WindowAction, signal?: AbortSignal,
         visit?: [string, Uint8Array], retries = 2): Promise<boolean> {
         const session = this.#current
         const { root, key, store, tip, entries } = session
@@ -469,7 +471,7 @@ export class Library {
         const scopes = entries.flatMap(entry => entry.book ? [entry.book.library] : [])
         let result
         try {
-            result = await root[windowControl]({ head: tip, scopes, ...action }, !!action, signal)
+            result = await root[windowControl](tip, scopes, action, signal)
         } catch (error) {
             // Another tablet can list a book between pulling the directory
             // and reading availability. Never rebase a proof of opening it.
@@ -790,11 +792,14 @@ export class Library {
                 docs.set(book.library, document)
         }
         const scopes = [...docs.keys()].sort()
-        const bytes = scopes.length ? await root[usage](scopes, signal) : []
-        if (!Array.isArray(bytes) || bytes.length !== scopes.length ||
-            bytes.some(n => n !== null && (!Number.isSafeInteger(n) || n <= 0))) throw Error('Invalid usage')
         const result = new Map<string, number>()
-        scopes.forEach((scope, i) => { if (bytes[i] !== null) result.set(docs.get(scope)!, bytes[i]) })
+        for (let i = 0; i < scopes.length; i += scopeBatch) {
+            const batch = scopes.slice(i, i + scopeBatch)
+            const bytes = await root[usage](batch, signal)
+            if (!Array.isArray(bytes) || bytes.length !== batch.length ||
+                bytes.some(n => n !== null && (!Number.isSafeInteger(n) || n <= 0))) throw Error('Invalid usage')
+            batch.forEach((scope, j) => { if (bytes[j] !== null) result.set(docs.get(scope)!, bytes[j]) })
+        }
         return result
     }
 
@@ -1259,7 +1264,6 @@ export class Library {
         }
         for (const entry of entries) {
             if (!entry.book) { next.push(entry); continue }
-            if (markers.length >= 4095) throw Error('Library too large to change keys')
             const { book } = await this.#open(entry.document)
             try {
                 const marker = await book[rotate](entry.book.key)
@@ -1468,10 +1472,18 @@ export class Notebook {
         return (await this.request('?sizes=1', signal, { body: encode(scopes) })).json()
     }
 
-    async [windowControl](value: unknown, force: boolean, signal?: AbortSignal) {
-        if (!force && !this.windowEnabled) return
-        const response = await this.request('?window=1', signal, { body: encode(value) })
-        return availability(await response.json())
+    async [windowControl](head: string, scopes: string[], action?: WindowAction, signal?: AbortSignal) {
+        if (!action && !this.windowEnabled) return
+        const target = action && ('open' in action ? action.open[0] : action.request)
+        const status: Availability['status'] = []
+        for (let i = 0; ; i += scopeBatch) {
+            const batch = scopes.slice(i, i + scopeBatch)
+            const body = encode({ head, scopes: batch, ...target && batch.includes(target) && action })
+            const response = await this.request('?window=1', signal, { body })
+            const page = availability(await response.json())
+            status.push(...page.status)
+            if (i + scopeBatch >= scopes.length) return { ...page, status }
+        }
     }
 
     async viewed() {
@@ -2160,7 +2172,7 @@ export class Notebook {
 
     private async commit(rows: Upload[] | Rotation[], signal?: AbortSignal, path = 'commit', access?: Enrollment) {
         const body = encode(access ? { rows, access } : rows)
-        if (path === 'commit' && body.length > 1 << 20)
+        if (body.length > (path === 'commit' ? 1 << 20 : 32 << 20))
             throw Object.assign(Error('Encrypted changes too large for one commit'), { status: 413 })
         const response = await this.request(path, signal, { body })
         const ids = await response.json()
