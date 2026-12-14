@@ -1234,6 +1234,9 @@ export class Library {
     async prepareRotation(enroll?: Enroll) {
         await this.refresh()
         const { root, tip, key, token, store, signal, entries, bytes } = this.#current
+        // Never rotate just the visible subset. A returning tablet would
+        // keep writing with the old key. Check again on each open and commit.
+        if (entries.some(e => e.book && this.#unavailable[e.book.library])) throw new TabletRequired()
         const next: Entry[] = []
         const markers: Rotation[] = []
         const documents: string[] = []

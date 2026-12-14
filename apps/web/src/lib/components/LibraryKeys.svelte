@@ -21,6 +21,7 @@
     let uncertain = $state(false)
     let rotated = $state(false)
     let error = $state('')
+    let waiting = $state<string[]>([])
     let profile = $state('')
     let picker: HTMLInputElement
 
@@ -29,6 +30,7 @@
         busy = true
         unchecked = false
         error = ''
+        waiting = []
         try {
             const file = await library.verifiedKeyFile()
             if (current()) download('library.weft-key', file)
@@ -44,13 +46,18 @@
         busy = true
         unchecked = false
         error = ''
+        waiting = []
         try {
             code = newCode()
             const key = await codeKey(code)
             change = await library.prepareRotation(file => account.prepare(file, 'recovery', key))
         } catch (cause) {
-            error = (cause as { status?: number })?.status === 423 ? 'Sync the items marked Not syncing before changing your key.'
-                : 'Couldn’t prepare a new key. Sync your changes and try again.'
+            if (!current()) return
+            if ((cause as { status?: number })?.status === 423) {
+                waiting = library.list().filter(item => item.availability).map(item =>
+                    item.metadata.visibleName + (item.trashed ? ' (Trash)' : item.excluded ? ' (paused)' : ''))
+                error = 'Your key hasn’t changed. Sync these files from your tablet first.'
+            } else error = 'Couldn’t prepare a new key. Sync your changes and try again.'
         } finally { busy = false }
     }
 
@@ -58,6 +65,7 @@
         busy = true
         unchecked = false
         error = ''
+        waiting = []
         try {
             // File.text() silently drops a UTF-8 byte order mark.
             const text = file.size <= (change ? 4096 : 1 << 20)
@@ -150,4 +158,10 @@
         {/if}
     </div>
     {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
+    {#if waiting.length}
+        <ul class="my-3 max-h-40 list-disc overflow-auto pl-5 wrap-anywhere">
+            {#each waiting as name}<li>{name}</li>{/each}
+        </ul>
+        <a class="wf-link" href="/docs/self-hosting#change-your-recovery-key" target="_blank" rel="noopener">Missing a tablet or out of space?</a>
+    {/if}
 </section>

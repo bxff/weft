@@ -93,6 +93,10 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
+If you lost a tablet, [revoke its access](/settings/keys) first. A replacement tablet can bring back an archived notebook with **Request sync**. If the file never left the missing tablet, you’ll need that tablet or a backup.
+
+All notebooks must be online together for a key change. In **Settings → Storage & sync**, resume paused files. Open missing files on the tablet and keep it connected. If the library won’t fit, increase the storage limit on your relay. Until all files are ready, Weft keeps the current key.
+
 Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
 
 Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and save the updated copy. Install it on the same tablet.
@@ -102,4 +106,4 @@ bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-aut
 bun apps/cli/src/cli.ts doctor
 ```
 
-Keep the tablet online until offline history is ready. The new key opens earlier versions in the current library. Keep the matching key for each older backup or export you still need. If you lose a device, revoke its token in [Access](/settings/keys).
+Keep the tablet online until offline history is ready. The new key opens earlier versions in the current library. Keep the matching key for each older backup or export you still need.

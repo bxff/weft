@@ -899,8 +899,9 @@ test('the tablet defers old books and rotates verified history, then returns bot
         const peer = await Library.recover(pinned, url, async () => key, disk)
         await expect(peer.verifyPins()).rejects.toBeInstanceOf(TabletRequired)
         expect(await peer.verifyPins({ deferUnavailable: true })).toBe(1)
-        expect(peer.keyFile).toBe(pinned)
         await expect(peer.verifiedKeyFile()).rejects.toBeInstanceOf(TabletRequired)
+        await expect(peer.prepareRotation(() => { throw Error('Premature enrollment') })).rejects.toBeInstanceOf(TabletRequired)
+        expect(peer.keyFile).toBe(pinned)
         const missing = JSON.parse(pinned)
         missing.pins[0][1] = ['0'.repeat(64)]
         const stale = await Library.recover(JSON.stringify(missing), url, async () => key, new MemoryStorage())
@@ -950,6 +951,7 @@ test('the tablet defers old books and rotates verified history, then returns bot
         child = boot()
         await until(() => [old, prior].every(id => !entry(id)?.availability))
         expect(library.list()).toHaveLength(3)
+        expect((await library.prepareRotation()).submitted).toBe(false)
         for (const id of [old, prior]) {
             const { book, tip, library: scope } = await library.open(id)
             expect(tip).toBe(id === old ? anchor : original.tip)
