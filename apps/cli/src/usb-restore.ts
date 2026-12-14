@@ -136,13 +136,9 @@ export async function restoreUsbBackup(options: {
         }
     }
     const pending = plan.filter(item => !verifiedCopies.has(item))
-    if (options.beforeReset) {
-        if (pending.length) throw Error('Some documents could not be verified. Do not reset.')
-        checkInventory(await scanStockLibrary(origin, signal))
-        log.log(`Verified ${plan.length} documents and ${backup.folders.length} folders in My files. No uploads performed.`)
-        return
-    }
-    for (const item of pending) {
+    // After a reset every original can need uploading, including copies
+    // still present today. A prior interrupted upload can block that retry.
+    for (const item of options.beforeReset ? plan : pending) {
         const path = pendingPath(root, item.saved)
         try {
             await lstat(path)
@@ -150,7 +146,14 @@ export async function restoreUsbBackup(options: {
             if (typeof error === 'object' && error && 'code' in error && error.code === 'ENOENT') continue
             throw error
         }
+        if (options.beforeReset) throw Error(`A prior restore of ${item.label} is unconfirmed. Do not reset. Make a fresh backup in a new folder.`)
         throw unconfirmed(path)
+    }
+    if (options.beforeReset) {
+        if (pending.length) throw Error('Some documents could not be verified. Do not reset.')
+        checkInventory(await scanStockLibrary(origin, signal))
+        log.log(`Verified ${plan.length} documents and ${backup.folders.length} folders in My files. No uploads performed.`)
+        return
     }
     if (!pending.length) {
         log.log(`Verified all ${plan.length} documents in this backup. No uploads needed.`)

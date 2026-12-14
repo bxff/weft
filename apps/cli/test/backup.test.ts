@@ -547,6 +547,7 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
     }
     try {
         expect((await runCli(server.url.origin, '--output', output)).code).toBe(0)
+        expect(await runRestore('--before-reset')).toEqual({ status: 0, err: '' })
         expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
         expect(posts).toBe(0)
         savedId = ''
@@ -597,6 +598,13 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
         expect(posts).toBe(2)
         savedId = second
         expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
+        expect(posts).toBe(2)
+        // Reconnect the original tablet before a reset. This marker would
+        // stop the first upload to a newly emptied tablet.
+        savedId = pdf
+        expect((await runRestore('--before-reset')).err).toContain('Do not reset')
+        savedId = ''
+        expect((await runRestore('--dry-run')).err).toContain('earlier upload is unconfirmed')
         expect(posts).toBe(2)
         await rm(marker)
 
