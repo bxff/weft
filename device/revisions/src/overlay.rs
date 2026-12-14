@@ -98,25 +98,32 @@ impl<'a> Overlay<'a> {
         let mut pairs: IndexMap<String, (Shape<'a>, Option<Value>)> = IndexMap::new();
         for mut s in self.shapes.into_iter().chain(other.shapes) {
             if let Some((winner, peer)) = pairs.get_mut(&s.id) {
-                if newer(&s.data["version"], &winner.data["version"]) {
-                    std::mem::swap(winner, &mut s);
-                } else if !newer(&winner.data["version"], &s.data["version"])
-                    && !winner.same_projection(&s)
-                {
-                    return None;
-                }
-                // Only a move of an existing shape can retire the other
-                // rendering. An intervening deletion breaks its identity.
-                if originals.get(&s.id).is_some_and(|old| {
-                    old.moved_to(winner)
-                        && old.moved_to(&s)
-                        && newer(&winner.data["version"], &s.data["version"])
-                        && self
-                            .tombstones
-                            .get(&s.id)
-                            .is_none_or(|v| newer(&old.data["version"], v))
-                }) {
-                    s.projections(|id| obsolete.insert(id))?;
+                // Only compare writes to the same incarnation of a shape.
+                // A tablet move can keep the browser version. A legacy
+                // opacity edit can advance it without changing any lines.
+                let old = originals.get(&s.id).filter(|old| {
+                    self.tombstones
+                        .get(&s.id)
+                        .is_none_or(|v| newer(&old.data["version"], v))
+                });
+                let changed = |shape: &Shape<'_>| old.is_none_or(|o| !o.same_projection(shape));
+                match (changed(winner), changed(&s)) {
+                    (false, true) => std::mem::swap(winner, &mut s),
+                    (true, false) => (),
+                    _ => {
+                        if newer(&s.data["version"], &winner.data["version"]) {
+                            std::mem::swap(winner, &mut s);
+                        } else if !newer(&winner.data["version"], &s.data["version"])
+                            && !winner.same_projection(&s)
+                        {
+                            return None;
+                        }
+                        if old.is_some_and(|o| o.moved_to(winner) && o.moved_to(&s))
+                            && !winner.same_projection(&s)
+                        {
+                            s.projections(|id| obsolete.insert(id))?;
+                        }
+                    }
                 }
                 *peer = Some(s.data);
             } else {
@@ -143,9 +150,8 @@ impl Shape<'_> {
             && self.data["kind"] == next.data["kind"]
             && self.props.get() == next.props.get()
             && newer(&next.data["version"], &self.data["version"])
-            && ["x", "y", "rotation"]
-                .iter()
-                .any(|k| self.data[k] != next.data[k])
+            // Moving away and back creates new lines at the original pose.
+            && self.data["rendered"] != next.data["rendered"]
     }
 
     fn same_projection(&self, other: &Self) -> bool {
@@ -232,7 +238,7 @@ fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -
         }
         let valid = |s: &Value| {
             let v = clock(s, stamp);
-            if deleted.is_some_and(|d| !newer(v, d)) {
+            if deleted.is_some_and(|d| !newer(v, d) || !newer(&s["version"], d)) {
                 return false;
             }
             if field == "browserIndex" {
@@ -240,7 +246,6 @@ fn metadata(shape: &mut Value, other: Option<&Value>, deleted: Option<&Value>) -
             }
             s["kind"] == shape["kind"]
                 && s[field].as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
-                && !newer(v, &s["version"])
         };
         let current = valid(shape);
         let other = other.filter(|s| valid(s));

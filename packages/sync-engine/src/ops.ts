@@ -27,7 +27,8 @@ export function mergeBrowserOrder(
 ): OverlayShape {
     const order = (s: NonNullable<typeof other>) => {
         const version = s.browserIndexVersion ?? s.version
-        if (s.browserIndex === undefined || (deletedAt && compareVersion(version, deletedAt) <= 0)) return
+        if (s.browserIndex === undefined || (deletedAt &&
+            (compareVersion(version, deletedAt) <= 0 || compareVersion(s.version, deletedAt) <= 0))) return
         return { index: s.browserIndex, version }
     }
     const current = order(shape)
@@ -52,8 +53,8 @@ export function mergeShapeOpacity(
     const write = (source: NonNullable<typeof other>) => {
         const opacity = shapeOpacity(source.opacity)
         const version = source.opacityVersion ?? source.version
-        if (opacity === undefined || compareVersion(version, source.version) > 0 ||
-            (deletedAt && compareVersion(version, deletedAt) <= 0)) return undefined
+        if (opacity === undefined || (deletedAt &&
+            (compareVersion(version, deletedAt) <= 0 || compareVersion(source.version, deletedAt) <= 0))) return
         return { opacity, version }
     }
     const current = write(shape)

@@ -59,6 +59,7 @@ export type LocalOp =
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
       }
+    | { type: 'set-opacity'; shapeId: string; opacity: number; version: OpVersion }
     | { type: 'set-browser-index'; shapeId: string; from?: string; index: string; version: OpVersion }
     | { type: 'remove-shape'; shapeId: string; version: OpVersion }
     | {
@@ -210,12 +211,14 @@ function applyLocalOps(
     for (let i = 0; i < ops.length; i++) {
         const op = ops[i]!
         switch (op.type) {
+            case 'set-opacity':
             case 'set-browser-index': {
                 const existing = overlay.shapes.find(shape => shape.shapeId === op.shapeId)
-                if (!existing || (op.from !== undefined && existing.browserIndex !== op.from)) break
-                const next = mergeBrowserOrder(existing, {
-                    browserIndex: op.index, browserIndexVersion: op.version, version: op.version,
-                }, overlay.tombstones?.[op.shapeId])
+                if (!existing || ('from' in op && op.from !== undefined && existing.browserIndex !== op.from)) break
+                const deleted = overlay.tombstones?.[op.shapeId]
+                const next = op.type === 'set-opacity'
+                    ? mergeShapeOpacity(existing, { kind: existing.kind, opacity: op.opacity, version: op.version }, deleted)
+                    : mergeBrowserOrder(existing, { browserIndex: op.index, version: op.version }, deleted)
                 if (next !== existing) upsert(next, existing)
                 break
             }

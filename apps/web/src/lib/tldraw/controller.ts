@@ -227,12 +227,12 @@ export class StudioController {
     private readonly deferredOpacityRepaints = new Set<string>()
     private readonly pendingOpacityWrites = new Map<string, { opacity: number; opacityVersion: OpVersion }>()
     private pendingBrowserOrder = new Map<string, IndexKey>()
-    private orderOnlyShapeIds = new Set<string>()
+    private metadataOnlyShapeIds = new Set<string>()
     private browserOrderTies = new Map<string, { accepted: IndexKey; displayed: IndexKey }>()
     private browserOrderNeedsRefresh = false
     private pendingImageMoves = new Set<TLShapeId>()
     private pendingDeletes = new Map<string, OpVersion>()
-    private pendingShapeVersions = new Map<string, { stamp: OpVersion; revision?: string }>()
+    private pendingShapeVersions = new Map<string, OpVersion>()
     private issuedShapeVersions = new Map<string, number>()
     /** Shapes this session flushed into the overlay. The reconcile delete rule
      *  removes a shape absent from the overlay only if it ever round-tripped
@@ -885,8 +885,7 @@ export class StudioController {
             const stored = persisted.get(shapeId)
             const live = this.editor.getShape(shapeId as TLShapeId)
             if (stored?.browserIndex !== accepted || !live || live.index !== displayed || !isPageId(live.parentId)) continue
-            const version = this.browserOrderVersion(stored)
-            if (version) ops.push({ type: 'set-browser-index', shapeId, from: accepted, index: displayed, version })
+            ops.push({ type: 'set-browser-index', shapeId, from: accepted, index: displayed, version: this.shapeEditVersion(shapeId) })
         }
     }
 
@@ -1458,9 +1457,9 @@ export class StudioController {
     private queueArrow(id: TLShapeId): void {
         const arrow = this.editor.getShape(id)
         if (arrow?.type !== 'arrow' || arrow.meta.detached) return
-        this.orderOnlyShapeIds.delete(id)
+        this.metadataOnlyShapeIds.delete(id)
         this.pendingShapeIds.add(id)
-        this.pendingShapeVersions.set(id, this.captureShapeEdit(id))
+        this.pendingShapeVersions.set(id, this.shapeEditVersion(id))
     }
 
     private noteChange(record: TLShape, before?: TLShape): void {
@@ -1496,7 +1495,7 @@ export class StudioController {
                 const d = this.editor.getShape(id)
                 if (d && SYNCABLE.has(d.type) && !(d.meta as { rmBrush?: string })?.rmBrush) {
                     this.pendingShapeIds.add(d.id)
-                    this.pendingShapeVersions.set(d.id, this.captureShapeEdit(d.id))
+                    this.pendingShapeVersions.set(d.id, this.shapeEditVersion(d.id))
                 }
             }
             return
@@ -1515,8 +1514,10 @@ export class StudioController {
         // to the device. Only an explicit RE-ATTACH re-projects it.
         if ((record.meta as { detached?: boolean })?.detached) return
         // Store user intent before any display mask or asynchronous projection.
-        if (!before || before.opacity !== record.opacity) {
-            this.pendingOpacityWrites.set(record.id, { opacity: record.opacity, opacityVersion: this.version() })
+        const stamp = this.shapeEditVersion(record.id)
+        const changedOpacity = !before || before.opacity !== record.opacity
+        if (changedOpacity) {
+            this.pendingOpacityWrites.set(record.id, { opacity: record.opacity, opacityVersion: stamp })
         }
         // The first freehand event sets the index. Completion only updates the stroke.
         const changedOrder = isPageId(record.parentId) && (!before || before.index !== record.index || before.parentId !== record.parentId)
@@ -1527,17 +1528,15 @@ export class StudioController {
             !(record as TLDrawShape).props.isComplete
         )
             return
-        const checkProjection = changedOrder || this.orderOnlyShapeIds.has(record.id)
-        if (checkProjection) {
+        if (changedOrder || changedOpacity || this.metadataOnlyShapeIds.has(record.id)) {
             const sameProjection = before && before.parentId === record.parentId && before.type === record.type &&
                 before.x === record.x && before.y === record.y && before.rotation === record.rotation &&
-                before.opacity === record.opacity &&
                 (before.props === record.props || JSON.stringify(before.props) === JSON.stringify(record.props))
-            if (!sameProjection) this.orderOnlyShapeIds.delete(record.id)
-            else if (changedOrder && !this.pendingShapeIds.has(record.id)) this.orderOnlyShapeIds.add(record.id)
+            if (!sameProjection) this.metadataOnlyShapeIds.delete(record.id)
+            else if (!this.pendingShapeIds.has(record.id)) this.metadataOnlyShapeIds.add(record.id)
         }
         this.pendingShapeIds.add(record.id)
-        this.pendingShapeVersions.set(record.id, this.captureShapeEdit(record.id))
+        this.pendingShapeVersions.set(record.id, stamp)
     }
 
     private schedule(): void {
@@ -1719,7 +1718,7 @@ export class StudioController {
             this.pendingShapeVersions.delete(shapeId)
             this.pendingOpacityWrites.delete(shapeId)
             this.pendingBrowserOrder.delete(shapeId)
-            this.orderOnlyShapeIds.delete(shapeId)
+            this.metadataOnlyShapeIds.delete(shapeId)
             // overlay shape?
             if (this.session.currentOverlay.shapes.some((s) => s.shapeId === shapeId)) {
                 ops.push({ type: 'remove-shape', shapeId, version })
@@ -1768,8 +1767,8 @@ export class StudioController {
             this.pendingOpacityWrites.delete(id)
         }
         const orderBatch = new Map(this.pendingBrowserOrder)
-        const orderOnly = this.orderOnlyShapeIds
-        this.orderOnlyShapeIds = new Set()
+        const metadataOnly = this.metadataOnlyShapeIds
+        this.metadataOnlyShapeIds = new Set()
         const orders = orderBatch.size > 0
             ? new Map(this.session.currentOverlay.shapes.map(shape => [shape.shapeId, shape])) : undefined
         let retries = 0
@@ -1779,8 +1778,7 @@ export class StudioController {
             this.deferredTextProjection.delete(shapeId)
             if (!shape) continue
             const opacityWrite = opacityBatch.get(shapeId)
-            const captured = versions.get(shapeId) ?? this.captureShapeEdit(shapeId)
-            const editVersion = this.projectionVersion(shapeId, captured)
+            const editVersion = versions.get(shapeId) ?? this.shapeEditVersion(shapeId)
             // noteChange skips detached shapes at ENQUEUE time, but a detach
             // arriving inside the debounce window slips past it — projecting
             // then re-renders stale props over the tablet's diverged ink and
@@ -1789,8 +1787,9 @@ export class StudioController {
             const index = orderBatch.get(shapeId)
             const captureOrder = index === shape.index && this.pendingBrowserOrder.get(shapeId) === index
             const stored = orders?.get(shapeId)
-            const orderVersion = captureOrder && isPageId(shape.parentId) ? this.browserOrderVersion(stored) : undefined
-            if (orderOnly.has(shapeId) && !opacityWrite) {
+            const orderVersion = captureOrder && isPageId(shape.parentId) ? editVersion : undefined
+            if (metadataOnly.has(shapeId)) {
+                if (opacityWrite) ops.push({ type: 'set-opacity', shapeId, opacity: opacityWrite.opacity, version: opacityWrite.opacityVersion })
                 if (stored && orderVersion && index !== undefined && stored.browserIndex !== index) {
                     ops.push({ type: 'set-browser-index', shapeId, index, version: orderVersion })
                 }
@@ -1802,7 +1801,7 @@ export class StudioController {
             if (op === RETRY_TEXT_PROJECTION) {
                 this.deferredTextProjection.add(shapeId)
                 this.pendingShapeIds.add(shapeId)
-                this.pendingShapeVersions.set(shapeId, captured)
+                this.pendingShapeVersions.set(shapeId, editVersion)
                 if (opacityWrite && !this.pendingOpacityWrites.has(shapeId)) this.pendingOpacityWrites.set(shapeId, opacityWrite)
                 retries++
                 continue
@@ -2580,52 +2579,16 @@ export class StudioController {
         }
     }
 
-    /** Wall-clock LWW version for an edit (D7): ts = client wall-clock now,
-     *  actor = this client's id. Stamped at edit-capture so the edit-time
-     *  timestamp — not a later apply/rebase time — decides same-id conflicts. */
-    private version(): OpVersion {
-        return { ts: Date.now(), actor: this.opts.clientId }
-    }
-
-    /** Capture content order before debounce and projection; a leaping peer
-     * clock affects only edits to the same browser shape. */
+    // A local gesture follows every write to this shape that the browser
+    // has seen. Other shapes and the time spent rendering do not affect it.
     private shapeEditVersion(id: string): OpVersion {
         const overlay = this.session?.currentOverlay
-        const accepted = overlay?.shapes.find(shape => shape.shapeId === id)?.version?.ts
-        const deleted = overlay?.tombstones?.[id]?.ts
-        const prior = Math.max(accepted ?? 0, deleted ?? 0, this.issuedShapeVersions.get(id) ?? 0)
+        const shape = overlay?.shapes.find(s => s.shapeId === id)
+        const prior = Math.max(shape?.version.ts ?? 0, shape?.opacityVersion?.ts ?? 0,
+            shape?.browserIndexVersion?.ts ?? 0, overlay?.tombstones?.[id]?.ts ?? 0, this.issuedShapeVersions.get(id) ?? 0)
         const ts = Math.max(Date.now(), Number.isSafeInteger(prior + 1) ? prior + 1 : 0)
         this.issuedShapeVersions.set(id, ts)
         return { ts, actor: this.opts.clientId }
-    }
-
-    private captureShapeEdit(id: string): { stamp: OpVersion; revision?: string } {
-        return {
-            stamp: this.shapeEditVersion(id),
-            revision: this.session?.currentOverlay.shapes.find(shape => shape.shapeId === id)?.renderRevision,
-        }
-    }
-
-    private projectionVersion(id: string, captured: { stamp: OpVersion; revision?: string }): OpVersion {
-        const accepted = this.session.currentOverlay.shapes.find(shape => shape.shapeId === id)
-        // Opacity and ordering can advance the carrier operation while the
-        // projected content stays unchanged. Preserve those writes alongside
-        // this edit, but never restamp an edit over a changed projection.
-        if (captured.revision && accepted?.renderRevision === captured.revision &&
-            accepted.version?.ts >= captured.stamp.ts && Number.isSafeInteger(accepted.version.ts + 1)) {
-            return { ...captured.stamp, ts: accepted.version.ts + 1 }
-        }
-        return captured.stamp
-    }
-
-    private browserOrderVersion(stored: OverlayShape | undefined): OpVersion | undefined {
-        const version = this.version()
-        const seen = (stored?.browserIndexVersion ?? stored?.version)?.ts
-        if (seen !== undefined && seen >= version.ts) {
-            if (!Number.isSafeInteger(seen + 1)) return
-            version.ts = seen + 1
-        }
-        return version
     }
 
     private storedOpacity(shapeId: string): number {

@@ -484,7 +484,9 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
     const [canvasPage, setCanvasPage] = useState<PageGeometry | null>(null)
     const [editor, setEditor] = useState<Editor | null>(null)
     const controller = useMemo(() => new StudioController({
-        notebook, clientId: notebook.journal.authorUuid,
+        // Tabs can share a native author, but their object edits need
+        // different tie breakers when both observe the same timestamp.
+        notebook, clientId: crypto.randomUUID(),
         fontUrl: '/fonts/ShantellSans.ttf',
         onDeviceTextConflict: draft => {
             setConflict(draft)

@@ -2838,6 +2838,44 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
     } finally { cloud.stop() }
 })
 
+test('a tablet drag, a new label and an opacity change agree in any delivery order', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const { key } = relay.store.mintApiKey('user', 'script')
+    try {
+        for (const order of ['012', '021', '102', '120', '201', '210']) {
+            const profile = newNotebookKey('http://127.0.0.1:' + relay.port)
+            const open = () => Notebook.open(profile, async () => key, new MemoryStorage(), undefined, 'online')
+            const a = await open(), page = crypto.randomUUID()
+            const root = await a.stage(profile.library, 'new', blankNotebook(crypto.randomUUID(), 'Book', '', page))
+            await a.publish(root)
+            const label = canvasLabel('label')
+            await a.saveOps(root, page, [{ ...label, shape: { ...label.shape, coordinateSpace: 'page' } }])
+            await a.syncEditor()
+            const b = await open(), c = await open()
+            const shape = (await a.page(a.editorTip(), page)).overlay.shapes[0]!
+            const ref = shape.rendered[0]!.items[0]!
+            await a.saveOps(a.editorTip(), page, [{
+                type: 'transform-ink', items: [{ ref, points: [], translation: { x: 226, y: 0 } }],
+            }])
+            await b.saveOps(b.editorTip(), page, [canvasLabel('other')])
+            await c.saveOps(c.editorTip(), page, [{
+                type: 'set-opacity', shapeId: 'label', version: { ts: 5, actor: 'c' }, opacity: 0.5,
+            }])
+            for (const i of order) {
+                const writer = [a, b, c][+i]!
+                expect(await writer.syncEditor()).toEqual([])
+                writer.close()
+            }
+            const fresh = await open()
+            const { overlay, doc } = await fresh.page(fresh.editorTip(), page)
+            expect(overlay.shapes).toHaveLength(2)
+            expect(overlay.shapes.find(s => s.shapeId === 'label')).toMatchObject({ x: 154, opacity: 0.5 })
+            expect(auditOverlay(doc, overlay)).toEqual([])
+            fresh.close()
+        }
+    } finally { relay.stop() }
+})
+
 for (const reconnect of ['first', 'second', 'restart']) test('offline moves of one label survive reconnect via ' + reconnect, async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     const { key } = relay.store.mintApiKey('user', 'script')
@@ -2858,6 +2896,11 @@ for (const reconnect of ['first', 'second', 'restart']) test('offline moves of o
         const right = new OfflineSession(await b.editorPage(page), () => {})
         await left.apply([move(20)])
         await right.apply([move(30)])
+        if (reconnect === 'second') {
+            const back = move(10)
+            back.shape.version.ts = 4
+            await right.apply([back])
+        }
         await left.apply([move(40, 'left')])
         await right.apply([move(50, 'right')])
         if (reconnect !== 'first') a.close()
@@ -2870,7 +2913,7 @@ for (const reconnect of ['first', 'second', 'restart']) test('offline moves of o
         const fresh = await open(new MemoryStorage())
         expect(await fresh.pages(fresh.editorTip())).toEqual([first, page])
         const { doc, overlay } = await fresh.page(fresh.editorTip(), page)
-        expect(overlay.shapes.map(s => s.x).sort()).toEqual([30, 40, 50])
+        expect(overlay.shapes.map(s => s.x).sort()).toEqual([reconnect === 'second' ? 10 : 30, 40, 50])
         expect(auditOverlay(doc, overlay)).toEqual([])
         expect([...doc.tree().walk()].filter(([, item]) => item.kind === 'line')).toHaveLength(3)
         const history = await fresh.editorHistory(page)

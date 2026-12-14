@@ -48,7 +48,7 @@ export interface OverlayShape {
     coordinateSpace?: 'page'
     /** Browser shape opacity. Legacy records may omit it. */
     opacity?: number
-    /** Version of the explicit opacity write, when different from the shape version. */
+    /** Opacity changes independently of geometry. Older records use the shape version. */
     opacityVersion?: OpVersion
     /** Fractional paint order for a page-root browser shape. */
     browserIndex?: string
