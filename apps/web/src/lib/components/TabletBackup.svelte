@@ -70,7 +70,7 @@
         <p class="my-2">
             Leave the tablet connected and close the USB library tab. This check reads the files again without uploading anything.
         </p>
-        <ShellCommand command={'bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup" --before-reset'} />
+        <ShellCommand command={'bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"'} />
         <p class="my-2">
             <strong>Do not reset</strong> unless the check verifies every file and folder.
             If it fails, keep the originals on your tablet. If you edit a file after the check, back up again.

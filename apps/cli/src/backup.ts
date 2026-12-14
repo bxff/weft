@@ -566,7 +566,7 @@ export async function saveStockBackup(options: {
     if (!downloadComplete) log.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
     const blocked = usbImportBlocker(manifest)
     if (blocked) log.error(`${blocked}\nDo not reset the tablet. Keep the original files and the backup.`)
-    else if (downloadComplete) log.log('Keep the tablet connected. Before resetting, run the pre-reset check with this folder (weft restore --input BACKUP_FOLDER --before-reset).')
+    else if (downloadComplete) log.log('Keep the tablet connected. Before resetting, check this folder with weft restore --before-reset --input BACKUP_FOLDER.')
     return manifest
 }
 

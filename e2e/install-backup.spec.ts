@@ -27,7 +27,7 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     await expect(backup.getByRole('link', { name: 'http://10.11.99.1' })).toHaveAttribute('href', 'http://10.11.99.1')
     await expect(backup.getByText('.rmdoc', { exact: true })).toBeVisible()
     await expect(backup.getByText('100 MB per file')).toBeVisible()
-    await expect(backup.getByText('bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup" --before-reset')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByText('Do not reset', { exact: true })).toBeVisible()
     await expect(backup.getByText(/two folders under the same parent/)).toBeVisible()
     await expect(page.getByRole('list', { name: 'Developer Mode reset instructions' })).toHaveCount(0)

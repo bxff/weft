@@ -67,7 +67,7 @@ compatibility still need validation.
    Weft checkout, check every file and folder against the backup.
 
    ```sh
-   bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup" --before-reset
+   bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"
    ```
 
    **Do not reset if either command fails.** One archive over the

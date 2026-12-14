@@ -502,6 +502,7 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
     const sourceCatalogue = { pageId: sourcePage, content: content(sourcePage) }
     const restoredCatalogue = { pageId: restoredPage, content: content(restoredPage) }
     const stockBytes = archive(pdf, 'pdf', false, ink.serialize(), original, sourceCatalogue)
+    let current = stockBytes
     const name = 'Disposable annotated PDF'
     let haveFolder = true
     let savedId = pdf
@@ -522,7 +523,7 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
                 cursor = folder
                 return Response.json(savedId ? [entry(savedId, name, { Parent: folder, fileType: 'pdf' })] : [])
             }
-            if (path === `/download/${pdf}/rmdoc`) return new Response(stockBytes)
+            if (path === `/download/${pdf}/rmdoc`) return new Response(current)
             if (path === `/download/${second}/rmdoc`) return new Response(readback)
             if (path === '/upload') {
                 posts++
@@ -548,6 +549,10 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
     try {
         expect((await runCli(server.url.origin, '--output', output)).code).toBe(0)
         expect(await runRestore('--before-reset')).toEqual({ status: 0, err: '' })
+        // The USB inventory can stay unchanged while the PDF annotations change.
+        current = archive(pdf, 'pdf', false, RmDocument.empty(author).serialize(), original, sourceCatalogue)
+        expect(await runRestore('--before-reset')).toMatchObject({ status: 1, err: expect.stringContaining('Do not reset') })
+        current = stockBytes
         expect(await runRestore('--yes')).toEqual({ status: 0, err: '' })
         expect(posts).toBe(0)
         savedId = ''

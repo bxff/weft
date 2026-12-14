@@ -110,11 +110,11 @@ export async function restoreUsbBackup(options: {
             : 'This backup was incomplete. Restore requires a complete, verified backup.')
     }
     const blocked = usbImportBlocker(backup, options.toRoot)
-    if (blocked) throw Error(`${blocked}\nNo files were uploaded. Do not reset the tablet.`)
+    if (blocked) throw Error(`${blocked}\nNo files were uploaded.`)
     const tablet = await scanStockLibrary(origin, signal)
     const checkInventory = (items: StockItem[]) => {
         if (fingerprint(items) !== fingerprint([...backup.folders, ...backup.documents.map(row => row.document)])) {
-            throw Error('The tablet inventory differs from the backup. Do not reset. Make a new backup and check it again.')
+            throw Error('The tablet inventory differs from the backup. Make a new backup and check it again.')
         }
     }
     if (options.beforeReset) checkInventory(tablet)
@@ -129,6 +129,7 @@ export async function restoreUsbBackup(options: {
             const original = originals.get(entry.id)
             const copy = original ?? candidates.find(item => !verifiedCopies.has(item) && item.saved.payloadDigest === digest)
             if (!copy || verifiedCopies.has(copy) || copy.saved.payloadDigest !== digest) {
+                if (options.beforeReset) throw Error(`${candidates[0]!.label} differs from the backup. Make a new backup and check it again.`)
                 throw Error(`${candidates[0]!.label} already exists at its destination, but its native contents differ or there are extra copies. No files were uploaded.`)
             }
             verifiedCopies.add(copy)
@@ -146,13 +147,14 @@ export async function restoreUsbBackup(options: {
             if (typeof error === 'object' && error && 'code' in error && error.code === 'ENOENT') continue
             throw error
         }
-        if (options.beforeReset) throw Error(`A prior restore of ${item.label} is unconfirmed. Do not reset. Make a fresh backup in a new folder.`)
+        if (options.beforeReset) throw Error(`A prior restore of ${item.label} is unconfirmed. Make a fresh backup in a new folder.`)
         throw unconfirmed(path)
     }
     if (options.beforeReset) {
-        if (pending.length) throw Error('Some documents could not be verified. Do not reset.')
+        if (pending.length) throw Error('Some documents could not be verified.')
         checkInventory(await scanStockLibrary(origin, signal))
-        log.log(`Verified ${plan.length} documents and ${backup.folders.length} folders in My files. No uploads performed.`)
+        const count = (n: number, item: string) => `${n} ${item}${n === 1 ? '' : 's'}`
+        log.log(`Verified ${count(plan.length, 'document')} and ${count(backup.folders.length, 'folder')} in My files. No uploads performed.`)
         return
     }
     if (!pending.length) {
