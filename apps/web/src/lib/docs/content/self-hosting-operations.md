@@ -117,7 +117,9 @@ The [50-day window](/docs/library#free-sync) requires Clerk accounts and an inde
 2. Set `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` to the exact Clerk user IDs, separated by commas. Set `WEFT_FREE_SYNC_CAP_BYTES` to change the default 1 GiB cap. A lower account quota still applies.
 3. Restart the relay. An item can leave active storage only once the tablet and the restore match its full encrypted history. A newer save needs a newer backup.
 
-Keep the mounted restore unchanged while the relay runs. To replace it, stop the relay and mount a fresh verified restore that includes every archived item. Removing an account from the list stops new removals. Keep the restore mounted until all its files are back in active storage.
+To update the copy by hand, stop the relay and mount a fresh verified restore that includes every archived item. For automatic updates, set `WEFT_SYNC_WINDOW_REFRESH=1` with `WEFT_BACKUP_DIR`. Mount the recovery file’s directory as a separate writable volume. The relay verifies a new read-only copy after each backup and switches files between account exports.
+
+Removing an account from the list stops new removals. Keep the restore mounted until all its files are back in active storage.
 
 ### Check usage and change a quota
 

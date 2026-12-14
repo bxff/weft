@@ -3,6 +3,8 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
+  readFileSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -19,10 +21,25 @@ import { requireStorageHeadroom } from "./storage-headroom";
 // never consume the archives it may still need for recovery.
 export const BACKUP_SERIES = "backup-series";
 
-function syncPath(path: string): void {
+export function syncPath(path: string): void {
   const fd = openSync(path, "r");
   try { fsyncSync(fd); }
   finally { closeSync(fd); }
+}
+
+// Use the same verification for an offline restore and a replacement
+// read-only copy. No access grants or accounts are imported by this check.
+export function verifyRestoredHistory(db: Database, archive: string) {
+  const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
+  if (check.length !== 1 || check[0]?.quick_check !== "ok") {
+    throw new Error("Restored SQLite database did not pass quick_check");
+  }
+  const digest = EncryptedRevisions.backupDigest(db);
+  const summary = join(archive, "encrypted.sha256");
+  const stat = lstatSync(summary, { throwIfNoEntry: false });
+  if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest.checksum : digest.required) {
+    throw new Error("Encrypted history differs from the backup");
+  }
 }
 
 // A backup cannot know which devices were revoked after it was taken.

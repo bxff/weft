@@ -1,13 +1,13 @@
 import type { libraryUpgrades } from "./library-upgrades";
 import { constants, Database } from "bun:sqlite";
-import { existsSync, realpathSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, realpathSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { EncryptedRevisions, REVISION_OVERHEAD, type Recovery } from "./encrypted-revisions";
-import { hasStorageHeadroom } from "./storage-headroom";
+import { hasStorageHeadroom, requireStorageHeadroom } from "./storage-headroom";
 import { creemLedger } from "./creem-billing";
 import { SyncWindow, type WindowBilling } from "./sync-window";
-import { BACKUP_SERIES, publishBackup } from "./backup";
+import { BACKUP_SERIES, publishBackup, syncPath, verifyRestoredHistory } from "./backup";
 import { guardDeletionLedgerStartup, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY, type WitnessSnapshot } from "./offline-restore-ledger";
 import { durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge } from "./account-purge";
 
@@ -131,6 +131,54 @@ export class CloudStore {
       if (this.encrypted.markers().length) throw Error("Missing recovery snapshot");
       return;
     }
+    this.recovery = this.openRecovery(path);
+  }
+
+  /** Only called between account exports. A freeze always needs current
+   * tablet proof in addition to the independently verified copy. */
+  refreshRecovery(archive: string) {
+    const prior = this.recovery;
+    if (!prior) throw Error("Missing recovery snapshot");
+    prior.verify();
+    if (prior.path.startsWith(dirname(realpathSync(archive)) + sep)) throw Error("Keep recovery outside backup rotation");
+    const parent = dirname(prior.path);
+    const backup = join(archive, "weft.db");
+    requireStorageHeadroom(parent, this.storageReserve, lstatSync(backup).size);
+    const stage = mkdtempSync(join(parent, ".window-"));
+    let retainPrevious = false;
+    try {
+      const file = join(stage, "relay.db");
+      copyFileSync(backup, file);
+      chmodSync(file, 0o400);
+      syncPath(file);
+      // Close the trial reader before the rename. SQLite may still use
+      // the original path even for a read-only connection.
+      this.openRecovery(file, archive).close();
+      const rollback = join(stage, "previous.db");
+      prior.verify();
+      linkSync(prior.path, rollback);
+      renameSync(file, prior.path);
+      let next;
+      try {
+        syncPath(parent);
+        next = this.openRecovery(prior.path);
+      } catch (error) {
+        // A second filesystem error must not unlink the previous snapshot.
+        retainPrevious = true;
+        renameSync(rollback, prior.path);
+        retainPrevious = false;
+        syncPath(parent);
+        throw error;
+      }
+      // Preserve the handle shared with SyncWindow and its active proofs.
+      prior.close();
+      Object.assign(prior, next);
+    } finally {
+      if (!retainPrevious) rmSync(stage, { recursive: true, force: true });
+    }
+  }
+
+  private openRecovery(path: string, archive?: string): Recovery {
     if (!isAbsolute(path)) throw Error("Expected an absolute path to the recovery snapshot");
     const file = lstatSync(path, { bigint: true });
     const live = statSync(this.dbPath, { bigint: true });
@@ -149,11 +197,15 @@ export class CloudStore {
           [RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY].some(key => binding(source, key) !== binding(this.db, key))) {
         throw Error("Wrong recovery deployment");
       }
+      if (archive) {
+        if (binding(source, BACKUP_SERIES) !== binding(this.db, BACKUP_SERIES)) throw Error("Wrong backup series");
+        verifyRestoredHistory(source, archive);
+      }
       const log = EncryptedRevisions.open(source, true);
       const recovery = { log, path: realpathSync(path), verify, close: () => source.close() };
       verify();
       this.encrypted.reclaim(recovery);
-      this.recovery = recovery;
+      return recovery;
     } catch (error) {
       source.close();
       throw error;

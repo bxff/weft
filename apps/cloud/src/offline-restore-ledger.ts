@@ -1,8 +1,8 @@
 /** External intent mirror and offline replay for hosted account deletion. */
 import { Database } from "bun:sqlite";
-import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { BACKUP_SERIES, forgetRelayGrants } from "./backup";
+import { BACKUP_SERIES, forgetRelayGrants, verifyRestoredHistory } from "./backup";
 import { EncryptedRevisions } from "./encrypted-revisions";
 import { durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
 
@@ -260,10 +260,7 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
     mkdirSync(path + "-files");
     const db = new Database(path, { readwrite: true, create: false });
     try {
-      const check = db.query<{ quick_check: string }, []>("PRAGMA quick_check").all();
-      if (check.length !== 1 || check[0]?.quick_check !== "ok") {
-        throw new Error("Restored SQLite database did not pass quick_check");
-      }
+      verifyRestoredHistory(db, archive);
       const config = db.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?");
       const archiveDeployment = config.get(RESTORE_LEDGER_KEY)?.value;
       const archiveWitness = config.get(RESTORE_WITNESS_KEY)?.value;
@@ -271,13 +268,6 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
       if ((archiveDeployment !== ledger?.deployment && !(adoption && archiveDeployment === undefined)) ||
           (archiveWitness !== ledger?.witness?.binding && !adoption)) {
         throw new Error("Wrong archive identity or deletion witness");
-      }
-      // Earlier previews lack the summary. Check each packet in either case.
-      const digest = EncryptedRevisions.backupDigest(db);
-      const summary = join(archive, "encrypted.sha256");
-      const stat = lstatSync(summary, { throwIfNoEntry: false });
-      if (stat ? !stat.isFile() || stat.size !== 64 || readFileSync(summary, "utf8") !== digest.checksum : digest.required) {
-        throw new Error("Encrypted history differs from the backup");
       }
       initAccountPurge(db);
       if (ledger && ledgerPath) {

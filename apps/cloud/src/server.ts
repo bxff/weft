@@ -194,6 +194,10 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       try {
         const published = store.backup(backupDir);
         store.pruneBackups(backupDir, keep, published);
+        if (!activeExports.size && process.env.WEFT_SYNC_WINDOW_REFRESH === "1") {
+          try { store.refreshRecovery(published); }
+          catch (e) { console.error("weft-cloud: could not refresh the Free recovery copy:", e); }
+        }
       } catch (e) {
         console.error("weft-cloud: backup failed:", e);
       }
