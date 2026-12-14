@@ -428,16 +428,13 @@ impl Directory {
         for entry in additions {
             if let Some(book) = &entry.book {
                 if !self.local.deferred.contains_key(&book.library) {
-                    let log = self
-                        .local
-                        .books
-                        .get(&entry.document)
-                        .and_then(|p| p.log.as_ref())
-                        .ok_or_else(invalid)?;
+                    let pending = self.local.books.get_mut(&entry.document).ok_or_else(invalid)?;
+                    let upload = pending.upload.take().ok_or_else(invalid)?;
+                    let log = pending.log.as_ref().ok_or_else(invalid)?;
                     self.retry_after = Some(entry.document.clone());
                     if !self
                         .relay
-                        .stage_book(&mut registration, &head, log, &entry)
+                        .stage_book(&mut registration, &head, log, &entry, upload)
                         .await?
                     {
                         continue;

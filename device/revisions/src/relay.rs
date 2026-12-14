@@ -267,6 +267,39 @@ impl Row<Vec<u8>> {
     }
 }
 
+/// A validated prefix and, if the writer advanced, its proposed merge.
+/// The next scan can discard either without changing the journal.
+pub struct FirstSave {
+    through: usize,
+    proposal: Option<Row<Vec<u8>>>,
+}
+
+impl FirstSave {
+    pub fn prepare(log: &Journal, book: &crate::directory::Book, writer: &str) -> io::Result<Self> {
+        // Include the writer's first receipt even if it has no edits.
+        // A backup taken as soon as the book appears must cover it too.
+        let last = log.ids().position(|id| id == writer).ok_or_else(invalid)?;
+        let proposal = match log.prepare_merge(writer)? {
+            Some((parent, packet)) if parent == book.revision => Some(Row {
+                id: Vault::id(&packet),
+                branch: book.library.clone(),
+                parent,
+                packet,
+            }),
+            Some(_) => return Err(invalid()),
+            None => None,
+        };
+        Ok(Self {
+            through: last + 1,
+            proposal,
+        })
+    }
+
+    pub fn indexed(&self) -> Option<String> {
+        self.proposal.as_ref().map(|row| row.id.clone())
+    }
+}
+
 /// First saves and the directory row that makes them reachable commit
 /// together. Large packets wait in temporary relay storage until then.
 #[derive(Default)]
@@ -785,26 +818,19 @@ impl Relay {
         })
     }
 
-    /// Freeze the prefix through the validated live tip. A later pen save
-    /// stays on the local writer until membership is confirmed.
+    /// Freeze the prefix through the inspected save. Keep its merge out of
+    /// the journal until the relay confirms the registration, even on retry.
     pub async fn stage_book(
         &self,
         registration: &mut Registration,
         head: &str,
         disk: &Mutex<Journal>,
         entry: &crate::directory::Entry,
+        initial: FirstSave,
     ) -> io::Result<bool> {
         let book = entry.book.as_ref().ok_or_else(invalid)?;
-        let tip = entry.indexed.as_ref().unwrap_or(&book.revision);
-        let end = Storage::Tablet(disk).with(|log| {
-            if !log.history().live_range(&book.library, &book.revision, tip) {
-                return Err(invalid());
-            }
-            log.ids()
-                .position(|id| id == tip)
-                .map(|i| i + 1)
-                .ok_or_else(invalid)
-        })?;
+        let FirstSave { through, proposal } = initial;
+        let end = through + usize::from(proposal.is_some());
         // A long offline history gets its own transaction. Keep inline
         // packets and references under the relay's 1 MiB request limit.
         if !registration.rows.is_empty() && registration.rows.len() + end >= 128 {
@@ -818,8 +844,10 @@ impl Relay {
         let inline = if end >= 128 { (384 << 10) / end } else { SMALL };
         let mut rows = Vec::with_capacity(end);
         let mut staged = registration.staged_bytes;
-        for index in 0..end {
-            let row = Storage::Tablet(disk).with(|log| Row::local(log, &log.ids()[index]))?;
+        let prefix =
+            (0..through).map(|i| Storage::Tablet(disk).with(|log| Row::local(log, &log.ids()[i])));
+        for row in prefix.chain(proposal.map(Ok)) {
+            let row = row?;
             if row.packet.len() > inline {
                 staged += row.packet.len();
                 if !registration.rows.is_empty() && staged > 192 << 20 {

@@ -882,6 +882,12 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
         directory
             .mirror(&[], &reg, &stock, &|| true, false, (&sync, &mut added))
             .await?;
+        // Even after a lost reply, another scan cannot insert an unconfirmed
+        // merge into the published branch of the local journal.
+        if let Some(book) = directory.local.books.get(doc) {
+            let log = book.log.as_ref().unwrap().lock().unwrap();
+            assert!(book.initial(&log)?.is_some());
+        }
         Ok::<_, io::Error>(())
     };
     create("12345678-0000-4000-a000-000000000001")?;
@@ -905,6 +911,11 @@ async fn pending_stock_capture_can_advance_offline() -> io::Result<()> {
     assert!(health.get("sourceOversized").is_none());
     // Discovery can prepare the listing, but the child cannot upload on its own.
     assert!(reg.lock().unwrap()[doc].1.paused());
+    fs::write(
+        &meta,
+        br#"{"type":"DocumentType","parent":"","visibleName":"Updated"}"#,
+    )?;
+    pass().await?;
     let snapshot = fs::read(&meta)?;
     fs::write(&remote, &snapshot)?;
     pass().await?;

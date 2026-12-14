@@ -878,6 +878,8 @@ test('the tablet defers old books and rotates verified history, then returns bot
         await until(() => !!entry(prior))
         await stop()
         const original = await library.open(prior)
+        // A backup taken at first visibility includes the tablet writer, too.
+        expect(cloud.store.encrypted.sequence('user', original.library)).toBe(2)
         original.book.close()
         const pinned = await library.verifiedKeyFile()
         cloud.store['db'].run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, deployment])

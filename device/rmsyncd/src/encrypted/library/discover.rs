@@ -13,7 +13,7 @@ pub(super) struct Pending {
     #[serde(skip)]
     stock_files: Files,
     #[serde(skip)]
-    pub incomplete: Option<String>,
+    pub upload: Option<weft_revisions::relay::FirstSave>,
     #[serde(skip)]
     pub log: Option<Arc<Mutex<Journal>>>,
     #[serde(skip)]
@@ -153,7 +153,7 @@ impl Pending {
             kind,
             stock: store.stock_owns_index,
             stock_files: Files::new(),
-            incomplete: None,
+            upload: None,
             log: None,
             task: None,
             target: None,
@@ -276,12 +276,9 @@ impl Pending {
         Ok(())
     }
 
-    fn candidate(&mut self, doc: &str) -> io::Result<Option<Entry>> {
-        let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
-            return Ok(None);
-        };
-        // The original writer forks immediately after the first complete
-        // capture. Do not wait for a quiet pen or use a multipart fragment.
+    // The fork identifies the completed initial capture, even for multipart
+    // books. All edits made before registration remain on the same writer.
+    pub(super) fn initial<'a>(&self, log: &'a Journal) -> io::Result<Option<(&'a str, String)>> {
         let Some((writer, first)) = log
             .ids()
             .filter_map(|id| log.route(id))
@@ -290,41 +287,38 @@ impl Pending {
             return Ok(None);
         };
         let h = log.history();
-        if !h.live_contains(&self.library, first) {
+        if h.head(&self.library).as_deref() != Some(first) {
             return Err(invalid());
         }
-        verify_member(&log, first, doc, Some(&self.kind))?;
-        let first = first.to_owned();
-        let mut tip = h.head(&self.library).ok_or_else(invalid)?;
-        let source = h.head(writer).ok_or_else(invalid)?;
-        if self.incomplete.as_ref() == Some(&source) {
+        Ok(Some((first, h.head(writer).ok_or_else(invalid)?)))
+    }
+
+    fn candidate(&mut self, doc: &str) -> io::Result<Option<Entry>> {
+        let Some(mut log) = self.log.as_ref().and_then(|log| log.try_lock().ok()) else {
             return Ok(None);
-        }
-        // Normally the first save is enough. A replacement from stock, a
-        // rename or a late photo must be included before we list this book.
-        let listing = |id| -> io::Result<_> {
-            let metadata = log.read(id, "metadata")?.ok_or_else(invalid)?;
-            Listing::read(&serde_json::from_slice(&metadata)?).ok_or_else(invalid)
         };
-        if self.stock || self.incomplete.is_some() || listing(&source)? != listing(&tip)? {
-            if let Some((_, bytes)) = log.prepare_merge(&source)? {
-                tip = Vault::id(&bytes);
-                log.append(&tip, &bytes)?;
-            }
-        }
-        check_pages(&mut log, &tip).inspect_err(|_| self.incomplete = Some(source))?;
+        let Some((first, tip)) = self.initial(&log)? else {
+            return Ok(None);
+        };
+        let first = first.to_owned();
+        verify_member(&log, &tip, doc, Some(&self.kind))?;
+        check_pages(&mut log, &tip)?;
         let bytes = log.read(&tip, "metadata")?.ok_or_else(invalid)?;
+        let book = Book {
+            library: self.library.clone(),
+            key: self.key.clone(),
+            kind: self.kind.clone(),
+            revision: first,
+        };
+        let upload = weft_revisions::relay::FirstSave::prepare(&log, &book, &tip)?;
+        let indexed = upload.indexed();
+        self.upload = Some(upload);
         Ok(Some(Entry {
             document: doc.to_owned(),
             excluded: false,
             metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
-            indexed: (tip != first).then_some(tip),
-            book: Some(Book {
-                library: self.library.clone(),
-                key: self.key.clone(),
-                kind: self.kind.clone(),
-                revision: first,
-            }),
+            indexed,
+            book: Some(book),
         }))
     }
 }

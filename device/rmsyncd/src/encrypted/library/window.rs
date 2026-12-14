@@ -92,22 +92,10 @@ impl Directory {
                 waiting.insert(scope.clone());
                 continue;
             };
-            let Some((_, first)) = log
-                .ids()
-                .filter_map(|id| log.route(id))
-                .find(|(b, _)| *b != scope)
-            else {
+            let Some((first, tip)) = pending.initial(&log)? else {
                 continue;
             };
-            let h = log.history();
-            if !h.live_contains(scope, first) {
-                return Err(invalid());
-            }
-            // A rename, another save or a late photo can arrive before the
-            // directory reply. Resume the same writer, even if the first
-            // listing no longer matches the files on disk.
-            let changed = pending.incomplete.is_some()
-                || !h.replica_tips().map_err(io::Error::other)?.is_empty();
+            let changed = log.history().needs_merge(&tip).map_err(io::Error::other)?;
             if !changed && !additions.iter().any(|e| &e.document == doc) {
                 continue;
             }
