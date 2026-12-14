@@ -515,11 +515,11 @@ fn trash_files(
             files
         }
         Some("DocumentType") => {
-            let files = inventory(root, doc)?;
-            let content = serde_json::from_slice(&discover::read(&files["content"].0)?)?;
-            weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
-                .map_err(io::Error::other)?;
-            files
+            // A hidden download may be incomplete. Archive every present
+            // file privately so stock can fetch the rest on its next pass.
+            let mut files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
+            add(&mut files, "metadata".into(), path)?;
+            scan_pages(files, root, doc)?
         }
         _ => return Err(invalid()),
     };
@@ -1293,6 +1293,52 @@ async fn stock_fetches_missing_ancestors_before_offering_moves() -> io::Result<(
         );
         assert_eq!(added.len(), if ready { 4 } else { 0 });
         assert!(other.exists());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_downloads_can_fetch_missing_files() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let doc = "00000000-1111-2222-3333-444444444444";
+    let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+    let content = br#"{"fileType":"pdf","pages":["10000000-1111-2222-3333-444444444444"]}"#;
+    let path = |ext: &str| live.path().join(format!("{doc}.{ext}"));
+    fs::write(path("metadata"), metadata)?;
+    fs::write(path("metadata.remote"), metadata)?;
+    for stage in 0..3 {
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        dir.hidden.insert(doc.into());
+        if stage == 1 {
+            fs::write(path("content"), content)?;
+        }
+        if stage == 2 {
+            fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+        }
+        let mut additions = vec![];
+        let registry = Registry::default();
+        assert!(
+            !dir.mirror(
+                &[],
+                &registry,
+                &stock,
+                &|| true,
+                true,
+                (&sync, &mut additions)
+            )
+            .await?
+        );
+        assert!(additions.is_empty() && registry.lock().unwrap().is_empty());
+        let (branch, log) = dir
+            .local_history("trash", &dir.relay.writer, doc, true)?
+            .unwrap();
+        let tip = log.history().head(&branch).unwrap();
+        assert!(log.matches_entry(&tip, "metadata", metadata));
+        assert!(log.matches_entry(&tip, "remote/metadata", metadata));
+        if stage >= 1 {
+            assert!(log.matches_entry(&tip, "content", content));
+        }
     }
     Ok(())
 }

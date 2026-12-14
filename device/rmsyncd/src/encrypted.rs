@@ -1356,4 +1356,90 @@ mod tests {
         assert_eq!(fs::read(&tree)?, b"stock");
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupted_delivery_preserves_independent_edits() -> io::Result<()> {
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "00000000-1111-2222-3333-444444444445";
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let metadata = |title: &str| {
+            format!(r#"{{"type":"DocumentType","parent":"","visibleName":"{title}"}}"#).into_bytes()
+        };
+        let content = |cover: i32| {
+            format!(r#"{{"fileType":"pdf","pages":["{page}"],"coverPageNumber":{cover}}}"#).into_bytes()
+        };
+        for (key, successor) in [("metadata", false), ("content", false), ("metadata", true)] {
+            let root = tempfile::tempdir()?;
+            let home = tempfile::tempdir()?;
+            let state = test_state(Store::new(root.path().canonicalize()?));
+            let open = || Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+            let mut log = open()?;
+            let path = |k: &str| root.path().join(format!("{doc}.{k}"));
+            fs::write(path("metadata"), metadata("A"))?;
+            fs::write(path("content"), content(-1))?;
+            fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+            let files = inventory(root.path(), doc)?;
+            log.capture(
+                &main,
+                std::iter::once(Ok(("document".into(), doc.as_bytes().to_vec())))
+                    .chain(changed_files(&files, &Files::new())),
+                || Ok(()),
+            )?;
+            let base = log.history().head(&main).unwrap();
+            log.receive(&base, &log.packet(&base)?, &main, "new")?;
+            log.fork_writer(&writer, Some(&base))?;
+            let before = log.history().head(&writer).unwrap();
+            let file = if key == "metadata" {
+                metadata("B")
+            } else {
+                content(0)
+            };
+            log.capture(&main, [Ok((key.into(), file))], || Ok(()))?;
+            let next = log.history().head(&main).unwrap();
+            log.receive(&next, &log.packet(&next)?, &main, &base)?;
+            let receipt = log.delivery(&writer, false)?.unwrap();
+            log.stage_delivery(&receipt)?;
+            drop(log);
+
+            // Both files advanced before the companion could acknowledge one.
+            let latest = metadata(if successor { "C" } else { "B" });
+            fs::write(path("metadata"), &latest)?;
+            fs::write(path("content"), content(0))?;
+            let local = Local {
+                state: &state,
+                writer: Some(&writer),
+                stock: None,
+                wake: &tokio::sync::Notify::new(),
+                deliver: true,
+            };
+            let mut book = Notebook {
+                document: doc.into(),
+                library: main.clone(),
+                kind: Some("pdf".into()),
+                journal: Arc::new(Mutex::new(open()?)),
+                relay: None,
+                stamps: Files::new(),
+                indexed: None,
+            };
+            let result = book.update(local).await;
+            assert_eq!(fs::read(path("metadata"))?, latest);
+            assert_eq!(fs::read(path("content"))?, content(0));
+            drop(book);
+            let log = open()?;
+            let tip = log.history().head(&writer).unwrap();
+            if successor {
+                assert!(result.is_err() && tip == before);
+                assert!(log.delivery(&writer, true)?.is_some());
+            } else {
+                result?;
+                assert!(log.delivery(&writer, true)?.is_none());
+                assert!(log.matches_entry(&tip, "content", &content(0)));
+                assert!(log.matches_entry(&tip, "metadata", &latest));
+                assert!(log.history().needs_merge(&tip).unwrap());
+                assert!(log.prepare_merge(&tip)?.is_some());
+            }
+        }
+        Ok(())
+    }
 }

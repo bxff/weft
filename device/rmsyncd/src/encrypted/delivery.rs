@@ -596,6 +596,15 @@ impl Notebook {
         delivery: &Delivery,
         pages: &PageChanges,
     ) -> io::Result<Files> {
+        // A completed rename has no page or background dependency. Check
+        // the installed metadata and destination, then let the next capture
+        // journal any catalogue edits made before the acknowledgement.
+        if let [change] = changes {
+            if matches!(change.target_file, Target::Metadata(_)) && change.installed()? {
+                change.check_destination(store, &self.document)?;
+                return document_files(&store.xochitl_dir, &self.document);
+            }
+        }
         let mut files = inventory(&store.xochitl_dir, &self.document)?;
         let (path, stamp) = files.get("content").ok_or_else(invalid)?;
         let bytes = read_stamped(path, stamp)?;
