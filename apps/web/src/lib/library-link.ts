@@ -34,6 +34,11 @@ export function signInPath() {
     return '/library'
 }
 
+export function selfHostSignIn(settings: boolean) {
+    const next = settings ? '/settings' : signInPath()
+    location.replace(next === '/library' ? '/login' : '/login?next=' + encodeURIComponent(next))
+}
+
 export function resumedPlace() {
     try {
         const hash = sessionStorage.getItem(pending)

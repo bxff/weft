@@ -1,7 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
     import { replaceState } from '$app/navigation'
-    import { legacyPlace, resumedPlace, signInPath } from '$lib/library-link'
+    import { legacyPlace, resumedPlace, selfHostSignIn, signInPath } from '$lib/library-link'
     import { clerkEnabled, signIn } from '$lib/auth'
     import { watchAccess, type Access } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
@@ -38,8 +38,8 @@
         }
         if (!next && (!navigator.onLine || access?.localOnly)) reconnect = true
         else if (!next && !clerkEnabled()) {
-            const target = !access && !settings && signInPath()
-            location.replace(target && target.includes('#') ? '/login?next=' + encodeURIComponent(target) : '/login')
+            if (access) location.replace('/login')
+            else selfHostSignIn(settings)
         }
         access = next
         ready = true

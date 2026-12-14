@@ -94,7 +94,7 @@ Ledger recovery replays subsequent deletions. Point `CLOUD_DB` at the restored `
 
 The restore command resets passwords for encrypted libraries, passkeys, recovery codes, browser access, tablet pairings and API keys. A backup can predate a revocation. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
 
-Check `/api/health`, then sign in and open **Settings**. Choose **Use this browser’s key** if available, or **Recover from a file** and select a matching `.weft-key` or `tablet.json`. A file that requires a newer revision than the backup will fail verification. Use a more recent backup in that case. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
+Check `/api/health`, then open **Settings** in a browser you used before the restore. Sign in again if prompted. Signing out first removes the key from that browser. Choose **Use this browser’s key** if available, or **Recover from a file** and select a matching `.weft-key` or `tablet.json`. A file that requires a newer revision than the backup will fail verification. Use a more recent backup in that case. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
 
 ### Account exports
 

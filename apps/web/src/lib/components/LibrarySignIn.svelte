@@ -1,5 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte'
+    import { clerkEnabled } from '$lib/auth'
+    import { selfHostSignIn } from '$lib/library-link'
     import type { Access } from '$lib/keys'
     import LibraryPassword from './LibraryPassword.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
@@ -60,7 +62,10 @@
             if (manual) return
             const file = await account.saved()
             if (file) show(await recover(file))
-        } catch {
+        } catch (cause) {
+            // A restored relay rejects old sessions. Signing out here would erase the local key.
+            if ((cause as { status?: number })?.status === 401 && access.current() && !clerkEnabled())
+                return selfHostSignIn(settings)
             error = 'Couldn’t open your library. Check your connection and try again.'
         } finally { busy = false }
     }
