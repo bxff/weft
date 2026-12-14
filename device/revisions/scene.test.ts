@@ -121,6 +121,24 @@ test('concurrent root text additions retain the original clocks and implicit cha
     expect(merge(base, local, merged).serialize()).toEqual(merged.serialize())
 })
 
+test('two offline deletions can split the same native text at different character IDs', () => {
+    const doc = RmDocument.empty(owner)
+    createRootText(doc)
+    insertText(doc, null, 'ab🖋def', { authorUuid: owner })
+    const ids = rootTextCharPositions(doc.rootTextBlock!.text).map(c => c.id)
+    const { base, local, head } = branches(doc)
+    deleteText(local, [ids[1]!])
+    deleteText(head, [ids[4]!])
+    for (const [a, b] of [[local, head], [head, local]] as const) {
+        const saved = merge(base, a, b)
+        const text = saved.rootTextBlock!.text
+        expect(linearizeRootText(text)[0]!.spans.map(s => s.text).join('')).toBe('a🖋df')
+        expect(rootTextCharPositions(text).map(c => c.id)).toEqual(ids)
+        expect(rootTextCharPositions(text).filter(c => c.deleted).map(c => c.id)).toEqual([ids[1]!, ids[4]!])
+        expect(merge(base, a, saved).serialize()).toEqual(saved.serialize())
+    }
+})
+
 test('editing one of two concurrent text runs keeps the other in place after reopening', () => {
     const doc = RmDocument.empty(owner)
     createRootText(doc)

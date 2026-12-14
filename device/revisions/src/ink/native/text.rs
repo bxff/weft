@@ -231,6 +231,38 @@ impl Runs<'_> {
         Some(())
     }
 
+    // A deletion cuts a native string into runs. The two editors need
+    // not cut at the same clocks. Keep the wire bytes for every intact run.
+    fn partition(&self, cuts: &BTreeSet<Key>) -> Option<Self> {
+        let mut result = Self::default();
+        for mut run in self.0.values().copied() {
+            let start = run.links.id;
+            for &id in cuts.range((start.0, start.1 + 1)..(start.0, run.end())) {
+                require(!run.opaque && run.format.is_none())?;
+                let len = id.1 - run.links.id.1;
+                let mut front = run;
+                front.len = len;
+                front.links.right = id;
+                run.len -= len;
+                run.links.id = id;
+                run.links.left = (id.0, id.1 - 1);
+                if front.links.deleted > 0 {
+                    front.links.deleted = len.try_into().ok()?;
+                    run.links.deleted -= front.links.deleted;
+                } else {
+                    let at = run.value.char_indices().nth(len as usize)?.0;
+                    (front.value, run.value) = run.value.split_at(at);
+                    require(!run.value.starts_with('\u{feff}'))?;
+                    front.wire = &[];
+                    run.wire = &[];
+                }
+                result.0.insert(front.links.id, front);
+            }
+            result.0.insert(run.links.id, run);
+        }
+        Some(result)
+    }
+
     fn combine(&self, old: &Self, head: &Self, table: &Table) -> Option<Self> {
         self.validate(old)?;
         if self == head || self == old {
@@ -252,26 +284,29 @@ impl Runs<'_> {
         }
         head.validate(old)?;
         require(!head.stored(table) && !self.stored(table))?;
-        let mut result = head.clone();
-        for (&id, run) in &self.0 {
-            let before = old.0.get(&id);
-            let live = head.0.get(&id);
-            if before == Some(run) || live == Some(run) {
-                continue;
-            }
-            if let Some(peer) = live {
-                require(
-                    before.is_some()
-                        && peer.len == run.len
-                        && peer.links.left == run.links.left
-                        && peer.links.right == run.links.right,
-                )?;
-                if peer.links.deleted > 0 {
+        let cuts = [old, self, head]
+            .into_iter()
+            .flat_map(|page| {
+                page.0
+                    .values()
+                    .flat_map(|r| [r.links.id, (r.links.id.0, r.end())])
+            })
+            .collect();
+        let spans: Ranges = old.0.iter().map(|(&id, r)| (id, r.end())).collect();
+        let mut result = head.partition(&cuts)?;
+        for (id, run) in self.partition(&cuts)?.0 {
+            if let Some(peer) = result.0.get(&id) {
+                if peer == &run {
                     continue;
                 }
-                require(run.links.deleted > 0 && live == before)?;
+                // Both inputs already validated every original character
+                // and its origins. A new identity still has to agree exactly.
+                require(covering(&spans, id).is_some() && peer.len == run.len)?;
+                if peer.links.deleted > 0 || run.links.deleted == 0 {
+                    continue;
+                }
             }
-            result.0.insert(id, *run);
+            result.0.insert(id, run);
         }
         result
             .0
@@ -437,7 +472,15 @@ impl<'a> Text<'a> {
                         for run in self.runs.0.values() {
                             w.sub(0x0c, |w| {
                                 run.links.write(w);
-                                w.data.extend(run.wire)
+                                if run.wire.is_empty() && !run.value.is_empty() {
+                                    w.sub(0x6c, |w| {
+                                        w.var(run.value.len() as u64);
+                                        w.data.push(1);
+                                        w.data.extend(run.value.as_bytes());
+                                    });
+                                } else {
+                                    w.data.extend(run.wire)
+                                }
                             });
                         }
                     })
