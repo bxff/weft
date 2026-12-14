@@ -547,7 +547,11 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
         let doc = name.split('.').next().unwrap();
-        if !uuid(doc) {
+        // Thumbnail caches can outlive the document. They never establish
+        // a stock notebook or require a capture of their own.
+        if !uuid(doc)
+            || name.strip_suffix(".thumbnails") == Some(doc) && entry.file_type()?.is_dir()
+        {
             continue;
         }
         let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
@@ -555,8 +559,7 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             files.markers.insert(marker.into());
             continue;
         }
-        files.backing |= name != doc
-            && (name.strip_suffix(".thumbnails") != Some(doc) || !entry.file_type()?.is_dir());
+        files.backing |= name != doc;
         files.metadata |= name.strip_suffix(".metadata") == Some(doc);
         if name.strip_suffix(".metadata.remote") == Some(doc) {
             files.blocked |= add(&mut files.siblings, "metadata".into(), entry.path()).is_err();
@@ -661,8 +664,13 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     };
     assert!(!pass(true, false).await?);
     assert!(pass(false, true).await.is_err());
-    fs::create_dir(live.path().join(format!("{doc}.thumbnails")))?;
-    assert!(pass(true, false).await.is_err());
+    let cache = live
+        .path()
+        .join("10000000-1111-2222-3333-444444444444.thumbnails");
+    fs::create_dir(&cache)?;
+    fs::write(cache.join("cover.png"), b"cached")?;
+    assert!(!pass(true, false).await?);
+    assert_eq!(fs::read(cache.join("cover.png"))?, b"cached");
     assert!(!file.exists());
     // A damaged trash journal holds the stock worker across passes,
     // but does not prevent the unrelated folder being installed.
