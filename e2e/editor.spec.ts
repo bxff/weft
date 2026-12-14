@@ -128,8 +128,22 @@ test('recover editable shapes on a tablet duplicate without redrawing the page',
     await page.getByRole('menuitem', { name: 'Recover shapes' }).click()
     await page.getByLabel('Original notebook').selectOption({ index: 1 })
     await button(page, 'Check pages').click()
+    // Lose the successful reply and the immediate readback. The same
+    // approval must confirm the save without publishing a second one.
+    let writes = 0, disconnected = false
+    await page.route('**/api/encrypted/**', async route => {
+        if (disconnected) return route.abort()
+        if (route.request().method() !== 'PUT') return route.continue()
+        expect((await route.fetch()).ok()).toBe(true)
+        disconnected = ++writes === 1
+        return route.abort()
+    })
+    await button(page, 'Copy editable shapes').click()
+    await expect(page.getByText(/Couldn’t confirm the copy/)).toBeVisible()
+    disconnected = false
     await button(page, 'Copy editable shapes').click()
     await openNotebook(page, 'Copy')
+    expect(writes).toBe(1)
     await expect(page.locator('.tl-shape[data-shape-type=text]')).toHaveText('Keep me editable')
 })
 

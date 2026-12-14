@@ -2584,8 +2584,8 @@ export class Notebook {
     async [duplicate](original: Notebook, approved?: ShapeMatch): Promise<ShapeMatch> {
         const mismatch = Object.assign(Error('Each page must match once, without photos or existing shapes on the copy.'), { status: 422 })
         const stale = Object.assign(Error('Sync both notebooks and check the pages again.'), { status: 409 })
-        const scan = async (book: Notebook) => {
-            const tip = book.head(book.library)!
+        const scan = async (book: Notebook, tip = book.head(book.library)!) => {
+            if (!book.covers(tip, book.head(book.library)!)) throw stale
             const pages = await book.pages(tip)
             if (!pages.length || pages.length > 32) throw mismatch
             const templates = await book.read(tip, 'pagedata')
@@ -2606,7 +2606,7 @@ export class Notebook {
             }
             return { tip, files }
         }
-        const from = await scan(original), to = await scan(this)
+        const from = await scan(original, approved?.source), to = await scan(this, approved?.target)
         if (from.files.size !== to.files.size) throw mismatch
         const edits: [string, Uint8Array | undefined, Uint8Array][] = []
         let shapes = 0
@@ -2624,6 +2624,19 @@ export class Notebook {
         if (!shapes) throw mismatch
         const match = { source: from.tip, target: to.tip, shapes, pages: to.files.size }
         if (approved && (approved.source !== from.tip || approved.target !== to.tip)) throw stale
+        const head = this.head(this.library)!
+        if (approved && head !== to.tip) {
+            // The first save after approval is the receipt. A later edit or
+            // restore must never make a retry copy those shapes a second time.
+            const [saved] = this.index.revisions_since(head, to.tip)
+            if (!saved || this.index.restored_from(saved)) throw stale
+            const keys = new Set(this.index.changed_keys(saved))
+            if (keys.size !== edits.length) throw stale
+            for (const [key, , bytes] of edits) {
+                if (!keys.has(key) || !sameBytes(await this.read(saved, key) ?? null, bytes)) throw stale
+            }
+            return match
+        }
         if (this.store instanceof IdbStorage && !globalThis.navigator?.locks) throw Error('Recovery requires Web Locks')
         return this.withEditor(async () => {
             for (const [book, tip] of [[original, from.tip], [this, to.tip]] as const) {

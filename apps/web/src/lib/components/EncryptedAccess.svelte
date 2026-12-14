@@ -566,7 +566,7 @@
                 if (editing?.kind !== 'recover') return
                 const { item, match } = editing
                 const approved = match?.original === action.recover ? match : undefined
-                editing = { kind: 'recover', item }
+                if (!approved) editing = { kind: 'recover', item }
                 const result = await library!.recoverShapes(action.recover, item.document, approved)
                 if (!current()) return
                 if (approved) {
@@ -713,6 +713,10 @@
         } catch (cause) {
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
+            if (typeof action === 'object' && 'recover' in action && editing?.kind === 'recover' &&
+                [409, 422].includes((cause as { status?: number })?.status ?? 0)) {
+                editing = { kind: 'recover', item: editing.item }
+            }
             if (typeof action === 'object' && 'sync' in action) {
                 await library?.refresh(signal).catch(() => {})
                 if (current() && library) {
