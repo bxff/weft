@@ -478,18 +478,24 @@ impl PageMerge {
             let overlay = format!("{}/overlay", page(&self.key));
             // A native save may include metadata adjusted for the file the
             // tablet saw. Apply that adjustment to the resolved ink instead.
-            let derived = prior == incoming
-                || self
-                    .baseline
+            let original = self.baseline.as_deref().zip(prior.as_deref());
+            let derived = |page: &[u8], shapes: &[u8]| {
+                original.is_some_and(|(base, old)| {
+                    overlay::reconcile_overlay(base, page, old).as_deref() == Some(shapes)
+                })
+            };
+            let native = prior == incoming
+                || incoming
                     .as_deref()
-                    .zip(prior.as_deref())
-                    .zip(incoming.as_deref())
-                    .is_some_and(|((base, old), new)| {
-                        overlay::reconcile_overlay(base, &self.draft, old).as_deref() == Some(new)
-                    });
-            if let Some(bytes) = current.as_ref().filter(|_| derived) {
-                let repaired =
-                    overlay::reconcile_overlay(&self.live, &ink, bytes).ok_or(PROJECTION)?;
+                    .is_some_and(|new| derived(&self.draft, new));
+            if let Some(bytes) = current.as_ref().filter(|_| native) {
+                // Two native edits can each change which glyphs the other
+                // would repair. Reconcile the final ink once from their
+                // common shape only if neither editor changed its source.
+                let (page, shapes) = original
+                    .filter(|_| prior != current && derived(&self.live, bytes))
+                    .unwrap_or((&self.live, bytes));
+                let repaired = overlay::reconcile_overlay(page, &ink, shapes).ok_or(PROJECTION)?;
                 changes.patch(overlay, Some(bytes), Some(&repaired), true)?;
             } else {
                 let (result, obsolete) = overlay::merge_overlay(

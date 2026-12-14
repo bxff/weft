@@ -228,14 +228,19 @@ impl Shape {
                 }
                 return Some(());
             }
-        } else if repair && last.is_some_and(|end| cut.iter().all(|&i| i > end)) {
+        }
+        // Even a detached label must not bring an erased suffix back
+        // when the user reattaches it.
+        if repair && !cut.is_empty() && last.is_some_and(|end| cut.iter().all(|&i| i > end)) {
             let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
             if props
                 .get_mut("richText")
                 .is_some_and(|text| erase_glyphs(text, &mut cut))
             {
                 self.props = serde_json::value::to_raw_value(&props).ok()?;
-                return Some(());
+                if shift.is_none() {
+                    return Some(());
+                }
             }
         }
         self.data["state"] = "detached".into();

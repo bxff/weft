@@ -103,6 +103,14 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
         let bytes = next.write(&table, &table, 0).unwrap();
         let result = reconcile_overlay(&original, &bytes, overlay).unwrap();
         let shape: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        #[cfg(unix)]
+        if case == "partial" {
+            let mut erased = old.clone();
+            let last = erased.items[&(1, 15)];
+            erased.items.insert((1, 15), last.erase(last.header));
+            let erase = erased.write(&table, &table, 0).unwrap();
+            moved_prefix_and_erased_suffix(&original, overlay, &bytes, &erase).unwrap();
+        }
         if case == "uniform" {
             let s = &shape["shapes"][0];
             assert_eq!(s["x"], 145.);
@@ -200,6 +208,69 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             assert_eq!(result, overlay);
         }
     }
+}
+
+#[cfg(unix)]
+fn moved_prefix_and_erased_suffix(
+    base: &[u8],
+    overlay: &[u8],
+    moved: &[u8],
+    erased: &[u8],
+) -> std::io::Result<()> {
+    use crate::{Journal, Vault};
+    use serde_json::{json, Value};
+    let mut page: Value = serde_json::from_slice(overlay)?;
+    let shape = &mut page["shapes"][0];
+    let items = shape["rendered"][0]["items"].take();
+    shape["props"] = json!({"richText":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"ab"}]}]}});
+    shape["rendered"] = json!([
+        {"partKey":"glyph:0","items":[items[0]],"contentHash":"a"},
+        {"partKey":"glyph:1","items":[items[1]],"contentHash":"b"}
+    ]);
+    let id = "01234567-89ab-cdef-0123-456789abcdef";
+    let key = format!("{id}/ink");
+    let obj = format!("{id}/overlay");
+    let (live, a, b) = ("01".repeat(16), "02".repeat(16), "03".repeat(16));
+    let mut prior = None;
+    for (first, second) in [(moved, erased), (erased, moved)] {
+        let dir = tempfile::tempdir()?;
+        let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        log.capture(
+            &live,
+            [
+                Ok((key.clone(), base.to_vec())),
+                Ok((obj.clone(), serde_json::to_vec(&page)?)),
+            ],
+            || Ok(()),
+        )?;
+        for (writer, ink) in [(&a, first), (&b, second)] {
+            log.fork_writer(writer, None)?;
+            log.capture(writer, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
+        }
+        for writer in [&a, &b] {
+            let tip = log.history().head(writer).unwrap();
+            let (_, packet) = log.prepare_merge(&tip)?.unwrap();
+            log.append(&Vault::id(&packet), &packet)?;
+        }
+        let tip = log.history().head(&live).unwrap();
+        let result = log.read(&tip, &obj)?.unwrap();
+        let doc: Value = serde_json::from_slice(&result)?;
+        let shape = &doc["shapes"][0];
+        assert_eq!(shape["state"], "detached");
+        assert_eq!(
+            shape["props"]["richText"]["content"][0]["content"][0]["text"],
+            "a"
+        );
+        assert_eq!(shape["rendered"][0]["items"][0]["clock"], 16);
+        assert_eq!(shape["rendered"].as_array().unwrap().len(), 1);
+        let ink = log.read(&tip, &key)?.unwrap();
+        assert_eq!(live_lines(&ink).unwrap().len(), 1);
+        if let Some(previous) = prior {
+            assert_eq!(result, previous);
+        }
+        prior = Some(result);
+    }
+    Ok(())
 }
 
 #[test]
