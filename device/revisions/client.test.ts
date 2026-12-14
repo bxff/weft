@@ -1948,7 +1948,10 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         expect(backup).not.toContain(profile.sync.token)
         await expect(libraryBackup(profileFile(later), 'https://elsewhere.example')).rejects.toThrow()
         await snapshot(backup)
-        expect(later.directory.pins).toContainEqual(profile.directory.pins![0]!)
+        // A new entry is a registration, not proof of a hosted upload.
+        expect(later.directory.pins).toEqual(profile.directory.pins)
+        expect(JSON.parse(backup).revision).toBe(later.directory.from)
+        await expect(snapshot(JSON.stringify({ ...JSON.parse(backup), version: 3 }))).rejects.toThrow()
         await expect(Library.recover(backup, url, token, current, undefined, 'local')).rejects.toThrow('Incomplete library history')
         const cache = await snapshot(saved)
         expect(await cache.keys(url + '/api/encrypted/' + added.library + '/')).toHaveLength(0)

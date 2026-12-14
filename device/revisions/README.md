@@ -197,7 +197,7 @@ Open a library with `Library.fromApiKey(secret, relay, store)` after initializin
 
 While online, call `await library.verifiedKeyFile()` to save a new recovery file before exporting your data. Weft reads each notebook in turn and records its confirmed branch heads, including unmerged drafts. Resolve pending edits first. If a restored server or account export is missing a recorded save, opening that notebook fails. Later edits can still be missing, so keep the file that goes with each backup.
 
-The synchronous `library.keyFile` getter skips this check. It preserves a version 3 file you opened, or returns a version 2 directory key. Version 3 files can be up to 4 MiB. Older clients require an upgrade to read them. New tablet profiles carry the checkpoints from the version 3 key you opened or most recently verified. Older profiles retain their original checks when you reconnect them.
+The synchronous `library.keyFile` getter preserves the proof you opened. Without one it returns the directory key (version 2). A verified recovery file (version 3) covers every notebook at the saved revision. A key recovered from a tablet profile (version 4) can have an up-to-date directory and older proofs. It keeps each verified checkpoint, even if you added more notebooks later. A listing alone doesn’t prove a notebook has reached the relay.
 
 When you open a saved recovery file, Weft checks its notebook revisions as you read them. To check all of them up front, call `await library.verifyPins()`. With `{ deferUnavailable: true }` it returns the number of notebooks still on the tablet. Their original revision IDs stay in the file and must match when they return. Saving a new verified file still requires every notebook.
 

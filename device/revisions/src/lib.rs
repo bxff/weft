@@ -290,7 +290,8 @@ impl RecoveryKey {
         self.pins.as_ref()?.tips(scope)
     }
 
-    // Check the complete set at the saved revision. Later additions need no pin.
+    // A verified recovery file covers the entire directory it names. A
+    // tablet profile can name a newer directory than its last verification.
     pub fn checked_directory(
         &self,
         bytes: &[u8],
@@ -298,7 +299,10 @@ impl RecoveryKey {
     ) -> Result<Vec<directory::Entry>, &'static str> {
         let entries = directory::decode(bytes, &self.library)?;
         if let Some(pins) = &self.pins {
-            pins.check(&entries, self.revision.as_deref() == Some(at))?;
+            pins.check(
+                &entries,
+                self.version == 3 && self.revision.as_deref() == Some(at),
+            )?;
         }
         Ok(entries)
     }
@@ -323,7 +327,12 @@ pub fn parse_recovery_key(file: &[u8], relay: &str) -> Result<RecoveryKey, &'sta
     let valid = match (key.version, &key.pins) {
         (1, None) => file.len() <= 4096 && !key.document.is_empty(),
         (2, None) => file.len() <= 4096 && key.document.is_empty() && pin.is_some(),
-        (3, Some(pins)) => key.document.is_empty() && pin.is_some() && pins.valid(&key.library),
+        (3 | 4, Some(pins)) => {
+            key.document.is_empty()
+                && pin.is_some()
+                && (key.version == 3 || !pins.0.is_empty())
+                && pins.valid(&key.library)
+        }
         _ => false,
     };
     if !valid

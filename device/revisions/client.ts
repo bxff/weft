@@ -767,14 +767,11 @@ export class Library {
     }
 
     #directory() {
-        const { key: { library, key, relay }, tip, proof, entries } = this.#current
+        const { key: { library, key, relay }, tip, proof } = this.#current
         const file = this.#verified ?? proof?.file
-        const pins = new Map<string, string[]>(file ? JSON.parse(file).pins : [])
-        // The profile names today's directory. Keep all saved history proofs
-        // and pin later additions at their original registration.
-        if (pins.size) for (const { book } of entries)
-            if (book && !pins.has(book.library)) pins.set(book.library, [book.revision])
-        return profileDirectory(library, key, relay, tip, [...pins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+        // Registration proves which revision to fetch. A tablet-only book
+        // can have a registration before its first upload ever completes.
+        return profileDirectory(library, key, relay, tip, file && JSON.parse(file).pins)
     }
 
     tabletProfile(token: string) {
@@ -816,7 +813,7 @@ export class Library {
             directory.key !== key && !key.startsWith(directory.key + '.') ||
             root.directoryHead(directory.from) !== tip) throw invalid
         if (pins !== undefined) {
-            readKey(JSON.stringify({ version: 3, library, key, relay, revision: directory.from, pins }), relay)
+            readKey(profileKey(directory, relay), relay)
             const scopes = new Set(this.#current.entries.map(e => e.book?.library))
             if (!pins.length || pins.some(([scope]) => !scopes.has(scope))) throw invalid
         }
@@ -1489,9 +1486,11 @@ export async function libraryBackup(file: File, relay: string): Promise<string> 
     const text = await readRecoveryFile(file)
     if (!file.name.toLowerCase().endsWith('.json')) return text
     relay = origin(relay)
-    const { directory: { library, key, from, pins } } = readTabletProfile(text, relay)
-    // Open through the same strict key reader and history checks as a .weft-key.
-    return JSON.stringify({ version: pins === undefined ? 2 : 3, library, key, relay, revision: from, pins })
+    return profileKey(readTabletProfile(text, relay).directory, relay)
+}
+
+function profileKey({ library, key, from, pins }: ReturnType<typeof profileDirectory>, relay: string) {
+    return JSON.stringify({ version: pins === undefined ? 2 : 4, library, key, relay, revision: from, pins })
 }
 
 export async function readRecoveryFile(file: Blob) {
