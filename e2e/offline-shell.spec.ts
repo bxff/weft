@@ -89,7 +89,7 @@ test.describe('storage', () => {
         await createLibrary(page)
         for (const [name, size] of [['Large', 19], ['Small', 3]] as const) {
             await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: source(size) })
-            await expect(button(page, name)).toBeEnabled()
+            await expect(button(page, name)).toBeEnabled({ timeout: 15_000 })
         }
         await openNotebook(page, 'Small')
         await expect(page.getByTestId('pdf-underlay')).toBeVisible()

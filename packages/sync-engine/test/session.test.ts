@@ -1,12 +1,12 @@
 import { expect, test } from 'bun:test'
 import {
-    BlockType, ParagraphStyle, RmDocument, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
+    BlockType, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
 } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { OfflineSession, type PageJournal } from '../src/offline-session'
 import { applyOps, hasLayer, layerIdToRef, type LocalOp } from '../src/apply-ops'
 import { RefResolver } from '../src/refs'
-import { pageText } from '../src/page-text'
+import { pageText, TextHistory } from '../src/page-text'
 import { auditOverlay } from './audit-overlay'
 
 const authorUuid = 'c8050a7c-0000-4000-a000-000000000001'
@@ -49,6 +49,26 @@ function open() {
     const session = new OfflineSession(journal, () => { updates++ })
     return { session, journal, photos, fail: (value: boolean) => { fail = value }, updates: () => updates }
 }
+
+test('Undo and Redo cannot claim a peer’s replacement text or formatting', () => {
+    const history = new TextHistory()
+    const start = {}, end = {}
+    const before = RmDocument.empty(authorUuid)
+    createRootText(before)
+    const word = (writer: string, stylist: string) => {
+        const doc = RmDocument.parse(before.serialize())
+        insertText(doc, null, 'Friday', { authorUuid: writer })
+        insertFormatCode(doc, null, 1, { authorUuid: stylist })
+        return doc
+    }
+    const after = word(authorUuid, authorUuid)
+    history.remember(end, start, { before, after }, true)
+    expect(history.inverse(end, start, after)?.deleteKeys).toHaveLength(6)
+    for (const peer of [word(tablet, tablet), word(authorUuid, tablet)]) {
+        expect(history.inverse(end, start, peer)).toBeNull()
+        expect(history.inverse(start, end, before)).toBeNull()
+    }
+})
 
 test('a refresh that removes the selected layer keeps the next draw reachable', async () => {
     const { session, journal } = open()

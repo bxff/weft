@@ -74,7 +74,6 @@ import {
     type Line,
     type Image,
     type Text,
-    writeBlocks,
 } from '@weft/rm-format'
 import {
     nodeKindForParagraph,
@@ -104,11 +103,6 @@ import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@wef
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 type AnchorOffset = { dx: number; dy: number }
 const NO_ANCHOR: AnchorOffset = { dx: 0, dy: 0 }
-
-function sameBytes(a: Uint8Array | undefined, b: Uint8Array | undefined): boolean {
-    if (!a || !b) return !a && !b
-    return a.length === b.length && a.every((byte, i) => byte === b[i])
-}
 
 function shapeAnchor(shape: TLShape): AnchorOffset {
     const { weftAnchorX, weftAnchorY } = shape.meta
@@ -223,6 +217,8 @@ function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
 }
 
 export type DeviceTextConflict = { text: string; richText: TLRichText }
+type TextProjection = { state: symbol; richText: TLRichText }
+type TextCommand = { richText: TLRichText } & ({ base: TextProjection | null } | { from: TLRichText })
 type RootTextEdit = Omit<Extract<LocalOp, { type: 'edit-root-text' }>, 'type'>
 
 function plainParagraph(line: RichLine) {
@@ -331,9 +327,9 @@ export class StudioController {
     private pendingCommands = new Set<Promise<void>>()
     private deviceTextWork: Promise<void> | null = null
 
-    private projectedDeviceText: { native: Uint8Array; richText: TLRichText } | null = null
+    private projectedDeviceText: TextProjection | null = null
     private readonly textHistory = new TextHistory()
-    private deviceTextDraft: { richText: TLRichText; base: StudioController['projectedDeviceText']; from?: TLRichText } | null = null
+    private readonly textCommands: TextCommand[] = []
     private deviceTextConflict: DeviceTextConflict | null = null
     private deviceTextSaveFailed = false
     private releaseHistory?: () => void
@@ -368,7 +364,7 @@ export class StudioController {
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
         this.releaseHistory = guardHistory(editor, (from, richText) => {
-            if (this.canEditDeviceText) void this.queueDeviceTextDraft({ from, richText, base: this.projectedDeviceText }).catch(() => {})
+            void this.queueText({ from, richText }).catch(() => {})
         })
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
             'shape', (previous, next, source) => {
@@ -1700,7 +1696,7 @@ export class StudioController {
         // tldraw batches store listeners until the next animation frame.
         // Navigation must observe edits made in the same event as the click.
         this.editor?.store._flushHistory()
-        return !!this.editor?.getEditingShapeId() || this.deviceTextDraft !== null ||
+        return !!this.editor?.getEditingShapeId() || this.textCommands.length > 0 ||
             !!this.deviceTextConflict || !!this.deviceTextWork || !!this.saveFailure || this.pendingCommands.size > 0 ||
             !!this.flushing || this.pending.size > 0
     }
@@ -1714,9 +1710,7 @@ export class StudioController {
                 if (this.editor.getEditingShapeId()) this.editor.setEditingShape(null)
                 this.editor.store._flushHistory()
                 if (this.debounce) clearTimeout(this.debounce)
-                if (this.deviceTextWork) await this.deviceTextWork
-                if (this.deviceTextConflict) throw new Error('Copy your text draft before leaving')
-                if (this.deviceTextDraft) await this.queueDeviceTextDraft(this.deviceTextDraft)
+                if (this.textCommands.length || this.deviceTextWork) await this.flushText()
                 if (this.deviceTextConflict) throw new Error('Copy your text draft before leaving')
                 await Promise.all([...this.pendingCommands])
                 // Background projection can defer a missing face. On an
@@ -1995,7 +1989,7 @@ export class StudioController {
         // an echo landing between keystrokes teleported the cursor and the
         // next characters landed at position 0 (" EDITEDHello device...").
         // Remember the exact native state behind the shape the user saw.
-        if (this.editor.getEditingShapeId() === id || this.deviceTextDraft) return
+        if (this.editor.getEditingShapeId() === id || this.textCommands.length) return
         const doc = this.session.document
         const text = doc.tree().rootText
         const block = doc.rootTextBlock
@@ -2065,13 +2059,15 @@ export class StudioController {
                 this.editor.createShape({ ...record, parentId, index } as never)
             }
         })
-        // Pending ops can mutate the working block in place. Retain its bytes,
-        // not a reference that would change under an open editor.
-        this.projectedDeviceText = { native: writeBlocks([block]), richText }
+        const shape = this.editor.getShape(id)
+        this.projectedDeviceText = {
+            state: this.textHistory.observe(doc),
+            richText: shape?.type === 'device-text' ? shape.props.richText : richText,
+        }
     }
 
     get canEditDeviceText(): boolean {
-        return !this.deviceTextDraft && !this.deviceTextWork && !this.deviceTextConflict
+        return !this.textCommands.length && !this.deviceTextWork && !this.deviceTextConflict
     }
 
     private setDeviceTextConflict(conflict: StudioController['deviceTextConflict']): void {
@@ -2089,65 +2085,73 @@ export class StudioController {
      *  paragraph styles where the user changed a node KIND. */
     commitDeviceText(richText: TLRichText): Promise<void> {
         if (!this.canEditDeviceText) return this.deviceTextWork ?? Promise.resolve()
-        return this.queueDeviceTextDraft({ richText, base: this.projectedDeviceText })
+        return this.queueText({ richText, base: this.projectedDeviceText })
     }
 
-    private queueDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
-        this.deviceTextDraft = draft
-        const work = this.commitDeviceTextDraft(draft)
-        this.deviceTextWork = work
-        void work.finally(() => {
-            if (this.deviceTextWork === work) this.deviceTextWork = null
-        }).catch(() => {})
-        return work
+    // The canvas moves its history cursor synchronously. Keep every command
+    // until the corresponding local save finishes, including back-to-back Undo.
+    private queueText(command: TextCommand) {
+        this.textCommands.push(command)
+        return this.flushText()
     }
 
-    private async commitDeviceTextDraft(draft: NonNullable<StudioController['deviceTextDraft']>): Promise<void> {
+    private flushText(): Promise<void> {
+        return this.deviceTextWork ??= this.drainText().finally(() => { this.deviceTextWork = null })
+    }
+
+    private async drainText(): Promise<void> {
         try {
-            const lines = richTextToLines(draft.richText)
-            await this.prepareRootTextEdit()
-            if (this.disposed) return
-            const previous = draft.base && richTextToLines(draft.base.richText)
-            const plain = previous?.every(plainParagraph) && lines.every(plainParagraph)
-            const { result: conflict, saved } = await this.session.applyStableLocalBatch((stage) => {
-                if (this.disposed) return false
-                const current = this.session.document.rootTextBlock
-                if (!sameBytes(draft.base?.native, current ? writeBlocks([current]) : undefined)) {
-                    // Leaving an unchanged editor should simply show the peer edit.
-                    return !draft.base || JSON.stringify(lines) !== JSON.stringify(richTextToLines(draft.base.richText))
-                }
-                const before = this.session.document
-                const inverse = plain && draft.from ? this.textHistory.inverse(draft.from, before) : undefined
-                if (inverse === null) return false
-                if (inverse) {
-                    stage({ type: 'edit-root-text', ...inverse })
-                } else {
-                    if (draft.from && !isEqual(richTextToLines(draft.from), previous)) return false
-                    const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
-                        () => this.rootTextPositions().map(p => p.key))
-                    if (edit) stage({ type: 'edit-root-text', ...edit })
-                    this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
-                }
-                return false
-            })
-            if (saved && plain) this.textHistory.remember(draft.richText, saved, draft.from)
-            if (conflict && !this.disposed) {
-                this.setDeviceTextConflict({ richText: draft.richText, text: lines.map(line => line.text).join('\n') })
+            while (this.textCommands.length && !this.disposed) {
+                await this.prepareRootTextEdit()
+                if (this.disposed) return
+                await this.saveText(this.textCommands[0]!)
+                this.textCommands.shift()
             }
         } catch (error) {
             this.deviceTextSaveFailed = true
             if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t save text.' })
             throw error
         }
-        if (this.deviceTextDraft === draft) this.deviceTextDraft = null
+        if (this.disposed) return
         if (this.deviceTextSaveFailed) {
             this.deviceTextSaveFailed = false
-            if (!this.disposed) this.opts.notebook.status('saved')
+            this.opts.notebook.status('saved')
         }
-        if (!this.disposed) {
-            this.requestSceneRebuild()
-            void this.settleDeviceFonts()
-            this.onMetaChanged?.()
+        this.requestSceneRebuild()
+        void this.settleDeviceFonts()
+        this.onMetaChanged?.()
+    }
+
+    private async saveText(command: TextCommand) {
+        const { richText } = command
+        const lines = richTextToLines(richText)
+        const previous = 'from' in command ? command.from : command.base?.richText
+        const formatted = !lines.every(plainParagraph) || (!!previous && !richTextToLines(previous).every(plainParagraph))
+        const { result: conflict, saved } = await this.session.applyStableLocalBatch(stage => {
+            if (this.disposed) return false
+            const before = this.session.document
+            const current = before.rootTextBlock
+            if ('from' in command) {
+                const inverse = this.textHistory.inverse(command.from, richText, before)
+                if (!inverse) return false
+                const { deleteKeys, inserts } = inverse
+                if (deleteKeys.length || inserts.length) stage({ type: 'edit-root-text', deleteKeys, inserts })
+                if (!inverse.formatted) return false
+            } else {
+                const { base } = command
+                if (base ? base.state !== this.textHistory.observe(before) : !!current) {
+                    return !base || !isEqual(lines, richTextToLines(base.richText))
+                }
+                const edit = this.planDeviceTextContent(pageText(before), lines, !!current,
+                    () => this.rootTextPositions().map(p => p.key))
+                if (edit) stage({ type: 'edit-root-text', ...edit })
+            }
+            this.stageDeviceFormatting(this.session.document.rootTextBlock?.text, lines, stage)
+            return false
+        })
+        if (saved && previous) this.textHistory.remember(richText, previous, saved, formatted)
+        if (conflict && !this.disposed) {
+            this.setDeviceTextConflict({ richText, text: lines.map(line => line.text).join('\n') })
         }
     }
 

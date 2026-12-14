@@ -1,7 +1,8 @@
 import {
     assertNoOpaqueRootText, createRootText, deleteText, diffCodePoints, insertText,
-    crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, type CrdtId,
+    crdtIdKey, linearizeRootText, RmDocument, rootTextCharPositions, writeBlocks, type CrdtId,
 } from '@weft/rm-format'
+import { sameBytes } from './storage'
 
 const SYSTEM_AUTHOR = '00000000-0000-0000-0000-000000000000'
 export const MAX_TEXT_UNITS = 32_768
@@ -48,20 +49,41 @@ function characters(doc: RmDocument, text: string) {
 }
 
 type TextRun = { after: string | null; text: string; keys: string[] }
-type TextChange = { added: { key: string; value: string }[]; removed: TextRun[] }
+type TextChange = {
+    added: { key: string; value: string }[]
+    removed: TextRun[]
+    formatted: boolean
+    before: symbol
+    after: symbol
+}
 
 // Local Undo follows the committed characters, including when a previous
 // Undo recreated a deleted character with a new native ID.
 export class TextHistory {
-    private changes = new WeakMap<object, TextChange>()
+    private changes = new WeakMap<object, WeakMap<object, TextChange>>()
     private origins = new Map<string, string>()
+    private current?: { id: symbol; bytes: Uint8Array; authors: string }
+
+    // Keep only the latest native text. A local inverse can restore a previous
+    // state under new IDs. An identical-looking edit from a peer cannot.
+    observe(doc: RmDocument, restored?: symbol): symbol {
+        const block = doc.rootTextBlock
+        const bytes = writeBlocks(block ? [block] : [])
+        const ids = new Set(block?.textItems.map(item => item.itemId.part1))
+        if (block) for (const style of block.text.styles.values()) ids.add(style.timestamp.part1)
+        const table = doc.authorTable()
+        const authors = [...ids].map(id => table.get(id)).join(',')
+        if (!restored && this.current?.authors === authors && sameBytes(this.current.bytes, bytes)) return this.current.id
+        this.current = { id: restored ?? Symbol(), bytes, authors }
+        return this.current.id
+    }
 
     private visible(doc: RmDocument) {
         return characters(doc, pageText(doc)).flatMap(({ key, id, value }) =>
             value == null ? [] : [{ key: this.origins.get(key) ?? key, id, value }])
     }
 
-    remember(mark: object, { before, after }: { before: RmDocument; after: RmDocument }, replay?: object) {
+    remember(mark: object, priorMark: object, { before, after }: { before: RmDocument; after: RmDocument }, formatted: boolean) {
         const old = this.visible(before), next = this.visible(after)
         const prior = new Set(old.map(c => c.key)), kept = new Set(next.map(c => c.key))
         if (prior.size !== old.length || kept.size !== next.length) return
@@ -76,7 +98,8 @@ export class TextHistory {
                 last.keys.push(char.key)
             } else removed.push({ after: anchor, text: char.value, keys: [char.key] })
         }
-        const restored = replay && this.changes.get(replay)?.removed
+        const replay = this.changes.get(priorMark)?.get(mark)
+        const restored = replay?.removed
         if (restored) {
             const keys = restored.flatMap(r => r.keys)
             if (added.length !== keys.length || added.map(c => c.value).join('') !== restored.map(r => r.text).join('')) return
@@ -85,18 +108,25 @@ export class TextHistory {
                 char.key = keys[i]!
             })
         }
-        this.changes.set(mark, { added, removed })
+        const start = this.observe(before)
+        const end = this.observe(after, replay?.after === start ? replay.before : undefined)
+        let edges = this.changes.get(mark)
+        if (!edges) this.changes.set(mark, edges = new WeakMap())
+        edges.set(priorMark, { added, removed, formatted, before: start, after: end })
     }
 
-    inverse(mark: object, doc: RmDocument) {
-        const change = this.changes.get(mark)
-        if (!change) return
-        const { added, removed } = change
+    inverse(from: object, to: object, doc: RmDocument) {
+        // A skipped Undo must not grant a Redo, or vice versa.
+        this.changes.get(to)?.delete(from)
+        const change = this.changes.get(from)?.get(to)
+        if (!change || (change.formatted && this.observe(doc) !== change.after)) return null
+        const { added, removed, formatted } = change
         const chars = this.visible(doc)
         const live = new Map(chars.map(c => [c.key, c]))
         if (live.size !== chars.length || added.some(c => live.get(c.key)?.value !== c.value) ||
             removed.some(c => c.after && !live.has(c.after))) return null
         return {
+            formatted,
             deleteKeys: added.map(c => crdtIdKey(live.get(c.key)!.id)),
             inserts: removed.map(c => ({ afterKey: c.after && crdtIdKey(live.get(c.after)!.id), text: c.text })),
         }
