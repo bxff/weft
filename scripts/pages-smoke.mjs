@@ -16,13 +16,15 @@ function hasMarker(html, sha, route) {
 }
 
 function entries(html, url) {
-    const paths = [...html.matchAll(/["']((?:\/|\.\/|\.\.\/)?_app\/immutable\/entry\/[\w.-]+\.js)["']/g)]
+    const paths = [...html.matchAll(/["']((?:\/|\.\/|\.\.\/)?_app\/immutable\/(?:entry|chunks|nodes)\/[\w.-]+\.js)["']/g)]
         .map(([, path]) => new URL(path, url))
     return [...new Set(paths.filter((path) => path.origin === url.origin).map((path) => path.pathname))].sort()
 }
 
 async function request(url, mime, retries = 0) {
-    const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8_000) })
+    // Module requests and plain GETs can use different CDN cache entries.
+    const headers = url.pathname.endsWith('.js') ? { origin: url.origin } : undefined
+    const res = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8_000) })
     if (res.status !== 200 || !mime.test(res.headers.get('content-type') ?? '')) {
         await res.body?.cancel()
         // Pages and the relay deploy concurrently. The proxy can answer
@@ -69,7 +71,7 @@ const shells = await Promise.all(routes.map(async ([route, file]) => {
     const path = join(build, file)
     const html = await readFile(path, 'utf8')
     const paths = entries(html, url)
-    if (!paths.length || !html.includes('</head>')) throw new Error(`Missing build shell at ${route}`)
+    if (!paths.some(path => path.includes('/entry/')) || !html.includes('</head>')) throw new Error(`Missing build shell at ${route}`)
     if (mode === 'stamp') {
         await writeFile(path, html.replace('</head>', `${marker(sha, route)}\n</head>`))
         // Svelte's precompressed shells predate the stamp. Pages can compress
@@ -95,7 +97,7 @@ if (mode === 'verify') {
                 for (const path of live) modules.add(path)
             }
             await Promise.all([...modules].map(path => request(new URL(path, origin), /^(?:text|application)\/(?:x-)?(?:javascript|ecmascript)(?:;|$)/i)))
-            console.log(`Verified / and /library on ${sha} and loaded ${modules.size} entry modules`)
+            console.log(`Verified / and /library on ${sha} and loaded ${modules.size} startup modules`)
             lastError = undefined
             break
         } catch (error) {
