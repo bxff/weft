@@ -290,14 +290,21 @@ impl Directory {
                 },
             ));
         }
+        if !listed {
+            // A refused directory write may itself need space. Keep proofs
+            // for books still listed exactly as they are on the relay.
+            let (confirmed, accepted) = self.entries(head)?;
+            if confirmed != head {
+                return Err(invalid());
+            }
+            let pending = unsettled(&accepted, entries)?;
+            books.retain(|_, entry| !pending.contains(&entry.document));
+        }
         for items in survey.chunks(512) {
             let mut reply = self.relay.window(head, Query::Survey(items)).await?;
             let checks = std::mem::take(&mut reply.checks);
             self.window
                 .record(items.iter().map(|item| item.scope), reply);
-            if !listed {
-                continue;
-            }
             for check in checks {
                 let scope = check.0.clone();
                 let Some(&entry) = books.get(scope.as_str()) else {
@@ -533,4 +540,78 @@ fn settled(root: &Path, doc: &str) -> io::Result<Files> {
         }
     }
     Ok(files)
+}
+
+// decode visits parents before children. Compare the proposed entries in
+// place, before additions or sorting. A new name on a folder is harmless,
+// but changing its parent, Trash or exclusion invalidates its whole subtree.
+fn unsettled(accepted: &[Entry], proposed: &[Entry]) -> io::Result<BTreeSet<String>> {
+    if accepted.len() != proposed.len() {
+        return Err(invalid());
+    }
+    let mut pending = BTreeSet::new();
+    for (old, new) in accepted.iter().zip(proposed) {
+        if old.document != new.document {
+            return Err(invalid());
+        }
+        let before: serde_json::Value = serde_json::from_str(&old.metadata)?;
+        let parent = before["parent"].as_str().ok_or_else(invalid)?;
+        let moved = if old.metadata == new.metadata {
+            false
+        } else {
+            let after: serde_json::Value = serde_json::from_str(&new.metadata)?;
+            before["parent"] != after["parent"] || before["deleted"] != after["deleted"]
+        };
+        if pending.contains(parent)
+            || moved
+            || old.excluded != new.excluded
+            || old.trashed_by != new.trashed_by
+            || (old.book.is_some() || new.book.is_some()) && old != new
+        {
+            pending.insert(old.document.clone());
+        }
+    }
+    Ok(pending)
+}
+
+#[test]
+fn a_directory_edit_can_free_space_using_an_unrelated_proof() -> io::Result<()> {
+    let row = |document: &str, parent: &str, book: bool| Entry {
+        document: document.into(),
+        metadata: serde_json::json!({"visibleName":"Old","parent":parent}).to_string(),
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        indexed: None,
+        book: book.then(|| Book {
+            library: document.into(),
+            key: "k".into(),
+            revision: "r".into(),
+            kind: "notebook".into(),
+        }),
+    };
+    let accepted = [
+        row("folder", "", false),
+        row("other", "", true),
+        row("child", "folder", false),
+        row("inside", "child", true),
+    ];
+    let mut next = accepted.clone();
+    next[0].metadata = serde_json::json!({"visibleName":"New","parent":""}).to_string();
+    assert!(unsettled(&accepted, &next)?.is_empty());
+    for n in 0..3 {
+        let mut next = accepted.clone();
+        match n {
+            0 => next[0].excluded = true,
+            1 => {
+                next[0].trashed_by.insert("tablet".into());
+            }
+            _ => next[0] = row("folder", "elsewhere", false),
+        }
+        let pending = unsettled(&accepted, &next)?;
+        assert!(pending.contains("inside"));
+        assert!(!pending.contains("other"));
+    }
+    next[1].indexed = Some("new".into());
+    assert!(unsettled(&accepted, &next)?.contains("other"));
+    Ok(())
 }
