@@ -126,6 +126,25 @@ try {
     const canvas = page.locator('.tl-canvas')
     await expect(canvas).toBeVisible({ timeout: 15_000 })
     await expect(page.locator('.wf-editor-opening').first()).toBeHidden()
+    const label = (view, text) => view.locator('.tl-shape[data-shape-type="text"]').filter({ hasText: text })
+    const write = async (text, y) => {
+        await page.keyboard.press('t')
+        const box = await canvas.boundingBox()
+        await page.mouse.click(box.x + box.width / 2, box.y + y)
+        await page.keyboard.type(text)
+        await page.keyboard.press('Escape')
+        await expect(label(page, text)).toBeVisible()
+    }
+    const baseline = 'Before upgrade'
+    if (key) {
+        // The pinned editor opens its canvas before it loads the label font and parser.
+        await Promise.all([
+            page.waitForResponse(r => r.url().startsWith(origin + '/api/encrypted/') && r.request().method() === 'PUT' && r.ok()),
+            write(baseline, 150),
+        ])
+        await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible({ timeout: 20_000 })
+    }
+
     const revisions = async () => {
         const response = await page.request.post(feed, { headers, data: [] })
         assert.equal(response.status(), 200, 'the tablet can read the directory')
@@ -153,13 +172,7 @@ try {
     // checks the edit came back from the relay, not this tab's local history.
     await context.setOffline(true)
     const pending = 'Saved while offline'
-    await page.keyboard.press('t')
-    const box = await canvas.boundingBox()
-    await page.mouse.click(box.x + box.width / 2, box.y + 260)
-    await page.keyboard.type(pending)
-    await page.keyboard.press('Escape')
-    const label = view => view.locator('.tl-shape[data-shape-type="text"]')
-    await expect(label(page)).toContainText(pending)
+    await write(pending, 260)
     await expect(page.getByText('Saved in this browser.', { exact: true })).toBeVisible()
     if (process.env.WEFT_UPGRADE_CHECKOUT) {
         await upgrade()
@@ -190,7 +203,8 @@ try {
         await fresh.getByRole('button', { name: 'Open library' }).click()
     }
     await notebook(fresh).click()
-    await expect(label(fresh)).toContainText(pending, { timeout: 15_000 })
+    await expect(label(fresh, pending)).toBeVisible({ timeout: 15_000 })
+    if (key) await expect(label(fresh, baseline)).toBeVisible()
     await fresh.close()
     assert.deepEqual([...new Set(blocked)], [], 'self-host browser made an unexpected external request')
     console.log('Self-host login, tablet credentials, encrypted history and offline editing passed.')
