@@ -18,6 +18,11 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
     let home, library, scenario
     const server = createServer((req, res) => {
         if (req.url === '/api/health') {
+            if (scenario === 'restarting') {
+                scenario = 'restarted'
+                res.writeHead(502).end()
+                return
+            }
             res.setHeader('content-type', 'application/json')
             res.end(JSON.stringify({ daemon: 'weft-cloud', authMode: 'clerk', encryptedOnly: true,
                 libraryAccess: scenario === 'preview' ? undefined : true }))
@@ -57,7 +62,9 @@ test('smoke requires the right live route, SHA, entry references and JavaScript'
         assert.notEqual(home, library)
         await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
         const relay = () => run('relay', `http://127.0.0.1:${server.address().port}`, '--hosted')
+        scenario = 'restarting'
         await relay()
+        assert.equal(scenario, 'restarted')
         scenario = 'preview'
         await assert.rejects(relay(), /Upgrade the relay/)
         const verify = () => run('verify', build, sha, `http://127.0.0.1:${server.address().port}`, '--once')

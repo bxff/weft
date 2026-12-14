@@ -21,10 +21,16 @@ function entries(html, url) {
     return [...new Set(paths.filter((path) => path.origin === url.origin).map((path) => path.pathname))].sort()
 }
 
-async function request(url, mime) {
+async function request(url, mime, retries = 0) {
     const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8_000) })
     if (res.status !== 200 || !mime.test(res.headers.get('content-type') ?? '')) {
         await res.body?.cancel()
+        // Pages and the relay deploy concurrently. The proxy can answer
+        // while the new relay is verifying its first backup.
+        if (retries && [502, 503, 504].includes(res.status)) {
+            await delay(2_000)
+            return request(url, mime, retries - 1)
+        }
         throw new Error(`Unexpected status/type at ${url.pathname}: ${res.status} ${res.headers.get('content-type')}`)
     }
     const contents = await res.text()
@@ -34,7 +40,7 @@ async function request(url, mime) {
 
 if (process.argv[2] === 'relay') {
     const url = new URL(process.argv[3].replace(/\/+$/, '') + '/api/health')
-    const health = JSON.parse(await request(url, /application\/json/))
+    const health = JSON.parse(await request(url, /application\/json/, 12))
     const modes = process.argv[4] === '--hosted' ? ['clerk'] : ['clerk', 'password']
     if (health.daemon !== 'weft-cloud' || health.encryptedOnly !== true ||
         health.libraryAccess !== true || !modes.includes(health.authMode)) {
