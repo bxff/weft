@@ -854,7 +854,7 @@ impl Journal {
         after: &[u8],
     ) -> Option<crate::catalogue::PageChanges> {
         use crate::catalogue::{
-            check_catalogue, installed_appends, join_appends, same_native_structure,
+            check_catalogue, installed_appends, join_appends, same_native_structure, PageChanges,
         };
         if let Some(changes) = check_catalogue(before, after) {
             return Some(changes);
@@ -864,7 +864,18 @@ impl Journal {
         let h = &self.history;
         let read = |id: &str| self.read(id, "content").ok().flatten();
         let mut target = after.to_vec();
-        let mut changes = crate::catalogue::PageChanges::default();
+        let mut changes = PageChanges::default();
+        // Walk backwards. An unseen page can be added then retired before
+        // delivery. Keep both checks (including the new ink file), but never
+        // let a later addition reuse an already retired ID.
+        let prepend = |changes: &mut PageChanges, earlier: PageChanges| {
+            if !earlier.retired.is_disjoint(&changes.added) {
+                return None;
+            }
+            changes.added.extend(earlier.added);
+            changes.retired.extend(earlier.retired);
+            Some(())
+        };
         for id in h.file_saves_since(&delivery.source, ROOT, "content") {
             let header = &h.entries[id].header;
             if header.action != Action::Merge {
@@ -872,9 +883,7 @@ impl Journal {
             }
             let merged = read(id)?;
             if merged != target {
-                let later = check_catalogue(&merged, &target)?;
-                changes.added.extend(later.added);
-                changes.retired.extend(later.retired);
+                prepend(&mut changes, check_catalogue(&merged, &target)?)?;
             }
             let live = read(&header.parent)?;
             let draft = read(&header.source)?;
@@ -896,14 +905,9 @@ impl Journal {
                 .then(|| step(&draft))
                 .flatten();
             let reached = fork.is_some() || same_native_structure(&live, before);
-            let step = fork.or_else(|| step(&live))?;
-            changes.added.extend(step.added);
-            changes.retired.extend(step.retired);
+            prepend(&mut changes, fork.or_else(|| step(&live))?)?;
             if reached {
-                return changes
-                    .added
-                    .is_disjoint(&changes.retired)
-                    .then_some(changes);
+                return Some(changes);
             }
             target = live;
         }
@@ -1895,7 +1899,11 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
         j.append(&id, &bytes)
     };
     // Both writers initially own slot 1. The join assigns slot 2 to the second.
-    for (writer, own, other, timestamp) in [(&first, &b, &c, "1:9"), (&second, &c, &b, "2:9")] {
+    let writers = [(&first, &b, &c, "1:9"), (&second, &c, &b, "2:9")];
+    for (retire, (writer, own, other, timestamp)) in [false, true]
+        .into_iter()
+        .flat_map(|retire| writers.map(|w| (retire, w)))
+    {
         let dir = tempfile::tempdir()?;
         let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
         let mut log = open()?;
@@ -1987,6 +1995,43 @@ fn a_page_turn_before_installing_a_concurrent_addition() -> io::Result<()> {
             document_pages(&after).unwrap(),
             [a.clone(), b.clone(), c.clone()]
         );
+        if !retire {
+            log.stage_delivery(&delivery)?;
+            log.finish_delivery(&delivery, || Ok(()))?;
+            assert!(log.delivery(writer, false)?.is_none());
+            continue;
+        }
+        // A third writer removes the peer's page before the tablet
+        // installs the join. Its file must still accompany the tombstone.
+        let third = "04".repeat(16);
+        log.fork_writer(&third, None)?;
+        let retired = revise_pages(
+            &after,
+            vec![a.clone(), own.clone()],
+            "00000004-1111-4111-8111-111111111111",
+            None,
+            Some(other.clone()),
+        )
+        .unwrap();
+        log.capture(&third, [Ok(("content".into(), retired))], || Ok(()))?;
+        merge(&mut log, &third)?;
+        drop(log);
+        let mut log = open()?;
+        let delivery = log.delivery(writer, false)?.unwrap();
+        let final_doc = log.read(&delivery.source, "content")?.unwrap();
+        assert_eq!(
+            document_pages(&final_doc).unwrap(),
+            [a.clone(), own.clone()]
+        );
+        let changes = log
+            .installation_pages(&delivery, &turned, &final_doc)
+            .unwrap();
+        assert_eq!(
+            changes.added,
+            std::collections::HashSet::from([other.clone()])
+        );
+        assert_eq!(changes.retired, changes.added);
+        assert!(delivery.keys.contains(&format!("{other}/ink")));
         log.stage_delivery(&delivery)?;
         log.finish_delivery(&delivery, || Ok(()))?;
         assert!(log.delivery(writer, false)?.is_none());
