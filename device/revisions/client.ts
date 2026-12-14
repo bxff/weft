@@ -2386,10 +2386,7 @@ export class Notebook {
         if (!/^[0-9a-f]{64}$/.test(id)) throw Error('Invalid revision')
         const name = 'pending/' + id
         const packet = await this.required(name)
-        const [branch, parent] = this.index.routing(id, packet, false)
-        const head = this.head(branch!)
-        if (!head || !this.hasRevision(head) || head === parent || this.index.contains(id))
-            throw Error('No superseded proposal')
+        if (!this.index.superseded(id, packet)) throw Error('No superseded proposal')
         await this.store.delete(this.prefix + name)
     }
 

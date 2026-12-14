@@ -587,6 +587,11 @@ impl History {
             .filter(|id| self.entries[*id].header.action == Action::Retire)
     }
 
+    fn retired_source(&self, h: &Header) -> Option<&String> {
+        (h.action == Action::Merge).then_some(())?;
+        self.retirement(&self.entries.get(&h.source)?.header.branch)
+    }
+
     fn seal(&self, packet: Packet) -> Result<Vec<u8>, &'static str> {
         self.encode(packet).map(|(sealed, _, _)| sealed)
     }
@@ -1443,12 +1448,7 @@ impl History {
         if self.retirement(&h.branch).is_some()
             || matches!(h.action, Action::Restore | Action::Adopt)
                 && self.heads.get(&h.branch).is_some_and(|b| b.name.is_some())
-            || proposal
-                && h.action == Action::Merge
-                && self
-                    .entries
-                    .get(&h.source)
-                    .is_some_and(|e| self.retirement(&e.header.branch).is_some())
+            || proposal && self.retired_source(h).is_some()
         {
             return Err(STALE);
         }
@@ -2173,6 +2173,22 @@ impl History {
             },
             changes,
         })
+    }
+
+    /// Only a confirmed change can make a staged proposal impossible to
+    /// publish. A missing response or an offline draft is insufficient.
+    #[cfg(target_arch = "wasm32")]
+    pub fn superseded(&self, id: &str, sealed: &[u8]) -> Result<bool, &'static str> {
+        let h = decode(&self.vault, id, sealed)?.header;
+        Ok(self.current_key()
+            && !self.contains(id)
+            && (self.vault.generation(sealed)? < self.rotations.len()
+                || self
+                    .retired_source(&h)
+                    .is_some_and(|tip| self.is_confirmed(tip))
+                || self
+                    .tip(&h.branch)
+                    .is_some_and(|tip| *tip != h.parent && self.is_confirmed(tip))))
     }
 
     /// Derive routing from the authenticated packet even for an offline retry.
