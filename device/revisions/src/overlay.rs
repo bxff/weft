@@ -169,47 +169,13 @@ impl Shape {
         self.props.get() == other.props.get() && content(&self.data).eq(content(&other.data))
     }
 
-    fn translate(
-        &mut self,
-        moves: &crate::ink::Moves,
-        live: impl Fn(crate::ink::Portable, crate::ink::Portable) -> bool,
-    ) -> Option<()> {
-        if self.data["coordinateSpace"] != "page" {
-            return None;
-        }
+    // Follow proven successors and drop erased references in one pass.
+    // A uniform move or a whole glyph suffix can also update the source.
+    // For mixed edits keep the original for explicit reattachment.
+    fn rebind(&mut self, changes: &crate::ink::LineChanges) -> Option<()> {
+        let mut uniform = self.data["state"] == "live";
         let mut shift = None;
-        let mut refs = Vec::new();
-        self.projections(|id| {
-            let Some(&(to, delta)) = moves.get(&id) else {
-                return false;
-            };
-            refs.push(to);
-            live(id, to) && delta.include(&mut shift)
-        })?;
-        // Match RM_SCALE in packages/rm-ink/src/pen.ts.
-        for (axis, delta) in ["x", "y"].into_iter().zip(shift?.delta) {
-            let at = self.data[axis].as_f64()? + delta * (144. / 226.);
-            self.data[axis] = serde_json::Number::from_f64(at)?.into();
-        }
-        // A browser edit back to the original position must remint its ink.
-        self.data["renderRevision"] = "".into();
-        let mut refs = refs.into_iter();
-        for part in self.data["rendered"].as_array_mut()? {
-            part["contentHash"] = "".into();
-            for item in part["items"].as_array_mut()? {
-                let (author, clock) = refs.next()?;
-                item["authorUuid"] = crate::ink::uuid_string(author).into();
-                item["clock"] = clock.into();
-            }
-        }
-        Some(())
-    }
-
-    // Keep the surviving bindings for reattachment on any partial erase.
-    // Only a suffix of whole glyphs can also update the original. Intact
-    // decorations (such as highlights) do not participate in glyph order.
-    fn erase(&mut self, erased: &HashSet<Portable>) -> Option<()> {
-        let mut repair = self.data["kind"] == "text" && self.data["state"] == "live";
+        let mut repair = self.data["kind"] == "text" && uniform;
         let parts = self.data["rendered"].as_array_mut()?;
         let mut cut = HashSet::new();
         let mut last = None;
@@ -220,7 +186,20 @@ impl Shape {
                 .and_then(|key| key.parse::<usize>().ok());
             let items = part["items"].as_array_mut()?;
             let n = items.len();
-            items.retain(|item| !erased.contains(&reference(item).unwrap()));
+            let mut moved = false;
+            items.retain_mut(|item| {
+                let id = reference(item).unwrap(); // checked by projections
+                if let Some(&((author, clock), delta)) = changes.moved.get(&id) {
+                    uniform &= delta.include(&mut shift);
+                    moved = true;
+                    item["authorUuid"] = crate::ink::uuid_string(author).into();
+                    item["clock"] = clock.into();
+                    true
+                } else {
+                    uniform = false;
+                    !changes.erased.contains(&id)
+                }
+            });
             if n != items.len() {
                 match glyph {
                     Some(i) if items.is_empty() => {
@@ -228,9 +207,11 @@ impl Shape {
                     }
                     _ => repair = false,
                 }
-                part["contentHash"] = "".into();
             } else if let Some(i) = glyph {
                 last = Some(i.max(last.unwrap_or(0)));
+            }
+            if moved || n != items.len() {
+                part["contentHash"] = "".into();
             }
         }
         parts.retain(|p| !p["items"].as_array().unwrap().is_empty());
@@ -238,7 +219,16 @@ impl Shape {
             return None;
         }
         self.data["renderRevision"] = "".into();
-        if repair && last.is_some_and(|end| cut.iter().all(|&i| i > end)) {
+        if let Some(shift) = shift {
+            if uniform {
+                // Match RM_SCALE in packages/rm-ink/src/pen.ts.
+                for (axis, delta) in ["x", "y"].into_iter().zip(shift.delta) {
+                    let at = self.data[axis].as_f64()? + delta * (144. / 226.);
+                    self.data[axis] = serde_json::Number::from_f64(at)?.into();
+                }
+                return Some(());
+            }
+        } else if repair && last.is_some_and(|end| cut.iter().all(|&i| i > end)) {
             let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
             if props
                 .get_mut("richText")
@@ -393,18 +383,16 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
         let changes = moves.get_or_insert_with(|| {
             crate::ink::line_changes(current_ink, merged_ink).unwrap_or_default()
         });
-        let moved = |from: Portable, id: Portable| {
-            before.contains_key(&from) && after.contains_key(&id) && !before.contains_key(&id)
-        };
-        let translated = !bound.contains(&shape.id)
-            && shape.data["state"] == "live"
-            && shape.translate(&changes.moved, moved).is_some();
-        if translated
-            || missing
-                .iter()
-                .all(|id| changes.erased.contains(id) && before.contains_key(id))
-                && shape.erase(&changes.erased).is_some()
-        {
+        let movable = !bound.contains(&shape.id) && shape.data["coordinateSpace"] == "page";
+        let proven = missing.iter().all(|id| {
+            before.contains_key(id)
+                && (changes.erased.contains(id)
+                    || movable
+                        && changes.moved.get(id).is_some_and(|(to, _)| {
+                            after.contains_key(to) && !before.contains_key(to)
+                        }))
+        });
+        if proven && shape.rebind(changes).is_some() {
             page.shapes.push(shape)
         } else {
             page.retire(shape.id, shape.data["version"].take())

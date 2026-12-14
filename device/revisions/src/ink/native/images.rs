@@ -218,19 +218,21 @@ impl<'a> Page<'a> {
         Some(entries)
     }
 
-    fn placements(
-        &self,
-        affected: &HashSet<Uuid>,
-    ) -> Option<HashMap<Uuid, (&Item<'a>, Placement<'a>)>> {
+    // One file can have several live placements. Compare all of them by
+    // item identity so an unchanged sibling never stands in for a move.
+    fn placements(&self, affected: &HashSet<Uuid>) -> HashMap<Uuid, HashMap<Key, &Item<'a>>> {
         let mut placed = HashMap::new();
-        for item in self.items.values() {
+        for (&id, item) in &self.items {
             if let Value::Image(p) = item.value {
                 if affected.contains(&p.id) {
-                    require(placed.insert(p.id, (item, p)).is_none())?;
+                    placed
+                        .entry(p.id)
+                        .or_insert_with(HashMap::new)
+                        .insert(id, item);
                 }
             }
         }
-        Some(placed)
+        placed
     }
 
     pub(super) fn images(
@@ -254,7 +256,7 @@ impl<'a> Page<'a> {
                         && (links.left == END || links.left.1 < id.1),
                 )?;
                 p.verify()?;
-                require(placed.insert(p.id))?;
+                placed.insert(p.id);
             }
         }
         // An erase must name the original placement exactly. No inference
@@ -285,10 +287,10 @@ impl<'a> Page<'a> {
             require(
                 old.header == [0, 2, 2, 15]
                     && old.erase(old.header) == *item
-                    && (old == current || item == current)
-                    && erased.insert(p.id),
+                    && (old == current || item == current),
             )?;
             p.verify()?;
+            erased.insert(p.id);
         }
         // An unbound image can only keep the same verified registration.
         let mut pinned = self
@@ -324,41 +326,58 @@ impl<'a> Page<'a> {
                 require(base.images.get(i) == Some(block) || self.images.get(i) == Some(block))?;
             }
         }
-        if !erased.is_empty() {
-            // An exact move replaces the sole placement of a retained asset.
-            // Simultaneous moves or a move against an erase need lineage.
-            let prior = base.placements(&erased)?;
-            let current = live_page.placements(&erased)?;
-            let next = local.placements(&erased)?;
-            for id in erased {
-                let registration = old.get(&id)?;
+        let affected = placed.union(&erased).copied().collect();
+        let prior = base.placements(&affected);
+        let current = live_page.placements(&affected);
+        let next = local.placements(&affected);
+        for id in affected {
+            let Some(binding) = old.get(&id) else {
+                // Never activate an existing orphan with a fresh registration.
                 require(
-                    live.get(&id) == Some(registration) && incoming.get(&id) == Some(registration),
+                    !erased.contains(&id)
+                        && !prior.contains_key(&id)
+                        && !current.contains_key(&id)
+                        && next.get(&id)?.len() == 1,
                 )?;
-                let source = prior.get(&id)?;
-                if current.get(&id) == next.get(&id) {
-                    continue;
+                continue;
+            };
+            require(live.get(&id) == Some(binding) && incoming.get(&id) == Some(binding))?;
+            if current.get(&id) == next.get(&id) {
+                continue;
+            }
+            require(current.get(&id) == prior.get(&id))?;
+            if placed.remove(&id) {
+                verified_entry(binding, &verified)?;
+                require(!observed)?;
+                // Undo and copy append fresh placements. Only a move also
+                // retires a placement, and needs an exact predecessor.
+                let mut sources = HashMap::new();
+                if erased.contains(&id) {
+                    for (&key, source) in prior.get(&id)? {
+                        if local.items.get(&key)?.value == Value::Empty {
+                            let Value::Image(p) = source.value else {
+                                return None;
+                            };
+                            require(sources.insert((source.parent, p.stamp), key).is_none())?;
+                        }
+                    }
                 }
-                require(current.get(&id) == Some(source))?;
-                if let Some((replacement, p)) = next.get(&id) {
-                    verified_entry(registration, &verified)?;
-                    require(
-                        !observed
-                            && placed.remove(&id)
-                            && replacement.parent == source.0.parent
-                            && replacement.links.id.1 > source.0.links.id.1
-                            && p.time == replacement.links.id
-                            && p.stamp == source.1.stamp,
-                    )?;
+                for (&key, item) in next.get(&id)? {
+                    if base.items.contains_key(&key) {
+                        continue;
+                    }
+                    let Value::Image(p) = item.value else {
+                        return None;
+                    };
+                    require(p.time == key)?;
+                    if erased.contains(&id) {
+                        let from = sources.remove(&(item.parent, p.stamp))?;
+                        require(key.1 > from.1)?;
+                    } else {
+                        require(p.origin.is_none())?;
+                    }
                 }
             }
-        }
-        // A fresh registry entry must not activate an unrelated placement
-        // that previously had no matching image on this page.
-        if !placed.is_empty() {
-            require(
-                base.placements(&placed)?.is_empty() && live_page.placements(&placed)?.is_empty(),
-            )?;
         }
         let names: HashSet<_> = old
             .values()

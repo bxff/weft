@@ -64,6 +64,7 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
     for case in [
         "uniform",
         "partial",
+        "mixed",
         "style",
         "deformed",
         "ambiguous",
@@ -89,6 +90,9 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             let mut item = old.items[&from];
             if case != "missing erase" {
                 next.items.insert(from, item.erase(item.header));
+            }
+            if i == 1 && case == "mixed" {
+                continue;
             }
             item.links.id = id;
             item.links.left = if i == 0 { (1, 15) } else { (2, id.1 - 1) };
@@ -151,6 +155,45 @@ fn a_direct_translation_keeps_a_complete_browser_shape() {
             let bound: serde_json::Value = serde_json::from_slice(&bound).unwrap();
             assert_eq!(bound["shapes"].as_array().unwrap().len(), 1);
             assert_eq!(bound["shapes"][0]["shapeId"], "b");
+        } else if matches!(case, "partial" | "deformed" | "mixed") {
+            let s = &shape["shapes"][0];
+            assert_eq!(s["state"], "detached", "{case}");
+            assert_eq!(s["x"], 1);
+            assert_eq!(s["props"]["text"], "abc");
+            assert_eq!(s["renderRevision"], "");
+            let part = &s["rendered"][0];
+            assert_eq!(part["contentHash"], "");
+            let items = part["items"].as_array().unwrap();
+            assert_eq!(items[0]["clock"], 16);
+            assert_eq!(
+                items[0]["authorUuid"],
+                "02020202-0202-0202-0202-020202020202"
+            );
+            match case {
+                "partial" => assert_eq!(items[1]["clock"], 15),
+                "deformed" => assert_eq!(items[1]["clock"], 17),
+                _ => assert_eq!(items.len(), 1),
+            }
+            assert_eq!(reconcile_overlay(&bytes, &bytes, &result).unwrap(), result);
+            // Another move still names the first line, even after a sync.
+            let mut item = next.items[&(2, 16)];
+            next.items.insert((2, 16), item.erase(item.header));
+            let mut pen = data.to_vec();
+            pen[30..34].copy_from_slice(&482f32.to_le_bytes());
+            let id = (2, 18);
+            item.links.id = id;
+            item.links.left = if case == "deformed" { (2, 17) } else { (2, 16) };
+            item.value = Value::Line((&pen, None), id, Some((1, 14)));
+            next.items.insert(id, item);
+            next.order.push(Record::Item(id));
+            let twice = next.write(&table, &table, 0).unwrap();
+            let changed = reconcile_overlay(&bytes, &twice, &result).unwrap();
+            assert_eq!(
+                changed,
+                reconcile_overlay(&original, &twice, overlay).unwrap()
+            );
+            let changed: serde_json::Value = serde_json::from_slice(&changed).unwrap();
+            assert_eq!(changed["shapes"][0]["rendered"][0]["items"][0]["clock"], 18);
         } else if case != "missing erase" {
             assert_eq!(shape["shapes"].as_array().unwrap().len(), 0, "{case}");
         } else {
@@ -604,7 +647,7 @@ fn only_active_image_placements_require_a_bound_asset() {
 }
 
 #[test]
-fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
+fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
     let assets = ["de000000-0000-4000-a000-000000000001.png".to_owned()];
     let blank = page(0).data;
     let base = photo();
@@ -649,6 +692,48 @@ fn photo_move_requires_one_unchanged_placement_and_matching_asset() {
         op[69..73].copy_from_slice(&x.to_le_bytes());
         out.data
     };
+    // A browser Undo adds a fresh placement after an erase was published.
+    // A sibling with the same asset and geometry is a separate placement.
+    let copy = place(registered.clone(), 2, 16, 0.);
+    let restored = place(erased.clone(), 2, 16, 0.);
+    let mut removed = read(&copy);
+    removed
+        .items
+        .insert((2, 15), original.erase(original.header));
+    let removed = removed.write(&table, &table, 0).unwrap();
+    let shifted = place(removed.clone(), 2, 17, 30.);
+    let both = place(removed.clone(), 2, 17, 0.);
+    let twice = place(restored.clone(), 2, 17, 0.);
+    for (prior, draft, count) in [
+        (&registered, &copy, 2),
+        (&erased, &restored, 1),
+        (&copy, &removed, 1),
+        (&copy, &shifted, 2),
+        (&removed, &both, 2),
+        (&erased, &twice, 2),
+    ] {
+        let mut peer = Writer {
+            data: prior.clone(),
+            ..Writer::default()
+        };
+        stroke(&mut peer, (1, 20), (2, 15), 0, false);
+        for (a, b) in [(draft, &peer.data), (&peer.data, draft)] {
+            let merged = merge(prior, a, b, false, &assets).unwrap();
+            assert_eq!(live_lines(&merged).unwrap().len(), 1);
+            assert_eq!(
+                read(&merged)
+                    .items
+                    .values()
+                    .filter(|v| matches!(v.value, Value::Image(_)))
+                    .count(),
+                count
+            );
+            assert_eq!(merge(prior, a, &merged, false, &assets).unwrap(), merged);
+        }
+    }
+    assert!(merge(&erased, &restored, &deleted, true, &assets).is_none());
+    assert!(merge(&erased, &restored, &deleted, false, &[]).is_none());
+    assert!(merge(&registered, &copy, &erased, false, &assets).is_none());
     let moved = |slot, x| place(erased.clone(), slot, 16, x);
     let first = moved(2, 20.);
     let mut peer = page(0);
