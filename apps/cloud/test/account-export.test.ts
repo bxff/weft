@@ -130,7 +130,7 @@ test("a hosted encrypted relay exports only the signed-in owner’s revisions", 
   const { base, cloud, close } = relayFixture(true);
   try {
     expect(await (await fetch(base + "/api/health")).json()).toMatchObject({
-      authMode: "clerk", accountExport: true, encryptedOnly: true,
+      authMode: "clerk", accountExport: true, encryptedOnly: true, libraryAccess: true,
     });
     const scope = "01".repeat(16);
     const headers = (sub: string) => ({ origin, authorization: "Bearer " + jwt(sub) });

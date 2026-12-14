@@ -96,9 +96,7 @@ jobs:
         working-directory: apps/web
         env:
           PUBLIC_CLOUD_URL: ${{ vars.PUBLIC_CLOUD_URL }}
-          PUBLIC_ENCRYPTED_SYNC: only
           PUBLIC_WEFT_PAGES_ORIGIN: https://weft.page
-          PUBLIC_HOSTED_IMAGE_RECOVERY: ${{ vars.PUBLIC_HOSTED_IMAGE_RECOVERY }}
           PUBLIC_CLERK_PUBLISHABLE_KEY: ${{ vars.PUBLIC_CLERK_PUBLISHABLE_KEY }}
           PUBLIC_TLDRAW_LICENSE_KEY: ${{ secrets.PUBLIC_TLDRAW_LICENSE_KEY }}
         run: |
@@ -106,9 +104,6 @@ jobs:
           : "${PUBLIC_CLOUD_URL:?Configure PUBLIC_CLOUD_URL in pages-production}"
           : "${PUBLIC_CLERK_PUBLISHABLE_KEY:?Configure PUBLIC_CLERK_PUBLISHABLE_KEY in pages-production}"
           : "${PUBLIC_TLDRAW_LICENSE_KEY:?Configure PUBLIC_TLDRAW_LICENSE_KEY in pages-production}"
-          curl -fsS --max-time 10 "${PUBLIC_CLOUD_URL%/}/api/health" |
-            jq -e '.daemon == "weft-cloud" and .encryptedOnly == true and .authMode == "clerk"' >/dev/null ||
-            { echo "Migrate the hosted relay before deploying the encrypted editor."; exit 1; }
           bun run build
           test -s build/index.html
           test -s build/library.html
@@ -121,6 +116,7 @@ jobs:
 
       - name: Direct upload to the configured Pages production branch
         env:
+          PUBLIC_CLOUD_URL: ${{ vars.PUBLIC_CLOUD_URL }}
           GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
@@ -137,6 +133,7 @@ jobs:
             exit 1
           fi
           unset GH_TOKEN
+          node scripts/pages-smoke.mjs relay "$PUBLIC_CLOUD_URL" --hosted
           "$RUNNER_TEMP/weft-pages/node_modules/.bin/wrangler" pages deploy apps/web/build \
             --project-name="$CLOUDFLARE_PAGES_PROJECT" --branch="$CLOUDFLARE_PAGES_PRODUCTION_BRANCH" \
             --commit-hash="$DEPLOY_SHA"

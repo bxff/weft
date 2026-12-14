@@ -434,6 +434,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         model: "cloud",
         authMode,
         encryptedOnly: true,
+        libraryAccess: true,
         accountExport,
         accountDeletion: !!deletion?.ready,
       }, 200, { "cache-control": "no-store" });
