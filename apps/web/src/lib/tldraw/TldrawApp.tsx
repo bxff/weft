@@ -528,6 +528,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
         controllers.set(editor, controller)
         setDeviceTextCommit(editor, {
             canEdit: () => controller.canEditDeviceText,
+            start: () => controller.startDeviceTextEdit(),
             commit: (richText) => void controller.commitDeviceText(richText).catch(() => {}),
         })
         let cancelled = false

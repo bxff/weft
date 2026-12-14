@@ -265,6 +265,8 @@ test('Undo follows a restored character even after an offline tab changes writer
     await context.setOffline(false)
     await button(peer, 'Sync').click()
     await expect(column).toHaveText('BStartABC', { timeout: 12000 })
+    // The automatic pull can paint the text before manual Sync restores focus.
+    await expect(button(peer, 'Sync')).toBeEnabled()
     // The second command can arrive before the first IndexedDB write resolves.
     await peer.keyboard.press('ControlOrMeta+z')
     await peer.keyboard.press('ControlOrMeta+z')
@@ -298,11 +300,20 @@ test('a second offline tab formats the characters created on its branch', async 
     await expect(other.locator('[data-shape-type=device-text] .ProseMirror h1')).toHaveText('Heading')
 })
 
+async function downloadPage(page: Page) {
+    await page.getByTestId('main-menu.button').click()
+    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
+    const downloading = page.waitForEvent('download')
+    await page.getByText('Download .rm (reMarkable)').click()
+    const file = await downloading
+    expect(file.suggestedFilename()).toMatch(/^[a-f0-9-]{36}\.rm$/)
+    return readFile(await file.path())
+}
+
 test('draw, undo, redo and download the current native page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Drawing')
     await openNotebook(page, 'Drawing')
-    const menu = page.getByTestId('main-menu.button')
     const box = (await canvas(page).boundingBox())!
     const x = box.x + box.width / 2
     await page.keyboard.press('d')
@@ -319,13 +330,7 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
         await expect(stroke).toHaveCount(count)
     }
 
-    await menu.click()
-    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
-    const downloading = page.waitForEvent('download')
-    await page.getByText('Download .rm (reMarkable)').click()
-    const file = await downloading
-    expect(file.suggestedFilename()).toMatch(/^[a-f0-9-]{36}\.rm$/)
-    const bytes = await readFile(await file.path())
+    const bytes = await downloadPage(page)
     expect(bytes.subarray(0, 43).toString('latin1')).toContain('reMarkable .lines file, version=6')
     const lines = RmDocument.parse(bytes).blocks.filter(b => b.type === 'sceneLineItem' && b.line && !b.deletedLength)
     expect(lines).toHaveLength(1)
@@ -379,8 +384,14 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await openNotebook(page, 'Dot')
     await expect(ink).toHaveCount(1)
     await page.keyboard.press('ControlOrMeta+a')
+    const border = page.getByTestId('editor-page-border')
+    await expect(border).toHaveCSS('left', '0px')
     await publish(page, () => send('cut'))
     await expect(ink).toHaveCount(0)
+    await expect(border).toHaveCSS('left', '0px')
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Dot')
+    await expect(border).toHaveCSS('left', '0px')
     await button(page, 'Close').click()
     await createItem(page, 'Copy')
     await openNotebook(page, 'Copy')
@@ -390,16 +401,40 @@ test('cut a native pen dot and paste it into another notebook', async ({ page })
     await expect(ink).toHaveCount(1)
 })
 
+test('duplicate grouped ink in the original paint order', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = crypto.randomUUID(), doc = RmDocument.empty(authorUuid)
+    const colors = [PenColor.BLUE, PenColor.RED]
+    for (const [i, color] of colors.entries()) doc.appendLine({
+        kind: 'line', color, tool: Pen.FINELINER_2, thicknessScale: 1,
+        startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+        points: Array.from({ length: 10 }, (_, k) => ({
+            x: 250 + k * 13, y: 400 + k * (i ? 12 : -12), speed: 1, direction: 2, width: 50, pressure: 135,
+        })),
+    }, { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Overlap.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Overlap')
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(ink).toHaveCount(2)
+    await page.keyboard.press('ControlOrMeta+a')
+    await page.keyboard.press('ControlOrMeta+g')
+    await expect(page.locator('[data-shape-type=group]')).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+d')
+    await expect(ink).toHaveCount(4)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Overlap')
+    const scene = RmDocument.parse(await downloadPage(page)).tree()
+    expect([...scene.walk()].flatMap(([, line]) => line.kind === 'line' ? [line.color] : [])).toEqual([...colors, ...colors])
+})
+
 test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Original')
     await openNotebook(page, 'Original')
     await addText(page, 'Keep me editable')
-    await page.getByTestId('main-menu.button').click()
-    await page.getByRole('menuitem', { name: 'File', exact: true }).hover()
-    const download = page.waitForEvent('download')
-    await page.getByText('Download .rm (reMarkable)').click()
-    const buffer = await readFile(await (await download).path())
+    const buffer = await downloadPage(page)
     await button(page, 'Close').click()
     await expect(page.getByLabel('Import files')).toBeEnabled()
     await page.getByLabel('Import files').setInputFiles({ name: 'Copy.rm', mimeType: 'application/octet-stream', buffer })
@@ -587,16 +622,28 @@ test('shorten a rejected device text paste without retrying the same edit', asyn
     const text = page.locator('[data-shape-type=device-text] .ProseMirror')
     await expect(text).toBeFocused()
     const draft = 'Word '.repeat(6554)
+    await page.keyboard.insertText('Before')
+    await publish(page, () => page.keyboard.press('Escape'))
+    await page.getByTestId('tools.device-text').click()
+    await expect(text).toBeFocused()
+    await page.keyboard.press('ControlOrMeta+a')
     await page.keyboard.insertText(draft)
     await page.keyboard.press('Escape')
     const issue = page.getByTestId('device-text-conflict')
     await expect(issue).toContainText('32,768', { timeout: 9000 })
+    await addText(page, 'Keep this label too')
     await button(page, 'Edit draft').click()
     await expect(text).toBeFocused()
     expect((await text.innerText()).trim()).toBe(draft.trim())
     await page.keyboard.press('ControlOrMeta+a')
     await page.keyboard.type('Keep this paragraph')
-    await page.keyboard.press('Escape')
+    await publish(page, () => page.keyboard.press('Escape'))
+    await replay(page, 'Undo')
+    const column = page.locator('[data-shape-type=device-text]')
+    await expect(column).toContainText('Before')
+    await expect(page.locator('.tl-shape[data-shape-type=text]')).toContainText('Keep this label too')
+    await replay(page, 'Redo')
+    await expect(column).toContainText('Keep this paragraph')
     await button(page, 'Close').click()
     await expect(button(page, 'Journal')).toBeEnabled()
     await page.reload()

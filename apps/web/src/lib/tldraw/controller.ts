@@ -272,6 +272,7 @@ export class StudioController {
     private deviceTextWork: Promise<void> | null = null
 
     private projectedDeviceText: TextProjection | null = null
+    private textMark: string | undefined
     private readonly canvasHistory = new CanvasHistory()
     private readonly textHistory = new TextHistory()
     private readonly textCommands: TextCommand[] = []
@@ -309,6 +310,7 @@ export class StudioController {
         // re-settle device-text layout once they load (no-op if cached)
         void this.settleDeviceFonts()
         this.releaseHistory = guardHistory(editor, this.canvasHistory, (from, richText) => {
+            if (this.deviceTextConflict?.richText === from) return
             void this.queueText({ from, richText }).catch(() => {})
         })
         this.anchorHistoryUnsub = this.editor.sideEffects.registerBeforeChangeHandler(
@@ -341,6 +343,9 @@ export class StudioController {
         )
         this.storeUnsub = this.editor.store.listen(
             ({ changes }) => {
+                // Discard may roll back a draft, never a later canvas gesture.
+                if (this.textMark && (Object.keys(changes.added).length || Object.keys(changes.removed).length ||
+                    Object.keys(changes.updated).some(id => id !== 'shape:device-text'))) this.textMark = undefined
                 for (const record of Object.values(changes.added)) {
                     this.noteChange(record as TLShape)
                     if (record.typeName === 'binding' && record.type === 'arrow') this.queueArrow(record.fromId)
@@ -575,6 +580,8 @@ export class StudioController {
         return this.session?.currentOverlay.shapes.some(shape => !this.canRenderOverlayShape(shape)) ?? false
     }
 
+    private centered?: boolean
+
     /** Page rect derived from the native paper size and visible content. */
     getPageGeometry(): PageGeometry {
         let minX = Infinity
@@ -652,7 +659,13 @@ export class StudioController {
         // right-only or empty page uses the newer centered coordinates.
         const rootTextPosX = this.session.document.tree().rootText?.posX
         if (rootTextPosX !== undefined && rootTextPosX < minX) minX = rootTextPosX
-        const centered = isPaperProScene || !Number.isFinite(minX) || minX < -50
+        // Erasing the last mark removes our only clue on a classic page.
+        // Keep its coordinate system alongside the encrypted view, even at fit zoom.
+        const view = this.opts.notebook.camera
+        const prior = this.centered ?? view?.centered ?? true
+        const centered = isPaperProScene || (Number.isFinite(minX) ? minX < -50 : prior)
+        if (prior !== centered) void view?.save({ centered }).catch(() => {})
+        this.centered = centered
         const wRm = centered
             ? (isPaperProScene ? PAPER_PRO_SCREEN_HEIGHT : LEGACY_NOTEBOOK_HEIGHT)
             : LEGACY_NOTEBOOK_WIDTH
@@ -1044,6 +1057,20 @@ export class StudioController {
     private readonly nativePaintBounds = new WeakMap<Line, { x: number; y: number; placement?: { dx: number; dy: number; line: Line } }>()
     private paintColors?: { document: OfflineSession['document']; values: Map<string, number | undefined> }
 
+    private nativeColors(document: OfflineSession['document']) {
+        if (this.paintColors?.document !== document) {
+            const values = new Map<string, number | undefined>()
+            const resolver = new RefResolver(document)
+            for (const b of document.blocks) {
+                if (b.type !== 'sceneLineItem' || !b.line || !b.extraValueData.length) continue
+                const ref = resolver.toRef(b.itemId)
+                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
+            }
+            this.paintColors = { document, values }
+        }
+        return this.paintColors.values
+    }
+
     hasBlankInkPage(): boolean {
         return this.opts.notebook.journal.source?.fileIndex == null
     }
@@ -1057,16 +1084,7 @@ export class StudioController {
         if (!this.session || this.disposed) return
         const keys = new Map([...this.inkShapes].map(([key, id]) => [id, key]))
         const document = this.session.document
-        if (this.paintColors?.document !== document) {
-            const values = new Map<string, number | undefined>()
-            const resolver = new RefResolver(document)
-            for (const b of document.blocks) {
-                if (b.type !== 'sceneLineItem' || b.line?.color !== PenColor.HIGHLIGHT) continue
-                const ref = resolver.toRef(b.itemId)
-                if (ref) values.set(itemRefKey(ref), readViewerInkArgb(b.extraValueData))
-            }
-            this.paintColors = { document, values }
-        }
+        const colors = this.nativeColors(document)
         const strokes: NativeStroke[] = []
         let aboveInk = false
         let textBelow = false
@@ -1095,7 +1113,7 @@ export class StudioController {
             }
             if (aboveInk || shape.type !== 'draw' || !isPageId(shape.parentId) || shape.opacity !== 1 ||
                 shape.rotation || shape.props.scaleX !== 1 || shape.props.scaleY !== 1 || shape.props.scale !== 1) return
-            const argb = this.paintColors.values.get(key)
+            const argb = colors.get(key)
             if (!supportsPaperProInk(line.tool, line.color, argb)) return
             firstInk ??= shape.id
             let origin = this.nativePaintBounds.get(line)
@@ -1155,9 +1173,9 @@ export class StudioController {
         const meta = { ...next.meta, rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry }
         if (previous.type === 'draw' && next.type === 'draw') {
             const { segments, scale, scaleX, scaleY } = previous.props
-            const { rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor } = previous.meta
+            const { rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor, rmArgb = null } = previous.meta
             return { ...next, ...geometry, props: { ...next.props, segments, scale, scaleX, scaleY },
-                meta: { ...meta, rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor } }
+                meta: { ...meta, rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor, rmArgb } }
         }
         if (previous.type === 'image' && next.type === 'image') {
             const { assetId, w, h } = previous.props
@@ -1184,6 +1202,7 @@ export class StudioController {
         const _t = performance.now()
         const doc = this.session.document
         const resolver = new RefResolver(doc)
+        const colors = this.nativeColors(doc)
         const anchorOff = this.anchorOffsetByItem()
         // DOCUMENT (CRDT) order, not file order: xochitl lays the file out
         // grouped by (author, clock) — a storage convention — but renders the
@@ -1209,6 +1228,7 @@ export class StudioController {
             const key = itemRefKey(ref)
             if (excluded.has(key)) continue
             const off = anchorOff.get(crdtIdKey(itemId)) ?? NO_ANCHOR
+            const rmArgb = colors.get(key) ?? null
             const existing = this.inkShapes.get(key)
             if (existing !== undefined) {
                 const live = this.editor.getShape(existing)
@@ -1220,7 +1240,7 @@ export class StudioController {
                 const prev = this.inkShapeOff.get(key) ?? NO_ANCHOR
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
-                    (!lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
+                    (live.meta.rmArgb !== rmArgb || !lineSource || (lineSource !== item && !sameNativeLine(lineSource, item)))
                 if (selected?.has(existing) || this.pending.has(existing)) {
                     if (lineChanged || prev.dx !== off.dx || prev.dy !== off.dy || item.kind === 'image') {
                         this.pendingAnchorReflow = true
@@ -1262,7 +1282,7 @@ export class StudioController {
                     })) })
                     if (record) change = { ...record, rotation: 0,
                         props: { ...record.props, scaleX: 1, scaleY: 1 },
-                        meta: { ...live.meta, ...record.meta, weftAnchorX: off.dx, weftAnchorY: off.dy,
+                        meta: { ...live.meta, ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy,
                             weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 } }
                 } else if (prev.dx !== off.dx || prev.dy !== off.dy) {
                     change = { id: existing, type: live.type, ...this.shiftForAnchor(live, prev, off) }
@@ -1277,7 +1297,7 @@ export class StudioController {
             if (record.type === 'draw') {
                 record.x += off.dx * RM_SCALE
                 record.y += off.dy * RM_SCALE
-                record.meta = { ...record.meta, weftAnchorX: off.dx, weftAnchorY: off.dy }
+                record.meta = { ...record.meta, rmArgb, weftAnchorX: off.dx, weftAnchorY: off.dy }
             }
             // Imported geometry is already in page space. Avoid SDK auto-parenting
             // to a local frame or focused group when a remote item arrives.
@@ -1771,7 +1791,7 @@ export class StudioController {
         }
         if (moving) this.schedule() // pointer release may emit no store change
         const inkTransformKeys = this.projectInkTransforms(ops, inkMoves, replacements)
-        for (const op of replacements.values()) ops.push(op)
+        for (const id of this.projectionOrder(replacements)) ops.push(replacements.get(id)!)
         if (deleting && this.inkShapes.size) this.eraseNative(batch, ops)
         const projected: string[] = []
         let orders: Map<string, OverlayShape> | undefined
@@ -1860,7 +1880,7 @@ export class StudioController {
             const key = itemRefKey(item)
             const shape = this.inkShapes.get(key)
             if (!shape || batch.get(shape)?.kind !== 'delete') continue
-            this.erased.set(shape, { type: 'restore-ink', source, item })
+            this.erased.set(shape, { type: 'restore-ink', source, item, argb: this.nativeColors(doc).get(key) })
             this.dropInkBinding(key)
             ops.push({ type: 'remove-ink', items: [item] })
         }
@@ -2022,14 +2042,23 @@ export class StudioController {
         if (!this.disposed) this.opts.onDeviceTextConflict?.(conflict)
     }
 
+    startDeviceTextEdit() {
+        this.textMark = this.editor.markHistoryStoppingPoint('reMarkable text')
+    }
+
     editDeviceTextDraft(): void {
         const draft = this.deviceTextConflict
         const id = 'shape:device-text' as TLShapeId
-        if (!draft?.editable || !this.editor.getShape(id)) return
+        const base = this.projectedDeviceText
+        if (!draft?.editable || !base || !this.editor.getShape(id)) return
         this.setDeviceTextConflict(null)
         this.editor.setCurrentTool('select')
+        // Re-enter from the original projection. Undo of the corrected edit
+        // must return there, even if the user drew between attempts.
+        this.remote(() => this.editor.updateShape({ id, type: 'device-text', props: { richText: base.richText } }))
         this.editor.setEditingShape(id)
         if (this.editor.getEditingShapeId() !== id) this.setDeviceTextConflict(draft)
+        else this.editor.updateShape({ id, type: 'device-text', props: { richText: draft.richText } })
     }
 
     useCurrentDeviceText(): void {
@@ -2114,7 +2143,12 @@ export class StudioController {
         if (result instanceof PageTextError || result.result) {
             const issue = result instanceof PageTextError ? { problem: result.message, editable: 'base' in command } : {}
             this.setDeviceTextConflict({ richText, text: lines.map(line => line.text).join('\n'), ...issue })
+            if ('base' in command && !this.disposed) {
+                this.editor.store._flushHistory()
+                if (this.textMark) this.editor.bailToMark(this.textMark)
+            }
         } else if (result.saved && previous) this.textHistory.remember(richText, previous, result.saved, formatted)
+        this.textMark = undefined
     }
 
     private planDeviceTextContent(current: string, lines: RichLine[], hasText: boolean, keys: () => readonly string[]) {
@@ -2535,7 +2569,8 @@ export class StudioController {
             for (const part of sh.rendered) for (const i of part.items) referenced.add(itemRefKey(i))
         const items: Extract<LocalOp, { type: 'transform-ink' }>['items'] = []
         const keys: string[] = []
-        for (const [shapeId, before] of moves) {
+        for (const shapeId of this.projectionOrder(moves)) {
+            const before = moves.get(shapeId)
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
             const key = keyByShape.get(shapeId)
@@ -2613,8 +2648,10 @@ export class StudioController {
             } else if (shape.meta.weftCopyOf) {
                 // Clipboard data outlives the original page, author slots and anchors.
                 const pen = penStyle(shape.meta)
+                const argb = shape.meta.rmArgb
                 if (pen) placements.set(shapeId, {
-                    type: 'paste-ink', ...(this.activeLayer && { layer: this.activeLayer }),
+                    type: 'paste-ink', argb: typeof argb === 'number' && argb === (argb >>> 0) ? argb : undefined,
+                    ...(this.activeLayer && { layer: this.activeLayer }),
                     source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
                 })
             }
@@ -2666,7 +2703,7 @@ export class StudioController {
         return shapeOpacity(this.session.currentOverlay.shapes.find(shape => shape.shapeId === shapeId)?.opacity) ?? 1
     }
 
-    private projectionOrder(batch: ReadonlyMap<TLShapeId, OverlayEdit>): Iterable<TLShapeId> {
+    private projectionOrder(batch: ReadonlyMap<TLShapeId, unknown>): Iterable<TLShapeId> {
         if (batch.size < 2) return batch.keys()
         const fresh = new Set<string>(batch.keys())
         for (const shape of this.session.currentOverlay.shapes) fresh.delete(shape.shapeId)

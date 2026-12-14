@@ -54,15 +54,17 @@ export const DEVICE_TEXT_FONT = BODY_FAMILY
 export const DEVICE_TEXT_SIZE = BODY_PX
 export const DEVICE_TEXT_LINE_HEIGHT = (45.546875 * RM_SCALE) / DEVICE_TEXT_SIZE
 
-const editHandlers = new WeakMap<Editor, {
+type TextHandlers = {
     canEdit: () => boolean
+    start: () => void
     commit: (richText: TLRichText) => void
-}>()
+}
+const editHandlers = new WeakMap<Editor, TextHandlers>()
 
 /** The controller registers what happens when a device-text edit ends. */
 export function setDeviceTextCommit(
     editor: Editor,
-    handlers: { canEdit: () => boolean; commit: (richText: TLRichText) => void },
+    handlers: TextHandlers,
 ): void {
     editHandlers.set(editor, handlers)
 }
@@ -152,7 +154,7 @@ export class DeviceTextShapeUtil extends ShapeUtil<DeviceTextShape> {
     }
 
     override onEditStart(): void {
-        this.editor.markHistoryStoppingPoint('reMarkable text')
+        editHandlers.get(this.editor)?.start()
     }
 
     override onEditEnd(shape: DeviceTextShape): void {

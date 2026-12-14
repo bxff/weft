@@ -1,10 +1,12 @@
 import { expect, test } from 'bun:test'
 import {
-    BlockType, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
+    BlockType, Pen, PenColor, type Line, ParagraphStyle, RmDocument, createRootText, insertText, insertFormatCode, RootTextWireConflict, crdtIdKey, linearizeRootText, rootTextCharPositions,
 } from '@weft/rm-format'
 import { polylineToPoints } from '@weft/rm-ink/pure'
 import { OfflineSession, type PageJournal } from '../src/offline-session'
 import { applyOps, hasLayer, layerIdToRef, type LocalOp } from '../src/apply-ops'
+import { readViewerInkArgb } from '@weft/rm-ink/paper-pro'
+import type { ItemRef } from '../src/types'
 import { RefResolver } from '../src/refs'
 import { pageText, TextHistory } from '../src/page-text'
 import { auditOverlay } from './audit-overlay'
@@ -271,4 +273,34 @@ test('native tree order survives a tablet rewrite grouped by author and clock', 
     const walk = [...RmDocument.parse(doc.serialize()).tree().walk()].filter(([, item]) => item.kind === 'line')
     expect(walk.flatMap(([, item]) => item.kind === 'line' ? [item.points[0]?.x] : [])).toEqual([100, 200, 300, 150])
     expect(pen.leftId).toEqual(walk[2]![0])
+})
+
+test('native paste, erase, Undo and a later move keep the pen colour and restored depth', () => {
+    const doc = RmDocument.empty(tablet)
+    const line = (color: PenColor): Line => ({
+        kind: 'line', color, tool: Pen.FINELINER_2, thicknessScale: 1, startingLength: 0, moveId: null,
+        timestamp: { part1: 0, part2: 0 }, points: [{ x: 0, y: 0, width: 40, speed: 14, pressure: 50, direction: 1 }],
+    })
+    const source = line(PenColor.HIGHLIGHT), argb = 0x81422304
+    const apply = (op: LocalOp) => applyOps(doc, { shapes: [] }, [op], { authorUuid })
+    const paste = { type: 'paste-ink', source, argb } as const
+    const item = apply(paste).nativeIds!.get(paste)!
+    const above = doc.appendLine(line(PenColor.RED), { authorUuid: tablet })
+    const order = () => [...RmDocument.parse(doc.serialize()).tree().walk()]
+        .flatMap(([, item]) => item.kind === 'line' ? [item.color] : [])
+    const ink = (id: ItemRef) => doc.findLineItem(new RefResolver(doc).toId(id)!)!
+    expect(readViewerInkArgb(ink(item).extraValueData)).toBe(argb)
+    apply({ type: 'remove-ink', items: [item] })
+    const undo = { type: 'restore-ink', source, item, argb } as const
+    const restored = apply(undo).nativeIds!.get(undo)!
+    expect(order()).toEqual([PenColor.HIGHLIGHT, PenColor.RED])
+    expect(readViewerInkArgb(ink(restored).extraValueData)).toBe(argb)
+    apply({ type: 'remove-ink', items: [restored] })
+    const again = { ...undo, item: restored }
+    const twice = apply(again).nativeIds!.get(again)!
+    expect(order()).toEqual([PenColor.HIGHLIGHT, PenColor.RED])
+    expect(doc.appendFrontier(above.parentId)).toEqual(above.itemId)
+    apply({ type: 'transform-ink', items: [{ ref: twice, points: source.points.map(p => ({ ...p, x: 20 })) }] })
+    const moved = RmDocument.parse(doc.serialize()).blocks.find(b => b.type === 'sceneLineItem' && b.line?.moveId)
+    expect(moved?.type === 'sceneLineItem' && readViewerInkArgb(moved.extraValueData)).toBe(argb)
 })

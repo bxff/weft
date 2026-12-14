@@ -1,5 +1,7 @@
 import {
     RmDocument,
+    DataStream,
+    TagType,
     writeBlocks,
     Pen,
     crdtId,
@@ -71,8 +73,8 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
-    | { type: 'paste-ink'; source: Line; layer?: LayerRef }
-    | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image }
+    | { type: 'paste-ink'; source: Line; layer?: LayerRef; argb?: number | undefined }
+    | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined }
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
@@ -195,6 +197,34 @@ export function applyOps(
         }
     }
     return applyLocalOps(doc, overlay, ops, opts)
+}
+
+function writeInkColor(block: SceneLineItemBlock, argb?: number) {
+    if (argb === undefined) return
+    const data = new DataStream()
+    data.writeTag(8, TagType.Byte4)
+    data.writeUint32(argb)
+    block.extraValueData = data.getBytes()
+}
+
+// Undo may reuse a gap only when the file and the scene agree on the
+// neighbours. Otherwise keep the codec's ordinary end-of-layer origins.
+function restoreLineOrder(doc: RmDocument, erased: SceneLineItemBlock, line: SceneLineItemBlock) {
+    if (doc.blocks.at(-1) !== line || erased.deletedLength !== 1) return
+    const at = doc.blocks.indexOf(erased)
+    const next = doc.blocks.find((item, index) => index > at && 'itemId' in item && 'parentId' in item &&
+        crdtIdKey(item.parentId) === crdtIdKey(erased.parentId))
+    if (next === line || next?.type !== 'sceneLineItem' || next.deletedLength > 1) return
+    const left = crdtIdKey(erased.itemId), right = crdtIdKey(next.itemId)
+    if (crdtIdKey(next.leftId) !== left && crdtIdKey(erased.rightId) !== right) return
+    const ids = doc.tree().get(erased.parentId)?.children.orderedIds().map(crdtIdKey)
+    const position = ids?.indexOf(left) ?? -1
+    if (position < 0 || ids?.[position + 1] !== right) return
+    line.leftId = erased.itemId
+    line.rightId = next.itemId
+    // Preserve the last file-order item for future appends.
+    doc.blocks.pop()
+    doc.blocks.splice(at + 1, 0, line)
 }
 
 function applyLocalOps(
@@ -459,6 +489,7 @@ function applyLocalOps(
                 const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
                 if (op.layer && !parentId) break
                 const line = doc.appendLine(op.source, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
+                writeInkColor(line, op.argb)
                 result.nativeIds ??= new Map()
                 result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: line.itemId.part2 })
                 break
@@ -488,6 +519,10 @@ function applyLocalOps(
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
                     const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
                         : doc.appendImage(source, owner)
+                    if (restored.type === 'sceneLineItem') {
+                        writeInkColor(restored, op.argb)
+                        if (op.type === 'restore-ink' && block.type === 'sceneLineItem') restoreLineOrder(doc, block, restored)
+                    }
                     result.nativeIds ??= new Map()
                     result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: restored.itemId.part2 })
                     break
@@ -586,7 +621,8 @@ function applyLocalOps(
                                     y: Math.round(point.y * 100) / 100,
                                 }))
                             const line = { ...block.line, points, moveId: id }
-                            append(line, block.parentId)
+                            const moved = append(line, block.parentId)
+                            moved.extraValueData = block.extraValueData
                             doc.tombstone(id)
                             if (!registered) {
                                 registered = true

@@ -3144,24 +3144,31 @@ export class Notebook {
         let checkpoint = await this.store.getPair(slot, cameras).catch(() => [null, null] as const)
         const [prior, data] = checkpoint
         type Camera = { x: number; y: number; z: number }
-        const readViews = (bytes: Uint8Array | null): (Camera & { page: string })[] =>
+        type View = { page: string; centered?: boolean } & (Camera | { z?: never })
+        const readViews = (bytes: Uint8Array | null): View[] =>
             JSON.parse(bytes && this.index.open_position('cameras', bytes) || '[]')
         const views = readViews(data)
+        const view = (page: string) => views.find(v => v.page === page)
         const saved = prior && this.index.open_position(hint, prior)
         const index = pages.indexOf(saved && pages.includes(saved) ? saved : native)
         return {
             pages, names, title: String(meta?.visibleName ?? ''), index: Math.max(0, index),
             // Views are local to this encrypted notebook. The page IDs stay inside the ciphertext.
             camera: (page: string) => ({
-                initial: views.find(v => v.page === page),
-                save: async (camera: Camera) => {
+                get initial() {
+                    const prior = view(page)
+                    return prior?.z === undefined ? undefined : prior
+                },
+                centered: view(page)?.centered,
+                save: async (camera: Camera | { centered: boolean }) => {
                     if (this.preview) return
                     // A tab may have opened the page long before another tab
                     // moved its camera. Reapply just this view on a conflict.
                     for (;;) {
                         const [bookmark, packet] = checkpoint
                         const current = packet === data ? views : readViews(packet)
-                        const recent = [{ page, ...camera }, ...current.filter(v => v.page !== page)].slice(0, 32)
+                        const updated = { page, ...current.find(v => v.page === page), ...camera }
+                        const recent = [updated, ...current.filter(v => v.page !== page)].slice(0, 32)
                         const next = this.index.seal_position('cameras', JSON.stringify(recent))
                         if (!this.store.commitSave) return this.store.set(cameras, next)
                         const result = await this.store.commitSave({
