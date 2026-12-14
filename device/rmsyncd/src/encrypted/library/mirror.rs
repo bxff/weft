@@ -45,108 +45,77 @@ impl Directory {
         Ok(())
     }
 
-    // Keep stock's trash on this tablet. A tagged local journal is also
-    // evidence against reinstalling a book after stock empties the trash.
-    fn keep_trash(
+    // Only Trash can suppress installation on a later empty scan. Leave
+    // all other private bytes for the same capture as incomplete live books.
+    fn inspect_stock(
         &mut self,
-        state: &AppState,
+        store: &crate::store::Store,
         local: &mut BTreeMap<String, Native>,
         current: &dyn Fn() -> bool,
     ) -> io::Result<BTreeSet<String>> {
-        let store = &state.store;
         let root = &store.xochitl_dir;
         let mut inactive = BTreeSet::new();
-        let mut waiting = BTreeSet::new();
+        let mut empty = Vec::new();
         let mut trashed = BTreeSet::new();
         let mut captured = false;
-        let mut archive = |doc: &str, native: &Native| -> io::Result<bool> {
+        let mut inspect = |doc: &str, native: &Native| -> io::Result<()> {
+            // A staged install must resume via join, which checks the pin
+            // and all staged files before publishing metadata.
             if !native.metadata && native.markers.is_empty() {
-                let folder = root.join(doc);
-                // Metadata is the last file installed. Route a partial
-                // enrollment back through join, which verifies the marker,
-                // pinned revision and every staged file before publishing.
                 if let Some(Some(book)) = self.opened.get(doc) {
                     let writer =
                         relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
-                    if !restore::absent(&folder.join(format!(".weft-enroll-{writer}")))? {
-                        return Ok(false);
+                    if !restore::absent(&root.join(doc).join(format!(".weft-enroll-{writer}")))? {
+                        return Ok(());
                     }
                 }
             }
             let hidden = self.hidden.contains(doc);
-            let Some((files, trash)) = trash_files(store, doc, native, hidden)? else {
-                return Ok(false);
-            };
-            if !current() {
-                return Err(invalid());
-            }
-            // An empty page directory may precede the first download or
-            // outlive its last file. Neither establishes a trash record.
-            if files.is_empty() {
-                return Ok(true);
-            }
-            // Keep loose pages and sidecars in the partial journal. Only
-            // a deletion marker can justify suppressing a future install
-            // when there is no metadata.
-            if !native.metadata && !trash {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            captured |= self.archive(doc, store, false, files, |files| {
-                if !current()
-                    || trash_files(store, doc, native, hidden)?
-                        .as_ref()
-                        .map(|(f, _)| f)
-                        != Some(files)
-                {
-                    return Err(invalid());
+            let scan = || classify(store, doc, native, hidden);
+            match scan()? {
+                Stock::Active => return Ok(()),
+                Stock::Partial | Stock::Excluded => (),
+                Stock::Empty => empty.push(doc.to_owned()),
+                Stock::Trash(files) => {
+                    if !current() {
+                        return Err(invalid());
+                    }
+                    captured |= self.archive(doc, store, false, files, |saved| {
+                        if !current() || !matches!(scan()?, Stock::Trash(now) if &now == saved) {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    })?;
+                    trashed.insert(doc.to_owned());
                 }
-                Ok(())
-            })?;
-            if trash {
-                trashed.insert(doc.to_owned());
             }
-            Ok(true)
+            inactive.insert(doc.to_owned());
+            Ok(())
         };
         for (doc, native) in local.iter_mut() {
-            if native.blocked {
-                continue;
-            }
-            match archive(doc, native) {
-                Ok(true) => {
-                    inactive.insert(doc.clone());
-                }
-                Ok(false) => (),
-                Err(e) if incomplete(&e) => {
-                    waiting.insert(doc.clone());
-                }
-                Err(e) => {
-                    // Leave the failed document in the uncaptured set. Do
-                    // not restore over it or stop other books being saved.
+            if !native.blocked {
+                if let Err(e) = inspect(doc, native) {
                     native.blocked = true;
                     eprintln!("Encrypted stock inspection pending: {e}");
                 }
             }
         }
-        // Check for new sidecars once per batch while the stock worker is stopped.
+        // Check for new sidecars once per batch while the worker is stopped.
         if captured {
             let latest = documents(root)?;
-            inactive.retain(|doc| {
+            trashed.retain(|doc| {
                 let native = local.get_mut(doc).unwrap();
                 native.blocked = latest.get(doc) != Some(native);
                 !native.blocked
             });
         }
-        // An exclusion pauses sync. Only real stock Trash can invalidate an
-        // agreement and make a returning folder an old copy.
-        trashed.retain(|doc| inactive.contains(doc));
         self.archive_folders(store, &trashed, |doc| {
             local.get(doc).is_none_or(|f| !f.metadata)
         })?;
-        self.trash[1].retain(|doc, _| inactive.contains(doc));
-        for doc in &inactive {
-            local.remove(doc);
+        self.trash[1].retain(|doc, _| trashed.contains(doc));
+        for doc in trashed.into_iter().chain(empty) {
+            local.remove(&doc);
         }
-        inactive.extend(waiting);
         Ok(inactive)
     }
 
@@ -165,7 +134,7 @@ impl Directory {
         let root = &state.store.xochitl_dir;
         let (mut local, inactive) = tokio::task::block_in_place(|| {
             let mut files = documents(root)?;
-            let inactive = self.keep_trash(state, &mut files, current)?;
+            let inactive = self.inspect_stock(&state.store, &mut files, current)?;
             let allowed = |doc: &str| {
                 current()
                     && !inactive.contains(doc)
@@ -445,88 +414,90 @@ impl Notebook {
     }
 }
 
-fn trash_files(
+enum Stock {
+    Active,
+    Empty,
+    Partial,
+    Excluded,
+    Trash(Files),
+}
+
+fn classify(
     store: &crate::store::Store,
     doc: &str,
     native: &Native,
     hidden: bool,
-) -> io::Result<Option<(Files, bool)>> {
-    if native.blocked {
-        return Err(invalid());
-    }
+) -> io::Result<Stock> {
     let root = &store.xochitl_dir;
-    let mut markers = Files::new();
-    for ext in &native.markers {
-        add(&mut markers, ext.clone(), root.join(format!("{doc}.{ext}")))?;
-    }
-    // Stock can leave a directory of pages after moving a book to Trash.
-    // Keep the bytes privately. Only an actual marker proves deletion.
-    if !native.metadata {
-        if native.unknown {
-            return Err(invalid());
-        }
-        let mut files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
-        for (key, (path, _)) in &native.siblings {
-            add(&mut files, format!("remote/{key}"), path.clone())?;
-        }
-        let mut files = scan_pages(files, root, doc)?;
-        let deleted = !markers.is_empty();
-        files.extend(markers);
-        return Ok(Some((files, deleted)));
-    }
-    let path = root.join(format!("{doc}.metadata"));
-    let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
-    let deleted = meta
-        .get("deleted")
-        .map_or(Some(false), serde_json::Value::as_bool)
-        .ok_or_else(invalid)?;
-    let mut trash = deleted || !native.markers.is_empty();
-    if !hidden && !trash {
-        use crate::store::Ancestor;
-        let location = |meta: &serde_json::Value| match store
-            .ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?)
-        {
-            Some(Ancestor::Missing) => Err(io::ErrorKind::WouldBlock.into()),
-            Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => Err(invalid()),
-            Some(place) => Ok(place),
-            None => Err(invalid()),
-        };
-        match location(&meta)? {
-            Ancestor::Trash => trash = true,
-            Ancestor::Excluded => (),
-            _ => {
-                // The destination of either move may still be downloading.
-                let Some((path, stamp)) = native.siblings.get("metadata") else {
-                    return Ok(None);
-                };
-                let other = serde_json::from_slice(&read_stamped(path, stamp)?)?;
-                if !matches!(location(&other)?, Ancestor::Excluded | Ancestor::Trash) {
-                    return Ok(None);
+    let mut files = Files::new();
+    if native.metadata {
+        let path = root.join(format!("{doc}.metadata"));
+        let meta: serde_json::Value = serde_json::from_slice(&discover::read(&path)?)?;
+        let deleted = meta
+            .get("deleted")
+            .map_or(Some(false), serde_json::Value::as_bool)
+            .ok_or_else(invalid)?;
+        let mut trash = deleted || !native.markers.is_empty();
+        if !hidden && !trash {
+            use crate::store::Ancestor;
+            let location = |meta: &serde_json::Value| match store
+                .ancestor(doc, meta["parent"].as_str().ok_or_else(invalid)?)
+            {
+                Some(Ancestor::Cycle) if meta["type"] != "CollectionType" => Err(invalid()),
+                Some(place) => Ok(place),
+                None => Err(invalid()),
+            };
+            match location(&meta)? {
+                Ancestor::Missing => return Ok(Stock::Partial),
+                Ancestor::Trash => trash = true,
+                Ancestor::Excluded => (),
+                _ => {
+                    // The destination of either move may still be downloading.
+                    let Some((path, stamp)) = native.siblings.get("metadata") else {
+                        return Ok(Stock::Active);
+                    };
+                    let other = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+                    match location(&other)? {
+                        Ancestor::Missing => return Ok(Stock::Partial),
+                        Ancestor::Excluded | Ancestor::Trash => (),
+                        _ => return Ok(Stock::Active),
+                    }
                 }
             }
         }
+        match meta["type"].as_str() {
+            Some("CollectionType") => Directory::validate_folder(root, doc)?,
+            Some("DocumentType") => (),
+            _ => return Err(invalid()),
+        }
+        if !trash {
+            return Ok(Stock::Excluded);
+        }
+        add(&mut files, "metadata".into(), path)?;
+    } else if native.unknown {
+        return Err(invalid());
     }
-    let mut files = match meta["type"].as_str() {
-        Some("CollectionType") => {
-            Directory::validate_folder(root, doc)?;
-            let mut files = Files::new();
-            add(&mut files, "metadata".into(), path)?;
-            files
-        }
-        Some("DocumentType") => {
-            // A hidden download may be incomplete. Archive every present
-            // file privately so stock can fetch the rest on its next pass.
-            let mut files = available_files(root, doc, &["content", "pagedata", "pdf", "epub"])?;
-            add(&mut files, "metadata".into(), path)?;
-            scan_pages(files, root, doc)?
-        }
-        _ => return Err(invalid()),
-    };
+    files.extend(available_files(
+        root,
+        doc,
+        &["content", "pagedata", "pdf", "epub"],
+    )?);
     for (key, (path, _)) in &native.siblings {
         add(&mut files, format!("remote/{key}"), path.clone())?;
     }
-    files.extend(markers);
-    Ok(Some((files, trash)))
+    let mut files = scan_pages(files, root, doc)?;
+    // A loose page or sidecar is never evidence of deletion.
+    if !native.metadata && native.markers.is_empty() {
+        return Ok(if files.is_empty() {
+            Stock::Empty
+        } else {
+            Stock::Partial
+        });
+    }
+    for ext in &native.markers {
+        add(&mut files, ext.clone(), root.join(format!("{doc}.{ext}")))?;
+    }
+    Ok(Stock::Trash(files))
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -1214,17 +1185,21 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..7 {
+    for stage in 0..8 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
-        if stage == 6 {
-            // Stock removes a partial download before the first confirmed
-            // install. Reopen the same private journals on the next scan.
+        if stage >= 6 {
+            // Stock clears an incomplete download, with or without excluded
+            // metadata. Neither should suppress the first install on restart.
             let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
             fs::create_dir(root.join(doc))?;
             let remote = root.join(format!("{doc}.metadata.remote"));
             fs::write(&remote, metadata)?;
+            if stage == 7 {
+                dir.hidden.insert(doc.into());
+                fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            }
             assert!(
                 !dir.mirror(
                     &[],
@@ -1237,6 +1212,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 .await?
             );
             fs::remove_file(remote)?;
+            if stage == 7 {
+                fs::remove_file(root.join(format!("{doc}.metadata")))?;
+            }
             fs::remove_dir(root.join(doc))?;
         }
         let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
@@ -1279,7 +1257,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 || Ok(()),
             )?;
             assert!(!log.history().replica_tips().unwrap().is_empty());
-        } else if stage != 6 {
+        } else if stage < 6 {
             fs::write(root.join(format!("{doc}.pdf")), pdf)?;
         }
         if matches!(stage, 1 | 2) {
@@ -1320,7 +1298,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             book: Some(key),
             indexed: None,
         }];
-        if stage == 6 {
+        if stage >= 6 {
             assert!(
                 dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
                     .await?
@@ -1551,7 +1529,7 @@ async fn private_downloads_can_fetch_missing_files() -> io::Result<()> {
         );
         assert!(additions.is_empty() && registry.lock().unwrap().is_empty());
         let (branch, log) = dir
-            .local_history("trash", &dir.relay.writer, doc, true)?
+            .local_history("stock-partial", &dir.relay.writer, doc, true)?
             .unwrap();
         let tip = log.history().head(&branch).unwrap();
         assert!(log.matches_entry(&tip, "metadata", metadata));
