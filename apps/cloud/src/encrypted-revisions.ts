@@ -8,6 +8,7 @@ import { withFullDurability } from "./sqlite-durability";
 // room for every reader to submit a complete set of tips in one request.
 export const FRONTIER_BYTES = 1024 * 1024;
 const MAX_BRANCHES = Math.floor((FRONTIER_BYTES - 1) / 67);
+const INLINE_BYTES = 4096;
 export const validTips = (tips: unknown): tips is string[] => Array.isArray(tips) &&
   tips.length <= MAX_BRANCHES && tips.every(tip => typeof tip === "string" && /^[a-f0-9]{64}$/.test(tip));
 
@@ -23,7 +24,7 @@ type Cover = { tip: string; id: string; bytes: Uint8Array };
 type Packet = Stored<Identifier> & { user_id: string; seq: number; rotation: Uint8Array | null };
 export type Recovery = { log: EncryptedRevisions; path: string; verify(): void; close(): void };
 type Cold = { user_id: string; library: Uint8Array; checksum: string; charge: number };
-export type Admission = (growth: number, scope: string) => Response | null;
+export type Admission = (growth: number, scope: string, smallEdits?: boolean) => Response | null;
 type Identifier = string | Uint8Array;
 type Revision<T> = { id: T; branch: T; parent: T };
 type Stored<T = string> = Revision<T> & { bytes: Uint8Array; library: T };
@@ -396,7 +397,7 @@ export class EncryptedRevisions {
       return this.db.query<Revision<Identifier> & { bytes: Uint8Array | null }, [number | null, number, string, Identifier, string]>(`
         SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=? THEN bytes END AS bytes
         FROM encrypted_revisions WHERE user_id=? AND library=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq
-      `).all(first, mode === "batch" ? 4096 : 1024, user, scope, JSON.stringify(batch)).map(record => {
+      `).all(first, mode === "batch" ? INLINE_BYTES : 1024, user, scope, JSON.stringify(batch)).map(record => {
         const { bytes } = record;
         const row = route(record);
         if (!bytes) return row;
@@ -701,7 +702,13 @@ export class EncryptedRevisions {
         if (!seq) throw conflict();
         const { library, branch, parent, id, bytes } = record;
         if (growth) {
-          const refused = admit(growth, library);
+          // A writer flushes up to 128 small edits in one request. Charge
+          // the whole transaction but don't turn that queue into a bulk import.
+          const smallEdits = !frontiers && access === undefined && records.length <= 128 &&
+            records.every((r, i) => r.library === library && r.branch === branch &&
+              r.parent !== "new" && (!i || r.parent === records[i - 1]!.id) &&
+              r.bytes.length > 0 && r.bytes.length <= INLINE_BYTES);
+          const refused = admit(growth, library, smallEdits);
           if (refused) throw refused;
           growth = 0;
         }

@@ -333,7 +333,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     return null;
   };
   const storageGuard = (uid: string, scope: string, incoming: number,
-                        options: { accessBytes?: number; restore?: true } = {}): Response | null => {
+                        options: { accessBytes?: number; useReserve?: boolean } = {}): Response | null => {
     const full = atCapacity(uid, incoming + (options.accessBytes ?? 0), incoming);
     if (full) {
       syncWindow.full(uid);
@@ -344,7 +344,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
     const usage = store.usageTotal(uid);
     // Reserve room for small saves on new bulk writes. A verified archive
     // may already include those saves and must fit at its original charge.
-    const reserve = !options.restore && incoming > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
+    const reserve = !options.useReserve && incoming > 256 * 1024 ? Math.min(8 << 20, Math.floor(limit / 100)) : 0;
     if (usage + incoming + reserve <= limit) return null;
     syncWindow.refused(uid, scope, incoming + reserve);
     counters.quota507++;
@@ -648,7 +648,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         const have = body.value;
         if (match && req.method === "POST" && url.searchParams.has("window")) {
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
-            (n, scope) => storageGuard(user, scope, n, { restore: true })));
+            (n, scope) => storageGuard(user, scope, n, { useReserve: true })));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (commit || rotate) {
@@ -661,7 +661,8 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           if (store.isAccountFenced(user)) return accountClosed();
           const accessBytes = enrollment === undefined ? 0 : JSON.stringify(enrollment).length;
           const result = respondToAdmission(() => revisions.commit(user, enrollment === undefined ? have : batch?.rows,
-            (n, scope) => storageGuard(user, scope, n, { accessBytes }), rotate, device, enrollment, directory));
+            (n, scope, smallEdits = false) => storageGuard(user, scope, n, { accessBytes, useReserve: smallEdits }),
+            rotate, device, enrollment, directory));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (probe) {

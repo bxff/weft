@@ -20,7 +20,7 @@ function fixture(capacity: number, quota?: number) {
   const keys = new Map(["owner", "other"].map(user => [user, cloud.store.mintApiKey(user, "writer").key]));
   const headers = (user: string) => ({ "x-api-key": keys.get(user)! });
   return {
-    store: cloud.store, db, base,
+    store: cloud.store, db, base, headers,
     write({ id, bytes, parent }: ReturnType<typeof revision>, user = "owner") {
       return fetch(base + feed + "/" + id + "?branch=" + libraryId, {
         method: "PUT", headers: { ...headers(user), "x-base-revision": parent }, body: bytes,
@@ -76,6 +76,26 @@ test("large uploads leave room for small saves inside the account quota", async 
     expect((await write(revision(4, edit.id))).status).toBe(507);
     expect(store.usageTotal("owner")).toBe(limit);
     expect((await write(bulk)).status).toBe(200);
+  } finally { close(); }
+});
+
+test("batching small offline edits doesn't cost more than sending them separately", async () => {
+  const limit = 1 << 20;
+  const { base, headers, write, store, close } = fixture(0, limit);
+  try {
+    const root = revision(1, "new", limit - 128 * (2048 + 512) - 512);
+    expect((await write(root)).status).toBe(200);
+    let parent = root.id;
+    const body = JSON.stringify(Array.from({ length: 128 }, (_, i) => {
+      const row = revision(i + 2, parent, 2048);
+      parent = row.id;
+      return [libraryId, libraryId, row.parent, row.id, row.bytes.toString("base64")];
+    }));
+    const commit = () => fetch(base + "/api/encrypted/commit", { method: "POST", headers: headers("owner"), body });
+    expect((await commit()).status).toBe(200);
+    expect((await commit()).status).toBe(200);
+    expect(store.usageTotal("owner")).toBe(limit);
+    expect((await write(revision(130, parent))).status).toBe(507);
   } finally { close(); }
 });
 
