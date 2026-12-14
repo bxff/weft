@@ -136,9 +136,11 @@ function guardHistory(editor: Editor) {
     const guarded: typeof apply = (diff, options) => {
         if (!isReplayingHistory(editor)) return apply.call(store, diff, options)
         const { added, updated, removed } = diff
+        const preserved = new Set<TLShapeId>()
         for (const next of Object.values(added)) {
             if (next.typeName === 'shape' && (skipped.has(next) || editor.getShape(next.id))) {
                 skipped.add(next)
+                preserved.add(next.id)
                 delete added[next.id]
             }
         }
@@ -147,6 +149,7 @@ function guardHistory(editor: Editor) {
             const live = editor.getShape(prior.id)
             if (skipped.has(prior) || !live || live.meta.detached || !isEqual(fields(live), fields(prior))) {
                 skipped.add(prior)
+                preserved.add(prior.id)
                 delete removed[prior.id]
             }
         }
@@ -154,6 +157,7 @@ function guardHistory(editor: Editor) {
             if (from.typeName !== 'shape' || to.typeName !== 'shape') continue
             const live = editor.getShape(from.id)
             if (!live || live.type !== from.type || live.meta.detached) {
+                preserved.add(from.id)
                 delete updated[from.id]
                 continue
             }
@@ -166,6 +170,16 @@ function guardHistory(editor: Editor) {
             }
             if (isEqual(target, live)) delete updated[from.id]
             else updated[from.id] = [live, target]
+        }
+        // An arrow and its bindings form one edit. Replaying only its
+        // bindings can collapse a surviving arrow onto a deleted endpoint.
+        for (const records of [added, removed]) {
+            for (const binding of Object.values(records)) {
+                if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete records[binding.id]
+            }
+        }
+        for (const [binding] of Object.values(updated)) {
+            if (binding.typeName === 'binding' && preserved.has(binding.fromId)) delete updated[binding.id]
         }
         apply.call(store, diff, options)
     }

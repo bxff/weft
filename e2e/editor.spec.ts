@@ -89,6 +89,49 @@ async function saved(page: Page) {
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
 
+test('undo and redo keep an attached arrow intact after a peer deletes its target', async ({ page, browser }) => {
+    const key = await createLibrary(page)
+    await createItem(page, 'Diagram')
+    await openNotebook(page, 'Diagram')
+    async function draw(tool: string, x: number, y: number, dx: number, dy: number) {
+        await page.keyboard.press(tool)
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x + dx, y + dy, { steps: 12 })
+        await page.mouse.up()
+    }
+    await draw('r', 320, 250, 120, 100)
+    await draw('r', 780, 250, 120, 100)
+    await draw('a', 380, 300, 460, 0)
+    await saved(page)
+    const arrow = page.locator('.tl-shape[data-shape-type=arrow]')
+    const span = async () => (await arrow.boundingBox())!.width
+    const width = await span()
+    expect(width).toBeGreaterThan(250)
+    await replay(page, 'Undo')
+    await expect(arrow).toHaveCount(0)
+    await replay(page, 'Redo')
+    await saved(page)
+    expect(await span()).toBeCloseTo(width, 0)
+
+    const peer = await browser.newPage()
+    await login(peer)
+    await unlock(peer, key)
+    await openNotebook(peer, 'Diagram')
+    await peer.mouse.click(780, 305)
+    await peer.keyboard.press('Delete')
+    await saved(peer)
+    await peer.close()
+    await page.bringToFront()
+    await expect(page.locator('.tl-shape[data-shape-type=geo]')).toHaveCount(1, { timeout: 12000 })
+    await replay(page, 'Undo')
+    await replay(page, 'Redo')
+    expect(await span()).toBeCloseTo(width, 0)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Diagram')
+    expect(await span()).toBeCloseTo(width, 0)
+})
+
 for (const change of ['text', 'delete'] as const) test('undo and redo a move after a peer ' +
     (change === 'delete' ? 'deletes the label' : 'edits the label'),
     async ({ page, browser }) => {
