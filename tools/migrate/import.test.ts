@@ -338,7 +338,7 @@ test('a tablet image can link to one regular file within its own page', async ()
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('a newer web open preserves a native catalogue without a lastOpened register', async () => {
+test('a newer web open follows the native page ID with or without a lastOpened register', async () => {
     const { CloudStore } = await reader()
     await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
     const dir = mkdtempSync(join(tmpdir(), 'weft-open-')), snapshot = join(dir, 'source')
@@ -360,6 +360,17 @@ test('a newer web open preserves a native catalogue without a lastOpened registe
         expect(JSON.parse((await read()).toString()).cPages.lastOpened).toEqual({ timestamp, value: second })
         delete content.cPages.lastOpened
         expect(await read()).toEqual(json(content))
+        // v1 listed live rows in file order. v2 uses each row’s position.
+        const rows = content.cPages.pages.reverse()
+        const pages = rows.map((row: { id: string; idx: { value: string } }) =>
+            ({ id: row.id, nativeIndex: row.idx.value }))
+        db.putDocuments('owner', JSON.stringify({ documents: [{ ...doc, pages }] }))
+        rows.splice(1, 0, { id: crypto.randomUUID(), deleted: { value: 1 } })
+        expect(await read()).toEqual(json(content))
+        for (const position of ['bc', 'aa']) {
+            rows[0].idx.value = position
+            await expect(read()).rejects.toThrow('Page order differs')
+        }
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 

@@ -9,7 +9,7 @@ import type { Item } from './library'
 
 type Entry = {
     id: string; name: string; parent: string; type: 'notebook' | 'pdf' | 'epub' | 'folder'
-    pages: { id: string; name?: string; fileIndex?: number; template?: string }[]
+    pages: { id: string; name?: string; fileIndex?: number; nativeIndex?: string; template?: string }[]
     createdTime?: number; lastModified?: number; lastOpened?: number; deleted?: boolean
     lastOpenedPage?: string; coverPage?: string; pdfPageMapVerified?: boolean
     importedPdfPageCount?: number; importedPdfSha256?: string
@@ -81,7 +81,7 @@ async function pageCount(source: string) {
     finally { await task.destroy() }
 }
 
-function check(doc: Entry, content: Uint8Array, count: number | undefined, hasSource: () => boolean) {
+function check(doc: Entry, content: Uint8Array, native: boolean, count: number | undefined, hasSource: () => boolean) {
     const data = JSON.parse(text.decode(content))
     const implicit = data.fileType === undefined || data.fileType === ''
     const unclear = 'Cannot verify the original document type. Restore the matching catalogue and source files on the old tablet, sync and make a new backup.'
@@ -92,9 +92,16 @@ function check(doc: Entry, content: Uint8Array, count: number | undefined, hasSo
         if (implicit) throw new Invalid(unclear)
         throw error
     }
-    if (!implicit && data.fileType !== doc.type || ids.length !== doc.pages.length ||
-        doc.pages.some((page, i) => ids[i] !== page.id)) throw new Invalid('Page order differs from the snapshot')
-    if (doc.type === 'notebook') return data
+    const mismatch = 'Page order differs from the snapshot'
+    if (!implicit && data.fileType !== doc.type || ids.length !== doc.pages.length) throw new Invalid(mismatch)
+    if (native && doc.type === 'notebook' && data.formatVersion === 2 && doc.pages.every(p => p.nativeIndex)) {
+        // The old tablet listed live rows in file order. Check both the
+        // original order and the saved positions, including ties.
+        const rows = data.cPages.pages.filter((p: { deleted?: { value: number } }) => p.deleted?.value !== 1)
+        if (doc.pages.some((p, i) => p.id !== rows[i].id || p.nativeIndex !== rows[i].idx.value))
+            throw new Invalid(mismatch)
+    } else if (doc.pages.some((p, i) => p.id !== ids[i])) throw new Invalid(mismatch)
+    if (doc.type === 'notebook') return { data, ids }
     if (count !== undefined && (!Number.isSafeInteger(count) || count < 1)) throw new Invalid('Invalid page count')
     if (doc.type === 'pdf' && data.originalPageCount > 0 && data.originalPageCount !== count)
         throw new Invalid('Original PDF page count differs from the catalogue')
@@ -106,7 +113,7 @@ function check(doc: Entry, content: Uint8Array, count: number | undefined, hasSo
             (doc.pdfPageMapVerified || page.fileIndex !== undefined) && position !== (page.fileIndex ?? -1))
             throw new Invalid('PDF page map changed')
     }
-    return data
+    return { data, ids }
 }
 
 export async function* catalogue(db: Reader, user: string, snapshot: string, tablet?: string): AsyncGenerator<Item> {
@@ -260,8 +267,14 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             metadata ??= JSON.stringify({ ...base, ...fields })
             content = json(body)
         }
-        const catalogue = check(doc, content, pdfPages, () => !!(src || doc.importedPdfSha256 ||
+        const { data: catalogue, ids } = check(doc, content, !!native, pdfPages, () => !!(src || doc.importedPdfSha256 ||
             doc.importedPdfPageCount || doc.pdfPageMapVerified || file(root, id + '.pdf') || file(root, id + '.epub')))
+        // Translate only positions taken from the old relay. Existing tablet
+        // registers already use the native catalogue and remain untouched.
+        if (last >= 0 && ids[last] !== pages[last]!.id && (!current || webPage >= 0)) {
+            const slot = ids.indexOf(pages[last]!.id)
+            metadata = JSON.stringify({ ...(current ?? fields), lastOpenedPage: slot })
+        }
         // Without a native clock, metadata.lastOpenedPage carries the web open.
         if (native && webPage >= 0 && catalogue.cPages?.lastOpened) {
             catalogue.cPages.lastOpened.value = pages[webPage]!.id
