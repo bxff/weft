@@ -22,6 +22,7 @@ import {
     bytesToUuidLE,
     type SceneImageItemBlock,
     type SceneLineItemBlock,
+    type SceneGroupItemBlock,
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
 import { RefResolver } from './refs'
@@ -223,45 +224,69 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
 
 type PaintItem = SceneLineItemBlock | SceneImageItemBlock
 
-// Give each placement its own gap immediately before its tombstone.
+// Give each placement its own gap next to its tombstone.
 // Adjacent strokes can then move independently, even if a tablet rewrites
 // the file in author order. Only use a scene edge with direct origin proof.
 function paintOrder(doc: RmDocument) {
+    type Origin = PaintItem | SceneGroupItemBlock
     const ends = new Map<string, CrdtId>()
-    const slots = new Map<string, CrdtId>()
-    const before = new Map<string, string>()
-    const items = new Map<string, PaintItem | null>()
+    const slots = new Map<string, Origin | null>()
+    const after = new Set<string>()
+    const rank = new Map<string, number>()
+    const items = new Map<string, Origin | null>()
     let tree: ReturnType<RmDocument['tree']> | undefined
 
     function index(parentId: CrdtId, appended: PaintItem) {
         if (!tree) {
-            const last = new Map<string, string>()
+            const counts = new Map<string, number>()
             for (const block of doc.blocks) {
                 if (!('itemId' in block)) continue
                 const id = crdtIdKey(block.itemId)
                 const parent = crdtIdKey(block.parentId)
-                const prior = last.get(parent)
-                if (prior) before.set(id, prior)
-                last.set(parent, id)
+                const prior = counts.get(parent) ?? 0
+                rank.set(id, prior)
+                if (!block.deletedLength) counts.set(parent, prior + 1)
+                if (block.type === 'sceneTombstoneItem' && block.deletedLength) continue
                 const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem'
-                items.set(id, paint && block.deletedLength <= 1 && !items.has(id) ? block : null)
+                const group = block.type === 'sceneGroupItem' && block.nodeId !== null && !block.deletedLength
+                items.set(id, (paint || group) && !items.has(id) ? block : null)
             }
             tree = doc.tree()
         }
         const order = (tree.get(parentId)?.children.orderedIds() ?? [])
-            .map(id => items.get(crdtIdKey(id))).filter(block => block !== appended)
+            .map(id => items.get(crdtIdKey(id))).filter(block => block !== appended && block !== undefined)
         if (order.length < 2) return
-        const linked = (a: PaintItem, b: PaintItem) => crdtIdEquals(b.leftId, a.itemId) || crdtIdEquals(a.rightId, b.itemId)
-        const forced = order.every((b, i) => b && (!i ? isEndMarker(b.leftId) : linked(order[i - 1]!, b)))
-        // Only a complete chain can establish the first position. Two
-        // independent roots or a range tombstone leave that gap unknown.
+        const linked = (a: Origin, b: Origin) => crdtIdEquals(b.leftId, a.itemId) || crdtIdEquals(a.rightId, b.itemId)
+        const run = order.filter(b => !b || b.deletedLength <= 1)
+        const chain = run.every((b, i) => b && b.type !== 'sceneGroupItem' && (!i || linked(run[i - 1]!, b)))
+        // An unknown first gap (for example a compact erase) cannot
+        // prove a predecessor. Use the successor for the entire layer
+        // so two adjacent moves never claim the same gap.
         const first = order[0]
-        if (forced && first) slots.set(crdtIdKey(first.itemId), first.leftId)
-        for (let i = 1; i < order.length; i++) {
-            const left = order[i - 1], right = order[i]
-            if (!left || !right || !linked(left, right)) continue
+        const forced = chain && run.length === order.length && first && isEndMarker(first.leftId)
+        if (forced) slots.set(crdtIdKey(first.itemId), null)
+        else {
+            after.add(crdtIdKey(parentId))
+            // A tablet sorting by writer can put a lower stroke last in the file.
+            const last = run.at(-1)
+            if (chain && last && isEndMarker(last.rightId)) slots.set(crdtIdKey(last.itemId), null)
+        }
+        const positions = chain ? run : order
+        let next: Origin | null | undefined
+        for (let i = positions.length - 1; i > 0; --i) {
+            const left = positions[i - 1]
+            let right = positions[i]
+            if (!right?.deletedLength) next = right
+            if (left && next && linked(left, next)) right = next
+            if (!left || !right || left.type === 'sceneGroupItem' || left.deletedLength > 1 || !linked(left, right)) continue
             const to = crdtIdKey(right.itemId)
-            if (forced || before.get(to) === crdtIdKey(left.itemId)) slots.set(to, left.itemId)
+            const from = crdtIdKey(left.itemId)
+            // Writer sorting can move a bounded placement away from the
+            // record on its right. The stored split still proves the edge.
+            const previous = items.get(crdtIdKey(left.leftId))
+            const split = crdtIdEquals(left.rightId, right.itemId) && previous?.deletedLength === 1 &&
+                crdtIdEquals(previous.parentId, parentId) && linked(previous, right)
+            if (chain || split || rank.get(to) === rank.get(from)! + (left.deletedLength ? 0 : 1)) slots.set(forced ? to : from, forced ? left : right)
         }
     }
 
@@ -271,18 +296,25 @@ function paintOrder(doc: RmDocument) {
         replacement.leftId = ends.get(parent) ?? replacement.leftId
         if (!ends.has(parent)) index(erased.parentId, replacement)
         const target = crdtIdKey(erased.itemId)
-        const left = slots.get(target)
-        if (!left || doc.blocks.at(-1) !== replacement || erased.deletedLength !== 1) {
+        const neighbor = slots.get(target)
+        if (neighbor === undefined || doc.blocks.at(-1) !== replacement || erased.deletedLength !== 1) {
             ends.set(parent, replacement.itemId)
             return
         }
+        if (neighbor === null && after.has(parent)) {
+            replacement.leftId = erased.itemId
+            ends.set(parent, replacement.itemId)
+            slots.set(crdtIdKey(replacement.itemId), null)
+            return
+        }
         ends.set(parent, replacement.leftId)
-        replacement.leftId = left
-        replacement.rightId = erased.itemId
-        slots.set(target, replacement.itemId)
-        slots.set(crdtIdKey(replacement.itemId), left)
+        const right = after.has(parent) && neighbor ? neighbor : erased
+        replacement.leftId = after.has(parent) ? erased.itemId : neighbor?.itemId ?? erased.leftId
+        replacement.rightId = right.itemId
+        slots.set(target, replacement)
+        slots.set(crdtIdKey(replacement.itemId), neighbor)
         doc.blocks.pop()
-        doc.blocks.splice(doc.blocks.indexOf(erased), 0, replacement)
+        doc.blocks.splice(doc.blocks.indexOf(right), 0, replacement)
     }
 }
 

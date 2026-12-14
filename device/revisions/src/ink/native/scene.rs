@@ -790,9 +790,16 @@ impl<'a> Page<'a> {
             let mut origins = a.into_iter().chain([b]);
             require(
                 origins.clone().all(|x| {
-                    x.parent == added.parent
-                        && matches!(x.header[3], 5 | 15)
-                        && x.links.deleted <= 1
+                    // A group or a compact erase is a boundary only at its
+                    // explicit ID. It must be the same record on both sides.
+                    let paint = matches!(x.header[3], 5 | 15);
+                    let stable = x.links.id == right
+                        && (matches!(x.value, Value::Group(_))
+                            || (paint && matches!(x.value, Value::Empty)))
+                        && base.items.get(&right) == Some(x)
+                        && live.items.get(&right) == Some(x)
+                        && self.items.get(&right) == Some(x);
+                    x.parent == added.parent && ((paint && x.links.deleted <= 1) || stable)
                 }) && (b.links.left == left || a.is_some_and(|a| a.links.right == right))
                     && origins.any(|x| {
                         x.header[3] == added.header[3]

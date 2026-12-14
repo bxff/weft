@@ -994,6 +994,125 @@ const draw = (doc: RmDocument, x: number, authorUuid: string = crypto.randomUUID
     points: [{ x, y: 0, speed: 0, width: 20, direction: 0, pressure: 128 }],
 }, { authorUuid })
 
+test('a compact erase preserves native depth on Undo and adjacent concurrent moves', async () => {
+    const fixture = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+    const paint = (bytes: Uint8Array) => [...RmDocument.parse(bytes).tree().walk()]
+        .flatMap(([, item]) => item.kind === 'line' ? [item.points[0]!.x] : [])
+    for (const split of [false, true]) {
+        const source = RmDocument.parse(fixture)
+        const lines = source.blocks.filter(b => b.type === 'sceneLineItem')
+        const [range, lower, upper] = lines
+        expect(range?.deletedLength).toBe(20)
+        expect(lower?.leftId).toEqual(crdtId(1, 35))
+        if (split) {
+            // Author sorting separates the two adjacent erases from their successor.
+            const index = source.blocks.indexOf(range!)
+            range!.deletedLength = 10
+            source.blocks.splice(index, 1, range!, {
+                ...range!, itemId: crdtId(1, 26), leftId: crdtId(1, 25),
+            })
+            lower!.itemId = lower!.line!.timestamp = upper!.leftId = crdtId(source.resolveAuthor(crypto.randomUUID()), 36)
+            source.normalizeLayout()
+        }
+        const base = source.serialize()
+        const change = (i: number, undo: boolean) => {
+            const page = RmDocument.parse(base)
+            const { itemId, line } = lines[i]!
+            const item = { authorUuid: page.authorTable().get(itemId.part1)!, clock: itemId.part2 }
+            applyOps(page, { shapes: [] }, undo ? [
+                { type: 'remove-ink', items: [item] }, { type: 'restore-ink', item, source: line! },
+            ] : [{ type: 'transform-ink', items: [{
+                ref: item, points: line!.points.map(p => ({ ...p, x: 70 + i })),
+            }] }], { authorUuid: crypto.randomUUID() })
+            return page
+        }
+        const peer = change(2, false)
+        for (const undo of [true, false]) {
+            const edited = change(1, undo)
+            const want = paint(base)
+            if (!undo) want[0] = 71
+            expect(paint(edited.serialize())).toEqual(want)
+            want[1] = 72
+            for (const page of [peer, edited]) page.normalizeLayout()
+            for (const [a, b] of [[peer, edited], [edited, peer]] as const) {
+                const result = merge_scene(base, a.serialize(), b.serialize(), false, [])!
+                expect(paint(result)).toEqual(want)
+            }
+            // The replacement splits a real edge even when a compact
+            // predecessor has no addressable last record.
+            const placed = edited.blocks.find(b => b.type === 'sceneLineItem' && b.rightId.part2 === 37)
+            if (placed?.type !== 'sceneLineItem') throw Error('Expected a bounded gap')
+            expect(placed.leftId).toEqual(lower!.itemId)
+            const authorUuid = edited.authorTable().get(placed.itemId.part1)!
+            applyOps(edited, { shapes: [] }, [{ type: 'transform-ink', items: [{
+                ref: { authorUuid, clock: placed.itemId.part2 },
+                points: placed.line!.points.map(p => ({ ...p, x: 80 })),
+            }] }], { authorUuid })
+            edited.normalizeLayout()
+            want[0] = 80
+            for (const [a, b] of [[peer, edited], [edited, peer]] as const) {
+                expect(paint(merge_scene(base, a.serialize(), b.serialize(), false, [])!)).toEqual(want)
+            }
+        }
+    }
+})
+
+test('a stored compact erase or a group can bound a move without changing its layer', async () => {
+    const fixture = await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes()
+    for (const group of [true, false]) {
+        const source = RmDocument.parse(fixture)
+        const [range, first, next] = source.blocks.filter(b => b.type === 'sceneLineItem')
+        const anchor = group ? source.blocks.find(b => b.type === 'sceneGroupItem')! : range!
+        source.blocks.splice(source.blocks.indexOf(first!), 1)
+        source.blocks.splice(source.blocks.indexOf(anchor), 0, first!)
+        next!.leftId = first!.leftId
+        first!.itemId = first!.line!.timestamp = crdtId(1, 15)
+        first!.parentId = anchor.parentId
+        first!.leftId = crdtId(0, 0)
+        anchor.leftId = first!.itemId
+        const base = source.serialize()
+        const edit = (clock: number) => {
+            const page = RmDocument.parse(base)
+            const ref = { authorUuid: page.authorTable().get(1)!, clock }
+            applyOps(page, { shapes: [] }, [{ type: 'transform-ink', items: [{
+                ref, points: (clock === 15 ? first : next)!.line!.points.map(p => ({ ...p, x: 55 })),
+            }] }], { authorUuid: crypto.randomUUID() })
+            return page
+        }
+        const local = edit(15), peer = edit(37)
+        local.normalizeLayout()
+        peer.normalizeLayout()
+        const prior = local.blocks.find(b => b.type === 'sceneLineItem' && b.line && b.leftId.part2 === 15)
+        if (prior?.type !== 'sceneLineItem') throw Error('Expected placement')
+        const authorUuid = local.authorTable().get(prior.itemId.part1)!
+        applyOps(local, { shapes: [] }, [{ type: 'transform-ink', items: [{
+            ref: { authorUuid, clock: prior.itemId.part2 },
+            points: prior.line!.points.map(p => ({ ...p, x: 66 })),
+        }] }], { authorUuid })
+        for (const [a, b] of [[local, peer], [peer, local]] as const) {
+            const merged = RmDocument.parse(merge_scene(base, a.serialize(), b.serialize(), false, [])!)
+            const placed = merged.blocks.find(b => b.type === 'sceneLineItem' && b.line && b.leftId.part2 === prior.itemId.part2)
+            if (placed?.type !== 'sceneLineItem') throw Error('Expected bounded placement')
+            expect(placed.rightId).toEqual(anchor.itemId)
+            expect(placed.parentId).toEqual(anchor.parentId)
+            const lines = [...merged.tree().walk()].filter(([, it]) => it.kind === 'line')
+            expect(lines[0]![0]).toEqual(placed.itemId)
+        }
+    }
+})
+
+test('an unrelated successor does not grant a bounded paint slot', async () => {
+    const page = RmDocument.parse(await Bun.file('fixtures/ferrari-bridge-real-page.rm').bytes())
+    const [, first, next] = page.blocks.filter(b => b.type === 'sceneLineItem')
+    next!.leftId = crdtId(0, 0)
+    const item = { authorUuid: page.authorTable().get(1)!, clock: 36 }
+    applyOps(page, { shapes: [] }, [
+        { type: 'remove-ink', items: [item] }, { type: 'restore-ink', item, source: first!.line! },
+    ], { authorUuid: crypto.randomUUID() })
+    const placed = page.blocks.at(-1)
+    expect(placed?.type === 'sceneLineItem' && placed.rightId).toEqual(crdtId(0, 0))
+})
+
 test('moving and restoring ink survives tablet record order and an independent stroke', () => {
     const tablet = crypto.randomUUID(), authorUuid = crypto.randomUUID()
     const doc = RmDocument.empty(tablet)
