@@ -22,7 +22,9 @@ const f = (v: number) => v.toFixed(2)
 
 export class RmDrawShapeUtil extends DrawShapeUtil {
     override onBeforeDuplicate(source: TLDrawShape, copy: TLDrawShape) {
-        if (source.meta.rmBrush) return { ...copy, meta: { ...copy.meta, weftCopyOf: source.meta.weftCopyOf ?? source.id } }
+        if (source.meta.rmBrush) {
+            return { ...copy, meta: { ...copy.meta, weftCopyOf: true, weftAnchorX: 0, weftAnchorY: 0 } }
+        }
     }
 
     // The SDK also keys shape content by the immutable props and meta. Moving

@@ -1,6 +1,6 @@
 import { expect, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import { RmDocument } from '../packages/rm-format/src/index'
+import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
 
@@ -338,6 +338,42 @@ test('draw, undo, redo and download the current native page', async ({ page }) =
     await button(page, 'Close').click()
     await openNotebook(page, 'Native')
     await expect(stroke).toHaveCount(3)
+})
+
+test('cut a native pen dot and paste it into another notebook', async ({ page }) => {
+    await createLibrary(page)
+    const authorUuid = crypto.randomUUID()
+    const doc = RmDocument.empty(authorUuid)
+    doc.appendLine({
+        kind: 'line', color: PenColor.RED, tool: Pen.FINELINER_2, thicknessScale: 1,
+        startingLength: 0, timestamp: { part1: 0, part2: 0 }, moveId: null,
+        points: [{ x: 3, y: 40, speed: 1, direction: 2, width: 24, pressure: 128 }],
+    }, { authorUuid })
+    await page.getByLabel('Import files').setInputFiles({
+        name: 'Dot.rm', mimeType: 'application/octet-stream', buffer: Buffer.from(doc.serialize()),
+    })
+    await openNotebook(page, 'Dot')
+    await page.evaluate(() => {
+        let items: ClipboardItem[] = []
+        Object.defineProperty(navigator, 'clipboard', { value: {
+            write: async (next: ClipboardItem[]) => { items = next },
+            read: async () => items,
+        } })
+    })
+    const send = (type: string) => page.evaluate(name => document.dispatchEvent(
+        new ClipboardEvent(name, { bubbles: true, cancelable: true, clipboardData: new DataTransfer() })), type)
+    const ink = page.locator('.tl-shape[data-shape-type=draw]')
+    await expect(ink).toHaveCount(1)
+    await page.keyboard.press('ControlOrMeta+a')
+    await publish(page, () => send('cut'))
+    await expect(ink).toHaveCount(0)
+    await button(page, 'Close').click()
+    await createItem(page, 'Copy')
+    await openNotebook(page, 'Copy')
+    await publish(page, () => send('paste'))
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Copy')
+    await expect(ink).toHaveCount(1)
 })
 
 test('recover editable shapes on a tablet duplicate without redrawing the page', async ({ page }) => {

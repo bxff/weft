@@ -19,6 +19,7 @@ import {
     getIndicesBetween,
     isPageId,
     type IndexKey,
+    type TLContent,
     type TLAssetId,
     type TLImageShape,
     type TLShapePartial,
@@ -43,6 +44,9 @@ import {
 } from '@weft/sync-engine'
 import {
     drawShapeToInk,
+    decodeRmPointData,
+    readRmPointData,
+    penToBrush,
     lineToDrawShape,
     textToGlyphParts,
     wrappedLineCount,
@@ -98,7 +102,6 @@ import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-histor
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
 import { atom, getPointsFromDrawSegments } from 'tldraw'
-import { decodeRmPointData } from '@weft/rm-ink'
 import { linearizeRootText, bytesToUuidLE, paragraphStyleWriteExtra } from '@weft/rm-format'
 
 const EMPTY_PHOTO_SRC = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
@@ -130,6 +133,24 @@ type ShapeEdit = Gesture | { kind: 'delete'; version: OpVersion; interrupted: Ge
 
 const FONT_SIZES: Record<string, number> = { s: 18, m: 24, l: 36, xl: 44 }
 const SYNCABLE = new Set(['draw', 'geo', 'arrow', 'line', 'text', 'highlight', 'note'])
+
+function penStyle({ rmTool, rmPenColor, rmThicknessScale, rmBrush }: TLShape['meta']) {
+    if (typeof rmTool === 'number' && Object.hasOwn(Pen, rmTool) && penToBrush(rmTool) === rmBrush &&
+        typeof rmPenColor === 'number' && Object.hasOwn(PenColor, rmPenColor) &&
+        typeof rmThicknessScale === 'number' && Number.isFinite(rmThicknessScale)) {
+        return { tool: rmTool, color: rmPenColor, thicknessScale: rmThicknessScale }
+    }
+}
+
+// Cut must never delete a selection that this editor cannot paste.
+export function canPaste({ assets, shapes }: TLContent) {
+    return !assets.length && shapes.every(shape => {
+        if (shape.meta.detached) return false
+        if (!shape.meta.rmBrush) return shape.type === 'group' || SYNCABLE.has(shape.type)
+        return shape.type === 'draw' && penStyle(shape.meta) && typeof shape.meta.rmPointData === 'string' &&
+            readRmPointData(shape.meta.rmPointData)
+    })
+}
 
 function overlayShapeType({ kind, props }: OverlayShape): TLShape['type'] {
     if (kind !== 'draw-native') return kind
@@ -278,10 +299,7 @@ export class StudioController {
         editor.registerExternalAssetHandler('url', null)
         editor.registerExternalAssetHandler('file', null)
         editor.registerExternalContentHandler('tldraw', async input => {
-            const { assets, shapes } = input.content
-            if (!assets.length && shapes.every(shape => shape.type === 'group' || SYNCABLE.has(shape.type))) {
-                await defaultHandleExternalTldrawContent(editor, input)
-            }
+            if (canPaste(input.content)) await defaultHandleExternalTldrawContent(editor, input)
         })
         const drawFont = this.ensureFont()
         this.registerImageDrop()
@@ -1137,9 +1155,9 @@ export class StudioController {
         const meta = { ...next.meta, rmBrush, weftAnchorX, weftAnchorY, weftNativeGeometry }
         if (previous.type === 'draw' && next.type === 'draw') {
             const { segments, scale, scaleX, scaleY } = previous.props
-            const { rmPointData, rmColor, rmThicknessScale } = previous.meta
+            const { rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor } = previous.meta
             return { ...next, ...geometry, props: { ...next.props, segments, scale, scaleX, scaleY },
-                meta: { ...meta, rmPointData, rmColor, rmThicknessScale } }
+                meta: { ...meta, rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor } }
         }
         if (previous.type === 'image' && next.type === 'image') {
             const { assetId, w, h } = previous.props
@@ -2411,7 +2429,7 @@ export class StudioController {
         const entry = entries.find(([, id]) => id === shape.id) ?? entries.find(([, id]) => id === shape.meta.weftCopyOf)
         if (!entry) return null
         const [key, owner] = entry
-        const [authorUuid, clock] = splitKey(key)
+        const item = itemFromKey(key)
         const props = shape.props as { w: number; h: number }
         const t = this.editor.getShapePageTransform(shape)
         const off = this.inkShapeOff.get(key) ?? NO_ANCHOR
@@ -2432,7 +2450,6 @@ export class StudioController {
             [0, 1],
         ]
         const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
-        const item = { authorUuid, clock }
         if (owner === shape.id) return { type: 'move-image', item, vertices }
         const source = this.inkImageSources.get(key)
         return source ? { type: 'copy-ink', item, source: { ...source, vertices } } : null
@@ -2443,7 +2460,6 @@ export class StudioController {
     private rebindNative(replacements: ReadonlyMap<TLShapeId, NativeReplacement>): void {
         let needsRefresh = false
         for (const [id, op] of replacements) {
-            const oldKey = itemRefKey(op.item)
             const replacement = this.session.nativeTarget(op)
             const key = replacement && itemRefKey(replacement)
             if (op.type !== 'move-image') {
@@ -2455,8 +2471,7 @@ export class StudioController {
                 const shape = this.editor.getShape(id)
                 if (shape) {
                     this.inkShapeOff.set(key, shapeAnchor(shape))
-                    // Rapid duplicates share the last bound source until this
-                    // placement gets its own native identity.
+                    // The new placement now has its own native identity.
                     if (shape.meta.weftCopyOf) this.remote(() => {
                         const meta = { ...shape.meta }
                         delete meta.weftCopyOf
@@ -2466,6 +2481,7 @@ export class StudioController {
                 if (op.source.kind === 'line') this.inkLineSources.set(key, op.source)
                 else this.inkImageSources.set(key, op.source)
             } else {
+                const oldKey = itemRefKey(op.item)
                 if (!key || this.inkShapes.has(key) || this.inkShapes.get(oldKey) !== id) {
                     needsRefresh = true
                     continue
@@ -2506,16 +2522,15 @@ export class StudioController {
         for (const [shapeId, before] of moves) {
             const shape = this.editor.getShape(shapeId)
             if (!shape || shape.type !== 'draw') continue
-            const old = keyByShape.get(shapeId)
-            const key = old ?? (typeof shape.meta.weftCopyOf === 'string' && keyByShape.get(shape.meta.weftCopyOf))
-            if (!key || referenced.has(key)) continue
-            const [authorUuid, clock] = splitKey(key)
-            const id = resolver.toId({ authorUuid, clock })
+            const key = keyByShape.get(shapeId)
+            if (key && referenced.has(key)) continue
+            const ref = key ? itemFromKey(key) : null
+            const id = ref && resolver.toId(ref)
             const block = id ? doc.findLineItem(id) : null
-            if (!block || block.deletedLength > 0 || !block.line) continue
+            if (key && (!block?.line || block.deletedLength > 0)) continue
             // Portable replay can represent a plain v2 block exactly.
             // Other native records still use the existing transform path.
-            if (old && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
+            if (key && ref && block?.line && before && before.parentId === shape.parentId && before.rotation === shape.rotation &&
                 sameNativeShapeGeometry(before, shape) && block.version.min === 0 && block.version.current === 2 &&
                 block.extraData.length === 0 && block.extraValueData.length === 0) {
                 const dx = shape.x - before.x
@@ -2527,7 +2542,7 @@ export class StudioController {
                         y: (parent.b * dx + parent.d * dy) / RM_SCALE,
                     }
                     items.push({
-                        ref: { authorUuid, clock },
+                        ref,
                         // Older clients can still replay a queued move via the
                         // baked-point form if the browser build is rolled back.
                         points: block.line.points.map(point => ({
@@ -2550,13 +2565,14 @@ export class StudioController {
             } catch {
                 continue
             }
-            if (rel.length < 2) continue
+            if (!rel.length) continue
             const xf = this.editor.getShapePageTransform(shape)
-            const off = this.inkShapeOff.get(key) ?? { dx: 0, dy: 0 }
+            const off = key ? this.inkShapeOff.get(key) : undefined
             const wScale = (Math.abs(sx) + Math.abs(sy)) / 2
             const meta = shape.meta as { rmPointData?: string }
             const rm = meta.rmPointData ? decodeRmPointData(meta.rmPointData) : []
-            const orig = block.line.points
+            const orig = block?.line?.points ?? rm
+            if (!orig.length) continue
             const points: Point[] = rel.map((v, i) => {
                 const abs = xf.applyToPoint(v)
                 const base = orig[Math.min(i, orig.length - 1)]!
@@ -2571,14 +2587,21 @@ export class StudioController {
                               width: Math.max(1, Math.round(src.width * wScale)),
                           }
                         : { width: Math.max(1, Math.round(base.width * wScale)) }),
-                    x: abs.x / RM_SCALE - off.dx,
-                    y: abs.y / RM_SCALE - off.dy,
+                    x: abs.x / RM_SCALE - (off?.dx ?? 0),
+                    y: abs.y / RM_SCALE - (off?.dy ?? 0),
                 }
             })
-            if (old) {
-                items.push({ ref: { authorUuid, clock }, points })
+            if (key && ref) {
+                items.push({ ref, points })
                 keys.push(key)
-            } else placements.set(shapeId, { type: 'copy-ink', item: { authorUuid, clock }, source: { ...block.line, points } })
+            } else if (shape.meta.weftCopyOf) {
+                // Clipboard data outlives the original page, author slots and anchors.
+                const pen = penStyle(shape.meta)
+                if (pen) placements.set(shapeId, {
+                    type: 'paste-ink', ...(this.activeLayer && { layer: this.activeLayer }),
+                    source: { kind: 'line', ...pen, points, startingLength: 0, moveId: null, timestamp: { part1: 0, part2: 0 } },
+                })
+            }
         }
         if (items.length) ops.push({ type: 'transform-ink', items })
         return keys
@@ -3352,9 +3375,9 @@ function sameNativeShapeGeometry(before: TLShape, after: TLShape): boolean {
     return false
 }
 
-function splitKey(key: string): [string, number] {
+function itemFromKey(key: string) {
     const idx = key.lastIndexOf(':')
-    return [key.slice(0, idx), Number(key.slice(idx + 1))]
+    return { authorUuid: key.slice(0, idx), clock: Number(key.slice(idx + 1)) }
 }
 
 function colorOf(shape: TLShape): string {

@@ -38,6 +38,7 @@ import {
     StarToolbarItem,
     TextToolbarItem,
     Tldraw,
+    type TldrawOptions,
     TldrawUiButton,
     TldrawUiButtonIcon,
     TldrawUiButtonLabel,
@@ -113,7 +114,7 @@ const uiOverrides: TLUiOverrides = {
 // video/embeds won't sync. Gate the picker/paste/drop at the editor level.
 const ACCEPTED_IMAGE_MIME_TYPES = ['image/png', 'image/jpeg']
 const NO_VIDEO: string[] = []
-import { PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
+import { canPaste, PAPER_PRO_SCREEN_WIDTH, StudioController, type DeviceTextConflict, type NotebookPage, type PageGeometry } from './controller'
 import { setDeviceTextCommit } from './DeviceTextShapeUtil'
 import { DeviceRichTextToolbar } from './DeviceTextToolbar'
 import { pageWidthCamera, restorePageCamera } from './page-camera'
@@ -124,7 +125,13 @@ import { useTemplates } from './TemplatePanel'
 import { panelProse } from './panel-styles'
 import { RM_SCALE } from '@weft/rm-ink'
 
-/** weft terminal font — JetBrains Mono everywhere in app chrome. */
+const editorOptions: Partial<TldrawOptions> = {
+    ...weftRendererOptions.options,
+    actionShortcutsLocation: 'toolbar',
+    onBeforeCopyToClipboard: ({ operation, content }) =>
+        operation === 'cut' && !canPaste(content) ? false : content,
+}
+
 const MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace"
 function sameRect(a: PageGeometry, b: PageGeometry): boolean {
     return (
@@ -636,7 +643,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
                 <Tldraw
                     licenseKey={env.PUBLIC_TLDRAW_LICENSE_KEY || undefined}
                     {...weftRendererOptions}
-                    options={{ ...weftRendererOptions.options, actionShortcutsLocation: 'toolbar' }}
+                    options={editorOptions}
                     assetUrls={editorAssets}
                     onMount={setEditor}
                     hideUi={!!notebook.preview}

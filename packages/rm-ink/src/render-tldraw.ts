@@ -119,6 +119,8 @@ export function lineToDrawShape(
         },
         meta: {
             rmBrush: brush,
+            rmTool: line.tool,
+            rmPenColor: line.color,
             rmColor: penColorName(line.color),
             rmThicknessScale: line.thicknessScale,
             rmPointData: encodeRmPointData(line.points),

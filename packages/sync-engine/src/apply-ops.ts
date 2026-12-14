@@ -71,6 +71,7 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
+    | { type: 'paste-ink'; source: Line; layer?: LayerRef }
     | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image }
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
@@ -118,7 +119,7 @@ export type LocalOp =
 
 export type ImageMoveOp = Extract<LocalOp, { type: 'move-image' }>
 export type NativePlacement = Extract<LocalOp, { type: 'restore-ink' | 'copy-ink' }>
-export type NativeReplacement = ImageMoveOp | NativePlacement
+export type NativeReplacement = ImageMoveOp | NativePlacement | Extract<LocalOp, { type: 'paste-ink' }>
 
 export interface ApplyOptions {
     authorUuid: string
@@ -452,6 +453,14 @@ function applyLocalOps(
                         return { authorUuid: opts.authorUuid, ...(parentId ? { parentId } : {}) }
                     })(),
                 )
+                break
+            }
+            case 'paste-ink': {
+                const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
+                if (op.layer && !parentId) break
+                const line = doc.appendLine(op.source, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
+                result.nativeIds ??= new Map()
+                result.nativeIds.set(op, { authorUuid: opts.authorUuid, clock: line.itemId.part2 })
                 break
             }
             case 'copy-ink':
