@@ -1,4 +1,4 @@
-import { beforeAll, expect, test } from 'bun:test'
+import { beforeAll, expect, spyOn, test } from 'bun:test'
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -95,6 +95,22 @@ test('local label text survives failed writes, retries and delayed cleanup', asy
     other.close()
 })
 
+function interceptFetch(reply: (url: string, method?: string) => Response | undefined) {
+    const original = fetch
+    const send = async (input: RequestInfo | URL, init?: RequestInit) =>
+        reply(String(input), init?.method) ?? original(input, init)
+    return spyOn(globalThis, 'fetch').mockImplementation(Object.assign(send, { preconnect: original.preconnect }))
+}
+
+function interruptedResponse(headers?: HeadersInit, abort?: AbortController) {
+    return new Response(new ReadableStream({
+        pull(controller) {
+            abort?.abort()
+            controller.error(new TypeError('Connection interrupted'))
+        },
+    }), { headers })
+}
+
 test('a deferred packet outage keeps a verified notebook readable until the next open', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let failure = 0
@@ -128,6 +144,26 @@ test('a deferred packet outage keeps a verified notebook readable until the next
         offline.close()
         for (failure of [403, 404]) await expect(reopen()).rejects.toMatchObject({ status: failure })
         failure = 0
+        const endpoint = 'http://127.0.0.1:' + proxy.port
+        let packet = false, malformed = false, abort: AbortController | undefined
+        const mock = interceptFetch((url, method) => {
+            if (url.startsWith(endpoint + '/') && (method === 'GET') === packet)
+                return malformed ? new Response('broken') : interruptedResponse(undefined, abort)
+        })
+        try {
+            for (packet of [false, true]) {
+                await expect(reopen(new MemoryStorage())).rejects.toThrow('Couldn’t reach the relay')
+                const offline = await reopen()
+                expect(offline.head(source.library)).toBe(root)
+                offline.close()
+                malformed = true
+                await expect(reopen()).rejects.toBeTruthy()
+                malformed = false
+                abort = new AbortController()
+                await expect(Notebook.open(source, token, disk, abort.signal, 'prefer-online')).rejects.toBeTruthy()
+                abort = undefined
+            }
+        } finally { mock.mockRestore() }
         const updated = await reopen()
         expect(updated.head(source.library)).toBe(next)
         updated.close()
@@ -1952,6 +1988,12 @@ test('a tablet cover needs only the directory and caches only ciphertext', async
         const peer = await Library.recover(owner.keyFile, url, auth, disk)
         expect((await peer.cover(doc))?.image).toEqual(image)
         expect((await peer.cover(doc, 'local'))?.image).toEqual(image)
+        const mock = interceptFetch(url => url === endpoint + '/cover'
+            ? interruptedResponse({ etag: '"' + 'ab'.repeat(32) + '"' }) : undefined)
+        try {
+            await expect(peer.cover(doc, 'online')).rejects.toThrow('Connection interrupted')
+            expect((await peer.cover(doc, 'prefer-online'))?.image).toEqual(image)
+        } finally { mock.mockRestore() }
         expect(await disk.get('covers/' + endpoint + '/cover')).toEqual(packet)
         expect(await disk.keys(endpoint)).toHaveLength(0)
         await peer.setSync(doc, false)

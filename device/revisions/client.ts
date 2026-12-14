@@ -362,6 +362,12 @@ type Access = 'online' | 'local' | 'prefer-online'
 type OpenMode = Access | { preview: Access }
 class RelayUnavailable extends Error {}
 
+// Fetch can resolve at the headers and lose the connection while reading.
+// Keep decoding and verification outside the transport error boundary.
+function interrupted(error: unknown, signal?: AbortSignal) {
+    return !signal?.aborted && (error instanceof TypeError || (error as { code?: string } | null)?.code === 'ECONNRESET')
+}
+
 // One encrypted directory points to independent notebook histories. Its
 // revision changes when the library changes, regardless of how often we draw.
 type Proof = { file: string; key: ReturnType<typeof parse_recovery_key> }
@@ -925,7 +931,7 @@ export class Library {
                 signal: lifetime, credentials: 'omit', cache: 'no-store', redirect: 'error',
                 headers: { authorization, ...(id && { 'if-none-match': '"' + id + '"' }) },
             }).catch(error => {
-                if (mode !== 'prefer-online' || lifetime.aborted) throw error
+                if (mode !== 'prefer-online' || !interrupted(error, lifetime)) throw error
                 return null
             })
             if (result?.status === 404 || result?.status === 423) {
@@ -933,8 +939,8 @@ export class Library {
                 return
             }
             if (result?.status === 200) {
-                id = result.headers.get('etag')?.match(/^"([0-9a-f]{64})"$/)?.[1] ?? null
-                if (!id || !result.body) return
+                const next = result.headers.get('etag')?.match(/^"([0-9a-f]{64})"$/)?.[1]
+                if (!next || !result.body) return
                 let left = (4 << 20) + 57
                 const stream = result.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
                     transform(chunk, controller) {
@@ -942,7 +948,12 @@ export class Library {
                         controller.enqueue(chunk)
                     },
                 }))
-                data = new Uint8Array(await new Response(stream).arrayBuffer())
+                try {
+                    data = new Uint8Array(await new Response(stream).arrayBuffer())
+                    id = next
+                } catch (error) {
+                    if (mode !== 'prefer-online' || !interrupted(error, lifetime)) throw error
+                }
             } else if (result && !(mode === 'prefer-online' && temporarilyUnavailable(result)) &&
                 (result.status !== 204 || result.headers.get('etag') !== '"' + id + '"')) return
         }
@@ -1643,12 +1654,12 @@ export class Notebook {
             // A relay restored from an older backup may lack earlier packets.
             for (let i = 0; i < all.length; i += 128) {
                 if (!active()) return false
-                const verify = () => book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })
+                const verify = async () => (await book.request('?verify=1', limit, { body: encode(all.slice(i, i + 128)) })).json()
                 const response = await verify().catch(error => {
                     if (!(error instanceof RelayUnavailable) || !active()) throw error
                     return verify()
                 })
-                if ((await response.json()).verified !== true) return false
+                if (response.verified !== true) return false
             }
             return await store.removeIf(prefix, [
                 [prefix + 'cursor', cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
@@ -1677,7 +1688,7 @@ export class Notebook {
         for (let i = count - 1; i >= 0; i--) {
             const receipt = receiptId(await this.required('entry/' + i))
             if (await store.has(this.prefix + receipt)) continue
-            const packet = new Uint8Array(await (await this.request('/' + receipt)).arrayBuffer())
+            const packet = await (await this.request('/' + receipt)).bytes()
             if (Vault.id(packet) !== receipt) throw Error('Missing accepted revision')
             await store.setStrict(this.prefix + receipt, packet)
         }
@@ -1935,15 +1946,19 @@ export class Notebook {
         const token = await credential(this.token, signal)
         if (this.closed) throw Error('Notebook is locked')
         const url = path === 'commit' || path === 'rotate' ? new URL('/api/encrypted/' + path, this.url) : this.url + path
-        const send = () => fetch(url, {
+        const transfer = async <T>(read: () => Promise<T>) => {
+            try { return await read() }
+            catch (error) {
+                if (!interrupted(error, signal)) throw error
+                throw new RelayUnavailable('Couldn’t reach the relay', { cause: error })
+            }
+        }
+        const send = () => transfer(() => fetch(url, {
             method: !body ? 'GET' : parent ? 'PUT' : 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', signal: signal ?? null,
             headers: { authorization: 'Bearer ' + token, ...(parent && { 'x-base-revision': parent }),
                 ...((parent || path === 'commit') && this[guard] && { 'x-weft-directory': this[guard]() }) },
             ...(body && { body: new Uint8Array(body) }),
-        }).catch(error => {
-            if (signal?.aborted || !(error instanceof TypeError)) throw error
-            throw new RelayUnavailable('Couldn’t reach the relay', { cause: error })
-        })
+        }))
         let response = await send()
         const seconds = Number(response.headers.get('retry-after'))
         if (response.status === 429 && seconds >= 1 && seconds <= 3) {
@@ -1957,16 +1972,21 @@ export class Notebook {
             if (path !== 'rotate' && path !== 'commit') await this.hold()
             throw new TabletRequired()
         }
+        // Deferred packets use GET /<id>. Uploads use the same path
+        // with a body and must never fall back to a cached receipt.
+        const lookup = !body || path === '' || path.startsWith('?')
         if (!response.ok) {
             const capacity = (response.status === 503 || response.status === 507) && (await response.json().catch(() => null))?.reason === 'capacity'
-            // Deferred packets use GET /<id>. Uploads use the same path
-            // with a body and must never fall back to a cached receipt.
-            const lookup = !body || path === '' || path.startsWith('?')
+            signal?.throwIfAborted()
             const Failure = lookup && temporarilyUnavailable(response) ? RelayUnavailable : Error
             throw Object.assign(new Failure('Notebook sync failed'), { status: response.status, capacity })
         }
         if (!path.startsWith('/')) this.windowEnabled = response.headers.get('x-weft-window') === '1'
-        return response
+        if (!lookup) return response
+        return {
+            json: async () => JSON.parse(await transfer(() => response.text())),
+            bytes: async () => new Uint8Array(await transfer(() => response.arrayBuffer())),
+        }
     }
 
     // Walk authenticated parents back to the local journal. Two offline
@@ -2611,7 +2631,7 @@ export class Notebook {
                     if (decoded.length > INLINE_LIMIT || btoa(decoded) !== packet) throw Error('Invalid inline revision')
                     sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
                 }
-                sealed ??= new Uint8Array(await (await this.request('/' + id, signal)).arrayBuffer())
+                sealed ??= await (await this.request('/' + id, signal)).bytes()
                 await this.write(async () => {
                     // A local canvas retry can install this exact receipt while the request is in flight.
                     if (this.count !== expected) return
