@@ -543,7 +543,7 @@ mod native;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
-    empty_page, live_lines, merge as reconcile, merge_recording, moves, offline_undo,
+    empty_page, line_changes, live_lines, merge as reconcile, merge_recording, offline_undo,
     retire_projection, unused_aliases, uuid_string, Moves, Origin, Portable,
 };
 

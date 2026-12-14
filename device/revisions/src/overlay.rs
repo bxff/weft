@@ -1,25 +1,24 @@
 //! Browser shapes own native lines by author UUID and clock, never by file-local slot.
+use crate::ink::Portable;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Deserialize, Serialize)]
-struct Shape<'a> {
+struct Shape {
     #[serde(rename = "shapeId")]
     id: String,
     // The browser hashes JSON.stringify(props), including object key order.
-    #[serde(borrow)]
-    props: &'a RawValue,
+    props: Box<RawValue>,
     #[serde(flatten)]
     data: Value,
 }
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Overlay<'a> {
-    #[serde(borrow)]
-    shapes: Vec<Shape<'a>>,
+struct Overlay {
+    shapes: Vec<Shape>,
     #[serde(default)]
     tombstones: BTreeMap<String, Value>,
 }
@@ -37,8 +36,8 @@ fn newer(a: &Value, b: &Value) -> bool {
     a_ts > b_ts || a_ts == b_ts && actor(a).cmp(actor(b)).is_gt()
 }
 
-impl<'a> Overlay<'a> {
-    fn read(bytes: Option<&'a [u8]>) -> Option<Self> {
+impl Overlay {
+    fn read(bytes: Option<&[u8]>) -> Option<Self> {
         let Some(bytes) = bytes else {
             return Some(Self::default());
         };
@@ -88,14 +87,14 @@ impl<'a> Overlay<'a> {
     fn merge(
         mut self,
         other: Self,
-        originals: &BTreeMap<String, Shape<'_>>,
+        originals: &BTreeMap<String, Shape>,
         obsolete: &mut HashSet<crate::ink::Portable>,
     ) -> Option<Self> {
         for (id, stamp) in other.tombstones {
             self.retire(id, stamp);
         }
         // Preserve local paint order, then append new incoming shapes.
-        let mut pairs: IndexMap<String, (Shape<'a>, Option<Value>)> = IndexMap::new();
+        let mut pairs: IndexMap<String, (Shape, Option<Value>)> = IndexMap::new();
         for mut s in self.shapes.into_iter().chain(other.shapes) {
             if let Some((winner, peer)) = pairs.get_mut(&s.id) {
                 // Only compare writes to the same incarnation of a shape.
@@ -106,7 +105,7 @@ impl<'a> Overlay<'a> {
                         .get(&s.id)
                         .is_none_or(|v| newer(&old.data["version"], v))
                 });
-                let changed = |shape: &Shape<'_>| old.is_none_or(|o| !o.same_projection(shape));
+                let changed = |shape: &Shape| old.is_none_or(|o| !o.same_projection(shape));
                 match (changed(winner), changed(&s)) {
                     (false, true) => std::mem::swap(winner, &mut s),
                     (true, false) => (),
@@ -143,7 +142,7 @@ impl<'a> Overlay<'a> {
     }
 }
 
-impl Shape<'_> {
+impl Shape {
     fn moved_to(&self, next: &Self) -> bool {
         self.data["state"] == "live"
             && next.data["state"] == "live"
@@ -206,25 +205,99 @@ impl Shape<'_> {
         Some(())
     }
 
+    // A suffix of complete letters can be removed without reflowing the
+    // surviving ink. A gap or a half-erased letter keeps its native strokes
+    // and an editable original that the user can reattach.
+    fn erase(&mut self, erased: &HashSet<Portable>) -> Option<()> {
+        let parts = self.data["rendered"].as_array_mut()?;
+        let mut cut = HashSet::new();
+        let mut last = None;
+        let mut whole = true;
+        for part in parts.iter_mut() {
+            let items = part["items"].as_array_mut()?;
+            let n = items.len();
+            items.retain(|item| !erased.contains(&reference(item).unwrap()));
+            let gone = items.is_empty();
+            whole &= gone || n == items.len();
+            let glyph = part["partKey"]
+                .as_str()?
+                .strip_prefix("glyph:")?
+                .parse::<usize>()
+                .ok()?;
+            if gone {
+                cut.insert(glyph);
+            } else {
+                last = Some(glyph.max(last.unwrap_or(0)));
+            }
+        }
+        let last = last?;
+        parts.retain(|p| !p["items"].as_array().unwrap().is_empty());
+        let mut props: Value = serde_json::from_str(self.props.get()).ok()?;
+        let text = props.get_mut("richText")?;
+        if self.data["state"] == "live"
+            && whole
+            && cut.iter().all(|&i| i > last)
+            && erase_glyphs(text, &mut cut)
+        {
+            self.props = serde_json::value::to_raw_value(&props).ok()?;
+        } else {
+            self.data["state"] = "detached".into();
+        }
+        self.data["renderRevision"] = "".into();
+        Some(())
+    }
+
     fn projections(&self, mut check: impl FnMut(([u8; 16], u64)) -> bool) -> Option<()> {
         for part in self.data["rendered"].as_array()? {
             part["partKey"].as_str()?;
             part["contentHash"].as_str()?;
             for item in part["items"].as_array()? {
-                let id = item["authorUuid"].as_str()?;
-                let clock = item["clock"].as_u64()?;
-                if !crate::catalogue::uuid(id) || clock >= 1 << 53 {
-                    return None;
-                }
-                let mut author = [0; 16];
-                hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
-                if !check((author, clock)) {
+                if !check(reference(item)?) {
                     return None;
                 }
             }
         }
         Some(())
     }
+}
+
+fn reference(item: &Value) -> Option<Portable> {
+    let id = item["authorUuid"].as_str()?;
+    let clock = item["clock"].as_u64()?;
+    if !crate::catalogue::uuid(id) || clock >= 1 << 53 {
+        return None;
+    }
+    let mut author = [0; 16];
+    hex::decode_to_slice(id.replace('-', ""), &mut author).ok()?;
+    Some((author, clock))
+}
+
+// Match the code point offsets in rm-ink. Both a hard break and the
+// separator between paragraphs occupy one position without a glyph.
+fn erase_glyphs(text: &mut Value, cut: &mut HashSet<usize>) -> bool {
+    fn visit(node: &mut Value, pos: &mut usize, cut: &mut HashSet<usize>) -> bool {
+        let block = match node["type"].as_str() {
+            Some("text") => {
+                if let Some(Value::String(s)) = node.get_mut("text") {
+                    s.retain(|_| {
+                        *pos += 1;
+                        !cut.remove(&(*pos - 1))
+                    });
+                    return !s.is_empty();
+                }
+                false
+            }
+            Some("paragraph" | "heading" | "hardBreak") => true,
+            _ => false,
+        };
+        if let Some(Value::Array(children)) = node.get_mut("content") {
+            children.retain_mut(|child| visit(child, pos, cut));
+        }
+        *pos += usize::from(block);
+        true
+    }
+    visit(text, &mut 0, cut);
+    cut.is_empty()
 }
 
 // Reordering and explicit opacity writes can outlive a concurrent geometry edit.
@@ -297,31 +370,34 @@ pub fn reconcile_overlay(current_ink: &[u8], merged_ink: &[u8], overlay: &[u8]) 
     let mut moves = None;
     let mut changed = false;
     for mut shape in std::mem::take(&mut page.shapes) {
-        if shape.data["state"] != "live" {
-            return None;
-        }
-        let mut intact = true;
+        let mut missing = Vec::new();
         shape.projections(|id| {
-            intact &= before
+            if before
                 .get(&id)
-                .is_some_and(|line| after.get(&id) == Some(line));
+                .is_none_or(|line| after.get(&id) != Some(line))
+            {
+                missing.push(id);
+            }
             seen.insert(id)
         })?;
-        changed |= !intact;
-        if intact
-            || !bound.contains(&shape.id)
-                && shape
-                    .translate(
-                        moves.get_or_insert_with(|| {
-                            crate::ink::moves(current_ink, merged_ink).unwrap_or_default()
-                        }),
-                        |from, id| {
-                            before.contains_key(&from)
-                                && after.contains_key(&id)
-                                && !before.contains_key(&id)
-                        },
-                    )
-                    .is_some()
+        if missing.is_empty() {
+            page.shapes.push(shape);
+            continue;
+        }
+        changed = true;
+        let changes = moves.get_or_insert_with(|| {
+            crate::ink::line_changes(current_ink, merged_ink).unwrap_or_default()
+        });
+        let moved = |from: Portable, id: Portable| {
+            before.contains_key(&from) && after.contains_key(&id) && !before.contains_key(&id)
+        };
+        if !bound.contains(&shape.id)
+            && (shape.data["state"] == "live" && shape.translate(&changes.moved, moved).is_some()
+                || shape.data["kind"] == "text"
+                    && missing
+                        .iter()
+                        .all(|id| changes.erased.contains(id) && before.contains_key(id))
+                    && shape.erase(&changes.erased).is_some())
         {
             page.shapes.push(shape)
         } else {
@@ -443,9 +519,6 @@ pub fn merge_overlay(
     } else {
         (left.merge(right, &inherited, &mut obsolete)?, None)
     };
-    if page.shapes.iter().any(|s| s.data["state"] != "live") {
-        return None;
-    }
     // Exactly one winning shape must own each surviving projection.
     for shape in &page.shapes {
         shape.projections(|item| visible.remove(&item))?;
@@ -481,6 +554,37 @@ fn two_strokes() -> (Vec<u8>, Vec<u8>, &'static str) {
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":14},
         {"authorUuid":"11111111-1111-1111-1111-111111111111","clock":15}]}]}]}"#;
     (both, ink, old)
+}
+
+#[test]
+fn only_a_whole_suffix_can_shorten_a_label() {
+    let (both, first, old) = two_strokes();
+    let mut original: Value = serde_json::from_str(old).unwrap();
+    let shape = &mut original["shapes"][0];
+    let items = shape["rendered"][0]["items"].take();
+    let prefix = serde_json::json!({"type":"text","text":"🦆a ","marks":[{"type":"bold"}]});
+    shape["props"] = serde_json::json!({"richText":{"type":"doc","content":[
+        {"type":"paragraph","content":[prefix,{"type":"text","text":"b"}]}
+    ]}});
+    for (keys, state) in [([1, 3], "live"), ([3, 1], "detached")] {
+        original["shapes"][0]["rendered"] = Value::Array(keys.iter().enumerate().map(|(i, k)| {
+            serde_json::json!({"partKey":format!("glyph:{k}"),"contentHash":"x","items":[items[i]]})
+        }).collect());
+        let next =
+            reconcile_overlay(&both, &first, &serde_json::to_vec(&original).unwrap()).unwrap();
+        let page: Value = serde_json::from_slice(&next).unwrap();
+        let label = &page["shapes"][0];
+        assert_eq!(label["state"], state);
+        assert_eq!(
+            label["props"]["richText"]["content"][0]["content"][0],
+            prefix
+        );
+        assert_eq!(
+            label["props"]["richText"]["content"][0]["content"][1].is_null(),
+            state == "live"
+        );
+        assert_eq!(reconcile_overlay(&first, &first, &next).unwrap(), next);
+    }
 }
 
 #[test]

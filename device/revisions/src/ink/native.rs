@@ -526,16 +526,46 @@ impl Translations {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct LineChanges {
+    pub moved: Moves,
+    pub erased: HashSet<Portable>,
+}
+
 // A move must be a new line naming a single, explicitly erased predecessor.
 // Align author slots and require identical origins on the tombstone. A
 // partial selection, a competing successor or a changed pen stays native.
-pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
+pub(crate) fn line_changes(before: &[u8], after: &[u8]) -> Option<LineChanges> {
     let names = authors(after)?;
     let old = Page::read(before, &Slots::new(&authors(before)?, &names)?)?;
     let new = Page::read(after, &Slots::new(&names, &names)?)?;
     let portable = |(slot, clock): Key| (uuid(names[&slot]), clock);
-    let mut moves = Moves::new();
-    for (from, (id, delta)) in new.translations(&old)?.verified {
+    let mut changes = LineChanges::default();
+    let translations = new.translations(&old)?;
+    // A hidden layer or a successor with a different pen is not a deletion.
+    let mut replaced = HashSet::new();
+    for (&id, item) in &new.items {
+        if let Value::Line(_, _, Some(origin)) = item.value {
+            replaced.insert(origin);
+            replaced.insert(translations.predecessor(id, origin));
+        }
+    }
+    let erased = old.items.iter().filter(|(id, item)| {
+        id.0 != 0
+            && matches!(item.value, Value::Line(..))
+            && !replaced.contains(*id)
+            && new
+                .items
+                .get(*id)
+                .is_none_or(|next| matches!(next.value, Value::Empty))
+    });
+    let attached = new.attached(erased.clone().map(|(_, item)| item.parent))?;
+    for (&id, item) in erased {
+        if attached[&item.parent] {
+            changes.erased.insert(portable(id));
+        }
+    }
+    for (from, (id, delta)) in translations.verified {
         let parent = old.items[&from].parent;
         // An anchored pen uses the editor's text layout, not page coordinates.
         if parent == new.items[&id].parent
@@ -545,10 +575,10 @@ pub(crate) fn moves(before: &[u8], after: &[u8]) -> Option<Moves> {
                     .is_none_or(|layer| layer.target(0x7c).is_none())
             })
         {
-            moves.insert(portable(from), (portable(id), delta));
+            changes.moved.insert(portable(from), (portable(id), delta));
         }
     }
-    Some(moves)
+    Some(changes)
 }
 
 impl Page<'_> {
