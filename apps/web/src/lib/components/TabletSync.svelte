@@ -81,5 +81,16 @@
 {/if}
 
 <style>
-    progress { width: 6rem; height: 4px; accent-color: var(--color-blue-9, #2563eb); }
+    progress {
+        width: 6rem;
+        height: 4px;
+        appearance: none;
+        overflow: hidden;
+        border: 0;
+        border-radius: 2px;
+        background: var(--library-selection);
+    }
+    progress::-webkit-progress-bar { background: transparent; }
+    progress::-webkit-progress-value { background: var(--library-muted); }
+    progress::-moz-progress-bar { background: var(--library-muted); }
 </style>
