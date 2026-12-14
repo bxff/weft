@@ -2,7 +2,7 @@
 //! first revision we saw, so writing on a page never needs a directory edit.
 use crate::{catalogue::uuid, identifier, INVALID};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const TEMPLATE_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -31,20 +31,34 @@ pub struct Entry {
     pub indexed: Option<String>,
 }
 
-/// Entries returned by decode are in parent-first order. Preserve an explicit
-/// child choice when a parent is later included again.
-pub fn exclusions(entries: &[Entry]) -> Result<std::collections::BTreeSet<String>, &'static str> {
-    let mut hidden = std::collections::BTreeSet::new();
-    if entries.iter().any(|e| e.excluded) {
-        for entry in entries {
-            let meta: serde_json::Value =
-                serde_json::from_str(&entry.metadata).map_err(|_| INVALID)?;
-            if entry.excluded || hidden.contains(meta["parent"].as_str().ok_or(INVALID)?) {
-                hidden.insert(entry.document.clone());
-            }
+// An explicit pause survives re-including the parent. Trash follows moves.
+// The tablet must still receive those moves, including a restore from Trash.
+#[derive(Default, Serialize)]
+pub(crate) struct Visibility {
+    pub excluded: BTreeSet<String>,
+    pub trash: BTreeSet<String>,
+}
+
+pub(crate) fn visibility(entries: &[Entry]) -> Result<Visibility, &'static str> {
+    let mut view = Visibility::default();
+    for entry in entries {
+        let meta: serde_json::Value = serde_json::from_str(&entry.metadata).map_err(|_| INVALID)?;
+        let parent = meta["parent"].as_str().ok_or(INVALID)?;
+        if entry.excluded || view.excluded.contains(parent) {
+            view.excluded.insert(entry.document.clone());
+        }
+        if parent == "trash" || meta["deleted"] == true || view.trash.contains(parent) {
+            view.trash.insert(entry.document.clone());
         }
     }
-    Ok(hidden)
+    Ok(view)
+}
+
+pub fn exclusions(entries: &[Entry]) -> Result<BTreeSet<String>, &'static str> {
+    if !entries.iter().any(|entry| entry.excluded) {
+        return Ok(BTreeSet::new());
+    }
+    Ok(visibility(entries)?.excluded)
 }
 
 /// Only these fields are shared between the two native folder files.
@@ -201,7 +215,12 @@ pub fn decode(bytes: &[u8], root: &str) -> Result<Vec<Entry>, &'static str> {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn read_directory(bytes: &[u8], root: &str) -> Result<Vec<u8>, &'static str> {
-    serde_json::to_vec(&decode(bytes, root)?).map_err(|_| INVALID)
+    listing(&decode(bytes, root)?)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn listing(entries: &[Entry]) -> Result<Vec<u8>, &'static str> {
+    serde_json::to_vec(&(entries, visibility(entries)?)).map_err(|_| INVALID)
 }
 
 #[test]

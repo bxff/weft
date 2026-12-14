@@ -281,7 +281,7 @@ impl RecoveryKey {
 
     #[cfg(target_arch = "wasm32")]
     pub fn read_directory(&self, bytes: &[u8], at: &str) -> Result<Vec<u8>, &'static str> {
-        serde_json::to_vec(&self.checked_directory(bytes, at)?).map_err(|_| INVALID)
+        directory::listing(&self.checked_directory(bytes, at)?)
     }
 }
 

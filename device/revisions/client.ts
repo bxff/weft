@@ -290,22 +290,18 @@ type Folder = { document: string; metadata: string }
 type Entry = Folder & { excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
 
-// Rust validates the tree and returns parents first. Keep each direct
-// exclusion even while the whole folder is paused.
-function listing(entries: Entry[]) {
-    const excluded = new Set<string>(), trash = new Set(['trash'])
-    for (const entry of entries) {
-        const { parent, deleted } = JSON.parse(entry.metadata)
-        if (deleted || trash.has(parent)) trash.add(entry.document)
-        if (entry.excluded || excluded.has(parent)) excluded.add(entry.document)
-    }
-    return { entries, excluded, trash }
+// Only direct exclusions belong in the encrypted directory. Rust computes
+// inherited choices and Trash membership on the validated folder tree.
+function listing(bytes?: Uint8Array) {
+    const [entries, view]: [Entry[], { excluded: string[]; trash: string[] }] =
+        bytes ? decode(bytes) : [[], { excluded: [], trash: [] }]
+    return { entries, excluded: new Set(view.excluded), trash: new Set(view.trash) }
 }
 
 function directory(entries: Entry[], library: string) {
     entries.sort((a, b) => a.document < b.document ? -1 : a.document > b.document ? 1 : 0)
     const bytes = encode(entries)
-    return { bytes, ...listing(decode(read_directory(bytes, library))) }
+    return { bytes, ...listing(read_directory(bytes, library)) }
 }
 
 export type TabletStatus = 'tablet' | 'requested' | 'returning'
@@ -578,7 +574,7 @@ export class Library {
             const empty = encode([])
             const tip = await root.commitDirectory('new', undefined, empty, undefined, enroll &&
                 (revision => enroll(JSON.stringify({ version: 2, ...key, revision }))))
-            const library = new Library({ root, key, token, store, signal, tip, bytes: empty, ...listing([]) })
+            const library = new Library({ root, key, token, store, signal, tip, bytes: empty, ...listing() })
             // The root is committed. A failed status read must not orphan its key.
             await library.#checkWindow().catch(() => {})
             return library
@@ -640,8 +636,8 @@ export class Library {
         const read = async (at: string) => {
             const bytes = await root.read(at, 'directory')
             if (!bytes) throw Error('Missing directory')
-            const entries: Entry[] = decode(proof ? proof.key.read_directory(bytes, at) : read_directory(bytes, library))
-            return { tip: at, bytes, ...listing(entries) }
+            const view = proof ? proof.key.read_directory(bytes, at) : read_directory(bytes, library)
+            return { tip: at, bytes, ...listing(view) }
         }
         if (proof && pin === proof.key.revision && tip !== pin) await read(pin)
         return read(tip)
@@ -1718,7 +1714,7 @@ export class Notebook {
                 const bytes = await this.read(at, key)
                 if (!bytes) throw stale
                 if (entry.book) return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
-                const entries = decode(read_directory(bytes, this.library)) as Entry[]
+                const [entries] = decode(read_directory(bytes, this.library)) as [Entry[]]
                 listing = new Map(entries.filter(e => !e.book).map(e => [e.document, e.metadata]))
                 folders.set(at, listing)
             }

@@ -2128,6 +2128,13 @@ test('one library key follows new books and their independent saves', async () =
             writeFileSync(tar, bytes.subarray(0, -2048))
             await expect(bridge('--recover-export', tar)).rejects.toThrow()
         })
+        const gone = crypto.randomUUID(), inside = crypto.randomUUID()
+        await library.add([item(inside, gone), item(gone, 'trash')])
+        expect(library.list().find(i => i.document === inside)?.trashed).toBe(true)
+        expect(library.list(true).some(i => i.document === inside)).toBe(false)
+        await withBridge(url, key, backup, async bridge => {
+            expect(await bridge('--library')).not.toContain(inside)
+        })
     } finally {
         stale.close()
         original.close()

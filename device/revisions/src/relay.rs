@@ -1065,8 +1065,9 @@ impl Library {
             .directory_head(key.revision.as_deref().ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
         let mut entries = key.directory(&head, |at| root.read(at, "directory"))?;
-        let excluded = crate::directory::exclusions(&entries).map_err(io::Error::other)?;
-        entries.retain(|entry| !excluded.contains(&entry.document));
+        let view = crate::directory::visibility(&entries).map_err(io::Error::other)?;
+        entries
+            .retain(|e| !view.excluded.contains(&e.document) && !view.trash.contains(&e.document));
         Ok(Self {
             directory: format!("{}/{head}", key.library),
             entries,
@@ -1076,7 +1077,7 @@ impl Library {
         })
     }
 
-    /// Native document IDs and metadata, including folders.
+    /// Native document IDs and metadata for visible files and folders.
     pub fn list(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries
             .iter()
