@@ -931,7 +931,7 @@ function doctor(): void {
         // the env must be in the RUNNING xochitl, not just the config
         ['store timeout LIVE in xochitl', 'tr "\\0" "\\n" < /proc/$(pidof xochitl)/environ | grep -q XOCHITL_STORE_TIMEOUT && echo live || (echo "MISSING - restart xochitl"; false)'],
         ['reMarkable sync executable installed', 'test -x /usr/bin/rm-sync'],
-        ['no firmware mismatch flag', `[ ! -f ${INSTALL_DIR}/firmware-mismatch ] && echo clean || cat ${INSTALL_DIR}/firmware-mismatch`],
+        ['no firmware mismatch flag', `if [ -f ${INSTALL_DIR}/firmware-mismatch ]; then cat ${INSTALL_DIR}/firmware-mismatch; exit 1; fi`],
     ]
     let history = '', failures = 0
     for (const [label, remote] of checks) {
