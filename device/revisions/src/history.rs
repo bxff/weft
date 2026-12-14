@@ -2339,6 +2339,31 @@ impl History {
         Ok(())
     }
 
+    /// Can a canvas gesture follow this page onto another tab's revision?
+    /// Crossing a writer is fine. Crossing a restore or replacing the paper
+    /// requires preserving the gesture on its original branch.
+    pub fn follows_page(&self, from: &str, to: &str, group: &str) -> bool {
+        for (id, entry) in self.path(to) {
+            if id == from {
+                return true;
+            }
+            if self
+                .restored
+                .get(id)
+                .is_some_and(|pages| pages.contains(group))
+                || entry.files.keys().any(|key| {
+                    matches!(
+                        key.as_str(),
+                        "content" | "pdf" | "pdf.parts" | "epub" | "epub.parts"
+                    )
+                })
+            {
+                break;
+            }
+        }
+        false
+    }
+
     /// Chronological first-parent revisions, excluding the supplied cursor.
     /// A cursor from an unrelated branch must never silently skip a change.
     pub fn revisions_since(

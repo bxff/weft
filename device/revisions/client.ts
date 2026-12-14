@@ -2812,48 +2812,28 @@ export class Notebook {
     // gesture against that revision if the inputs still match. Overlapping
     // gestures use the same independent writers as two offline devices.
     private async followCanvas(parent: string, live: string, page: string, ops: LocalOp[]): Promise<CanvasSave> {
-        const stale = Error('Cannot advance draft')
         await this.resumeHistory()
         const previous = await this.resumeWriters(true)
         const peer = previous[0]
-        if (peer && this.head(peer.writer) !== peer.tip) throw stale
         const switched = this.tips.has(this.editorId) && this.editorId !== peer?.writer
-        const advanced = this.head(this.library)!
-        let fork = switched
-        const comparisons: [string, string, string][] = [[live, advanced, this.library]]
-        if (peer && !switched) comparisons.push([parent, peer.tip, peer.writer])
-        for (const [from, to, branch] of comparisons) {
-            if (from === to) continue
-            for (const id of this.index.revisions_since(to, from)) {
-                if (!this.index.on_branch(branch, id)) throw stale
-                const changes = this.index.changed_keys(id)
-                if (this.index.restored_from(id) && changes.some(key => key.startsWith(page + '/'))) throw stale
-                // A page may have moved or changed paper. Let the native
-                // merger check the exact original instead of retargeting it.
-                if (changes.includes('content')) fork = true
-            }
-            if (peer && !fork && !this.index.same_page(from, to, page) &&
-                !sameEditInputs(await this.page(from, page), await this.page(to, page), ops)) fork = true
-        }
-        // Another tab can advance the receipt cursor without creating
-        // a writer. The first save still starts from the displayed page.
-        if (!peer) {
-            const writer = switched ? crypto.randomUUID().replaceAll('-', '') : this.editorId
-            return { previous, writer, parent, fork: true }
-        }
-        // Once two tabs diverge, each continues its own chain. Alternating
-        // between them must not create one new branch per gesture.
+        // A displaced tab can keep writing on its own branch.
         if (switched && this.head(this.editorId) === parent) return { previous, writer: this.editorId, parent }
-        if (fork) {
+        if (peer) {
+            const follows = async (from: string, to: string) => from === to ||
+                this.index.follows_page(from, to, page) && (this.index.same_page(from, to, page) ||
+                    sameEditInputs(await this.page(from, page), await this.page(to, page), ops))
+            if (!switched && this.head(peer.writer) === peer.tip &&
+                await follows(live, this.head(this.library)!) && await follows(parent, peer.tip))
+                return { previous, writer: peer.writer, parent: peer.tip }
             // A new object cannot borrow another object's identity.
             const prior = parseOverlay(await this.read(parent, page + '/overlay'))
             const next = parseOverlay(await this.read(peer.tip, page + '/overlay'))
             for (const op of ops) if (op.type === 'upsert-shape' &&
                 !prior.shapes.some(s => s.shapeId === op.shape.shapeId) &&
-                next.shapes.some(s => s.shapeId === op.shape.shapeId)) throw stale
-            return { previous, writer: crypto.randomUUID().replaceAll('-', ''), parent, fork: true }
+                next.shapes.some(s => s.shapeId === op.shape.shapeId)) throw Error('Cannot advance draft')
         }
-        return { previous, writer: peer.writer, parent: peer.tip }
+        const writer = this.head(this.editorId) ? crypto.randomUUID().replaceAll('-', '') : this.editorId
+        return { previous, writer, parent, fork: true }
     }
 
     private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: CanvasSave) {
@@ -2916,6 +2896,9 @@ export class Notebook {
             if (asset) changes.put(asset, undefined, photo)
             revision = join ? await this.append(join.writer, parent, changes,
                 join.fork ? Action.Replica : Action.Edit, '', join.previous) : await this.recordEdit(parent, changes)
+        } else if (join?.previous[0]?.tip === parent) {
+            // A no-op can still advance the canvas to another tab's save.
+            this.useEditor(join.previous)
         }
         return { revision, doc: saved, overlay, ...(imageMoves && { imageMoves }) }
     }
