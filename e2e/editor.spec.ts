@@ -171,9 +171,11 @@ for (const change of ['text', 'delete', 'move and return'] as const) test('undo 
             // now owns both. Download all three saves in one exchange.
             await page.context().setOffline(true)
             await peer.click()
-            for (const key of ['ArrowLeft', 'ArrowRight']) {
-                await publish(other, () => other.keyboard.press('Shift+' + key))
-            }
+            const start = (await peer.boundingBox())!.x
+            await publish(other, () => other.keyboard.press('Shift+ArrowLeft'))
+            expect((await peer.boundingBox())!.x).toBeLessThan(start)
+            await publish(other, () => other.keyboard.press('Shift+ArrowRight'))
+            expect((await peer.boundingBox())!.x).toBeCloseTo(start, 0)
         }
         if (change === 'delete') {
             await peer.click()

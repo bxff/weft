@@ -307,6 +307,7 @@
             const idle = editor?.idleNotebook()
             if (!current() || header?.picking() || idle?.localRevision !== parent) return
             const foreground = busy
+            const focus = editor?.captureFocus()
             busy = true
             try {
                 const revision = await book.adoptEditor(parent, target)
@@ -337,6 +338,10 @@
                 throw Error()
             } finally {
                 busy = foreground
+                if (focus) {
+                    await tick()
+                    if (access.current() && canvas === view) focus.restore()
+                }
                 address()
             }
         }
@@ -1039,7 +1044,7 @@
                 {#if excluded}
                     <span class="text-xs">Sync is off in Settings.</span>
                 {:else if preview.selected || preview.pending || preview.separate.includes(displayed)}
-                    <span class="text-xs">Read only</span>
+                    <span class="ml-2 shrink-0 text-xs text-gray-7">Read only</span>
                 {:else if displayed !== preview.versions[0] && !preview.matchesCurrent(displayed)}
                     {#if !preview.matchesPaper(canvas.journal.source)}
                         <span class="text-xs">This version uses a different page background.</span>

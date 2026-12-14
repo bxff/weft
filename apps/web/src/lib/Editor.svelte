@@ -16,7 +16,21 @@
     let root: import('react-dom/client').Root | null = null
     let render: ((target?: HTMLElement) => void) | undefined
     let controller: StudioController | null = null
-    let frozen: { docId: string; pageId: string; focus: HTMLElement | null } | null = null
+    // Making the canvas inert releases its keyboard focus. Restore it
+    // only if the user hasn't moved to a different control in the meantime.
+    export function captureFocus() {
+        const element = document.activeElement
+        if (!(element instanceof HTMLElement) || !container.contains(element)) return
+        return {
+            blur: () => element.blur(),
+            restore() {
+                if (element.isConnected && document.activeElement === document.body)
+                    element.focus({ preventScroll: true })
+            },
+        }
+    }
+
+    let frozen: { docId: string; pageId: string; focus: ReturnType<typeof captureFocus> } | null = null
     let focusObserver: MutationObserver | undefined
     function restoreCanvasInput() {
         const canvas = container.querySelector('.tl-canvas')
@@ -30,9 +44,7 @@
         const focus = frozen.focus
         frozen = null
         container.inert = false
-        if (restoreFocus && focus?.isConnected && document.activeElement === document.body) {
-            focus.focus({ preventScroll: true })
-        }
+        if (restoreFocus) focus?.restore()
         // The React editor can still be inert while its next controller opens.
         // Resume SDK input only after that canvas is ready for editing.
         if (!focusObserver) {
@@ -88,11 +100,7 @@
         if (!nav.willUnload) controller?.completeNavigationGesture()
         if (!controller?.hasUnsavedEdits && !saving) {
             if (nav.willUnload || !nav.to || frozen) return
-            const focus = document.activeElement
-            const outgoing = frozen = {
-                docId, pageId,
-                focus: focus instanceof HTMLElement && container.contains(focus) ? focus : null,
-            }
+            const outgoing = frozen = { docId, pageId, focus: captureFocus() }
             // The destination may still be loading. Stop input before passing
             // the last durability check, even if the editor started clean.
             container.inert = true
