@@ -1369,7 +1369,28 @@ mod tests {
         let content = |cover: i32| {
             format!(r#"{{"fileType":"pdf","pages":["{page}"],"coverPageNumber":{cover}}}"#).into_bytes()
         };
-        for (key, successor) in [("metadata", false), ("content", false), ("metadata", true)] {
+        let ink = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        let annotation = format!("{page}/ink");
+        let second = "00000000-1111-2222-3333-444444444446";
+        let spec = serde_json::json!({"name":"A","parent":"","createdTime":1,"pdfPages":2,
+            "pages":[{"id":page,"fileIndex":0},{"id":second,"fileIndex":1}]});
+        let native = weft_revisions::catalogue::new_catalogue(&serde_json::to_vec(&spec)?).unwrap();
+        let (_, mut view): (serde_json::Value, serde_json::Value) =
+            serde_json::from_slice(&native)?;
+        let first = serde_json::to_vec(&view)?;
+        view["cPages"]["lastOpened"] = serde_json::json!({"timestamp":"1:9","value":second});
+        let turned = serde_json::to_vec(&view)?;
+        for (key, successor) in [
+            ("metadata", false),
+            ("content", false),
+            ("metadata", true),
+            (&annotation, false),
+        ] {
+            let (prior, after) = if key == annotation {
+                (first.clone(), turned.clone())
+            } else {
+                (content(-1), content(0))
+            };
             let root = tempfile::tempdir()?;
             let home = tempfile::tempdir()?;
             let state = test_state(Store::new(root.path().canonicalize()?));
@@ -1377,7 +1398,7 @@ mod tests {
             let mut log = open()?;
             let path = |k: &str| root.path().join(format!("{doc}.{k}"));
             fs::write(path("metadata"), metadata("A"))?;
-            fs::write(path("content"), content(-1))?;
+            fs::write(path("content"), prior)?;
             fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
             let files = inventory(root.path(), doc)?;
             log.capture(
@@ -1390,7 +1411,9 @@ mod tests {
             log.receive(&base, &log.packet(&base)?, &main, "new")?;
             log.fork_writer(&writer, Some(&base))?;
             let before = log.history().head(&writer).unwrap();
-            let file = if key == "metadata" {
+            let file = if key == annotation {
+                ink.to_vec()
+            } else if key == "metadata" {
                 metadata("B")
             } else {
                 content(0)
@@ -1403,9 +1426,15 @@ mod tests {
             drop(log);
 
             // Both files advanced before the companion could acknowledge one.
-            let latest = metadata(if successor { "C" } else { "B" });
+            let latest = metadata(if key == annotation {
+                "A"
+            } else if successor {
+                "C"
+            } else {
+                "B"
+            });
             fs::write(path("metadata"), &latest)?;
-            fs::write(path("content"), content(0))?;
+            fs::write(path("content"), &after)?;
             let local = Local {
                 state: &state,
                 writer: Some(&writer),
@@ -1422,9 +1451,27 @@ mod tests {
                 stamps: Files::new(),
                 indexed: None,
             };
+            if key == annotation {
+                // A page turn cannot authorize installing missing ink, or
+                // acknowledging it on a different background.
+                let path_ink = state.store.page_path(doc, page);
+                assert!(book.update(local).await.is_err());
+                assert!(!path_ink.exists());
+                fs::create_dir_all(path_ink.parent().unwrap())?;
+                fs::write(&path_ink, ink)?;
+                fs::write(path("pdf"), b"%PDF-1.7\nother\n%%EOF")?;
+                assert!(book.update(local).await.is_err());
+                assert!(book
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .delivery(&writer, true)?
+                    .is_some());
+                fs::write(path("pdf"), b"%PDF-1.7\n%%EOF")?;
+            }
             let result = book.update(local).await;
             assert_eq!(fs::read(path("metadata"))?, latest);
-            assert_eq!(fs::read(path("content"))?, content(0));
+            assert_eq!(fs::read(path("content"))?, after);
             drop(book);
             let log = open()?;
             let tip = log.history().head(&writer).unwrap();
@@ -1434,7 +1481,10 @@ mod tests {
             } else {
                 result?;
                 assert!(log.delivery(&writer, true)?.is_none());
-                assert!(log.matches_entry(&tip, "content", &content(0)));
+                assert!(log.matches_entry(&tip, "content", &after));
+                if key == annotation {
+                    assert!(log.matches_entry(&tip, key, ink));
+                }
                 assert!(log.matches_entry(&tip, "metadata", &latest));
                 assert!(log.history().needs_merge(&tip).unwrap());
                 assert!(log.prepare_merge(&tip)?.is_some());

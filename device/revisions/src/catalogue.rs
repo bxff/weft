@@ -743,12 +743,14 @@ pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Ve
     Some(bytes)
 }
 
+/// Only reading state, cover choice or other validated view settings changed.
+pub fn same_page_structure(prior: &[u8], next: &[u8]) -> Result<bool, &'static str> {
+    Ok(compare_views(prior, next, true)?.is_some_and(|order| !order.is_gt()))
+}
+
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
-    if compare_views(prior, next, true)
-        .ok()?
-        .is_some_and(|order| !order.is_gt())
-    {
+    if same_page_structure(prior, next).ok()? {
         return Some(PageChanges::default());
     }
     let mut old: Value = serde_json::from_slice(prior).ok()?;

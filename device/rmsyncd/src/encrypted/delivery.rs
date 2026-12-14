@@ -281,11 +281,11 @@ impl Notebook {
         }
         let cancel =
             resume && local.stock.is_none() && self.resume_edits(&delivery, &mut changes)?;
-        let check = || {
+        let check = |ack_only| {
             if self.kind.is_some() && store.hidden(doc)? {
                 return Err(invalid());
             }
-            self.check(store, &changes, &delivery, &pages)
+            self.check(store, &changes, &delivery, &pages, ack_only)
         };
         if changes.is_empty() {
             if !resume && inventory(&store.xochitl_dir, doc)? != self.stamps {
@@ -308,7 +308,7 @@ impl Notebook {
         {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
         }
-        let catalogue = tokio::task::block_in_place(|| -> io::Result<Files> {
+        let (catalogue, complete) = tokio::task::block_in_place(|| {
             #[cfg(target_os = "linux")]
             let locks = store.lock_editor_page(doc)?;
             let verify_session = || {
@@ -319,7 +319,18 @@ impl Notebook {
                 }
                 Ok::<_, io::Error>(())
             };
-            let mut catalogue = check()?;
+            // A completed receipt may have been followed by a page turn.
+            // Keep this path read-only. Partial installs still need the exact parent.
+            let complete =
+                resume && !cancel && changes.iter().all(|c| matches!(c.installed(), Ok(true)));
+            let mut catalogue = check(complete)?;
+            if complete {
+                verify_session()?;
+                for c in &changes {
+                    sync_directory(c.path.parent().ok_or_else(invalid)?)?;
+                }
+                return Ok::<_, io::Error>((catalogue, true));
+            }
             // Two filenames can share an image. Give the link its own bytes
             // before replacing or removing either name, even across a restart.
             let images: BTreeSet<_> = changes
@@ -411,7 +422,7 @@ impl Notebook {
                 }
                 let verify = || {
                     if matches!(c.target_file, Target::Catalogue) {
-                        if check()? != catalogue {
+                        if check(false)? != catalogue {
                             return Err(invalid());
                         }
                         for part in &changes {
@@ -463,7 +474,7 @@ impl Notebook {
                     add(&mut catalogue, c.key.into(), c.path.clone())?;
                 }
             }
-            Ok(catalogue)
+            Ok((catalogue, false))
         })?;
         drop(guards);
         let mut paths = Vec::new();
@@ -506,7 +517,7 @@ impl Notebook {
         }
         #[cfg(target_os = "linux")]
         let _lock = store.lock_editor_page(doc)?;
-        if check()? != catalogue {
+        if check(complete)? != catalogue {
             return Err(invalid());
         }
         for c in &changes {
@@ -595,12 +606,13 @@ impl Notebook {
         changes: &[Change],
         delivery: &Delivery,
         pages: &PageChanges,
+        ack_only: bool,
     ) -> io::Result<Files> {
         // A completed rename has no page or background dependency. Check
         // the installed metadata and destination, then let the next capture
         // journal any catalogue edits made before the acknowledgement.
         if let [change] = changes {
-            if matches!(change.target_file, Target::Metadata(_)) && change.installed()? {
+            if ack_only && matches!(change.target_file, Target::Metadata(_)) {
                 change.check_destination(store, &self.document)?;
                 return document_files(&store.xochitl_dir, &self.document);
             }
@@ -620,7 +632,11 @@ impl Notebook {
                 .is_none_or(|(_, saved)| saved != stamp)
         {
             let log = self.journal.lock().unwrap();
-            if !log.verify_entry(&delivery.parent, "content", &bytes)? {
+            let prior = log.read(&delivery.parent, "content")?.ok_or_else(invalid)?;
+            if prior != bytes
+                && !(ack_only
+                    && weft_revisions::catalogue::same_page_structure(&prior, &bytes) == Ok(true))
+            {
                 return Err(invalid());
             }
         }
