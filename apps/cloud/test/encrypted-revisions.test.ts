@@ -432,7 +432,14 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     expect((await put(packet(3), b, directory, client)).status).toBe(403);
     expect((await put(packet(3), a)).status).toBe(409);
     expect((await put(packet(3), b, library + "/" + b)).status).toBe(409);
-    expect((await put()).status).toBe(204);
+    const missing = async () => (await server.fetch(new Request("http://localhost/api/encrypted/" + library + "?missing-covers", {
+      method: "POST", headers: tablet, body: JSON.stringify([main]),
+    }))).json();
+    const repair = { ...tablet, "if-none-match": "*" };
+    expect(await missing()).toEqual([main]);
+    expect((await put(packet(3), b, directory, repair)).status).toBe(204);
+    expect(await missing()).toEqual([]);
+    expect((await put(packet(4), b, directory, repair)).status).toBe(412);
     const cover = await get();
     expect(new Uint8Array(await cover.arrayBuffer())).toEqual(packet(3));
     const etag = '"' + digest(packet(3)) + '"';

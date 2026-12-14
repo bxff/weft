@@ -70,6 +70,23 @@ pub fn pin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::
 }
 
 impl Connection {
+    /// A restored relay can lack optional covers despite a local receipt.
+    pub async fn missing_covers(&self, scopes: &[String]) -> io::Result<Vec<String>> {
+        let Some(first) = scopes.first() else {
+            return Ok(Vec::new());
+        };
+        let feed = self.connect(first, None)?.feed;
+        let request = feed
+            .client
+            .post(format!("{}?missing-covers", feed.url))
+            .body(serde_json::to_vec(scopes)?);
+        let missing: Vec<String> = serde_json::from_slice(&feed.request(request, 2048).await?)?;
+        if missing.iter().any(|scope| !scopes.contains(scope)) {
+            return Err(invalid());
+        }
+        Ok(missing)
+    }
+
     /// A cover is optional. The next scan, after checking the local files
     /// again, handles any refusal or missing reply.
     pub async fn put_cover(
@@ -78,11 +95,14 @@ impl Connection {
         tip: &str,
         directory: &str,
         sealed: Vec<u8>,
+        repair: bool,
     ) -> io::Result<()> {
         let feed = self.connect(scope, None)?.feed;
-        let response = feed
-            .client
-            .put(format!("{}/cover", feed.url))
+        let mut request = feed.client.put(format!("{}/cover", feed.url));
+        if repair {
+            request = request.header("if-none-match", "*");
+        }
+        let response = request
             .header("x-device-token", &self.token)
             .header("x-base-revision", tip)
             .header("x-weft-directory", directory)
@@ -91,7 +111,7 @@ impl Connection {
             .send()
             .await
             .map_err(disconnected)?;
-        if response.status() != 204 {
+        if response.status() != 204 && !(repair && response.status() == 412) {
             return Err(invalid());
         }
         Ok(())

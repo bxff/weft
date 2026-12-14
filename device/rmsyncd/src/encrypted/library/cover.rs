@@ -39,6 +39,7 @@ pub(super) struct Seen {
     content: FileStamp,
     metadata: FileStamp,
     image: FileStamp,
+    check_receipt: bool,
 }
 
 fn stamp(file: &File) -> io::Result<FileStamp> {
@@ -50,6 +51,7 @@ struct Upload {
     tip: String,
     hash: String,
     sealed: Vec<u8>,
+    repair: bool,
 }
 
 struct Job {
@@ -69,7 +71,7 @@ impl Job {
             && matches!(store.hidden(&self.doc), Ok(false))
     }
 
-    fn prepare(&self, store: &Store) -> io::Result<Option<Upload>> {
+    fn prepare(&self, store: &Store, missing: bool) -> io::Result<Option<Upload>> {
         let root = &store.xochitl_dir;
         let base = directory(root)?;
         let name = format!("{}.thumbnails", self.doc);
@@ -83,7 +85,11 @@ impl Job {
         let cs = stamp(&content)?;
         let ms = stamp(&metadata)?;
         if let Some(old) = self.seen.lock().unwrap().as_ref() {
-            if old.content == cs && old.metadata == ms && old.image == stamp(&image(&old.page)?)? {
+            if !missing
+                && old.content == cs
+                && old.metadata == ms
+                && old.image == stamp(&image(&old.page)?)?
+            {
                 return Ok(None);
             }
         }
@@ -98,18 +104,19 @@ impl Job {
         )
         .ok_or_else(invalid)?;
         let png = image(&page)?;
-        let seen = Seen {
+        let mut seen = Seen {
             page,
             content: cs,
             metadata: ms,
             image: stamp(&png)?,
+            check_receipt: false,
         };
         let bytes = read_stable(&png, LIMIT, Some(&seen.image))?;
         if !valid_image("cover.png", &bytes) {
             return Err(invalid());
         }
         let hash = Vault::id(&bytes);
-        let tip = {
+        let (tip, repair) = {
             let log = self.log.try_lock().map_err(|_| invalid())?;
             let h = log.history();
             let scope = &self.key.library;
@@ -122,11 +129,14 @@ impl Job {
             {
                 return Err(invalid());
             }
-            if !log.begin_cover(&hash)? {
-                *self.seen.lock().unwrap() = Some(seen);
+            let cached = !log.begin_cover(&hash)?;
+            if cached && !missing {
+                let mut old = self.seen.lock().unwrap();
+                seen.check_receipt = old.is_none();
+                *old = Some(seen);
                 return Ok(None);
             }
-            tip
+            (tip, cached)
         };
         let sealed = Vault::from_hex(&self.key.library, &self.key.key)
             .and_then(|v| v.seal(Kind::Cover, &bytes))
@@ -145,6 +155,7 @@ impl Job {
             tip,
             hash,
             sealed,
+            repair,
         }))
     }
 }
@@ -205,6 +216,18 @@ impl Directory {
         let sync = sync.clone();
         let store = store.clone();
         self.covers.job = Some(tokio::spawn(async move {
+            // On reconnect, check matching durable receipts once in batches.
+            // A failed probe leaves the normal image-change path untouched.
+            let mut scopes = Vec::new();
+            for item in &jobs {
+                if let Some(seen) = item.seen.lock().unwrap().as_mut() {
+                    if std::mem::take(&mut seen.check_receipt) {
+                        scopes.push(item.key.library.clone());
+                    }
+                }
+            }
+            scopes.sort_unstable();
+            let missing = sync.missing_covers(&scopes).await.unwrap_or_default();
             for item in jobs {
                 if *root.directory.lock().unwrap() != listed {
                     break;
@@ -217,7 +240,10 @@ impl Directory {
                     tip,
                     hash,
                     sealed,
-                })) = tokio::task::block_in_place(|| item.prepare(&store))
+                    repair,
+                })) = tokio::task::block_in_place(|| {
+                    item.prepare(&store, missing.contains(&item.key.library))
+                })
                 else {
                     continue;
                 };
@@ -225,7 +251,7 @@ impl Directory {
                     break;
                 }
                 if sync
-                    .put_cover(&item.key.library, &tip, &listed, sealed)
+                    .put_cover(&item.key.library, &tip, &listed, sealed, repair)
                     .await
                     .is_err()
                 {

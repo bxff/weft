@@ -456,14 +456,21 @@ export class EncryptedRevisions {
     })();
   }
 
+  missingCovers(user: string, scopes: string[]) {
+    const present = this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=?");
+    return scopes.filter(scope => !present.get(user, this.key(scope)) && !this.blocked(user, scope));
+  }
+
   putCover(user: string, library: string, directory: string, { tip, id, bytes }: Cover,
-           admit: (own: number, total: number) => Response | null) {
+           admit: (own: number, total: number) => Response | null, onlyMissing = false) {
     return this.db.transaction(() => {
       if (this.blocked(user, library)) return this.unavailable();
       const scope = this.key(library);
       if (directory.startsWith(library + "/") || this.guard(user, directory) ||
           this.head(user, library) !== tip || generation(bytes) !== this.generation(user, scope))
         return Response.json({ error: "Notebook changed" }, { status: 409 });
+      if (onlyMissing && this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=?").get(user, scope))
+        return new Response(null, { status: 412 });
       if (this.db.query("SELECT 1 FROM encrypted_covers WHERE user_id=? AND library=? AND id=? AND tip=? AND bytes=?")
         .get(user, scope, id, tip, bytes)) return null;
 

@@ -636,7 +636,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
               !store.hasDatabaseHeadroom(bytes.length * 2, MAX_PACKET))
             return json({ error: "Cover cache full" }, 507, headers);
           return null;
-        });
+        }, req.headers.get("if-none-match") === "*");
         return refusal ? failure(refusal) : new Response(null, { status: 204, headers });
       }
       if (!id && (req.method === "GET" || req.method === "POST")) {
@@ -676,11 +676,12 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
             .map(([scope]) => scope), 200, headers);
         }
         if (revisions.blocked(user, library, device)) return failure(revisions.unavailable());
-        if (req.method === "POST" && url.searchParams.has("sizes")) {
-          if (!Array.isArray(have) || have.length > 8192 || have.some((scope, i) =>
+        const covers = device && url.searchParams.has("missing-covers");
+        if (req.method === "POST" && (covers || url.searchParams.has("sizes"))) {
+          if (!Array.isArray(have) || have.length > (covers ? 48 : 8192) || have.some((scope, i) =>
             typeof scope !== "string" || !/^[a-f0-9]{32}$/.test(scope) || i > 0 && scope <= have[i - 1]))
             return json({ error: "Invalid notebook list" }, 400, headers);
-          return json(revisions.syncedSizes(user, have), 200, headers);
+          return json(covers ? revisions.missingCovers(user, have) : revisions.syncedSizes(user, have), 200, headers);
         }
         if (!validTips(have)) {
           return json({ error: "Invalid revision list" }, 400, headers);
