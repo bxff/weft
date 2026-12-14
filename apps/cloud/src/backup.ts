@@ -54,7 +54,16 @@ export function publishBackup(db: Database, destDir: string, reserve = 0, source
         requireStorageHeadroom(staging, reserve, row.charge);
         capture.transaction(() => history.copy(source, row)).immediate();
       }
-      const { checksum } = EncryptedRevisions.backupDigest(capture);
+      // Only the private staging copy may omit damaged preview images.
+      // Keep valid covers and verify every history packet as on restore.
+      const damaged: [string, string | Uint8Array][] = [];
+      const { checksum } = history.digest(undefined, damaged);
+      if (damaged.length) {
+        capture.transaction(() => {
+          for (const key of damaged) capture.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", key);
+        }).immediate();
+        console.warn(`weft-cloud: omitted ${damaged.length} damaged notebook cover(s) from backup`);
+      }
       const path = join(staging, "encrypted.sha256");
       requireStorageHeadroom(staging, reserve, checksum.length);
       writeFileSync(path, checksum, { flag: "wx", mode: 0o600 });

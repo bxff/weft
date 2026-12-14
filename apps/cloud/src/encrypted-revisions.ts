@@ -134,7 +134,7 @@ export class EncryptedRevisions {
     return EncryptedRevisions.open(db, true).digest();
   }
 
-  digest(only?: [string, Uint8Array]) {
+  digest(only?: [string, Uint8Array], damagedCovers?: [string, Identifier][]) {
     const db = this.db;
     let charge = 0;
     const digest = new Bun.CryptoHasher("sha256");
@@ -196,7 +196,11 @@ export class EncryptedRevisions {
       if (db.query("SELECT 1 FROM sqlite_schema WHERE name='encrypted_covers'").get()) {
         for (const row of db.query<Cover & { user_id: string; library: Identifier }, []>(
           "SELECT * FROM encrypted_covers ORDER BY user_id,library").iterate()) {
-          verify(row);
+          if (!intact(row)) {
+            if (!damagedCovers) throw new Error("Encrypted cover failed its integrity check");
+            damagedCovers.push([row.user_id, row.library]);
+            continue;
+          }
           digest.update(JSON.stringify(["cover", row.user_id, hex(row.library), row.tip, row.id]));
         }
       }
@@ -755,8 +759,12 @@ function unpack(row: Stored<Identifier>): Stored {
   return record;
 }
 
-function verify({ id, bytes }: Pick<Stored, "id" | "bytes">) {
-  if (new Bun.CryptoHasher("sha256").update(bytes).digest("hex") !== id) {
+function intact({ id, bytes }: Pick<Stored, "id" | "bytes">) {
+  return bytes instanceof Uint8Array && new Bun.CryptoHasher("sha256").update(bytes).digest("hex") === id;
+}
+
+function verify(record: Pick<Stored, "id" | "bytes">) {
+  if (!intact(record)) {
     throw new Error("Encrypted revision failed its integrity check");
   }
 }

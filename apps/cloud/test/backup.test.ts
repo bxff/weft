@@ -228,6 +228,33 @@ test('Free requests wait for refused edits and start at most one batch until pro
     } finally { setSystemTime(); store.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
+test('a damaged cover is omitted only from the backup, preserving both owners’ histories', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-cover-'))
+    const live = new CloudStore(join(root, 'live.db'))
+    try {
+        const a = seedRevision(live, 'a', 1), b = seedRevision(live, 'b', 2)
+        const cover = revision(3)
+        for (const [owner, book] of [['a', a], ['b', b]] as const) {
+            live['db'].run('INSERT INTO encrypted_covers VALUES (?,?,?,?,?)',
+                [owner, Buffer.from(book.library, 'hex'), book.id, cover.id, cover.bytes])
+        }
+        live['db'].run("UPDATE encrypted_covers SET bytes=zeroblob(length(bytes)) WHERE user_id='a'")
+        const archive = live.backup(join(root, 'archive'))
+        expect(live.encrypted.cover('a', a.library, null)).not.toBeNull()
+        const copy = new CloudStore(restoreCapture({ archive, finalDir: join(root, 'restored') }))
+        try {
+            expect([...copy.encrypted.export('a')]).toEqual([a])
+            expect([...copy.encrypted.export('b')]).toEqual([b])
+            expect(copy.encrypted.cover('a', a.library, null)).toBeNull()
+            expect(copy.encrypted.cover('b', b.library, null)).toMatchObject({ id: cover.id, tip: b.id })
+        } finally { copy.close() }
+        const damaged = new Database(join(archive, 'weft.db'))
+        damaged.run('UPDATE encrypted_covers SET bytes=zeroblob(length(bytes))')
+        damaged.close()
+        expect(() => restoreCapture({ archive, finalDir: join(root, 'damaged') })).toThrow('integrity check')
+    } finally { live.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
 test('corrupt packets cannot be published as a valid backup', () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-invalid-'))
     const store = new CloudStore(join(root, 'live.db'))
