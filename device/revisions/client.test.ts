@@ -102,7 +102,7 @@ function interceptFetch(reply: (url: string, method?: string) => Response | unde
     return spyOn(globalThis, 'fetch').mockImplementation(Object.assign(send, { preconnect: original.preconnect }))
 }
 
-function interruptedResponse(headers?: HeadersInit, abort?: AbortController) {
+function interruptedResponse(headers: HeadersInit = {}, abort?: AbortController) {
     return new Response(new ReadableStream({
         pull(controller) {
             abort?.abort()
@@ -1095,9 +1095,18 @@ test('the tablet defers old books and rotates verified history, then returns bot
         const fresh = join(root, 'replacement')
         mkdirSync(fresh)
         const replacement = await peer.pairTablet(pair)
-        const required = replacement.directory.pins!
-        expect(required).toContainEqual(JSON.parse(pinned).pins[0])
-        expect(required).toHaveLength(4)
+        // Only the original pair had verified history. A later registration can still be tablet-only.
+        expect(replacement.directory.pins).toEqual(JSON.parse(pinned).pins)
+        const backup = await libraryBackup(new File([JSON.stringify(replacement)], 'tablet.json'), url)
+        const tar = join(root, 'export.tar')
+        writeFileSync(tar, await new Response(streamNotebookExport(cloud.store, 'user', () => {})).bytes())
+        await withBridge(url, '', backup, async bridge => {
+            const out = await bridge('--recover-hosted-export', tar)
+            expect((await Bun.file(join(out, 'coverage.json')).json()).reportedTabletOnly).toEqual([old])
+            for (const id of [prior, trash, current]) {
+                expect(await Bun.file(join(out, 'files', id, page + '.rm')).bytes()).toEqual(ink)
+            }
+        })
         writeFileSync(config, JSON.stringify(replacement))
         child = boot(fresh)
         await until(() => !entry(prior)?.availability && !entry(trash)?.availability)
