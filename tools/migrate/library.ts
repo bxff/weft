@@ -1,6 +1,6 @@
 // Offline conversion. Only sealed journals go in the cache. The recovery
 // file, kept separately, opens the directory and each notebook it contains.
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { Action, Changes, History, Vault, read_directory, type Templates } from '../../device/target/revisions/weft_revisions.js'
 import { newNotebookKey } from '../../device/revisions/client'
@@ -56,17 +56,49 @@ function sync(dir: string) {
     try { fsyncSync(fd) } finally { closeSync(fd) }
 }
 
-export function save(path: string, bytes: Uint8Array) {
-    writeFileSync(path, bytes, { mode: 0o600, flag: 'wx', flush: true })
-    sync(dirname(path))
+function save(path: string, bytes: Uint8Array) {
+    const fd = openSync(path, 'wx', 0o600)
+    try {
+        try {
+            writeFileSync(fd, bytes)
+            fsyncSync(fd)
+        } finally { closeSync(fd) }
+        sync(dirname(path))
+    } catch (error) {
+        unlinkSync(path)
+        throw error
+    }
 }
 
-export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item> | AsyncIterable<Item>, templates?: Templates) {
+export async function prepare(relay: string, cache: string, file: string, items: Iterable<Item> | AsyncIterable<Item>,
+    templates?: Templates, originals?: () => Uint8Array) {
     const key = newNotebookKey(relay)
     // The output directory must be new. Its key must live elsewhere.
     realpathSync(dirname(file))
     if (lstatSync(file, { throwIfNoEntry: false })) throw Error('Recovery file already exists')
+    const archive = file + '.originals'
+    if (originals && lstatSync(archive, { throwIfNoEntry: false })) throw Error('Originals file already exists')
+    // Only roll back the cache and companion we created. The recovery key
+    // is the last publication, after every notebook and the archive verify.
     mkdirSync(cache, { mode: 0o700 })
+    let published = false
+    try {
+        const companion = originals?.()
+        const revision = await build(key, cache, items, templates)
+        if (companion) {
+            save(archive, companion)
+            published = true
+        }
+        save(file, json({ version: 2, ...key, revision }))
+        return revision
+    } catch (error) {
+        if (published) unlinkSync(archive)
+        rmSync(cache, { recursive: true, force: true })
+        throw error
+    }
+}
+
+async function build(key: ReturnType<typeof newNotebookKey>, cache: string, items: Iterable<Item> | AsyncIterable<Item>, templates?: Templates) {
     const entries = []
     for await (const item of items) entries.push(await convert(key.relay, cache, item))
     if (!entries.length) throw Error('Empty library')
@@ -85,7 +117,6 @@ export async function prepare(relay: string, cache: string, file: string, items:
         if (log.directory_head(revision) !== revision) throw Error('Invalid library')
         save(join(cache, 'directory'), packet)
         sync(dirname(cache))
-        save(file, json({ version: 2, ...key, revision }))
         return revision
     } finally {
         log.free()

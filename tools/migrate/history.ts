@@ -1,5 +1,6 @@
 // Read a frozen v1 snapshot on the owner's machine. No source credentials
 // or network access are needed while converting a page.
+import { resolve } from 'node:path'
 import { decodeSnapshot, recoveryPage } from '../../packages/sync-engine/src/snapshot'
 import { isPageOverlay, itemRefKey, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import { sameBytes } from '../../packages/sync-engine/src/storage'
@@ -16,7 +17,8 @@ export interface PageReader {
     historyPoints(...args: [...Address, number]): Point[]
     truncationFloor(...args: Address): number
     getSnapshotBytes(...args: [...Address, number, true]): Uint8Array | null
-    stateWithErasesAt(...args: [...Address, number, true]): Page
+    stateWithErasesAt(...args: [...Address, number, true]): Page & { metadata: { unmatchedErases?: unknown[] } }
+    opsInRange(...args: [...Address, number, number, true]): { op: string }[]
     readRecoveryPage(...args: [...Address, null, null]): { body: Head | null } | null
     assetCatalogue(...args: Address): { files: string[]; digests: Record<string, string> }
     getAsset(...args: [...Address, string]): Uint8Array | null
@@ -49,6 +51,37 @@ function unbindMissing(live: Set<string>, overlay: OverlayDocument) {
         })
     }
     if (changed) return copy
+}
+
+// Use the pinned v1 applier for the whole checkpoint interval. Serializing
+// and re-parsing each intermediate result would forget unmatched erases.
+function replay(db: PageReader, address: Address, seq: number) {
+    const root = resolve(process.env.WEFT_LEGACY_ROOT!, 'packages')
+    const { RmDocument } = require(resolve(root, 'rm-format/src/index.ts'))
+    const { InkDeltaApplier, foldOverlayOps } = require(resolve(root, 'sync-engine/src/ops.ts'))
+    const base = db.stateWithErasesAt(...address, seq, true)
+    const doc = RmDocument.parse(base.rm)
+    const ink = new InkDeltaApplier(doc, undefined, base.metadata.unmatchedErases)
+    let rm = base.rm
+    return {
+        seq,
+        advance(target: number): Page {
+            if (target !== this.seq) {
+                const ops = db.opsInRange(...address, this.seq, target, true)
+                let changed = false
+                for (const op of ops) {
+                    if (op.op === 'add' || op.op === 'tombstone') {
+                        ink.apply(op)
+                        changed = true
+                    }
+                }
+                if (changed) rm = doc.serialize()
+                foldOverlayOps(base.overlay, ops)
+                this.seq = target
+            }
+            return { rm, overlay: base.overlay }
+        },
+    }
 }
 
 export function* history(db: PageReader, address: Address, fallback?: Uint8Array | 'sparse',
@@ -88,7 +121,11 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
 
     // SQLite LIMIT -1 includes the complete retained log. Checkpoints have
     // their own identities, even if several share the same operation number.
-    for (const point of db.historyPoints(...address, -1)) {
+    const points = db.historyPoints(...address, -1)
+    const checkpoints = new Set(points.filter(p => p.kind === 'snapshot').map(p => p.seq))
+    const newestFirst = [...checkpoints].sort((a, b) => b - a)
+    let cursor: ReturnType<typeof replay> | undefined
+    for (const point of points) {
         if (point.kind === 'snapshot') {
             const data = point.snapSeq === undefined ? null : db.getSnapshotBytes(...address, point.snapSeq, true)
             if (!data) throw Error('Missing checkpoint')
@@ -96,8 +133,17 @@ export function* history(db: PageReader, address: Address, fallback?: Uint8Array
         } else {
             // The old reader's default replay silently skips unknown operations.
             let state: Page
-            try { state = db.stateWithErasesAt(...address, point.seq, true) }
-            catch { throw new Invalid('The pinned reader cannot replay a saved edit. Keep the original backup.') }
+            try {
+                // The latest snapshot at the same cursor already includes
+                // this op, including reverts. A clock jump can reorder the
+                // timeline, so restart from the reader on any sequence gap.
+                if (checkpoints.has(point.seq)) cursor = replay(db, address, point.seq)
+                else if (!cursor || point.seq !== cursor.seq + 1) {
+                    if (point.seq < floor) throw Error('Edit below retention floor')
+                    cursor = replay(db, address, newestFirst.find(seq => seq < point.seq) ?? floor)
+                }
+                state = cursor.advance(point.seq)
+            } catch { throw new Invalid('The pinned reader cannot replay a saved edit. Keep the original backup.') }
             yield save(point, state)
         }
     }

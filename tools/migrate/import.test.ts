@@ -35,7 +35,7 @@ test('a detached original keeps only surviving bindings at the imported tip', as
     const db = {
         truncationFloor: () => 0, assetCatalogue: () => ({ files: [], digests: {} }), historyPoints: () => [],
         readRecoveryPage: () => null, getOverlay: () => JSON.stringify({ shapes: [shape] }),
-        getSnapshotBytes: () => null, getAsset: () => null, stateWithErasesAt: () => { throw Error() },
+        getSnapshotBytes: () => null, opsInRange: () => [], getAsset: () => null, stateWithErasesAt: () => { throw Error() },
     }
     const rows = () => [...history(db, ['owner', crypto.randomUUID(), page], doc.serialize())].map(row =>
         JSON.parse(Buffer.from(Object.fromEntries(JSON.parse(row))[page + '/overlay'], 'base64').toString()))
@@ -44,6 +44,79 @@ test('a detached original keeps only surviving bindings at the imported tip', as
     expect(rows()).toEqual([{ shapes: [shape] }, { shapes: [{ ...shape,
         rendered: [{ partKey: 'head', contentHash: '', items: [refs[0]] }],
     }] }])
+})
+
+test('prepare rejects an empty active inventory and can retry a missing page without replacing prior output', async () => {
+    const { root, CloudStore } = await reader()
+    const dir = mkdtempSync(join(tmpdir(), 'weft-retry-'))
+    const snapshot = join(dir, 'snapshot'), cache = join(dir, 'sealed'), key = join(dir, 'key')
+    const doc = crypto.randomUUID(), page = crypto.randomUUID()
+    const run = (input = snapshot) => Bun.spawnSync([process.execPath, '--no-env-file', '--no-install',
+        'tools/migrate/index.ts', '--prepare'], { env: {
+        WEFT_LEGACY_ROOT: root, WEFT_SNAPSHOT: input, WEFT_ACCOUNT: 'owner', WEFT_TABLET: dir,
+        WEFT_RELAY: 'https://relay.invalid', WEFT_CACHE: cache, WEFT_KEY_FILE: key,
+    } })
+    try {
+        const db = new CloudStore(join(dir, 'source'))
+        try {
+            db.putDocuments('owner', JSON.stringify({ documents: [{ id: doc, type: 'folder', name: 'Gone', deleted: true }] }))
+            db.db.run('VACUUM INTO ?', [snapshot + '.trash'])
+            db.putDocuments('owner', JSON.stringify({ documents: [{ id: doc, type: 'notebook', name: 'Book', pages: [{ id: page }] }] }))
+            db.db.run('VACUUM INTO ?', [snapshot])
+        } finally { db.close() }
+        const trash = run(snapshot + '.trash')
+        expect(trash.exitCode).toBe(1)
+        expect(trash.stderr.toString()).toContain('Trash')
+        expect(run().exitCode).toBe(1)
+        for (const path of [key, key + '.originals', cache]) expect(existsSync(path)).toBe(false)
+        mkdirSync(join(dir, doc))
+        writeFileSync(join(dir, doc, page + '.rm'), RmDocument.empty(page).serialize())
+        writeFileSync(key + '.originals', 'existing')
+        expect(run().exitCode).toBe(1)
+        expect(readFileSync(key + '.originals', 'utf8')).toBe('existing')
+        rmSync(key + '.originals')
+        const retry = run()
+        expect(retry.exitCode, retry.stderr.toString()).toBe(0)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+}, 20000)
+
+test('a checkpoint gap decodes each edit once and matches strict replay', async () => {
+    const { CloudStore, encodeSnapshot } = await reader()
+    const db = new CloudStore()
+    const address: [string, string, string] = ['owner', crypto.randomUUID(), crypto.randomUUID()]
+    try {
+        const operations = Array.from({ length: 800 }, (_, ts) => json({
+            op: 'delete-object', id: 'shape:a', version: { actor: 'writer', ts },
+        }))
+        const id = { author: crypto.randomUUID(), clock: 123 }
+        const end = { author: null, clock: 0 }
+        operations.splice(1, 0, json({ op: 'tombstone', id }), json({
+            op: 'add', id, parent: { author: null, clock: 11 }, left: end, right: end,
+            payload: { kind: 'line', tool: 2, color: 0, thicknessScale: 1, startingLength: 0, points: [] },
+        }))
+        db.putSnapshot(...address, encodeSnapshot(RmDocument.empty(address[2]).serialize(), { shapes: [] }))
+        db.appendOps(...address, operations, 'browser')
+        const expected = db.stateWithErasesAt(...address, operations.length, true)
+        const intermediate = db.stateWithErasesAt(...address, 3, true)
+        const original = db.opsInRange.bind(db)
+        let decoded = 0
+        db.opsInRange = (...args: unknown[]) => {
+            const rows = original(...args)
+            decoded += rows.length
+            return rows
+        }
+        const rows = [...history(db, address)].map(row => Object.fromEntries(JSON.parse(row)))
+        expect(rows).toHaveLength(operations.length + 1)
+        expect(rows[3]![address[2] + '/ink']).toBe(Buffer.from(intermediate.rm).toString('base64'))
+        expect(rows.at(-1)![address[2] + '/ink']).toBe(Buffer.from(expected.rm).toString('base64'))
+        expect(rows.at(-1)![address[2] + '/overlay']).toBe(json(expected.overlay).toString('base64'))
+        expect(decoded).toBeLessThanOrEqual(operations.length * 2)
+        // v1 displays by timestamp, which can move backwards across a restart.
+        db.db.run('UPDATE page_ops SET ts=0 WHERE seq=3')
+        const first = Object.fromEntries(JSON.parse(history(db, address).next().value!))
+        expect(JSON.parse(Buffer.from(first['origin/point'], 'base64').toString()).point.seq).toBe(3)
+        expect(first[address[2] + '/ink']).toBe(Buffer.from(intermediate.rm).toString('base64'))
+    } finally { db.close() }
 })
 
 test('the offline copy includes retired pages from just one owner', async () => {
@@ -85,7 +158,7 @@ test('the offline copy includes retired pages from just one owner', async () => 
         cpSync(live + '-files', snapshot + '.bad-files', { recursive: true })
         expect(await run('--prepare', snapshot + '.bad')).toBe(1)
         expect(existsSync(key)).toBe(false)
-        rmSync(cache, { recursive: true })
+        expect(existsSync(cache)).toBe(false)
         expect(await run('--prepare')).toBe(0)
         await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
         const library = await Bun.file(key).json()

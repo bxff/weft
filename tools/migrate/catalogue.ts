@@ -156,6 +156,8 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
     if (docs.some(doc => trashed.has(doc.id) && !held.has(doc.id) &&
         (doc.type === 'epub' || doc.type === 'pdf' && (!doc.pdfPageMapVerified || !resident.has(doc.id)))))
         throw new Invalid('Restore the EPUBs and PDFs in Trash on the old tablet, sync them and make a new backup before importing.')
+    if (!docs.some(doc => !trashed.has(doc.id)))
+        throw new Invalid('Restore an item from Trash or create a folder on the old tablet, sync it and take a new backup before importing.')
     const files = resident.size ? directory(snapshot + '-files') : undefined
     let available: Set<string> | undefined
     for (const doc of docs) {

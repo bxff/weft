@@ -6,7 +6,7 @@ import { init } from '../../device/revisions/client'
 import { Templates } from '../../device/target/revisions/weft_revisions.js'
 import { catalogue, checkAccount, directory, file, tabletOriginals, type Reader } from './catalogue'
 import { digest, Invalid, json } from './history'
-import { prepare, save } from './library'
+import { prepare } from './library'
 
 const snapshotHint = 'Use a standalone SQLite snapshot. See VACUUM INTO in tools/migrate/README.md.'
 
@@ -122,13 +122,12 @@ async function main() {
             }
             if (count) console.error(`Kept ${count} separate tablet files in the local originals. Review them before switching.`)
         }
-        async function* library() {
+        const items = catalogue(db, user, snapshot, process.env.WEFT_TABLET)
+        console.log(await prepare(env('WEFT_RELAY'), cache, key, items, templates, () => {
             const capsule = writeCapsule(...args, frames())
             verify(capsule)
-            save(archive, json(capsule))
-            yield* catalogue(db, user, snapshot, process.env.WEFT_TABLET)
-        }
-        console.log(await prepare(env('WEFT_RELAY'), cache, key, library(), templates))
+            return json(capsule)
+        }))
     } finally { db.close() }
 }
 
