@@ -1,9 +1,9 @@
 // Browser workers and scripts share the same encrypted journal. The caller
 // owns the credential and supplies authorization separately for each request.
-import { bytesToUuidLE, RmDocument, writeBlocks, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
+import { bytesToUuidLE, RmDocument, readBlocks, buildTree, type Group } from '../../packages/rm-format/src/index'
 import { editPageText, MAX_TEXT_UNITS, PageTextError, pageText, parseTextPage } from '../../packages/sync-engine/src/page-text'
 import { validPlacement } from '../../packages/sync-engine/src/image-publication'
-import { applyOps, hasLayer, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
+import { applyOps, hasLayer, sameEditInputs, type LocalOp, type ApplyResult } from '../../packages/sync-engine/src/apply-ops'
 import type { PageJournal } from '../../packages/sync-engine/src/offline-session'
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import init, { Action, Changes, DraftReplay, History, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, independent_move, changed_fields, valid_image } from '../target/revisions/weft_revisions.js'
@@ -237,21 +237,6 @@ function checkText(draft: string) {
     if (typeof draft !== 'string' || draft.length > MAX_TEXT_UNITS || /[\ud800-\udfff]/u.test(draft))
         throw Error('Expected valid Unicode text up to 32,768 characters')
 }
-
-// A peer may add ink and register authors, but it cannot change the
-// existing projection, root text, background placement or layer graph.
-function onlyAppends(before: PageJournalBase, after: PageJournalBase) {
-    const authors = after.doc.authorTable()
-    for (const [slot, uuid] of before.doc.authorTable()) if (authors.get(slot) !== uuid) return false
-    const blocks = (doc: RmDocument) => doc.blocks.filter(b => b.type !== 'authorIds')
-    const old = blocks(before.doc), next = blocks(after.doc)
-    if (!sameBytes(writeBlocks(old), writeBlocks(next.slice(0, old.length))) ||
-        next.slice(old.length).some(b => b.type !== 'sceneLineItem' || b.deletedLength || !b.line)) return false
-    const shapes = new Map(after.overlay.shapes.map(s => [s.shapeId, s]))
-    return before.overlay.shapes.every(s => JSON.stringify(s) === JSON.stringify(shapes.get(s.shapeId))) &&
-        JSON.stringify(before.overlay.tombstones) === JSON.stringify(after.overlay.tombstones)
-}
-type PageJournalBase = Pick<PageJournal, 'doc' | 'overlay'>
 
 function parseOverlay(data?: Uint8Array): OverlayDocument {
     if (!data) return { shapes: [] }
@@ -2677,7 +2662,6 @@ export class Notebook {
                         try {
                             let peer
                             if (retry === parent || this.head(this.editorId) !== this.tips.get(this.editorId)) {
-                                if (photo) throw Error('Cannot advance draft')
                                 peer = await this.followCanvas(parent, live, page, ops)
                             }
                             const view = await this.savePage(peer?.tip ?? parent, page, ops, photo, authorUuid, peer?.writer)
@@ -2696,16 +2680,10 @@ export class Notebook {
         }
     }
 
-    // A successful background sync can advance both the writer and live
-    // branch during a gesture. Only independent insertions may follow it.
+    // Tabs share a journal. After another tab commits first, replay the
+    // gesture once against its save if the inputs still match.
     private async followCanvas(parent: string, live: string, page: string, ops: LocalOp[]) {
         const stale = Error('Cannot advance draft')
-        const ids = new Set<string>()
-        if (!ops.length) throw stale
-        for (const op of ops) {
-            if (op.type !== 'upsert-shape' || op.shape.kind === 'arrow' || ids.has(op.shape.shapeId)) throw stale
-            ids.add(op.shape.shapeId)
-        }
         await this.resumeHistory()
         const peer = await this.savedEditor()
         if (!peer || (this.tips.has(this.editorId) ? this.editorId !== peer.writer : this.tips.has(peer.writer))) throw stale
@@ -2713,16 +2691,15 @@ export class Notebook {
         if (!this.index.is_replica(peer.writer) || this.head(peer.writer) !== peer.tip) throw stale
         const advanced = this.head(this.library)!
         for (const [from, to, branch] of [[parent, peer.tip, peer.writer], [live, advanced, this.library]] as const) {
+            if (from === to) continue
             for (const id of this.index.revisions_since(to, from)) {
-                if (!this.index.on_branch(branch, id) || this.index.restored_from(id) ||
-                    this.index.changed_keys(id).some(key => !key.endsWith('/ink') && !key.endsWith('/overlay'))) throw stale
+                if (!this.index.on_branch(branch, id)) throw stale
+                const changes = this.index.changed_keys(id)
+                if (changes.includes('content') || this.index.restored_from(id) &&
+                    changes.some(key => key.startsWith(page + '/'))) throw stale
             }
-            if (branch === this.library && from === to) continue
-            const after = await this.page(to, page)
-            if (after.overlay.shapes.some(s => ids.has(s.shapeId)) ||
-                Object.keys(after.overlay.tombstones ?? {}).some(id => ids.has(id)) ||
-                from !== to && !onlyAppends(await this.page(from, page), after)) throw stale
-            if (branch === peer.writer && ops.some(op => op.type === 'upsert-shape' && op.layer && !hasLayer(after.doc, op.layer))) throw stale
+            if (!this.index.same_page(from, to, page) &&
+                !sameEditInputs(await this.page(from, page), await this.page(to, page), ops)) throw stale
         }
         return peer
     }

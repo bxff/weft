@@ -1,5 +1,6 @@
 import {
     RmDocument,
+    writeBlocks,
     Pen,
     crdtId,
     crdtIdKey,
@@ -17,8 +18,9 @@ import {
 } from '@weft/rm-format'
 import { tldrawColorToPenColor, type InkStroke } from '@weft/rm-ink/pure'
 import { RefResolver } from './refs'
+import { sameBytes } from './storage'
 import { compareVersion, currentObjectVersion, mergeBrowserOrder, mergeShapeOpacity } from './ops'
-import type { ItemRef, OpVersion, OverlayDocument, OverlayShape, RenderedPart } from './types'
+import { itemRefKey, type ItemRef, type OpVersion, type OverlayDocument, type OverlayShape, type RenderedPart } from './types'
 
 export interface ProjectedPart {
     partKey: string
@@ -119,6 +121,45 @@ export interface ApplyOptions {
 
 export interface ApplyResult {
     imageMoves?: Map<ImageMoveOp, ItemRef>
+}
+
+type Inputs = { doc: RmDocument; overlay: OverlayDocument }
+
+/** An edit may span several objects, such as an arrow and the labels it
+ * connects. Compare those objects and their native strokes as one set.
+ * Mint new IDs only when applying the edit to the latest page. */
+export function sameEditInputs(before: Inputs, after: Inputs, ops: LocalOp[]) {
+    const ids = new Set<string>(), items = new Set<string>()
+    for (const op of ops) {
+        if ('layer' in op && op.layer && !hasLayer(after.doc, op.layer)) return false
+        if ('shapeId' in op) ids.add(op.shapeId)
+        if (op.type === 'upsert-shape') {
+            ids.add(op.shape.shapeId)
+            const links = (op.shape.props as { weftArrowLinks?: { toId: string }[] })?.weftArrowLinks
+            if (op.shape.kind === 'arrow' && Array.isArray(links)) for (const link of links) ids.add(link.toId)
+        }
+        if (op.type === 'remove-ink') for (const item of op.items) items.add(itemRefKey(item))
+        if (op.type === 'transform-ink') for (const item of op.items) items.add(itemRefKey(item.ref))
+    }
+    const objects = (overlay: OverlayDocument) => {
+        const shapes = overlay.shapes.filter(s => ids.has(s.shapeId))
+        for (const s of shapes) for (const part of s.rendered) for (const item of part.items) items.add(itemRefKey(item))
+        return JSON.stringify([shapes, Array.from(ids, id => overlay.tombstones?.[id])])
+    }
+    if (objects(before.overlay) !== objects(after.overlay)) return false
+    // Text anchors and layer IDs use the original numeric author slots.
+    const authors = after.doc.authorTable()
+    for (const [slot, uuid] of before.doc.authorTable()) if (authors.get(slot) !== uuid) return false
+    const inputs = (doc: RmDocument) => {
+        const refs = new RefResolver(doc)
+        return writeBlocks(doc.blocks.filter(block => {
+            if (block.type === 'authorIds') return false
+            if (block.type !== 'sceneLineItem') return true
+            const ref = refs.toRef(block.itemId)
+            return !ref || items.has(itemRefKey(ref))
+        }))
+    }
+    return sameBytes(inputs(before.doc), inputs(after.doc))
 }
 
 export function applyOps(

@@ -2720,11 +2720,10 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         const first = await a.editorPage(page), second = await b.editorPage(page)
         const x = await first.commit(root, [label('one')])
         await expect(second.commit(root, [label('one')])).rejects.toThrow('Cannot advance draft')
-        await expect(second.commit(root, [label('arrow', 'arrow')])).rejects.toThrow('Cannot advance draft')
         expect(b.editorTip()).toBe(root)
         let patches = 0
         const session = new OfflineSession(second, () => { patches++ })
-        await session.apply([label('two')])
+        await session.apply([label('two', 'arrow')])
         expect(patches).toBe(1)
         expect(session.currentOverlay.shapes.map(s => s.shapeId)).toEqual(['one', 'two'])
         await expect(second.commit(root, [label('two')])).rejects.toThrow('Page changed')
@@ -2744,6 +2743,21 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         await fresh.pull()
         expect((await fresh.page(fresh.editorTip(), page)).overlay.shapes.map(s => s.shapeId).sort())
             .toEqual(['four', 'one', 'three', 'two'])
+        // Neither tab may lose the next edit if one removes an object
+        // while the other is offline. Reverse the order on the next save.
+        const peer = await open()
+        const left = new OfflineSession(await reopened.editorPage(page), () => {})
+        const right = new OfflineSession(await peer.editorPage(page), () => {})
+        await left.apply([label('new')])
+        await right.apply([{ type: 'remove-shape', shapeId: 'one', version: { ts: 2, actor: 'b' } }, label('end')])
+        await left.apply([label('last', 'arrow')])
+        expect(left.pendingCount + right.pendingCount).toBe(0)
+        const ids = ['end', 'four', 'last', 'new', 'three', 'two']
+        expect(left.currentOverlay.shapes.map(s => s.shapeId).sort()).toEqual(ids)
+        peer.close()
+        await reopened.syncEditor()
+        await fresh.syncEditor()
+        expect((await fresh.page(fresh.editorTip(), page)).overlay.shapes.map(s => s.shapeId).sort()).toEqual(ids)
         // Another client published an addition. The first tab adopts it and
         // advances the local feed and editor pointer while this tab is offline.
         const waiting = await open()
@@ -2752,7 +2766,7 @@ test('offline tabs append independent canvas shapes to one durable editor', asyn
         await fresh.syncEditor()
         await reopened.syncEditor()
         const sixth = await journal.commit(journal.revision, [label('six')])
-        expect(sixth.overlay.shapes.map(s => s.shapeId).sort()).toEqual(['five', 'four', 'one', 'six', 'three', 'two'])
+        expect(sixth.overlay.shapes.map(s => s.shapeId).sort()).toEqual([...ids, 'five', 'six'].sort())
         await waiting.syncEditor()
         await reopened.syncEditor()
         const old = await waiting.editorPage(page)
