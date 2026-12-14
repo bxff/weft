@@ -139,6 +139,8 @@ pub(super) struct Directory {
     trash: [BTreeMap<String, Files>; 2],
     incomplete: [BTreeMap<String, Files>; 2],
     hidden: BTreeSet<String>,
+    // A peer's Trash stops new installs, never a live local writer.
+    no_install: BTreeSet<String>,
     #[cfg(target_os = "linux")]
     pub(super) paired: Option<(Arc<crate::paired::Peer>, AppState)>,
 }
@@ -207,6 +209,7 @@ impl Key {
             trash: Default::default(),
             incomplete: Default::default(),
             hidden: BTreeSet::new(),
+            no_install: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             paired: None,
             relay,
@@ -339,7 +342,9 @@ impl Directory {
         offline: bool,
     ) -> io::Result<bool> {
         let (head, mut entries) = self.entries(pin)?;
-        let excluded = weft_revisions::directory::exclusions(&entries).map_err(io::Error::other)?;
+        let view = weft_revisions::directory::visibility(&entries).map_err(io::Error::other)?;
+        self.no_install = view.trash;
+        let excluded = view.excluded;
         #[cfg(target_os = "linux")]
         if let Some((_, stock)) = &self.paired {
             stock.store.selection(excluded.clone());
@@ -531,16 +536,43 @@ impl Directory {
     fn keep_editor(
         &mut self,
         doc: &str,
-        folder: bool,
+        entry: Option<&mut Entry>,
         store: &crate::store::Store,
+        changed: &mut bool,
     ) -> io::Result<bool> {
         let root = &store.xochitl_dir;
         let path = root.join(format!("{doc}.metadata"));
         if restore::absent(&path)? {
-            return Ok(store.excluded(doc)
+            return Ok(self.no_install.contains(doc)
+                || store.excluded(doc)
                 || !restore::absent(&self.path.join(format!("editor-trash-{doc}")))?);
         }
+        let folder = entry.as_ref().is_some_and(|e| e.book.is_none());
+        let kind = if folder {
+            "CollectionType"
+        } else {
+            "DocumentType"
+        };
         if !store.hidden(doc)? {
+            if let Some(entry) = entry.filter(|e| e.trashed_by.contains(&self.relay.writer)) {
+                let bytes = discover::read(&path)?;
+                let meta = serde_json::from_slice(&bytes)?;
+                let live = Listing::read(&meta).ok_or_else(invalid)?;
+                if meta["type"] != kind {
+                    return Err(invalid());
+                }
+                if let Some(book) = &entry.book {
+                    if discover::book_kind(root, doc)? != book.kind {
+                        return Err(invalid());
+                    }
+                } else {
+                    Self::validate_folder(root, doc)?;
+                }
+                if discover::read(&path)? != bytes || !store.can_apply_parent(doc, &live.parent) {
+                    return Err(invalid());
+                }
+                *changed |= entry.trashed_by.remove(&self.relay.writer);
+            }
             return Ok(false);
         }
         let scan = || {
@@ -558,32 +590,53 @@ impl Directory {
             }
             Ok(())
         })?;
+        // Held also covers exclusions and hidden ancestors. Report only a
+        // direct move from the captured primary, never its contents.
+        if let Some(entry) =
+            entry.filter(|e| !store.excluded(doc) && !e.trashed_by.contains(&self.relay.writer))
+        {
+            let (path, stamp) = self.trash[0]
+                .get(doc)
+                .and_then(|files| files.get("metadata"))
+                .ok_or_else(invalid)?;
+            let meta: serde_json::Value = serde_json::from_slice(&read_stamped(path, stamp)?)?;
+            let parent = meta["parent"].as_str().ok_or_else(invalid)?;
+            if meta["type"] == kind
+                && (parent == "trash"
+                    || meta["deleted"] == true && store.can_apply_parent(doc, parent))
+            {
+                *changed |= entry.trashed_by.insert(self.relay.writer.clone());
+            }
+        }
         Ok(true)
     }
 
     fn keep_private(
         &mut self,
-        entries: &[Entry],
+        entries: &mut [Entry],
         store: &crate::store::Store,
         registry: &Registry,
-    ) -> Writers {
+    ) -> (Writers, bool) {
+        let mut changed = false;
         let mut failed = Writers::new();
         let mut docs = entries
-            .iter()
-            .map(|e| (e.document.clone(), e.book.is_none()))
+            .iter_mut()
+            .map(|e| (e.document.clone(), Some(e)))
             .collect::<BTreeMap<_, _>>();
         for (doc, pending) in &self.local.books {
             if !pending.stock {
-                docs.entry(doc.clone()).or_insert(false);
+                docs.entry(doc.clone()).or_default();
             }
         }
         self.hidden.clear();
-        for (doc, folder) in docs {
-            let held = self.keep_editor(&doc, folder, store).unwrap_or_else(|e| {
-                eprintln!("Encrypted private capture pending: {e}");
-                failed.insert(doc.clone(), std::sync::Weak::new());
-                true
-            });
+        for (doc, entry) in docs {
+            let held = self
+                .keep_editor(&doc, entry, store, &mut changed)
+                .unwrap_or_else(|e| {
+                    eprintln!("Encrypted private capture pending: {e}");
+                    failed.insert(doc.clone(), std::sync::Weak::new());
+                    true
+                });
             if let Some((_, signal)) = registry.lock().unwrap().get(&doc) {
                 signal.hide(held);
             }
@@ -592,7 +645,7 @@ impl Directory {
             }
         }
         self.trash[0].retain(|doc, _| self.hidden.contains(doc));
-        failed
+        (failed, changed)
     }
 
     async fn follow(
@@ -605,9 +658,8 @@ impl Directory {
     ) -> io::Result<(bool, Vec<String>)> {
         self.moves.begin(entries)?;
         let mut visible = BTreeSet::from([String::new()]);
-        let mut changed = false;
         let mut books = vec![];
-        let mut writers =
+        let (mut writers, mut changed) =
             tokio::task::block_in_place(|| self.keep_private(entries, &state.store, registry));
         let mut unseen = self.renewing.keys().cloned().collect::<BTreeSet<_>>();
         for entry in entries {

@@ -45,7 +45,7 @@ fn parent(meta: &serde_json::Value) -> Option<&str> {
     meta["parent"].as_str().filter(|p| *p != "trash")
 }
 
-fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
+pub(super) fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
     let files = inventory(root, doc)?;
     let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
     weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
@@ -68,27 +68,20 @@ fn documents(root: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>
 
 pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
     let store = Store::new(root);
-    let excluded = weft_revisions::directory::exclusions(entries).map_err(io::Error::other)?;
+    let view = weft_revisions::directory::visibility(entries).map_err(io::Error::other)?;
     // With no public entries, compare the whole frozen inventory. This
     // temporary store only verifies the match and never starts a writer.
-    if excluded.len() != entries.len() {
-        store.selection(excluded);
+    if view.excluded.union(&view.trash).count() != entries.len() {
+        store.selection(view.excluded);
     }
     let root = &store.xochitl_dir;
     let generation = || FileStamp::from_metadata(&root.metadata()?).ok_or_else(invalid);
     let before = generation()?;
-    let mut visible = BTreeSet::from([""]);
     let mut expected = BTreeMap::new();
     for entry in entries {
         let meta: serde_json::Value = serde_json::from_str(&entry.metadata)?;
-        if !store.excluded(&entry.document)
-            && meta["deleted"] != true
-            && visible.contains(meta["parent"].as_str().ok_or_else(invalid)?)
-        {
+        if !store.excluded(&entry.document) && !view.trash.contains(&entry.document) {
             let item = Listing::read(&meta).ok_or_else(invalid)?;
-            if entry.book.is_none() {
-                visible.insert(&entry.document);
-            }
             expected.insert(
                 &entry.document,
                 (item, entry.book.as_ref().map(|b| b.kind.as_str())),
@@ -316,6 +309,7 @@ impl Pending {
         Ok(Some(Entry {
             document: doc.to_owned(),
             excluded: false,
+            trashed_by: BTreeSet::new(),
             metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
             indexed,
             book: Some(book),
@@ -404,6 +398,7 @@ impl Directory {
                 Ok(Some(Entry {
                     document: doc,
                     excluded: false,
+                    trashed_by: BTreeSet::new(),
                     metadata: String::from_utf8(bytes).map_err(|_| invalid())?,
                     book: None,
                     indexed: None,
@@ -619,14 +614,14 @@ impl Directory {
                 && meta["visibleName"] == now["visibleName"]
                 && state.store.can_apply_parent(&entry.document, id)
         });
-        // Publish only reachable entries. A missing or partially written
-        // folder must not delay an unrelated registration.
+        // Only register children with a live path in the shared directory.
+        // A folder in a peer's Trash can still exist on this tablet.
         let mut folders = BTreeMap::new();
         for e in entries
             .iter()
             .chain(&*ready)
             .chain(&additions)
-            .filter(|e| e.book.is_none())
+            .filter(|e| e.book.is_none() && e.trashed_by.is_empty())
         {
             let meta = serde_json::from_str(&e.metadata)?;
             if let Some(id) = parent(&meta) {
@@ -683,6 +678,7 @@ fn an_entirely_excluded_import_still_needs_a_matching_tablet() -> io::Result<()>
             document,
             metadata: metadata.clone(),
             excluded: n == 1,
+            trashed_by: BTreeSet::new(),
             book: None,
             indexed: None,
         });
@@ -693,5 +689,13 @@ fn an_entirely_excluded_import_still_needs_a_matching_tablet() -> io::Result<()>
         check(&entries)?;
     }
     assert!(check(&entries[..1]).is_err());
+    entries[0].excluded = false;
+    entries[1].trashed_by.insert("legacy".into());
+    assert!(check(&entries).is_err()); // The tablet still has a live copy.
+    fs::remove_file(
+        live.path()
+            .join(format!("{}.metadata", entries[1].document)),
+    )?;
+    check(&entries)?;
     Ok(())
 }

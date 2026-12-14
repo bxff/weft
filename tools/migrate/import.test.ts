@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path'
 import { RmDocument } from '../../packages/rm-format/src/index'
 import { applyOps } from '../../packages/sync-engine/src/apply-ops'
 import { recoveryPage } from '../../packages/sync-engine/src/snapshot'
-import { importApiKey, init } from '../../device/revisions/client'
+import { importApiKey, init, Library, MemoryStorage } from '../../device/revisions/client'
 import { History, Vault, new_catalogue } from '../../device/target/revisions/weft_revisions.js'
 import { startCloud } from '../../apps/cloud/src/server'
 import { history, json, record } from './history'
@@ -241,6 +241,16 @@ test('private tablet files never fill a gap in a direct or inherited exclusion',
         expect(JSON.parse(Buffer.from(direct.book!.content).toString()).cPages.lastOpened.value).toBe(page)
         const first = Object.fromEntries(JSON.parse(Array.from(direct.book!.history)[0]!))
         expect(first[page + '/ink']).toBe(Buffer.from(saved).toString('base64'))
+        db.setSyncExclusions('owner', [])
+        db.putDocuments('owner', JSON.stringify({ documents: [
+            { id: doc, type: 'notebook', name: 'Saved', pages: [{ id: page }], parent: folder, deleted: true },
+            { id: folder, type: 'folder', name: 'Private' },
+        ] }))
+        writeFileSync(join(dir, doc + '.metadata'), json({ visibleName: 'Saved', type: 'DocumentType', parent: 'trash' }))
+        const removed = (await read())[0]!
+        expect(removed.trashed_by).toEqual(['legacy'])
+        expect(JSON.parse(removed.metadata).parent).toBe(folder)
+        expect(Object.fromEntries(JSON.parse(Array.from(removed.book!.history)[0]!))[page + '/ink']).toBe(Buffer.from(saved).toString('base64'))
         db.setSyncExclusions('owner', [crypto.randomUUID()])
         await expect(read()).rejects.toThrow('excluded item')
         db.setSyncExclusions('owner', [folder])
@@ -270,8 +280,12 @@ test('the same prepared library resumes with a replacement Settings key', async 
             name: 'Survey', parent: '', createdTime: Date.now(), orientation: 'portrait', pages: [{ id: page }],
         }))).toString())
         const ink = RmDocument.empty(crypto.randomUUID()).serialize()
-        const revision = await prepare(relay, cache, key, [{ document: crypto.randomUUID(), excluded: true,
-            metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }])
+        const document = crypto.randomUUID()
+        const original = { metadata: JSON.stringify(meta), book: { content: json(content), history: [record([[page + '/ink', ink]])] } }
+        const revision = await prepare(relay, cache, key, [
+            { ...original, document: crypto.randomUUID(), excluded: true },
+            { ...original, document, trashed_by: ['legacy'] },
+        ])
         const pack = await importApiKey(Bun.file(key), relay)
         const issue = () => cloud.store.mintApiKey('owner', 'migration')
         const publish = (api: string) => Bun.spawn(['device/target/release/examples/bridge', '--publish-initial'], {
@@ -293,7 +307,19 @@ test('the same prepared library resumes with a replacement Settings key', async 
         try {
             log.receive(library, 'new', revision, packet)
             const entries = JSON.parse(Buffer.from(log.apply(revision, packet, 'directory')!).toString())
-            expect(entries[0].excluded).toBe(true)
+            expect(entries.find((entry: { document: string }) => entry.document !== document).excluded).toBe(true)
         } finally { log.free() }
+        const view = await Library.recover(await Bun.file(key).text(), relay, async () => next.key, new MemoryStorage())
+        try {
+            expect(view.list(true)).toHaveLength(0)
+            const item = view.list().find(i => i.document === document)!
+            const saved = await view.previewTrash(document)
+            saved.book.close()
+            await view.restoreItem(document, item.restoreRevision!)
+            await expect(view.restoreItem(document, item.restoreRevision!)).rejects.toMatchObject({ status: 409 })
+            const restored = await view.open(document)
+            expect(restored.tip).toBe(saved.tip)
+            restored.book.close()
+        } finally { view.close() }
     } finally { proxy.stop(true); cloud.stop(); rmSync(dir, { recursive: true, force: true }) }
 })

@@ -9,6 +9,7 @@ import { json, record } from './history'
 export type Item = {
     document: string
     excluded?: true
+    trashed_by?: string[]
     metadata: string
     book?: { content: Uint8Array; source?: string; rendered?: string; history: Iterable<string> }
 }

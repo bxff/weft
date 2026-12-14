@@ -103,7 +103,8 @@ function selection(db: Reader, user: string, snapshot: string, docs: Entry[]) {
             }
         } finally { source.close() }
     }
-    return { direct, held }
+    const trashed = new Set(docs.filter(d => d.deleted || d.parent === 'trash').map(d => d.id))
+    return { direct, held, trashed: db.catalogueExclusions(docs, trashed) }
 }
 
 // A later tablet enrollment may capture independent ink, but the frozen copy
@@ -138,21 +139,25 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
     checkAccount(db, user)
     const frozen = tablet && directory(tablet)
     const docs: Entry[] = JSON.parse(db.getDocuments(user)).documents
-    const { direct, held } = selection(db, user, snapshot, docs)
+    const { direct, held, trashed } = selection(db, user, snapshot, docs)
     const opens = new Map(db.webOpens(user).map(row => [row.doc, row]))
     const resident = new Set(db.residentSources(user))
     const files = resident.size ? directory(snapshot + '-files') : undefined
     let available: Set<string> | undefined
     for (const doc of docs) {
-        const { id, type, pages = type === 'folder' ? [] : undefined, name, parent = '', createdTime = doc.lastModified ?? 0 } = doc
+        const { id, type, pages = type === 'folder' ? [] : undefined, name, createdTime = doc.lastModified ?? 0 } = doc
         if (typeof id !== 'string' || !uuid.test(id) || !['folder', 'notebook', 'pdf', 'epub'].includes(type) ||
             !name || typeof name !== 'string' || !Array.isArray(pages) || pages.some(p => typeof p.id !== 'string' || !uuid.test(p.id)))
             throw new Invalid('Invalid document')
         const folder = type === 'folder', nativeType = folder ? 'CollectionType' : 'DocumentType'
         // Preserve earlier relay history, never a newer private tablet edit.
         const excluded = held.has(id)
-        const root = excluded ? undefined : frozen
-        const item = { document: id, ...(direct.has(id) && { excluded: true as const }) }
+        // V1 kept the last parent on a tombstone. The tablet used "trash"
+        // instead. Retain the folder and restore only from the synced copy.
+        const parent = doc.parent === 'trash' ? '' : doc.parent ?? ''
+        const root = excluded || trashed.has(id) ? undefined : frozen
+        const item = { document: id, ...(direct.has(id) && { excluded: true as const }),
+            ...(doc.deleted || doc.parent === 'trash' ? { trashed_by: ['legacy'] } : {}) }
         const meta = file(root, id + '.metadata')
         let metadata = meta && text.decode(readFileSync(meta))
         const current = metadata === undefined ? undefined : JSON.parse(metadata)
@@ -174,7 +179,7 @@ async function* inventory(db: Reader, user: string, snapshot: string, tablet?: s
             if (webPage >= 0) current.lastOpenedPage = webPage
             metadata = JSON.stringify(current)
         }
-        const fields = { visibleName: name, type: nativeType, parent, deleted: doc.deleted,
+        const fields = { visibleName: name, type: nativeType, parent,
             createdTime: String(createdTime), lastModified: String(doc.lastModified ?? createdTime),
             ...(opened !== undefined && { lastOpened: String(opened) }),
             ...(last >= 0 && { lastOpenedPage: last }) }

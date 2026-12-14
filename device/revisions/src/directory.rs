@@ -25,6 +25,9 @@ pub struct Entry {
     /// Direct choice only. Inheritance follows the verified directory tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub excluded: bool,
+    /// Native Trash is local. Only the reporting tablet can clear its marker.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub trashed_by: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub book: Option<Book>,
     /// Last live save that changed the listing. Enrollment still uses the
@@ -36,12 +39,12 @@ pub struct Entry {
 // An explicit pause survives re-including the parent. Trash follows moves.
 // The tablet must still receive those moves, including a restore from Trash.
 #[derive(Default, Serialize)]
-pub(crate) struct Visibility {
+pub struct Visibility {
     pub excluded: BTreeSet<String>,
     pub trash: BTreeSet<String>,
 }
 
-pub(crate) fn visibility(entries: &[Entry]) -> Result<Visibility, &'static str> {
+pub fn visibility(entries: &[Entry]) -> Result<Visibility, &'static str> {
     let mut view = Visibility::default();
     for entry in entries {
         let meta: serde_json::Value = serde_json::from_str(&entry.metadata).map_err(|_| INVALID)?;
@@ -49,7 +52,11 @@ pub(crate) fn visibility(entries: &[Entry]) -> Result<Visibility, &'static str> 
         if entry.excluded || view.excluded.contains(parent) {
             view.excluded.insert(entry.document.clone());
         }
-        if parent == "trash" || meta["deleted"] == true || view.trash.contains(parent) {
+        if !entry.trashed_by.is_empty()
+            || parent == "trash"
+            || meta["deleted"] == true
+            || view.trash.contains(parent)
+        {
             view.trash.insert(entry.document.clone());
         }
     }
@@ -192,6 +199,10 @@ pub fn decode(bytes: &[u8], root: &str) -> Result<Vec<Entry>, &'static str> {
             }
         };
         if !valid
+            || entry
+                .trashed_by
+                .iter()
+                .any(|id| id != "legacy" && !identifier(id, 32))
             || !uuid(&entry.document)
             || !names.insert(entry.document.to_ascii_lowercase())
             || !meta["visibleName"].as_str().is_some_and(|s| !s.is_empty())

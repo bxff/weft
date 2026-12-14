@@ -194,7 +194,8 @@ impl Directory {
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
             let files = local.get(doc);
             if meta["deleted"] == true
-                || !visible.contains(parent) && !files.is_some_and(|f| f.metadata)
+                || (!visible.contains(parent) || self.no_install.contains(doc))
+                    && files.is_none_or(|f| !f.metadata)
                 || inactive.contains(doc)
                 || self.hidden.contains(doc)
             {
@@ -625,6 +626,7 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     let doc = "00000000-1111-2222-3333-444444444444";
     let entries = [Entry {
         excluded: false,
+        trashed_by: BTreeSet::new(),
         document: doc.into(),
         book: None,
         indexed: None,
@@ -635,6 +637,14 @@ async fn stock_waits_for_its_first_pass_and_new_editor_session() -> io::Result<(
     let trash = "00000000-1111-2222-3333-444444444445";
     let broken = directory.path.join(format!("trash-{trash}"));
     let marker = live.path().join(format!("{doc}.tombstone"));
+    directory.no_install.insert(doc.into());
+    assert!(
+        !directory
+            .mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+            .await?
+    );
+    assert!(!file.exists());
+    directory.no_install.clear();
     let mut pass = async |signed_in: bool, baseline: bool| {
         directory
             .mirror(
@@ -716,6 +726,7 @@ async fn a_rename_immediately_after_install_survives_restart() -> io::Result<()>
     let doc = "00000000-1111-2222-3333-444444444444";
     let mut entries = [Entry {
         excluded: false,
+        trashed_by: BTreeSet::new(),
         document: doc.into(),
         book: None,
         indexed: None,
@@ -977,7 +988,6 @@ fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<(
         br#"{"fileType":"notebook","pages":["12345678-0000-4000-a000-000000000001"]}"#,
     )?;
     let content = live.path().join(format!("{doc}.pagedata"));
-    fs::write(&file, metadata("DocumentType", folder))?;
     fs::write(&content, b"first")?;
     let scope = "34".repeat(16);
     let mut entries = vec![
@@ -985,6 +995,7 @@ fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<(
             document: folder.into(),
             metadata: metadata("CollectionType", ""),
             excluded: false,
+            trashed_by: BTreeSet::new(),
             book: None,
             indexed: None,
         },
@@ -992,6 +1003,7 @@ fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<(
             document: doc.into(),
             metadata: metadata("DocumentType", folder),
             excluded: false,
+            trashed_by: BTreeSet::new(),
             book: Some(Book {
                 library: scope.clone(),
                 key: "10".repeat(32),
@@ -1006,26 +1018,65 @@ fn hidden_editor_keeps_private_history_and_the_existing_writer() -> io::Result<(
     reg.lock()
         .unwrap()
         .insert(doc.into(), (scope, signal.clone()));
-    let mut scan = |entries: &[Entry]| {
-        store.selection(weft_revisions::directory::exclusions(entries).unwrap());
-        assert!(directory.keep_private(entries, &store, &reg).is_empty());
+    let replica = directory.relay.writer.clone();
+    let peer = "56".repeat(16);
+    let mut scan = |entries: &mut [Entry], changed| {
+        let view = weft_revisions::directory::visibility(entries).unwrap();
+        store.selection(view.excluded);
+        directory.no_install = view.trash;
+        let (failed, updated) = directory.keep_private(entries, &store, &reg);
+        assert!(failed.is_empty());
+        assert_eq!(updated, changed);
         signal.pause(false);
         signal.hidden()
     };
+    entries[0].trashed_by.insert("legacy".into());
+    assert!(scan(&mut entries, false)); // No install of a missing descendant.
+    entries[0].trashed_by.clear();
+    assert!(!scan(&mut entries, false));
+    fs::write(&file, &entries[1].metadata)?;
     fs::write(&folder_file, metadata("CollectionType", "trash"))?;
-    assert!(scan(&entries));
+    assert!(scan(&mut entries, true));
+    assert!(entries[0].trashed_by.contains(&replica));
+    assert!(entries[1].trashed_by.is_empty());
+    assert!(scan(&mut entries, false));
     fs::write(&folder_file, metadata("CollectionType", ""))?;
     fs::write(&file, metadata("DocumentType", "trash"))?;
     fs::write(&content, b"second")?;
-    assert!(scan(&entries));
+    assert!(scan(&mut entries, true));
+    assert!(entries[0].trashed_by.is_empty());
+    assert!(entries[1].trashed_by.contains(&replica));
+    assert_eq!(entries[1].metadata, metadata("DocumentType", folder));
+    entries[1]
+        .trashed_by
+        .extend([peer.clone(), "legacy".into()]);
+    fs::remove_file(&file)?;
+    assert!(scan(&mut entries, false));
     fs::write(&file, &entries[1].metadata)?;
     entries[0].excluded = true;
-    assert!(scan(&entries));
+    assert!(scan(&mut entries, false));
     entries[1].excluded = true;
     entries[0].excluded = false;
-    assert!(scan(&entries));
+    assert!(scan(&mut entries, false));
     entries[1].excluded = false;
-    assert!(!scan(&entries));
+    fs::create_dir(live.path().join(doc))?;
+    fs::write(
+        live.path()
+            .join(doc)
+            .join("12345678-0000-4000-a000-000000000001.rm"),
+        b"ink",
+    )?;
+    assert!(!scan(&mut entries, true));
+    assert_eq!(
+        entries[1].trashed_by,
+        BTreeSet::from([peer, "legacy".into()])
+    );
+    assert!(!scan(&mut entries, false));
+    let read =
+        |entries: &[Entry]| decode(&serde_json::to_vec(entries).unwrap(), &directory.library);
+    assert!(read(&entries).unwrap() == entries);
+    entries[1].trashed_by.insert("bad".into());
+    assert!(read(&entries).is_err());
     let writer = relay::Relay::book_writer(&directory.relay.writer, &directory.library, false);
     let (_, log) = directory
         .local_history("editor-trash", &writer, doc, true)?
@@ -1048,6 +1099,7 @@ async fn retained_private_stock_rename() -> io::Result<()> {
     let doc = "00000000-1111-2222-3333-444444444444";
     let mut entries = [Entry {
         excluded: false,
+        trashed_by: BTreeSet::new(),
         document: doc.into(),
         book: None,
         indexed: None,
@@ -1154,6 +1206,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             document: doc.into(),
             metadata: metadata.into(),
             excluded: false,
+            trashed_by: BTreeSet::new(),
             book: Some(key),
             indexed: None,
         }];

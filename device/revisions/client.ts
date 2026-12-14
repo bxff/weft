@@ -287,7 +287,7 @@ function itemName(name: string) {
 }
 
 type Folder = { document: string; metadata: string }
-type Entry = Folder & { excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
+type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
 
 // Only direct exclusions belong in the encrypted directory. Rust computes
@@ -814,13 +814,32 @@ export class Library {
     list(visibleOnly = false) {
         const { entries, tip, excluded, trash } = this.#current
         return entries.filter(({ document }) => !visibleOnly || !trash.has(document) && !excluded.has(document))
-            .map(({ document, metadata, book, indexed, excluded: direct }) => ({
-                document, metadata: JSON.parse(metadata), kind: book?.kind ?? 'folder',
-                listingRevision: indexed ?? book?.revision ?? tip,
-                ...(trash.has(document) && { trashed: true }),
-                ...(excluded.has(document) && { excluded: direct ? 'item' as const : 'folder' as const }),
-                ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
-            }))
+            .map(entry => {
+                const { document, book, indexed } = entry
+                const metadata = JSON.parse(entry.metadata)
+                return {
+                    document, metadata, kind: book?.kind ?? 'folder',
+                    listingRevision: indexed ?? book?.revision ?? tip,
+                    ...(trash.has(document) && { trashed: true }),
+                    ...(entry.trashed_by?.length === 1 && entry.trashed_by[0] === 'legacy' &&
+                        !trash.has(metadata.parent) && !excluded.has(document) && { restoreRevision: tip }),
+                    ...(excluded.has(document) && { excluded: entry.excluded ? 'item' as const : 'folder' as const }),
+                    ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
+                }
+            })
+    }
+
+    // A migrated tombstone belongs to the old relay. A tablet clears its
+    // own Trash marker when the owner returns the original to the library.
+    async restoreItem(document: string, revision: string) {
+        const { entries, tip } = this.#current
+        if (revision !== tip || !this.list().some(i => i.document === document && i.restoreRevision === tip))
+            throw Object.assign(Error('Trash changed'), { status: 409 })
+        await this.#save(tip, entries.map(entry => {
+            if (entry.document !== document) return entry
+            const { trashed_by, ...rest } = entry
+            return rest
+        }))
     }
 
     // Use only the unlocked directory. A preview never opens or renews a book.
@@ -831,7 +850,7 @@ export class Library {
         if (!book) return
         const eligible = () => {
             if (this.#session !== session || session.excluded.has(document) ||
-                session.trash.has(document) || this.#unavailable[book.library]) return false
+                this.#unavailable[book.library]) return false
             const current = session.entries === entries ? book : session.entries.find(item => item.document === document)?.book
             return current?.library === book.library && current.key === book.key
         }
@@ -1138,6 +1157,17 @@ export class Library {
         try { this.#guard(document) }
         catch (error) { item.book.close(); throw error }
         return item
+    }
+
+    // Open the last saved version for inspection without adopting local
+    // drafts, advancing reading position or granting write access.
+    async previewTrash(document: string, mode: Access = 'online') {
+        const allowed = () => this.#current.trash.has(document) && !this.#current.excluded.has(document)
+        if (!allowed()) throw Error('Not in Trash')
+        const item = await this.#open(document, mode)
+        if (allowed()) return item
+        item.book.close()
+        throw Error('Trash changed')
     }
 
     // Key checks and rotation must include previously synced history even

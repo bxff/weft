@@ -5,7 +5,7 @@ export function place(hash: string) {
     const parts = hash.slice(1).split('/')
     const scope = /^[0-9a-f]{32}$/.test(parts[0]!) ? parts.shift() : undefined
     const [kind, id, page] = parts
-    if (!id || !uuid.test(id)) return
+    if (!id || !uuid.test(id) && !(scope && kind === 'folder' && id === 'trash')) return
     if (kind === 'folder' && parts.length === 2 ||
         kind === 'app' && (scope && parts.length === 2 || parts.length === 3 && page && uuid.test(page)))
         return { scope, kind, id, page }

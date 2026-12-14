@@ -7,6 +7,14 @@ The cover in [My files](/library) comes from your tablet. If the tablet hasn’t
 
 Choose **Sort documents → Synced size** to find large files. Sizes include synced attachments and history. They’re available online for files synced to Weft.
 
+## Trash
+
+Open **Trash** at the top of [Library](/library) to read the last synced copy of a notebook. The icon appears when a tablet reports moving a synced item to Trash. Moving a folder keeps its notebooks together.
+
+Restore the item on the tablet that moved it. Once that tablet syncs, you can edit the notebook in Weft again. If you imported an old Weft library, choose **Restore** for items that only the old library marked as deleted.
+
+Weft keeps the earlier history. Changes you make in the tablet’s Trash stay on that tablet. Emptying Trash there won’t erase a copy already saved to Weft.
+
 ## Recover shapes on a duplicate
 
 Moving a notebook keeps its editable shapes. Duplicating it on the tablet gives the copy a new ID. Your shapes may look like ordinary ink there.

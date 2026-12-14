@@ -26,7 +26,7 @@ You can also choose **Link another browser** in [Settings](/settings) on a devic
 
 Choose **Settings → Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
 
-Leave the tablet awake and online for the first sync. A notebook appears in the browser after its first complete save. Weft skips Trash. [Check a save or restore a page](/docs/editing).
+Leave the tablet awake and online for the first sync. A notebook appears in the browser after its first complete save. If you later move it to [Trash](/docs/library#trash), you can still read its last synced copy. [Check a save or restore a page](/docs/editing).
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper Pro Move and Paper Pure are untested.
 

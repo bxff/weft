@@ -11,7 +11,7 @@
         busy: boolean
         notebook: boolean
         jump: (to: number | 'add' | 'remove') => void
-        rename: (page: string, name: string, original: string | undefined) => void
+        rename?: (page: string, name: string, original: string | undefined) => void
     } = $props()
 
     const label = (i: number) => names[pages[i]!] || `Page ${i + 1}`
@@ -45,7 +45,7 @@
         const name = value.trim()
         if (save && name && name !== original && name !== label(pages.indexOf(page))) {
             picker = false
-            rename(page, name, original)
+            rename?.(page, name, original)
         } else {
             await tick()
             list?.querySelector<HTMLButtonElement>(`[data-page-actions="${page}"]`)?.focus()
@@ -106,18 +106,20 @@
                                     <span>{label(i)}</span>
                                 </button>
                             {/if}
-                            <DropdownMenu.Root>
-                                <DropdownMenu.Trigger class="wf-editor-icon wf-page-ellipsis"
-                                    aria-label={`Actions for ${label(i)}`} data-page-actions={page}>
-                                    <Ellipsis size={16} />
-                                </DropdownMenu.Trigger>
-                                <DropdownMenu.Content class="wf-page-submenu" side="right" align="start"
-                                    onCloseAutoFocus={event => { if (editing) event.preventDefault() }}>
-                                    <DropdownMenu.Item class="wf-page-row" onSelect={() => void edit(page, i)}>
-                                        <Pencil size={15} /> Rename page
-                                    </DropdownMenu.Item>
-                                </DropdownMenu.Content>
-                            </DropdownMenu.Root>
+                            {#if rename}
+                                <DropdownMenu.Root>
+                                    <DropdownMenu.Trigger class="wf-editor-icon wf-page-ellipsis"
+                                        aria-label={`Actions for ${label(i)}`} data-page-actions={page}>
+                                        <Ellipsis size={16} />
+                                    </DropdownMenu.Trigger>
+                                    <DropdownMenu.Content class="wf-page-submenu" side="right" align="start"
+                                        onCloseAutoFocus={event => { if (editing) event.preventDefault() }}>
+                                        <DropdownMenu.Item class="wf-page-row" onSelect={() => void edit(page, i)}>
+                                            <Pencil size={15} /> Rename page
+                                        </DropdownMenu.Item>
+                                    </DropdownMenu.Content>
+                                </DropdownMenu.Root>
+                            {/if}
                         </div>
                     {/each}
                 </nav>

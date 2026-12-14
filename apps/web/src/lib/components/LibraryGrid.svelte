@@ -199,7 +199,9 @@
                     <span class="wf-library-folder-name">{item.metadata.visibleName}</span>
                     {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
                 </button>
-                {#if !selecting() && !readOnly}
+                {#if item.trashed && item.restoreRevision}
+                    <div class="absolute right-2 self-center">{@render menu(item, () => {})}</div>
+                {:else if !selecting() && !readOnly}
                     <button class="bulk-folder-entry" aria-label={'Select ' + item.metadata.visibleName}
                         disabled={busy} onclick={() => start(item)}>{@render check(id)}</button>
                     <div class="absolute right-1 self-center">{@render menu(item, () => void start(item))}</div>

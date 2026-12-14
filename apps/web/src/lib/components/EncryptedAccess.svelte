@@ -3,7 +3,7 @@
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Upload } from '@lucide/svelte'
+    import { ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { type LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -40,6 +40,9 @@
     let requested: File | undefined
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
+    let trash = $state.raw<Map<string, Item>>(new Map())
+    const inTrash = $derived(folder === 'trash' || trash.has(folder))
+    const here = (item: Item) => item.trashed && !trash.has(item.metadata.parent) ? 'trash' : item.metadata.parent
     let selection = $state.raw<Item[]>([])
     let policy = $state.raw<Library['syncWindow']>()
     let syncDialog = $state<HTMLDialogElement>()
@@ -74,7 +77,9 @@
         id: item.document, parent: item.metadata.parent, name: item.metadata.visibleName, type: item.kind,
     })
     const cards = $derived([...entries.values()].map(card))
-    const path = $derived(folderPath(folder, cards))
+    const path = $derived(inTrash
+        ? [{ id: 'trash', name: 'Trash' }, ...folderPath(folder, [...trash.values()].map(card))]
+        : folderPath(folder, cards))
     type Match = Awaited<ReturnType<Library['recoverShapes']>> & { original: string }
     let editing = $state.raw<{ kind: 'move' | 'rename' | 'revise' | 'recover'; item: Item; file?: File; match?: Match }>()
     let fileTarget = $state('')
@@ -146,7 +151,7 @@
         return time > 0 ? new Date(time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
             : sortMode === 'lastOpened' ? 'Never opened' : ''
     }
-    const visible = $derived([...entries.values()].filter(item => item.metadata.parent === folder))
+    const visible = $derived([...(inTrash ? trash : entries).values()].filter(item => here(item) === folder))
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
         Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
@@ -155,11 +160,15 @@
 
     function list() {
         policy = library!.syncWindow
-        if (settings) selection = library!.list().filter(item => !item.trashed)
-        entries = new Map(library!.list(true).map(item => [item.document, item]))
+        const items = library!.list()
+        if (settings) selection = items.filter(item => !item.trashed)
+        const live = new Map<string, Item>(), removed = new Map<string, Item>()
+        for (const item of items) if (!item.excluded) (item.trashed ? removed : live).set(item.document, item)
+        entries = live
+        trash = removed
         if (active?.availability) visited = false
-        if (active) folder = active.metadata.parent
-        if (!entries.has(folder)) folder = ''
+        if (active) folder = here(active)
+        if (!entries.has(folder) && !inTrash) folder = ''
         if (!busy) address()
     }
     let busy = $state(false)
@@ -168,7 +177,8 @@
     let nativePage = $state.raw<{ name: string; file: Blob }>()
 
     let session = $state.raw<Session>()
-    const active = $derived(session && entries.get(session.document))
+    let inspecting = $state(false)
+    const active = $derived(session && (inspecting ? trash : entries).get(session.document))
     const excluded = $derived(!!(library && session && !active))
     let pages = $state<string[]>([])
     let names = $state.raw<Record<string, string>>({})
@@ -209,7 +219,7 @@
     export function finishEditing() {
         clearTimeout(timer)
         background?.stop.abort()
-        if (editor && !preview) return editor.save()
+        if (editor && !canvas?.preview) return editor.save()
     }
 
     onDestroy(() => {
@@ -230,7 +240,7 @@
                 list()
                 if (!excluded) canvas?.templates?.refresh?.()
             }
-            if (!current() || preview) return
+            if (!current() || canvas?.preview) return
             if (!excluded && !active?.availability && canvas && session) {
                 const parent = displayed
                 try {
@@ -337,7 +347,7 @@
     // Count one foreground visit once the user can edit the notebook.
     let visited = false
     function viewed() {
-        if (!canvas || preview || !session || excluded || active?.availability || document.hidden || !access.current()) return
+        if (!canvas || canvas.preview || !session || excluded || active?.availability || document.hidden || !access.current()) return
         if (!library || visited) return void session.book.viewed()
         visited = true
         void library.markOpened(session.document, session.book, mode() === 'local').catch(() => {})
@@ -371,24 +381,22 @@
         try {
             if (editing || grid?.inDialog() || imports.length || terms?.open || profile || managing) return
             const link = place(location.hash)
-            const item = link && (!link.scope || link.scope === library!.id) ? entries.get(link.id) : undefined
-            if (location.hash && (!item || (item.kind === 'folder') !== (link?.kind === 'folder'))) {
+            const id = link && (!link.scope || link.scope === library!.id) ? link.id : undefined
+            const find = () => id ? entries.get(id) ?? trash.get(id) : undefined
+            const item = find()
+            if (location.hash && id !== 'trash' && (!item || (item.kind === 'folder') !== (link?.kind === 'folder'))) {
                 error = 'This link is unavailable in this library.'
                 return
             }
             syncDialog?.close()
-            if (session && (!item || session.document !== item.document)) {
+            if (session && (!item || session.document !== item.document || inspecting !== !!item.trashed)) {
                 await leavePage()
                 if (session || pendingLink || !access.current()) return
-                if (item && !entries.has(item.document)) return
+                if (item && !find()) return
             }
-            const target = item && entries.get(item.document)
-            if (!target || target.kind === 'folder') enter(target?.document ?? '')
-            else {
-                folder = target.metadata.parent
-                if (target.availability) await showSync(target, link?.page)
-                else await openItem(target, link?.page)
-            }
+            const target = find()
+            if (target) await visit(target, link?.page)
+            else enter(id === 'trash' ? 'trash' : '')
         } finally {
             following = false
             address()
@@ -399,6 +407,7 @@
         visited = false
         pdf.close()
         session?.book.close()
+        inspecting = false
         session = canvas = preview = undefined
         displayed = ''
         pages = []
@@ -409,9 +418,10 @@
 
     async function readPage(requested?: number | string, history?: PageHistory, version?: string) {
         const book = session!.book
-        const parent = history?.parent ?? book.editorTip()
+        const parent = inspecting ? session!.tip : history?.parent ?? book.editorTip()
+        if (inspecting) version = parent
         // Validate the exact target against a pulled update before replacing the canvas.
-        const update = typeof requested === 'string' ? book.editorUpdate() : undefined
+        const update = !inspecting && typeof requested === 'string' ? book.editorUpdate() : undefined
         const nav = await book.navigation(update ?? parent)
         const order = nav.pages
         const next = typeof requested === 'string' ? order.indexOf(requested)
@@ -443,17 +453,17 @@
         title = nav.title
         const owner = library
         const view: NotebookPage = {
-            preview: !!history, paper,
-            camera: history ? undefined : nav.camera(page),
+            preview: !!history || inspecting, paper,
+            camera: history || inspecting ? undefined : nav.camera(page),
             templates: journal.template && owner ? {
                 current: history?.versions[0] === revision ? history.template ?? journal.template : journal.template,
                 load: () => owner.templates(),
-                pick: template => { if (!history && canvas === view) void changePage({ template }) },
+                pick: template => { if (!view.preview && canvas === view) void changePage({ template }) },
             } : undefined,
             current: access.current,
             ready: () => {
                 if (canvas !== view || !access.current()) return
-                if (!history && typeof requested === 'number') void nav.remember(page).catch(() => {})
+                if (!view.preview && typeof requested === 'number') void nav.remember(page).catch(() => {})
                 viewed()
             },
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
@@ -496,7 +506,7 @@
     }
 
     function drop(event: DragEvent) {
-        if (settings || access.localOnly || canvas || !library || !event.dataTransfer?.types.includes('Files')) return
+        if (settings || inTrash || access.localOnly || canvas || !library || !event.dataTransfer?.types.includes('Files')) return
         event.preventDefault()
         if (editing || syncDialog?.open || grid?.selecting() || busy) return
         const id = event.target instanceof Element && event.target.closest<HTMLElement>('[data-pdf]')?.dataset.pdf
@@ -548,7 +558,7 @@
         busy = true
         error = ''
         nativePage = undefined
-        saving = !!canvas && !preview
+        saving = !!canvas && !canvas.preview
         try {
             background?.stop.abort()
             if (editor && saving) await editor.save()
@@ -556,7 +566,7 @@
             await background?.task
             if (current()) return await work()
         } catch (cause) {
-            if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
+            if (session && canvas && !canvas.preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
             const code = (cause as { status?: number })?.status
             if (code === 423 && library && current() && !editing) {
@@ -751,11 +761,20 @@
         }, 'template' in action ? 'Couldn’t change this page template.' : 'Couldn’t save this page name. Check the page and try again.', { resume: true })
     }
 
-    function openItem(item: Item, page?: string) {
+    function visit(item: Item, page?: string) {
+        if (item.kind === 'folder') return enter(item.document)
+        folder = here(item)
+        if (item.availability) {
+            if (!item.trashed) return showSync(item, page)
+            error = 'Restore this notebook on your tablet to sync it again.'
+            return
+        }
         return run(async () => {
             if (!session) {
-                const opened = await library!.open(item.document, mode())
+                const opened = item.trashed ? await library!.previewTrash(item.document, mode())
+                    : await library!.open(item.document, mode())
                 if (!access.current()) return opened.book.close()
+                inspecting = !!item.trashed
                 session = opened
             }
             await readPage(page)
@@ -790,6 +809,7 @@
             status = ''
             const { book } = session!
             try {
+                if (inspecting) return closeBook()
                 if (excluded) status = 'Sync is off for this notebook.'
                 else if (mode() === 'local') waiting = (await book.pending()).length > 0
                 else if ((await book.pending()).length) {
@@ -890,6 +910,13 @@
     </DropdownMenu.Root>
 {/snippet}
 
+{#snippet restoreAction(item: Item)}
+    {#if item.restoreRevision && !access.localOnly}
+        <button class="wf-link" aria-label={'Restore ' + item.metadata.visibleName} disabled={busy || !connected}
+            onclick={() => directory(lib => lib.restoreItem(item.document, item.restoreRevision!), 'Couldn’t restore this item. Refresh Trash and try again.')}>Restore</button>
+    {/if}
+{/snippet}
+
 <svelte:window onhashchange={() => pendingLink = true} ononline={() => { connected = true; schedule(0) }} onoffline={() => connected = false} ondragover={drop} ondrop={drop} ondragleave={e => { if (!e.relatedTarget) fileTarget = '' }} />
 <svelte:document onvisibilitychange={() => {
     if (document.hidden) return
@@ -955,7 +982,7 @@
         <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
         {#if !canvas && selected && !selected.availability}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                onclick={() => { syncDialog?.close(); void openItem(selected!, syncPage) }}>Open</button>
+                onclick={() => { syncDialog?.close(); void visit(selected!, syncPage) }}>Open</button>
         {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
                 onclick={() => void changeSync(selected!.document, 'request')}>{busy ? 'Requesting…' : 'Request sync'}</button>
@@ -976,6 +1003,12 @@
             <span bind:this={menuTarget} inert={excluded} class="wf-header-menu"></span>
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
+            {:else if inspecting}
+                <button class="wf-editor-icon" onclick={() => leavePage()} aria-label="Close" data-tooltip="Back to Trash">
+                    <ArrowLeft size={18} aria-hidden="true" />
+                </button>
+                <NotebookHeader {pages} {names} {index} {title} {busy} notebook={false} {jump} />
+                <span class="text-xs text-gray-7">Trash · Read only</span>
             {:else if preview}
                 <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run(() => readPage(), 'Couldn’t reopen this page.', { exit: true })}>Back</button>
                 <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
@@ -1035,6 +1068,7 @@
                 <span class="max-sm:fixed max-sm:left-3 max-sm:top-14 text-xs text-gray-7" aria-live="polite">
                     {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
                         : typing ? 'Finish editing to save text.'
+                        : excluded && trash.has(session.document) ? 'Moved to Trash. Unsynced edits stay in this browser.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
                         : notice === 'saving' ? 'Saving…' : notice?.error || (access.localOnly && status !== 'saved' ? 'Editing offline.'
                             : active?.availability && status === 'synced' ? '' : message)}
@@ -1117,7 +1151,11 @@
             </nav>
             {#if library || session}
                 <div class="flex flex-wrap items-center gap-4">
-                    {#if library && !settings && !access.localOnly}
+                    {#if library && !settings && !folder && trash.size && !imports.length}
+                        <button class="wf-library-tool" aria-label="Trash" data-tooltip="Trash" disabled={busy || grid?.selecting()}
+                            onclick={() => enter('trash')}><Trash2 size={16} aria-hidden="true" /></button>
+                    {/if}
+                    {#if library && !settings && !access.localOnly && !inTrash}
                         {#key folder}
                             <LibraryCreate disabled={busy} submit={create}>
                                 {#snippet upload()}
@@ -1214,19 +1252,17 @@
                         {paused ? 'Can’t refresh the library. Retrying…' : 'Edits saved on this device. Weft will retry sync.'}
                     </p>
                 {/if}
+                {#if inTrash && visible.length}
+                    <p class="mb-4 text-(--library-muted)">You can read the last synced copy here.{#if visible.some(item => !item.restoreRevision)} Restore the original on your tablet to edit it again.{/if}</p>
+                {/if}
                 {#if visible.length}
                     {#key folder}
                         <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
-                            readOnly={access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={actions}
-                            visit={item => {
-                                if (item.kind === 'folder') enter(item.document)
-                                else if (item.availability) void showSync(item)
-                                else void openItem(item)
-                            }}
+                            readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
                             {move} bind:error />
                     {/key}
                 {:else}
-                    <p class="text-gray-7">{folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
+                    <p class="text-gray-7">{folder === 'trash' ? 'Trash is empty.' : folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
                         : 'Create a notebook or add your tablet in Settings.'}</p>
                 {/if}
             {:else}
