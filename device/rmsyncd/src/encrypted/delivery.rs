@@ -6,9 +6,7 @@ use crate::{
     store::{atomic_write_checked, install_new_file, sha256_hex, Store},
 };
 use sha2::{Digest, Sha256};
-use weft_revisions::catalogue::{
-    check_catalogue, document_order, metadata_parent, valid_image, PageChanges,
-};
+use weft_revisions::catalogue::{document_order, metadata_parent, valid_image, PageChanges};
 use weft_revisions::{ink::framed, Delivery};
 
 pub(super) enum Target<'a> {
@@ -787,7 +785,9 @@ impl Notebook {
                 continue;
             };
             let (target_file, path) = if key == "content" {
-                pages = check_catalogue(previous.as_deref().ok_or_else(invalid)?, &bytes)
+                let old = previous.as_deref().ok_or_else(invalid)?;
+                pages = log
+                    .installation_pages(delivery, old, &bytes)
                     .ok_or_else(invalid)?;
                 (
                     Target::Catalogue,

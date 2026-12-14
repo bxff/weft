@@ -307,6 +307,7 @@ impl Changes {
             None => {
                 combined = crate::catalogue::with_view(base, live, draft)
                     .or_else(|| crate::catalogue::with_view(base, draft, live))
+                    .or_else(|| crate::catalogue::join_appends(base, live, draft))
                     .ok_or(OVERLAP)?;
                 &combined
             }
@@ -1946,6 +1947,24 @@ impl History {
                 return Ok(vec![]);
             }
             if crate::catalogue::check_catalogue(live, bytes).is_none() {
+                if let Some([left, right]) = crate::catalogue::appends(live, bytes) {
+                    if !left.is_empty() && !right.is_empty() {
+                        for (tip, peer, additions, content) in [
+                            (source, parent, right, bytes.as_slice()),
+                            (parent, source, left, live),
+                        ] {
+                            listed(content, changed(tip, peer))?;
+                            for page in additions {
+                                let ink = format!("{}/ink", page["id"].as_str().ok_or(OVERLAP)?);
+                                if self.version(tip, &ink).is_none() || self.ever_saved(peer, &ink)
+                                {
+                                    return Err(OVERLAP);
+                                }
+                            }
+                        }
+                        return Ok(vec![]);
+                    }
+                }
                 crate::catalogue::check_catalogue(bytes, live).ok_or(OVERLAP)?;
                 crate::catalogue::same_background(
                     bytes,

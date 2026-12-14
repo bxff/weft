@@ -845,6 +845,58 @@ impl Journal {
         self.root.join(format!(".pending-delivery-{writer}"))
     }
 
+    /// A joined catalogue may use different slot numbers for the same
+    /// authors. Only apply that rule to a copy included in a published merge.
+    pub fn installation_pages(
+        &self,
+        delivery: &Delivery,
+        before: &[u8],
+        after: &[u8],
+    ) -> Option<crate::catalogue::PageChanges> {
+        use crate::catalogue::{check_catalogue, installed_appends, join_appends};
+        if let Some(changes) = check_catalogue(before, after) {
+            return Some(changes);
+        }
+        // A writer can be several merges behind. Cross a slot remapping
+        // only at the revision that actually combined the two catalogues.
+        let h = &self.history;
+        let read = |id: &str| self.read(id, "content").ok().flatten();
+        let mut target = after.to_vec();
+        let mut changes = crate::catalogue::PageChanges::default();
+        for id in h.file_saves_since(&delivery.source, ROOT, "content") {
+            let header = &h.entries[id].header;
+            if header.action != Action::Merge {
+                continue;
+            }
+            let merged = read(id)?;
+            if merged != target {
+                let later = check_catalogue(&merged, &target)?;
+                changes.added.extend(later.added);
+                changes.retired.extend(later.retired);
+            }
+            let live = read(&header.parent)?;
+            let draft = read(&header.source)?;
+            let prior = if draft == before { &draft } else { &live };
+            let step = check_catalogue(prior, &merged).or_else(|| {
+                let base = h.base_at(&header.source, &header.parent).ok()?;
+                if join_appends(&read(&base)?, &live, &draft)? != merged {
+                    return None;
+                }
+                installed_appends(prior, &merged)
+            })?;
+            changes.added.extend(step.added);
+            changes.retired.extend(step.retired);
+            if prior == before {
+                return changes
+                    .added
+                    .is_disjoint(&changes.retired)
+                    .then_some(changes);
+            }
+            target = live;
+        }
+        None
+    }
+
     /// An interrupted installation must finish before another capture can
     /// claim those bytes as a new local edit.
     pub fn delivery(&self, writer: &str, resume: bool) -> io::Result<Option<Delivery>> {

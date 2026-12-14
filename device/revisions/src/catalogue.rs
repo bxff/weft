@@ -392,7 +392,15 @@ pub fn revise(
         }
     }
     keys.sort_unstable();
-    keys.dedup();
+    // Appending must not move pages that already share a position.
+    if !pages
+        .iter()
+        .map(|p| p.0)
+        .take(before.len())
+        .eq(before.iter().map(String::as_str))
+    {
+        keys.dedup();
+    }
     while keys.len() < pages.len() {
         keys.push(next_position(keys.last()?)?);
     }
@@ -746,6 +754,141 @@ pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Ve
 /// Only reading state, cover choice or other validated view settings changed.
 pub fn same_page_structure(prior: &[u8], next: &[u8]) -> Result<bool, &'static str> {
     Ok(compare_views(prior, next, true)?.is_some_and(|order| !order.is_gt()))
+}
+
+// Page clocks use slots local to one catalogue. Compare the UUIDs behind
+// the slots. Both sides must keep every shared page and its order intact.
+pub(crate) fn appends(left: &[u8], right: &[u8]) -> Option<[Vec<Value>; 2]> {
+    let split = |bytes| {
+        let (mut doc, authors) = structure(serde_json::from_slice(bytes).ok()?, true)?;
+        if doc["fileType"] != "notebook" || doc["formatVersion"] != 2 {
+            return None;
+        }
+        if doc["coverPageNumber"] != -1 {
+            let index = doc["coverPageNumber"].as_u64().unwrap_or_default();
+            doc["coverPageNumber"] = live_order(&doc)?.get(index as usize)?.clone().into();
+        }
+        doc.as_object_mut()?.remove("pageCount");
+        let Value::Array(pages) = doc["cPages"]["pages"].take() else {
+            return None;
+        };
+        Some((doc, authors, pages))
+    };
+    let (a, names, l) = split(left)?;
+    let (b, other, r) = split(right)?;
+    if a != b {
+        return None;
+    }
+    let partition = |pages: Vec<Value>, other: &[Value]| {
+        let ids: HashSet<_> = other.iter().filter_map(|p| p["id"].as_str()).collect();
+        pages
+            .into_iter()
+            .partition::<Vec<_>, _>(|p| ids.contains(p["id"].as_str().unwrap()))
+    };
+    let (prior, l) = partition(l, &r);
+    let (shared, r) = partition(r, &prior);
+    if prior != shared {
+        return None;
+    }
+    let count = prior.iter().filter(|p| deleted(p) == Some(false)).count();
+    if count == 0
+        || l.is_empty() && !names.is_subset(&other)
+        || r.is_empty() && !other.is_subset(&names)
+    {
+        return None;
+    }
+    let mut clocks = HashSet::new();
+    for p in &prior {
+        for field in ["idx", "template", "deleted", "redir"] {
+            if let Some(stamp) = p[field]["timestamp"].as_str() {
+                clocks.insert(stamp);
+            }
+        }
+    }
+    for p in l.iter().chain(&r) {
+        if p.as_object()?.len() != 3 || !p["template"]["value"].is_string() || position(p).is_none()
+        {
+            return None;
+        }
+        for field in ["idx", "template"] {
+            let stamp = p[field]["timestamp"].as_str()?;
+            let (owner, time) = stamp.split_once(':')?;
+            if !uuid(owner) || time == "0" || !clocks.insert(stamp) {
+                return None;
+            }
+        }
+    }
+    Some([l, r])
+}
+
+// During installation a peer may already own one half of the join. Its
+// clocks are unchanged even when its original slot now belongs to a peer.
+pub(crate) fn installed_appends(before: &[u8], after: &[u8]) -> Option<PageChanges> {
+    let [missing, added] = appends(before, after)?;
+    if !missing.is_empty() || added.is_empty() {
+        return None;
+    }
+    Some(PageChanges {
+        added: added
+            .into_iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect(),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn join_appends(base: &[u8], live: &[u8], draft: &[u8]) -> Option<Vec<u8>> {
+    let [left, right] = appends(live, draft)?;
+    let local = check_catalogue(base, live).or_else(|| installed_appends(base, live))?;
+    let incoming = check_catalogue(base, draft)?;
+    let mut anchors = HashMap::new();
+    for (doc, changes, extra) in [(live, &local, &left), (draft, &incoming, &right)] {
+        if extra.is_empty()
+            || !changes.retired.is_empty()
+            || changes.added.len() != extra.len()
+            || extra
+                .iter()
+                .any(|p| !changes.added.contains(p["id"].as_str().unwrap()))
+        {
+            return None;
+        }
+        // Keep each page on its side of every shared neighbour. Only
+        // additions at the same position in the same gap need a tie break.
+        let mut anchor = 0;
+        for id in document_pages(doc).ok()? {
+            let added = changes.added.contains(&id);
+            if !added {
+                anchor += 1;
+            }
+            anchors.insert(id, (anchor, added));
+        }
+    }
+    let mut out: Value = serde_json::from_slice(live).ok()?;
+    let cp = &mut out["cPages"];
+    let mut pages = Vec::new();
+    for mut p in right {
+        for field in ["idx", "template"] {
+            let stamp = &mut p[field]["timestamp"];
+            let (owner, clock) = stamp.as_str()?.split_once(':')?;
+            let (slot, _) = register(cp, owner)?;
+            *stamp = format!("{slot}:{clock}").into();
+        }
+        pages.push(p);
+    }
+    let entries = cp["pages"].as_array_mut()?;
+    entries.extend(pages);
+    entries.sort_by(|a, b| {
+        let order = |p: &Value| anchors.get(p["id"].as_str()?);
+        position(a)
+            .cmp(&position(b))
+            .then_with(|| order(a).cmp(&order(b)))
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    out["pageCount"] = live_order(&out)?.len().into();
+    let joined = serde_json::to_vec(&out).ok()?;
+    installed_appends(live, &joined)?;
+    installed_appends(draft, &joined)?;
+    Some(joined)
 }
 
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
@@ -1311,6 +1454,36 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
             check_catalogue(&original, changed.to_string().as_bytes()).is_none(),
             "{path}"
         );
+    }
+}
+
+#[test]
+fn concurrent_appends_preserve_both_authors_and_order() {
+    let [a, b, c, d] = [1, 2, 3, 4].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let doc = json!({"fileType":"notebook", "formatVersion":2, "coverPageNumber":0, "pageCount":1, "cPages":{"uuids":[], "pages":[{"id":a,"idx":{"timestamp":"0:1","value":"aa"}}]}});
+    let base = doc.to_string().into_bytes();
+    let append = |id: &String, actor: &str| {
+        revise_pages(
+            &base,
+            vec![a.clone(), id.clone()],
+            actor,
+            Some(id.clone()),
+            None,
+        )
+        .unwrap()
+    };
+    let (left, right) = (append(&b, &b), append(&c, &c));
+    assert!(join_appends(&base, &left, &append(&c, &b)).is_none());
+    let one = join_appends(&base, &left, &right).unwrap();
+    let two = join_appends(&base, &right, &left).unwrap();
+    assert!(same_catalogue(&one, &two));
+    let mut order = vec![a, b, c];
+    assert_eq!(document_pages(&one).unwrap(), order);
+    order.push(d.clone());
+    let later = revise_pages(&one, order, &d, Some(d.clone()), None).unwrap();
+    for local in [&left, &right] {
+        assert_eq!(installed_appends(local, &later).unwrap().added.len(), 2);
+        assert!(installed_appends(&later, local).is_none());
     }
 }
 
