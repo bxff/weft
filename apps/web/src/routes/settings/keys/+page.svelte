@@ -184,7 +184,7 @@
 
         {#if account && !account.recognized}
             <p class="mt-4 text-sm text-gray-7">Open your library on this browser to create an API key.</p>
-            {#if !account.enrolled}
+            {#if !account.enrolled && !account.upgrading}
                 <details class="mt-4 text-sm text-gray-7">
                     <summary class="cursor-pointer">Import an existing library</summary>
                     <label class="mt-2 block">

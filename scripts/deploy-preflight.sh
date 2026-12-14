@@ -39,7 +39,7 @@ while IFS= read -r -d '' entry; do
     got_env=1
     case "$entry" in
         CLOUD_DB=*) db=${entry#CLOUD_DB=} ;;
-        WEFT_BACKUP_DIR=*|WEFT_SYNC_WINDOW_RESTORE=*|WEFT_DELETION_LEDGER_PATH=*) data+=("$entry") ;;
+        WEFT_BACKUP_DIR=*|WEFT_SYNC_WINDOW_RESTORE=*|WEFT_DELETION_LEDGER_PATH=*|WEFT_LIBRARY_UPGRADE_DIR=*) data+=("$entry") ;;
         CLOUD_STATIC_DIR=*) static=${entry#CLOUD_STATIC_DIR=} ;;
     esac
 done < <(cat "/proc/$pid/environ")

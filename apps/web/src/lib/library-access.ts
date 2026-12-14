@@ -85,7 +85,7 @@ export async function newPassword(value: string, signal: AbortSignal) {
 
 type Secret = CryptoKey | Awaited<ReturnType<typeof passkey>> | Awaited<ReturnType<typeof newPassword>>
 type Device = Awaited<ReturnType<typeof browserDevice>>
-type Account = { usage?: { bytes: number; limit: number }; existing: boolean; root?: string; tag?: string; envelope?: string }
+type Account = { upgrade?: boolean; usage?: { bytes: number; limit: number }; existing: boolean; root?: string; tag?: string; envelope?: string }
 type Slots = Record<string, string>
 type Method = 'password' | 'passkey' | 'recovery' | 'link'
 
@@ -137,6 +137,21 @@ export class LibraryAccess {
         if (device.cache && record.root && record.envelope && !unpack(record.envelope)[1][device.id])
             device = (await cacheAccess(session.scope.key, device, session.current, record.root))!
         return new LibraryAccess(session, device, record)
+    }
+
+    get upgrading() { return this.record.upgrade === true && this.existing && !this.enrolled }
+    async transfer() {
+        if (!this.upgrading || !this.session.signedIn()) throw Error('Sign in to upgrade')
+        const { signal, scope, token } = this.session
+        const response = await fetch(scope.relay + '/api/account/upgrade', {
+            method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+            signal: AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
+            headers: { authorization: 'Bearer ' + await token() },
+        })
+        if (!response.ok) throw Object.assign(Error('Could not upgrade'), { status: response.status })
+        const { file, ticket } = await response.json()
+        if (!this.session.signedIn() || !file || typeof ticket !== 'string') throw Error('Account changed')
+        return { file: JSON.stringify(file), ticket }
     }
 
     get usage() { return this.record.usage }
@@ -246,7 +261,7 @@ export class LibraryAccess {
 
     // For a new library or rotation, hand this to the SDK before publication.
     async prepare(file: string, method: Exclude<Method, 'link'>, secret: Secret, commit = true) {
-        if (commit && this.record.existing) {
+        if (commit && this.record.existing && !(this.upgrading && method === 'password')) {
             // Another browser may have joined since Settings opened. Rotate
             // only while this browser can still open the current profile.
             this.record = await account(this.session)

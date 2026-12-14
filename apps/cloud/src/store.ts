@@ -1,3 +1,4 @@
+import type { libraryUpgrades } from "./library-upgrades";
 import { constants, Database } from "bun:sqlite";
 import { existsSync, realpathSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -29,6 +30,7 @@ export class CloudStore {
   private readonly deletionHolds = new Set<string>();
   private storageReserve = 0;
   readonly encrypted: EncryptedRevisions;
+  upgrades: ReturnType<typeof libraryUpgrades>;
   readonly creem: ReturnType<typeof creemLedger>;
   recovery?: Recovery;
 
@@ -119,6 +121,7 @@ export class CloudStore {
   stageAccountPurge(userId: string, providerTag?: string): void {
     this.encrypted.expireUploads(userId);
     stageAccountPurge(this.db, userId, providerTag);
+    this.upgrades?.purge(userId);
   }
 
   // Trust only the explicitly configured, independently restored deployment.

@@ -569,6 +569,29 @@ export class EncryptedRevisions {
     return { existing: !!this.db.query("SELECT 1 FROM encrypted_revisions WHERE user_id=? LIMIT 1").get(user) };
   }
 
+  // Check every claim, including those missing entirely from an old image.
+  // A deletion replay removes the journal but retains its owner fence.
+  staleUpgrades(receipts: Map<string, string>, ownerTag: (root: string, user: string) => string) {
+    if (!receipts.size) return false;
+    const rows = this.db.query<{ user_id: string; library: Identifier }, []>(
+      "SELECT DISTINCT user_id,library FROM encrypted_revisions WHERE rotation IS NOT NULL");
+    for (const row of rows.iterate()) {
+      const root = hex(row.library);
+      if (receipts.has(root) && receipts.get(root) === ownerTag(root, row.user_id)) receipts.delete(root);
+    }
+    if (!receipts.size) return false;
+    const deleted = this.db.query<{ user_id: string }, []>("SELECT user_id FROM account_purge_fences");
+    for (const { user_id } of deleted.iterate())
+      for (const [root, tag] of receipts) if (tag === ownerTag(root, user_id)) receipts.delete(root);
+    return receipts.size > 0;
+  }
+
+  canUpgrade(user: string, root: string, tip: string) {
+    return !this.access(user).root && this.currentDirectory(user, root, tip) &&
+      this.sequence(user, root) === 1 &&
+      !this.db.query("SELECT 1 FROM encrypted_revisions WHERE user_id=? AND rotation IS NOT NULL").get(user);
+  }
+
   private changeAccess(user: string, input: unknown, records?: Stored[], rotate = false) {
     const { root, before, envelope, anchor } = (input ?? {}) as Record<string, unknown>;
     const invalid = () => Response.json({ error: "Invalid library access" }, { status: 400 });
@@ -612,7 +635,7 @@ export class EncryptedRevisions {
     }).immediate(), "at-least-FULL");
   }
 
-  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown, directory?: string | null) {
+  commit(user: string, input: unknown, admit: Admission, rotate = false, device?: string, access?: unknown, directory?: string | null, finishUpgrade?: () => () => void) {
     const invalid = () => Response.json({ error: "Invalid encrypted revisions" }, { status: 400 });
     // A key change covers the entire directory in one transaction.
     // The route bounds its encoded size, including all writer receipts.
@@ -653,7 +676,7 @@ export class EncryptedRevisions {
     if (!rotate && !registration && (records.length > 128 || staged > 12) &&
         records.some((row, i) => i > 0 && (row.library !== records[i - 1]!.library ||
           row.branch !== records[i - 1]!.branch || row.parent !== records[i - 1]!.id))) return invalid();
-    this.publish(user, records, admit, device, directory, rotate ? frontiers : undefined, access);
+    this.publish(user, records, admit, device, directory, rotate ? frontiers : undefined, access, finishUpgrade);
     return records.map(row => row.id);
   }
 
@@ -668,7 +691,7 @@ export class EncryptedRevisions {
   }
 
   private publish(user: string, records: Stored[], admit: Admission, device?: string, directory?: string | null,
-                  frontiers?: Map<string, string[]>, access?: unknown) {
+                  frontiers?: Map<string, string[]>, access?: unknown, finishUpgrade?: () => () => void) {
     const write = this.db.transaction(() => {
       const changed = this.guard(user, directory);
       if (changed) throw changed;
@@ -744,8 +767,20 @@ export class EncryptedRevisions {
           [user, scope, seq, this.key(branch), this.key(parent), this.key(id), bytes, frontiers ? bytes.subarray(0, 17) : null]);
         if (frontiers) this.db.run("DELETE FROM encrypted_covers WHERE user_id=? AND library=?", [user, scope]);
       }
+      if (finishUpgrade) {
+        // Each scope had a parent and rotation rows are unique. A partial
+        // rotation would leave a notebook writable with a transfer key.
+        const saved = this.access(user);
+        if (!frontiers || !saved.envelope || !JSON.parse(saved.envelope)[1].password ||
+            this.db.query<{ n: number }, [string]>("SELECT count(DISTINCT library) n FROM encrypted_revisions WHERE user_id=?")
+              .get(user)!.n !== frontiers.size) throw conflict();
+        return finishUpgrade();
+      }
     });
-    try { withFullDurability(this.db, () => write.immediate(), "at-least-FULL"); }
+    try {
+      const cleanup = withFullDurability(this.db, () => write.immediate(), "at-least-FULL");
+      cleanup?.();
+    }
     catch (error) {
       // A rollback restores all staged bytes. Keep them for a direct
       // retry, but let subsequent uploads reclaim them under pressure.

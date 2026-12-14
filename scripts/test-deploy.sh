@@ -205,7 +205,7 @@ export WEFT_VPS=weft-mock-manual
 export RSYNC_RSH=ssh
 
 for script in scripts/deploy-vps-ci.sh scripts/deploy-vps.sh; do
-    for key in WEFT_SYNC_WINDOW_RESTORE WEFT_DELETION_LEDGER_PATH; do
+    for key in WEFT_SYNC_WINDOW_RESTORE WEFT_DELETION_LEDGER_PATH WEFT_LIBRARY_UPGRADE_DIR; do
         prepare
         WEFT_TEST_EXTRA="$key=$WEFT_TEST_HOME/weft/src/data" bash "$script" > "$scratch/unsafe" 2>&1 && exit 1
         grep -Fq "Move $key outside" "$scratch/unsafe"
