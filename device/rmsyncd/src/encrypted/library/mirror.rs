@@ -359,10 +359,22 @@ impl Notebook {
         let ready = tokio::task::block_in_place(|| {
             let mut log = self.journal.lock().unwrap();
             let live = log.history().head(&self.library).ok_or_else(invalid)?;
-            if files.keys().any(|k| {
-                !self.stamps.contains_key(k) && log.history().blank_annotation(&live, k).is_none()
-            }) {
-                return Err(invalid());
+            // A sidecar may arrive before its primary. Keep it private
+            // until both are available. A first annotation has no primary.
+            let mut missing = false;
+            for (key, (path, stamp)) in files {
+                if !self.stamps.contains_key(key)
+                    && log.history().blank_annotation(&live, key).is_none()
+                {
+                    delivery::checked_item(key, &read_stamped(path, stamp)?)?;
+                    if log.read(&live, key)?.is_none() {
+                        return Err(invalid());
+                    }
+                    missing = true;
+                }
+            }
+            if missing {
+                return Err(pending());
             }
             let start = log.ids().len();
             if files.contains_key("metadata") {
@@ -1203,7 +1215,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..10 {
+    for stage in 0..11 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1254,7 +1266,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             ]
             .map(|(k, v)| Ok((k.into(), v.to_vec())))
             .into_iter()
-            .chain((stage == 5).then(|| Ok((format!("{page}/ink"), ink.to_vec())))),
+            .chain(matches!(stage, 5 | 10).then(|| Ok((format!("{page}/ink"), ink.to_vec())))),
             || Ok(()),
         )?;
         let pin = log.history().head(&scope).unwrap();
@@ -1492,6 +1504,64 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             )));
             continue;
         }
+        if stage == 10 {
+            // A sparse PDF can lose a previously joined page during a
+            // later stock download, just as a peer edits that page.
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.join(format!("{doc}.content")), content)?;
+            fs::create_dir(&folder)?;
+            let path = folder.join(format!("{page}.rm"));
+            fs::write(&path, ink)?;
+            assert!(!scan(&mut dir, true).await?);
+            let edit = include_bytes!("../../../../../fixtures/ferrari-text-sizes-numbered.rm");
+            let key = entries[0].book.as_ref().unwrap();
+            {
+                let mut log = log.lock().unwrap();
+                log.capture(
+                    &key.library,
+                    [Ok((format!("{page}/ink"), edit.to_vec()))],
+                    || Ok(()),
+                )?;
+                let tip = log.history().head(&key.library).unwrap();
+                let packet = log.packet(&tip)?;
+                log.receive(&tip, &packet, &key.library, &key.revision)?;
+            }
+            fs::remove_file(&path)?;
+            for _ in 0..2 {
+                assert!(!scan(&mut dir, true).await?);
+                assert!(!path.exists());
+                assert!(log.lock().unwrap().delivery(&writer, true)?.is_none());
+            }
+            let remote = path.with_extension("rm.remote");
+            fs::write(&remote, ink)?;
+            assert!(!scan(&mut dir, true).await?);
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved.ids().any(|id| saved.matches_entry(
+                id,
+                &format!("remote/{page}/ink"),
+                ink
+            )));
+            drop(saved);
+            fs::write(&remote, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&remote)?;
+            fs::write(&path, b"invalid")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::remove_file(&path)?;
+            // Once a write has been staged, the same absence is not safe.
+            {
+                let mut log = log.lock().unwrap();
+                let next = log.delivery(&writer, false)?.unwrap();
+                log.stage_delivery(&next)?;
+            }
+            assert!(scan(&mut dir, true).await.is_err());
+            fs::write(&path, ink)?;
+            assert!(scan(&mut dir, true).await?);
+            assert_eq!(fs::read(&path)?, edit);
+            continue;
+        }
         if stage == 5 {
             fs::write(root.join(format!("{doc}.metadata")), metadata)?;
             fs::write(root.join(format!("{doc}.content")), content)?;
@@ -1619,6 +1689,71 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert!(log.matches_entry(&tip, "metadata", remote.as_bytes()));
             assert_eq!(fs::read(&path)?, remote.as_bytes());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_waits_for_missing_parents_before_creating_or_moving_folders() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let live = tempfile::tempdir()?;
+    let id = |n| format!("00000000-1111-2222-3333-44444444444{n}");
+    let path = |n| live.path().join(format!("{}.metadata", id(n)));
+    let folder = |n, parent: &str| Entry {
+        document: id(n),
+        book: None,
+        indexed: None,
+        excluded: false,
+        trashed_by: BTreeSet::new(),
+        metadata:
+            serde_json::json!({"type":"CollectionType","parent": parent,"visibleName":"Work"})
+                .to_string(),
+    };
+    let project = async |entries: &[Entry]| {
+        let (mut dir, sync, stock) = test_stock(tmp.path(), live.path())?;
+        dir.moves.begin(entries)?;
+        dir.mirror(
+            entries,
+            &Registry::default(),
+            &stock,
+            &|| true,
+            true,
+            (&sync, &mut vec![]),
+        )
+        .await
+    };
+    assert!(project(&[folder(1, ""), folder(2, "")]).await?);
+    let before = fs::read(path(2))?;
+    fs::remove_file(path(1))?;
+    let entries = [folder(1, ""), folder(2, &id(1)), folder(3, &id(1))];
+    // A known folder might be deleted. Only stock may bring it back.
+    for _ in 0..2 {
+        assert!(!project(&entries).await?);
+        assert!(!path(1).exists() && !path(3).exists());
+        assert_eq!(fs::read(path(2))?, before);
+    }
+    // Stock may also mark the destination unavailable instead of
+    // returning it. Neither case authorizes moving its child.
+    for ext in ["tombstone", "cloudarchive"] {
+        let marker = path(1).with_extension(ext);
+        fs::write(&marker, b"deleted")?;
+        assert!(!project(&entries).await?);
+        assert!(!path(3).exists());
+        assert_eq!(fs::read(path(2))?, before);
+        fs::remove_file(marker)?;
+    }
+    // The destination arrived before its own parent.
+    fs::write(path(1), folder(1, &id(4)).metadata)?;
+    assert!(!project(&entries).await?);
+    assert!(!path(3).exists());
+    assert_eq!(fs::read(path(2))?, before);
+    fs::write(path(1), &entries[0].metadata)?;
+    assert!(project(&entries).await?);
+    for n in [2, 3] {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path(n))?)?["parent"],
+            id(1)
+        );
     }
     Ok(())
 }

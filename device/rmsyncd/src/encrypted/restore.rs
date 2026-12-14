@@ -4,19 +4,34 @@ use crate::{native_capture::rename_new, server::AppState, store::install_new_fil
 use std::os::unix::fs::PermissionsExt;
 use weft_revisions::catalogue::{complete, document_parent};
 
-// Before staging a write, a missing stock folder can wait for another
-// download. Once staged, the ordinary installation guards stay strict.
+// An unavailable stock destination can wait for another scan. A broken
+// or cyclic path is never safe. Staged writes still require a live parent.
+pub(super) fn destination_ready(
+    store: &crate::store::Store,
+    doc: &str,
+    parent: &str,
+) -> io::Result<bool> {
+    use crate::store::Ancestor;
+    match store.ancestor(doc, parent) {
+        Some(Ancestor::Live) => Ok(true),
+        Some(Ancestor::Missing | Ancestor::Trash | Ancestor::Excluded)
+            if store.stock_owns_index =>
+        {
+            Ok(false)
+        }
+        _ => Err(invalid()),
+    }
+}
+
 pub(super) fn check_destination(
     store: &crate::store::Store,
     doc: &str,
     parent: &str,
 ) -> io::Result<()> {
-    use crate::store::Ancestor;
-    match store.ancestor(doc, parent) {
-        Some(Ancestor::Live) => Ok(()),
-        Some(Ancestor::Missing) if store.stock_owns_index => Err(io::ErrorKind::WouldBlock.into()),
-        _ => Err(invalid()),
+    if !destination_ready(store, doc, parent)? {
+        return Err(io::ErrorKind::WouldBlock.into());
     }
+    Ok(())
 }
 
 pub(super) fn absent(path: &Path) -> io::Result<bool> {

@@ -297,7 +297,10 @@ impl Directory {
             pending: None,
         };
         if restore::absent(&path)? {
-            if !deliver || known.is_some_and(|m| !matches!(m.pending, Some((Until::Created, _)))) {
+            if !deliver
+                || known.is_some_and(|m| !matches!(m.pending, Some((Until::Created, _))))
+                || !restore::destination_ready(store, doc, &live.parent)?
+            {
                 return Ok(installed);
             }
             if stock {
@@ -475,6 +478,11 @@ impl Directory {
                 }
                 self.local.folders.entry(doc.clone()).or_default()[side] = Some(mark);
                 self.dirty = true;
+                return Ok(installed);
+            }
+            // The primary and any sibling are safe in the folder journal.
+            // Wait for stock to fetch the parent before staging a swap.
+            if !restore::destination_ready(store, doc, &live.parent)? {
                 return Ok(installed);
             }
             let value = live

@@ -304,13 +304,29 @@ impl Notebook {
             local.verify()?;
             return log.finish_delivery(&delivery, || Ok(())).map(|_| false);
         }
-        let mut guards = Vec::new();
-        for page in changes
+        let affected = changes
             .iter()
             .filter_map(Change::page)
             .chain(pages.retired.iter().map(String::as_str))
-            .collect::<std::collections::BTreeSet<_>>()
-        {
+            .collect::<BTreeSet<_>>();
+        if !resume && local.stock.is_some() {
+            // An earlier capture can include files stock is still fetching.
+            // Require the original backing files and affected sheets before
+            // staging, without waiting on unrelated or retired sheets.
+            let log = self.journal.lock().unwrap();
+            if log.keys(&delivery.parent).into_iter().any(|key| {
+                key != "document"
+                    && !private_file(key)
+                    && !self.stamps.contains_key(key)
+                    && key
+                        .split_once('/')
+                        .is_none_or(|(page, _)| affected.contains(page))
+            }) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+        let mut guards = Vec::new();
+        for page in affected {
             guards.push(store.page_lock(doc, page).await.lock_owned().await);
         }
         let (catalogue, complete) = tokio::task::block_in_place(|| {
