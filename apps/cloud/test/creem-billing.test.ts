@@ -497,6 +497,44 @@ test("a paid webhook renews encrypted capacity without Settings and cancellation
   } finally { setSystemTime(); f.close(); }
 });
 
+test("a restored relay cannot infer Free or offer another checkout before reconciling later purchases", async () => {
+  const f = fixture();
+  try {
+    const archive = f.store.backup(join(f.dir, "before-purchase"));
+    await f.request("checkout", { period: "month" });
+    const completed = f.complete();
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await f.usage()).toMatchObject({ limit: plus });
+    const restored = restoreWithLedger({ archive, finalDir: join(f.dir, "restored"),
+      ledger: f.ledger, deployment: f.deployment, minimumGeneration: 0 });
+    f.restart(restored);
+    expect((await f.event("checkout.completed", completed)).status).toBe(503);
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(503);
+    expect((await f.request("status")).status).toBe(503);
+    expect(f.store.creem.plan(owner)).toBe("unknown");
+    expect(f.store.creem.pending(owner)).toBe(true);
+    const token = f.store.mintDeviceToken(owner, "Tablet");
+    const items = [[libraryId, f.child.id, "cd".repeat(16), Date.now() - 51 * 86400_000, "seen"]];
+    const result = await f.raw("/api/encrypted/" + f.root + "?window=1", "POST",
+      JSON.stringify({ head: f.head.id, items }), { "x-device-token": token });
+    expect((await result.json()).checks).toEqual([]);
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    expect(f.requests.size).toBe(1);
+    // Restore only a separately verified binding. Payment still comes from Creem.
+    const db = new Database(restored);
+    try {
+      db.run("INSERT INTO creem_checkouts VALUES (?, ?, 'month', ?)", [String(completed.request_id), owner, completed.id]);
+      db.run("DELETE FROM config WHERE key='creem_restore_pending'");
+    } finally { db.close(); }
+    f.restart(restored);
+    expect(f.store.creem.plan(owner)).toBe("unknown");
+    expect(f.store.creem.plan(stranger)).toBe("free");
+    expect((await f.event("checkout.completed", completed)).status).toBe(204);
+    expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", manage: true });
+    expect(await f.usage()).toMatchObject({ limit: plus });
+  } finally { f.close(); }
+});
+
 test("restored subscriptions need fresh confirmation before paid writes or Free rotation", async () => {
   const f = fixture();
   try {

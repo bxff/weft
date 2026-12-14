@@ -299,6 +299,9 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
       // A refund can post after the backup. Preserve the binding and
       // reversals, but recheck the invoice before restoring paid capacity.
       db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE paid_until>0");
+      // A first checkout can postdate the entire capture. The backup alone
+      // cannot establish that an unlisted account is Free. Inert until bound.
+      db.run("INSERT OR REPLACE INTO config VALUES ('creem_restore_pending','1')");
       db.run("DELETE FROM library_access");
       db.run("DELETE FROM config WHERE key=?", [BACKUP_SERIES]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");

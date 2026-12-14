@@ -90,8 +90,12 @@ export function creemLedger(db: Database) {
     },
     subscription: (id: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE id=?").get(id),
     forUser: (userId: string) => db.query<Subscription, [string]>("SELECT * FROM creem_subscriptions WHERE user_id=? ORDER BY paid_until DESC, updated DESC").all(userId),
+    restoring() {
+      return !!db.query(`SELECT 1 FROM config WHERE key='creem_restore_pending'
+        AND EXISTS(SELECT 1 FROM config WHERE key='creem_billing_scope')`).get();
+    },
     pending(userId: string) {
-      return !!this.checkoutFor(userId) || this.forUser(userId).some(row => !terminal(row) || active(row));
+      return this.restoring() || !!this.checkoutFor(userId) || this.forUser(userId).some(row => !terminal(row) || active(row));
     },
     // A timed-out renewal or unfinished checkout grants no extra space. It
     // also cannot authorize moving history off the relay. Read this again at
@@ -99,7 +103,7 @@ export function creemLedger(db: Database) {
     plan(userId: string): StoragePlan {
       const rows = this.forUser(userId);
       if (rows.some(active)) return "plus";
-      return this.checkoutFor(userId) || rows.some(row => !terminal(row)) ? "unknown" : "free";
+      return this.restoring() || this.checkoutFor(userId) || rows.some(row => !terminal(row)) ? "unknown" : "free";
     },
     publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean, invoice?: Invoice) => withFullDurability(db, () => db.transaction(() => {
       if (!canWrite(row.user_id)) return;
@@ -139,7 +143,6 @@ export function creemLedger(db: Database) {
 export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<typeof creemLedger>,
   isOpen: (userId: string) => boolean, diskBacked: boolean, testProvider?: CreemProvider) {
   if (env.WEFT_CREEM_ENABLED !== "1") return;
-  const checkoutEnabled = env.WEFT_CREEM_CHECKOUT_ENABLED === "1";
   const plusLimit = Number(env.WEFT_CREEM_PLUS_CREATED_BYTES);
   const freeLimit = Number(env.WEFT_FREE_SYNC_CAP_BYTES ?? 1024 ** 3);
   const capacity = Number(env.WEFT_CAPACITY_BYTES ?? 0);
@@ -160,6 +163,8 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
     throw new Error("Weft+ needs more storage than Free and must fit within hosted capacity");
   }
   ledger.bind(mode, issuer, products.month!, products.annual!);
+  const restoring = ledger.restoring();
+  const checkoutEnabled = env.WEFT_CREEM_CHECKOUT_ENABLED === "1" && !restoring;
   const expectedMode = (v: unknown) => mode === "live" ? v === "prod" : v === "test" || v === "sandbox";
   const base = mode === "live" ? "https://api.creem.io/v1/" : "https://test-api.creem.io/v1/";
   const provider: CreemProvider = testProvider ?? (async (path, body) => {
@@ -256,6 +261,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
     const current = rows.find(active);
     if (current) return { plan: "plus", plusLimit, period: current.period, paidThrough: current.paid_until,
       ending: current.status === "scheduled_cancel", manage: true };
+    if (restoring) throw new Error("Billing reconciliation required after restore");
     const pending = ledger.checkoutFor(userId);
     return { plan: "free", plusLimit, checkout: checkoutEnabled && rows.every(terminal), pendingPeriod: pending?.period, manage: rows.length > 0 };
   }
@@ -335,11 +341,13 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         const checkout = typeof payload.request_id === "string" ? ledger.checkoutBy(payload.request_id) : null;
         const id = checkoutIdOf(payload.id);
         if (checkout && id && (!checkout.remote_id || checkout.remote_id === id)) await settle(checkout, id);
+        else if (restoring && !checkout) throw new Error("Unreconciled checkout");
       } else if (event.eventType.startsWith("subscription.") || event.eventType === "refund.created" || event.eventType === "dispute.created") {
         const sub = event.eventType.startsWith("subscription.") ? payload : object(payload.subscription);
         const id = entityId(sub, "sub") || entityId(payload.subscription, "sub") || entityId(object(payload.transaction).subscription, "sub");
         const meta = object(sub.metadata).referenceId;
         if (id && (ledger.subscription(id) || (typeof meta === "string" && ledger.checkoutBy(meta)))) await reconcile(id);
+        else if (restoring && id) throw new Error("Unreconciled subscription");
       }
       return 204;
     },

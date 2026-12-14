@@ -66,6 +66,20 @@ export WEFT_SYNC_WINDOW_RESTORE=/independent/free-restore/relay.db
 
 Keep the independent database unchanged while the relay runs. Never point both settings at the same file. If startup reports a missing recovery snapshot, a deployment mismatch or mismatched history, keep public access closed. Check the mounts and repeat the verified restore to a fresh destination. Preserve the archive and the sync window records.
 
+### Reconcile hosted billing
+
+A restore automatically pauses new checkouts, Free archival and account closure on a Creem deployment. Existing linked subscriptions can reverify their payments. A backup can omit a customer's first checkout or a replacement subscription created after the snapshot. Replaying those events alone cannot identify the owner.
+
+1. Keep public traffic closed. Match the deployment, product IDs and mode. Compare the restored checkout and subscription IDs with Creem's complete inventory, including unfinished checkouts and renewals since the backup. Include accounts created after the snapshot.
+2. For missing purchases, recover the original request ID, owner, period and checkout ID from independently verified records from the stopped relay and Creem. Restore those bindings in `creem_checkouts` on the primary only. Respect all deletion fences. Never infer ownership from an email or set paid capacity by hand. If a binding is missing or ambiguous, keep the hold and resolve it with the provider.
+3. With only the webhook endpoint reachable, request redelivery of outstanding events. Confirm the subscriptions and current payments reconciled. Stop the relay again. Only after accounting for every purchase, run the following against the restored **primary** and restart. Leave the read-only recovery copy untouched.
+
+```sh
+sqlite3 -bail "$CLOUD_DB" "DELETE FROM config WHERE key='creem_restore_pending';"
+```
+
+Deployments without Creem can skip this step. If enabling billing after a restore, first verify whether the previous deployment ever accepted payments.
+
 ### Verify the replacement
 
 Start the relay with the trusted settings and the restored `CLOUD_DB`. Check `/api/health` for Clerk mode and encrypted storage. Check that the deletion ledger covers the trusted minimum generation and that any previously deleted accounts remain closed. If exports are enabled, have a test account owner [open an archived notebook offline with its matching saved key](../device/revisions/README.md#open-an-account-export-offline). Reopen access only after verifying recovery.
