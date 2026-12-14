@@ -1267,15 +1267,19 @@ export class Library {
                     if (writing) waiting++
                     continue
                 }
+                const needsSpace = writing && reading && this.#availability?.paused
                 if (active?.document === document && (!writing || sameBytes(await store.get(prefix + book.library), encode(active.book.editorTip())))) {
-                    if (reading && !active.book.editorUpdate()) await this.#renew(book, active.book, signal)
+                    // A refused upload stops before the usual pull. Verify the
+                    // current head without replacing the page under the pen.
+                    if (needsSpace) await active.book.pull(true, signal)
+                    if (reading && (needsSpace || !active.book.editorUpdate())) await this.#renew(book, active.book, signal)
                     continue
                 }
                 const opened = await this.open(document, 'online', signal)
                 try {
                     // The relay checks the live head and registration, and never
                     // accepts a local draft as proof. A stale visit must not block a save.
-                    if (writing && reading && this.#availability?.paused)
+                    if (needsSpace)
                         await this.#renew(book, opened.book, signal).catch(() => signal.throwIfAborted())
                     if (writing) await opened.book.exchangeEditor(undefined, signal)
                     // A closed tab has no canvas to refresh. Its visit can

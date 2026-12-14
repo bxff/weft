@@ -2241,7 +2241,11 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         const url = new URL(req.url)
         if (url.searchParams.has('window')) {
             if (windowOffline) return new Response(null, { status: 502 })
-            if ((await req.json() as { open?: string[] }).open) opens++
+            const { open } = await req.json() as { open?: [string, string, string] }
+            if (open) {
+                if (relay.store.encrypted.head('u', open[0]) !== open[2]) return new Response(null, { status: 409 })
+                opens++
+            }
             return Response.json({ status: [], free: true, limit: 1024 ** 3, paused: full, capacity: false })
         }
         if (full && (req.method === 'PUT' || url.pathname.endsWith('/commit')))
@@ -2306,10 +2310,19 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
         const local = await owner.open(doc, 'local')
         const page = (await local.book.pages(local.book.editorTip()))[0]!
         await local.book.saveText(local.book.editorTip(), page, 'pending')
+        const draft = local.book.editorTip()
+        const remote = await peer.open(doc)
+        await remote.book.saveText(remote.book.editorTip(), page, 'newer')
+        await remote.book.syncEditor()
+        remote.book.close()
         full = true
-        expect(await owner.resumeEdits(signal)).toBe(1)
+        await expect(local.book.exchangeEditor()).rejects.toMatchObject({ status: 507 })
+        await owner.resumeEdits(signal, local)
         expect(opens).toBe(2)
         await owner.markOpened(doc, local.book, true)
+        await owner.resumeEdits(signal, local)
+        expect(opens).toBe(3)
+        expect(local.book.editorTip()).toBe(draft)
         local.book.close()
         for (let i = 0; i < 2; i++) expect(await owner.resumeEdits(signal)).toBe(1)
         expect(opens).toBe(3)
