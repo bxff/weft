@@ -236,7 +236,7 @@ export interface NotebookPage {
     }
     current(): boolean
     asset(name: string): Promise<Uint8Array | undefined>
-    status(message: string): void
+    status(message: 'saving' | 'saved' | { error: string }): void
     ready?(): void
     pendingText?(pending: boolean): void
     editingText?(active: boolean): void
@@ -429,7 +429,7 @@ export class StudioController {
             if (!this.hasOnlyFreshCompletedDraws()) return
             if (this.debounce) clearTimeout(this.debounce)
             this.drawStagePending = true
-            this.opts.notebook.status('Saving…')
+            this.opts.notebook.status('saving')
             void this.flush(true).catch(() => {})
         }
         this.editor.on('event', completeDraw)
@@ -583,7 +583,7 @@ export class StudioController {
             await this.saveBeforeNavigation()
             if (!this.disposed && this.opts.notebook.current()) return this.session.document.serialize()
         } catch {
-            if (!this.disposed) this.opts.notebook.status('Couldn’t save the current page for download.')
+            if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t save the current page for download.' })
         }
     }
 
@@ -1506,7 +1506,7 @@ export class StudioController {
             }
         }
         void this.notebookImage(this.opts.notebook, filename).then(install).catch(() => {
-            if (!this.disposed && !loading.signal.aborted) this.opts.notebook.status('Couldn’t load an image.')
+            if (!this.disposed && !loading.signal.aborted) this.opts.notebook.status({ error: 'Couldn’t load an image.' })
         }).finally(() => {
             if (this.loadingNativeImages.get(id) === loading) this.loadingNativeImages.delete(id)
         })
@@ -1645,7 +1645,7 @@ export class StudioController {
             if (!this.disposed) {
                 this.saveFailure = Symbol()
                 if (this.drawStagePending) this.drawSaveFailed = true
-                this.opts.notebook.status('Couldn’t save edits.')
+                this.opts.notebook.status({ error: 'Couldn’t save edits.' })
             }
             throw error
         }
@@ -1658,7 +1658,7 @@ export class StudioController {
         this.saveFailure = null
         if (this.drawSaveFailed) {
             this.drawSaveFailed = false
-            if (!this.drawStagePending) this.opts.notebook.status('Saved in this browser.')
+            if (!this.drawStagePending) this.opts.notebook.status('saved')
         }
     }
 
@@ -1761,7 +1761,7 @@ export class StudioController {
         if (this.disposed || !this.drawStagePending || this.drawSaveFailed ||
             this.flushing || this.pending.size > 0) return
         this.drawStagePending = false
-        this.opts.notebook.status('Saved in this browser.')
+        this.opts.notebook.status('saved')
     }
 
     private async flushBatch(stageDraw: boolean): Promise<void> {
@@ -2111,13 +2111,13 @@ export class StudioController {
             }
         } catch (error) {
             this.deviceTextSaveFailed = true
-            if (!this.disposed) this.opts.notebook.status('Couldn’t save text.')
+            if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t save text.' })
             throw error
         }
         if (this.deviceTextDraft === draft) this.deviceTextDraft = null
         if (this.deviceTextSaveFailed) {
             this.deviceTextSaveFailed = false
-            if (!this.disposed) this.opts.notebook.status('Saved in this browser.')
+            if (!this.disposed) this.opts.notebook.status('saved')
         }
         if (!this.disposed) {
             this.requestSceneRebuild()
@@ -2441,7 +2441,7 @@ export class StudioController {
                 if (ownerIsCurrent()) this.remote(() => this.renderInkItems(this.ownedItemKeys()))
             }
             return this.trackCommand(insert()).catch(() => {
-                if (!this.disposed) this.opts.notebook.status('Couldn’t add this image. Paste or drop it again to retry.')
+                if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t add this image. Paste or drop it again to retry.' })
             })
         })
     }

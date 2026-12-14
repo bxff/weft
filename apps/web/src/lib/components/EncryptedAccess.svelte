@@ -37,8 +37,7 @@
     let profile = $state('')
     let terms = $state<HTMLDialogElement>()
     let accepted = false
-    type Request = 'pair' | { reconnect: File }
-    let requested: Request = 'pair'
+    let requested: File | undefined
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let selection = $state.raw<Item[]>([])
@@ -182,7 +181,8 @@
     let editor = $state.raw<ReturnType<typeof Editor>>()
     let header = $state.raw<ReturnType<typeof NotebookHeader>>()
     let status = $state('')
-    let notice = $state('')
+    const message = $derived(status === 'saved' ? 'Saved in this browser.' : status === 'synced' ? 'Synced with Weft.' : status)
+    let notice = $state<'saving' | { error: string }>()
     let pendingText = $state(false)
     let typing = $state(false)
 
@@ -231,11 +231,21 @@
                 if (!excluded) canvas?.templates?.refresh?.()
             }
             if (!current() || preview) return
-            const denied = !excluded && !active?.availability && canvas && session &&
-                await exchange(session, canvas, displayed, signal)
+            if (!excluded && !active?.availability && canvas && session) {
+                const parent = displayed
+                try {
+                    await exchange(signal)
+                } catch (cause) {
+                    if (!current() || access.localOnly || !canvas || displayed !== parent) return
+                    const code = (cause as { status?: number })?.status
+                    if (code === 409 || code === 423) {
+                        if (status === 'synced') status = ''
+                        if (await open?.refresh(signal) && current()) list()
+                    } else if (editor?.idleNotebook()) status = code === 507
+                        ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
+                }
+            }
             if (!open || !current()) return
-            if (denied && await open.refresh(signal) && current()) list()
-            if (!current()) return
             const retrying = (await open.resumeEdits(signal, session, true)) > 0
             if (!current()) return
             if (policy && (session || [...entries.values()].some(i => i.availability))) list()
@@ -264,72 +274,63 @@
 
     function syncStatus(held: string[]) {
         return held.length ? (held.length === 1 ? 'One version is' : held.length + ' versions are') + ' still saved separately.'
-            : 'Synced with Weft.'
+            : 'synced'
     }
 
-    async function exchange(opened: Session, view: NotebookPage, parent: string, signal: AbortSignal) {
-        const { book } = opened
-        const foreground = busy
-        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent && busy === foreground
-        try {
-            const held = await book.exchangeEditor(undefined, signal)
-            if (!current() || !editor?.idleNotebook()) return
-            const target = book.editorUpdate()
-            if (target) {
-                // Keep accepting input throughout the download. A pen stroke
-                // or an unfinished text edit defers only the local handoff.
-                const page = pages[index]!
-                const order = await book.pages(target)
-                const labels = await book.pageNames(target, order)
-                const next = order.indexOf(page)
-                const data = next < 0 ? undefined : await book.page(target, page)
-                const idle = editor?.idleNotebook()
-                if (!current() || header?.picking() || idle?.localRevision !== parent) return
-                busy = true
-                try {
-                    const revision = await book.adoptEditor(parent, target)
-                    if (!access.current() || canvas !== view) return
-                    if (!data || book.editorAuthor !== view.journal.authorUuid ||
-                        JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
-                    else {
-                        displayed = revision
-                        pages = order
-                        names = labels
-                        if (view.templates && data.template) view.templates.changed?.(data.template)
-                        index = next
-                        try {
-                            idle.refreshJournal(parent, { revision, ...data })
-                        } catch {
-                            // A failed projection must reopen the adopted page,
-                            // never accept another edit against the old scene.
-                            await readPage()
-                        }
+    async function exchange(signal: AbortSignal) {
+        const { book } = session!
+        const view = canvas!
+        const parent = displayed
+        const current = () => !access.localOnly && !signal.aborted && access.current() && canvas === view && displayed === parent
+        const held = await book.exchangeEditor(undefined, signal)
+        if (!current() || !editor?.idleNotebook()) return
+        const target = book.editorUpdate()
+        if (target) {
+            // Keep accepting input throughout the download. A pen stroke
+            // or an unfinished text edit defers only the local handoff.
+            const page = pages[index]!
+            const order = await book.pages(target)
+            const labels = await book.pageNames(target, order)
+            const next = order.indexOf(page)
+            const data = next < 0 ? undefined : await book.page(target, page)
+            const idle = editor?.idleNotebook()
+            if (!current() || header?.picking() || idle?.localRevision !== parent) return
+            const foreground = busy
+            busy = true
+            try {
+                const revision = await book.adoptEditor(parent, target)
+                if (!access.current() || canvas !== view) return
+                if (!data || book.editorAuthor !== view.journal.authorUuid ||
+                    JSON.stringify(data.source) !== JSON.stringify(view.journal.source)) await readPage()
+                else {
+                    displayed = revision
+                    pages = order
+                    names = labels
+                    if (view.templates && data.template) view.templates.changed?.(data.template)
+                    index = next
+                    try {
+                        idle.refreshJournal(parent, { revision, ...data })
+                    } catch {
+                        // A failed projection must reopen the adopted page,
+                        // never accept another edit against the old scene.
+                        await readPage()
                     }
-                } catch {
-                    // Once the writer has adopted a replacement, the old
-                    // sheet must never accept new strokes.
-                    if (canvas === view && book.editorTip() !== parent) {
-                        closeBook()
-                        error = 'Couldn’t open the updated page. Reopen the document to try again.'
-                    }
-                    throw Error()
-                } finally {
-                    busy = foreground
-                    address()
                 }
+            } catch {
+                // Once the writer has adopted a replacement, the old
+                // sheet must never accept new strokes.
+                if (canvas === view && book.editorTip() !== parent) {
+                    closeBook()
+                    error = 'Couldn’t open the updated page. Reopen the document to try again.'
+                }
+                throw Error()
+            } finally {
+                busy = foreground
+                address()
             }
-            status = syncStatus(held)
-            if (!visited && !held.length && !book.editorUpdate()) viewed()
-        } catch (cause) {
-            if (foreground) throw cause
-            if (!current()) return
-            if ([409, 423].includes((cause as { status?: number })?.status ?? 0)) {
-                if (status === 'Synced with Weft.') status = ''
-                return true
-            }
-            if (editor?.idleNotebook()) status = (cause as { status?: number })?.status === 507
-                ? 'Waiting for storage space. Weft will retry.' : 'Sync paused. Weft will retry.'
         }
+        status = syncStatus(held)
+        if (!visited && !held.length && !book.editorUpdate()) viewed()
     }
 
     // Reading the encrypted page can succeed even if the editor fails to load.
@@ -377,7 +378,7 @@
             }
             syncDialog?.close()
             if (session && (!item || session.document !== item.document)) {
-                await run('close')
+                await leavePage()
                 if (session || pendingLink || !access.current()) return
                 if (item && !entries.has(item.document)) return
             }
@@ -386,7 +387,7 @@
             else {
                 folder = target.metadata.parent
                 if (target.availability) await showSync(target, link?.page)
-                else await run(target, link?.page)
+                else await openItem(target, link?.page)
             }
         } finally {
             following = false
@@ -447,7 +448,7 @@
             templates: journal.template && owner ? {
                 current: history?.versions[0] === revision ? history.template ?? journal.template : journal.template,
                 load: () => owner.templates(),
-                pick: template => { if (!history && canvas === view) void run({ template }) },
+                pick: template => { if (!history && canvas === view) void changePage({ template }) },
             } : undefined,
             current: access.current,
             ready: () => {
@@ -458,8 +459,8 @@
             asset: name => book.read(view === canvas ? displayed : journal.revision, page + '/' + name),
             status: message => {
                 if (canvas !== view) return
-                if (message === 'Saved in this browser.') {
-                    notice = ''
+                if (message === 'saved') {
+                    notice = undefined
                     status = message
                 } else notice = message
             },
@@ -471,15 +472,15 @@
                     const saved = await journal.commit(parent, ops, photo)
                     if (canvas === view && saved.revision !== parent) {
                         displayed = saved.revision
-                        if (notice !== 'Saving…') notice = ''
-                        status = 'Saved in this browser.'
+                        if (notice !== 'saving') notice = undefined
+                        status = 'saved'
                         schedule(650)
                     }
                     return saved
                 },
             },
         }
-        notice = ''
+        notice = undefined
         pendingText = typing = false
         canvas = view
         schedule(650)
@@ -491,7 +492,7 @@
     function importFiles(files: FileList | null) {
         if (!files?.length || busy || imports.length || !access.current()) return
         imports = Array.from(files, file => ({ file, document: crypto.randomUUID(), parent: folder }))
-        void run('import')
+        void resumeImport()
     }
 
     function drop(event: DragEvent) {
@@ -538,274 +539,294 @@
         }
     }
 
-    type Action = Request | 'keys' | 'sync' | 'open' | 'close' | 'add' | 'remove' | 'history' | 'back' | 'restore' | 'import' | Item | number
-        | { sync: string; enabled: boolean }
-        | { page: string; name: string; previous: string | undefined } | { template: string }
-        | { request: string } | { original: Item } | { move: Item[]; parent: string }
-        | { recover: string }
-        | { create: 'notebook' | 'folder'; name: string; document: string }
-        | { item: Item; patch: Parameters<Library['updateItem']>[2] }
-    async function run(action: Action, linkedPage?: string) {
-        if (!access.current() || busy) return
-        const reconnect = typeof action === 'object' && 'reconnect' in action
-        if (excluded && action !== 'close' && action !== 'back') return
-        if ((action === 'pair' || reconnect) && !accepted &&
-            ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
-            requested = action
-            terms?.showModal()
-            return
-        }
-        requested = 'pair'
-        if (action === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
+    // Every foreground action drains the previous editor and poll before changing state.
+    type Failure = string | ((code?: number) => string)
+    async function run(work: () => Promise<true | void>, fallback: Failure = 'Couldn’t open this page.',
+        options: { exit?: boolean; replace?: boolean; resume?: boolean; item?: Item; page?: string | undefined } = {}) {
+        const { current, signal } = access
+        if (!current() || busy || (excluded && !options.exit)) return
         busy = true
         error = ''
         nativePage = undefined
-        const { pair, current, signal } = access
         saving = !!canvas && !preview
         try {
             background?.stop.abort()
             if (editor && saving) await editor.save()
             saving = false
             await background?.task
-            if (!current()) return
-            if (action === 'import') {
-                status = ''
-                while (imports.length && current()) {
-                    const next = imports[0]!
-                    const issue = await importOne(next)
-                    if (!current()) return
-                    imports = imports.slice(1)
-                    if (issue) error += '“' + next.file.name + '” ' + issue + ' '
-                }
-            } else if (typeof action === 'object' && 'recover' in action) {
-                if (editing?.kind !== 'recover') return
-                const { item, match } = editing
-                const approved = match?.original === action.recover ? match : undefined
-                if (!approved) editing = { kind: 'recover', item }
-                const result = await library!.recoverShapes(action.recover, item.document, approved)
-                if (!current()) return
-                if (approved) {
-                    status = 'Copied editable shapes to “' + item.metadata.visibleName + '”.'
-                    dismiss()
-                } else editing = { ...editing, match: { ...result, original: action.recover } }
-            } else if (typeof action === 'object' && 'sync' in action) {
-                syncError = ''
-                await library!.setSync(action.sync, action.enabled)
-                if (current()) list()
-            } else if (action === 'keys') {
-                managing = true
-            } else if (reconnect) {
-                const file = action.reconnect
-                if (!library || file.size > 1 << 20) throw Error()
-                if (await library.refresh()) list()
-                const updated = await library.reconnectTablet(await file.text(), pair)
-                if (current()) profile = JSON.stringify(updated)
-            } else if (action === 'pair') {
-                if (library) {
-                    if (await library.refresh()) list()
-                } else await session!.book.pull()
-                const paired = library ? await library.pairTablet(pair) : session!.tabletProfile(await pair())
-                if (current()) profile = JSON.stringify(paired)
-            } else if (typeof action === 'object' && 'request' in action) {
-                syncError = ''
-                syncClose?.focus()
-                await library!.requestSync(action.request, AbortSignal.any([signal, AbortSignal.timeout(12000)]))
-                if (current()) list()
-            } else if (typeof action === 'object' && 'original' in action) {
-                const { book } = await library!.open(action.original.document, mode())
-                try {
-                    const source = await book.read(book.editorTip(), 'pdf')
-                    if (!source) throw Error()
-                    const name = action.original.metadata.visibleName
-                    download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
-                } finally { book.close() }
-            } else if (typeof action === 'object' && ('page' in action || 'template' in action)) {
-                if ('page' in action && action.previous !== names[action.page]) throw Error('Page name changed')
-                const book = session!.book
-                const revision = 'template' in action
-                    ? await book.setTemplate(displayed, pages[index]!, action.template)
-                    : await book.renamePage(displayed, action.page, action.name)
-                if (!current()) return
-                const idle = editor?.idleNotebook()
-                if (idle) {
-                    idle.refreshJournal(displayed, { revision, doc: idle.document, overlay: idle.currentOverlay })
-                    displayed = revision
-                    if ('template' in action) canvas?.templates?.changed?.(action.template)
-                    else names = { ...names, [action.page]: action.name }
-                } else await readPage()
-                status = 'Saved in this browser.'
-                schedule(650)
-            } else if (typeof action === 'object' && 'move' in action) {
-                if (!connected) {
-                    error = 'Reconnect to move these items.'
-                    return
-                }
-                const { move, parent } = action
-                const source = move[0]!.metadata.parent
-                status = ''
-                try {
-                    await library!.moveItems(move, source, parent)
-                    await library!.refresh(signal)
-                } finally {
-                    if (current()) list()
-                }
-                if (!current()) return
-                if (editing?.kind === 'move') dismiss()
-                const count = move.filter(item => entries.get(item.document)?.metadata.parent === parent).length
-                const name = parent ? entries.get(parent)?.metadata.visibleName ?? 'the destination' : 'Library'
-                if (count === move.length) status = `Moved ${count} ${count === 1 ? 'item' : 'items'} to ${name}.`
-                else error = `Only ${count} of ${move.length} items are in ${name}. Check the Library before retrying.`
-                return true
-            } else if (typeof action === 'object' && ('create' in action || 'patch' in action)) {
-                try {
-                    if ('create' in action) await library!.createItem(action.create, action.name, folder, action.document)
-                    else await library!.updateItem(action.item.document, action.item.listingRevision, action.patch)
-                } finally {
-                    // The directory may have advanced even if opening the page failed.
-                    if (current()) list()
-                }
-                if (!current()) return
-                if (editing) dismiss()
-                status = ''
-                return true
-            } else if (typeof action === 'object') {
-                if (!session) {
-                    const opened = await library!.open(action.document, mode())
-                    if (!current()) return opened.book.close()
-                    session = opened
-                }
-                await readPage(linkedPage)
-            } else if (action === 'add' || action === 'remove') {
-                const order = pages.slice()
-                const adding = action === 'add'
-                const id = adding ? crypto.randomUUID() : pages[index]!
-                if (adding) order.splice(index + 1, 0, id)
-                else order.splice(index, 1)
-                await session!.book.saveOrder(displayed, order, adding ? { add: id } : { retire: id })
-                if (!current()) return
-                canvas = undefined
-                status = 'Saved in this browser.'
-                await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
-            } else if (action === 'close') {
-                canvas = undefined
-                address(true)
-                pdf.close()
-                clearTimeout(timer)
-                if (library) {
-                    status = ''
-                    const { book } = session!
-                    try {
-                        if (excluded) status = 'Sync is off for this notebook.'
-                        else if (mode() === 'local') waiting = (await book.pending()).length > 0
-                        else if ((await book.pending()).length) {
-                            const held = await book.exchangeEditor(undefined, AbortSignal.timeout(4000))
-                            if (held.length) status = syncStatus(held)
-                        }
-                    } catch {
-                        waiting = true
-                    }
-                    closeBook()
-                    if (current()) list()
-                }
-            } else if (action === 'back') {
-                await readPage()
-            } else if (preview && typeof action === 'number') {
-                await readPage(index, preview, preview.versions[action] ?? preview.separate[action - preview.versions.length])
-            } else if (action === 'sync' && canvas) {
-                await exchange(session!, canvas, displayed, AbortSignal.timeout(12_000))
-            } else if (action === 'sync' || action === 'history' || action === 'restore') {
-                const { book } = session!
-                const page = pages[index]!
-                if (action === 'restore') await book.restorePage(page, preview!.parent, displayed)
-                const held = mode() === 'local' && action === 'history' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
-                if (!current()) return
-                if (action === 'history') {
-                    const history = await book.editorHistory(page, held ?? [])
-                    await readPage(undefined, history)
-                } else if (canvas) await readPage()
-                if (held) status = syncStatus(held)
-            } else {
-                await readPage(action === 'open' ? undefined : action)
-            }
+            if (current()) return await work()
         } catch (cause) {
             if (session && canvas && !preview && !saving && displayed !== session.book.editorTip()) closeBook()
             else if (library && !canvas) closeBook()
-            if (typeof action === 'object' && 'recover' in action && editing?.kind === 'recover' &&
-                [409, 422].includes((cause as { status?: number })?.status ?? 0)) {
-                editing = { kind: 'recover', item: editing.item }
-            }
-            if (typeof action === 'object' && 'sync' in action) {
-                await library?.refresh(signal).catch(() => {})
-                if (current() && library) {
-                    list()
-                    syncError = 'Couldn’t confirm the change. Check the selection and try again.'
-                }
-                return
-            }
-            if (typeof action === 'object' && 'request' in action) {
-                if (current() && syncDialog?.open) syncError = 'Couldn’t confirm the request. Try again.'
-                return
-            }
-            if ((cause as { status?: number })?.status === 423 && library && current() && !editing) {
+            const code = (cause as { status?: number })?.status
+            if (code === 423 && library && current() && !editing) {
                 await library.refresh(signal).catch(() => {})
                 if (!current()) return
                 list()
                 if (active?.availability) return void showSync(active)
-                if (typeof action === 'object' && 'metadata' in action && entries.get(action.document)?.availability)
-                    return void showSync(action, linkedPage)
+                if (options.item && entries.get(options.item.document)?.availability)
+                    return void showSync(options.item, options.page)
             }
+            const reason = cause instanceof Error ? cause.message : undefined
             error = nativePage ? 'Weft can’t edit this page. You can still open it on your tablet.'
-                : (cause as { status?: number })?.status === 423 ? 'Open this item on your tablet while it’s online to sync it.'
-                : cause instanceof Error && cause.message === 'Page link unavailable' ? 'This page is no longer available.'
+                : code === 423 ? 'Open this item on your tablet while it’s online to sync it.'
+                : reason === 'Page link unavailable' ? 'This page is no longer available.'
                 : saving ? 'Couldn’t save this page. Try again before leaving.'
                 : (cause as { name?: string })?.name === 'QuotaExceededError' ? 'This browser is out of space. Free some space and try again.'
-                : cause instanceof Error && cause.message === 'Reconnect to open this document' ? 'Reconnect to open this document.'
-                : action === 'import' ? !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
-                    : (cause as { status?: number })?.status === 507 ? 'There isn’t enough storage for this import.'
-                    : 'Couldn’t confirm the import. Check the file and your connection before retrying.'
-                : typeof action === 'object' && 'template' in action ? 'Couldn’t change this page template.'
-                : typeof action === 'object' && 'page' in action ? 'Couldn’t save this page name. Check the page and try again.'
-                : typeof action === 'object' && 'move' in action ? (cause as { status?: number }).status === 413
-                    ? action.move.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
-                        : 'That selection is too large to move at once. Select fewer items.'
-                    : (cause as { status?: number }).status === 409
-                        ? 'The selection changed. Close this dialog and select the items again.'
-                        : 'Couldn’t confirm the move. Check the folder before trying again.'
-                : typeof action === 'object' && 'recover' in action ? (cause as { status?: number })?.status === 409
-                    ? 'A notebook changed. Sync both notebooks and check the pages again.'
-                    : (cause as { status?: number })?.status === 422
-                        ? 'Use an unedited copy of a notebook with shapes. Each page must match once, with a blank background and no photos.'
-                        : 'Couldn’t confirm the copy. Sync both notebooks and try again.'
-                : typeof action === 'object' && 'original' in action ? 'Couldn’t download the original PDF.'
-                : cause instanceof Error && cause.message === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
-                : cause instanceof Error && cause.message === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
+                : reason === 'Reconnect to open this document' ? 'Reconnect to open this document.'
+                : reason === 'Missing PDF background' ? 'Open this document on your tablet and let it sync before you try again.'
+                : reason === 'Could not display this PDF page' ? 'Couldn’t display this PDF page.'
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
-                : mode() === 'local' && typeof action === 'object' ? 'Reconnect to open notes that aren’t on this device.'
-                : action === 'history' ? 'Couldn’t load history. Sync changes and try again.'
-                : action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
-                : action === 'back' ? 'Couldn’t reopen this page.'
-                : action === 'sync' ? 'Couldn’t finish syncing. Try again.'
-                : action === 'add' || action === 'remove' ? (canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.')
-                : reconnect ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
-                : action === 'pair' ? 'Couldn’t create the tablet profile.'
-                : typeof action === 'object' && 'patch' in action ? (cause as { status?: number })?.status === 409
-                    ? 'This item changed. Reopen the menu to try again.'
-                    : 'Couldn’t save this change. Check your connection and try again.'
-                : typeof action === 'object' && 'create' in action ? (cause as { status?: number })?.status === 507
-                    ? 'There isn’t enough storage to create this ' + action.create + '.'
-                    : 'Couldn’t confirm the new ' + action.create + '. Try again.'
-                : typeof action === 'object' ? 'Couldn’t open this notebook. Check your connection and the notebook format.'
-                : 'Couldn’t open this page.'
+                : typeof fallback === 'string' ? fallback : fallback(code)
         } finally {
             busy = saving = false
-            if (current() && (action === 'sync' || typeof action === 'object' && ('page' in action || 'template' in action))) {
+            if (options.resume && current()) {
                 await tick()
                 editor?.resumeInput()
             }
-            if (action === 'import' && current()) list()
             if (library && !canvas) schedule(0)
-            address(action !== 'remove')
+            address(!options.replace)
         }
+    }
+
+    function resumeImport() {
+        return run(async () => {
+            status = ''
+            try {
+                while (imports.length && access.current()) {
+                    const next = imports[0]!
+                    const issue = await importOne(next)
+                    if (!access.current()) return
+                    imports = imports.slice(1)
+                    if (issue) error += '“' + next.file.name + '” ' + issue + ' '
+                }
+            } finally {
+                if (access.current()) list()
+            }
+        }, code => !navigator.onLine ? 'Reconnect to import. Keep this tab open to retry.'
+            : code === 507 ? 'There isn’t enough storage for this import.'
+            : 'Couldn’t confirm the import. Check the file and your connection before retrying.')
+    }
+
+    function recover(original: string) {
+        return run(async () => {
+            if (editing?.kind !== 'recover') return
+            const { item, match } = editing
+            const approved = match?.original === original ? match : undefined
+            if (!approved) editing = { kind: 'recover', item }
+            const result = await library!.recoverShapes(original, item.document, approved)
+            if (!access.current()) return
+            if (approved) {
+                status = 'Copied editable shapes to “' + item.metadata.visibleName + '”.'
+                dismiss()
+            } else editing = { ...editing, match: { ...result, original } }
+        }, code => {
+            if (editing?.kind === 'recover' && (code === 409 || code === 422))
+                editing = { kind: 'recover', item: editing.item }
+            return code === 409 ? 'A notebook changed. Sync both notebooks and check the pages again.'
+                : code === 422 ? 'Use an unedited copy of a notebook with shapes. Each page must match once, with a blank background and no photos.'
+                : 'Couldn’t confirm the copy. Sync both notebooks and try again.'
+        })
+    }
+
+    function changeSync(id: string, enabled: boolean | 'request') {
+        return run(async () => {
+            syncError = ''
+            const { signal, current } = access
+            try {
+                if (enabled === 'request') {
+                    syncClose?.focus()
+                    await library!.requestSync(id, AbortSignal.any([signal, AbortSignal.timeout(12000)]))
+                } else await library!.setSync(id, enabled)
+            } catch {
+                if (enabled === 'request') {
+                    if (current() && syncDialog?.open) syncError = 'Couldn’t confirm the request. Try again.'
+                    return
+                }
+                await library?.refresh(signal).catch(() => {})
+                if (current()) syncError = 'Couldn’t confirm the change. Check the selection and try again.'
+            }
+            if (current()) list()
+        })
+    }
+
+    function pairTablet(file?: File) {
+        if (!accepted && ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
+            requested = file
+            terms?.showModal()
+            return
+        }
+        return run(async () => {
+            const { pair, current } = access
+            if (file && (!library || file.size > 1 << 20)) throw Error()
+            if (library) {
+                if (await library.refresh()) list()
+            } else await session!.book.pull()
+            const paired = file ? await library!.reconnectTablet(await file.text(), pair)
+                : library ? await library.pairTablet(pair) : session!.tabletProfile(await pair())
+            if (current()) profile = JSON.stringify(paired)
+        }, file ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
+            : 'Couldn’t create the tablet profile.')
+    }
+
+    function originalPdf(item: Item) {
+        return run(async () => {
+            const { book } = await library!.open(item.document, mode())
+            try {
+                const source = await book.read(book.editorTip(), 'pdf')
+                if (!source) throw Error()
+                const name = item.metadata.visibleName
+                download(/\.pdf$/i.test(name) ? name : name + '.pdf', new Blob([source as BlobPart], { type: 'application/pdf' }))
+            } finally { book.close() }
+        }, 'Couldn’t download the original PDF.')
+    }
+
+    function directory(change: (library: Library) => Promise<unknown>, failure: Failure) {
+        return run(async () => {
+            try {
+                await change(library!)
+            } finally {
+                // The directory may have advanced even if opening the page failed.
+                if (access.current()) list()
+            }
+            if (!access.current()) return
+            if (editing) dismiss()
+            status = ''
+            return true as const
+        }, failure)
+    }
+
+    function create(kind: 'notebook' | 'folder', name: string, document: string) {
+        return directory(lib => lib.createItem(kind, name, folder, document), code => code === 507
+            ? 'There isn’t enough storage to create this ' + kind + '.'
+            : 'Couldn’t confirm the new ' + kind + '. Try again.')
+    }
+
+    function update(item: Item, patch: Parameters<Library['updateItem']>[2]) {
+        return directory(lib => lib.updateItem(item.document, item.listingRevision, patch), code => code === 409
+            ? 'This item changed. Reopen the menu to try again.'
+            : 'Couldn’t save this change. Check your connection and try again.')
+    }
+
+    async function move(items: Item[], parent: string) {
+        if (!connected) {
+            error = 'Reconnect to move these items.'
+            return
+        }
+        const moved = await directory(async lib => {
+            status = ''
+            await lib.moveItems(items, items[0]!.metadata.parent, parent)
+            await lib.refresh(access.signal)
+        }, code => code === 413
+            ? items.filter(item => item.kind !== 'folder').length > 127 ? 'Move up to 127 files at a time.'
+                : 'That selection is too large to move at once. Select fewer items.'
+            : code === 409 ? 'The selection changed. Close this dialog and select the items again.'
+            : 'Couldn’t confirm the move. Check the folder before trying again.')
+        if (moved) {
+            const count = items.filter(item => entries.get(item.document)?.metadata.parent === parent).length
+            const name = parent ? entries.get(parent)?.metadata.visibleName ?? 'the destination' : 'Library'
+            if (count === items.length) status = `Moved ${count} ${count === 1 ? 'item' : 'items'} to ${name}.`
+            else error = `Only ${count} of ${items.length} items are in ${name}. Check the Library before retrying.`
+        }
+        return moved
+    }
+
+    function changePage(action: { page: string; name: string; previous: string | undefined } | { template: string }) {
+        return run(async () => {
+            if ('page' in action && action.previous !== names[action.page]) throw Error('Page name changed')
+            const book = session!.book
+            const revision = 'template' in action
+                ? await book.setTemplate(displayed, pages[index]!, action.template)
+                : await book.renamePage(displayed, action.page, action.name)
+            if (!access.current()) return
+            const idle = editor?.idleNotebook()
+            if (idle) {
+                idle.refreshJournal(displayed, { revision, doc: idle.document, overlay: idle.currentOverlay })
+                displayed = revision
+                if ('template' in action) canvas?.templates?.changed?.(action.template)
+                else names = { ...names, [action.page]: action.name }
+            } else await readPage()
+            status = 'saved'
+            schedule(650)
+        }, 'template' in action ? 'Couldn’t change this page template.' : 'Couldn’t save this page name. Check the page and try again.', { resume: true })
+    }
+
+    function openItem(item: Item, page?: string) {
+        return run(async () => {
+            if (!session) {
+                const opened = await library!.open(item.document, mode())
+                if (!access.current()) return opened.book.close()
+                session = opened
+            }
+            await readPage(page)
+        }, () => mode() === 'local' ? 'Reconnect to open notes that aren’t on this device.'
+            : 'Couldn’t open this notebook. Check your connection and the notebook format.', { item, page })
+    }
+
+    function jump(to: 'add' | 'remove' | number) {
+        if (typeof to === 'number') return run(() => readPage(to))
+        if (to === 'remove' && (pages.length < 2 || !confirm('Remove page ' + (index + 1) + ' from this notebook?'))) return
+        return run(async () => {
+            const order = pages.slice()
+            const adding = to === 'add'
+            const id = adding ? crypto.randomUUID() : pages[index]!
+            if (adding) order.splice(index + 1, 0, id)
+            else order.splice(index, 1)
+            await session!.book.saveOrder(displayed, order, adding ? { add: id } : { retire: id })
+            if (!access.current()) return
+            canvas = undefined
+            status = 'saved'
+            await readPage(adding ? index + 1 : Math.min(index, order.length - 1))
+        }, () => canvas ? 'Couldn’t save the page list.' : 'Page list saved. Reopen the notebook.', { replace: to === 'remove' })
+    }
+
+    function leavePage() {
+        return run(async () => {
+            canvas = undefined
+            address(true)
+            pdf.close()
+            clearTimeout(timer)
+            if (!library) return
+            status = ''
+            const { book } = session!
+            try {
+                if (excluded) status = 'Sync is off for this notebook.'
+                else if (mode() === 'local') waiting = (await book.pending()).length > 0
+                else if ((await book.pending()).length) {
+                    const held = await book.exchangeEditor(undefined, AbortSignal.timeout(4000))
+                    if (held.length) status = syncStatus(held)
+                }
+            } catch {
+                waiting = true
+            }
+            closeBook()
+            if (access.current()) list()
+        }, undefined, { exit: true })
+    }
+
+    function sync() {
+        return run(async () => {
+            const signal = AbortSignal.timeout(12_000)
+            if (canvas) await exchange(signal)
+            else {
+                const held = await session!.book.syncEditor(undefined, signal)
+                if (access.current()) status = syncStatus(held)
+            }
+        }, 'Couldn’t finish syncing. Try again.', { resume: true })
+    }
+
+    function history(action: 'restore' | 'preview') {
+        return run(async () => {
+            const { book } = session!
+            const page = pages[index]!
+            const restore = action === 'restore'
+            if (restore) await book.restorePage(page, preview!.parent, displayed)
+            const held = !restore && mode() === 'local' ? null : await book.syncEditor(undefined, AbortSignal.timeout(12_000))
+            if (!access.current()) return
+            await readPage(undefined, restore ? undefined : await book.editorHistory(page, held ?? []))
+            if (held) status = syncStatus(held)
+        }, action === 'restore' ? 'Couldn’t confirm the restore. Go back and sync to see the latest version.'
+            : 'Couldn’t load history. Sync changes and try again.')
     }
 
     function download(name: string, contents: string | Blob) {
@@ -843,7 +864,7 @@
                     }}>
                         <FileText size={16} /> Revise PDF
                     </DropdownMenu.Item>
-                    <DropdownMenu.Item onSelect={() => void run({ original: item })}>
+                    <DropdownMenu.Item onSelect={() => void originalPdf(item)}>
                         <Download size={16} /> Download original PDF
                     </DropdownMenu.Item>
                 {/if}
@@ -861,7 +882,7 @@
                 <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => { error = ''; editing = { kind: 'move', item } }}>
                     <FolderInput size={16} /> Move
                 </DropdownMenu.Item>
-                <DropdownMenu.Item onSelect={() => void run({ item, patch: { pinned: !item.metadata.pinned } })}>
+                <DropdownMenu.Item onSelect={() => void update(item, { pinned: !item.metadata.pinned })}>
                     {#if item.metadata.pinned}<PinOff size={16} /> Unpin{:else}<Pin size={16} /> Pin{/if}
                 </DropdownMenu.Item>
             </DropdownMenu.Content>
@@ -902,7 +923,7 @@
         {#if !subject}
             {#if settings && account}
                 <SyncSelection items={selection} usage={account.usage} disabled={busy || !connected}
-                    set={(sync, enabled) => run({ sync, enabled })} />
+                    set={changeSync} />
             {/if}
         {:else if !selected}
             <p>This item is no longer in your library.</p>
@@ -934,10 +955,10 @@
         <button bind:this={syncClose} class="wf-dialog-button" onclick={() => syncDialog?.close()}>Close</button>
         {#if !canvas && selected && !selected.availability}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                onclick={() => { syncDialog?.close(); void run(selected!, syncPage) }}>Open</button>
+                onclick={() => { syncDialog?.close(); void openItem(selected!, syncPage) }}>Open</button>
         {:else if selected?.availability === 'tablet' && connected && !access.localOnly}
             <button class="wf-dialog-button wf-library-dialog-primary" disabled={busy}
-                onclick={() => void run({ request: selected!.document })}>{busy ? 'Requesting…' : 'Request sync'}</button>
+                onclick={() => void changeSync(selected!.document, 'request')}>{busy ? 'Requesting…' : 'Request sync'}</button>
         {/if}
     </div>
     {#if policy?.free && (!subject || selected?.availability === 'tablet')}
@@ -956,12 +977,14 @@
             {#if busy && !saving}
                 <span class="text-xs text-gray-7" role="status">Working…</span>
             {:else if preview}
-                <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run('back')}>Back</button>
+                <button class="wf-path-button shrink-0" disabled={busy} onclick={() => run(() => readPage(), 'Couldn’t reopen this page.', { exit: true })}>Back</button>
                 <select class="min-w-0 bg-transparent" aria-label="Page version" disabled={busy || excluded} value={displayed}
                     onchange={event => {
                         const next = event.currentTarget.selectedIndex
                         event.currentTarget.value = displayed
-                        void run(next)
+                        const history = preview!
+                        const version = history.versions[next] ?? history.separate[next - history.versions.length]
+                        void run(() => readPage(index, history, version))
                     }}>
                     {#each preview.versions as id, i}
                         {@const source = preview.sources[i]}
@@ -984,18 +1007,18 @@
                     {:else if access.localOnly || !connected}
                         <span class="text-xs">Reconnect to restore this version.</span>
                     {:else if navigator.locks}
-                        <button class="wf-path-button shrink-0 text-blue" disabled={busy} onclick={() => run('restore')}>Restore</button>
+                        <button class="wf-path-button shrink-0 text-blue" disabled={busy} onclick={() => history('restore')}>Restore</button>
                     {:else}
                         <span class="text-xs">This browser can only preview versions.</span>
                     {/if}
                 {/if}
             {:else}
-                <button class="wf-editor-icon" disabled={busy} onclick={() => run('close')} aria-label="Close" data-tooltip="Back to Library">
+                <button class="wf-editor-icon" disabled={busy} onclick={() => leavePage()} aria-label="Close" data-tooltip="Back to Library">
                     <ArrowLeft size={18} aria-hidden="true" />
                 </button>
                 <NotebookHeader bind:this={header} {pages} {names} {index} title={active?.metadata.visibleName ?? title} busy={busy || excluded} notebook={!canvas.journal.source}
-                    jump={run} rename={(page, name, previous) => run({ page, name, previous })} />
-                <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => run('history')} aria-label="History">
+                    {jump} rename={(page, name, previous) => changePage({ page, name, previous })} />
+                <button class="wf-path-button compact" disabled={busy || excluded} onclick={() => history('preview')} aria-label="History">
                     <History size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">History</span>
                 </button>
                 {#if active?.availability}
@@ -1005,7 +1028,7 @@
                         <span class="max-sm:sr-only">{syncLabel(active)}</span>
                     </button>
                 {:else if !access.localOnly && !excluded}
-                    <button class="wf-path-button compact" disabled={busy} onclick={() => run('sync')} aria-label="Sync">
+                    <button class="wf-path-button compact" disabled={busy} onclick={() => sync()} aria-label="Sync">
                         <Cloud size={18} aria-hidden="true" class="sm:hidden" /><span class="max-sm:hidden">Sync</span>
                     </button>
                 {/if}
@@ -1013,8 +1036,8 @@
                     {error ? '' : pendingText ? 'Text hasn’t saved yet. Keep this page open and reconnect.'
                         : typing ? 'Finish editing to save text.'
                         : excluded ? 'Sync is off. Edits stay in this browser.'
-                        : notice || (access.localOnly && status !== 'Saved in this browser.' ? 'Editing offline.'
-                            : active?.availability && status === 'Synced with Weft.' ? '' : status)}
+                        : notice === 'saving' ? 'Saving…' : notice?.error || (access.localOnly && status !== 'saved' ? 'Editing offline.'
+                            : active?.availability && status === 'synced' ? '' : message)}
                     {#if active?.availability && !typing && !pendingText && !error && !notice}
                         <span class="sm:hidden bg-gray-0">{syncLabel(active)}</span>
                     {/if}
@@ -1038,7 +1061,7 @@
             reconnect={async file => {
                 managing = false
                 await tick()
-                await run({ reconnect: file })
+                await pairTablet(file)
             }}
             recover={() => {
                 managing = false
@@ -1052,7 +1075,7 @@
 {:else if !canvas}
     <section class="wf-library text-sm" class:wf-content-column={settings && !session}>
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
-            onclose={() => { requested = 'pair'; schedule() }}>
+            onclose={() => { requested = undefined; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
             <p class="my-4">
                 <a href="/terms" target="_blank" rel="noopener" class="wf-link">Read the Hosted Terms</a> ·
@@ -1061,7 +1084,7 @@
             <form onsubmit={event => {
                 event.preventDefault()
                 accepted = true
-                void run(requested)
+                void pairTablet(requested)
                 terms?.close()
             }}>
                 <label><input type="checkbox" required /> I agree to the Hosted Terms.</label>
@@ -1096,7 +1119,7 @@
                 <div class="flex flex-wrap items-center gap-4">
                     {#if library && !settings && !access.localOnly}
                         {#key folder}
-                            <LibraryCreate disabled={busy} submit={(create, name, document) => run({ create, name, document })}>
+                            <LibraryCreate disabled={busy} submit={create}>
                                 {#snippet upload()}
                                     <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
                                         <Upload size={16} aria-hidden="true" />
@@ -1171,15 +1194,15 @@
             </p>
         {:else if settings && library && account && !access.localOnly}
             <LibrarySettings {account} {access} {identity} {busy}
-                pair={() => run('pair')} manage={() => run('keys')} storage={() => showSync()} />
+                pair={() => pairTablet()} manage={() => run(async () => { managing = true })} storage={() => showSync()} />
         {:else}
-            {#if status}<p class="mb-3 text-gray-7" role="status">{status}</p>{/if}
+            {#if status}<p class="mb-3 text-gray-7" role="status">{message}</p>{/if}
             {#if library}
                 {#if imports[0]}
                     <div class="mb-3 flex flex-wrap items-center gap-3">
                         <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>
                         {#if !busy}
-                            <button class="wf-link" onclick={() => run('import')}>Retry import</button>
+                            <button class="wf-link" onclick={() => resumeImport()}>Retry import</button>
                             <button class="wf-link" onclick={() => { imports = []; error = '' }}>Cancel import</button>
                         {/if}
                     </div>
@@ -1198,9 +1221,9 @@
                             visit={item => {
                                 if (item.kind === 'folder') enter(item.document)
                                 else if (item.availability) void showSync(item)
-                                else void run(item)
+                                else void openItem(item)
                             }}
-                            move={(move, parent) => run({ move, parent })} bind:error />
+                            {move} bind:error />
                     {/key}
                 {:else}
                     <p class="text-gray-7">{folder ? 'This folder is empty.' : access.localOnly ? 'No notes were saved in this browser.'
@@ -1208,9 +1231,9 @@
                 {/if}
             {:else}
                 <div class="flex flex-wrap gap-4">
-                    <button class="wf-link" disabled={busy} onclick={() => run('open')}>Open notebook</button>
-                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => run('pair')}>Add tablet</button>{/if}
-                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => run('sync')}>Sync changes</button>{/if}
+                    <button class="wf-link" disabled={busy} onclick={() => run(() => readPage())}>Open notebook</button>
+                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => pairTablet()}>Add tablet</button>{/if}
+                    {#if !access.localOnly}<button class="wf-link" disabled={busy} onclick={() => sync()}>Sync changes</button>{/if}
                 </div>
             {/if}
         {/if}
@@ -1220,8 +1243,8 @@
             {@const item = editing.item}
             <LibraryDialog action={{ kind: editing.kind, doc: card(item) }} {busy} {error}
                 docs={editing.kind === 'recover' ? cards.filter(doc => !entries.get(doc.id)?.availability) : cards}
-                match={editing.match} recover={source => run({ recover: source })}
-                close={dismiss} rename={name => run({ item, patch: { name } })} move={parent => run({ move: [item], parent })} />
+                match={editing.match} {recover}
+                close={dismiss} rename={name => update(item, { name })} move={parent => move([item], parent)} />
         {:else if error && !grid?.inDialog()}
             <p role="alert" class="mt-3 text-red">{@render pageError()}</p>
         {/if}
