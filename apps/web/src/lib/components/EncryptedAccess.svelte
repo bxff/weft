@@ -1161,7 +1161,7 @@
             {/if}
         {:else if profile}
             <p class="mb-4 text-gray-7">
-                Keep <code>tablet.json</code> private. It contains your key and a tablet access token.
+                Keep <code>tablet.json</code> private. It contains your library key and a tablet access token. You can also use it to recover your library.
                 <a class="wf-link" href="/install" target="_blank" rel="noopener">Install over USB</a>
             </p>
         {:else if settings && library && account && !access.localOnly}

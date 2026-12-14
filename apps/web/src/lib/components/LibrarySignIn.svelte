@@ -130,7 +130,7 @@
         busy = true
         error = ''
         try {
-            const text = file ? await (await client()).readRecoveryFile(file) : await account.recoveryFile()
+            const text = file ? await (await client()).libraryBackup(file, access.scope.relay) : await account.recoveryFile()
             const opened = await recover(text, true)
             if ('book' in opened || access.localOnly) show(opened)
             else if (access.current()) {
@@ -169,7 +169,7 @@
             <p class="mb-4">Setting up sign-in again replaces your password, passkey and recovery code. Other browsers will need to sign in again.</p>
         {/if}
         {#if code}
-            <p>Save this recovery code in your password manager. You’ll need it if you lose access to this browser. Weft can’t replace it.</p>
+            <p>Save this code in your password manager to open your notes in another browser. Keep a separate key file for backups.</p>
             <RecoveryCode {code} />
             <label class="block"><input type="checkbox" bind:checked={saved} /> I’ve saved my recovery code</label>
         {:else}
@@ -246,8 +246,11 @@
         {/if}
         <details class="mt-6" open={recovering || account.existing && !account.enrolled}>
             <summary class="cursor-pointer">Recover from a file</summary>
-            <label class="mt-3 block">Choose your library or notebook <code>.weft-key</code> file.
-                <input class="mt-2 block" type="file" accept=".weft-key" onchange={event => {
+            {#if account.existing && !account.enrolled}
+                <p class="mt-2">Sign-in needs to be set up again. Your previous password and recovery code won’t work here.</p>
+            {/if}
+            <label class="mt-3 block">Choose your <code>.weft-key</code> file or the <code>tablet.json</code> you saved during setup.
+                <input class="mt-2 block" type="file" accept=".weft-key,.json" onchange={event => {
                     const file = event.currentTarget.files?.[0]
                     event.currentTarget.value = ''
                     if (file) void choose(file)

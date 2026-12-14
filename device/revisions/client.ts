@@ -726,9 +726,14 @@ export class Library {
     }
 
     #directory() {
-        const { key: { library, key, relay }, tip, proof } = this.#current
+        const { key: { library, key, relay }, tip, proof, entries } = this.#current
         const file = this.#verified ?? proof?.file
-        return profileDirectory(library, key, relay, tip, file && JSON.parse(file).pins)
+        const pins = new Map<string, string[]>(file ? JSON.parse(file).pins : [])
+        // The profile names today's directory. Keep all saved history proofs
+        // and pin later additions at their original registration.
+        if (pins.size) for (const { book } of entries)
+            if (book && !pins.has(book.library)) pins.set(book.library, [book.revision])
+        return profileDirectory(library, key, relay, tip, [...pins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
     }
 
     tabletProfile(token: string) {
@@ -763,25 +768,18 @@ export class Library {
     // Keep this tablet's original writer and enrollment point across key changes.
     renewTablet(file: string) {
         const { root, key: { library, key, relay }, tip } = this.#current
+        const { directory, sync } = readTabletProfile(file, relay)
+        const { pins } = directory
         const invalid = Error('Choose the original tablet profile for this library')
-        if (file.length > profileLimit || this.#children.signal.aborted) throw invalid
-        let prior
-        try { prior = JSON.parse(file) } catch { throw invalid }
-        const directory = prior?.directory, sync = prior?.sync
-        const pins: TabletPins | undefined = directory?.pins
-        if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(directory).length !== (pins === undefined ? 3 : 4) ||
-            (pins === undefined && file.length > 8192) ||
-            Object.keys(sync).length !== 3 || directory.library !== library || sync.relay !== relay ||
-            typeof directory.key !== 'string' || directory.key !== key && !key.startsWith(directory.key + '.') ||
-            typeof directory.from !== 'string' || root.directoryHead(directory.from) !== tip ||
-            typeof sync.replica !== 'string' || sync.replica === library || !/^[0-9a-f]{32}$/.test(sync.replica))
-            throw invalid
+        if (this.#children.signal.aborted || directory.library !== library ||
+            directory.key !== key && !key.startsWith(directory.key + '.') ||
+            root.directoryHead(directory.from) !== tip) throw invalid
         if (pins !== undefined) {
             readKey(JSON.stringify({ version: 3, library, key, relay, revision: directory.from, pins }), relay)
             const scopes = new Set(this.#current.entries.map(e => e.book?.library))
             if (!pins.length || pins.some(([scope]) => !scopes.has(scope))) throw invalid
         }
-        return { directory: profileDirectory(library, key, relay, directory.from, pins), sync: tabletConnection(relay, sync.token, sync.replica) }
+        return { directory: profileDirectory(library, key, relay, directory.from, pins), sync }
     }
 
     async syncedSizes(signal?: AbortSignal) {
@@ -1366,6 +1364,31 @@ export class Library {
 }
 
 const recoveryLimit = 4 * 1024 * 1024
+
+function readTabletProfile(file: string, relay: string) {
+    const invalid = Error('Choose a tablet profile for this library')
+    if (file.length > profileLimit) throw invalid
+    const prior = JSON.parse(file), sync = prior?.sync
+    const directory: ReturnType<typeof profileDirectory> = prior?.directory
+    if (!directory || !sync || Object.keys(prior).length !== 2 || Object.keys(sync).length !== 3 ||
+        Object.keys(directory).length !== (directory.pins === undefined ? 3 : 4) ||
+        (directory.pins === undefined && file.length > 8192) || sync.relay !== relay ||
+        typeof directory.key !== 'string' || typeof directory.from !== 'string' ||
+        typeof sync.replica !== 'string' || sync.replica === directory.library || !/^[0-9a-f]{32}$/.test(sync.replica))
+        throw invalid
+    return { directory, sync: tabletConnection(relay, sync.token, sync.replica) }
+}
+
+// Restore only the library key and revision proofs. A profile's old device
+// token and replica never become browser credentials.
+export async function libraryBackup(file: File, relay: string): Promise<string> {
+    const text = await readRecoveryFile(file)
+    if (!file.name.toLowerCase().endsWith('.json')) return text
+    relay = origin(relay)
+    const { directory: { library, key, from, pins } } = readTabletProfile(text, relay)
+    // Open through the same strict key reader and history checks as a .weft-key.
+    return JSON.stringify({ version: pins === undefined ? 2 : 3, library, key, relay, revision: from, pins })
+}
 
 export async function readRecoveryFile(file: Blob) {
     if (file.size > recoveryLimit) throw Error('Recovery key too large')

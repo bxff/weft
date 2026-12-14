@@ -115,7 +115,8 @@
         {#if rotated}
             <p role="status">Key changed. Use the new recovery code on your other devices.</p>
         {:else}
-            <p>Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
+            <p>Store your recovery key somewhere private. Anyone with this file can read your notebook exports.</p>
+            <p class="mt-3">Changing the key protects future edits. Anyone with the old key can still read copies they already have.</p>
         {/if}
         <p class="mt-3">If tablet access expired, choose <strong>Reconnect tablet</strong> and select its original <code>tablet.json</code>. Install the new profile on that same tablet.</p>
     {/if}

@@ -106,7 +106,7 @@
             <LibraryPassword {identity} create label="Save password" {disabled} submit={value => update('password', value)} />
             <button class="wf-nav mt-4" {disabled} onclick={() => { editing = false; message = '' }}>Cancel</button>
         {:else if !code}
-            <p>{hasPassword ? 'Use your Weft password to open your notes on a new device.' : 'Set a Weft password to open your notes on a new device.'} Keep a recovery code as a backup.</p>
+            <p>{hasPassword ? 'Use your Weft password to open your notes on a new device.' : 'Set a Weft password to open your notes on a new device.'} Keep a recovery code in case you forget it.</p>
             <div class="flex flex-wrap gap-x-5 gap-y-3">
                 <button class="wf-link" {disabled} onclick={() => { editing = true; message = '' }}>{hasPassword ? 'Change password' : 'Set password'}</button>
                 {#if supported}
@@ -115,6 +115,11 @@
                 <button class="wf-link" {disabled} onclick={() => update('recovery')}>{hasRecovery ? 'Replace recovery code' : 'Get recovery code'}</button>
                 <button class="wf-link" {disabled} onclick={() => update('link')}>Link another browser</button>
             </div>
+        {/if}
+        {#if !code && !editing}
+            <p class="mt-4">Keep a key file or tablet profile for recovery after a server restore.
+                <button class="wf-link" {disabled} onclick={manage}>Advanced recovery</button>
+            </p>
         {/if}
         {#if message}
             <p class="mt-4 max-w-md" role="status">{message}</p>
@@ -131,7 +136,6 @@
         <h2>This browser</h2>
         <p>Your recent notes are available offline while you’re signed in. Sign out on shared computers.</p>
         <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
-        <button class="wf-link ml-4" {disabled} onclick={manage}>Advanced recovery</button>
     </section>
 </div>
 

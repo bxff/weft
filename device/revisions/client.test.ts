@@ -14,7 +14,7 @@ import { auditOverlay } from '../../packages/sync-engine/test/audit-overlay'
 import { streamNotebookExport } from '../../apps/cloud/src/account-export'
 import { provisionLedger, RESTORE_LEDGER_KEY, restoreWithLedger } from '../../apps/cloud/src/offline-restore-ledger'
 import { startCloud } from '../../apps/cloud/src/server'
-import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, TabletRequired, init, newNotebookKey, readRecoveryFile, restoreTablet } from './client'
+import { Action, Changes, blankNotebook, createTabletEnrollment, Library, MemoryStorage, Notebook, TabletRequired, init, newNotebookKey, readRecoveryFile, libraryBackup, restoreTablet } from './client'
 
 const encode = (s: string) => new TextEncoder().encode(s)
 const main = '01'.repeat(16), draft = '02'.repeat(16)
@@ -1645,6 +1645,14 @@ test('saved library key rejects a missing notebook edit or draft, even when the 
         await book.flushDraft(draft.branch)
         book.close()
         const added = await library.open(await library.createItem('notebook', 'New'))
+        const profileFile = (data: unknown) => new File([JSON.stringify(data)], 'tablet.json')
+        const later = library.tabletProfile(profile.sync.token)
+        const backup = await libraryBackup(profileFile(later), url)
+        expect(backup).not.toContain(profile.sync.token)
+        await expect(libraryBackup(profileFile(later), 'https://elsewhere.example')).rejects.toThrow()
+        await snapshot(backup)
+        expect(later.directory.pins).toContainEqual(profile.directory.pins![0]!)
+        await expect(Library.recover(backup, url, token, current, undefined, 'local')).rejects.toThrow('Incomplete library history')
         const cache = await snapshot(saved)
         expect(await cache.keys(url + '/api/encrypted/' + added.library + '/')).toHaveLength(0)
         added.book.close()

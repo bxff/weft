@@ -62,6 +62,8 @@ Copy each finished timestamped directory off-host, including `weft.db`, `encrypt
 
 ### Restore a capture
 
+Before a planned restore, make sure each owner has a matching key file or tablet profile. Passwords and recovery codes alone won’t open a restored library.
+
 Stop the relay and keep public access closed. Scheduled and upgrade backups use the same format. Choose the timestamped folder containing `encrypted.sha256` and `weft.db`. Starting the database directly could restore access you’ve since revoked.
 
 Set `CAPTURE` to that folder and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. It verifies the encrypted history and leaves the original backup untouched.
@@ -90,9 +92,9 @@ Ledger recovery replays subsequent deletions. Point `CLOUD_DB` at the restored `
 
 **Before reopening access**
 
-A backup can predate a revocation. The restore command resets browser access, tablet pairings and API keys. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
+The restore command resets passwords for encrypted libraries, passkeys, recovery codes, browser access, tablet pairings and API keys. A backup can predate a revocation. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
 
-Check `/api/health`, then sign in and open **Settings**. Choose **Use this browser’s key** if available, or **Recover from a file** and select the matching `.weft-key`. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
+Check `/api/health`, then sign in and open **Settings**. Choose **Use this browser’s key** if available, or **Recover from a file** and select a matching `.weft-key` or `tablet.json`. A file that requires a newer revision than the backup will fail verification. Use a more recent backup in that case. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
 
 ### Account exports
 
