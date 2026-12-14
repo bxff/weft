@@ -244,7 +244,7 @@ export async function scanStockLibrary(origin = USB_ORIGIN, signal?: AbortSignal
     return result
 }
 
-function fingerprint(items: StockItem[]): string {
+export function fingerprint(items: StockItem[]): string {
     return JSON.stringify(items.map(({ id, kind, fileType, sourcePath, revision, modified, tabletBytes }) =>
         JSON.stringify([id, kind, fileType, sourcePath, revision, modified, tabletBytes])).sort())
 }
@@ -341,7 +341,8 @@ async function inspectArchive(input: string, document: Pick<StockItem, 'id' | 'f
 
     // Some firmware does not include fileType in the folder listing. Use the
     // archive itself as well, so a PDF can't pass without its original bytes.
-    const fileType = content.fileType ?? document.fileType
+    // An empty native type cannot cancel a source requirement in the USB listing.
+    const fileType = content.fileType || document.fileType
     if (document.fileType && content.fileType && document.fileType !== content.fileType) {
         throw Error('Archive document type does not match the tablet listing')
     }
@@ -396,7 +397,43 @@ export async function readStockPayloadDigest(origin: string, document: Pick<Stoc
     }
 }
 
-type BackupResult = 'scan' | 'skipped' | 'complete' | 'incomplete'
+export function usbImportBlocker(backup: BackupReport, toRoot = false) {
+    const problems: string[] = []
+    for (const { document, archiveType, error } of backup.documents) {
+        if (!error && archiveType !== 'notebook' && archiveType !== 'pdf' && archiveType !== 'epub') {
+            problems.push(`USB restore cannot verify the document type for ${displayStockPath(document.sourcePath)}.`)
+        }
+    }
+    const large = backup.documents.filter(doc => (doc.archiveBytes ?? 0) > USB_IMPORT_LIMIT)
+    if (large.length) {
+        problems.push('USB restore cannot import this backup. These files exceed the 100 MB limit.')
+        for (const { document, archiveBytes } of large) {
+            problems.push(`  ${displayStockPath(document.sourcePath)} (${bytes(archiveBytes!)})`)
+        }
+    }
+    if (!toRoot) {
+        // Backup disambiguates local names. Stock restore matches the original
+        // title within each parent, so identical sibling folders cannot be mapped.
+        const sibling = (item: StockItem) => JSON.stringify([dirname(item.localPath), item.sourcePath.at(-1)])
+        const siblings = Map.groupBy(backup.folders, sibling)
+        for (const { document } of backup.documents) {
+            if (siblings.has(sibling(document))) {
+                problems.push(`A folder and a document share the name ${displayStockPath(document.sourcePath)}. Rename one and back up again.`)
+            }
+        }
+        const duplicates = [...siblings.values()].filter(group => group.length > 1)
+        if (duplicates.length) {
+            problems.push('USB restore cannot match folders with the same name under one parent.')
+            for (const group of duplicates) {
+                problems.push(`  ${displayStockPath(group[0]!.sourcePath)} (${group.length} folders)`)
+            }
+            problems.push('Give each folder a unique name on the tablet and make a new backup before resetting.')
+        }
+    }
+    return problems.length ? problems.join('\n') : undefined
+}
+
+type BackupResult = 'scan' | 'skipped' | 'complete' | 'incomplete' | 'blocked'
 
 /** An explicit PC command, independent from installing Weft or contacting any relay. */
 export async function backupLibrary(options: {
@@ -432,7 +469,8 @@ export async function backupLibrary(options: {
 
     try {
         const result = await saveStockBackup({ output: output!, items, log: console }, origin)
-        return result.downloadComplete ? 'complete' : 'incomplete'
+        if (!result.downloadComplete) return 'incomplete'
+        return usbImportBlocker(result) ? 'blocked' : 'complete'
     } catch (error) {
         if (!outOfSpace(error)) throw error
         console.error('The destination ran out of space. Backup incomplete; any completed archives were left in place. Do not enable Developer Mode.')
@@ -526,8 +564,9 @@ export async function saveStockBackup(options: {
     log.log(`Report: ${report}`)
     if (verificationError) log.error(verificationError)
     if (!downloadComplete) log.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
-    if (overLimit) log.warn(`${overLimit} archive(s) exceed the documented 100 MB USB import limit. Do not reset until you’ve verified a separate restore path for each of them.`)
-    log.log('This backs up stock USB documents. Archive integrity does not verify an editable restore.')
+    const blocked = usbImportBlocker(manifest)
+    if (blocked) log.error(`${blocked}\nDo not reset the tablet. Keep the original files and the backup.`)
+    else if (downloadComplete) log.log('Before resetting, keep the tablet connected and run restore --input BACKUP_FOLDER --before-reset.')
     return manifest
 }
 

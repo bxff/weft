@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-test('reset instructions stay visible until backup is acknowledged', async ({ page }) => {
+test('reset instructions require a confirmed restore check', async ({ page }) => {
     const deviceRequests: string[] = []
     await page.route('http://10.11.99.1/**', route => {
         deviceRequests.push(route.request().url())
@@ -11,7 +11,7 @@ test('reset instructions stay visible until backup is acknowledged', async ({ pa
     const yes = backup.getByRole('radio', { name: 'Yes (recommended)' })
     const no = backup.getByRole('radio', { name: 'No', exact: true })
     const reset = page.locator('#reset-preflight')
-    const verified = backup.getByRole('checkbox', { name: 'I’ve reviewed the backup coverage and protected the files I need.' })
+    const verified = backup.getByRole('checkbox', { name: 'The pre-reset check verified every document and folder in My files.' })
     const skipped = backup.getByRole('checkbox', { name: 'I have a backup I can restore, or my tablet is empty.' })
 
     await expect(yes).toBeChecked()
@@ -19,7 +19,7 @@ test('reset instructions stay visible until backup is acknowledged', async ({ pa
     await expect(page.getByRole('heading', { name: '3. Enable Developer Mode on Paper Pro.' })).toBeVisible()
     await expect(backup.getByText('factory-resets the tablet')).toBeVisible()
     await expect(backup.getByText('bun apps/cli/src/desktop.ts', { exact: true })).toHaveCount(0)
-    await expect(backup.getByText('bunx @bxff/weft backup --output "$HOME/reMarkable backup"')).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"')).toBeVisible()
     await expect(backup.getByRole('link', { name: /turn on the stock USB web interface/i })).toHaveAttribute(
         'href',
         'https://support.remarkable.com/articles/Knowledge/Importing-and-exporting-files',
@@ -27,7 +27,10 @@ test('reset instructions stay visible until backup is acknowledged', async ({ pa
     await expect(backup.getByRole('link', { name: 'http://10.11.99.1' })).toHaveAttribute('href', 'http://10.11.99.1')
     await expect(backup.getByText('.rmdoc', { exact: true })).toBeVisible()
     await expect(backup.getByText('100 MB per file')).toBeVisible()
-    await expect(backup.getByText('A successful backup is not a test restore.', { exact: false })).toBeVisible()
+    await expect(backup.getByText('bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup" --before-reset')).toBeVisible()
+    await expect(backup.getByText('Do not reset', { exact: true })).toBeVisible()
+    await expect(backup.getByText(/two folders under the same parent/)).toBeVisible()
+    await expect(page.getByRole('list', { name: 'Developer Mode reset instructions' })).toHaveCount(0)
     const generalScreenshot = backup.getByRole('img', { name: /Paper Pro General settings, with the Storage row visible/ })
     const usbScreenshot = backup.getByRole('img', { name: /Paper Pro Storage, with the USB web interface row visible/ })
     await expect(generalScreenshot).toBeVisible()

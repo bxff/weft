@@ -6,7 +6,7 @@ import { crc32, deflateRawSync } from 'node:zlib'
 import { fromBufferPromise } from 'yauzl'
 import { Pen, PenColor, RmDocument, crdtId, isLine } from '../../../packages/rm-format/src/index'
 import { polylineToPoints } from '../../../packages/rm-ink/src/points'
-import { backupLibrary, verifyStockBackup } from '../src/backup'
+import { backupLibrary, usbImportBlocker, verifyStockBackup } from '../src/backup'
 import { startBackupWizard } from '../src/desktop'
 import { restoreUsbBackup } from '../src/usb-restore'
 
@@ -90,8 +90,12 @@ function cliCommand(options: string[], command = 'backup') {
     ]
 }
 
-async function runCliWithFixture(origin: string, fixture: Record<string, string>, ...options: string[]) {
-    const child = Bun.spawn(cliCommand(options), {
+function runCliWithFixture(origin: string, fixture: Record<string, string>, ...options: string[]) {
+    return runCommand(origin, 'backup', options, fixture)
+}
+
+async function runCommand(origin: string, command: string, options: string[], fixture: Record<string, string> = {}) {
+    const child = Bun.spawn(cliCommand(options, command), {
         env: { ...process.env, ...fixture, WEFT_TEST_USB_FIXTURE: origin }, stdout: 'pipe', stderr: 'pipe',
     })
     const [code, stdout, stderr] = await Promise.all([
@@ -183,6 +187,10 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
         expect(await readFile(join(output, report.documents[1].document.localPath))).toEqual(secondBytes)
         expect(await readFile(join(output, report.documents[2].document.localPath))).toEqual(pdfBytes)
         expect(requests.filter((p) => p === '/documents/')).toHaveLength(2)
+        report.documents[2].archiveBytes = 100_000_000
+        expect(usbImportBlocker(report)).toBeUndefined()
+        report.documents[2].archiveBytes++
+        for (const flat of [true, false]) expect(usbImportBlocker(report, flat)).toContain('"AUX" / "../annotated"')
         await expect(backupLibrary({ output }, origin)).rejects.toThrow('Choose a new folder')
         expect(await readFile(join(output, report.documents[0].document.localPath))).toEqual(noteBytes)
     })
@@ -619,6 +627,48 @@ test.each([1, 2])('CLI restores editable annotations when stock rekeys a format 
     }
 })
 
+test('same-title sibling folders keep both backups but stop USB restore before tablet access', async () => {
+    const parent = crypto.randomUUID()
+    const notes = archive(journal)
+    const book = archive(pdf, 'pdf')
+    let empty = false
+    await withTablet(path => {
+        if (path === '/documents/') return Response.json(empty ? [] : [entry(parent, 'Work', { Type: 'CollectionType' })])
+        if (path === `/documents/${parent}`) return Response.json([folder, second].map(id =>
+            entry(id, 'Drafts', { Type: 'CollectionType', Parent: parent })))
+        if (path === `/documents/${folder}`) return Response.json([entry(journal, 'Notes', { Parent: folder })])
+        if (path === `/documents/${second}`) return Response.json([entry(pdf, 'Book', { Parent: second, fileType: 'pdf' })])
+        if (path === `/download/${journal}/rmdoc`) return new Response(notes)
+        if (path === `/download/${pdf}/rmdoc`) return new Response(book)
+        throw Error('Unexpected tablet request')
+    }, async (origin, output, requests) => {
+        const saved = await runCli(origin, '--output', output)
+        expect(saved.code).toBe(1)
+        expect(saved.stderr).toContain('"Work" / "Drafts" (2 folders)')
+        expect(saved.stderr).toContain('Do not reset')
+        const report = await verifyStockBackup(output)
+        expect(report.downloadComplete).toBe(true)
+        expect(report.saved).toBe(2)
+        expect(report.folders).toHaveLength(3)
+        expect(await readFile(join(output, 'library/Work/Drafts/Notes.rmdoc'))).toEqual(notes)
+        expect(await readFile(join(output, `library/Work/Drafts [${second}]/Book.rmdoc`))).toEqual(book)
+
+        requests.length = 0
+        const restore = (...args: string[]) => runCommand(origin, 'restore', ['--input', output, ...args])
+        for (const flag of ['--before-reset', '--dry-run', '--yes']) {
+            const result = await restore(flag)
+            expect(result.code).toBe(1)
+            expect(result.stderr).toContain('"Work" / "Drafts" (2 folders)')
+        }
+        expect(requests).toEqual([])
+        empty = true
+        const flat = await restore('--to-root', '--dry-run')
+        expect(flat.code).toBe(0)
+        expect(flat.stdout).toContain('Would import 2 native document(s) into My files')
+        expect(requests).toEqual(['/documents/'])
+    })
+})
+
 test('restores same-title documents one for one, preferring exact original IDs', async () => {
     const title = 'Same title'
     const newId = folder
@@ -656,4 +706,51 @@ test('restores same-title documents one for one, preferring exact original IDs',
         server.stop(true)
         await rm(root, { recursive: true, force: true })
     }
+})
+
+test('pre-reset compares the whole tablet before and after reading, without uploading', async () => {
+    const initial = entry(journal, 'Notes')
+    const extra = entry(second, 'New document')
+    let rows = [initial], changeDuringCheck = false
+    await withTablet(path => {
+        if (path === '/documents/') return Response.json(rows)
+        if (path === '/documents/' + folder) return Response.json([])
+        if (changeDuringCheck) rows = [initial, extra]
+        return new Response(archive(journal))
+    }, async (origin, output) => {
+        expect((await runCli(origin, '--output', output)).code).toBe(0)
+        const check = (...args: string[]) => runCommand(origin, 'restore', ['--input', output, '--before-reset', ...args])
+        expect((await check()).code).toBe(0)
+        expect((await check('--yes')).code).toBe(1)
+        for (rows of [[initial, extra], [initial, entry(folder, 'Extra', { Type: 'CollectionType' })], [], [entry(second, 'Notes')]]) {
+            expect((await check()).stderr).toContain('Do not reset')
+        }
+        rows = [initial]
+        changeDuringCheck = true
+        expect((await check()).stderr).toContain('Do not reset')
+        changeDuringCheck = false
+        rows = [initial, entry(folder, 'Notes', { Type: 'CollectionType' })]
+        const blocked = await runCli(origin, '--output', output + '-conflict')
+        expect(blocked.code).toBe(1)
+        expect(blocked.stderr).toContain('A folder and a document')
+    })
+})
+
+test.each(['pdf', 'epub', null])('an empty archive type cannot hide a missing %s source in a mixed backup', async fileType => {
+    const missing = archive(pdf, undefined, false, '{}', Buffer.from('{}'), {
+        pageId: crypto.randomUUID(), content: { fileType: '' },
+    })
+    await withTablet(path => {
+        if (path === '/documents/') return Response.json([entry(journal, 'Good'), entry(pdf, 'Missing', { fileType })])
+        if (path === `/download/${journal}/rmdoc`) return new Response(archive(journal))
+        if (path === `/download/${pdf}/rmdoc`) return new Response(missing)
+        throw Error('Unexpected tablet request')
+    }, async (origin, output, requests) => {
+        const backup = await runCli(origin, '--output', output)
+        expect(backup.code).toBe(1)
+        expect(backup.stderr).toContain(fileType ? 'missing the original document' : 'cannot verify the document type')
+        requests.length = 0
+        expect((await runCommand(origin, 'restore', ['--input', output, '--dry-run'])).code).toBe(1)
+        expect(requests).toEqual([])
+    })
 })

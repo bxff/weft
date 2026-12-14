@@ -3,7 +3,7 @@
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
  *   weft backup --output NEW_FOLDER | --dry-run
- *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
+ *   weft restore --input BACKUP_FOLDER [--before-reset | --dry-run | --yes] [--to-root]
  *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
  *   weft setup     --host root@10.11.99.1 [--profile tablet.json] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
@@ -63,38 +63,41 @@ if (command === 'backup') {
             confirm: process.stdin.isTTY && process.stdout.isTTY
                 ? () => confirmUsbAction('Back up before enabling Developer Mode? (Recommended)', true) : undefined,
         })
-        if (result === 'incomplete') process.exitCode = 1
+        if (result === 'incomplete' || result === 'blocked') process.exitCode = 1
     } catch (error) {
         console.error(error instanceof Error ? error.message : 'USB backup failed')
         process.exitCode = 1
     }
     process.exit()
 }
-const restoreUsage = 'weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]'
+const restoreUsage = 'weft restore --input BACKUP_FOLDER [--before-reset | --dry-run | --yes] [--to-root]'
 if (command === 'restore') {
     try {
         const { values } = parseArgs({
             args: process.argv.slice(3),
             options: {
                 input: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean' },
-                'to-root': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+                'to-root': { type: 'boolean' }, 'before-reset': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
             },
         })
         if (values.help) {
             console.log(restoreUsage)
+            console.log('  --before-reset  Check every visible document and folder against this backup without uploading.')
             console.log('  --dry-run  Verify the entire backup and check tablet destinations without importing.')
             console.log('  --yes      Import without a terminal prompt. Keep the tablet awake and close the USB browser tab first.')
-            console.log('  --to-root  Import into My files. Otherwise, recreate missing folders on the tablet before running restore.')
+            console.log('  --to-root  Import all documents into My files without preserving their folders.')
             process.exit(0)
         }
+        if (values['before-reset'] && (values.yes || values['dry-run'] || values['to-root'])) throw Error(`Usage: ${restoreUsage}`)
         if (!values.input || (values['dry-run'] && values.yes)) throw Error(`Usage: ${restoreUsage}`)
-        if (!values['dry-run'] && !values.yes && !(process.stdin.isTTY && process.stdout.isTTY)) {
+        if (!values['before-reset'] && !values['dry-run'] && !values.yes && !(process.stdin.isTTY && process.stdout.isTTY)) {
             throw Error('Use --yes to import outside a terminal, or --dry-run to check the backup and tablet.')
         }
         const { restoreUsbBackup } = await import('./usb-restore')
         await restoreUsbBackup({
             input: values.input,
             toRoot: values['to-root'],
+            beforeReset: values['before-reset'],
             dryRun: values['dry-run'],
             confirm: values.yes ? async () => true : () => confirmUsbAction('Import into the connected tablet? Close the USB browser tab first.', false),
         })

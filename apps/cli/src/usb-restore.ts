@@ -4,8 +4,8 @@ import { lstat, open, realpath, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
-    USB_IMPORT_LIMIT, USB_ORIGIN, displayStockPath, listStockFolder, readStockPayloadDigest, scanStockLibrary,
-    uploadStockArchive, verifyStockBackup, type BackupReport, type SavedDocument, type StockItem,
+    USB_IMPORT_LIMIT, USB_ORIGIN, displayStockPath, fingerprint, listStockFolder, readStockPayloadDigest, scanStockLibrary,
+    uploadStockArchive, usbImportBlocker, verifyStockBackup, type BackupReport, type SavedDocument, type StockItem,
 } from './backup'
 
 function restorePlan(backup: BackupReport, tablet: StockItem[], toRoot: boolean) {
@@ -94,6 +94,7 @@ export async function restoreUsbBackup(options: {
     input: string
     toRoot?: boolean
     dryRun?: boolean
+    beforeReset?: boolean
     confirm?: () => Promise<boolean>
     origin?: string
     signal?: AbortSignal
@@ -108,11 +109,16 @@ export async function restoreUsbBackup(options: {
             ? `The backup did not verify. ${displayStockPath(invalid.document.sourcePath)}: ${invalid.error}`
             : 'This backup was incomplete. Restore requires a complete, verified backup.')
     }
-    if (backup.overUsbImportLimit) {
-        const oversized = backup.documents.find(doc => doc.overUsbImportLimit)!
-        throw Error(`${displayStockPath(oversized.document.sourcePath)} exceeds the tablet’s 100 MB USB import limit. No files were uploaded.`)
+    const blocked = usbImportBlocker(backup, options.toRoot)
+    if (blocked) throw Error(`${blocked}\nNo files were uploaded. Do not reset the tablet.`)
+    const tablet = await scanStockLibrary(origin, signal)
+    const checkInventory = (items: StockItem[]) => {
+        if (fingerprint(items) !== fingerprint([...backup.folders, ...backup.documents.map(row => row.document)])) {
+            throw Error('The tablet inventory differs from the backup. Do not reset. Make a new backup and check it again.')
+        }
     }
-    const plan = restorePlan(backup, await scanStockLibrary(origin, signal), Boolean(options.toRoot))
+    if (options.beforeReset) checkInventory(tablet)
+    const plan = restorePlan(backup, tablet, Boolean(options.toRoot))
     const verifiedCopies = new Set<(typeof plan)[number]>()
     const groups = Map.groupBy(plan, item => item.group)
     for (const [group, candidates] of groups) {
@@ -130,6 +136,12 @@ export async function restoreUsbBackup(options: {
         }
     }
     const pending = plan.filter(item => !verifiedCopies.has(item))
+    if (options.beforeReset) {
+        if (pending.length) throw Error('Some documents could not be verified. Do not reset.')
+        checkInventory(await scanStockLibrary(origin, signal))
+        log.log(`Verified ${plan.length} documents and ${backup.folders.length} folders in My files. No uploads performed.`)
+        return
+    }
     for (const item of pending) {
         const path = pendingPath(root, item.saved)
         try {
@@ -141,7 +153,7 @@ export async function restoreUsbBackup(options: {
         throw unconfirmed(path)
     }
     if (!pending.length) {
-        log.log(`Verified all ${plan.length} documents on the tablet. No uploads needed.`)
+        log.log(`Verified all ${plan.length} documents in this backup. No uploads needed.`)
         return
     }
     log.log(`${options.dryRun ? 'Would import' : 'Ready to import'} ${pending.length} native document(s) ${options.toRoot ? 'into My files' : 'into their original folder paths'}.`)

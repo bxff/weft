@@ -58,7 +58,7 @@ function syncSteps() {
     get('handoff').hidden = get('restore').hidden || !checked.length || checked.some(box => !box.checked)
 }
 
-function renderRestore(report, folder, freshBackup) {
+function renderRestore(report, folder, freshBackup, blocker) {
     const key = report ? `${folder}:${report.scannedAt}:${report.saved}:${report.downloadComplete}:${freshBackup}` : null
     if (key === reportKey) return
     reportKey = key
@@ -70,12 +70,10 @@ function renderRestore(report, folder, freshBackup) {
     get('review-row').hidden = true
     get('existing-row').hidden = true
     const messages = get('restore-blocker')
-    const unsupported = report?.documents.filter(result => result.overUsbImportLimit || !allowedTypes.has(result.archiveType) && !result.error) ?? []
     if (!report) messages.textContent = 'Scan and save a backup to check which archives this wizard can guide you through importing.'
     else if (!report.downloadComplete) messages.textContent = report.verificationError
         || 'This backup is incomplete. Protect the unverified files before changing the tablet.'
-    else if (unsupported.length) messages.textContent =
-        `${unsupported.length} checked archive(s) need a separate verified import path. This wizard cannot guide the reset or setup for this backup.`
+    else if (blocker) messages.textContent = `Do not reset the tablet. ${blocker}`
     else {
         messages.textContent = freshBackup
             ? 'Every listed archive passed local checks and is within the documented USB import size limit. Back up again if you have edited any files or connected a different tablet since this copy.'
@@ -117,7 +115,7 @@ function render(state) {
     get('error').hidden = !state.error
     get('error').textContent = state.error ?? ''
     renderInventory(state)
-    renderRestore(state.report, state.output, state.freshBackup)
+    renderRestore(state.report, state.output, state.freshBackup, state.blocker)
 }
 
 async function act(name, body) {
