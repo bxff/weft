@@ -679,7 +679,7 @@ pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Ve
     if !same_catalogue(base, view) {
         return None;
     }
-    check_catalogue(base, structure)?;
+    let changes = check_catalogue(base, structure)?;
     let prior: Value = serde_json::from_slice(base).ok()?;
     let mut result: Value = serde_json::from_slice(structure).ok()?;
     let seen: Value = serde_json::from_slice(view).ok()?;
@@ -705,12 +705,18 @@ pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Ve
         &seen,
         &["sizeInBytes", "extraMetadata"],
     );
-    carry(
-        &mut result["cPages"],
-        &prior["cPages"],
-        &seen["cPages"],
-        &["lastOpened"],
-    );
+    // A page turn never reinstates a bookmark on a retired page.
+    if !seen["cPages"]["lastOpened"]["value"]
+        .as_str()
+        .is_some_and(|id| changes.retired.contains(id))
+    {
+        carry(
+            &mut result["cPages"],
+            &prior["cPages"],
+            &seen["cPages"],
+            &["lastOpened"],
+        );
+    }
     fn pages(doc: &Value) -> Option<HashMap<&str, &Value>> {
         doc["cPages"]["pages"]
             .as_array()?
@@ -1330,6 +1336,10 @@ fn a_native_page_addition_can_include_the_new_reading_position() {
     next["sizeInBytes"] = json!("1000");
     next["cPages"]["pages"][1]["verticalScroll"] = json!({"timestamp":"1:10","value":42});
     let validate = |v: &Value| check_catalogue(old.as_bytes(), v.to_string().as_bytes());
+    let retired = revise_pages(&added, vec![a.clone()], &a, None, Some(b.clone())).unwrap();
+    let merged = with_view(&added, &retired, next.to_string().as_bytes()).unwrap();
+    let merged: Value = serde_json::from_slice(&merged).unwrap();
+    assert_ne!(merged["cPages"]["lastOpened"]["value"], b);
     assert_eq!(validate(&next).unwrap().added, HashSet::from([b]));
     for (path, bad) in [
         (

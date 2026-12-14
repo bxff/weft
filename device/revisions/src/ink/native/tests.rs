@@ -704,7 +704,17 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
     let shifted = place(removed.clone(), 2, 17, 30.);
     let both = place(removed.clone(), 2, 17, 0.);
     let twice = place(restored.clone(), 2, 17, 0.);
+    // A writer can duplicate before the first sync, move and duplicate
+    // together, or move both copies in a single selection.
+    let mut cleared = read(&removed);
+    let second = cleared.items[&(2, 16)];
+    cleared.items.insert((2, 16), second.erase(second.header));
+    let cleared = cleared.write(&table, &table, 0).unwrap();
+    let shifted_pair = place(place(cleared.clone(), 2, 17, 40.), 2, 18, 60.);
     for (prior, draft, count) in [
+        (&blank, &copy, 2),
+        (&registered, &twice, 2),
+        (&copy, &shifted_pair, 2),
         (&registered, &copy, 2),
         (&erased, &restored, 1),
         (&copy, &removed, 1),
@@ -716,7 +726,13 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
             data: prior.clone(),
             ..Writer::default()
         };
-        stroke(&mut peer, (1, 20), (2, 15), 0, false);
+        stroke(
+            &mut peer,
+            (1, 20),
+            if prior == &blank { END } else { (2, 15) },
+            0,
+            false,
+        );
         for (a, b) in [(draft, &peer.data), (&peer.data, draft)] {
             let merged = merge(prior, a, b, false, &assets).unwrap();
             assert_eq!(live_lines(&merged).unwrap().len(), 1);
@@ -731,6 +747,11 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
             assert_eq!(merge(prior, a, &merged, false, &assets).unwrap(), merged);
         }
     }
+    for (a, b) in [(&shifted_pair, &removed), (&removed, &shifted_pair)] {
+        assert!(merge(&copy, a, b, false, &assets).is_none());
+    }
+    assert!(merge(&blank, &copy, &blank, true, &assets).is_none());
+    assert!(merge(&blank, &copy, &blank, false, &[]).is_none());
     assert!(merge(&erased, &restored, &deleted, true, &assets).is_none());
     assert!(merge(&erased, &restored, &deleted, false, &[]).is_none());
     assert!(merge(&registered, &copy, &erased, false, &assets).is_none());
@@ -757,13 +778,19 @@ fn photo_move_requires_a_proven_predecessor_and_matching_asset() {
         }
     }
     // Xochitl also writes the original placement ID after the geometry.
-    let mut native = first.clone();
-    native[erased.len()] += 3;
-    native[erased.len() + 26] += 3;
-    native.extend([0x5f, 2, 15]);
+    let moved_by_tablet = |mut page: Vec<u8>| {
+        let start = page.len() - (first.len() - erased.len());
+        page[start] += 3;
+        page[start + 26] += 3;
+        page.extend([0x5f, 2, 15]);
+        page
+    };
+    let native = moved_by_tablet(first.clone());
     assert!(crate::ink::images_bound(&native, &assets));
     assert_eq!(read(&native).write(&table, &table, 0).unwrap(), native);
     assert!(merge(&registered, &native, &live.data, false, &assets).is_some());
+    let native_again = moved_by_tablet(last.clone());
+    assert!(merge(&native, &native_again, &native, false, &assets).is_some());
     assert!(merge(&registered, &first, &live.data, false, &[]).is_none());
     assert!(merge(&registered, &first, &live.data, true, &assets).is_none());
     assert!(merge(&registered, &moved(2, f32::NAN), &live.data, false, &assets).is_none());

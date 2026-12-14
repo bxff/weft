@@ -262,6 +262,7 @@ impl<'a> Page<'a> {
         // An erase must name the original placement exactly. No inference
         // from a missing block or two visually similar photographs.
         let mut erased = HashSet::new();
+        let mut origins = HashMap::new();
         for (id, item) in &local.items {
             if item.header[3] != 15
                 || item.value != Value::Empty
@@ -291,6 +292,12 @@ impl<'a> Page<'a> {
             )?;
             p.verify()?;
             erased.insert(p.id);
+            // A tablet move may still name the first placement. Never
+            // infer a native predecessor from an ambiguous lineage.
+            origins
+                .entry((p.id, old.parent, p.stamp, p.origin.unwrap_or(*id)))
+                .and_modify(|source| *source = None)
+                .or_insert(Some(*id));
         }
         // An unbound image can only keep the same verified registration.
         let mut pinned = self
@@ -331,51 +338,40 @@ impl<'a> Page<'a> {
         let current = live_page.placements(&affected);
         let next = local.placements(&affected);
         for id in affected {
-            let Some(binding) = old.get(&id) else {
+            if let Some(binding) = old.get(&id) {
+                require(live.get(&id) == Some(binding) && incoming.get(&id) == Some(binding))?;
+                if current.get(&id) == next.get(&id) {
+                    continue;
+                }
+                require(current.get(&id) == prior.get(&id))?;
+                if !placed.remove(&id) {
+                    continue;
+                }
+                verified_entry(binding, &verified)?;
+            } else {
                 // Never activate an existing orphan with a fresh registration.
                 require(
-                    !erased.contains(&id)
-                        && !prior.contains_key(&id)
-                        && !current.contains_key(&id)
-                        && next.get(&id)?.len() == 1,
+                    !erased.contains(&id) && !prior.contains_key(&id) && !current.contains_key(&id),
                 )?;
-                continue;
-            };
-            require(live.get(&id) == Some(binding) && incoming.get(&id) == Some(binding))?;
-            if current.get(&id) == next.get(&id) {
-                continue;
-            }
-            require(current.get(&id) == prior.get(&id))?;
-            if placed.remove(&id) {
-                verified_entry(binding, &verified)?;
-                require(!observed)?;
-                // Undo and copy append fresh placements. Only a move also
-                // retires a placement, and needs an exact predecessor.
-                let mut sources = HashMap::new();
-                if erased.contains(&id) {
-                    for (&key, source) in prior.get(&id)? {
-                        if local.items.get(&key)?.value == Value::Empty {
-                            let Value::Image(p) = source.value else {
-                                return None;
-                            };
-                            require(sources.insert((source.parent, p.stamp), key).is_none())?;
-                        }
-                    }
+                if next.get(&id)?.len() == 1 {
+                    continue;
                 }
-                for (&key, item) in next.get(&id)? {
-                    if base.items.contains_key(&key) {
-                        continue;
-                    }
-                    let Value::Image(p) = item.value else {
-                        return None;
-                    };
-                    require(p.time == key)?;
-                    if erased.contains(&id) {
-                        let from = sources.remove(&(item.parent, p.stamp))?;
-                        require(key.1 > from.1)?;
-                    } else {
-                        require(p.origin.is_none())?;
-                    }
+            }
+            // Browser moves, copies and Undo all append fresh items. Their
+            // shared UUID stamp identifies the file, not the erased item.
+            // Exact tombstones were checked independently above.
+            require(!observed)?;
+            for (&key, item) in next.get(&id)? {
+                if base.items.contains_key(&key) {
+                    continue;
+                }
+                let Value::Image(p) = item.value else {
+                    return None;
+                };
+                require(p.time == key)?;
+                if let Some(origin) = p.origin {
+                    let from = origins.remove(&(id, item.parent, p.stamp, origin))??;
+                    require(key.1 > from.1)?;
                 }
             }
         }
