@@ -98,6 +98,7 @@ import {
     DEVICE_TEXT_LEFT_MARGIN_INK,
 } from './text-metrics'
 import { computeAnchorOffsets } from './text-anchor-layout'
+import { imageTexture, imageVertices } from './image-texture'
 import { CanvasHistory, guardHistory, isReplayingHistory } from './canvas-history'
 import { ProjectionFontLoader, type ProjectionFamily, type ProjectionFontKey } from './projection-fonts'
 import { measureRichProjection, richProjection } from './richtext-projection'
@@ -1178,8 +1179,8 @@ export class StudioController {
                 meta: { ...meta, rmPointData, rmColor, rmThicknessScale, rmTool, rmPenColor, rmArgb } }
         }
         if (previous.type === 'image' && next.type === 'image') {
-            const { assetId, w, h } = previous.props
-            return { ...next, ...geometry, props: { ...next.props, assetId, w, h },
+            const { assetId, w, h, crop, flipX, flipY } = previous.props
+            return { ...next, ...geometry, props: { ...next.props, assetId, w, h, crop, flipX, flipY },
                 meta: { ...meta, weftNativeImageUuid: previous.meta.weftNativeImageUuid } }
         }
         return next
@@ -1198,7 +1199,9 @@ export class StudioController {
         }
     }
 
-    private renderInkItems(excluded: Set<string>): void {
+    private readonly insertingPhotos = new Set<string>()
+
+    private renderInkItems(excluded: Set<string>, localPhoto?: string): void {
         const _t = performance.now()
         const doc = this.session.document
         const resolver = new RefResolver(doc)
@@ -1237,6 +1240,7 @@ export class StudioController {
                     gaps.push({ start: pendingStart, end: records.length, upper: live.index })
                     pendingStart = records.length
                 }
+                if (localPhoto) continue
                 const prev = this.inkShapeOff.get(key) ?? NO_ANCHOR
                 const lineSource = this.inkLineSources.get(key)
                 const lineChanged = item.kind === 'line' && live.type === 'draw' &&
@@ -1258,6 +1262,7 @@ export class StudioController {
                         ? this.createNativeImageAsset(item.filename, geometry?.w ?? live.props.w, geometry?.h ?? live.props.h)
                         : live.props.assetId
                     const uuid = bytesToUuidLE(item.uuid.value)
+                    const texture = imageTexture(item.vertices) ?? { crop: null, flipX: false, flipY: false }
                     const geometryChanged = geometry && (live.x !== geometry.x || live.y !== geometry.y ||
                         live.rotation !== geometry.rotation || live.props.w !== geometry.w || live.props.h !== geometry.h)
                     const previousQuad = this.inkImageSources.get(key)?.vertices
@@ -1268,7 +1273,7 @@ export class StudioController {
                     if (assetId !== live.props.assetId || live.meta.weftNativeImageUuid !== uuid ||
                         prev.dx !== off.dx || prev.dy !== off.dy || geometryChanged || sourceGeometryChanged) {
                         const { w, h, ...position } = geometry ?? { w: live.props.w, h: live.props.h }
-                        change = { id: existing, type: 'image', ...position, props: { w, h, assetId },
+                        change = { id: existing, type: 'image', ...position, props: { w, h, assetId, ...texture },
                             meta: { ...live.meta, weftNativeImageUuid: uuid, weftAnchorX: off.dx, weftAnchorY: off.dy,
                                 ...(sourceGeometryChanged &&
                                     { weftNativeGeometry: Number(live.meta.weftNativeGeometry ?? 0) + 1 }) } }
@@ -1291,6 +1296,10 @@ export class StudioController {
                 if (item.kind === 'line') this.inkLineSources.set(key, item)
                 continue
             }
+            // A rebase may refresh the page before the local commit returns.
+            // Leave this one placement for its own user-sourced Undo step.
+            if (localPhoto ? item.kind !== 'image' || item.filename !== localPhoto :
+                item.kind === 'image' && item.filename && this.insertingPhotos.has(item.filename)) continue
             const id = createShapeId()
             const record = item.kind === 'image' ? this.imageRecord(id, item, off) : lineToDrawShape(id, item)
             if (!record) continue
@@ -1332,6 +1341,7 @@ export class StudioController {
         if (records.length) {
             const shapes = records.map(({ shape }) => shape)
             const room = this.editor.options.maxShapesPerPage - this.editor.getCurrentPageShapeIds().size
+            if (localPhoto) this.editor.markHistoryStoppingPoint('insert photo')
             this.editor.createShapes(shapes)
             if (room > 0 && shapes.length > room) {
                 // The SDK rejects oversized batches atomically. Before the mixed
@@ -1367,7 +1377,7 @@ export class StudioController {
             }
         }
         console.debug(`weft:render ink-createShapes +${(performance.now() - _c).toFixed(0)}ms`)
-        this.syncDeviceTextShape()
+        if (!localPhoto) this.syncDeviceTextShape()
     }
 
     private nativePointsInParent(
@@ -1401,11 +1411,6 @@ export class StudioController {
         return { x: top!.x, y: top!.y, rotation: Math.atan2(dy, dx), w, h }
     }
 
-    /**
-     * Embedded image (E26): placement quad in ink units, pixel bytes served
-     * from the page's asset dir by the daemon. Read-only in tldraw for now
-     * (meta.rmBrush keeps it out of local-edit projection).
-     */
     private imageRecord(
         id: TLShapeId,
         item: { filename: string | null; vertices: number[]; uuid: { value: Uint8Array } },
@@ -1425,7 +1430,7 @@ export class StudioController {
             id,
             type: 'image',
             ...position,
-            props: { assetId, w, h },
+            props: { assetId, w, h, ...imageTexture(item.vertices) },
             meta: { rmBrush: 'rm-image', weftNativeImageUuid: bytesToUuidLE(item.uuid.value),
                 weftAnchorX: anchorOff?.dx ?? 0, weftAnchorY: anchorOff?.dy ?? 0 },
         }
@@ -1536,11 +1541,7 @@ export class StudioController {
         }
         if (record.meta.rmBrush && before && record.x === before.x && record.y === before.y &&
             record.rotation === before.rotation && record.parentId === before.parentId) {
-            if (record.type === 'draw' && before.type === 'draw' &&
-                record.props.segments === before.props.segments && record.props.scaleX === before.props.scaleX &&
-                record.props.scaleY === before.props.scaleY) return
-            if (record.type === 'image' && before.type === 'image' &&
-                record.props.w === before.props.w && record.props.h === before.props.h) return
+            if (sameNativeShapeGeometry(before, record)) return
         }
         if (record.meta.rmBrush) {
             if (record.type === 'image' && record.meta.rmBrush === 'rm-image') {
@@ -2462,8 +2463,13 @@ export class StudioController {
                     ...(target ? { layer: target.ref } : {}),
                     vertices: [x0, y0, 0, 0, x0 + w, y0, 1, 0, x0 + w, y0 + h, 1, 1, x0, y0 + h, 0, 1],
                 }
-                await this.session.insertJournalImage(placement, bytes)
-                if (ownerIsCurrent()) this.remote(() => this.renderInkItems(this.ownedItemKeys()))
+                this.insertingPhotos.add(filename)
+                try {
+                    await this.session.insertJournalImage(placement, bytes)
+                    if (ownerIsCurrent()) this.renderInkItems(this.ownedItemKeys(), filename)
+                } finally {
+                    this.insertingPhotos.delete(filename)
+                }
             }
             return this.trackCommand(insert()).catch(() => {
                 if (!this.disposed) this.opts.notebook.status({ error: 'Couldn’t add this image. Paste or drop it again to retry.' })
@@ -2480,7 +2486,9 @@ export class StudioController {
         if (!entry) return null
         const [key, owner] = entry
         const item = itemFromKey(key)
-        const props = shape.props as { w: number; h: number }
+        const source = this.inkImageSources.get(key)
+        if (!source) return null
+        const props = shape.props
         const t = this.editor.getShapePageTransform(shape)
         const off = this.inkShapeOff.get(key) ?? NO_ANCHOR
         const corners = mapToRmSpace(
@@ -2493,16 +2501,9 @@ export class StudioController {
             { x: shape.x, y: shape.y, rotation: shape.rotation,
                 m: [t.a, t.b, t.c, t.d, t.e - off.dx * RM_SCALE, t.f - off.dy * RM_SCALE] },
         )
-        const uv = [
-            [0, 0],
-            [1, 0],
-            [1, 1],
-            [0, 1],
-        ]
-        const vertices = corners.flatMap((c, i) => [c.x, c.y, uv[i]![0]!, uv[i]![1]!])
+        const vertices = imageVertices(source.vertices, corners, props)
         if (owner === shape.id) return { type: 'move-image', item, vertices }
-        const source = this.inkImageSources.get(key)
-        return source ? { type: 'copy-ink', item, source: { ...source, vertices } } : null
+        return { type: 'copy-ink', item, source: { ...source, vertices } }
     }
 
     /** Keep the exact replacement bound to its editor ID and Undo history.
@@ -3419,7 +3420,9 @@ function sameTransform(a: Mat, b: Mat): boolean {
 
 function sameNativeShapeGeometry(before: TLShape, after: TLShape): boolean {
     if (before.type === 'image' && after.type === 'image') {
-        return before.props.w === after.props.w && before.props.h === after.props.h
+        return before.props.w === after.props.w && before.props.h === after.props.h &&
+            before.props.flipX === after.props.flipX && before.props.flipY === after.props.flipY &&
+            isEqual(before.props.crop, after.props.crop)
     }
     if (before.type === 'draw' && after.type === 'draw') {
         return before.props.segments === after.props.segments &&

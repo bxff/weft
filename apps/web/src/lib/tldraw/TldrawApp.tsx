@@ -15,6 +15,18 @@ import {
     AssetToolbarItem,
     CheckBoxToolbarItem,
     CloudToolbarItem,
+    CommandPaletteActionGroup,
+    CommandPaletteArrangeGroup,
+    CommandPaletteEditGroup,
+    CommandPaletteExportGroup,
+    CommandPaletteHelpGroup,
+    CommandPalettePreferencesGroup,
+    CommandPaletteSelectionGroup,
+    CommandPaletteStylesGroup,
+    CommandPaletteToolsGroup,
+    CommandPaletteViewGroup,
+    DefaultCommandPalette,
+    DefaultImageToolbar,
     DefaultKeyboardShortcutsDialog,
     DefaultKeyboardShortcutsDialogContent,
     DefaultMainMenuContent,
@@ -45,17 +57,22 @@ import {
     TldrawUiDropdownMenuContent,
     TldrawUiDropdownMenuRoot,
     TldrawUiDropdownMenuTrigger,
+    TldrawUiMenuActionItem,
     TldrawUiMenuContextProvider,
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
     TldrawUiMenuToolItem,
     TldrawUiMenuSubmenu,
+    TldrawUiToolbarButton,
     TrapezoidToolbarItem,
     TriangleToolbarItem,
     XBoxToolbarItem,
+    useActions,
     useEditor,
+    useReadonly,
     useValue,
     type Editor,
+    type TLUiCommandPaletteProps,
     type TLUiKeyboardShortcutsDialogProps,
     type TLUiOverrides,
 } from 'tldraw'
@@ -99,6 +116,10 @@ const uiOverrides: TLUiOverrides = {
     actions(editor, actions) {
         // embeds can never exist on e-ink.
         delete actions['insert-embed']
+        delete actions['image-replace']
+        // Alt+Right would create an SDK page outside this notebook.
+        delete actions['change-page-next']
+        delete actions['change-page-prev']
         // device text: create the typed-text column if absent, then edit it.
         actions['insert-device-text'] = {
             id: 'insert-device-text',
@@ -128,6 +149,7 @@ import { RM_SCALE } from '@weft/rm-ink'
 const editorOptions: Partial<TldrawOptions> = {
     ...weftRendererOptions.options,
     actionShortcutsLocation: 'toolbar',
+    maxPages: 1,
     onBeforeCopyToClipboard: ({ operation, content }) =>
         operation === 'cut' && !canPaste(content) ? false : content,
 }
@@ -180,6 +202,52 @@ function WeftToolbar() {
             <ArrowDownToolbarItem />
             <LaserToolbarItem />
         </DefaultToolbar>
+    )
+}
+
+// Native photos have rectangular texture coordinates, with no mask, alt
+// text or replace-in-place operation. Offer the same edits in both menus.
+function PhotoToolbar() {
+    const editor = useEditor()
+    const actions = useActions()
+    const readonly = useReadonly()
+    const cropping = useValue('cropping', () => editor.isIn('select.crop'), [editor])
+    return (
+        <DefaultImageToolbar>
+            {cropping ? (
+                <TldrawUiToolbarButton type="icon" title="Confirm" data-testid="tool.image-crop-confirm"
+                    onClick={() => { editor.setCroppingShape(null); editor.setCurrentTool('select.idle') }}>
+                    <TldrawUiButtonIcon small icon="check" />
+                </TldrawUiToolbarButton>
+            ) : <>
+                {!readonly && <TldrawUiToolbarButton type="icon" title="Crop image" data-testid="tool.image-crop"
+                    onClick={() => actions['crop-image']!.onSelect('image-toolbar')}>
+                    <TldrawUiButtonIcon small icon="crop" />
+                </TldrawUiToolbarButton>}
+                <TldrawUiToolbarButton type="icon" title="Download original" data-testid="tool.image-download"
+                    onClick={() => actions['download-original']!.onSelect('image-toolbar')}>
+                    <TldrawUiButtonIcon small icon="download" />
+                </TldrawUiToolbarButton>
+            </>}
+        </DefaultImageToolbar>
+    )
+}
+
+function WeftCommandPalette(props: TLUiCommandPaletteProps) {
+    return (
+        <DefaultCommandPalette {...props}>
+            <CommandPaletteSelectionGroup />
+            <CommandPaletteArrangeGroup />
+            <TldrawUiMenuActionItem actionId="crop-image" />
+            <CommandPaletteStylesGroup />
+            <CommandPaletteEditGroup />
+            <CommandPaletteViewGroup />
+            <CommandPaletteExportGroup />
+            <CommandPaletteToolsGroup />
+            <CommandPalettePreferencesGroup />
+            <CommandPaletteHelpGroup />
+            <CommandPaletteActionGroup />
+        </DefaultCommandPalette>
     )
 }
 
@@ -585,6 +653,8 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget }: Tldraw
             // the default toolbar + the device-text button (typed-text
             // column entry point, discoverable like any other tool)
             Toolbar: WeftToolbar,
+            ImageToolbar: PhotoToolbar,
+            CommandPalette: WeftCommandPalette,
             KeyboardShortcutsDialog: WeftKeyboardShortcutsDialog,
             // The notebook header supplies the editor menu.
             MenuPanel: null,

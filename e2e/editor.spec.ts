@@ -598,9 +598,19 @@ test('a list and an image survive reopening on another device', async ({ page, b
     await canvas(page).dispatchEvent('drop', {
         dataTransfer, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2,
     })
-    await expect(page.locator('[data-shape-type=image]')).toHaveCount(1)
+    const image = page.locator('[data-shape-type=image]')
+    await expect(image).toHaveCount(1)
+    await replay(page, 'Undo')
+    await expect(image).toHaveCount(0)
+    await expect(page.locator('[data-shape-type=device-text]')).toContainText('Child')
+    await replay(page, 'Redo')
+    await expect(image).toHaveCount(1)
+    await image.click()
+    await page.keyboard.press('Shift+h')
     await button(page, 'Close').click()
     await openNotebook(page, 'Field notes')
+    const photo = [...RmDocument.parse(await downloadPage(page)).tree().walk()].find(([, item]) => item.kind === 'image')?.[1]
+    expect(photo?.kind === 'image' && photo.vertices.filter((_, i) => i % 4 === 2)).toEqual([1, 0, 0, 1])
     await eraseAndRestore(page, 'image')
     await button(page, 'Close').click()
     await expect(button(page, 'Field notes')).toBeVisible()
