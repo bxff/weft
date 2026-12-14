@@ -293,7 +293,8 @@ impl Changes {
         draft: &[u8],
         live: &[u8],
     ) -> Result<(), &'static str> {
-        let chosen = match crate::catalogue::views(live, draft)? {
+        let combined;
+        let chosen = match crate::catalogue::views(live, draft).ok().flatten() {
             Some(std::cmp::Ordering::Greater) => live,
             Some(_) if live == base => draft,
             Some(std::cmp::Ordering::Less) => draft,
@@ -301,7 +302,12 @@ impl Changes {
             None if live == base && crate::catalogue::check_catalogue(live, draft).is_some() => {
                 draft
             }
-            None => return Err(OVERLAP),
+            None => {
+                combined = crate::catalogue::with_view(base, live, draft)
+                    .or_else(|| crate::catalogue::with_view(base, draft, live))
+                    .ok_or(OVERLAP)?;
+                &combined
+            }
         };
         self.patch("content".into(), Some(live), Some(chosen), true)?;
         self.1 = hash(Some(base)).zip(hash(Some(draft)));
@@ -1073,13 +1079,9 @@ impl History {
         // Old receipts replay exactly. New resolutions can only name
         // files the draft changed, even within a single page.
         let check = proposal && !files.is_empty();
-        if check
-            && files.get("content").is_some_and(|f| {
-                f.value.is_none()
-                    || f.value != self.version(parent, "content")
-                        && f.value != self.version(source, "content")
-            })
-        {
+        // prepare checks the base and source used by resolve_catalogue.
+        // Its result may carry a verified cursor from the other editor.
+        if check && files.get("content").is_some_and(|f| f.value.is_none()) {
             return Err("A merge cannot replace the catalogue");
         }
         let verified = |group: &str| {
@@ -1922,24 +1924,35 @@ impl History {
             listed(&bytes, required)?;
             return Ok(vec![]);
         }
-        let (catalogue, edits) = if local == prior {
-            (source, parent)
+        let (catalogue, edits, compared) = if local == prior {
+            (source, parent, base.as_str())
         } else if incoming == prior {
-            (parent, source)
+            (parent, source, base.as_str())
         } else {
-            // A merge can acknowledge a second view of the same notebook.
-            // It must keep the published catalogue, even on a delayed retry.
-            let Some(bytes) = content else {
+            // resolve_catalogue verifies against the common base which
+            // writer changed structure. Check page membership on both
+            // sides here, including retirement and newly required ink.
+            let Some(bytes) = content.as_ref() else {
                 return Ok(vec![source.to_owned(), parent.to_owned()]);
             };
-            if hash(Some(&bytes)) != incoming
-                || hash(original.as_deref()) != local
-                || !original.is_some_and(|live| crate::catalogue::same_catalogue(&live, &bytes))
-            {
+            let live = original.as_deref().ok_or(STALE)?;
+            if hash(Some(bytes)) != incoming || hash(Some(live)) != local {
                 return Err(OVERLAP);
             }
-            listed(&bytes, changed(source, parent))?;
-            return Ok(vec![]);
+            if crate::catalogue::same_catalogue(live, bytes) {
+                listed(bytes, changed(source, parent))?;
+                return Ok(vec![]);
+            }
+            if crate::catalogue::check_catalogue(live, bytes).is_none() {
+                crate::catalogue::check_catalogue(bytes, live).ok_or(OVERLAP)?;
+                crate::catalogue::same_background(
+                    bytes,
+                    live,
+                    changed(source, parent).into_iter(),
+                )?;
+                return Ok(vec![]);
+            }
+            (source, parent, parent)
         };
         let required = changed(edits, catalogue);
         // The companion can install an added notebook page only if this
@@ -1970,7 +1983,9 @@ impl History {
         };
         if incoming_catalogue {
             let old = original.as_deref().ok_or(STALE)?;
-            if hash(Some(old)) != prior || hash(Some(&bytes)) != incoming {
+            if hash(Some(old)) != self.version(compared, "content")
+                || hash(Some(&bytes)) != incoming
+            {
                 return Err(STALE);
             }
             // A view with fewer author slots keeps the live catalogue.
@@ -1992,7 +2007,7 @@ impl History {
         }
         if !required.is_empty() {
             self.check_background(
-                &base,
+                compared,
                 catalogue,
                 original,
                 Some(bytes),

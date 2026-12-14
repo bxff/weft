@@ -509,7 +509,7 @@ fn pen_setting(key: &str) -> bool {
 // Author numbers are local to a catalogue. Compare structural registers by
 // author UUID and clock. A scroll position or pen preset can change without
 // changing any page. Keep the original bytes in the writer's history.
-fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
+fn structure(mut doc: Value, canonical: bool) -> Option<(Value, HashSet<String>)> {
     let order = document_order(&doc)?;
     if let Some(cover) = doc.get("coverPageNumber") {
         if !(-1..order.len() as i64).contains(&cover.as_i64()?) {
@@ -568,7 +568,10 @@ fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
             return None;
         }
         if slot != 0 {
-            r["timestamp"] = format!("{}:{n}", slots.get(&slot)?).into();
+            let name = slots.get(&slot)?;
+            if canonical {
+                r["timestamp"] = format!("{name}:{n}").into();
+            }
         }
         Some(())
     };
@@ -578,7 +581,9 @@ fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
     if let Some(mut opened) = group.remove("lastOpened") {
         normalize(&mut opened)?;
         let id = opened["value"].as_str()?;
-        if !id.is_empty() && !uuid(id) {
+        if !id.is_empty()
+            && (!uuid(id) || !group["pages"].as_array()?.iter().any(|p| p["id"] == id))
+        {
             return None;
         }
     }
@@ -625,7 +630,13 @@ fn structure(mut doc: Value) -> Option<(Value, HashSet<String>)> {
             _ => (true, position(page)),
         }
     }
-    pages.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    if canonical {
+        pages.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
+    } else {
+        // Structural edits require the original ordered author table and
+        // numeric register clocks. Only validated view state was removed.
+        group.insert("uuids".into(), registry);
+    }
     Some((doc, names))
 }
 
@@ -641,7 +652,7 @@ fn compare_views(
     allow_cover: bool,
 ) -> Result<Option<std::cmp::Ordering>, &'static str> {
     let parse = |v| {
-        let (mut doc, authors) = structure(serde_json::from_slice(v).ok()?)?;
+        let (mut doc, authors) = structure(serde_json::from_slice(v).ok()?, true)?;
         // A one-sided cover choice can change independently of page order.
         // Concurrent different choices still require a decision.
         if allow_cover {
@@ -662,6 +673,70 @@ pub(crate) fn same_catalogue(left: &[u8], right: &[u8]) -> bool {
     matches!(views(left, right), Ok(Some(_)))
 }
 
+// One editor changed the page list, while the other only read the
+// notebook. Only carry registers across a proven, unchanged slot mapping.
+pub(crate) fn with_view(base: &[u8], structure: &[u8], view: &[u8]) -> Option<Vec<u8>> {
+    if !same_catalogue(base, view) {
+        return None;
+    }
+    check_catalogue(base, structure)?;
+    let prior: Value = serde_json::from_slice(base).ok()?;
+    let mut result: Value = serde_json::from_slice(structure).ok()?;
+    let seen: Value = serde_json::from_slice(view).ok()?;
+    if prior["cPages"]["uuids"] != seen["cPages"]["uuids"]
+        || !result["cPages"]["uuids"]
+            .as_array()?
+            .starts_with(prior["cPages"]["uuids"].as_array()?)
+    {
+        return None;
+    }
+    let carry = |to: &mut Value, old: &Value, from: &Value, fields: &[&str]| {
+        for &key in fields {
+            if to.get(key) == old.get(key) && from.get(key) != old.get(key) {
+                if let Some(value) = from.get(key) {
+                    to[key] = value.clone();
+                }
+            }
+        }
+    };
+    carry(
+        &mut result,
+        &prior,
+        &seen,
+        &["sizeInBytes", "extraMetadata"],
+    );
+    carry(
+        &mut result["cPages"],
+        &prior["cPages"],
+        &seen["cPages"],
+        &["lastOpened"],
+    );
+    fn pages(doc: &Value) -> Option<HashMap<&str, &Value>> {
+        doc["cPages"]["pages"]
+            .as_array()?
+            .iter()
+            .map(|p| Some((p["id"].as_str()?, p)))
+            .collect()
+    }
+    let previous = pages(&prior)?;
+    let read = pages(&seen)?;
+    for entry in result["cPages"]["pages"].as_array_mut()? {
+        let id = entry["id"].as_str()?;
+        if let Some(&old) = previous.get(id) {
+            carry(
+                entry,
+                old,
+                read.get(id)?,
+                &["modifed", "scrollTime", "verticalScroll"],
+            );
+        }
+    }
+    let bytes = serde_json::to_vec(&result).ok()?;
+    check_catalogue(structure, &bytes)?;
+    check_catalogue(view, &bytes)?;
+    Some(bytes)
+}
+
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     if compare_views(prior, next, true)
@@ -672,6 +747,13 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     }
     let mut old: Value = serde_json::from_slice(prior).ok()?;
     let mut new: Value = serde_json::from_slice(next).ok()?;
+    // A native save can open the new page, update the file size, or scroll
+    // at the same time. Do not waive any difference on an unknown layout.
+    if let (Some((a, _)), Some((b, _))) =
+        (structure(old.clone(), false), structure(new.clone(), false))
+    {
+        (old, new) = (a, b);
+    }
     let cover = |v: &Value| {
         let ids = live_order(v)?;
         if v.get("pageCount")
@@ -1221,5 +1303,47 @@ fn reorder_preserves_cover_and_retired_pages_across_offline_moves() {
             check_catalogue(&original, changed.to_string().as_bytes()).is_none(),
             "{path}"
         );
+    }
+}
+
+#[test]
+fn a_native_page_addition_can_include_the_new_reading_position() {
+    let [a, b] = [1, 2].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let files = new_catalogue(
+        json!({"name":"A","parent":"","createdTime":1,"pages":[{"id":a}]})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let (_, doc): (Value, Value) = serde_json::from_slice(&files).unwrap();
+    let old = doc.to_string();
+    let added = revise_pages(
+        old.as_bytes(),
+        vec![a.clone(), b.clone()],
+        &a,
+        Some(b.clone()),
+        None,
+    )
+    .unwrap();
+    let mut next: Value = serde_json::from_slice(&added).unwrap();
+    next["cPages"]["lastOpened"] = json!({"timestamp":"1:9","value":b});
+    next["sizeInBytes"] = json!("1000");
+    next["cPages"]["pages"][1]["verticalScroll"] = json!({"timestamp":"1:10","value":42});
+    let validate = |v: &Value| check_catalogue(old.as_bytes(), v.to_string().as_bytes());
+    assert_eq!(validate(&next).unwrap().added, HashSet::from([b]));
+    for (path, bad) in [
+        (
+            "/cPages/lastOpened/value",
+            json!("20000000-0000-4000-8000-000000000000"),
+        ),
+        ("/cPages/lastOpened/timestamp", json!("7:9")),
+        ("/cPages/pages/1/verticalScroll/value", json!("bad")),
+        ("/cPages/pages/1/idx/timestamp", json!("1:1")),
+        ("/cPages/pages/0/template/value", json!("Grid")),
+        ("/sizeInBytes", json!("-1")),
+    ] {
+        let mut invalid = next.clone();
+        *invalid.pointer_mut(path).unwrap() = bad;
+        assert!(validate(&invalid).is_none(), "{path}");
     }
 }

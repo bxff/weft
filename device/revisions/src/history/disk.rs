@@ -1602,3 +1602,54 @@ fn cover_receipt_survives_only_the_same_key_and_image() -> io::Result<()> {
     assert!(rotated.begin_cover("a")?);
     Ok(())
 }
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn a_template_and_a_page_turn_merge_in_both_orders() -> io::Result<()> {
+    use crate::catalogue::{new_catalogue, set_template};
+    use serde_json::{json, Value};
+    let [a, b, actor] = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let files = new_catalogue(
+        json!({"name":"A","parent":"","createdTime":1,"pages":[{"id":a},{"id":b}]})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    let (_, mut doc): (Value, Value) = serde_json::from_slice(&files)?;
+    let base = serde_json::to_vec(&doc)?;
+    let grid = set_template(&base, &a, "Grid", &actor).unwrap();
+    let lined = set_template(&base, &a, "Lines", &actor).unwrap();
+    assert!(Changes::new()
+        .resolve_catalogue(&base, &grid, &lined)
+        .is_err());
+    doc["cPages"]["lastOpened"] = json!({"timestamp":"1:9","value":b});
+    let read = serde_json::to_vec(&doc)?;
+    for (first, second) in [(&grid, &read), (&read, &grid)] {
+        let dir = tempfile::tempdir()?;
+        let open = || Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+        let mut log = open()?;
+        let (live, writer) = ("01".repeat(16), "02".repeat(16));
+        let root = save(&mut log, &live, ROOT, Action::Edit, ("content", &base));
+        let source = save(
+            &mut log,
+            &writer,
+            &root,
+            Action::Replica,
+            ("content", second),
+        );
+        save(&mut log, &live, &root, Action::Edit, ("content", first));
+        let (_, packet) = log.prepare_merge(&source)?.unwrap();
+        let merged = Vault::id(&packet);
+        log.submission(&merged, &packet)?;
+        log.append(&merged, &packet)?;
+        drop(log);
+        let log = open()?;
+        let bytes = log.read(&merged, "content")?.unwrap();
+        let out: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(out["cPages"]["lastOpened"], doc["cPages"]["lastOpened"]);
+        assert_eq!(out["cPages"]["pages"][0]["template"]["value"], "Grid");
+        assert!(crate::catalogue::check_catalogue(second, &bytes).is_some());
+        assert!(log.prepare_merge(&source)?.is_none());
+    }
+    Ok(())
+}
