@@ -1,0 +1,58 @@
+import { expect, test } from 'bun:test'
+import { Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
+import { RmDocument } from '@weft/rm-format'
+import { RM_SCALE } from '@weft/rm-ink'
+import type { LocalOp } from '@weft/sync-engine'
+import { applyOps } from '../../../../../packages/sync-engine/src/apply-ops'
+import { StudioController } from './controller'
+
+const authorUuid = 'c8050a7c-9999-4999-a999-000000000001'
+const vertices = [{ x: 0, y: 0 }, { x: 200, y: 0 }, { x: 200, y: 150 }, { x: 0, y: 150 }]
+
+function project(type: string, props: object, geometry: unknown) {
+    const overlay = { shapes: [] }
+    const controller = Object.assign(Object.create(StudioController.prototype), {
+        editor: {
+            getShapePageTransform: () => Mat.Translate(0, 0),
+            getShapeGeometry: () => geometry,
+            getBindingsFromShape: () => [],
+        },
+        overlayLayers: new Map(), session: { currentOverlay: overlay },
+    })
+    const shape = { id: 'shape:demo', type, parentId: 'page:p', x: 0, y: 0, rotation: 0, props }
+    const op: LocalOp = controller.projectShape(shape, undefined, undefined, { ts: 1, actor: authorUuid })
+    if (op.type !== 'upsert-shape') throw Error('Missing shape')
+    const doc = RmDocument.empty(authorUuid)
+    applyOps(doc, overlay, [op], { authorUuid })
+    return [...RmDocument.parse(doc.serialize()).tree().walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points] : [])
+}
+
+test('every geometry includes native interior ink independent of outline style', () => {
+    for (const [geo, def] of Object.entries(defaultGeoTypeDefinitions)) {
+        for (const dash of ['draw', 'solid', 'dotted', 'dashed']) {
+            const props = { geo, dash, fill: 'solid', scale: 1, size: 'm', growY: 0, w: 200, h: 150, color: 'red' }
+            const geometry = def.getPath(200, 150, { id: 'shape:demo', props } as TLGeoShape, 3.5).toGeometry()
+            const lines = project('geo', props, geometry)
+            expect(lines.some(line => line.some((p, i) => {
+                const q = line[i + 1]
+                return q && p.y === q.y && p.y * RM_SCALE > 55 && p.y * RM_SCALE < 95 &&
+                    Math.min(p.x, q.x) * RM_SCALE < 100 && Math.max(p.x, q.x) * RM_SCALE > 100
+            })), geo + ' / ' + dash).toBe(true)
+        }
+    }
+})
+
+test('only closed freehand paths, sticky notes and closed arrowheads get fill ink', () => {
+    const path = b64Vecs.encodePoints(vertices.map(p => ({ ...p, z: 0.5 })))
+    const draw = { size: 'm', dash: 'solid', isComplete: true, segments: [{ type: 'free', path }] }
+    const line = { vertices: vertices.slice(0, 2) }
+    expect(project('note', {}, { vertices, isClosed: true }).length).toBeGreaterThan(1)
+    for (const fill of ['none', 'solid', 'pattern', 'semi']) {
+        expect(project('draw', { ...draw, fill, isClosed: false }, null)).toHaveLength(1)
+        expect(project('draw', { ...draw, fill, isClosed: true }, null).length > 1).toBe(fill !== 'none')
+        expect(project('arrow', { fill, arrowheadEnd: 'arrow' }, line)).toHaveLength(2)
+        for (const arrowheadEnd of ['triangle', 'dot', 'square', 'diamond', 'inverted']) {
+            expect(project('arrow', { fill, arrowheadEnd }, line).length > 2).toBe(fill !== 'none')
+        }
+    }
+})

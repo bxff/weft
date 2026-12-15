@@ -305,6 +305,35 @@ async function downloadPage(page: Page) {
     return readFile(await file.path())
 }
 
+test('a sketch rectangle keeps interior ink in the native download after reopening', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Filled')
+    await openNotebook(page, 'Filled')
+    const box = (await canvas(page).boundingBox())!
+    const x = box.x + box.width / 2
+    await page.keyboard.press('r')
+    await page.getByTestId('style.fill.solid').click()
+    await page.getByTestId('style.dash.draw').click()
+    await page.mouse.move(x - 100, box.y + 200)
+    await page.mouse.down()
+    await page.mouse.move(x + 100, box.y + 350, { steps: 8 })
+    await page.mouse.up()
+    await expect(page.locator('.tl-shape[data-shape-type=geo]')).toHaveCount(1)
+    await button(page, 'Close').click()
+    await openNotebook(page, 'Filled')
+    const scene = RmDocument.parse(await downloadPage(page)).tree()
+    const lines = [...scene.walk()].flatMap(([, item]) => item.kind === 'line' ? [item.points] : [])
+    const xs = lines.flat().map(p => p.x), ys = lines.flat().map(p => p.y)
+    const center = (Math.min(...xs) + Math.max(...xs)) / 2
+    const top = Math.min(...ys), height = Math.max(...ys) - top
+    const crossings = lines.flatMap(line => line.filter((p, i) => {
+        const q = line[i + 1]
+        return q && p.y === q.y && p.y > top + height / 3 && p.y < top + height * 2 / 3 &&
+            Math.min(p.x, q.x) < center && center < Math.max(p.x, q.x)
+    }))
+    expect(crossings.length).toBeGreaterThan(2)
+})
+
 test('draw, undo, redo and download the current native page', async ({ page }) => {
     await createLibrary(page)
     await createItem(page, 'Drawing')
