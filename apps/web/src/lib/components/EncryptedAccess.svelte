@@ -2,6 +2,7 @@
     import { formatBytes } from '$lib/utils'
     import type { Access } from '$lib/keys'
     import SiteHeader from './SiteHeader.svelte'
+    import AccountDataControls from './AccountDataControls.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
     import { ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
@@ -32,7 +33,7 @@
     type RemovedPage = PageHistory['removed'][number]
     type Item = ReturnType<Library['list']>[number]
 
-    let { access, settings }: { access: Access; settings: boolean } = $props()
+    let { access, settings, deleted }: { access: Access; settings: boolean; deleted: (key: string, message: Promise<string>) => void } = $props()
     let account = $state.raw<LibraryAccess>()
     let library = $state.raw<Library>()
     let managing = $state(false)
@@ -1082,19 +1083,7 @@
 }} />
 
 {#if !canvas}
-    <SiteHeader>
-        {#snippet libraryAccount()}
-            {#if identity && !access.localOnly}
-                <span class="wf-library-account-label hidden truncate sm:inline" title={identity}>{identity}</span>
-            {/if}
-            {#if settings}
-                <a href="/library" class="wf-nav">Library</a>
-            {:else if !access.localOnly}
-                <a href="/settings" id="library-settings" class="wf-nav">Settings</a>
-            {/if}
-            {#if !access.localOnly}<button class="wf-nav cursor-pointer" onclick={leave}>Sign out</button>{/if}
-        {/snippet}
-    </SiteHeader>
+    <SiteHeader account={access.localOnly ? { offline: true } : { identity: settings ? null : identity, leave, offline: !connected }} />
 {/if}
 
 <dialog bind:this={syncDialog} class="wf-library wf-dialog wf-library-dialog text-sm" aria-labelledby="sync-title"
@@ -1428,9 +1417,6 @@
                     schedule(0)
                 }
             }} />
-            {#if settings}
-                <a class="wf-link mt-6 inline-block" href="/settings/keys">Account and devices</a>
-            {/if}
         {:else if profile}
             <p class="mb-4 text-gray-7">
                 Keep <code>{profile.name}</code> private. It gives the tablet access to
@@ -1497,6 +1483,9 @@
                 close={dismiss} rename={name => update(item, { name })} move={parent => move([item], parent)} />
         {:else if error && !grid?.inDialog()}
             <p role="alert" class="mt-3 text-red" class:open-status={!!library && !settings}>{@render pageError()}</p>
+        {/if}
+        {#if settings && access.scope.clerkAccount && !access.localOnly && !profile && !session}
+            <AccountDataControls {deleted} />
         {/if}
     </section>
 {/if}

@@ -2,6 +2,7 @@
     import type { Access } from '$lib/keys'
     import { signOut } from '$lib/auth'
     import LibraryPassword from './LibraryPassword.svelte'
+    import AccountDevices from './AccountDevices.svelte'
     import CreemBilling from './CreemBilling.svelte'
     import RecoveryCode from './RecoveryCode.svelte'
     import { type LibraryAccess, newCode, newPassword, passkey, supportsPasskeys } from '$lib/library-access'
@@ -91,9 +92,11 @@
 <div class="wf-settings text-gray-7">
     <section>
         <h2>Account</h2>
-        {#if identity}<p>{identity}</p>{/if}
-        <a class="wf-link" href="/settings/keys">Devices and API keys</a>
-        <button class="wf-link ml-4" {disabled} onclick={storage}>Storage &amp; sync</button>
+        {#if identity}<p class="wf-account-identity">{identity}</p>{/if}
+        <div class="flex flex-wrap gap-x-5 gap-y-2">
+            <button class="wf-link" {disabled} onclick={storage}>Storage &amp; sync</button>
+            <a class="wf-link" href="#devices">Devices and API keys</a>
+        </div>
     </section>
     {#if access.scope.clerkAccount}<CreemBilling {access} {onPlan} />{/if}
     <section>
@@ -140,4 +143,5 @@
         <p>Your recent notes are available offline while you’re signed in. Sign out on shared computers.</p>
         <button class="wf-link" {disabled} onclick={() => update('forget')}>Forget this browser</button>
     </section>
+    <AccountDevices {access} {account} {disabled} />
 </div>

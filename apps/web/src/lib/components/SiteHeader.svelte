@@ -1,5 +1,4 @@
 <script lang="ts">
-    import type { Snippet } from 'svelte'
     import { page } from '$app/state'
     import { signIn } from '$lib/auth'
     import { browser } from '$app/environment'
@@ -11,20 +10,37 @@
         location.replace('/library')
     }
 
-    let { ready = true, showSignIn = false, libraryAccount }: { ready?: boolean; showSignIn?: boolean; libraryAccount?: Snippet } = $props()
+    let { ready = true, showSignIn = false, account }: {
+        ready?: boolean
+        showSignIn?: boolean
+        account?: { identity?: string | null; offline?: boolean; leave?: () => void }
+    } = $props()
+
+    const current = (href: string) => page.url.pathname === href ? 'page' : undefined
 </script>
 
 <header class="wf-topbar">
     <a href="/" class="wf-wordmark select-none">
         <img src="/weft.svg" alt="weft" width="38" height="38" />
     </a>
-    <nav class="wf-topnav" aria-label={libraryAccount ? 'Library account' : undefined}>
-        {#if libraryAccount}
-            {@render libraryAccount()}
+    <nav class="wf-topnav" aria-label={account ? 'Library account' : 'Site'}>
+        {#if account}
+            {#if account.identity}
+                <span class="wf-library-account-label hidden truncate sm:inline" title={account.identity}>{account.identity}</span>
+            {/if}
+            <a href={page.url.pathname === '/library' ? '/library#' : '/library'} class="wf-nav" aria-current={current('/library')}>Library</a>
         {:else}
-            <a href="/docs" class="wf-nav">Docs</a>
-            <a href="/install" class="wf-nav">Setup</a>
-            <a href="/settings/keys" class="wf-nav">Access</a>
+            <a href="/docs" class="wf-nav" aria-current={current('/docs')}>Docs</a>
+            <a href="/install" class="wf-nav" aria-current={current('/install')}>Setup</a>
+        {/if}
+        {#if account?.offline}
+            <span aria-disabled="true" title="Connect to change settings">Settings</span>
+        {:else}
+            <a href="/settings" id="library-settings" class="wf-nav" aria-current={current('/settings')}>Settings</a>
+        {/if}
+        {#if account?.leave}
+            <button type="button" class="wf-nav cursor-pointer" onclick={account.leave}>Sign out</button>
+        {:else if !account}
             {#if showSignIn}
                 <button type="button" class="wf-nav cursor-pointer" onclick={() => void signIn()}>Sign in</button>
             {:else if ready && page.url.pathname !== '/library'}

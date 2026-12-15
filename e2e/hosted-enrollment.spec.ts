@@ -69,7 +69,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         localStorage.setItem('weft-server-url', hosted)
                         Object.assign(window, {
                             __WEFT_CLERK_MOCK__: {
-                                user: { id: user }, addListener: () => () => {},
+                                user: { id: user, primaryEmailAddress: { emailAddress: 'reader@example.com' } }, addListener: () => () => {},
                                 session: { id: 'sess_' + user, getToken: async () => key },
                             },
                         })
@@ -81,7 +81,8 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     const req = route.request()
                     const url = new URL(req.url())
                     if (req.method() === 'GET' && url.origin === origin) return route.continue()
-                    if (url.origin !== hosted || !(url.href === pairUrl || url.pathname === '/api/account/library' || url.pathname.startsWith('/api/encrypted/'))) {
+                    const settingsRead = req.method() === 'GET' && ['/api/devices', '/api/keys', '/api/health'].includes(url.pathname)
+                    if (url.origin !== hosted || !(settingsRead || url.href === pairUrl || url.pathname === '/api/account/library' || url.pathname.startsWith('/api/encrypted/'))) {
                         unexpected++
                         return route.abort()
                     }
@@ -171,6 +172,27 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 const width = page.viewportSize()!.width
                 expect(column.width).toBeCloseTo(Math.min(width - 32, 1248), 0)
                 expect(column.x).toBeCloseTo((width - column.width) / 2, 0)
+                // Exercise the local teardown without deleting the relay fixture
+                // needed for the independent revocation checks below.
+                await page.route(hosted + '/api/health', route => route.fulfill({
+                    json: { authMode: 'clerk', accountDeletion: true, accountExport: true },
+                }))
+                await page.route(hosted + '/api/account', route => {
+                    expect(route.request().method()).toBe('DELETE')
+                    return route.fulfill({ status: 202, json: { status: 'pending' } })
+                })
+                await page.getByRole('link', { name: 'Settings', exact: true }).click()
+                await expect(page.getByTestId('key-label')).toBeVisible()
+                await expect(button('Add tablet')).toBeEnabled()
+                await button('Delete account').click()
+                const dialog = page.getByRole('dialog', { name: 'Delete your hosted account?' })
+                await dialog.getByLabel('Enter your account email to confirm').fill('reader@example.com')
+                await dialog.getByRole('button', { name: 'Delete account' }).click()
+                await expect(page.getByRole('status')).toContainText('Deletion is in progress')
+                await expect(page.getByTestId('key-label')).toHaveCount(0)
+                await page.goBack()
+                await expect(page.getByRole('status')).toContainText('Deletion is in progress')
+                await expect(button('New notebook')).toHaveCount(0)
                 return profile
             } finally {
                 await context.close()

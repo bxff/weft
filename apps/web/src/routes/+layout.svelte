@@ -8,7 +8,7 @@
     $effect(() => {
         const route = page.route.id
         const title = route === '/docs/[...slug]' ? page.data.title :
-            page.url.pathname === '/settings' ? 'Settings' : route === '/settings/keys' ? 'Access' : undefined
+            page.url.pathname.startsWith('/settings') ? 'Settings' : undefined
         document.title = title ? `${title} · weft` : 'weft'
     })
 </script>

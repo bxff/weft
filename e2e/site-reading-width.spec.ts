@@ -12,9 +12,8 @@ test('the tab title follows navigation from Docs to the rest of the site', async
     await expect(page).toHaveTitle('weft')
     await page.goBack()
     await expect(page).toHaveTitle('Packages and tablet tools · weft')
-    await header.getByRole('link', { name: 'Access', exact: true }).click()
-    await expect(page).toHaveTitle('Access · weft')
-    await page.getByRole('link', { name: 'API reference' }).click()
+    await expect(header.getByRole('link', { name: 'Settings', exact: true })).toHaveAttribute('href', '/settings')
+    await page.goto('/docs/api')
     await expect(page).toHaveURL(/\/docs\/api$/)
     await expect(page.getByRole('heading', { name: 'API', exact: true })).toBeVisible()
     await header.getByRole('link', { name: 'Setup', exact: true }).click()
@@ -42,12 +41,11 @@ for (const width of [320, 390, 900, 1100, 1440]) {
 }
 
 for (const width of [390, 900, 1100, 1440]) {
-    test(`docs, setup, and settings align without changing legal page alignment at ${width}px`, async ({ page }) => {
+    test(`docs and setup align without changing legal page alignment at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
         for (const [url, selector] of [
             ['/docs', '.wf-docs-article'],
             ['/install', 'main'],
-            ['/settings/keys', 'main'],
         ]) {
             expect((await page.goto(url))?.status(), url).toBe(200)
             const content = page.locator(selector)
@@ -146,3 +144,14 @@ for (const width of [320, 790, 791, 1440]) {
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
     })
 }
+
+test('Settings replaces Access in the site header on small screens', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 })
+    for (const path of ['/', '/install', '/docs', '/privacy', '/terms', '/login']) {
+        await page.goto(path)
+        const header = page.locator('header.wf-topbar')
+        await expect(header.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings')
+        await expect(header.getByRole('link', { name: 'Access' })).toHaveCount(0)
+        expect(await header.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    }
+})
