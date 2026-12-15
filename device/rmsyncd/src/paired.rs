@@ -232,6 +232,72 @@ impl EditorState {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn worker_rechecks_connectivity_before_dispatch() -> Result<(), Error> {
+        let Some((_bus, address)) = crate::dbus::tests::private_bus().await else {
+            return Ok(());
+        };
+        let pid = std::process::id();
+        let process = Editor {
+            sender: ":1.1".try_into()?,
+            pid,
+            started: process_start(pid).unwrap(),
+        };
+        let mut state = EditorState {
+            process: Some(process.clone()),
+            ..EditorState::default()
+        };
+        state.record_auth(1, Some((true, vec![1], ((0,), String::new()))));
+        state.record_flag(2, 5);
+        let admission = ObservationAdmission {
+            process,
+            auth_scope: state.auth_scope,
+            protocol_scope: state.protocol_scope,
+            editor: Arc::new(watch::Sender::new(state)),
+        };
+        struct Stock(ObservationAdmission, Arc<std::sync::Mutex<Vec<bool>>>);
+        #[zbus::interface(name = "no.remarkable.sync.Synchronizer")]
+        impl Stock {
+            #[zbus(name = "authTokenChanged")]
+            fn auth(&self, _auth: Auth) {}
+
+            #[zbus(name = "networkAvailabilityChanged")]
+            fn network(&self, online: bool) {
+                self.1.lock().unwrap().push(online);
+                if !online {
+                    // The editor comes online while the old value is in flight.
+                    self.0.editor.send_modify(|s| s.network = Some((4, true)));
+                }
+            }
+        }
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _server = zbus::connection::Builder::address(address.as_str())?
+            .name("no.remarkable.sync")?
+            .serve_at(PATH, Stock(admission.clone(), calls.clone()))?
+            .build()
+            .await?;
+        let client = zbus::connection::Builder::address(address.as_str())?
+            .build()
+            .await?;
+        let stock = Proxy::new(&client, "no.remarkable.sync", PATH, INTERFACE).await?;
+        let mut applied = Environment::default();
+        tokio::time::timeout(CALL_TIMEOUT, async {
+            assert_eq!(applied.apply(&stock, &admission).await?, None);
+            admission
+                .editor
+                .send_modify(|s| s.network = Some((3, false)));
+            assert_eq!(applied.apply(&stock, &admission).await?, Some(true));
+            assert_eq!(applied.apply(&stock, &admission).await?, Some(true));
+            assert_eq!(*calls.lock().unwrap(), [false, true]);
+            admission.editor.send_modify(|s| {
+                s.record_auth(5, None);
+            });
+            assert!(applied.apply(&stock, &admission).await.is_err());
+            Ok::<_, Error>(())
+        })
+        .await?
+    }
+
     #[test]
     fn refresh_keeps_admission_but_sign_out_and_protocol_change_revoke_it() {
         let pid = std::process::id();
@@ -318,9 +384,7 @@ struct Active {
     editor: Editor,
     admission: ObservationAdmission,
     controls: Arc<watch::Sender<Option<WorkerControls>>>,
-    credentials_order: Option<u32>,
-    disk_order: Option<u32>,
-    network_order: Option<u32>,
+    environment: Environment,
     dispatched: bool,
     status: Option<tokio::task::JoinHandle<Option<i32>>>,
     refresh: tokio::task::JoinHandle<()>,
@@ -333,61 +397,44 @@ pub(crate) struct WorkerControls {
     editor: Editor,
 }
 
-impl Active {
-    async fn refresh_credentials(
-        credentials_order: &mut Option<u32>,
+#[derive(Default)]
+struct Environment {
+    credentials: Option<u32>,
+    disk: Option<u32>,
+    network: Option<u32>,
+}
+
+impl Environment {
+    // Apply one change per reply. Each call can let the editor change the
+    // network, disk space or credentials before this worker executes.
+    async fn apply(
+        &mut self,
         stock: &Proxy<'_>,
         admission: &ObservationAdmission,
-    ) -> Result<(), Error> {
-        let (order, auth) = {
-            let state = admission.editor.borrow();
+    ) -> Result<Option<bool>, Error> {
+        loop {
+            let state = admission.editor.borrow().clone();
             if !admission.matches(&state) {
                 return Err(io::Error::other("editor handoff changed").into());
             }
-            let order = state.credentials_order;
-            if Some(order) == *credentials_order {
-                return Ok(());
+            if self.credentials != Some(state.credentials_order) {
+                let auth = state.auth.expect("admitted credentials");
+                stock.call::<_, _, ()>("authTokenChanged", &(auth,)).await?;
+                self.credentials = Some(state.credentials_order);
+            } else if let Some((order, bytes)) =
+                state.disk_space.filter(|(n, _)| self.disk != Some(*n))
+            {
+                StockControl::DiskSpace(bytes).send(stock).await?;
+                self.disk = Some(order);
+            } else if let Some((order, online)) =
+                state.network.filter(|(n, _)| self.network != Some(*n))
+            {
+                StockControl::Network(online).send(stock).await?;
+                self.network = Some(order);
+            } else {
+                return Ok(state.network.map(|(_, online)| online));
             }
-            (order, state.auth.clone().expect("admitted credentials"))
-        };
-        tokio::time::timeout(
-            CALL_TIMEOUT,
-            stock.call::<_, _, ()>("authTokenChanged", &(auth,)),
-        )
-        .await??;
-        *credentials_order = Some(order);
-        Ok(())
-    }
-
-    async fn apply_environment(
-        &mut self,
-        state: &EditorState,
-        admission: &ObservationAdmission,
-    ) -> Result<(), Error> {
-        let stock = Proxy::new(&self.connection, self.owner.as_str(), PATH, INTERFACE).await?;
-        Self::refresh_credentials(&mut self.credentials_order, &stock, admission).await?;
-        if let Some((order, available)) = state
-            .disk_space
-            .filter(|(order, _)| Some(*order) != self.disk_order)
-        {
-            admission.require_current()?;
-            tokio::time::timeout(
-                CALL_TIMEOUT,
-                StockControl::DiskSpace(available).send(&stock),
-            )
-            .await??;
-            self.disk_order = Some(order);
         }
-        if let Some((order, available)) = state
-            .network
-            .filter(|(order, _)| Some(*order) != self.network_order)
-        {
-            admission.require_current()?;
-            tokio::time::timeout(CALL_TIMEOUT, StockControl::Network(available).send(&stock))
-                .await??;
-            self.network_order = Some(order);
-        }
-        Ok(())
     }
 }
 
@@ -697,7 +744,10 @@ impl Peer {
         // The first run also scans any generation left by a daemon restart.
         if let Some(active) = session.active.as_mut() {
             if active.status.is_some() {
-                active.apply_environment(&state, &admission).await?;
+                let stock =
+                    Proxy::new(&active.connection, active.owner.as_str(), PATH, INTERFACE).await?;
+                tokio::time::timeout(CALL_TIMEOUT, active.environment.apply(&stock, &admission))
+                    .await??;
             } else {
                 session.stop(&self.library, None).await?;
             }
@@ -734,9 +784,7 @@ impl Peer {
             editor: editor.clone(),
             admission: admission.clone(),
             controls: self.worker_controls.clone(),
-            credentials_order: None,
-            disk_order: None,
-            network_order: None,
+            environment: Environment::default(),
             dispatched: false,
             status: None,
             refresh,
@@ -748,7 +796,6 @@ impl Peer {
         let request = tokio::time::timeout(CALL_TIMEOUT, async {
             admission.require_current()?;
             proxy.call::<_, _, ()>("setProtocolFlag", &(flag,)).await?;
-            active.apply_environment(&state, &admission).await?;
             let statuses = proxy.receive_signal("syncStatusChanged").await?;
             let work = (
                 Vec::<String>::new(),
@@ -756,17 +803,7 @@ impl Peer {
                 Vec::<String>::new(),
                 false,
             );
-            loop {
-                Active::refresh_credentials(&mut active.credentials_order, &proxy, &admission)
-                    .await?;
-                let latest = self.editor.borrow();
-                if !admission.matches(&latest) {
-                    return Err(io::Error::other("editor handoff changed").into());
-                }
-                if active.credentials_order == Some(latest.credentials_order) {
-                    break;
-                }
-            }
+            let network = active.environment.apply(&proxy, &admission).await?;
             self.worker_controls.send_replace(Some(WorkerControls {
                 connection: connection.clone(),
                 owner: owner.clone(),
@@ -774,10 +811,10 @@ impl Peer {
             }));
             active.dispatched = true;
             let ack = proxy.call_method("execute", &(work,)).await?;
-            Ok::<_, Error>((statuses, ack.recv_position()))
+            Ok::<_, Error>((statuses, ack.recv_position(), network))
         })
         .await;
-        let Ok(Ok((mut statuses, acknowledged))) = request else {
+        let Ok(Ok((mut statuses, acknowledged, network))) = request else {
             session.stop(&self.library, None).await?;
             return Err(io::Error::other("stock did not accept the request").into());
         };
@@ -796,7 +833,12 @@ impl Peer {
                     // terminal error still lets us park and inspect the files.
                     if (1..=9).contains(&status) {
                         if status != 1 {
-                            eprintln!("paired sync: stock batch ended with status {status}");
+                            let availability = match network {
+                                Some(true) => "online",
+                                Some(false) => "offline",
+                                None => "unknown",
+                            };
+                            eprintln!("paired sync: stock batch ended with status {status} (editor at dispatch: {availability})");
                         }
                         return Some(status);
                     }

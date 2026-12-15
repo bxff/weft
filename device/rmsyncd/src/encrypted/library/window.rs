@@ -511,14 +511,18 @@ impl Directory {
             }
             let root = &store.xochitl_dir;
             let files = settled(root, doc)?;
-            if native_keys(&log, &tip, log.keys(&tip))?
-                != files
-                    .keys()
-                    .map(String::as_str)
-                    .chain(["document"])
-                    .collect()
+            let mut expected = native_keys(&log, &tip, log.keys(&tip))?;
+            if !expected.remove("document")
+                || files.keys().any(|key| !expected.remove(key.as_str()))
             {
                 return Err(invalid());
+            }
+            // Both the verified journal and the editor must retain the entire
+            // asset set. Only the secondary stock copy can omit an unused file.
+            for key in expected {
+                if !stock || !unreferenced_photo(&log, &tip, key, &files)? {
+                    return Err(invalid());
+                }
             }
             for next in changed_files(&files, &Files::new()) {
                 let (path, bytes) = next?;
@@ -555,7 +559,7 @@ impl Directory {
 
 // Inventory deliberately ignores work in progress. For offload there must be
 // no outstanding installation, stock sidecar or deletion in either copy.
-fn settled(root: &Path, doc: &str) -> io::Result<Files> {
+pub(super) fn settled(root: &Path, doc: &str) -> io::Result<Files> {
     let files = inventory(root, doc)?;
     for entry in fs::read_dir(root)? {
         let file = entry?;

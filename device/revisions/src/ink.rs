@@ -81,7 +81,7 @@ pub(crate) use native::{
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
 /// silently bypass the check as legacy data.
-pub(crate) fn images(ink: &[u8]) -> Option<Vec<String>> {
+pub fn images(ink: &[u8]) -> Option<Vec<String>> {
     if !ink.starts_with(b"reMarkable .lines file, version=6") {
         return Some(Vec::new());
     }
