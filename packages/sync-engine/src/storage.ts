@@ -6,7 +6,9 @@
 type Mutation = readonly [key: string, bytes: Uint8Array | null]
 export type StoragePair = readonly [Uint8Array | null, Uint8Array | null]
 
+type Restore = () => Promise<void>
 type SaveCommit = {
+    onFailure?: Restore[] | undefined
     strict?: boolean
     optional?: boolean
     expected: StoragePair
@@ -104,7 +106,9 @@ export class IdbStorage implements KeyValueStorage {
 
     // Only retry an aborted transaction. The original save compares its
     // pointers and checks the caller is still active on every attempt.
-    makeRoom?: () => Promise<boolean>
+    // A verified eviction can supply a best-effort refill if even removing
+    // all eligible books cannot make the incoming packet fit.
+    makeRoom?: (only?: string) => Promise<boolean | Restore>
 
     hold(prefix: string, signal?: AbortSignal) {
         return new Promise<() => void>((ready, reject) => {
@@ -113,7 +117,7 @@ export class IdbStorage implements KeyValueStorage {
         })
     }
 
-    whenIdle(prefix: string, work: () => Promise<boolean>) {
+    whenIdle<T>(prefix: string, work: () => Promise<T>) {
         return navigator.locks.request(this.databaseName + '/' + prefix, { ifAvailable: true },
             lock => lock ? work() : false)
     }
@@ -155,7 +159,7 @@ export class IdbStorage implements KeyValueStorage {
     private async transaction<T>(
         mode: IDBTransactionMode,
         run: (store: IDBObjectStore, abortWith: (error: unknown) => void) => () => T,
-        strict = false, retry = false,
+        strict = false, retry = false, onFailure?: Restore[],
     ): Promise<T> {
         const db = await this.db
         return new Promise<T>((resolve, reject) => {
@@ -171,10 +175,17 @@ export class IdbStorage implements KeyValueStorage {
                 // Drop replaceable cache entries before evicting any verified pages,
                 // even when the editor is offline.
                 const discard = this.disposable ? this.removeIf(this.disposable, [], keys => keys) : Promise.resolve(false)
-                discard.then(freed => freed || this.makeRoom?.()).then(freed => {
-                    if (freed) resolve(this.transaction(mode, run, strict, retry))
-                    else reject(error)
-                }, () => reject(error))
+                resolve(discard.then(async freed => {
+                    const room = freed || await this.makeRoom?.().catch(() => false)
+                    if (!room) throw error
+                    if (typeof room === 'function') onFailure?.push(room)
+                    try {
+                        return await this.transaction(mode, run, strict, retry, onFailure)
+                    } catch (failure) {
+                        if (!onFailure && typeof room === 'function') await room().catch(() => {})
+                        throw failure
+                    }
+                }))
             }
             let readResult: () => T
             const abortWith = (error: unknown) => {
@@ -266,13 +277,13 @@ export class IdbStorage implements KeyValueStorage {
                 } catch (error) { abortWith(error) }
             }
             return () => result
-        }, commit.strict, !commit.optional)
+        }, commit.strict, !commit.optional, commit.onFailure)
     }
-    async setStrict(key: string, value: Uint8Array): Promise<void> {
+    async setStrict(key: string, value: Uint8Array, onFailure?: Restore[]): Promise<void> {
         await this.transaction('readwrite', store => {
             store.put(value, key)
             return () => {}
-        }, true, true)
+        }, true, true, onFailure)
     }
     async delete(key: string, ...others: string[]): Promise<void> {
         await this.transaction('readwrite', (store) => {

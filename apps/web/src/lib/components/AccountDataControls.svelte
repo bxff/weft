@@ -137,27 +137,27 @@
 
 {#if enabled || canDelete}
     <div>
-        <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+        {#if enabled}
+            <p class="wrap-anywhere">
+                Before exporting, save the matching .weft-key file from
+                <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
+                The export includes only files synced to Weft.
+            </p>
+        {/if}
+        <div class="flex flex-wrap items-baseline gap-x-5 gap-y-3">
             {#if enabled}
-                <button type="button" class="wf-link cursor-pointer text-[14px] disabled:cursor-default disabled:opacity-60"
+                <button type="button" class="wf-link cursor-pointer disabled:cursor-default disabled:opacity-60"
                     onclick={() => void download()} disabled={busy}>
                     {busy ? 'Preparing export…' : 'Export'}
                 </button>
             {/if}
             {#if canDelete && !deletionAccepted}
-                <button type="button" class="wf-link cursor-pointer text-[14px]" style="color: var(--red)"
+                <button type="button" class="cursor-pointer" style="color: var(--red)"
                     aria-haspopup="dialog" onclick={beginDeletion}>
                     Delete account
                 </button>
             {/if}
         </div>
-        {#if enabled}
-            <p class="wf-account-description">
-                Before you export, save the matching .weft-key file from
-                <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
-                Files that never left your tablet won’t be in the export.
-            </p>
-        {/if}
         {#if enabled && status}<p class="wf-account-feedback" role="status">{status}</p>{/if}
         {#if enabled && error}<p class="wf-account-feedback" role="alert">{error}</p>{/if}
         {#if canDelete && emailUnavailable}

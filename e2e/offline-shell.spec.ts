@@ -120,6 +120,32 @@ test.describe('storage', () => {
         await expect(page.getByTestId('pdf-underlay')).toBeVisible()
     })
 
+    for (const quota of [7, 18]) test(`an oversized import preserves recent books at ${quota} MiB, even after a failed open`, async ({ page, context, baseURL }) => {
+        const cdp = await context.newCDPSession(page)
+        const origin = new URL(baseURL!).origin
+        await cdp.send('Storage.overrideQuotaForOrigin', { origin, quotaSize: quota * 1024 * 1024 })
+        await createLibrary(page)
+        const read = async (name: string) => {
+            await openNotebook(page, name)
+            await expect(page.getByTestId('pdf-underlay')).toBeVisible()
+            await button(page, 'Close').click()
+        }
+        for (const [name, size] of [['Earlier', 3], ['Recent', 3], ['Too big', quota + 1]] as const) {
+            await page.getByLabel('Import files').setInputFiles({ name: name + '.pdf', mimeType: 'application/pdf', buffer: source(size) })
+            await expect(button(page, name)).toBeEnabled({ timeout: 15_000 })
+            if (name !== 'Too big') await read(name)
+        }
+        await context.setOffline(true)
+        await read('Recent')
+        await read('Earlier')
+        await context.setOffline(false)
+        await button(page, 'Too big').click()
+        await expect(page.getByText(/This browser is out of space/)).toBeVisible()
+        await context.setOffline(true)
+        await read('Recent')
+        await read('Earlier')
+    })
+
     test('keeps recently read PDFs offline and downloads an evicted PDF on demand', async ({ page, context, baseURL }) => {
         const cdp = await context.newCDPSession(page)
         const origin = new URL(baseURL!).origin

@@ -153,6 +153,7 @@ impl Directory {
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut result = Ok(());
+        let mut unjoined = BTreeSet::new();
         for entry in entries {
             if !current() {
                 return Err(invalid());
@@ -231,7 +232,12 @@ impl Directory {
                 match book.project(doc, copy, files, deferred).await {
                     // An absent book can also be waiting for its parent.
                     // Any files already here go through keep_partial below.
-                    Err(e) if incomplete(&e) => continue,
+                    Err(e) if incomplete(&e) => {
+                        if baseline && files.is_some_and(|f| f.metadata && f.siblings.is_empty()) {
+                            unjoined.insert(doc);
+                        }
+                        continue;
+                    }
                     result => result,
                 }
             } else {
@@ -292,13 +298,78 @@ impl Directory {
             {
                 return Err(invalid());
             }
-            Ok(())
-        })?;
-        Ok(changed)
+            // Only after the stopped inventory is durably archived. A changed
+            // catalogue is re-read through normal enrollment on the next pass.
+            for doc in unjoined {
+                let Some(saved) = self.incomplete[1].get(doc) else {
+                    continue;
+                };
+                let book = self.opened[doc].as_ref().ok_or_else(invalid)?;
+                let writer = relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
+                changed |= book.align_stock(root, doc, &writer, saved, current)?;
+            }
+            Ok(changed)
+        })
     }
 }
 
 impl OpenBook {
+    fn align_stock(
+        &self,
+        root: &Path,
+        doc: &str,
+        writer: &str,
+        saved: &Files,
+        current: &dyn Fn() -> bool,
+    ) -> io::Result<bool> {
+        let log = self.journal.lock().unwrap();
+        let Some(pin) = log.history().head(&self.key.library) else {
+            return Ok(false);
+        };
+        if log.history().head(writer).is_some()
+            || !log.history().is_confirmed(&pin)
+            || !saved.contains_key("content")
+            || !restore::absent(&root.join(doc).join(format!(".weft-enroll-{writer}")))?
+            || log.read(&pin, "document")?.as_deref() != Some(doc.as_bytes())
+        {
+            return Ok(false);
+        }
+        let mut expected = native_keys(&log, &pin, log.keys(&pin))?;
+        expected.remove("document");
+        if expected
+            .iter()
+            .copied()
+            .ne(saved.keys().map(String::as_str))
+        {
+            return Ok(false);
+        }
+        let (path, stamp) = &saved["content"];
+        let source = read_stamped(path, stamp)?;
+        let target = log.read(&pin, "content")?.ok_or_else(invalid)?;
+        if source == target || !weft_revisions::catalogue::same_stock_sheets(&target, &source) {
+            return Ok(false);
+        }
+        // Exact bytes for all ink, photos and source chunks. Never treat a
+        // missing annotation or a new source as an encoding difference.
+        for input in changed_files(saved, &Files::new()) {
+            let (key, bytes) = input?;
+            if key != "content"
+                && !log.verify_entry(&pin, &key, &bytes)?
+                && !(key == "metadata" && log.independent_file(&pin, &key, &bytes)?)
+                && !(key == "pagedata" && log.initialized_file(&pin, &key, &bytes)?)
+            {
+                return Ok(false);
+            }
+        }
+        crate::store::atomic_write_checked(path, &target, || {
+            if !current() || inventory(root, doc)? != *saved {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     async fn project(
         &mut self,
         doc: &str,
@@ -1205,7 +1276,15 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..12 {
+    for stage in 0..13 {
+        let modern = serde_json::to_vec(&serde_json::json!({
+            "fileType":"pdf","formatVersion":2,"pageCount":2,
+            "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
+                {"id":page,"idx":{"timestamp":"0:2","value":"aa"},"redir":{"timestamp":"0:3","value":0}},
+                {"id":second,"idx":{"timestamp":"0:4","value":"bb"},"redir":{"timestamp":"0:5","value":1}}
+            ]}
+        }))?;
+        let content: &[u8] = if stage == 12 { &modern } else { content };
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1331,6 +1410,42 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             .await
         };
         let scan = async |dir: &mut Directory, baseline| project(dir, &entries, baseline).await;
+        if stage == 12 {
+            // The stock service still has the original PDF page map. Verify
+            // bytes and mapping independently before upgrading the catalogue.
+            let old = |order: [u8; 2]| {
+                serde_json::to_vec(&serde_json::json!({
+                    "fileType":"pdf", "formatVersion":1, "pages":[page,second], "pageCount":2,
+                    "redirectionPageMap":order,"originalPageCount":2
+                }))
+            };
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            let catalogue = root.join(format!("{doc}.content"));
+            let source = root.join(format!("{doc}.pdf"));
+            fs::write(&catalogue, old([1, 0])?)?;
+            assert!(!scan(&mut dir, true).await?);
+            assert_eq!(fs::read(&catalogue)?, old([1, 0])?);
+            fs::write(&catalogue, old([0, 1])?)?;
+            fs::write(&source, b"%PDF-different")?;
+            assert!(!scan(&mut dir, true).await?);
+            assert_eq!(fs::read(&catalogue)?, old([0, 1])?);
+            fs::write(&source, pdf)?;
+            assert!(!scan(&mut dir, false).await?);
+            assert_eq!(fs::read(&catalogue)?, old([0, 1])?);
+            assert!(scan(&mut dir, true).await?);
+            assert_eq!(fs::read(&catalogue)?, modern);
+            assert!(!scan(&mut dir, true).await?);
+            assert!(log.lock().unwrap().history().head(&writer).is_some());
+            assert!(!dir.incomplete[1].contains_key(doc));
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            let original = old([0, 1])?;
+            assert!(saved
+                .ids()
+                .any(|id| saved.matches_entry(id, "content", &original)));
+            continue;
+        }
         if stage == 9 {
             // The notebook moved into a new folder. Its feed can arrive
             // before the directory, even while stock is still at the root.
@@ -1715,7 +1830,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
         );
         for (part, bytes) in [
             ("pdf", pdf.as_slice()),
-            ("content", content.as_slice()),
+            ("content", content),
             ("metadata", metadata.as_bytes()),
         ] {
             let path = root.join(format!("{doc}.{part}"));

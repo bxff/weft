@@ -27,7 +27,7 @@
             <a href="/settings/keys" class="wf-nav">Access</a>
             {#if showSignIn}
                 <button type="button" class="wf-nav cursor-pointer" onclick={() => void signIn()}>Sign in</button>
-            {:else if ready && page.route.id !== '/library'}
+            {:else if ready && page.url.pathname !== '/library'}
                 <a href="/library" class="wf-link">Open notes</a>
             {/if}
         {/if}

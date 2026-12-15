@@ -139,7 +139,7 @@ pub(super) struct Directory {
     retry_after: Option<String>,
     templates_due: std::time::Instant,
     covers: cover::Scan,
-    renewing: BTreeMap<String, tokio::task::JoinHandle<io::Result<Option<rotation::Prepared>>>>,
+    renewing: BTreeMap<String, relay::Download<io::Result<Option<rotation::Prepared>>>>,
     dirty: bool,
     trash: [BTreeMap<String, Files>; 2],
     incomplete: [BTreeMap<String, Files>; 2],
@@ -741,7 +741,7 @@ impl Directory {
                 .books
                 .get(&entry.document)
                 .and_then(|p| p.download.as_ref())
-                .is_some_and(|t| !t.is_finished())
+                .is_some_and(|t| !t.task.is_finished())
             {
                 continue;
             }
@@ -779,7 +779,7 @@ impl Directory {
         self.offline.0.lock().unwrap().writers = writers;
         for doc in unseen {
             if let Some(job) = self.renewing.remove(&doc) {
-                job.abort();
+                job.task.abort();
             }
         }
         let mut live = vec![];
@@ -799,13 +799,17 @@ impl Directory {
 
     async fn renewed(&mut self, entry: &Entry) -> io::Result<bool> {
         let doc = &entry.document;
-        if self.renewing.get(doc).is_some_and(|job| !job.is_finished()) {
+        if self
+            .renewing
+            .get(doc)
+            .is_some_and(|job| !job.task.is_finished())
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let Some(job) = self.renewing.remove(doc) else {
             return Ok(false);
         };
-        if let Some(change) = job.await?? {
+        if let Some(change) = job.task.await?? {
             tokio::task::block_in_place(|| self.install_key(entry, change))?;
         }
         Ok(true)
@@ -822,8 +826,8 @@ impl Directory {
         let archived = self.no_install.contains(doc);
         self.renewing.insert(
             doc.to_owned(),
-            tokio::spawn(async move {
-                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+            relay::Download::start(move |slot| async move {
+                let _slot = slot;
                 let disk = Mutex::new(journal);
                 if archived {
                     remote.pull_pinned(&disk, &pin).await?;

@@ -131,6 +131,42 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 expect(calls).toBe(1)
                 await page.goto('/library')
                 await expect(page.getByText(/Waiting for your tablet/)).toBeVisible()
+                for (const file of ['weft_revisions.js', 'weft_revisions_bg.wasm']) {
+                    await page.route(origin + '/' + file, route => route.fulfill({ path: 'device/target/revisions/' + file }))
+                }
+                const progress = page.getByRole('progressbar', { name: 'Tablet sync progress' })
+                for (const [mode, done, total] of [[0x15, 2, 6], [0x13, 242, 258]] as const) {
+                    const packet = await page.evaluate(async ({ library, key, mode }) => {
+                        const url = '/weft_revisions.js'
+                        const { default: init, Vault, Kind } = await import(url)
+                        await init()
+                        return Array.from(Vault.from_hex(library, key).seal(Kind.TabletStatus,
+                            mode === 0x15 ? Uint8Array.of(mode, 0, 6, 0, 4, 0, 2, 0, 0) : Uint8Array.of(mode, 0, 0, 0, 242, 0, 0, 0, 16)) as Uint8Array)
+                    }, { ...profile.directory, mode })
+                    const report = await request('/api/encrypted/' + profile.directory.library + '/status',
+                        { 'x-device-token': profile.sync.token }, { method: 'PUT', body: Uint8Array.from(packet) })
+                    expect(report.status).toBe(204)
+                    await page.reload()
+                    await expect(progress).toHaveAttribute('aria-valuemax', String(total))
+                    await expect(progress).toHaveAttribute('aria-valuenow', String(done))
+                    const trigger = page.getByRole('button', { name: /Tablet awake/ })
+                    await page.mouse.move(700, 400)
+                    await expect(page.getByRole('tooltip')).toBeHidden()
+                    await trigger.hover()
+                    await expect(page.getByRole('tooltip')).toBeVisible()
+                    const ring = (await progress.boundingBox())!
+                    const label = (await trigger.locator('span').boundingBox())!
+                    expect(ring.y + ring.height / 2).toBeCloseTo(label.y + label.height / 2, 0)
+                    if (mode === 0x15) {
+                        await expect(progress).toHaveAttribute('aria-valuetext', '2 synced, 2 syncing, 2 pending')
+                        await expect(progress.locator('circle').nth(1)).toHaveAttribute('stroke-dashoffset', String(200 / 6))
+                    }
+                    await expect(progress.locator('path')).toHaveCount(0)
+                    await expect(progress.locator('circle').last()).toHaveAttribute('stroke-dashoffset', String(100 * (total - done) / total))
+                }
+                await expect(page.getByText(/16 reMarkable copies pending/)).toBeVisible()
+                await page.getByRole('button', { name: /Tablet awake/ }).press('Escape')
+                await expect(page.getByRole('tooltip')).toBeHidden()
                 const column = (await page.locator('.wf-library-toolbar').boundingBox())!
                 const width = page.viewportSize()!.width
                 expect(column.width).toBeCloseTo(Math.min(width - 32, 1248), 0)

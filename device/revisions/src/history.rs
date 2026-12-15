@@ -606,6 +606,10 @@ pub struct History {
     // Last confirmed physical packet per branch. Local edits can be ahead.
     confirmed: BTreeMap<String, usize>,
     receipt: Option<(String, Incoming)>,
+    // Browser foreground opens can hand validated whole PDF pieces directly to
+    // the first reader. Nothing here is serialized or shared between books.
+    opening_pdf: bool,
+    pdf_pieces: BTreeMap<String, (String, Vec<u8>)>,
     // Page groups restored by a save, including restores published via a merge.
     restored: BTreeMap<String, BTreeSet<String>>,
     live: String,
@@ -711,7 +715,7 @@ impl History {
     }
 
     fn incoming(
-        &self,
+        &mut self,
         id: &str,
         sealed: &[u8],
         route: Option<(&str, &str)>,
@@ -742,6 +746,22 @@ impl History {
             return Err(STALE);
         }
         let files = self.validate(&packet, false)?;
+        if self.opening_pdf && packet.header.action != Action::Restore {
+            for (key, patch) in packet.changes.0 {
+                // Patch::valid has checked the entire literal against its
+                // fingerprint. Deltas always go through the regular reader.
+                if source::logical(&key) == "pdf"
+                    && key != "pdf.parts"
+                    && patch.before.is_none()
+                    && patch.after.is_some()
+                    && patch.prefix == 0
+                    && patch.suffix == 0
+                    && patch.insert.len() <= source::CHUNK
+                {
+                    self.pdf_pieces.insert(key, (id.to_owned(), patch.insert));
+                }
+            }
+        }
         Ok(Some((packet.header, files)))
     }
 
@@ -1675,6 +1695,8 @@ impl History {
             parts: BTreeMap::new(),
             confirmed: BTreeMap::new(),
             receipt: None,
+            opening_pdf: false,
+            pdf_pieces: BTreeMap::new(),
             restored: BTreeMap::new(),
             live: String::new(),
         }
@@ -2475,6 +2497,8 @@ impl History {
         let (id, incoming) = self.receipt.take().ok_or(STALE)?;
         if commit {
             self.apply_receipt(&id, incoming);
+        } else {
+            self.pdf_pieces.retain(|_, (packet, _)| *packet != id);
         }
         Ok(())
     }
@@ -2727,6 +2751,23 @@ impl History {
         Ok(path)
     }
 
+    pub fn opening_pdf(&mut self, enabled: bool) {
+        self.opening_pdf = enabled;
+    }
+
+    pub fn take_pdf_piece(
+        &mut self,
+        tip: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let Some((id, bytes)) = self.pdf_pieces.remove(key) else {
+            return Ok(None);
+        };
+        // Require the usual visible revision and key generation. A staged
+        // packet, a different branch or a later delta cannot satisfy this.
+        Ok((self.replay(tip, key)? == [id]).then_some(bytes))
+    }
+
     pub fn reader(&self, tip: &str, key: &str) -> Result<Reader, &'static str> {
         let path = self.replay(tip, key)?;
         let boundary = path.len() / 16 * 16;
@@ -2960,4 +3001,46 @@ fn retiring_a_draft_keeps_its_merge_and_encrypted_history() {
     assert!(peer.forks().is_empty());
     assert_eq!(peer.merge_base(&ink).unwrap(), ink);
     assert_eq!(peer.head(&live).unwrap(), merged);
+}
+
+#[test]
+fn foreground_pdf_reads_consume_only_committed_whole_pieces_once() {
+    let live = "01".repeat(16);
+    let mut log = History::new(Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let mut changes = Changes::new();
+    changes.put("pdf".into(), None, Some(vec![7; 128])).unwrap();
+    let sealed = log
+        .prepare(live.clone(), "new".into(), Action::Edit, "".into(), changes)
+        .unwrap();
+    let id = Vault::id(&sealed);
+    log.opening_pdf(true);
+    log.stage_receipt(&live, "new", &id, &sealed).unwrap();
+    log.finish_receipt(false).unwrap();
+    assert_eq!(log.take_pdf_piece(&id, "pdf").unwrap(), None);
+    log.receive(&live, "new", &id, &sealed).unwrap();
+    log.opening_pdf(false);
+    assert_eq!(log.take_pdf_piece(&id, "pdf").unwrap(), Some(vec![7; 128]));
+    assert_eq!(log.take_pdf_piece(&id, "pdf").unwrap(), None);
+    let mut background = History::new(Vault::new(&[1; 16], &[2; 32]).unwrap());
+    background.receive(&live, "new", &id, &sealed).unwrap();
+    assert_eq!(background.take_pdf_piece(&id, "pdf").unwrap(), None);
+
+    let mut updated = History::new(Vault::new(&[1; 16], &[2; 32]).unwrap());
+    updated.opening_pdf(true);
+    updated.receive(&live, "new", &id, &sealed).unwrap();
+    let mut bytes = vec![7; 128];
+    bytes[15] = 3;
+    let mut edit = Changes::new();
+    edit.put("pdf".into(), Some(vec![7; 128]), Some(bytes.clone()))
+        .unwrap();
+    let patch = updated
+        .prepare(live.clone(), id.clone(), Action::Edit, "".into(), edit)
+        .unwrap();
+    let later = Vault::id(&patch);
+    updated.receive(&live, &id, &later, &patch).unwrap();
+    assert_eq!(updated.take_pdf_piece(&later, "pdf").unwrap(), None);
+    let mut reader = updated.reader(&later, "pdf").unwrap();
+    reader.step(&updated, &sealed).unwrap();
+    reader.step(&updated, &patch).unwrap();
+    assert_eq!(reader.finish().unwrap(), Some(bytes));
 }

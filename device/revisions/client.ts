@@ -317,6 +317,7 @@ export type TabletSyncStatus = {
     ageMs?: number
     display?: 'awake' | 'asleep'
     pairedPending?: number
+    transferring?: number
     phase: 'waiting' | 'checking' | 'syncing' | 'stalled' | 'paired' | 'oversized' | 'synced' | 'empty' | 'disconnected'
     scanned?: number
     confirmed?: number
@@ -327,6 +328,8 @@ type Availability = SyncWindow & { status: [string, TabletStatus][] }
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
 type Holds = { plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
+// This disposable IndexedDB namespace never enters the notebook LRU.
+// Retain many small covers without increasing the thumbnail byte budget.
 const covers = 'covers/'
 
 // FIFO bounded by both entries and bytes. A delayed response cannot overwrite
@@ -342,7 +345,7 @@ async function cacheCover(store: KeyValueStorage, path: string, old: Uint8Array 
         let total = [...sizes.values()].reduce((sum, size) => sum + size, 0)
         const writes: [string, null][] = []
         for (const [name, size] of sizes) {
-            if (total <= (16 << 20) && sizes.size <= 64) break
+            if (total <= (16 << 20) && sizes.size <= 512) break
             if (!name.startsWith(covers)) return
             total -= size
             sizes.delete(name)
@@ -379,7 +382,7 @@ export class TabletRequired extends Error {
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
-type OpenMode = Access | { preview: Access }
+type OpenMode = Access | { preview: Access } | { pdf: Access }
 class RelayUnavailable extends Error {}
 
 // Fetch can resolve at the headers and lose the connection while reading.
@@ -455,8 +458,8 @@ export class Library {
         this.#session = session
         const { store } = session
         if (store instanceof IdbStorage && globalThis.navigator?.locks) {
-            store.makeRoom = () => Library.#makeRoom(store, session, () =>
-                !this.#children.signal.aborted && this.#session === session)
+            store.makeRoom = only => Library.#makeRoom(store, session, () =>
+                !this.#children.signal.aborted && this.#session === session, only)
         }
     }
 
@@ -515,20 +518,25 @@ export class Library {
                 }
                 if (data.length !== 9) continue
                 const mode = data[0]! & 15, screen = data[0]! >> 4
-                if (mode > 4 || screen > 2) continue
+                if (mode > 6 || screen > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
-                const scanned = view.getUint32(1), count = view.getUint32(5)
-                // A paired report counts other copies separately. A stock-only
-                // download may have no registered Weft notebook yet.
-                const pending = mode === 3 ? 0 : count
+                // A copy waiting on reMarkable can also have a confirmed
+                // Weft upload. Only extended reports identify active transfers.
+                const extended = mode === 5 || mode === 6
+                const scanned = extended ? view.getUint16(1) : view.getUint32(1)
+                const pending = extended ? view.getUint16(3) : mode === 3 ? 0 : view.getUint32(5)
+                const transferring = extended ? view.getUint16(5) : undefined
+                const pairedPending = extended ? view.getUint16(7) : mode === 3 ? view.getUint32(5) : 0
                 if (pending > scanned || mode === 2 && scanned > 0 && !pending ||
-                    (mode === 3 || mode === 4) && !count) continue
+                    mode === 3 && !pairedPending || (mode === 4 || extended) && !pending ||
+                    transferring !== undefined && (transferring > pending || mode === 6 && transferring)) continue
                 const phase = ageMs > 150_000 ? 'disconnected' : mode === 0 ? 'checking'
-                    : mode === 2 ? 'oversized' : mode === 3 ? 'paired' : mode === 4 ? 'stalled'
+                    : mode === 2 ? 'oversized' : mode === 3 ? 'paired' : mode === 4 || mode === 6 ? 'stalled'
                     : pending ? 'syncing' : scanned ? 'synced' : 'empty'
                 result.push({ device, ageMs, phase,
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
-                    ...(mode === 3 && { pairedPending: count }),
+                    ...(pairedPending && { pairedPending }),
+                    ...(transferring !== undefined && phase !== 'disconnected' && { transferring }),
                     ...((mode === 1 || scanned > 0) && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result
@@ -634,23 +642,25 @@ export class Library {
 
     // Run only on quota pressure. Verification and background sync can
     // populate a notebook without making it more recent than one you read.
-    static async #makeRoom(store: IdbStorage, session: OpenLibrary, valid: () => boolean) {
+    static async #makeRoom(store: IdbStorage, session: OpenLibrary, valid: () => boolean, only?: string) {
         if (!navigator.onLine || !valid() || session.signal?.aborted) return false
         const limit = AbortSignal.timeout(15000)
         const { entries, key } = session
         const candidates = await Promise.all(entries.map(async entry => {
             if (!entry.book) return
             const prefix = key.relay + '/api/encrypted/' + entry.book.library + '/'
+            if (only && only !== prefix) return
             const [view, cursor] = await store.getPair(prefix + 'view', prefix + 'cursor')
-            if (!cursor) return
+            if (!cursor || only && view) return
             const order = view ? Number(new TextDecoder().decode(view)) : 0
             if (Number.isFinite(order)) return { entry, prefix, view, order }
         }))
-        const active = () => !limit.aborted && valid() && !session.signal?.aborted && session.entries === entries
+        const active = (deadline = limit) => !deadline.aborted && valid() && !session.signal?.aborted && session.entries === entries
         for (const item of candidates.filter(x => x !== undefined).sort((a, b) => a.order - b.order)) {
             if (!active()) break
             const { entry, prefix, view } = item
-            if (await store.whenIdle(prefix, () => Notebook[evict](session, entry, store, view, active, limit)).catch(() => false)) return true
+            const freed = await store.whenIdle(prefix, () => Notebook[evict](session, entry, store, view, active, limit)).catch(() => false)
+            if (freed) return freed
         }
         return false
     }
@@ -689,7 +699,8 @@ export class Library {
             const key = { relay, library, key: parsed.key }
             const proof = parsed.pinned() ? { file, key: parsed } : undefined
             if (mode !== 'local' && store instanceof IdbStorage && globalThis.navigator?.locks) {
-                store.makeRoom = async () => {
+                store.makeRoom = async only => {
+                    if (only) return false
                     if (!navigator.onLine || signal?.aborted) return false
                     const prior = await Notebook[cached](key, token, store, signal)
                     try {
@@ -1315,7 +1326,7 @@ export class Library {
         return waiting + held.size
     }
 
-    async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
+    async open(document: string, mode: Access | { pdf: Access } = 'online', stop?: AbortSignal) {
         this.#guard(document)
         const item = await this.#open(document, mode, stop)
         try { this.#guard(document) }
@@ -1630,6 +1641,7 @@ export class Notebook {
     private readonly prefix: string
     private windowEnabled?: boolean
     private release?: () => void
+    private onFailure?: (() => Promise<void>)[]
     private cursor: Uint8Array | null = null
     private editorId = crypto.randomUUID().replaceAll('-', '')
     private editors: EditorTip[] = []
@@ -1727,7 +1739,7 @@ export class Notebook {
 
     // Work under an exclusive, non-blocking cache lock. Open the confirmed
     // journal only. In particular, never resume a draft while freeing space.
-    static async [evict](session: OpenLibrary, entry: Entry, store: IdbStorage, view: Uint8Array | null, active: () => boolean, limit: AbortSignal) {
+    static async [evict](session: OpenLibrary, entry: Entry, store: IdbStorage, view: Uint8Array | null, active: (deadline?: AbortSignal) => boolean, limit: AbortSignal) {
         const { key, library, revision } = entry.book!
         const url = session.key.relay + '/api/encrypted/' + library
         const prefix = url + '/'
@@ -1767,7 +1779,7 @@ export class Notebook {
                 })
                 if (response.verified !== true) return false
             }
-            return await store.removeIf(prefix, [
+            const removed = await store.removeIf(prefix, [
                 [prefix + 'cursor', cursor], [prefix + 'editor', editor], [prefix + 'view', view], ['outbox/' + url, null],
             ], names => {
                 if (!active()) return []
@@ -1779,12 +1791,29 @@ export class Notebook {
                 }
                 return drop
             })
+            if (!removed || !view) return removed
+            // Browser quota estimates can be much higher than the enforced
+            // limit. On failed rotation, refill recent books first, without
+            // recursively evicting another book or replacing a newer visit.
+            return async () => {
+                await store.whenIdle(prefix, async () => {
+                    const refill = AbortSignal.timeout(15_000)
+                    if (!active(refill) || !sameBytes(await store.get(prefix + 'cursor'), cursor) ||
+                        await store.has(prefix + 'view')) return
+                    const prior = new Notebook(credential, session.token, store)
+                    prior.signal = session.signal ? AbortSignal.any([refill, session.signal]) : refill
+                    try {
+                        await prior.refill(store, 'online', false)
+                        if (active(refill)) await store.set(prefix + 'view', view)
+                    } finally { prior.close() }
+                })
+            }
         } finally { book.close() }
     }
 
     // Keep the receipt list and all trust anchors. Return the first packet
     // last, so an interrupted download is still recognizable on restart.
-    private async refill(store: IdbStorage, mode: Access) {
+    private async refill(store: IdbStorage, mode: Access, rotate = true) {
         const first = await store.get(this.prefix + 'entry/0')
         if (!first) return
         if (await store.has(this.prefix + receiptId(first))) return
@@ -1796,7 +1825,8 @@ export class Notebook {
             if (await store.has(this.prefix + receipt)) continue
             const packet = await (await this.request('/' + receipt)).bytes()
             if (Vault.id(packet) !== receipt) throw Error('Missing accepted revision')
-            await store.setStrict(this.prefix + receipt, packet)
+            if (rotate) await store.setStrict(this.prefix + receipt, packet, this.onFailure)
+            else await store.set(this.prefix + receipt, packet)
         }
     }
 
@@ -1833,8 +1863,8 @@ export class Notebook {
     }
 
     static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, access: OpenMode = 'local') {
-        const preview = typeof access !== 'string'
-        const mode = preview ? access.preview : access
+        const preview = typeof access !== 'string' && 'preview' in access
+        const mode = typeof access === 'string' ? access : preview ? access.preview : access.pdf
         const book = new Notebook(credential, token, store, preview)
         if (signal) book.signal = signal
         try {
@@ -1844,8 +1874,11 @@ export class Notebook {
                     signal?.addEventListener('abort', book.release, { once: true })
                     signal?.throwIfAborted()
                 }
+                book.onFailure = []
                 await book.refill(store, mode)
             }
+            const pdf = typeof access !== 'string' && 'pdf' in access
+            if (pdf) book.history.opening_pdf(true)
             await book.resumeHistory()
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
@@ -1860,13 +1893,20 @@ export class Notebook {
                     book.checkOpen()
                 }
             }
+            if (pdf) book.history.opening_pdf(false)
             if (!preview) await book.resumeWriters()
             if (holds(await store.get(path)).status[credential.library]) throw new TabletRequired()
             return book
         } catch (error) {
             book.close()
+            // An initial download can span many transactions. Reclaim its
+            // verified, unviewed prefix before restoring recent books.
+            if (book.onFailure?.length && store instanceof IdbStorage) {
+                await store.makeRoom?.(book.prefix).catch(() => {})
+                for (const restore of book.onFailure.reverse()) await restore().catch(() => {})
+            }
             throw error
-        }
+        } finally { delete book.onFailure }
     }
 
     // The relay comes from the user's connection settings. A file must never
@@ -2746,6 +2786,9 @@ export class Notebook {
                     const cursor = encode({ count: this.count + 1, last: id })
                     try {
                         const outcome = await this.store.commitSave?.({
+                            // Warming an already uploaded import must not evict a book
+                            // the user actually read. A foreground open can rotate it in.
+                            optional: imported !== undefined, onFailure: this.onFailure,
                             expected: [this.cursor, local],
                             checkpoint: [[this.prefix + 'cursor', cursor], [this.prefix + id, sealed]],
                             writes: [[this.prefix + 'entry/' + this.count, encode({ id, branch, parent })]],
@@ -3407,6 +3450,10 @@ export class Notebook {
 
     private async readEntry(tip: string, key: string) {
         this.checkOpen()
+        if (key === 'pdf' || key.startsWith('pdf.')) {
+            const piece = this.history.take_pdf_piece(tip, key)
+            if (piece) return piece
+        }
         const reader = this.history.reader(tip, key)
         let finished = false
         try {
