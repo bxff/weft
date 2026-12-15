@@ -10,6 +10,4 @@ Edit reMarkable notebooks in [tldraw](https://tldraw.dev). Draw on the tablet, m
 
 This preview encrypts notebooks on your devices. Choose a Weft password when you first sign in. Optional [paired sync](./apps/web/src/lib/docs/content/paired-sync.md) also sends a readable copy to reMarkable Cloud.
 
-**Upgrading an existing relay?** [Import a backup](./tools/migrate/README.md) into a new database. Use the browser, relay and tablet companion from the same checkout.
-
 Weft’s source is under the [MIT License](./LICENSE).

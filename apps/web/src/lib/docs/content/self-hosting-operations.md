@@ -7,7 +7,7 @@ description: Upgrade an encrypted Weft relay, restore a backup and monitor stora
 
 ## Upgrade a same-origin Compose installation
 
-Check `/api/health` on the running server. The upgrade helper requires `encryptedOnly` to be `true` and the login mode to be `password` or `clerk`. For a v1 or mixed relay, finish syncing on the previous release, stop the old writers and [migrate a closed copy](https://github.com/bxff/weft/tree/main/tools/migrate) to a separate deployment. Keep the old data and backups intact.
+Check `/api/health` on the running server. The upgrade helper requires `encryptedOnly` to be `true` and the login mode to be `password` or `clerk`.
 
 For an encrypted installation, sync all browsers and tablets first. Keep the public origin, login mode, Docker context and Compose project name unchanged. Use a clean, full Git checkout of the running version with Bash, Bun, Node.js, Rust, Docker Compose v2 and `jq` installed.
 
