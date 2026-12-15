@@ -10,7 +10,9 @@ async function standalone(page: Page) {
     await page.route('**/*.css', async route => {
         const response = await route.fetch()
         const body = (await response.text())
-            .replace(/-webkit-touch-callout:\s*none/g, 'position: sticky')
+            // The editor also uses touch-callout as a declaration on every child.
+            .replace(/@supports\s*\(-webkit-touch-callout:\s*none\)(?=\s*\{\s*@media\s*\(display-mode:\s*standalone)/g,
+                '@supports (position: sticky)')
             .replace(/display-mode:\s*standalone/g, 'display-mode: browser')
         await route.fulfill({ response, body })
     })
@@ -64,6 +66,7 @@ test('installed navigation stays on Library and Settings but not the notebook ca
     expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
     await page.getByRole('link', { name: 'Library', exact: true }).click()
     await openNotebook(page, 'Sample')
+    await expect(page.locator('.tl-container')).toHaveCSS('position', 'relative')
     await expect(page.locator('.wf-topbar')).toHaveCount(0)
     await expect(page.locator('.wf-notebook-header')).toHaveCSS('position', 'fixed')
 })
