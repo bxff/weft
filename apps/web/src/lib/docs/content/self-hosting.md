@@ -3,7 +3,14 @@ title: Self-hosting
 description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Docker Compose serves the editor and relay at one address. Everyone who knows the server password shares one account. Choose a different password to [open your notes](/docs#open-your-notes-on-another-device). The server sees the login password.
+Run the editor and the sync server (the relay) on the same domain. Your browser and tablet encrypt each save before sending it. The relay stores the revisions and sends other devices the ones they’re missing. It can see when and how much you sync, but it can’t read your pages.
+
+You’ll use two passwords.
+
+- `WEFT_PASSWORD` signs you in to the server. Everyone who knows it shares one account. For separate accounts, use [Clerk](#separate-accounts-with-clerk).
+- Your **Weft password** unlocks your notes on your device. Pick a different password when you first open Library. The server can’t reset it.
+
+Decide on the final HTTPS address before you create a library. Your keys and tablet profiles are tied to that address.
 
 ## Start the server
 
@@ -27,14 +34,13 @@ docker compose -f docker-compose.yml \
   up --build -d cloud
 ```
 
-Check [localhost:8080/api/health](http://localhost:8080/api/health) on the server. Look for `"encryptedOnly": true` and `"authMode": "password"`. Port 8080 listens on loopback.
+On the server, open [the health check](http://localhost:8080/api/health). You should see `"encryptedOnly": true` and `"authMode": "password"`. Only the server itself can reach port 8080.
 
 ## Pair a tablet
 
-Choose the final HTTPS address before creating a library. Keys and tablet profiles are tied to that address.
+If you already run a reverse proxy, serve your domain over HTTPS and forward requests to `127.0.0.1:8080`.
 
-- For the included Caddy proxy, point your domain at the server. Set `WEFT_DOMAIN` to the hostname in the root `.env`, open ports 80 and 443 and run the command below.
-- For your own proxy, terminate HTTPS and forward requests to `127.0.0.1:8080`.
+To use the included Caddy proxy instead, point your domain at this server, set `WEFT_DOMAIN` to the hostname in `.env`, and open ports 80 and 443. Then run
 
 ```sh
 docker compose -f docker-compose.yml \
@@ -42,10 +48,10 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. On your domain, open `/login` and sign in. Choose a Weft password.
-2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
-3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
-4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
+1. Open `/login` on your domain. Sign in with the server password, then set your Weft password. Save a recovery code in Settings.
+2. In **Settings → Add tablet**, choose **Save tablet profile**. Keep `tablet.json` private. It contains your library key and lets this tablet connect to the relay. Make a separate profile for each tablet.
+3. **Enabling Developer Mode erases a Paper Pro.** Follow `/install` on your server to [back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) and check that you can restore them before you reset. The guide also covers USB and SSH.
+4. [Build the tablet companion](#build-the-tablet-companion) on the computer you’ll connect over USB.
 
 ## Build the tablet companion
 
@@ -71,15 +77,15 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 ## Reconnect a tablet
 
-If access expires, choose **Settings → Advanced recovery → Reconnect tablet**. Select that tablet’s last profile and choose **Save tablet profile**. [Install `updated-tablet.json`](#install-an-updated-profile) on the same tablet. Weft keeps the history and sends offline edits.
+If your tablet lost access, keep its history. In **Settings → Advanced recovery → Reconnect tablet**, select the last profile you installed. Choose **Save tablet profile**, then [install `updated-tablet.json`](#install-an-updated-profile) on that same tablet. Offline edits sync when it reconnects.
 
-If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
+If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` again.
 
-Use **Add tablet** for a new device or after erasing Weft’s files. Weft compares the remaining native documents with saved versions on the relay. You need a backup for anything that never synced.
+Use **Add tablet** for a new tablet or if you erased Weft’s files. Weft compares any notebooks still on the tablet with the versions on the relay. Only a backup can bring back a file you erased before it synced.
 
 ## Update or back up Weft
 
-The `cloud-data` volume holds the database. Before each backup, sync your devices and choose **Settings → Advanced recovery → Save recovery key**. Store the key separately. It can verify saves up to that point.
+Back up the `cloud-data` volume and keep the key somewhere else. Sync your devices first, then choose **Settings → Advanced recovery → Save recovery key**. A password or recovery code alone can’t open a restored database.
 
 Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can then [enable automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 
