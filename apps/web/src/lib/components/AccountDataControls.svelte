@@ -13,7 +13,7 @@
     let confirmation = $state<{ scope: GuardedPageScope; email: string } | null>(null)
     let emailInput = $state('')
     let deleting = $state(false)
-    let deletionAccepted = $state(false)
+    let { deleted }: { deleted: (account: string, message: Promise<string>) => void } = $props()
     let deletionMessage = $state('')
     let emailUnavailable = $state(false)
 
@@ -37,7 +37,7 @@
     }
 
     async function deleteConfirmed() {
-        if (deleting || deletionAccepted || !canDelete || !confirmation || !emailMatches) return
+        if (deleting || !canDelete || !confirmation || !emailMatches) return
         deleting = true
         const { scope, email } = confirmation
         const current = () => canDelete && guardedAccountEmail(scope) === email
@@ -54,12 +54,12 @@
             })
             if (response.status === 202 || response.status === 204) {
                 const result = response.status === 202 ? 'Deletion is in progress.' : 'Your hosted account has been deleted.'
-                const cleared = await clearBrowserAccess(scope.key, true).then(() => true, () => false)
-                if (!current()) return
-                deletionAccepted = true
-                deletionMessage = result
-                if (!cleared) deletionMessage += ' We couldn’t remove this browser’s saved access. Clear site data for Weft on this browser.'
-                else if (response.status === 202) deletionMessage += ' You can close this page.'
+                // Close the live library even if local storage is unavailable
+                // or the user already navigated back to the grid.
+                deleted(scope.key, clearBrowserAccess(scope.key, true).then(
+                    () => result + (response.status === 202 ? ' You can close this page.' : ''),
+                    () => result + ' We couldn’t remove this browser’s saved access. Clear site data for Weft on this browser.',
+                ))
                 return
             }
             if (!current()) return
@@ -136,11 +136,11 @@
 </script>
 
 {#if enabled || canDelete}
-    <div>
+    <section class="wf-settings border-t border-gray-2 py-6 text-gray-7">
+        <h2>{enabled && canDelete ? 'Export or delete account' : enabled ? 'Export your notes' : 'Delete account'}</h2>
         {#if enabled}
             <p class="wrap-anywhere">
-                Before exporting, save the matching .weft-key file from
-                <a class="wf-link" href="/settings">Settings</a> → Advanced recovery → Save recovery key.
+                Save the matching .weft-key file under Advanced recovery → Save recovery key before exporting.
                 The export includes only files synced to Weft.
             </p>
         {/if}
@@ -151,7 +151,7 @@
                     {busy ? 'Preparing export…' : 'Export'}
                 </button>
             {/if}
-            {#if canDelete && !deletionAccepted}
+            {#if canDelete}
                 <button type="button" class="cursor-pointer" style="color: var(--red)"
                     aria-haspopup="dialog" onclick={beginDeletion}>
                     Delete account
@@ -166,7 +166,7 @@
             </p>
         {/if}
         {#if canDelete && deletionMessage}<p class="wf-account-feedback" role="status">{deletionMessage}</p>{/if}
-    </div>
+    </section>
 {/if}
 
 {#if canDelete}

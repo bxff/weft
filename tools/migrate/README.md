@@ -94,7 +94,7 @@ Recovery stops on a missing source, an out-of-range index, a document with no ma
 
 ## Publish
 
-Sign in as the destination owner before creating a library. In **Access → Import an existing library**, choose the library key file you just saved. Name the import, choose **Create API key**, then **Save as file**. Keep both files private. The bridge needs only the API key to publish.
+Sign in as the destination owner before creating a library. In **Settings → Devices and API keys → Import an existing library**, choose the library key file you just saved. Name the import, choose **Create API key**, then **Save as file**. Keep both files private. The bridge needs only the API key to publish.
 
 ```sh
 unset WEFT_KEY_FILE
@@ -103,7 +103,7 @@ chmod 600 "$WEFT_API_KEY_FILE"
 device/target/release/examples/bridge --publish-initial
 ```
 
-The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and set a Weft password. Revoke the import key in **Access**. Check a few pages and their history on a second client.
+The bridge downloads each uploaded notebook and checks it before publishing the library. The printed revision must match the offline result. If the transfer stops, repeat the command with the same cache and key. In the browser, sign in and choose **Settings → Recover from a file**. Choose the original library key file and set a Weft password. Revoke the import key in **Settings → Devices and API keys**. Check a few pages and their history on a second client.
 
 ## Optional hosted password upgrade
 

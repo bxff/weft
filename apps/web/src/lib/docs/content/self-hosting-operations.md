@@ -7,11 +7,11 @@ description: Upgrade an encrypted Weft relay, restore a backup and monitor stora
 
 ## Upgrade a same-origin Compose installation
 
-Check `/api/health` on the running server. The upgrade helper requires `encryptedOnly` to be `true` and the login mode to be `password` or `clerk`.
+At `/api/health`, check that `encryptedOnly` is `true` and the login mode is `password` or `clerk`.
 
-For an encrypted installation, sync all browsers and tablets first. Keep the public origin, login mode, Docker context and Compose project name unchanged. Use a clean, full Git checkout of the running version with Bash, Bun, Node.js, Rust, Docker Compose v2 and `jq` installed.
+Sync every device. Keep the public origin, login mode, Docker context and Compose project name unchanged. Start from a clean, full checkout of the running version. Install Bash, Bun, Node.js, Rust, Docker Compose v2 and `jq`.
 
-Choose a stable `selfhost-vMAJOR.MINOR.PATCH` tag and its full 40-character commit SHA from the [release notes](https://github.com/bxff/weft/releases). Replace both placeholders below. Run from the deployed checkout.
+Copy the stable `selfhost-vMAJOR.MINOR.PATCH` tag and its 40-character commit SHA from the [release notes](https://github.com/bxff/weft/releases). Substitute both in the deployed checkout.
 
 ```sh
 tag=selfhost-vMAJOR.MINOR.PATCH
@@ -20,9 +20,11 @@ git fetch origin tag "$tag" &&
   git show "$commit:scripts/selfhost-upgrade.sh" | bash -s -- "$tag" "$commit"
 ```
 
-- **Configuration.** Retain your build environment. If you have extra Compose files for `cloud`, export `WEFT_COMPOSE_OVERRIDES` with their absolute paths separated by colons in the original order. To check through your proxy too, export `WEFT_HEALTH_URL` with the full HTTPS URL of `/api/health`.
-- **Storage.** Allow space for the build, a temporary copy of `/data` and a verified backup. The helper keeps the previous image. You’ll find the capture, release details and previous web build in `.weft-upgrade/backups/`.
-- **Recovery.** Before activation, a failure prompts the helper to restart the old container if it stopped it. Once activation begins, a failure leaves `.weft-upgrade/activation-pending`. Check the running release and preserve any new writes before deciding how to recover. Review the backup and deployment state before clearing a pending marker or a stale lock.
+Keep the build environment unchanged. For extra `cloud` Compose files, export `WEFT_COMPOSE_OVERRIDES` with their absolute paths in the original order, separated by colons. Set `WEFT_HEALTH_URL` to the full HTTPS URL of `/api/health` to check your proxy too.
+
+Allow space for the build, a temporary copy of `/data` and a verified backup. The helper keeps the previous image. It saves the capture, release details and old web build in `.weft-upgrade/backups/`.
+
+If the upgrade fails before activation, the helper restarts the old container if needed. After activation starts, a failure leaves `.weft-upgrade/activation-pending`. Check the running release, preserve new writes and inspect the backup before clearing that marker or a stale lock.
 
 A successful upgrade leaves Git detached at the verified release. The helper handles the documented named `/data` volume and `/web` bind mount. Follow the release notes for other layouts, external deletion ledgers, Caddy and tablet binaries.
 
@@ -34,13 +36,13 @@ Run a manual upgrade first. In the deployment checkout, check whether the [updat
 bun scripts/selfhost-update-channel.mjs --check
 ```
 
-The checker prints the next tag and SHA when it finds a match. Replace `--check` with `--apply` to install it. For automatic updates, schedule that command in a maintenance window with the same account, checkout and environment used for manual upgrades. Expect an interruption during the switch. Remove the schedule to opt out.
+If the checker prints a tag and SHA, replace `--check` with `--apply` to install it. For automatic updates, schedule that command during a maintenance window using the same account, checkout and environment. Expect brief downtime. Remove the schedule to opt out.
 
 ## Back up and restore the relay
 
-Keep the recovery key for each library in a separate private location. The relay stores encrypted history. A server backup alone cannot open a notebook.
+Store each library’s recovery key separately. The server backup contains encrypted history and can’t open a notebook on its own.
 
-Set `WEFT_BACKUP_DIR` to a writable directory on separate storage. For Compose, add an override file such as `backups.yml` in the checkout. Replace the source path with an existing directory writable by the container’s `bun` user. Use a fresh directory for this deployment.
+Set `WEFT_BACKUP_DIR` to a fresh directory on separate storage. For Compose, save this override as `backups.yml`. Replace the host path with an existing directory writable by the container’s `bun` user.
 
 ```yaml
 services:
@@ -56,15 +58,15 @@ docker compose -f docker-compose.yml -f docker-compose.selfhost.yml \
   -f backups.yml up -d cloud
 ```
 
-Include the override on future starts and upgrades. The relay takes a snapshot at startup and every 60 minutes, keeping 24 by default. A restored database starts its own set of backups. Review older sets separately before removing them. Set positive values for `WEFT_BACKUP_INTERVAL_MIN` and `WEFT_BACKUP_KEEP` in the same override to change these defaults.
+Include the override on future starts and upgrades. By default the relay takes a snapshot at startup and every 60 minutes, keeping 24. To change these defaults, set positive values for `WEFT_BACKUP_INTERVAL_MIN` and `WEFT_BACKUP_KEEP`. A restored database starts a new set. Review older sets before deleting them.
 
-Copy each finished timestamped directory off-host, including `weft.db`, `encrypted.sha256` and `files/`. The relay checks the encrypted revisions before publishing each capture. The files directory can be empty. Skip `.incomplete-` directories. Monitor free space and the age of the newest off-host copy.
+The relay checks encrypted revisions before publishing a snapshot. Copy each finished timestamped directory off-host, including `weft.db`, `encrypted.sha256` and `files/` (sometimes empty). Skip `.incomplete-` directories. Monitor free space and the age of the newest off-host copy.
 
 ### Restore a capture
 
 Before a planned restore, make sure each owner has a matching key file or tablet profile. Passwords and recovery codes alone won’t open a restored library.
 
-Stop the relay and keep public access closed. Scheduled and upgrade backups use the same format. Choose the timestamped folder containing `encrypted.sha256` and `weft.db`. Starting the database directly could restore access you’ve since revoked.
+**Stop the relay and keep public access closed.** Starting a backup directly could restore revoked access. For scheduled and upgrade backups, choose the folder containing `encrypted.sha256` and `weft.db`.
 
 Set `CAPTURE` to that folder and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. It verifies the encrypted history and leaves the original backup untouched.
 
@@ -94,15 +96,17 @@ Ledger recovery replays subsequent deletions. Point `CLOUD_DB` at the restored `
 
 The restore command resets passwords for encrypted libraries, passkeys, recovery codes, browser access, tablet pairings and API keys. A backup can predate a revocation. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
 
-Check `/api/health`, then open **Settings** in a browser you used before the restore. Sign in again if prompted. Signing out first removes the key from that browser. Choose **Use this browser’s key** if available, or **Recover from a file** and select a matching `.weft-key` or tablet profile (`tablet.json` or `updated-tablet.json`). A file that requires a newer revision than the backup will fail verification. Use a more recent backup in that case. Set up a new Weft password and check a known page, image and earlier save. Pair your tablets again and replace your scripts’ API keys.
+1. Check `/api/health`. Open **Settings** in a browser you used before the restore. Sign in if prompted. Signing out first removes the local key.
+2. Choose **Use this browser’s key**, or **Recover from a file** with a matching `.weft-key` or tablet profile (`tablet.json` or `updated-tablet.json`). If the file requires a later revision, restore a newer backup.
+3. Set a new Weft password. Check a known page, an image and an earlier save. Pair the tablets again and replace API keys in your scripts.
 
 ### Account exports
 
-For Clerk accounts, set `WEFT_ACCOUNT_EXPORT=1` in the relay environment with the matching browser origin and Clerk issuer from [the setup guide](/docs/self-hosting#separate-accounts-with-clerk). The download contains that account’s encrypted revision history. Download the archive from [Access](/settings/keys). If `complete.json` is missing, download it again. Use each library’s recovery key to [open an export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline). Keep taking server backups for full deployment recovery.
+For Clerk, set `WEFT_ACCOUNT_EXPORT=1` with the [matching browser origin and issuer](/docs/self-hosting#separate-accounts-with-clerk). Download the encrypted history from [Settings](/settings#devices). If `complete.json` is missing, download it again. Use the matching key to [open an export offline](https://github.com/bxff/weft/blob/main/device/revisions/README.md#open-an-account-export-offline). Keep server backups for full recovery.
 
 ## Monitor the relay and storage
 
-Self-hosted libraries keep their full history by default. At the storage limit, uploads pause and reads still work.
+Self-hosted libraries keep their full history by default. At the limit, you can keep reading while uploads wait.
 
 - **Health.** Check `docker compose logs cloud` and monitor `http://cloud:8080/api/health` from the Compose network and `/api/health` on the public origin. The optional `uptime` service listens on `127.0.0.1:3001`.
 - **Capacity.** Set `WEFT_CAPACITY_BYTES` to the space available for all accounts. From 80% usage, new accounts can receive HTTP 503. Writes that would exceed 85% receive HTTP 507 with `reason: "capacity"`. Reads remain available. To expand storage, stop the relay, copy the full data directory, remount it and update the limit.
@@ -111,7 +115,7 @@ Self-hosted libraries keep their full history by default. At the storage limit, 
 
 ### Optional Free sync window
 
-The [50-day window](/docs/library#free-sync) requires Clerk accounts and an independent restore. Leave it off if your only copy is the live database.
+Enable the [50-day window](/docs/library#free-sync) only with Clerk accounts and a verified restore on independent storage.
 
 1. Restore a verified backup from the same deployment with its deletion ledger. Keep that restored database read-only on independent storage, outside backup rotation. Set `WEFT_SYNC_WINDOW_RESTORE` to its absolute path inside the relay container.
 2. Set `WEFT_FREE_SYNC_WINDOW_ACCOUNTS` to the exact Clerk user IDs, separated by commas. Set `WEFT_FREE_SYNC_CAP_BYTES` to change the default 1 GiB cap. A lower account quota still applies.
@@ -119,7 +123,7 @@ The [50-day window](/docs/library#free-sync) requires Clerk accounts and an inde
 
 To update the copy by hand, stop the relay and mount a fresh verified restore that includes every archived item. For automatic updates, set `WEFT_SYNC_WINDOW_REFRESH=1` with `WEFT_BACKUP_DIR`. Mount the recovery file’s directory as a separate writable volume. The relay verifies a new read-only copy after each backup and switches files between account exports.
 
-Removing an account from the list stops new removals. Keep the restore mounted until all its files are back in active storage.
+Removing an account from the list stops further archiving. Keep the restore mounted until all its files return to active storage.
 
 ### Check usage and change a quota
 
@@ -149,7 +153,7 @@ Use a TLS reverse proxy for public access. Omit `CLOUD_STATIC_DIR` if another ho
 
 Set `PUBLIC_CLOUD_URL` to the HTTPS relay origin in `apps/web/.env` or the frontend build environment. Set `PUBLIC_TLDRAW_LICENSE_KEY` for the editor domain and `PUBLIC_CLERK_PUBLISHABLE_KEY` for Clerk. Keep passwords, secret keys and device profiles out of the frontend build. Set `WEFT_ACCOUNT_AUTHORIZED_ORIGIN` to the editor origin on the relay.
 
-Run `bun run --cwd apps/web build` and publish `apps/web/build`. Serve `/library` from `/library.html` and keep client routes such as `/login` and `/settings/keys` reachable. Rebuild after changing public settings.
+Run `bun run --cwd apps/web build` and publish `apps/web/build`. Serve `/library` from `/library.html` and keep client routes such as `/login` and `/settings` reachable. Rebuild after changing public settings.
 
 For Cloudflare Pages, set `PUBLIC_CLOUD_URL`, `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_PAGES_PROJECT` before running `bash scripts/deploy-cf.sh`. The script checks that the relay accepts the encrypted client before it publishes. Sign in with Wrangler or supply a token outside Git.
 

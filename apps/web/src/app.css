@@ -526,6 +526,7 @@
 }
 .wf-topnav { font-size: var(--wf-nav-font-size); }
 .wf-topnav :is(a, button) { white-space: nowrap; }
+.wf-topnav [aria-current="page"] { color: var(--gray-7); text-decoration: underline; text-underline-offset: 0.3em; }
 .wf-account-identity {
     min-width: 0;
     color: var(--gray-7);
@@ -628,8 +629,11 @@
         display: flex;
         flex-wrap: wrap;
         justify-content: flex-end;
-        gap: 0.5rem 0.85rem;
+        gap: 0.5rem clamp(0.5rem, 7vw - 1rem, 0.85rem);
     }
+}
+@media (max-width: 385px) {
+    .wf-topnav { max-width: 14rem; }
 }
 
 /* RM ink is fully opaque — the reMarkable has no partial-opacity ink, so

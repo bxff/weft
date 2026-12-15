@@ -3,15 +3,15 @@ title: Library and PDFs
 description: Organize notebooks, import pages and move notes onto a revised PDF.
 ---
 
-The cover in [My files](/library) comes from your tablet. If the tablet hasn’t sent a thumbnail, you’ll see a file icon.
+Your tablet supplies the covers in [My files](/library). Until a cover arrives, you’ll see a file icon. Your browser caches covers separately from notebooks. Viewing a cover doesn’t count as opening the file.
 
-Choose **Sort documents → Synced size** to find large files. Sizes include synced attachments and history. They’re available online for files synced to Weft.
+To find large files, choose **Sort documents → Synced size** while online. The size includes attachments and history.
 
 ## Trash
 
-Open **Trash** at the top of [Library](/library) to read the last synced copy of a notebook. The icon appears when a tablet reports moving a synced item to Trash. Moving a folder keeps its notebooks together.
+Once the tablet reports a deletion, open **Trash** in [Library](/library) to read the last synced copy. Deleted folders keep their contents.
 
-Restore the item on the tablet that moved it. Once that tablet syncs, you can edit the notebook in Weft again. For a paused item, choose **Restore** in **Settings → Storage & sync**. Sync stays paused until you turn it back on.
+Restore the item on the tablet that moved it to Trash. You can edit it in Weft after the next sync. For a paused item, choose **Restore** in **Settings → Storage & sync**, then turn sync back on.
 
 If the copy has dropped out of [Free sync](#free-sync), choose **Request sync** and keep your tablet online. If the notebook never synced, restore it on the original tablet first.
 
@@ -19,23 +19,30 @@ Changes you make in the tablet’s Trash stay on that tablet. Emptying Trash the
 
 ## Recover shapes on a duplicate
 
-Moving a notebook keeps its editable shapes. Duplicating it on the tablet gives the copy a new ID. Your shapes may look like ordinary ink there.
+A duplicate gets a new notebook ID. Labels and shapes may look like ordinary ink in the copy.
 
-Sync both notebooks before editing the copy. In the copy’s menu, choose **Recover shapes**, select the original and choose **Check pages**. If the pages match, choose **Copy editable shapes**.
+Before editing the copy, sync both notebooks. In the copy’s menu, choose **Recover shapes**, select the original and choose **Check pages**. If the pages match, choose **Copy editable shapes**.
 
-Each page needs an exact match in the original. This works with up to 32 blank-template pages and 16 MiB per notebook, without photos.
+Each page must match one in the original. Both notebooks need a blank template, no photos, at most 32 pages and at most 16 MiB each.
 
 ## Choose what syncs
 
-In [Settings](/settings), open **Storage & sync**. Uncheck a notebook or folder to pause it. It disappears from **My files** in Weft. Copies already saved on the relay stay there. Check it again to resume. A notebook you paused separately stays paused when you turn its folder back on.
+Tap the ring in Library or hover over it for counts. Green means synced with Weft, blue means transferring, gray means waiting and red means **Not syncing**. A notebook can count as synced with Weft while its reMarkable copy is pending.
+
+In [Settings](/settings), open **Storage & sync**. Uncheck a file or folder to hide it from **My files** and pause sync. Weft keeps any copies you’ve already synced. Check it again to resume. Resuming a folder leaves individually paused files alone.
 
 ## Free sync
 
-If your account uses the 50-day window, choose **Settings → Storage & sync** in [Library](/library) to see your storage limit. Weft syncs recent notebooks, PDFs and books right away. Older titles stay in their folders, even if the file has never left your tablet.
+On Free, Weft syncs files you’ve opened in the last 50 days. Older titles stay in [Library](/library), even if the file never left your tablet. Check your limit in **Settings → Storage & sync**.
 
-**Not syncing** means the file is on your tablet. Weft still lists its name and folder, but your browser can’t fetch its pages, attachments or history. To bring it back, open it on your connected tablet or select it here and choose **Request sync**. If your tablet is offline, the request waits. If you request several files, Weft brings them back in batches of up to eight. Pending edits get space first.
+If a file says **Not syncing**, you can see its name and folder. To open its pages, attachments or history again, do either of the following.
 
-Once the file returns, you have at least five minutes to open it. Opening it starts another 50 days. Requesting it or browsing the list doesn’t. At the storage limit, files you haven’t opened in a while can stop syncing sooner. Weft keeps a synced file until it can verify a current copy on the tablet and a separate backup. Large uploads leave a little space for smaller edits. Once storage is full, new uploads wait.
+- Open it on your connected tablet.
+- Choose **Request sync** in Weft. The request waits until your tablet comes online. Weft handles up to eight requests at a time and gives pending edits priority.
+
+Open the file when it returns. You have at least five minutes. Opening it starts another 50 days. Requesting it or browsing the list doesn’t.
+
+If storage fills up, older files can stop syncing sooner. Before removing a synced file from active storage, Weft verifies a current tablet copy and a separate backup. Large uploads leave room for smaller edits. At the limit, new uploads wait.
 
 [Weft+](/docs#is-weft-free-what-s-weft) keeps older files in sync up to the storage limit shown in [Settings](/settings#weft-plus). If you switch back to Free, the 50 days start again. Older files can still move back to the tablet sooner if you need space.
 
@@ -43,7 +50,7 @@ Once the file returns, you have at least five minutes to open it. Opening it sta
 
 ## Offline in the browser
 
-Stay signed in and open [Library](/library) in the same browser. Weft keeps recent files as space allows. When it needs room, it removes older local copies that you can download again. If a file is missing here, reconnect to open it. Sync your edits before clearing site data.
+Open [Library](/library) in the same browser and stay signed in. Weft keeps recent notes and PDFs as space allows. It frees space by removing the least recently read copies it can download again. An unopened import won’t displace your recent reading. Reconnect to open a missing file. **Sync before clearing site data** or you may lose offline edits.
 
 ## Move items
 
@@ -51,9 +58,9 @@ Drag a file or folder onto another folder in [Library](/library). You can also c
 
 To move several items together, choose **Select items** from the same menu. Select the files and folders, then choose **Move**. Folders keep their contents. Files marked **Not syncing** need to return from the tablet before you can select them.
 
-Moving a notebook on the tablet, even offline, keeps its editable labels and history. Weft follows the notebook’s ID when the folder changes. If you move a single page to a different notebook on the tablet, its handwriting goes with it. The original notebook keeps the page’s Weft history and editable shapes.
+A notebook keeps its ID when you move it, even offline. Its history and editable shapes follow it. Moving a single page to another notebook on the tablet transfers the handwriting. The original notebook keeps that page’s Weft history and editable shapes.
 
-A move can sync alongside a rename. If two devices move the same item to different folders, the first move the library accepts stays visible. Check the destination before trying again.
+A rename and a move can sync together. If two devices move the same item, check where it landed. The first move the library accepts wins.
 
 ## Import a file
 
@@ -74,10 +81,10 @@ If the PDF background is missing, open the document on your tablet and let it sy
 
 ## Revise a PDF
 
-Use **Revise PDF** when a new draft changes the page order or adds pages. The new PDF gets the notes you reviewed. Later edits stay with the original, along with its history.
+Use **Revise PDF** to copy annotations to a new draft. The original keeps its history and any edits you make after the copy.
 
 1. Finish syncing your notes. Open the original PDF’s menu in **Library** and choose **Revise PDF**.
 2. Choose the new file. For each page with notes, check the suggested match or choose a destination. Choose **Skip** to leave those notes on the original.
 3. Choose **Save new PDF**. Your handwriting, text and images stay at the same positions on the pages you picked.
 
-Weft suggests a match when the preview and text agree and the page appears just once in each PDF. For blank, repeated or changed pages, pick a destination yourself. Each new page can take notes from one original page.
+Weft matches pages by preview and text. Choose a destination yourself for blank, repeated or changed pages. Each new page can take notes from one original page.

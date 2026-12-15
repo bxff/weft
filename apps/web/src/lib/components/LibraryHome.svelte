@@ -2,7 +2,7 @@
     import { onMount } from 'svelte'
     import { onNavigate, replaceState } from '$app/navigation'
     import { legacyPlace, resumedPlace, selfHostSignIn, signInPath } from '$lib/library-link'
-    import { clerkEnabled, signIn } from '$lib/auth'
+    import { clerkEnabled, signIn, signOut } from '$lib/auth'
     import { watchAccess, type Access } from '$lib/keys'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import EncryptedAccess from '$lib/components/EncryptedAccess.svelte'
@@ -24,6 +24,13 @@
     let leaving = $state<'saving' | 'failed'>()
     let incoming: Access | undefined
     let generation = $state(0)
+    let deletion = $state.raw<Promise<string>>()
+
+    function deleted(key: string, message: Promise<string>) {
+        if (access?.scope.key !== key) return
+        access.close()
+        deletion = message
+    }
 
     // Keep ordinary navigation inside this account. A different profile or
     // an unfinished setup follows the same path as opening the URL directly.
@@ -57,6 +64,7 @@
             if (access) location.replace('/login')
             else selfHostSignIn(settings)
         }
+        if (access?.scope.key !== next?.scope.key) deletion = undefined
         access = next
         ready = true
     }
@@ -71,9 +79,14 @@
             <button class="wf-link" onclick={() => select(incoming)}>Retry save</button>
         {/if}
         <main class:wf-content-column={!access} hidden={!!leaving} inert={!!leaving}>
-            {#if access}
+            {#if deletion}
+                <section class="wf-content-column text-sm">
+                    <p role="status">{#await deletion}Removing local access…{:then message}{message}{/await}</p>
+                    <button class="wf-link mt-4" onclick={() => void signOut()}>Sign out</button>
+                </section>
+            {:else if access}
                 {#key access.signal}
-                    {#key generation}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
+                    {#key generation}<EncryptedAccess bind:this={view} {access} {settings} {deleted} />{/key}
                 {/key}
             {:else if ready && reconnect}
                 <p class="text-gray-7 mt-6">Sign in to open your library.</p>

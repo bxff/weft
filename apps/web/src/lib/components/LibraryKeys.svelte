@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { tick } from 'svelte'
     import RecoveryCode from './RecoveryCode.svelte'
     import { type LibraryAccess, codeKey, newCode } from '$lib/library-access'
     import type { Library } from '../../../../../device/revisions/client'
@@ -146,7 +147,11 @@
         </section>
     {:else}
         {#if rotated}
-            <p role="status">Key changed. Sign in on your other devices with the new recovery code. Replace and revoke old <a href="/settings/keys" class="wf-link">API keys</a>.</p>
+            <p role="status">Key changed. Sign in on your other devices with the new recovery code. Replace and revoke old <button class="wf-link" disabled={busy} onclick={async () => {
+                done()
+                await tick()
+                document.getElementById('devices')?.focus()
+            }}>API keys</button>.</p>
         {/if}
         <section>
             <h2>Notebook exports</h2>

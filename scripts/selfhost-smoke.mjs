@@ -190,8 +190,9 @@ try {
     await fresh.waitForURL(origin + '/library')
     if (key) {
         await fresh.getByRole('link', { name: 'Settings', exact: true }).first().click()
-        await expect(fresh.locator('input[type=file]')).toBeVisible()
-        await fresh.locator('input[type=file]').setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
+        const recoveryFile = fresh.getByLabel('Choose your .weft-key file or a matching tablet profile')
+        await expect(recoveryFile).toBeVisible()
+        await recoveryFile.setInputFiles({ name: 'library.weft-key', mimeType: 'application/json', buffer: key })
         await fresh.getByRole('button', { name: 'Use a recovery code' }).click()
         await fresh.getByLabel('I’ve saved my recovery code').check()
         await fresh.getByRole('button', { name: 'Open library' }).click()

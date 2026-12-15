@@ -194,6 +194,7 @@ test('a cold offline tab can edit on a remembered browser after sign-in expires'
     await offline.goto('/')
     await offline.waitForURL('**/library')
     await expect(button(offline, 'Use a recovery code')).toHaveCount(0)
+    await expect(offline.locator('header.wf-topbar [aria-disabled=true]')).toHaveText(['Settings'])
     await openNotebook(offline, 'Train')
     await addText(offline, 'From the train')
     await expect(offline.getByText('Saved in this browser.', { exact: true })).toBeVisible()

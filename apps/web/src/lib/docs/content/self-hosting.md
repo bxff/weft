@@ -3,7 +3,7 @@ title: Self-hosting
 description: Run the encrypted Weft editor and relay on one server, set up sign-in and connect a tablet.
 ---
 
-Docker Compose serves the editor and relay at one address. Everyone with the shared server password uses the same account. Choose a separate Weft password to [open your encrypted notes](/docs#open-your-notes-on-another-device). The server receives the login password, so never reuse it for your notes.
+Docker Compose serves the editor and relay at one address. Everyone who knows the server password shares one account. Choose a different password to [open your notes](/docs#open-your-notes-on-another-device). The server sees the login password.
 
 ## Start the server
 
@@ -31,10 +31,10 @@ Check [localhost:8080/api/health](http://localhost:8080/api/health) on the serve
 
 ## Pair a tablet
 
-Set up the final HTTPS address **before creating a library**. Weft binds keys and tablet profiles to the relay origin.
+Choose the final HTTPS address before creating a library. Keys and tablet profiles are tied to that address.
 
-- **Included Caddy proxy.** Point your domain at the server, set `WEFT_DOMAIN` to the hostname in the root `.env`, open ports 80 and 443 and run the command below.
-- **Your own proxy.** Terminate HTTPS and forward requests to `127.0.0.1:8080`.
+- For the included Caddy proxy, point your domain at the server. Set `WEFT_DOMAIN` to the hostname in the root `.env`, open ports 80 and 443 and run the command below.
+- For your own proxy, terminate HTTPS and forward requests to `127.0.0.1:8080`.
 
 ```sh
 docker compose -f docker-compose.yml \
@@ -49,14 +49,14 @@ docker compose -f docker-compose.yml \
 
 ## Build the tablet companion
 
-On the computer connected to the tablet, install Zig and `cargo-zigbuild`. For Paper Pro, run these commands in the same Weft checkout.
+Install Zig and `cargo-zigbuild` on the computer connected to the tablet. For Paper Pro, run these commands in your checkout.
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
 (cd device && cargo zigbuild --locked --release --target aarch64-unknown-linux-musl)
 ```
 
-For reMarkable 1 or 2, substitute `armv7-unknown-linux-musleabihf` in both commands and add `--experimental-rm2` to `setup` below. Support for these tablets is experimental.
+For reMarkable 1 or 2 (experimental), use `armv7-unknown-linux-musleabihf` in both commands and add `--experimental-rm2` to `setup`.
 
 ## Install an encrypted profile
 
@@ -71,19 +71,27 @@ Keep the tablet online until `doctor` reports that offline history is ready. You
 
 ## Reconnect a tablet
 
-If tablet access expires, open **Settings → Advanced recovery → Reconnect tablet**. Choose the last profile you installed on that tablet, then **Save tablet profile**. [Install `updated-tablet.json`](#install-an-updated-profile) on the same device. Weft keeps its history and sends any offline edits.
+If access expires, choose **Settings → Advanced recovery → Reconnect tablet**. Select that tablet’s last profile and choose **Save tablet profile**. [Install `updated-tablet.json`](#install-an-updated-profile) on the same tablet. Weft keeps the history and sends offline edits.
 
 If you ran `weft uninstall`, the tablet still has its profile and history. Run `weft setup` to use them again.
 
-Choose **Add tablet** for a different tablet or if you erased Weft’s files and kept only the native documents. Weft checks each notebook against its saved versions. It can recover history that reached the relay. Edits that existed only in the erased files need a backup.
+Use **Add tablet** for a new device or after erasing Weft’s files. Weft compares the remaining native documents with saved versions on the relay. You need a backup for anything that never synced.
 
 ## Update or back up Weft
 
-The `cloud-data` volume holds the relay database. Before each backup, sync your devices and choose **Settings → Advanced recovery → Save recovery key**. Store the matching key separately. After a restore, use that file to check for the saves it records. It can’t tell you whether later edits are missing. Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can also use [opt-in automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
+The `cloud-data` volume holds the database. Before each backup, sync your devices and choose **Settings → Advanced recovery → Save recovery key**. Store the key separately. It can verify saves up to that point.
+
+Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can then [enable automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 
 ## Separate accounts with Clerk
 
-For a new deployment with individual accounts, leave `WEFT_PASSWORD` empty. Set `CLERK_SECRET_KEY` in the root `.env`, `WEFT_ACCOUNT_AUTHORIZED_ORIGIN` to the exact HTTPS origin of the editor and `WEFT_ACCOUNT_PROVIDER_ISSUER` to the Clerk issuer. These last two settings let the relay verify the owner for key changes and admin actions.
+For individual accounts, leave `WEFT_PASSWORD` empty in the root `.env`. Set these values so the relay can verify account changes and admin requests.
+
+| Setting | Value |
+| --- | --- |
+| `CLERK_SECRET_KEY` | Clerk secret key |
+| `WEFT_ACCOUNT_AUTHORIZED_ORIGIN` | Exact HTTPS origin of the editor |
+| `WEFT_ACCOUNT_PROVIDER_ISSUER` | Clerk issuer |
 
 Set the matching `PUBLIC_CLERK_PUBLISHABLE_KEY` in `apps/web/.env` or the build environment. Leave `PUBLIC_CLOUD_URL` empty for same-origin hosting. Rebuild and start the server as above. Switching sign-in methods does not transfer libraries between accounts.
 
@@ -93,19 +101,21 @@ For a relay without Docker or a separately hosted frontend, see [alternative dep
 
 ## Change your recovery key
 
-If you’re replacing a tablet, let it finish syncing if you can. [Revoke its access](/settings/keys) before you use **Request sync** on the replacement. Files that never left the original tablet need that tablet or a backup.
+If you’re replacing a tablet, let it finish syncing if you can. [Revoke its access](/settings#devices) before you use **Request sync** on the replacement. Files that never left the original tablet need that tablet or a backup.
 
-All notebooks must be online together for a key change. In **Settings → Storage & sync**, resume paused files. Open missing files on the tablet and keep it connected. If the library won’t fit, increase the storage limit on your relay. Until all files are ready, Weft keeps the current key.
+A key change needs every notebook online at once. Resume paused files under **Settings → Storage & sync**. Open missing files on the tablet and keep it connected. Raise the relay storage limit if the library won’t fit. Until then, the current key stays in use.
 
-Finish syncing each device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first. In **Library**, choose **Settings → Advanced recovery → Change library key**. Save the new recovery code. Choose **Save new key**, then **Choose key and switch** and select the new file. Keep both keys until Weft confirms the change.
+1. Finish syncing every device. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone.
+2. Choose **Settings → Advanced recovery → Change library key**. Save the new recovery code.
+3. Choose **Save new key**, then **Choose key and switch**. Select the new file. Keep both keys until Weft confirms the change.
 
-Use the new recovery code in your other browsers. Set up your password or passkey again in Settings. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select the last profile you installed on that device and choose **Save updated profile**.
+Use the new recovery code on your other browsers. Set up your password or passkey again. For each tablet, choose **Settings → Advanced recovery → Update tablet profile**, select its last installed profile and choose **Save updated profile**.
 
 ## Install an updated profile
 
-After reconnecting a tablet or changing the library key, use the newly downloaded `updated-tablet.json` on that same tablet. If your browser added a number to the filename, use the actual path below. Connect over USB and [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) if you use paired sync.
+Use the new `updated-tablet.json` on the tablet it belongs to. If your browser renamed the file, change the command to match. Connect over USB. If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) first.
 
-Setup replaces the tablet’s sync settings. The command below uses a 500 ms stroke save delay and disables automatic reinstall after firmware updates. To keep a custom delay, add `--store-timeout` followed by your previous value in milliseconds. Omit `--no-auto-reinstall` only if you already used automatic reinstall with a source build and the tablet has no separate firmware guard.
+Setup replaces your sync settings. This command sets a 500 ms save delay and disables automatic reinstall after firmware updates. For a custom delay, add `--store-timeout` and the delay in milliseconds. Omit `--no-auto-reinstall` only if you already used automatic reinstall with a source build and have no separate firmware guard.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/updated-tablet.json --no-auto-reinstall

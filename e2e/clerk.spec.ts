@@ -39,6 +39,7 @@ test('only shows an API key at creation, revokes it and signs out across tabs', 
     await createLibrary(page)
     const other = await context.newPage()
     await other.goto('/settings/keys')
+    await expect(other).toHaveURL(/\/settings#devices$/)
     await other.getByTestId('key-label').fill('Notes export')
     await other.getByTestId('key-create').click()
     await expect(other.getByTestId('key-secret')).toBeVisible()
@@ -202,6 +203,9 @@ test('hosted account deletion confirms the selected account email', async ({ pag
     await confirm.click()
     await expect(page.getByRole('status').filter({ hasText: 'Deletion is in progress' })).toBeVisible()
     expect(deletes).toBe(1)
+    await expect(page.locator('.wf-topnav')).toHaveCount(0)
+    await expect(page.getByTestId('key-label')).toHaveCount(0)
+    await expect(button(page, 'Sign out')).toBeVisible()
     for (const message of ['Deletion is in progress', 'Your hosted account has been deleted']) {
         await page.reload()
         await open.click()
@@ -261,6 +265,9 @@ test('rotation leaves a stale tab unable to offer an obsolete key for a new expo
     await expect(button(stale, 'Save existing key')).toHaveCount(0)
     await expect(page.getByText('updated-tablet.json', { exact: false })).toBeVisible()
     await expect(page.getByRole('link', { name: 'Install it over USB' })).toHaveAttribute('href', '/docs/self-hosting#install-an-updated-profile')
+    await button(page, 'Update another tablet').click()
+    await button(page, 'API keys').click()
+    await expect(page.locator('#devices')).toBeFocused()
 })
 
 test('a temporary access outage preserves cached notes without guessing recovery settings', async ({ page }) => {
@@ -407,4 +414,42 @@ test('file recovery hands Settings a usable library without a reload', async ({ 
     const verified = page.waitForEvent('download')
     await button(page, 'Save recovery key').click()
     expect((await verified).suggestedFilename()).toBe('library.weft-key')
+})
+
+test('one Settings page manages the library, devices and API keys', async ({ page }) => {
+    await createLibrary(page)
+    await page.setViewportSize({ width: 320, height: 800 })
+    const header = page.locator('header.wf-topbar')
+    await createItem(page, 'Projects', 'folder')
+    await button(page, 'Projects').click()
+    await expect(button(page, 'Back to Library')).toBeVisible()
+    for (const name of ['Library', 'Settings', 'Library']) {
+        await header.getByRole('link', { name, exact: true }).click()
+        if (name === 'Library') await expect(button(page, 'Projects')).toBeVisible()
+        else {
+            await expect(page.getByTestId('key-label')).toBeVisible()
+            await expect(button(page, 'Add tablet')).toBeVisible()
+            await expect(header.getByText('Access')).toHaveCount(0)
+        }
+        await expect(header.locator('[aria-current="page"]')).toHaveText(name)
+        await expect(header.getByRole('button', { name: 'Sign out' })).toBeVisible()
+        expect(await header.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
+    }
+})
+
+test('Settings keeps the reading width and the API link after signing in', async ({ page }) => {
+    await createLibrary(page)
+    await page.goto('/settings')
+    await expect(page.getByTestId('key-create')).toBeVisible()
+    await expect(page).toHaveTitle('Settings · weft')
+    for (const width of [320, 390, 900, 1100, 1440]) {
+        await page.setViewportSize({ width, height: 900 })
+        const column = (await page.locator('main section.wf-content-column').boundingBox())!
+        expect(column.width).toBeCloseTo(Math.min(width - 32, 760), 0)
+        expect(column.x).toBeCloseTo((width - column.width) / 2, 0)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    }
+    await page.getByRole('link', { name: 'API reference' }).click()
+    await expect(page).toHaveURL(/\/docs\/api$/)
+    await expect(page).toHaveTitle('API · weft')
 })

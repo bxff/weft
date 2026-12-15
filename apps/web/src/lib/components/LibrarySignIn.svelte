@@ -1,6 +1,8 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { clerkEnabled } from '$lib/auth'
+    import AccountDevices from './AccountDevices.svelte'
+    import CreemBilling from './CreemBilling.svelte'
+    import { clerkEnabled, guardedAccountEmail } from '$lib/auth'
     import { selfHostSignIn } from '$lib/library-link'
     import type { Access } from '$lib/keys'
     import LibraryPassword from './LibraryPassword.svelte'
@@ -377,3 +379,14 @@
     {/if}
     {#if error}<p role="alert" class="mt-3 text-red">{error}</p>{/if}
 </div>
+
+{#if settings && !busy && !imported && !completed && !access.localOnly}
+    <div class="wf-settings mt-6 text-gray-7">
+        {#if access.scope.clerkAccount}
+            {@const email = guardedAccountEmail(access.scope)}
+            {#if email}<section><h2>Account</h2><p class="wf-account-identity">{email}</p></section>{/if}
+            {#if account}<CreemBilling {access} />{/if}
+        {/if}
+        <AccountDevices {access} {account} />
+    </div>
+{/if}
