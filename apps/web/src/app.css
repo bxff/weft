@@ -1168,7 +1168,8 @@
 .wf-editor-icon:is(:hover, [data-active='true']) { color: var(--gray-f); background: var(--wf-chrome-hover); }
 .wf-editor-icon:disabled { opacity: 0.55; cursor: default; }
 .wf-editor-icon[data-tooltip]:is(:hover, :focus-visible, :focus-within)::after,
-.wf-library-tool[data-tooltip]:is(:hover, :focus-visible, :has(input:focus-visible))::after {
+.wf-library-tool[data-tooltip]:where(:hover, :focus-visible, :has(input:focus-visible)):where(:not([data-state='open']))::after {
+    width: max-content;
     content: attr(data-tooltip);
     position: absolute;
     z-index: 1;

@@ -2333,6 +2333,30 @@ test('a foreground visit renews Free once, even if the tab closed offline', asyn
     } finally { owner.close(); relay.stop(); proxy.stop() }
 })
 
+test('folder Trash checks the directory revision and preserves independent child Trash', async () => {
+    const relay = startCloud({ port: 0, testLocal: true })
+    const url = 'http://127.0.0.1:' + relay.port
+    const key = relay.store.mintApiKey('u', 'test').key
+    const library = await Library.create(url, async () => key, new MemoryStorage())
+    try {
+        const parent = await library.createItem('folder', 'Research')
+        const item = (id: string) => library.list().find(i => i.document === id)!
+        const stale = item(parent).listingRevision
+        const child = await library.createItem('folder', 'Drafts', parent)
+        const doc = await library.createItem('notebook', 'Notes', parent)
+        await expect(library.trashFolder(parent, stale)).rejects.toMatchObject({ status: 409 })
+        await expect(library.trashFolder(doc, item(parent).listingRevision)).rejects.toMatchObject({ status: 409 })
+        await library.trashFolder(child, item(child).listingRevision)
+        await library.trashFolder(parent, item(parent).listingRevision)
+        expect(library.list(true)).toHaveLength(0)
+        expect(item(child).restoreRevision).toBeUndefined()
+        await library.restoreItem(parent, item(parent).restoreRevision!)
+        expect(item(child).trashed).toBe(true)
+        expect(item(child).restoreRevision).toBeDefined()
+        expect(item(doc).trashed).toBeUndefined()
+    } finally { library.close(); relay.stop() }
+})
+
 test('pausing a folder stops stale uploads and keeps the pending save and child choices', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     const url = 'http://127.0.0.1:' + relay.port
@@ -2356,6 +2380,8 @@ test('pausing a folder stops stale uploads and keeps the pending save and child 
         const revision = await root.commitDirectory(config.revision, bytes, trashed)
         expect(await peer.resumeEdits(signal)).toBe(1)
         expect(peer.heldEdits.trash).toEqual(['Notes'])
+        expect(peer.list().find(i => i.document === folder)?.restoreRevision).toBeUndefined()
+        await expect(peer.restoreItem(folder, revision)).rejects.toMatchObject({ status: 409 })
         await expect(peer.verifiedKeyFile()).rejects.toThrow('Restore “Notes”')
         await expect(peer.prepareRotation()).rejects.toThrow('Restore “Notes”')
         await root.commitDirectory(revision, trashed, bytes)

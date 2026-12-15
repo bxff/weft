@@ -294,6 +294,10 @@ function itemName(name: string) {
 }
 
 type Folder = { document: string; metadata: string }
+// Shared browser Trash owner, encoded as a writer ID so existing tablet
+// readers understand the marker. Only a tablet may clear its own marker.
+const browserTrash = '776566742d7765622d74726173682d31' // weft-web-trash-1
+
 type Entry = Folder & { trashed_by?: string[]; excluded?: true; indexed?: string; book?: { library: string; key: string; revision: string; kind: 'notebook' | 'pdf' | 'epub' } }
 const guard = Symbol()
 
@@ -315,6 +319,7 @@ export type TabletStatus = 'tablet' | 'requested' | 'returning'
 export type TabletSyncStatus = {
     device: string
     ageMs?: number
+    syncConfirmed?: true
     display?: 'awake' | 'asleep'
     pairedPending?: number
     transferring?: number
@@ -534,6 +539,8 @@ export class Library {
                     : mode === 2 ? 'oversized' : mode === 3 ? 'paired' : mode === 4 || mode === 6 ? 'stalled'
                     : pending ? 'syncing' : scanned ? 'synced' : 'empty'
                 result.push({ device, ageMs, phase,
+                    // A disconnected tablet can still have a completed last scan.
+                    ...(mode === 1 && scanned > 0 && !pending && { syncConfirmed: true as const }),
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
                     ...(pairedPending && { pairedPending }),
                     ...(transferring !== undefined && phase !== 'disconnected' && { transferring }),
@@ -973,7 +980,7 @@ export class Library {
                     document, metadata, kind: book?.kind ?? 'folder',
                     listingRevision: indexed ?? book?.revision ?? tip,
                     ...(trash.has(document) && { trashed: true }),
-                    ...(entry.trashed_by?.length === 1 && entry.trashed_by[0] === 'legacy' &&
+                    ...(entry.trashed_by?.length === 1 && (entry.trashed_by[0] === 'legacy' || entry.trashed_by[0] === browserTrash) &&
                         !trash.has(metadata.parent) && !excluded.has(metadata.parent) && { restoreRevision: tip }),
                     ...(excluded.has(document) && { excluded: entry.excluded ? 'item' as const : 'folder' as const }),
                     ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
@@ -981,8 +988,16 @@ export class Library {
             })
     }
 
-    // A migrated tombstone belongs to the old relay. A tablet clears its
-    // own Trash marker when the owner returns the original to the library.
+    // Mark only the folder. Directory visibility already follows parents,
+    // preserving nested items, earlier deletions and each book's history.
+    async trashFolder(document: string, revision: string) {
+        const { entries, tip } = this.#current
+        if (revision !== tip || !this.list(true).some(i => i.document === document && i.kind === 'folder'))
+            throw Object.assign(Error('Folder changed'), { status: 409 })
+        await this.#save(tip, entries.map(entry => entry.document === document
+            ? { ...entry, trashed_by: [browserTrash] } : entry))
+    }
+
     async restoreItem(document: string, revision: string) {
         const { entries, tip } = this.#current
         if (revision !== tip || !this.list().some(i => i.document === document && i.restoreRevision === tip))

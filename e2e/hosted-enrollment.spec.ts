@@ -58,7 +58,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
         }
 
         async function enroll(user: 'owner' | 'fresh', expected: 200 | 503) {
-            const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block' })
+            const context = await browser.newContext({ baseURL: origin, serviceWorkers: 'block', hasTouch: true })
             let unexpected = 0
             let calls = 0
             try {
@@ -77,6 +77,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     { user, key: keys[user], hosted },
                 )
 
+                let stale = false
                 await context.route(/^https?:\/\//, async route => {
                     const req = route.request()
                     const url = new URL(req.url())
@@ -86,9 +87,18 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                         unexpected++
                         return route.abort()
                     }
+                    if (url.searchParams.has('window')) return route.fulfill({
+                        json: { free: true, limit: 1024 ** 3, paused: false, capacity: false, status: [] },
+                        headers: { 'x-weft-window': '1', 'access-control-allow-origin': '*' },
+                    })
                     if (url.href === pairUrl) calls++
                     const response = await route.fetch({ url: origin + url.pathname + url.search, maxRedirects: 0 })
-                    await route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*' } })
+                    if (stale && url.pathname.endsWith('/status') && req.method() === 'GET') {
+                        const reports = await response.json()
+                        for (const report of reports) report.ageMs = 900_000
+                        return route.fulfill({ response, json: reports, headers: { 'access-control-allow-origin': '*' } })
+                    }
+                    await route.fulfill({ response, headers: { ...response.headers(), 'access-control-allow-origin': '*', 'x-weft-window': '1', 'access-control-expose-headers': 'x-weft-window' } })
                 })
 
                 await page.goto('/library')
@@ -135,26 +145,30 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 for (const file of ['weft_revisions.js', 'weft_revisions_bg.wasm']) {
                     await page.route(origin + '/' + file, route => route.fulfill({ path: 'device/target/revisions/' + file }))
                 }
+                const panel = page.getByRole('group', { name: 'Tablet sync details' })
                 const progress = page.getByRole('progressbar', { name: 'Tablet sync progress' })
-                for (const [mode, done, total] of [[0x15, 2, 6], [0x13, 242, 258]] as const) {
+                for (const [mode, done, total] of [[0x15, 2, 6], [0x13, 242, 258], [1, 242, 242]] as const) {
                     const packet = await page.evaluate(async ({ library, key, mode }) => {
                         const url = '/weft_revisions.js'
                         const { default: init, Vault, Kind } = await import(url)
                         await init()
                         return Array.from(Vault.from_hex(library, key).seal(Kind.TabletStatus,
-                            mode === 0x15 ? Uint8Array.of(mode, 0, 6, 0, 4, 0, 2, 0, 0) : Uint8Array.of(mode, 0, 0, 0, 242, 0, 0, 0, 16)) as Uint8Array)
+                            mode === 0x15 ? Uint8Array.of(mode, 0, 6, 0, 4, 0, 2, 0, 0) : Uint8Array.of(mode, 0, 0, 0, 242, 0, 0, 0, mode === 1 ? 0 : 16)) as Uint8Array)
                     }, { ...profile.directory, mode })
                     const report = await request('/api/encrypted/' + profile.directory.library + '/status',
                         { 'x-device-token': profile.sync.token }, { method: 'PUT', body: Uint8Array.from(packet) })
                     expect(report.status).toBe(204)
+                    stale = mode === 1
                     await page.reload()
                     await expect(progress).toHaveAttribute('aria-valuemax', String(total))
                     await expect(progress).toHaveAttribute('aria-valuenow', String(done))
-                    const trigger = page.getByRole('button', { name: /Tablet awake/ })
+                    const trigger = page.getByRole('button', { name: stale ? /Tablet offline/ : /Tablet awake/ })
                     await page.mouse.move(700, 400)
-                    await expect(page.getByRole('tooltip')).toBeHidden()
+                    await expect(panel).toBeHidden()
                     await trigger.hover()
-                    await expect(page.getByRole('tooltip')).toBeVisible()
+                    await expect(panel).toBeVisible()
+                    if (mode === 0x13) await expect(panel).toContainText(/reMarkable pending\s*16/)
+                    await expect(panel).toContainText(stale ? 'Last synced' : 'Last report')
                     const ring = (await progress.boundingBox())!
                     const label = (await trigger.locator('span').boundingBox())!
                     expect(ring.y + ring.height / 2).toBeCloseTo(label.y + label.height / 2, 0)
@@ -165,9 +179,16 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     await expect(progress.locator('path')).toHaveCount(0)
                     await expect(progress.locator('circle').last()).toHaveAttribute('stroke-dashoffset', String(100 * (total - done) / total))
                 }
-                await expect(page.getByRole('tooltip')).toContainText(/reMarkable pending\s*16/)
-                await page.getByRole('button', { name: /Tablet awake/ }).press('Escape')
-                await expect(page.getByRole('tooltip')).toBeHidden()
+                const upgrade = panel.getByRole('link', { name: 'Upgrade' })
+                await expect(upgrade).toHaveAttribute('href', '/settings#weft-plus')
+                await upgrade.hover()
+                await expect(panel).toBeVisible()
+                const trigger = page.getByRole('button', { name: /Tablet offline/ })
+                await trigger.press('Enter')
+                await page.keyboard.press('Tab')
+                await expect(upgrade).toBeFocused()
+                await page.keyboard.press('Escape')
+                await expect(panel).toBeHidden()
                 const column = (await page.locator('.wf-library-toolbar').boundingBox())!
                 const width = page.viewportSize()!.width
                 expect(column.width).toBeCloseTo(Math.min(width - 32, 1248), 0)
@@ -181,7 +202,9 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     expect(route.request().method()).toBe('DELETE')
                     return route.fulfill({ status: 202, json: { status: 'pending' } })
                 })
-                await page.getByRole('link', { name: 'Settings', exact: true }).click()
+                await trigger.tap()
+                await upgrade.tap()
+                await expect(page).toHaveURL(/settings#weft-plus$/)
                 await expect(page.getByTestId('key-label')).toBeVisible()
                 await expect(button('Add tablet')).toBeEnabled()
                 await button('Delete account').click()

@@ -7,6 +7,8 @@
         library: Library; access: Access; connected: boolean; empty: boolean; tabletOnly: number; free: boolean
     } = $props()
     let reports = $state.raw<TabletSyncStatus[]>([])
+    const reportTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    let received = $state(0)
     let checked = $state(false)
     let unavailable = $state(false)
 
@@ -42,6 +44,7 @@
                 const next = await library.tabletStatus(AbortSignal.any([signal, AbortSignal.timeout(12_000)]))
                 if (signal.aborted) return
                 if (!next.some(r => r.device === expanded)) close()
+                received = Date.now()
                 reports = next
                 checked = true
                 unavailable = false
@@ -68,7 +71,7 @@
 
 {#if !connected || unavailable || reports.length || checked && (tabletOnly || empty)}
     <div role="status" class="wf-tablet-sync ml-auto space-y-1 text-[13px] text-(--library-muted)">
-        {#each reports as { device, phase, confirmed, scanned, pending, display, pairedPending, transferring }, i (device)}
+        {#each reports as { device, ageMs, syncConfirmed, phase, confirmed, scanned, pending, display, pairedPending, transferring }, i (device)}
             {@const name = reports.length > 1 ? 'Tablet ' + (i + 1) : 'Tablet'}
             {@const done = confirmed ?? 0}
             {@const remaining = (pending ?? 0) + (pairedPending ?? 0)}
@@ -113,8 +116,14 @@
                 {/if}
             {/snippet}
             {#snippet detailsPanel()}
-                {#if !connected || phase === 'disconnected'}Last report from {name.toLowerCase()}
-                {:else if phase === 'waiting'}Sync starts when your tablet is online.
+                {#if ageMs !== undefined}
+                    {@const time = new Date(received - ageMs)}
+                    <div class="flex justify-between gap-3">
+                        {syncConfirmed ? 'Last synced' : 'Last report'}
+                        <time datetime={time.toISOString()}>{reportTime.format(time)}</time>
+                    </div>
+                {/if}
+                {#if phase === 'waiting'}Sync starts when your tablet is online.
                 {:else if phase === 'empty' && !tabletOnly}No files to sync
                 {:else if phase === 'oversized'}
                     A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
@@ -159,7 +168,7 @@
             onclick={() => toggle(id)}>
             {@render summary()}
         </button>
-        <div id={'sync-' + id} hidden={expanded !== id} role="tooltip"
+        <div id={'sync-' + id} hidden={expanded !== id} role="group" aria-label="Tablet sync details"
             class="sync-panel absolute right-0 top-full z-30 w-max rounded-lg border px-3 py-2 text-xs leading-5 shadow-md">
             {@render info()}
             {@render windowInfo()}
@@ -174,7 +183,12 @@
 {#snippet windowInfo()}
     {#if tabletOnly}{@render row('Tablet only', tabletOnly, 'var(--red)')}{/if}
     {#if free}
-        <p class="mt-1 border-t border-(--library-edge) pt-1 text-gray-7">Free · 50 days after last open</p>
+        <div class="mt-1 flex flex-wrap items-center justify-between gap-x-3 border-t border-(--library-edge) pt-1 text-gray-7">
+            <span>Free · 50 days after last open</span>
+            {#if access.scope.clerkAccount && connected}
+                <a class="wf-link" href="/settings#weft-plus">Upgrade</a>
+            {/if}
+        </div>
     {/if}
 {/snippet}
 
