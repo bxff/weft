@@ -96,3 +96,22 @@ on the computer but are not reconstructed by manually importing an archive.
 Archive checks and an unchanged listing cannot prove an atomic tablet
 snapshot or that every device setting, tag or template will restore. Keep
 the originals until you have verified the backup.
+
+## Repeat a USB backup
+
+Use a different output folder on the same drive. For example, from the checkout run
+
+```sh
+bun apps/cli/src/cli.ts backup --previous "$HOME/reMarkable backup" --output "$HOME/reMarkable backup 2"
+```
+
+Weft verifies the previous backup, matches documents by tablet ID and reads
+every current archive over USB. On a drive that supports copy-on-write clones,
+Weft leaves matching ranges in place and writes changed ranges into the new
+copy. On other drives it may store another full copy. The reported byte count
+measures matching data, and actual savings depend on filesystem allocation.
+
+Each completed folder opens and restores independently. Verify the new copy
+before removing an old one. Keep another copy on a separate drive to protect
+against disk failure. USB archives contain readable notes and annotations.
+They do not include Weft revision history, browser objects or Trash.

@@ -2,7 +2,7 @@
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
- *   weft backup --output NEW_FOLDER | --dry-run
+ *   weft backup --output NEW_FOLDER [--previous BACKUP_FOLDER] | --dry-run
  *   weft restore --before-reset --input BACKUP_FOLDER
  *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
  *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
@@ -44,22 +44,24 @@ if (command === 'verify-native-capture') {
 }
 
 // Stock USB backup takes neither a relay nor SSH options.
-const backupUsage = 'weft backup --output NEW_FOLDER | --dry-run'
+const backupUsage = 'weft backup --output NEW_FOLDER [--previous BACKUP_FOLDER] | --dry-run'
 if (command === 'backup') {
     try {
         const { values } = parseArgs({
             args: process.argv.slice(3),
-            options: { output: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
+            options: { output: { type: 'string' }, previous: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
         })
         if (values.help) {
             console.log(backupUsage)
             console.log('  --output NEW_FOLDER  Save native .rmdoc archives and a manifest. A terminal asks before writing.')
+            console.log('  --previous FOLDER    Reuse matching disk blocks on a clone-capable drive. Every file is still read from USB.')
             console.log('  --dry-run            List documents and reported sizes without saving files. Add --output to see available space.')
             process.exit(0)
         }
         const { backupLibrary } = await import('./backup')
         const result = await backupLibrary({
             output: values.output,
+            previous: values.previous,
             dryRun: values['dry-run'],
             confirm: process.stdin.isTTY && process.stdout.isTTY
                 ? () => confirmUsbAction('Back up before enabling Developer Mode? (Recommended)', true) : undefined,

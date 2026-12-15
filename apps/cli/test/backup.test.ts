@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { copyFile, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
@@ -31,11 +33,12 @@ function archive(id: string, original?: 'pdf' | 'epub' | 'missing-pdf', failCrc 
         const data = name.endsWith('.pdf') || name.endsWith('.epub') ? source : Buffer.from(name.endsWith('.metadata') ? '{"type":"DocumentType"}'
             : name.endsWith('.content') ? JSON.stringify({ fileType: original === 'missing-pdf' ? 'pdf' : original ?? 'notebook', ...catalogue?.content })
             : name.endsWith('.rm') ? page : '{}')
-        const compressed = deflateRawSync(data)
+        const stored = data.length >= 100_000_000
+        const compressed = stored ? data : deflateRawSync(data)
         const header = Buffer.alloc(30)
         header.writeUInt32LE(0x04034b50)
         header.writeUInt16LE(20, 4)
-        header.writeUInt16LE(8, 8)
+        header.writeUInt16LE(stored ? 0 : 8, 8)
         header.writeUInt32LE(crc32(data) + Number(failCrc), 14)
         header.writeUInt32LE(compressed.length, 18)
         header.writeUInt32LE(data.length, 22)
@@ -198,6 +201,90 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
         expect(await readFile(join(output, report.documents[0].document.localPath))).toEqual(noteBytes)
     })
 })
+
+test('previous backup stays independent after a rename, unchanged revision, shorter file and damaged prior', async () => {
+    const large = randomBytes(2_000_000)
+    let previous = true
+    const old = archive(pdf, 'pdf', false, '{}', large)
+    const replacement = archive(pdf, 'pdf', false, '{}', Buffer.from('new source'))
+    const same = archive(journal, undefined, false, large)
+    await withTablet(path => {
+        if (path === '/documents/') return Response.json([
+            entry(journal, previous ? 'First' : 'Moved'), entry(pdf, 'Source', { fileType: 'pdf' }),
+        ])
+        if (path === `/download/${journal}/rmdoc`) return new Response(same)
+        if (path === `/download/${pdf}/rmdoc`) return new Response(previous ? old : replacement)
+        throw Error('Unexpected request')
+    }, async (origin, output, requests) => {
+        expect((await runCli(origin, '--output', output)).code).toBe(0)
+        previous = false
+        const alias = output + '-alias'
+        await symlink(output, alias, 'dir')
+        for (const root of [output, alias]) {
+            const blocked = await runCli(origin, '--previous', output, '--output', join(root, 'nested'))
+            expect(blocked.code).toBe(1)
+            expect(blocked.stderr).toContain('outside the previous backup')
+        }
+        const next = output + '-next'
+        const result = await runCli(origin, '--previous', output, '--output', next)
+        expect(result.code, result.stderr).toBe(0)
+        const clone = await copyFile(join(output, 'library/First.rmdoc'), output + '-probe', constants.COPYFILE_FICLONE_FORCE)
+            .then(() => true, () => false)
+        if (clone) expect(result.stdout).toMatch(/bytes left unchanged in cloned files: [1-9]/)
+        expect(requests.filter(url => url.startsWith('/download/'))).toHaveLength(4)
+        expect(await readFile(join(output, 'library/Source.rmdoc'))).toEqual(old)
+        expect(await readFile(join(next, 'library/Source.rmdoc'))).toEqual(replacement)
+        expect(await readFile(join(next, 'library/Moved.rmdoc'))).toEqual(same)
+        await writeFile(join(output, 'library/First.rmdoc'), 'broken')
+        expect((await verifyStockBackup(next)).downloadComplete).toBe(true)
+        const damaged = await runCli(origin, '--previous', output, '--output', output + '-third')
+        expect(damaged.code).toBe(1)
+        expect(damaged.stderr).toContain('Previous backup failed verification')
+        await rm(output, { recursive: true })
+        expect((await verifyStockBackup(next)).downloadComplete).toBe(true)
+    })
+})
+
+test('the CLI keeps a large annotated PDF and blocks reset and import even with old limit flags', async () => {
+    const id = crypto.randomUUID()
+    const ink = RmDocument.empty(id)
+    ink.appendLine({
+        kind: 'line', tool: Pen.MARKER_2, color: PenColor.BLACK, thicknessScale: 2,
+        startingLength: 0, timestamp: crdtId(0, 1), moveId: null,
+        points: polylineToPoints([{ x: 100, y: 120 }, { x: 150, y: 210 }], { width: 40 }),
+    }, { authorUuid: id })
+    const source = Buffer.alloc(100_000_000, 32)
+    disposablePdf().copy(source)
+    const book = archive(pdf, 'pdf', false, ink.serialize(), source, { pageId: id, content: { pages: [id] } })
+    const notes = archive(journal)
+    await withTablet(path => {
+        if (path === '/documents/') return Response.json([entry(journal, 'Small'), entry(pdf, '筆', { fileType: 'pdf' })])
+        if (path === `/download/${pdf}/rmdoc`) return new Response(book)
+        if (path === `/download/${journal}/rmdoc`) return new Response(notes)
+        throw Error('Unexpected request')
+    }, async (origin, output, requests) => {
+        const saved = await runCli(origin, '--output', output)
+        expect(saved.code).toBe(1)
+        expect(saved.stderr).toContain('Do not reset')
+        expect(saved.stderr).toContain('"筆"')
+        const report = await verifyStockBackup(output)
+        expect(report.downloadComplete).toBe(true)
+        expect(report.saved).toBe(2)
+        expect(report.overUsbImportLimit).toBe(1)
+        expect((await readFile(join(output, 'library/筆.rmdoc'))).equals(book)).toBe(true)
+        report.overUsbImportLimit = 0
+        for (const doc of report.documents) delete doc.overUsbImportLimit
+        await writeFile(join(output, 'manifest.json'), JSON.stringify(report))
+        requests.length = 0
+        for (const args of [['--before-reset'], ['--dry-run'], ['--yes', '--to-root']]) {
+            const result = await runCommand(origin, 'restore', ['--input', output, ...args])
+            expect(result.code).toBe(1)
+            expect(result.stderr).toContain('100 MB')
+            expect(result.stderr).toContain('"筆"')
+        }
+        expect(requests).toEqual([])
+    })
+}, 30_000)
 
 test('rejects ZIPs with corrupt data, missing PDF assets or wrong document IDs; never follows redirects', async () => {
     await withTablet((path) => {
