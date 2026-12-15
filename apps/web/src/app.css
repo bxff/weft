@@ -478,6 +478,7 @@
 }
 /* inline code: --gray-2 chip, text stays --gray-b */
 .wf-docs-article :not(pre) > code {
+    overflow-wrap: anywhere;
     background: var(--gray-2);
     padding: 0 0.25rem;
     color: var(--gray-b);
@@ -634,6 +635,28 @@
 }
 @media (max-width: 385px) {
     .wf-topnav { max-width: 14rem; }
+}
+
+/* Keep an opaque edge above scrolling content in the iPhone Home Screen app.
+   Only SiteHeader participates; the notebook has its own fixed controls. */
+@supports (-webkit-touch-callout: none) {
+    @media (display-mode: standalone) and (max-width: 960px) {
+        :root:has(.wf-topbar) {
+            --wf-header-inset: max(1rem, env(safe-area-inset-top));
+            /* Keep hash links and focused controls clear of even a two-line nav. */
+            scroll-padding-top: calc(var(--wf-header-inset) + 4.5rem);
+        }
+        .wf-topbar {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            background-color: var(--wf-light-surface);
+            /* Paint into the shared page gutters without moving the logo or text. */
+            box-sizing: content-box;
+            margin: -1rem;
+            padding: var(--wf-header-inset) 1rem 1rem;
+        }
+    }
 }
 
 /* RM ink is fully opaque — the reMarkable has no partial-opacity ink, so
