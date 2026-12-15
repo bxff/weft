@@ -31,6 +31,13 @@ type Upload = [scope: string, branch: string, parent: string, id: string, cipher
 export type Enrollment = { root: string; anchor: string; before: string | null; envelope: string }
 type Enroll = (profile: string) => Promise<Enrollment>
 type Rotation = [...Upload, tips: string[]]
+// Only the hosted, read-only handoff can reuse previously checked journals.
+// A checkpoint never contains a key, password, ticket or notebook content.
+export type TransferProgress = {
+    before: string; checked: number; total: number
+    receipt?: { revision: string; pins: [string, string][]; verified: number }
+}
+type Report = (progress: TransferProgress) => Promise<void>
 const evict = Symbol()
 const cached = Symbol()
 const confirmPins = Symbol()
@@ -784,8 +791,10 @@ export class Library {
     }
 
     // Export and rotation use the same complete inventory, including Trash.
-    async #openForKey({ document, metadata }: Entry) {
-        const child = await this.#open(document)
+    async #openForKey({ document, metadata }: Entry, cached = false) {
+        const child = cached
+            ? await this.#open(document, 'local').catch(() => this.#open(document))
+            : await this.#open(document)
         try {
             if (!(await child.book.pending()).length) return child
             const { trash, excluded } = this.#current
@@ -1412,9 +1421,24 @@ export class Library {
         Object.assign(this.#current, { tip: id, ...listing })
     }
 
+    // Reopen each notebook with the new key and verify the exact marker we
+    // submitted. After a reload only the authenticated, verified prefix counts.
+    async verifyRotation(progress: TransferProgress, report?: Report) {
+        const receipt = progress.receipt
+        if (!receipt || !this.#current.root.directoryHead(receipt.revision)) throw Error('Library changed')
+        for (let i = receipt.verified; i < receipt.pins.length; i++) {
+            const [document, id] = receipt.pins[i]!
+            const { book } = await this.#open(document)
+            try {
+                if (!book.covers(id, id)) throw Error('Missing key change')
+            } finally { book.close() }
+            if (report) await report({ ...progress, receipt: { ...receipt, verified: i + 1 } })
+        }
+    }
+
     // Save the replacement file before the first write. The relay accepts
     // the directory and all its books together or leaves the old keys in use.
-    async prepareRotation(enroll?: Enroll) {
+    async prepareRotation(enroll?: Enroll, transfer?: { prior?: TransferProgress | undefined; report: Report }) {
         await this.refresh()
         const { root, tip, key, token, store, signal, entries, bytes } = this.#current
         // Never rotate just the visible subset. A returning tablet would
@@ -1422,7 +1446,12 @@ export class Library {
         if (entries.some(e => e.book && this.#unavailable[e.book.library])) throw new TabletRequired()
         const next: Entry[] = []
         const markers: Rotation[] = []
-        const documents: string[] = []
+        const pins: [string, string][] = []
+        const total = entries.filter(e => e.book).length
+        const prior = transfer?.prior
+        const checked = prior?.before === tip && prior.total === total ? prior.checked : 0
+        const progress = { before: tip, total, checked }
+        await transfer?.report(progress)
         let size = 1
         const add = (row: Rotation) => {
             size += JSON.stringify(row).length + 1
@@ -1431,13 +1460,16 @@ export class Library {
         }
         for (const entry of entries) {
             if (!entry.book) { next.push(entry); continue }
-            const { book } = await this.#openForKey(entry)
+            // Rebuild fresh keys in memory. Even cached journals must validate
+            // against this directory and pass the relay's atomic frontier check.
+            const { book } = await this.#openForKey(entry, pins.length < checked)
             try {
                 const marker = book[rotate](entry.book.key)
                 add(marker.row)
-                documents.push(entry.document)
+                pins.push([entry.document, marker.row[3]])
                 next.push({ ...entry, book: { ...entry.book, key: marker.key } })
             } finally { book.close() }
+            if (pins.length > checked) await transfer?.report({ ...progress, checked: pins.length })
         }
         const check = () => {
             if (this.#current.tip !== tip || root.directoryHead(tip) !== tip) throw Error('Library changed')
@@ -1451,6 +1483,8 @@ export class Library {
         const keyFile = JSON.stringify({ version: 2, ...key, key: marker.key, revision: marker.row[3] })
         readKey(keyFile, key.relay)
         const access = await enroll?.(keyFile)
+        const prepared = { ...progress, checked: total, receipt: { revision: marker.row[3], pins, verified: 0 } }
+        await transfer?.report(prepared)
         let sent = false, busy = false
         const submit = async () => {
             // If the last attempt never reached the relay, an old
@@ -1493,14 +1527,7 @@ export class Library {
                 // encrypted markers even when the server supplied receipts.
                 this.#current
                 updated ??= await recover()
-                for (const [i, document] of documents.entries()) {
-                    this.#current
-                    const { book } = await updated.#open(document)
-                    try {
-                        const id = markers[i]![3]
-                        if (!book.covers(id, id)) throw Error('Missing key change')
-                    } finally { book.close() }
-                }
+                await updated.verifyRotation(prepared, transfer?.report)
                 // Keep the old handle alive until the browser has verified its
                 // enrollment. A lost confirmation can retry the committed change.
                 await confirm?.(saved)
