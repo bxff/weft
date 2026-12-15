@@ -38,15 +38,9 @@ We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper 
 
 You can keep your Connect subscription. Paper Pro users can try [experimental paired sync](/docs/paired-sync). The standard installation pauses reMarkable Cloud, so new edits won’t appear in reMarkable’s apps unless you enable paired sync or [uninstall Weft](https://github.com/bxff/weft/tree/main/device/installer#tablet-installer).
 
-### I already used Weft. What happens to my notes?
-
-Sign in to [Library](/library) with the same account. Under **Protect your existing notes**, choose a Weft password. Keep the tab open while your browser checks your library and changes its keys. Then save a recovery code in [Settings](/settings).
-
-The transfer includes edits that reached Weft. Keep the original tablet files and [upgrade the companion](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) before making more edits.
-
 ### Who can read my notes?
 
-Your browser and tablet encrypt new edits before upload. Weft can read notes imported from the old service until you set up your password. Older backups may still contain readable copies. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
+Your browser and tablet encrypt your notes before uploading them. Hosted Weft stores data in Nürnberg, Germany. The relay sees your account, when you sync, the size of each save and how the revisions connect. [Privacy Notice](/privacy)
 
 Your tablet keeps readable files. Paired sync sends a separate copy to reMarkable Cloud, outside Weft’s end-to-end encryption. [reMarkable describes how it protects that copy](https://business.remarkable.com/security-guide).
 
@@ -82,4 +76,4 @@ You start on Free. Weft+ gives you more storage and removes the 50-day limit. It
 
 ### Can I host Weft myself?
 
-Yes. [Set up your own relay](/docs/self-hosting). If you already run a version that stores readable files, [import your library](https://github.com/bxff/weft/tree/main/tools/migrate) before switching.
+Yes. [Set up your own relay](/docs/self-hosting).

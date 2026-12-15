@@ -5,8 +5,6 @@ description: Run the encrypted Weft editor and relay on one server, set up sign-
 
 Docker Compose serves the editor and relay at one address. Everyone with the shared server password uses the same account. Choose a separate Weft password to [open your encrypted notes](/docs#open-your-notes-on-another-device). The server receives the login password, so never reuse it for your notes.
 
-**Moving from an older installation?** If your relay stored readable notebooks, finish syncing every browser and tablet with the previous release. Follow the [offline migration guide](https://github.com/bxff/weft/tree/main/tools/migrate) before switching. Use a separate checkout, a new Compose project name and fresh storage for the encrypted relay. The relay refuses a v1 database. Keep the old backup and tablet files until you verify the import.
-
 ## Start the server
 
 Install Git, Bun, Node.js 22, [Rust with rustup](https://rustup.rs/) and Docker with Compose v2. The first editor build installs the WebAssembly tools.
@@ -44,7 +42,7 @@ docker compose -f docker-compose.yml \
   --profile tls up -d cloud caddy
 ```
 
-1. On your domain, open `/login` and sign in. Choose a Weft password. If you imported an existing library, go to **Settings → Recover from a file** and choose its `.weft-key` file.
+1. On your domain, open `/login` and sign in. Choose a Weft password.
 2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
 3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
 4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
@@ -62,7 +60,7 @@ For reMarkable 1 or 2, substitute `armv7-unknown-linux-musleabihf` in both comma
 
 ## Install an encrypted profile
 
-If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB. For a v1 migration, use the [migration setup command](https://github.com/bxff/weft/tree/main/tools/migrate#switch-an-existing-tablet) instead.
+If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB.
 
 ```sh
 bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall
