@@ -153,7 +153,7 @@ impl Directory {
         let mut visible = BTreeSet::from([String::new()]);
         let mut changed = false;
         let mut result = Ok(());
-        let mut unjoined = BTreeSet::new();
+        let mut repairs = BTreeSet::new();
         for entry in entries {
             if !current() {
                 return Err(invalid());
@@ -163,8 +163,7 @@ impl Directory {
             let parent = meta["parent"].as_str().ok_or_else(invalid)?;
             let files = local.get(doc);
             if meta["deleted"] == true
-                || (!visible.contains(parent) || self.no_install.contains(doc))
-                    && files.is_none_or(|f| !f.metadata)
+                || self.no_install.contains(doc) && files.is_none_or(|f| !f.metadata)
                 || inactive.contains(doc)
                 || self.hidden.contains(doc)
             {
@@ -179,6 +178,14 @@ impl Directory {
                         continue;
                     }
                 }
+                if let Some(Some(book)) = self.opened.get_mut(doc) {
+                    if book.stock_state == StockState::Clear {
+                        book.stock_state = StockState::Waiting;
+                    }
+                }
+            }
+            if !visible.contains(parent) && files.is_none_or(|f| !f.metadata) {
+                continue;
             }
             if files.is_some_and(|f| {
                 f.blocked
@@ -220,9 +227,7 @@ impl Directory {
                         .head(&writer)
                         .is_some();
                     if joined {
-                        // No files remain to archive, but this writer still
-                        // needs its previously enrolled copy to reappear.
-                        book.stock_pending = true;
+                        book.stock_state = StockState::Unresolved;
                         continue;
                     }
                     if !baseline {
@@ -243,7 +248,7 @@ impl Directory {
                             && !self.no_install.contains(doc)
                             && files.is_some_and(|f| f.metadata && f.siblings.is_empty())
                         {
-                            unjoined.insert(doc);
+                            repairs.insert(doc);
                         }
                         continue;
                     }
@@ -279,7 +284,7 @@ impl Directory {
         // when the editor writer is current and private archival must wait.
         for doc in local.keys() {
             if let Some(Some(book)) = self.opened.get_mut(doc) {
-                book.stock_pending = true;
+                book.stock_state = StockState::Unresolved;
             }
         }
         result?;
@@ -309,7 +314,7 @@ impl Directory {
             }
             // Only after the stopped inventory is durably archived. The next
             // scan re-reads any repair through normal enrollment.
-            for doc in unjoined {
+            for doc in repairs {
                 let Some(saved) = self.incomplete[1].get(doc) else {
                     continue;
                 };
@@ -321,7 +326,7 @@ impl Directory {
             // pending flag only after the stopped scan has succeeded.
             for doc in self.trash[1].keys() {
                 if let Some(Some(book)) = self.opened.get_mut(doc) {
-                    book.stock_pending = false;
+                    book.stock_state = StockState::Clear;
                 }
             }
             Ok(changed)
@@ -343,8 +348,8 @@ impl OpenBook {
         let Some(pin) = log.history().head(&self.key.library) else {
             return Ok(false);
         };
-        if log.history().head(writer).is_some()
-            || !log.history().is_confirmed(&pin)
+        let joined = log.history().head(writer);
+        if !log.history().is_confirmed(&pin)
             || !saved.contains_key("content")
             || !restore::absent(&root.join(doc).join(format!(".weft-enroll-{writer}")))?
             || log.read(&pin, "document")?.as_deref() != Some(doc.as_bytes())
@@ -400,22 +405,31 @@ impl OpenBook {
         }
         let (path, stamp) = &saved["content"];
         let source = read_stamped(path, stamp)?;
-        let target = log.read(&pin, "content")?.ok_or_else(invalid)?;
-        if source == target && photo.is_none() && sidecar.is_none() {
+        let mut target = log.read(&pin, "content")?.ok_or_else(invalid)?;
+        let Some((file, stamp)) = saved.get("metadata") else {
+            return Ok(false);
+        };
+        let listing = read_stamped(file, stamp)?;
+        let original = log.read(&pin, "metadata")?.ok_or_else(invalid)?;
+        // A reading change is independent of a layout repair, image
+        // download or sidecar cleanup. Keep it on disk for normal capture.
+        let needs_listing =
+            original != listing && !log.independent_file(&pin, "metadata", &listing)?;
+        let mut install_content =
+            source != target && !log.independent_file(&pin, "content", &source)?;
+        if joined.is_some()
+            && (photo.is_none() || install_content || needs_listing || sidecar.is_some())
+        {
             return Ok(false);
         }
         let mut repair_listing = None;
         if sidecar.is_some()
-            || source != target && !weft_revisions::catalogue::same_stock_sheets(&target, &source)
+            || needs_listing
+            || install_content && !weft_revisions::catalogue::same_stock_sheets(&target, &source)
         {
             use weft_revisions::catalogue::{
-                generated_stock_copy, legacy_blank_layout, prefer_published_layout,
+                generated_stock_copy, legacy_blank_layout, paired_layout,
             };
-            let Some((file, stamp)) = saved.get("metadata") else {
-                return Ok(false);
-            };
-            let listing = read_stamped(file, stamp)?;
-            let original = log.read(&pin, "metadata")?.ok_or_else(invalid)?;
             let compatible = if let Some((file, stamp)) = sidecar {
                 legacy_blank_layout(
                     &target,
@@ -424,18 +438,22 @@ impl OpenBook {
                     &listing,
                     &read_stamped(file, stamp)?,
                 )
+            } else if let Some(layout) = paired_layout(&target, &source, &original, &listing) {
+                target = layout;
+                install_content &= source != target;
+                true
             } else {
-                prefer_published_layout(&target, &source, &original, &listing)
-                    || generated_stock_copy(&target, &source, &original, &listing)
+                generated_stock_copy(&target, &source, &original, &listing)
             };
             if !compatible {
                 return Ok(false);
             }
-            if original != listing
-                && (sidecar.is_some() || !log.independent_file(&pin, "metadata", &listing)?)
-            {
+            if needs_listing {
                 repair_listing = Some((file, original));
             }
+        }
+        if !install_content && repair_listing.is_none() && photo.is_none() && sidecar.is_none() {
+            return Ok(false);
         }
         // Exact bytes for all ink, photos and source chunks. Never treat a
         // missing annotation or a new source as an encoding difference.
@@ -468,6 +486,15 @@ impl OpenBook {
                 return Ok(false);
             }
             let photo = log.read(&pin, key)?.ok_or_else(invalid)?;
+            if let Some(tip) = joined {
+                let ink = format!("{page}/ink");
+                let Some(scene) = log.read(&pin, &ink)? else {
+                    return Ok(false);
+                };
+                if !log.verify_entry(&tip, key, &photo)? || !log.verify_entry(&tip, &ink, &scene)? {
+                    return Ok(false);
+                }
+            }
             if !weft_revisions::catalogue::valid_image(name, &photo) {
                 return Ok(false);
             }
@@ -478,7 +505,7 @@ impl OpenBook {
                 sync_directory(&root.join(doc))?;
             }
             crate::store::install_new_file(&dir.join(name), &photo, 0o666, check)?;
-        } else if source != target {
+        } else if install_content {
             crate::store::atomic_write_checked(path, &target, check)?;
         } else if let Some((file, stamp)) = sidecar {
             // Both catalogues now express the exact archived blank template.
@@ -532,15 +559,27 @@ impl OpenBook {
         }
         .await;
         self.stock = book.stamps;
-        // A failed projection, including one with no files left on disk,
-        // is not a receipt. Neither is a postponed first install.
-        match &result {
-            Err(_) => self.stock_pending = true,
-            Ok(installed) if *installed || files.is_some() => {
-                self.stock_pending = files.is_some_and(|f| !f.siblings.is_empty());
+        self.stock_state = match &result {
+            Err(_) => StockState::Unresolved,
+            Ok(false) if files.is_none() => self.stock_state,
+            Ok(_) if files.is_some_and(|f| !f.siblings.is_empty()) => StockState::Unresolved,
+            // A valid older copy can join before the first successful
+            // batch. The journal still has a delivery for that writer.
+            Ok(_)
+                if !copy.deliver
+                    && copy.writer.is_some_and(|writer| {
+                        self.journal
+                            .lock()
+                            .unwrap()
+                            .history()
+                            .adoption_target(writer)
+                            .is_some()
+                    }) =>
+            {
+                StockState::Waiting
             }
-            _ => (),
-        }
+            Ok(_) => StockState::Clear,
+        };
         result
     }
 }
@@ -820,7 +859,7 @@ fn test_stock(tmp: &Path, live: &Path) -> io::Result<(Directory, relay::Connecti
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stock_projection_recovers_between_files() -> io::Result<()> {
-    for case in ["generated", "layout", "legacy"] {
+    for case in ["generated", "layout", "legacy", "rotated_pick", "defaults"] {
         let legacy = case == "legacy";
         use weft_revisions::catalogue::{create, PageEntry};
         let tmp = tempfile::tempdir()?;
@@ -851,8 +890,24 @@ async fn stock_projection_recovers_between_files() -> io::Result<()> {
             old["lastOpenedPage"] = 0.into();
             let mut listing = metadata.clone();
             listing["lastModified"] = "10".into();
+            listing["createdTime"] = "0".into();
             fs::write(&sidecar, b"Blank\n")?;
             (listing, old)
+        } else if case == "defaults" {
+            let mut other = metadata.clone();
+            other.as_object_mut().unwrap().remove("source");
+            (other, content.clone())
+        } else if case == "rotated_pick" {
+            let picked = weft_revisions::catalogue::set_template(
+                &serde_json::to_vec(&content)?,
+                page,
+                "Grid",
+                doc,
+            )
+            .unwrap();
+            let mut other: serde_json::Value = serde_json::from_slice(&picked)?;
+            other["orientation"] = "landscape".into();
+            (metadata.clone(), other)
         } else if case == "layout" {
             let mut layout = content.clone();
             layout["orientation"] = "landscape".into();
@@ -942,15 +997,33 @@ async fn stock_projection_recovers_between_files() -> io::Result<()> {
         };
         assert!(scan(&mut dir).await?);
         assert_eq!(fs::read(&meta)?, metadata);
-        if case != "layout" {
+        if case == "generated" || legacy {
             assert_eq!(fs::read(&catalogue)?, projection);
+            if legacy {
+                let mut opened: serde_json::Value = serde_json::from_slice(&metadata)?;
+                opened["lastOpened"] = "13".into();
+                fs::write(&meta, serde_json::to_vec_pretty(&opened)?)?;
+            }
             assert!(scan(&mut dir).await?);
         }
-        assert_eq!(fs::read(&catalogue)?, content);
+        let expected = if case == "rotated_pick" {
+            weft_revisions::catalogue::set_template(&content, page, "Grid", doc).unwrap()
+        } else {
+            content
+        };
+        assert_eq!(fs::read(&catalogue)?, expected);
         if legacy {
             assert_eq!(fs::read(&sidecar)?, b"Blank\n");
+            // The user opened the stock copy between the catalogue write
+            // and sidecar cleanup. Keep the new reading time on disk.
+            let mut reopened: serde_json::Value = serde_json::from_slice(&fs::read(&meta)?)?;
+            assert_eq!(reopened["lastOpened"], "13");
+            reopened["lastOpened"] = "14".into();
+            let reopened = serde_json::to_vec(&reopened)?;
+            fs::write(&meta, &reopened)?;
             assert!(scan(&mut dir).await?);
             assert!(!sidecar.exists());
+            assert_eq!(fs::read(&meta)?, reopened);
         }
         assert!(!scan(&mut dir).await?);
         assert!(log.lock().unwrap().history().head(&writer).is_some());
@@ -1684,6 +1757,19 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             .await
         };
         let scan = async |dir: &mut Directory, baseline| project(dir, &entries, baseline).await;
+        {
+            let mut progress = dir.offline.0.lock().unwrap();
+            progress.scanned = true;
+            progress
+                .writers
+                .insert(doc.into(), Arc::downgrade(&reg.lock().unwrap()[doc].1));
+        }
+        let paired = |dir: &Directory| {
+            dir.report_status(&entries, false);
+            let mut health = serde_json::json!({});
+            dir.offline.report(&mut health);
+            health["pairedPending"].clone()
+        };
         if stage == 12 {
             // The stock service still has the original PDF page map. Verify
             // bytes and mapping independently before upgrading the catalogue.
@@ -1720,7 +1806,10 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 .any(|id| saved.matches_entry(id, "content", &original)));
             // A disappearing joined copy has no remaining files to archive.
             // The failed inventory must still prevent a clean status and proof.
-            assert!(!dir.opened[doc].as_ref().unwrap().stock_pending);
+            assert_eq!(
+                dir.opened[doc].as_ref().unwrap().stock_state,
+                StockState::Clear
+            );
             fs::create_dir_all(&folder)?;
             for empty_dir in [true, false] {
                 if !empty_dir {
@@ -1732,12 +1821,18 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 assert!(!scan(&mut dir, true).await?);
                 assert_eq!(folder.exists(), empty_dir);
                 assert!(!dir.incomplete[1].contains_key(doc));
-                assert!(dir.opened[doc].as_ref().unwrap().stock_pending);
+                assert_eq!(
+                    dir.opened[doc].as_ref().unwrap().stock_state,
+                    StockState::Unresolved
+                );
                 fs::write(root.join(format!("{doc}.metadata")), metadata)?;
                 fs::write(&catalogue, &modern)?;
                 fs::write(&source, pdf)?;
                 scan(&mut dir, true).await?;
-                assert!(!dir.opened[doc].as_ref().unwrap().stock_pending);
+                assert_eq!(
+                    dir.opened[doc].as_ref().unwrap().stock_state,
+                    StockState::Clear
+                );
             }
             continue;
         }
@@ -1780,6 +1875,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             let path = root.join(format!("{doc}.metadata"));
             assert!(!scan(&mut dir, true).await?);
             assert!(!path.exists() && !folder.exists());
+            assert_eq!(paired(&dir), 1);
             // An existing copy joins at its exact older pin before baseline.
             fs::write(&path, metadata)?;
             fs::write(root.join(format!("{doc}.content")), content)?;
@@ -1788,7 +1884,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert!(log.lock().unwrap().history().head(&writer).is_some());
             let destination = root.join(format!("{parent}.metadata"));
             assert!(!destination.exists());
+            assert_eq!(paired(&dir), 1);
             assert!(!scan(&mut dir, true).await?);
+            assert_eq!(paired(&dir), 1);
             assert!(log.lock().unwrap().delivery(&writer, true)?.is_none());
             let remote = path.with_extension("metadata.remote");
             let sibling = metadata.replace("12", "13");
@@ -1811,20 +1909,28 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert_eq!(fs::read(&path)?, metadata.as_bytes());
             fs::remove_file(destination)?;
             assert!(project(&mut dir, &latest, true).await?);
+            assert_eq!(paired(&dir), 0);
             assert_eq!(fs::read(&path)?, moved.as_bytes());
             assert_eq!(fs::read(root.join(format!("{doc}.pdf")))?, pdf);
             continue;
         }
         if matches!(stage, 6 | 7) {
+            assert!(!scan(&mut dir, false).await?);
+            assert_eq!(paired(&dir), 1);
+            assert_eq!(
+                dir.opened[doc].as_ref().unwrap().stock_state,
+                StockState::Waiting
+            );
             if stage == 6 {
                 // Stock gets its first pass. An empty sheet directory still
                 // counts as a child and must not be removed by enrollment.
-                assert!(!scan(&mut dir, false).await?);
                 fs::create_dir(folder.join(page))?;
                 assert!(!scan(&mut dir, true).await?);
+                assert_eq!(paired(&dir), 1);
                 fs::remove_dir(folder.join(page))?;
             }
             assert!(scan(&mut dir, true).await?);
+            assert_eq!(paired(&dir), 0);
             assert_eq!(
                 fs::read(root.join(format!("{doc}.metadata")))?,
                 metadata.as_bytes()
@@ -1864,13 +1970,9 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             drop(saved);
             // A stopped scan can find a deletion instead of the rest of this
             // download. A failed private capture must still block offload.
-            dir.offline.0.lock().unwrap().scanned = true;
             let pending = |dir: &Directory| {
-                dir.report_status(&entries, false);
-                let mut health = serde_json::json!({});
-                dir.offline.report(&mut health);
-                let held = dir.opened[doc].as_ref().unwrap().stock_pending;
-                assert_eq!(health["pairedPending"], usize::from(held));
+                let held = dir.opened[doc].as_ref().unwrap().stock_state == StockState::Unresolved;
+                assert_eq!(paired(dir), usize::from(held));
                 held
             };
             assert!(pending(&dir));
@@ -1967,7 +2069,25 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 assert!(log.lock().unwrap().history().head(&writer).is_none());
                 assert!(!scan(&mut dir, true).await?);
                 assert!(!dir.incomplete[1].contains_key(doc));
-                assert!(log.lock().unwrap().history().head(&writer).is_some());
+                let joined = log.lock().unwrap().history().head(&writer).unwrap();
+                // If stock later discards a file that is still displayed,
+                // both writers must independently agree on the missing bytes.
+                for opened in ["12", "13"] {
+                    fs::remove_file(&photo)?;
+                    let meta = root.join(format!("{doc}.metadata"));
+                    let reading = metadata.replace("12", opened);
+                    fs::write(&meta, &reading)?;
+                    assert!(scan(&mut dir, true).await?, "repair after joining");
+                    assert_eq!(fs::read(&photo)?, png);
+                    assert_eq!(fs::read_to_string(&meta)?, reading);
+                    assert_eq!(
+                        log.lock().unwrap().history().head(&writer).as_ref(),
+                        Some(&joined)
+                    );
+                    scan(&mut dir, true).await?;
+                    assert_eq!(fs::read_to_string(&meta)?, reading);
+                }
+                assert!(!dir.incomplete[1].contains_key(doc));
                 continue;
             }
             fs::write(&photo, b"not a photo")?;

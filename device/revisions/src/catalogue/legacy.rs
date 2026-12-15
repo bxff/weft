@@ -114,13 +114,33 @@ pub fn legacy_blank_layout(
         }
         let mut old = parse(stock)?;
         let prior = parse(stock_metadata)?;
-        if editor_metadata != stock_metadata {
+        // The worker can run between converting the catalogue and removing
+        // the obsolete sidecar. Keep an intervening reading change intact.
+        // Ordinary enrollment must be able to accept both native files.
+        if old["formatVersion"] == 2 {
+            same_document(&meta, &prior)?;
+            let prior_slot = usize::try_from(prior["lastOpenedPage"].as_u64()?).ok()?;
+            if old["cPages"]["lastOpened"]["value"] != *order.get(prior_slot)?
+                || !same_catalogue(editor, stock)
+            {
+                return None;
+            }
+            listing(meta)?;
+            listing(prior)?;
+            settings(live)?;
+            return Some(());
+        }
+        // After a listing upgrade stock can save its reading time again
+        // before the catalogue upgrade. Preserve independently usable
+        // metadata and require strict precedence for any replacement.
+        let (version, modified) = stamps(&meta)?;
+        let (before, time) = stamps(&prior)?;
+        if before > version || time > modified {
+            return None;
+        }
+        if same_document(&meta, &prior).is_none() {
             let created = timestamp(&prior["createdTime"])?;
-            let (version, modified) = stamps(&meta)?;
-            let (before, time) = stamps(&prior)?;
-            if editor == stock
-                || time >= modified
-                || before > version
+            if time == modified
                 || timestamp(&prior["lastOpened"])? > timestamp(&meta["lastOpened"])?
                 || created != 0 && created != timestamp(&meta["createdTime"])?
             {
@@ -131,9 +151,6 @@ pub fn legacy_blank_layout(
             return None;
         }
         let current = settings(live)?;
-        if editor == stock {
-            return Some(());
-        }
         if old["formatVersion"] != 1
             || old["lastOpenedPage"] != slot
             || document_kind(&old)? != "notebook"
@@ -192,6 +209,12 @@ fn legacy_upgrade_only_retires_a_proven_blank_sidecar() {
     assert!(check(&live, &old, &current, blank));
     assert!(check(&live, &live, &current, blank));
     assert!(!check(&live, &live, &prior, blank));
+    let mut reopened = current.clone();
+    reopened["lastOpened"] = "6".into();
+    assert!(check(&live, &old, &reopened, blank));
+    assert!(check(&live, &live, &reopened, blank));
+    reopened["visibleName"] = "Renamed".into();
+    assert!(!check(&live, &live, &reopened, blank));
     for data in [b"Grid\n".as_slice(), b"Blank\nBlank\n", b"", b"\n"] {
         assert!(!check(&live, &old, &prior, data));
     }
@@ -248,6 +271,13 @@ fn legacy_upgrade_only_retires_a_proven_blank_sidecar() {
     earlier["createdTime"] = "3".into();
     let both = b"Blank\nBlank\n";
     assert!(check(&current_pages, &stock, &earlier, both));
+    let mut turned = current_pages.clone();
+    turned["cPages"]["lastOpened"] = json!({"timestamp":"0:6","value":second});
+    let mut latest = current.clone();
+    latest["lastOpened"] = "6".into();
+    assert!(!check(&current_pages, &turned, &latest, both));
+    latest["lastOpenedPage"] = 1.into();
+    assert!(check(&current_pages, &turned, &latest, both));
     assert!(!check(&current_pages, &stock, &earlier, blank));
     stock["pages"] = json!([second, id]);
     assert!(!check(&current_pages, &stock, &earlier, both));

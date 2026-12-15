@@ -308,7 +308,7 @@ impl Directory {
             };
             let action = if visit.is_some() {
                 Action::Open
-            } else if book.stock_pending || !unmerged.is_empty() {
+            } else if book.stock_state == StockState::Unresolved || !unmerged.is_empty() {
                 Action::Resume
             } else if h.is_confirmed(&tip) && time != 0 {
                 Action::Open
@@ -473,7 +473,7 @@ impl Directory {
             .map(|(_, s)| s.clone())
             .ok_or_else(invalid)?;
         if signal.hidden()
-            || book.stock_pending
+            || book.stock_state != StockState::Clear
             || !signal.recording.load(Acquire)
             || signal.held.load(Acquire)
             || self.local.waiting()

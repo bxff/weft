@@ -260,7 +260,7 @@ impl Directory {
             if let (Some(Some(book)), Some(signal)) =
                 (self.opened.get(doc), writer.and_then(|w| w.upgrade()))
             {
-                if book.stock_pending {
+                if book.stock_state != StockState::Clear {
                     paired.insert(doc);
                 }
                 if book

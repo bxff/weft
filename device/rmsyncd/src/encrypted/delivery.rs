@@ -210,6 +210,18 @@ impl Change<'_> {
     }
 }
 
+fn references_photo(log: &Journal, pin: &str, key: &str) -> io::Result<bool> {
+    let (page, name) = key.split_once('/').ok_or_else(invalid)?;
+    let scene = log.read(pin, &format!("{page}/ink"))?.ok_or_else(invalid)?;
+    if !framed(&scene) {
+        return Err(invalid());
+    }
+    Ok(weft_revisions::ink::images(&scene)
+        .ok_or_else(invalid)?
+        .iter()
+        .any(|n| n == name))
+}
+
 impl Notebook {
     // Resume the sealed receipt before scanning. Otherwise a restart between
     // rename and acknowledgement could turn our own install into a pen edit.
@@ -270,7 +282,8 @@ impl Notebook {
         let state = local.state;
         let store = &state.store;
         let doc = &self.document;
-        let (mut changes, pages) = tokio::task::block_in_place(|| self.prepare(store, &delivery))?;
+        let (mut changes, pages) =
+            tokio::task::block_in_place(|| self.prepare(store, &delivery, resume))?;
         local.verify()?;
         if delivery.committed {
             return self
@@ -326,17 +339,9 @@ impl Notebook {
                 if !unreferenced_photo(&log, &delivery.parent, key, &self.stamps)? {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                let (page, name) = key.split_once('/').ok_or_else(invalid)?;
-                let scene = log
-                    .read(&delivery.source, &format!("{page}/ink"))?
-                    .ok_or_else(invalid)?;
-                if !framed(&scene) {
-                    return Err(invalid());
-                }
-                if weft_revisions::ink::images(&scene)
-                    .ok_or_else(invalid)?
-                    .iter()
-                    .any(|n| n == name)
+                // Changed assets already have their own delivery.
+                if !delivery.keys.iter().any(|k| k == key)
+                    && references_photo(&log, &delivery.source, key)?
                 {
                     photos.push(key.to_owned());
                 }
@@ -792,10 +797,37 @@ impl Notebook {
         &self,
         store: &Store,
         delivery: &'a Delivery,
+        resume: bool,
     ) -> io::Result<(Vec<Change<'a>>, PageChanges)> {
         let mut pages = PageChanges::default();
         let mut changes = Vec::new();
         let log = self.journal.lock().unwrap();
+        // A stock writer's authenticated parent can retain an unused photo
+        // absent from its native files. Derive the physical predecessor from
+        // that exact scene, including after a restart before the first write.
+        let scanned = (store.stock_owns_index
+            && resume
+            && !delivery.committed
+            && delivery.keys.iter().any(|k| {
+                k.split_once('/')
+                    .is_some_and(|(_, name)| valid_asset_filename(name))
+            }))
+        .then(|| inventory(&store.xochitl_dir, &self.document))
+        .transpose()?;
+        let files = scanned.as_ref().unwrap_or(&self.stamps);
+        let omitted = |key: &str, path: &Path| -> io::Result<bool> {
+            Ok(store.stock_owns_index
+                && !delivery.committed
+                && !files.contains_key(key)
+                && restore::absent(path)?
+                // A restart can see either side of the ink write. The
+                // installed scene must match one of them exactly, and the
+                // omission must already have been safe in the predecessor.
+                && (unreferenced_photo(&log, &delivery.parent, key, files)?
+                    || resume
+                        && !references_photo(&log, &delivery.parent, key)?
+                        && unreferenced_photo(&log, &delivery.source, key, files)?))
+        };
         for key in native_keys(
             &log,
             &delivery.source,
@@ -825,7 +857,7 @@ impl Notebook {
                 continue;
             }
             let mut previous = log.read(&delivery.parent, key)?;
-            let prior = previous.as_deref().map(sha256_hex);
+            let mut prior = previous.as_deref().map(sha256_hex);
             if !matches!(key, "metadata" | "content") {
                 previous = None;
             }
@@ -851,6 +883,17 @@ impl Notebook {
                 }
                 let staged =
                     path.with_file_name(format!(".weft-retire-{}-{name}", delivery.source));
+                // On replay the new ink may be installed already. An
+                // omitted original never created an asset directory.
+                let replayed = resume
+                    && store.stock_owns_index
+                    && restore::absent(path.parent().ok_or_else(invalid)?)?
+                    && !references_photo(&log, &delivery.parent, key)?
+                    && Change::current(&store.page_path(&self.document, page), MAX_PAGE_BYTES)?
+                        == Some(sha256_hex(&scene));
+                if (omitted(key, &path)? || replayed) && restore::absent(&staged)? {
+                    continue;
+                }
                 changes.push(Change {
                     continued: None,
                     key,
@@ -889,6 +932,12 @@ impl Notebook {
             } else {
                 native_file(store, &self.document, key, &bytes)?
             };
+            if matches!(target_file, Target::Asset(..)) && prior.is_some() && omitted(key, &path)? {
+                if !references_photo(&log, &delivery.source, key)? {
+                    continue;
+                }
+                prior = None;
+            }
             changes.push(Change {
                 continued: None,
                 key,

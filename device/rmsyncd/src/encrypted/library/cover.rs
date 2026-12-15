@@ -231,7 +231,7 @@ impl Directory {
             };
             if *scope != book.key.library
                 || !self.window.available(scope)
-                || book.stock_pending
+                || book.stock_state == StockState::Unresolved
                 || self.hidden.contains(doc)
             {
                 continue;
