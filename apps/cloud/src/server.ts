@@ -868,14 +868,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       };
       try {
         if (billingPath === "checkout") {
-          const body = await readJson(req, 128);
+          const body = await readJson(req, 1024);
           if ("error" in body) return body.error;
           const period = (body.value as { period?: unknown } | null)?.period;
           if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
           if (store.isAccountFenced(user)) return accountClosed();
           if (newAccountWatermark() || !store.hasDatabaseHeadroom()) return json({ error: "capacity" }, 503, billingHeaders);
           if (!larger()) return json({ error: "plan-unavailable" }, 409, billingHeaders);
-          const checkout = await creem.checkout(user, period);
+          // Optional billing hint only. Ownership always follows the authenticated account.
+          const email = (body.value as { email?: unknown }).email;
+          const prefill = typeof email === "string" && email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : undefined;
+          const checkout = await creem.checkout(user, period, prefill);
           return json(checkout, checkout.url ? 200 : 409, billingHeaders);
         }
         const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);

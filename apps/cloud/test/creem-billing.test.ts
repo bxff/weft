@@ -157,6 +157,17 @@ test("disabled billing neither contacts Creem nor exposes UI authority", async (
   } finally { f.close(); }
 });
 
+test("a new checkout passes the email only as a billing hint", async () => {
+  const f = fixture();
+  try {
+    const email = "person+weft@example.com";
+    expect((await f.request("checkout", { period: "month", email })).status).toBe(200);
+    const body = f.calls.find(call => call.path === "checkouts")!.body!;
+    expect(body.customer).toEqual({ email });
+    expect(body.metadata).toEqual({ referenceId: body.request_id });
+  } finally { f.close(); }
+});
+
 test("checkout requires Clerk origin and exact planned product; retry is one durable checkout", async () => {
   const f = fixture();
   try {

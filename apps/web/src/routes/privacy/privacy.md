@@ -25,7 +25,7 @@ For privacy questions or requests, email me at [musaab.khan@protonmail.com](mail
 
 - **Tablet progress.** The relay keeps the latest encrypted progress report from each tablet in memory. It can see when the tablet last reported. Your browser decrypts the file counts.
 
-- **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and, for returning customers, a Creem customer ID. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft saves the checkout link so you can resume payment. It removes the link once it confirms the checkout is complete or expired. Weft sends no notebook data or library keys to Creem.
+- **Subscriptions.** If you choose Weft+, Weft sends Creem a product ID, a random checkout reference and your account email to fill in a new checkout. For returning customers, Weft sends the Creem customer ID instead of the email. Weft records these references, subscription and payment IDs, plan dates and payment status to manage your storage. Weft saves the checkout link so you can resume payment. It removes the link once it confirms the checkout is complete or expired. Weft sends no notebook data or library keys to Creem.
 
 - **Library access.** Your browser uses your Weft password to open an encrypted copy of your library key. The relay stores that copy, a random salt, browser identifiers and the sign-in methods you’ve set up. If you save a passkey, it stores the public credential ID. The relay never receives your Weft password, recovery code, link code or passkey secret. Anyone with a copy of the encrypted key can try to guess your password. Use a long, unique password.
 

@@ -299,7 +299,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       if (existing) await reconcile(existing.id);
       return status(userId);
     },
-    async checkout(userId: string, period: Period) {
+    async checkout(userId: string, period: Period, email?: string) {
       return serialize("checkout:" + userId, async () => {
         if (!checkoutEnabled || !isOpen(userId)) return {};
         let pending = ledger.checkoutFor(userId);
@@ -327,7 +327,8 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         const record = rows[0];
         const state = object(await provider("checkouts", {
           product_id: products[pending.period], request_id: pending.id, metadata: { referenceId: pending.id },
-          success_url: origin + "/billing/return.html", ...(record ? { customer: { id: record.customer } } : {}),
+          success_url: origin + "/billing/return.html",
+          ...(record ? { customer: { id: record.customer } } : email ? { customer: { email } } : {}),
         }));
         const remoteId = checkoutIdOf(state.id);
         if (!remoteId || state.request_id !== pending.id || !expectedMode(state.mode) ||

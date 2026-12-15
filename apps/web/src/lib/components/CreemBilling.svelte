@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount, tick } from 'svelte'
+    import { guardedAccountEmail } from '$lib/auth'
     import type { Access } from '$lib/keys'
     import { formatBytes } from '$lib/utils'
 
@@ -42,7 +43,7 @@
             const response = await fetch(access.scope.relay + '/api/account/creem/' + action, {
                 method: 'POST', signal, redirect: 'error', credentials: 'omit',
                 headers: { authorization: 'Bearer ' + await access.token(), 'content-type': 'application/json' },
-                body: choice && JSON.stringify({ period: choice }),
+                body: choice && JSON.stringify({ period: choice, email: guardedAccountEmail(access.scope) ?? undefined }),
             })
             if (!access.signedIn() || signal.aborted) return
             if (response.status === 404 && action === 'status') { plan = undefined; return }
@@ -69,7 +70,7 @@
                 location.assign(url.href)
             }
         } catch {
-            if (access.signedIn()) message = action === 'status' ? 'Couldn’t check your plan.' : 'Couldn’t open Creem. Refresh your plan and try again.'
+            if (access.signedIn()) message = action === 'status' ? 'Couldn’t check your plan.' : action === 'checkout' ? 'Couldn’t open checkout. Refresh your plan and try again.' : 'Couldn’t open billing. Try again.'
         } finally { busy = false }
     }
 </script>
@@ -101,7 +102,7 @@
                                 <label><input type="radio" bind:group={period} value="annual" /> US$39.99 a year</label>
                             </div>
                             <p>Renews {period === 'month' ? 'monthly' : 'annually'} until you cancel. Creem handles payment.</p>
-                            <button class="wf-library-action wf-library-action--primary mr-4" onclick={() => request('checkout', period)}>Continue to Creem</button>
+                            <button class="wf-library-action wf-library-action--primary mr-4" onclick={() => request('checkout', period)}>Continue to checkout</button>
                             <button class="wf-nav" onclick={() => choosing = false}>Cancel</button>
                             <div class="mt-4 flex flex-wrap gap-4 text-[13px]">
                                 <a class="wf-link" href="/terms" target="_blank" rel="noreferrer">Hosted Terms</a>

@@ -120,6 +120,7 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
                     ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true }
                     : { ...plan, plan: 'free', checkout: true, pendingPeriod: checkout || undefined } })
             case 'checkout':
+                expect(req.postDataJSON().email).toBe('clerk@example.com')
                 checkout = req.postDataJSON().period
                 return route.fulfill({ json: { period: checkout, url: 'https://checkout.creem.io/annual' } })
             case 'portal':
@@ -132,7 +133,7 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
     await button(page, 'Upgrade to Weft+').click()
     await expect(page.getByLabel('US$3.99 a month')).toBeChecked()
     await page.getByLabel('US$39.99 a year').check()
-    await button(page, 'Continue to Creem').click()
+    await button(page, 'Continue to checkout').click()
     await expect(page).toHaveURL('https://checkout.creem.io/annual')
     expect(checkout).toBe('annual')
     await page.goto('/settings/keys')
