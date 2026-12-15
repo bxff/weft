@@ -3,15 +3,13 @@ title: API
 description: Read notebooks, edit text and restore pages from a local script.
 ---
 
-The tablet uses the Rust SDK, `weft-revisions`. The browser and local HTTP adapter run the same code through WebAssembly. They decrypt notes and merge edits on your device. The relay stores encrypted revisions.
+Your script talks to a local HTTP adapter. It decrypts notes on your computer and sends the relay an authorization token and encrypted changes. The adapter and browser use the same Rust SDK (`weft-revisions`) as the tablet, compiled to WebAssembly.
 
 ## Connect
 
-In [Devices and API keys](/settings/keys), name your app, choose **Create API key**, then **Save as file**. Anyone with the key can read and edit your library. Keep it private. Revoke it in Settings to stop future requests. The app can still read copies it saved. If you change your library key, replace the API key too.
+In [Settings → Devices and API keys](/settings#devices), name your app. Choose **Create API key**, then **Save as file**. Anyone with the file can read and edit your library. Revoking it stops future requests. The app keeps any copies it saved. Replace the API key if you change your library key.
 
-The HTTP adapter runs on your computer. It decrypts notes locally. Only the authorization token and encrypted changes go to the relay.
-
-From the repository root, install Bun and Rust dependencies and start the adapter. Use the address of your relay and the path to your saved key.
+Install Bun and Rust. From the repository root, set your relay address and key path, then start the adapter.
 
 ```sh
 export WEFT_RELAY=https://your-relay.example
@@ -22,7 +20,7 @@ sh device/revisions/build.sh
 bun device/revisions/examples/http.ts
 ```
 
-In another terminal, set the same two variables. The helper sends a short header to the local adapter. Keep it on `127.0.0.1`.
+Keep the adapter on `127.0.0.1`. In a second terminal, set the same two variables and list your documents. The helper supplies the local authorization header.
 
 ```sh
 DOCS=http://127.0.0.1:8990/api/documents
@@ -38,7 +36,7 @@ Set `DOC_ID` to a notebook’s `documents[].id` and list its pages.
 weft_header | curl -fsS -H @- "$DOCS/$DOC_ID"
 ```
 
-If a document needs a tablet, the list includes `availability` and reads return `423`. Send `POST /api/documents/{id}/sync` to request it. A `202` means it’s queued or syncing. Check the list again. Once `availability` disappears, use the same document ID.
+If a document has an `availability` field, reads return `423`. Request the file with `POST /api/documents/{id}/sync`. A `202` means queued or syncing. Poll the list until `availability` disappears, then read the same ID.
 
 ## Create or move an item
 
@@ -49,7 +47,7 @@ Send JSON with `Content-Type: application/json` and the same `x-api-key` header.
 
 ## Name a page
 
-The notebook response includes an optional `name` on each page. Send `PATCH /api/documents/{id}/pages/{page}/name` with the notebook’s `revision` and the new `name`. Use 1 to 256 characters. If you get a `409`, fetch the notebook again before retrying.
+To set the optional page `name`, send `PATCH /api/documents/{id}/pages/{page}/name` with the notebook’s `revision` and a `name` of 1 to 256 characters. On `409`, fetch the notebook again before retrying.
 
 ## Edit page text
 
@@ -95,7 +93,7 @@ These paths follow `$PAGE`.
 | `GET /history` | Current `revision` and earlier saves in `versions`, including their IDs |
 | `POST /revert` | The restore revision, or the current revision if the page already matches |
 
-To preview an earlier save, append `?revision={id}` to a read such as `GET /text`. To restore it, send the current `revision` and the chosen version’s ID as `source` to `/revert`. Retry the same request if the reply is lost. It returns the original result even if someone has edited the page since. If you get a `409`, read the history again.
+Append `?revision={id}` to a read such as `GET /text` to preview a save. To restore it, send the current `revision` and the earlier ID as `source` to `/revert`. A retry with the same request returns the original result, even after later edits. On `409`, read the history again.
 
 Download the source PDF with `GET /api/documents/{id}/file`.
 

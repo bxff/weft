@@ -79,7 +79,7 @@ I keep support messages and service records as needed to handle requests, diagno
 
 ## Your choices and rights
 
-Look in [Access](/settings/keys) for **Export** and **Delete account**. Save the [key file for your export](/docs/editing#download-your-notes) before deleting your account. For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
+Look in [Settings](/settings#devices) for **Export** and **Delete account**. Save the [key file for your export](/docs/editing#download-your-notes) before deleting your account. For other account data, corrections, or help with deletion, email [musaab.khan@protonmail.com](mailto:musaab.khan@protonmail.com). I may need to verify your identity and what the request covers. Depending on the law that applies, you may also have rights to restrict processing, object to processing based on legitimate interests, receive a portable copy, or complain to a data protection authority.
 
 Deleting your Google account or clearing your browser does not delete data on the relay. Deleting hosted data does not erase your original tablet files, local browser copies on other devices, or files you exported.
 
