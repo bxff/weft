@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
+import { DefaultFillStyle, Mat, b64Vecs, defaultGeoTypeDefinitions, type TLGeoShape } from 'tldraw'
 import { RmDocument } from '@weft/rm-format'
 import { RM_SCALE } from '@weft/rm-ink'
 import type { LocalOp } from '@weft/sync-engine'
@@ -47,12 +47,25 @@ test('only closed freehand paths, sticky notes and closed arrowheads get fill in
     const draw = { size: 'm', dash: 'solid', isComplete: true, segments: [{ type: 'free', path }] }
     const line = { vertices: vertices.slice(0, 2) }
     expect(project('note', {}, { vertices, isClosed: true }).length).toBeGreaterThan(1)
-    for (const fill of ['none', 'solid', 'pattern', 'semi']) {
+    for (const fill of DefaultFillStyle.values) {
         expect(project('draw', { ...draw, fill, isClosed: false }, null)).toHaveLength(1)
         expect(project('draw', { ...draw, fill, isClosed: true }, null).length > 1).toBe(fill !== 'none')
+        const unlined = project('draw', { ...draw, fill, isClosed: true, dash: 'none' }, null)
+        expect(unlined).toHaveLength(project('draw', { ...draw, fill, isClosed: true }, null).length - 1)
         expect(project('arrow', { fill, arrowheadEnd: 'arrow' }, line)).toHaveLength(2)
         for (const arrowheadEnd of ['triangle', 'dot', 'square', 'diamond', 'inverted']) {
             expect(project('arrow', { fill, arrowheadEnd }, line).length > 2).toBe(fill !== 'none')
         }
+    }
+})
+
+test('a borderless rectangle exports only its fill strokes', () => {
+    for (const fill of DefaultFillStyle.values) {
+        const props = { geo: 'rectangle', dash: 'none', fill, scale: 1, size: 'm', w: 200, h: 150, growY: 0 }
+        const shape = { id: 'shape:demo', props } as TLGeoShape
+        const geometry = defaultGeoTypeDefinitions.rectangle.getPath(200, 150, shape).toGeometry()
+        const lines = project('geo', props, geometry)
+        expect(lines.length > 0).toBe(fill !== 'none')
+        expect(lines.every(line => line.every(p => p.y > 0 && p.y * RM_SCALE < 150))).toBe(true)
     }
 })

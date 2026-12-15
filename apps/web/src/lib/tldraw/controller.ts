@@ -2884,9 +2884,9 @@ export class StudioController {
                 const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper(shape))
                 if (!ink) return null
                 const { isClosed, fill, dash } = (shape as TLDrawShape).props
-                const rendered = ink.points.length > 1 ? this.dashStrokes([ink], shape, dash) : [ink]
-                if (!rendered.length) return null
+                const rendered = ink.points.length > 1 || dash === 'none' ? this.dashStrokes([ink], shape, dash) : [ink]
                 const parts = isClosed ? this.fillParts(shape, [ink], fill) : []
+                if (!rendered.length && !parts.length && dash !== 'none') return null
                 rendered.forEach((stroke, i) => parts.push({
                     partKey: stroke === ink ? 'whole' : `contour:${i}`, strokes: [stroke],
                 }))
@@ -2987,7 +2987,9 @@ export class StudioController {
                     if (!labelParts) return RETRY_TEXT_PROJECTION
                     parts.push(...labelParts)
                 }
-                if (!parts.length) return null
+                // An invisible shape still owns its editable record and
+                // must retire any ink from its previous style.
+                if (!parts.length && dash !== 'none') return null
                 return { type: 'upsert-shape', shape: base, parts, ...(layer && { layer }) }
             }
             default:
@@ -3291,6 +3293,7 @@ export class StudioController {
         shape: TLShape,
         dash: string | undefined,
     ): InkStroke[] {
+        if (dash === 'none' && (shape.type === 'geo' || shape.type === 'draw')) return []
         if (dash !== 'dashed' && dash !== 'dotted') return strokes
         const props = shape.props as { size?: string; scale?: number }
         const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
