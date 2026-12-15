@@ -36,27 +36,41 @@ impl Counts {
     }
 }
 
-fn screen(events: &str) -> u8 {
-    let Some(event) = events
-        .lines()
-        .rev()
-        .find(|s| s.contains("rm.batterymanager") && s.contains("Changing display state from "))
-    else {
-        return 0;
-    };
-    match event.split_once(" to ").map(|(_, s)| {
-        s.split(|c: char| !c.is_ascii_alphabetic())
-            .next()
-            .unwrap_or("")
-    }) {
-        Some("Normal") => 0x10,
-        Some("LightSleep" | "DeepSleep") => 0x20,
-        _ => 0,
+// Read newest first. A busy stock sync can write thousands of unrelated
+// lines between display transitions. Stop at the latest transition, even
+// if the new state is unknown. Bound both the byte budget and wall time.
+async fn screen(events: impl tokio::io::AsyncRead + Unpin) -> Option<u8> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let mut events = BufReader::new(events.take(4 * 1024 * 1024));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        events.read_until(b'\n', &mut line).await.ok()?;
+        if line.last() != Some(&b'\n') {
+            return None;
+        }
+        let event = String::from_utf8_lossy(&line);
+        if !event.contains("rm.batterymanager") {
+            continue;
+        }
+        let Some((_, change)) = event.split_once("Changing display state from ") else {
+            continue;
+        };
+        return match change
+            .split_once(" to ")?
+            .1
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()?
+        {
+            "Normal" => Some(0x10),
+            "LightSleep" | "DeepSleep" => Some(0x20),
+            _ => None,
+        };
     }
 }
 
 // A heartbeat proves connectivity, not screen state. Never reuse events
-// across Xochitl restarts, or guess when recent logs are unavailable.
+// across Xochitl restarts.
 async fn display() -> u8 {
     if !cfg!(target_os = "linux") {
         return 0;
@@ -73,26 +87,22 @@ async fn display() -> u8 {
         {
             return None;
         }
-        let result = tokio::process::Command::new("/usr/bin/journalctl")
+        let mut journal = tokio::process::Command::new("/usr/bin/journalctl")
             .args([
                 "-b",
                 &format!("_SYSTEMD_INVOCATION_ID={id}"),
                 "--since",
                 "1 hour ago",
+                "-r",
                 "-o",
                 "cat",
                 "--no-pager",
-                "-n",
-                "256",
             ])
             .kill_on_drop(true)
-            .output()
-            .await
+            .stdout(std::process::Stdio::piped())
+            .spawn()
             .ok()?;
-        result
-            .status
-            .success()
-            .then(|| screen(&String::from_utf8_lossy(&result.stdout)))
+        screen(journal.stdout.take()?).await
     };
     tokio::time::timeout(Duration::from_secs(1), query)
         .await
@@ -284,13 +294,25 @@ fn report_separates_stock_waits_from_weft_and_preserves_error_precedence() {
     assert_eq!(c.encode(true)[0], 0);
     c.oversized = true;
     assert_eq!(c.encode(true)[0], 2);
-    let event = "rm.batterymanager Changing display state from Normal to LightSleep";
-    assert_eq!(screen(event), 0x20);
+}
+
+#[tokio::test]
+async fn screen_uses_the_latest_transition_even_after_a_busy_sync() {
+    let sleep = "rm.batterymanager Changing display state from Normal to LightSleep\n";
+    let wake = "rm.batterymanager Changing display state from LightSleep to Normal\x1b[0m\n";
+    let noise = "unrelated\n".repeat(4000);
     assert_eq!(
-        screen(&format!(
-            "{event}\nrm.batterymanager Changing display state from LightSleep to Normal\x1b[0m"
-        )),
-        0x10
+        screen(format!("{noise}{wake}{sleep}").as_bytes()).await,
+        Some(0x10)
     );
-    assert_eq!(screen("unrelated"), 0);
+    assert_eq!(
+        screen(format!("{sleep}{wake}").as_bytes()).await,
+        Some(0x20)
+    );
+    let unknown = wake.replace("Normal", "Other");
+    assert_eq!(screen(format!("{unknown}{sleep}").as_bytes()).await, None);
+    assert_eq!(screen(noise.as_bytes()).await, None);
+    let beyond = "x".repeat(4 * 1024 * 1024);
+    assert_eq!(screen(format!("{beyond}\n{sleep}").as_bytes()).await, None);
+    assert_eq!(screen(wake.trim_end().as_bytes()).await, None);
 }
