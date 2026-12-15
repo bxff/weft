@@ -32,7 +32,9 @@
     <div
         class="mx-auto grid size-full min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] gap-4 p-4"
     >
-        <SiteHeader {ready} {showSignIn} />
+        <div class="home-header">
+            <SiteHeader {ready} {showSignIn} />
+        </div>
 
         <main>
             <div>
@@ -114,6 +116,24 @@
 </div>
 
 <style>
+    .home-header { display: contents; }
+
+    @supports (-webkit-touch-callout: none) {
+        @media (display-mode: standalone) and (max-width: 960px) {
+            /* iOS samples a solid, viewport-wide top edge to avoid blurring the navigation. */
+            .home-header {
+                display: block;
+                position: sticky;
+                top: 0;
+                z-index: 10;
+                margin: -1rem -1rem 0;
+                padding: max(1rem, env(safe-area-inset-top)) 1rem 0;
+                background-color: var(--wf-light-surface);
+            }
+        }
+    }
+
+
     .pricing-stack {
         --overlap: 0.75rem;
         display: flex;
