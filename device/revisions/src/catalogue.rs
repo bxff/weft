@@ -166,6 +166,66 @@ pub fn notebook_pages(content: &[u8]) -> Result<Vec<String>, &'static str> {
         .ok_or("Unsupported notebook catalogue")
 }
 
+/// During first pairing only, an old stock catalogue can describe the same
+/// sheets using a different encoding. This is not a general merge predicate.
+/// The caller must also prove equal native payloads and archive the original.
+#[cfg(unix)]
+pub fn same_stock_sheets(editor: &[u8], stock: &[u8]) -> bool {
+    let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).ok();
+    let Some((live, old)) = parse(editor).zip(parse(stock)) else {
+        return false;
+    };
+    let Some((a, b)) = layout(&live).zip(layout(&old)) else {
+        return false;
+    };
+    if live["formatVersion"] != 2
+        || document_kind(&live) != document_kind(&old)
+        || a != b
+        || live["coverPageNumber"] != old["coverPageNumber"]
+    {
+        return false;
+    }
+    if old["formatVersion"] == 2 {
+        // A visually identical sheet may carry unseen tombstones or newer
+        // template clocks. Use the same directed proof as normal installation.
+        return check_catalogue(stock, editor)
+            .is_some_and(|change| change.added.is_empty() && change.retired.is_empty());
+    }
+    let Some(count) = old["originalPageCount"].as_i64() else {
+        return false;
+    };
+    if document_kind(&live) != Some("pdf")
+        || live["cPages"]["original"]["value"] != count
+        || a.iter().any(|(_, n)| !(0..count).contains(n))
+        || !positioned(&live).is_some_and(|mut pages| {
+            pages.all(|(_, p)| p.get("template").is_none_or(|t| t["value"] == "Blank"))
+        })
+    {
+        return false;
+    }
+    let normalized = |v: Value| -> Option<Value> {
+        let (mut data, _) = structure(v, true)?;
+        let root = data.as_object_mut()?;
+        for name in [
+            "formatVersion",
+            "pages",
+            "cPages",
+            "originalPageCount",
+            "redirectionPageMap",
+            "lastOpenedPage",
+        ] {
+            root.remove(name);
+        }
+        if root.get("documentMetadata") == Some(&json!({})) {
+            root.remove("documentMetadata");
+        }
+        Some(data)
+    };
+    normalized(live)
+        .zip(normalized(old))
+        .is_some_and(|(a, b)| a == b)
+}
+
 // Source documents and v1 notebooks can be read without granting the
 // v2 notebook editor permission to rewrite their page lists.
 pub(crate) fn layout(content: &Value) -> Option<Vec<(&str, i64)>> {
@@ -1550,6 +1610,29 @@ pub(crate) fn merge_metadata(
     } else {
         serde_json::to_vec(&result).ok()
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stock_alignment_never_rewinds_a_template_or_drops_a_tombstone() {
+    let [page, retired, actor] = [1, 2, 3].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
+    let mut doc = json!({"fileType":"notebook","formatVersion":2,"pageCount":1,
+        "cPages":{"uuids":[{"first":actor,"second":1}],"pages":[{"id":page,
+            "idx":{"timestamp":"1:2","value":"aa"},"template":{"timestamp":"1:1","value":"Blank"}}]}});
+    let blank = doc.to_string().into_bytes();
+    let grid = set_template(&blank, &page, "Grid", &actor).unwrap();
+    assert!(same_stock_sheets(&grid, &blank));
+    assert!(!same_stock_sheets(&blank, &grid));
+    let blank_again = set_template(&grid, &page, "Blank", &actor).unwrap();
+    assert!(!same_stock_sheets(&blank, &blank_again));
+
+    doc["cPages"]["pages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":retired,"deleted":{"timestamp":"1:3","value":1}}));
+    let stock = doc.to_string().into_bytes();
+    assert_eq!(notebook_pages(&stock), notebook_pages(&blank));
+    assert!(!same_stock_sheets(&blank, &stock));
 }
 
 #[cfg(all(test, unix))]
