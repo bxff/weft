@@ -161,18 +161,21 @@ impl Journal {
             let changes = match crate::catalogue::check_catalogue(&old, &content) {
                 Some(changes) => changes,
                 None if stock_base.is_some() => {
-                    // A different catalogue is private until a later match.
-                    // Still validate new ink against both page lists below.
-                    let before =
-                        crate::catalogue::document_pages(&old).map_err(io::Error::other)?;
-                    if added
-                        .iter()
-                        .any(|k| k.contains('/') && !before.iter().any(|id| id == page(k)))
-                    {
-                        return Ok(false);
-                    }
+                    // A legacy page list can identify the incoming files,
+                    // but cannot prove an edit. Keep the entire set private.
                     pending = true;
-                    Default::default()
+                    let before: BTreeSet<_> = crate::catalogue::document_pages(&old)
+                        .map_err(io::Error::other)?
+                        .into_iter()
+                        .collect();
+                    crate::catalogue::PageChanges {
+                        added: pages
+                            .iter()
+                            .filter(|id| !before.contains(*id))
+                            .cloned()
+                            .collect(),
+                        ..Default::default()
+                    }
                 }
                 None => return Ok(false),
             };
@@ -181,7 +184,12 @@ impl Journal {
                 .iter()
                 .any(|p| !added.contains(format!("{p}/ink").as_str()))
             {
-                return Ok(false);
+                if stock_base.is_none() {
+                    return Ok(false);
+                }
+                // Stock can list a new sheet before its ink arrives. Continue
+                // validating present files, but never enroll a guessed blank.
+                pending = true;
             }
             // An independent order or cover needs the registered catalogue.
             // A later pin can still anchor extra sheets in their existing order.
@@ -892,6 +900,20 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
     };
     let ink = format!("{b}/ink");
     let photo = format!("{b}/{a}.png");
+    let stock = |added| {
+        log.enrollment_additions(&tip, Some(&tip), &added, |key| match key {
+            "content" => Ok(new.clone()),
+            k if k == ink => Ok(crate::ink::empty_page(b).unwrap()),
+            _ => Err(io::ErrorKind::NotFound.into()),
+        })
+    };
+    assert!(!check(&log, &new, BTreeSet::new())?);
+    assert_eq!(
+        stock(BTreeSet::new()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!stock(BTreeSet::from(["unknown"]))?);
+    assert!(stock(BTreeSet::from([ink.as_str()]))?);
     assert!(check(&log, &new, BTreeSet::from([ink.as_str()]))?);
     assert!(!check(&log, &old, BTreeSet::from([ink.as_str()]))?);
     assert!(!check(
@@ -988,6 +1010,47 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         log.enrollment_point(&tip, &end, files.into_iter())?,
         Some(last.as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn unproven_stock_pages_stay_private_even_after_the_last_file_arrives() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let [a, b, c] = [1, 2, 3].map(|i| format!("{i:08}-1111-4111-8111-111111111111"));
+    let legacy = |pages: &[&str]| {
+        serde_json::json!({"fileType":"notebook","pages":pages})
+            .to_string()
+            .into_bytes()
+    };
+    let branch = "01".repeat(16);
+    log.capture(
+        &branch,
+        [
+            Ok(("content".into(), legacy(&[&a]))),
+            Ok((format!("{a}/ink"), crate::ink::empty_page(&a).unwrap())),
+        ],
+        || Ok(()),
+    )?;
+    let pin = log.history.head(&branch).unwrap();
+    let check = |added, valid| {
+        log.enrollment_additions(&pin, Some(&pin), &added, |k| match k {
+            "content" => Ok(legacy(&[&a, &b, &c])),
+            _ if valid => Ok(crate::ink::empty_page(page(k)).unwrap()),
+            _ => Ok(b"reMarkable .lines file, version=6".to_vec()),
+        })
+    };
+    let (first, last) = (format!("{b}/ink"), format!("{c}/ink"));
+    for added in [
+        BTreeSet::from([first.as_str()]),
+        BTreeSet::from([first.as_str(), last.as_str()]),
+    ] {
+        assert_eq!(
+            check(added.clone(), true).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!check(added, false)?);
+    }
     Ok(())
 }
 
