@@ -8,8 +8,97 @@ use tokio::sync::watch;
 struct Counts {
     scanned: u32,
     pending: u32,
+    paired: u32,
     oversized: bool,
     checking: bool,
+}
+
+impl Counts {
+    fn encode(self, stalled: bool) -> [u8; 9] {
+        // Preserve the legacy encrypted envelope. Only phase 3 repurposes
+        // the pending count, after all Weft journals have receipts.
+        let (phase, count) = if self.oversized {
+            (2, self.pending)
+        } else if self.checking {
+            (0, self.pending)
+        } else if self.pending == 0 && self.paired > 0 {
+            (3, self.paired)
+        } else if stalled && self.pending > 0 {
+            (4, self.pending)
+        } else {
+            (1, self.pending)
+        };
+        let mut body = [0u8; 9];
+        body[0] = phase;
+        body[1..5].copy_from_slice(&self.scanned.to_be_bytes());
+        body[5..].copy_from_slice(&count.to_be_bytes());
+        body
+    }
+}
+
+fn screen(events: &str) -> u8 {
+    let Some(event) = events
+        .lines()
+        .rev()
+        .find(|s| s.contains("rm.batterymanager") && s.contains("Changing display state from "))
+    else {
+        return 0;
+    };
+    match event.split_once(" to ").map(|(_, s)| {
+        s.split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or("")
+    }) {
+        Some("Normal") => 0x10,
+        Some("LightSleep" | "DeepSleep") => 0x20,
+        _ => 0,
+    }
+}
+
+// A heartbeat proves connectivity, not screen state. Never reuse events
+// across Xochitl restarts, or guess when recent logs are unavailable.
+async fn display() -> u8 {
+    if !cfg!(target_os = "linux") {
+        return 0;
+    }
+    let query = async {
+        let output = tokio::process::Command::new("/usr/bin/systemctl")
+            .args(["show", "-p", "InvocationID", "--value", "xochitl.service"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        let id = std::str::from_utf8(&output.stdout).ok()?.trim();
+        if !output.status.success() || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let result = tokio::process::Command::new("/usr/bin/journalctl")
+            .args([
+                "-b",
+                &format!("_SYSTEMD_INVOCATION_ID={id}"),
+                "--since",
+                "1 hour ago",
+                "-o",
+                "cat",
+                "--no-pager",
+                "-n",
+                "256",
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        result
+            .status
+            .success()
+            .then(|| screen(&String::from_utf8_lossy(&result.stdout)))
+    };
+    tokio::time::timeout(Duration::from_secs(1), query)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0)
 }
 
 pub(super) struct Reports {
@@ -37,21 +126,37 @@ impl Reports {
         let mut reports = self.latest.subscribe();
         tokio::spawn(async move {
             let mut last: Option<(Option<Counts>, Instant)> = None;
+            let mut progress = None;
+            let mut changed = Instant::now();
+            let mut display_sample = None;
             loop {
                 let next = *reports.borrow_and_update();
                 if last.is_none_or(|(prior, at)| {
                     prior != next || at.elapsed() >= Duration::from_secs(60)
                 }) {
-                    let mut body = [0u8; 9];
-                    if let Some(counts) = next {
-                        body[0] = if counts.oversized {
-                            2
-                        } else {
-                            u8::from(!counts.checking)
-                        };
-                        body[1..5].copy_from_slice(&counts.scanned.to_be_bytes());
-                        body[5..].copy_from_slice(&counts.pending.to_be_bytes());
+                    if let Some(counts) = next.filter(|c| !c.checking) {
+                        let current = (counts.scanned, counts.pending);
+                        if progress != Some(current) {
+                            progress = Some(current);
+                            changed = Instant::now();
+                        }
                     }
+                    let mut body = next.map_or([0; 9], |c| {
+                        c.encode(changed.elapsed() >= Duration::from_secs(120))
+                    });
+                    let state = match display_sample {
+                        Some((state, at))
+                            if Instant::now().duration_since(at) < Duration::from_secs(30) =>
+                        {
+                            state
+                        }
+                        _ => {
+                            let state = display().await;
+                            display_sample = Some((state, Instant::now()));
+                            state
+                        }
+                    };
+                    body[0] |= state;
                     let sent = match vault.seal(weft_revisions::Kind::TabletStatus, &body) {
                         Ok(sealed) => sync.put_status(&scope, sealed).await.is_ok(),
                         Err(_) => false,
@@ -80,6 +185,7 @@ impl Directory {
                 .any(|s| s.values().any(|&large| large));
             self.status.latest.send_replace(blocked.then_some(Counts {
                 scanned: 0,
+                paired: 0,
                 pending: 0,
                 oversized: true,
                 checking: true,
@@ -89,11 +195,10 @@ impl Directory {
         // Count the union. A missing source may appear in both locations
         // and may already have a writer waiting for a first upload.
         let mut pending: BTreeSet<_> = progress.skipped.iter().flat_map(|s| s.keys()).collect();
-        pending.extend(
-            self.incomplete[1]
-                .keys()
-                .filter(|doc| !self.hidden.contains(*doc)),
-        );
+        let mut paired: BTreeSet<_> = self.incomplete[1]
+            .keys()
+            .filter(|doc| !self.hidden.contains(*doc))
+            .collect();
         for (doc, book) in &self.local.books {
             if book.joined.is_none()
                 && !self.hidden.contains(doc)
@@ -114,6 +219,7 @@ impl Directory {
                 || (self.hidden.contains(doc) && writer.is_none())
             {
                 pending.remove(doc);
+                paired.remove(doc);
                 continue;
             }
             if pending.contains(doc) {
@@ -122,11 +228,13 @@ impl Directory {
             if let (Some(Some(book)), Some(signal)) =
                 (self.opened.get(doc), writer.and_then(|w| w.upgrade()))
             {
-                if !book.stock_pending
-                    && book
-                        .journal
-                        .try_lock()
-                        .is_ok_and(|log| signal.caught_up(&log))
+                if book.stock_pending {
+                    paired.insert(doc);
+                }
+                if book
+                    .journal
+                    .try_lock()
+                    .is_ok_and(|log| signal.caught_up(&log))
                 {
                     confirmed += 1;
                     continue;
@@ -149,6 +257,7 @@ impl Directory {
         let pending = pending.len() as u32;
         self.status.latest.send_replace(Some(Counts {
             scanned: confirmed + pending,
+            paired: paired.len() as u32,
             pending,
             oversized,
             // Completed local captures can be shown during paired discovery.
@@ -156,4 +265,32 @@ impl Directory {
             checking: progress.stock_pending,
         }));
     }
+}
+
+#[test]
+fn report_separates_stock_waits_from_weft_and_preserves_error_precedence() {
+    let mut c = Counts {
+        scanned: 273,
+        pending: 0,
+        paired: 16,
+        oversized: false,
+        checking: false,
+    };
+    assert_eq!(c.encode(true), [3, 0, 0, 1, 17, 0, 0, 0, 16]);
+    c.pending = 1;
+    assert_eq!(c.encode(false), [1, 0, 0, 1, 17, 0, 0, 0, 1]);
+    assert_eq!(c.encode(true)[0], 4);
+    c.checking = true;
+    assert_eq!(c.encode(true)[0], 0);
+    c.oversized = true;
+    assert_eq!(c.encode(true)[0], 2);
+    let event = "rm.batterymanager Changing display state from Normal to LightSleep";
+    assert_eq!(screen(event), 0x20);
+    assert_eq!(
+        screen(&format!(
+            "{event}\nrm.batterymanager Changing display state from LightSleep to Normal\x1b[0m"
+        )),
+        0x10
+    );
+    assert_eq!(screen("unrelated"), 0);
 }

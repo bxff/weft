@@ -315,7 +315,9 @@ export type TabletStatus = 'tablet' | 'requested' | 'returning'
 export type TabletSyncStatus = {
     device: string
     ageMs?: number
-    phase: 'waiting' | 'checking' | 'syncing' | 'oversized' | 'synced' | 'empty' | 'disconnected'
+    display?: 'awake' | 'asleep'
+    pairedPending?: number
+    phase: 'waiting' | 'checking' | 'syncing' | 'stalled' | 'paired' | 'oversized' | 'synced' | 'empty' | 'disconnected'
     scanned?: number
     confirmed?: number
     pending?: number
@@ -511,14 +513,23 @@ export class Library {
                     result.push({ device, phase: 'waiting' })
                     continue
                 }
-                if (data.length !== 9 || data[0]! > 2) continue
+                if (data.length !== 9) continue
+                const mode = data[0]! & 15, screen = data[0]! >> 4
+                if (mode > 4 || screen > 2) continue
                 const view = new DataView(data.buffer, data.byteOffset, data.length)
-                const scanned = view.getUint32(1), pending = view.getUint32(5)
-                if (pending > scanned || data[0] === 2 && scanned > 0 && !pending) continue
-                const phase = ageMs > 150_000 ? 'disconnected' : !data[0] ? 'checking'
-                    : data[0] === 2 ? 'oversized' : pending ? 'syncing' : scanned ? 'synced' : 'empty'
-                const counted = data[0] === 1 || scanned > 0
-                result.push({ device, ageMs, phase, ...(counted && { scanned, confirmed: scanned - pending, pending }) })
+                const scanned = view.getUint32(1), count = view.getUint32(5)
+                // A paired report counts other copies separately. A stock-only
+                // download may have no registered Weft notebook yet.
+                const pending = mode === 3 ? 0 : count
+                if (pending > scanned || mode === 2 && scanned > 0 && !pending ||
+                    (mode === 3 || mode === 4) && !count) continue
+                const phase = ageMs > 150_000 ? 'disconnected' : mode === 0 ? 'checking'
+                    : mode === 2 ? 'oversized' : mode === 3 ? 'paired' : mode === 4 ? 'stalled'
+                    : pending ? 'syncing' : scanned ? 'synced' : 'empty'
+                result.push({ device, ageMs, phase,
+                    ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
+                    ...(mode === 3 && { pairedPending: count }),
+                    ...((mode === 1 || scanned > 0) && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result
         } finally { vault.free() }
