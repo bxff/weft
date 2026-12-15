@@ -82,7 +82,7 @@ Each save records the bytes that changed. For instance, adding your first stroke
 
 The companion and Rust SDK can store 32 encrypted revisions in one file when each fits in 4 KiB. They verify every revision before saving the group. You can still open each version. Earlier preview builds may not read these files.
 
-A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Settings → Advanced recovery → Reconnect tablet** and select the last profile installed on that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Access**.
+A tablet token (`che_`) works only on encrypted sync routes. If it expires, choose **Settings → Advanced recovery → Reconnect tablet** and select the last profile installed on that device. Save the new file and install it on the same tablet with `setup --profile`. This keeps the tablet’s writer ID and offline history. Revoke unused tokens in **Settings → Devices and API keys**.
 
 Keep the profile and its `history-*` directories together. This build refuses ordinary Weft sync in a directory with encrypted history. Older releases and installations in a different directory may upload the same native files in plaintext.
 
