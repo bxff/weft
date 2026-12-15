@@ -120,14 +120,14 @@ test('the self-hosting guide links to published upgrade, backup and tablet instr
 })
 
 for (const width of [320, 790, 791, 1440]) {
-    test(`planned pricing fits and follows reading order at ${width}px`, async ({ page }) => {
+    test(`pricing fits and follows reading order at ${width}px`, async ({ page }) => {
         await page.setViewportSize({ width, height: 900 })
         await page.goto('/')
         const pricing = page.getByRole('region', { name: 'Pricing' })
         const cards = pricing.getByRole('article')
         await expect(cards.getByRole('heading')).toHaveText(['Weft', 'Weft+', 'Organizations'])
-        await expect(pricing.getByText('The hosted beta is free. Weft+ is planned.')).toBeVisible()
-        await expect(pricing.getByRole('link', { name: 'Try the free beta' })).toHaveAttribute('href', '/install')
+        await expect(pricing.getByText('Start free. Upgrade anytime in Settings.')).toBeVisible()
+        await expect(pricing.getByRole('link', { name: 'Start free' })).toHaveAttribute('href', '/install')
         const plus = cards.nth(1)
         await expect(plus).toContainText('US$3.99')
         await expect(plus).toContainText('US$39.99 per year')

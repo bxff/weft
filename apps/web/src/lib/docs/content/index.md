@@ -70,7 +70,7 @@ If your account uses the [Free sync window](/docs/library#free-sync), a notebook
 
 ### Is Weft free? What’s Weft+?
 
-You start on Free. Weft+ gives you more storage and removes the 50-day limit. It costs US$3.99 a month or US$39.99 a year. When subscriptions are available, you’ll see **Upgrade to Weft+** in [Settings](/settings#weft-plus).
+You start on Free. Weft+ gives you more storage and removes the 50-day limit. It costs US$3.99 a month or US$39.99 a year. To subscribe, open [Settings](/settings#weft-plus) and choose **Upgrade to Weft+**.
 
 <a id="can-i-use-my-own-server"></a>
 

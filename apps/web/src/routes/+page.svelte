@@ -84,13 +84,13 @@
 
                 <section id="pricing" aria-labelledby="pricing-heading" class="my-8">
                     <h2 id="pricing-heading" class="mb-2 text-xl text-[var(--gray-f)]">Pricing</h2>
-                    <p class="mb-5">{checkout ? 'Start free. Upgrade anytime in Settings.' : 'The hosted beta is free. Weft+ is planned.'}</p>
+                    <p class="mb-5">Start free. Upgrade anytime in Settings.</p>
                     <div class="pricing-stack">
                         <article class="plan free">
                             <h3>Weft</h3>
                             <p class="price">Free</p>
                             <p>Sync your reMarkable notebooks and PDFs with the browser.</p>
-                            <a class="wf-cta" href="/install">{checkout ? 'Start free' : 'Try the free beta'}</a>
+                            <a class="wf-cta" href="/install">Start free</a>
                         </article>
                         <article class="plan plus">
                             <h3>Weft+</h3>
