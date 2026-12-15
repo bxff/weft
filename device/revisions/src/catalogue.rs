@@ -1154,30 +1154,39 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     (old == new && before.is_empty() && !clocks.is_empty()).then_some(changes)
 }
 
+/// Identify a directory member while its ink may still be downloading.
+/// This validates the catalogue and source, never permission to publish a save.
+pub fn inventory_kind(
+    content: &Value,
+    has: impl Fn(&str) -> bool,
+) -> Result<(&str, Vec<String>), &'static str> {
+    let pages = document_order(content).ok_or(crate::INVALID)?;
+    let (pdf, epub) = (has("pdf"), has("epub"));
+    let actual = document_kind(content).ok_or(crate::INVALID)?;
+    let ready = match actual {
+        "notebook" => {
+            !pdf && !epub
+                && content
+                    .get("pageCount")
+                    .is_none_or(|n| n.as_u64().is_some_and(|n| n <= pages.len() as u64))
+        }
+        "pdf" => pdf && !epub,
+        "epub" => epub,
+        _ => false,
+    };
+    ready.then_some((actual, pages)).ok_or(crate::INVALID)
+}
+
 // A PDF or EPUB can have pages with no annotations.
 pub fn complete(
     content: &Value,
     kind: Option<&str>,
     has: impl Fn(&str) -> bool,
 ) -> Result<(), &'static str> {
-    let pages = document_order(content).ok_or(crate::INVALID)?;
-    let (pdf, epub) = (has("pdf"), has("epub"));
-    let actual = document_kind(content).ok_or(crate::INVALID)?;
-    let ready = match actual {
-        "notebook" => {
-            // The counter may lag an insertion. Check every listed file,
-            // and wait if the tablet says more pages are still to come.
-            !pdf && !epub
-                && content
-                    .get("pageCount")
-                    .is_none_or(|n| n.as_u64().is_some_and(|n| n <= pages.len() as u64))
-                && pages.iter().all(|id| has(&format!("{id}/ink")))
-        }
-        "pdf" => pdf && !epub,
-        "epub" => epub,
-        _ => false,
-    };
-    if !ready || kind.is_some_and(|k| k != actual) {
+    let (actual, pages) = inventory_kind(content, &has)?;
+    if kind.is_some_and(|k| k != actual)
+        || actual == "notebook" && pages.iter().any(|id| !has(&format!("{id}/ink")))
+    {
         return Err(crate::INVALID);
     }
     Ok(())
