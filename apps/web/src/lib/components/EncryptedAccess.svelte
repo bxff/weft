@@ -1310,7 +1310,7 @@
                 </div>
             </form>
         </dialog>
-        <div class="wf-library-toolbar">
+        <div class="wf-library-toolbar" class:library-root={library && !settings && !session && !folder}>
             <nav class="wf-library-heading" aria-label="Folder path">
                 {#if library && !settings}
                     {#if path.length}
@@ -1331,15 +1331,25 @@
                 {/if}
                 <h1 class="wf-library-title">{settings && !session ? 'Settings' : session ? 'Notebook' : path.at(-1)?.name ?? 'Library'}</h1>
             </nav>
+            {#if library && !settings && !session && !profile && !folder && !access.localOnly}
+                {#key library}
+                    <TabletSync {library} {access} {connected} {tabletOnly} free={!!policy?.free} empty={!visible.length && !imports.length} />
+                {/key}
+            {/if}
             {#if library || session}
-                <div class="flex flex-wrap items-center gap-4">
-                    {#if library && !settings && !folder && trash.size && !imports.length}
-                        <button class="wf-library-tool" aria-label="Trash" data-tooltip="Trash" disabled={busy || grid?.selecting()}
-                            onclick={() => enter('trash')}><Trash2 size={16} aria-hidden="true" /></button>
+                <div class="wf-library-actions flex flex-wrap items-center gap-4">
+                    {#snippet trashTool()}
+                        {#if !folder && trash.size && !imports.length}
+                            <button class="wf-library-tool" aria-label="Trash" data-tooltip="Trash" disabled={busy || grid?.selecting()}
+                                onclick={() => enter('trash')}><Trash2 size={16} aria-hidden="true" /></button>
+                        {/if}
+                    {/snippet}
+                    {#if library && !settings && access.localOnly}
+                        {@render trashTool()}
                     {/if}
                     {#if library && !settings && !access.localOnly && !inTrash}
                         {#key folder}
-                            <LibraryCreate disabled={busy} submit={create}>
+                            <LibraryCreate disabled={busy} submit={create} {trashTool}>
                                 {#snippet upload()}
                                     <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
                                         <Upload size={16} aria-hidden="true" />
@@ -1429,11 +1439,6 @@
         {:else}
             {#if status}<p class="mb-3 text-gray-7" role="status">{message}</p>{/if}
             {#if library}
-                {#if !folder && connected && !access.localOnly}
-                    {#key library}
-                        <TabletSync {library} {access} {tabletOnly} free={!!policy?.free} empty={!visible.length && !imports.length} />
-                    {/key}
-                {/if}
                 {#if imports[0]}
                     <div class="mb-3 flex flex-wrap items-center gap-3">
                         <span role="status">{busy ? 'Importing' : 'Import paused for'} {imports[0].file.name}</span>

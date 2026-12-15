@@ -969,6 +969,15 @@
 }
 .wf-library-action:hover, .wf-library-action:focus-within { background: var(--gray-2); color: var(--gray-f); }
 .wf-library-action--primary { border-color: var(--gray-4); background: var(--gray-1); color: var(--gray-f); }
+.wf-tablet-sync + .wf-library-actions { margin-left: 0.5rem; }
+@media (max-width: 639px) {
+    .library-root .wf-library-heading { min-height: 2.25rem; }
+    .library-root .wf-library-actions {
+        margin-left: 0;
+        width: 100%;
+        justify-content: flex-end;
+    }
+}
 .wf-library-tools {
     display: inline-flex;
     padding: 2px;
