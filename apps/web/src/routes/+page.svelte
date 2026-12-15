@@ -126,8 +126,9 @@
                 position: sticky;
                 top: 0;
                 z-index: 10;
-                margin: -1rem -1rem 0;
-                padding: max(1rem, env(safe-area-inset-top)) 1rem 0;
+                /* Put the row's existing gap inside the sticky surface. */
+                margin: -1rem;
+                padding: max(1rem, env(safe-area-inset-top)) 1rem 1rem;
                 background-color: var(--wf-light-surface);
             }
         }
