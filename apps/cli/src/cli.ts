@@ -927,7 +927,11 @@ function showHistory(result: string) {
     if (Number.isSafeInteger(held) && held > 0) {
         console.log(`Edits are waiting to merge in ${held} ${held === 1 ? 'notebook' : 'notebooks'}.`)
     }
+    const paired = state?.pairedPending
     if (state?.stockScanPending === true) console.log('Weft couldn’t finish checking the reMarkable copy.')
+    else if (Number.isSafeInteger(paired) && paired > 0) {
+        console.log(`${paired} reMarkable ${paired === 1 ? 'copy is' : 'copies are'} still pending. Keep both libraries until they match.`)
+    }
     if (pending === undefined || pending !== null && (!Number.isSafeInteger(pending) || pending < 0)) return
     if (pending === 0) return console.log('Offline history is ready for registered notebooks.')
     console.log(pending === null ? 'Checking the library.' :

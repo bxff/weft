@@ -219,7 +219,13 @@ impl Directory {
                         .history()
                         .head(&writer)
                         .is_some();
-                    if !baseline || joined {
+                    if joined {
+                        // No files remain to archive, but this writer still
+                        // needs its previously enrolled copy to reappear.
+                        book.stock_pending = true;
+                        continue;
+                    }
+                    if !baseline {
                         continue;
                     }
                     copy.verify()?;
@@ -233,7 +239,10 @@ impl Directory {
                     // An absent book can also be waiting for its parent.
                     // Any files already here go through keep_partial below.
                     Err(e) if incomplete(&e) => {
-                        if baseline && files.is_some_and(|f| f.metadata && f.siblings.is_empty()) {
+                        if baseline
+                            && !self.no_install.contains(doc)
+                            && files.is_some_and(|f| f.metadata && f.siblings.is_empty())
+                        {
                             unjoined.insert(doc);
                         }
                         continue;
@@ -298,15 +307,22 @@ impl Directory {
             {
                 return Err(invalid());
             }
-            // Only after the stopped inventory is durably archived. A changed
-            // catalogue is re-read through normal enrollment on the next pass.
+            // Only after the stopped inventory is durably archived. The next
+            // scan re-reads any repair through normal enrollment.
             for doc in unjoined {
                 let Some(saved) = self.incomplete[1].get(doc) else {
                     continue;
                 };
                 let book = self.opened[doc].as_ref().ok_or_else(invalid)?;
                 let writer = relay::Relay::book_writer(&self.relay.writer, &book.key.library, true);
-                changed |= book.align_stock(root, doc, &writer, saved, current)?;
+                changed |= book.align_stock(&state.store, doc, &writer, saved, current)?;
+            }
+            // Archived Trash bypasses OpenBook::project. Retire its old
+            // pending flag only after the stopped scan has succeeded.
+            for doc in self.trash[1].keys() {
+                if let Some(Some(book)) = self.opened.get_mut(doc) {
+                    book.stock_pending = false;
+                }
             }
             Ok(changed)
         })
@@ -316,12 +332,13 @@ impl Directory {
 impl OpenBook {
     fn align_stock(
         &self,
-        root: &Path,
+        store: &crate::store::Store,
         doc: &str,
         writer: &str,
         saved: &Files,
         current: &dyn Fn() -> bool,
     ) -> io::Result<bool> {
+        let root = &store.xochitl_dir;
         let log = self.journal.lock().unwrap();
         let Some(pin) = log.history().head(&self.key.library) else {
             return Ok(false);
@@ -334,20 +351,91 @@ impl OpenBook {
         {
             return Ok(false);
         }
-        let mut expected = native_keys(&log, &pin, log.keys(&pin))?;
-        expected.remove("document");
-        if expected
-            .iter()
-            .copied()
-            .ne(saved.keys().map(String::as_str))
+        let mut missing = native_keys(&log, &pin, log.keys(&pin))?;
+        missing.remove("document");
+        // Keep the first join atomic from the writer's perspective. A legacy
+        // template sidecar is the only possible extra file here.
+        let sidecar = (!missing.contains("pagedata"))
+            .then(|| saved.get("pagedata"))
+            .flatten();
+        for key in saved.keys() {
+            if !missing.remove(key.as_str()) && key != "pagedata" {
+                return Ok(false);
+            }
+        }
+        if !log
+            .history()
+            .replica_tips()
+            .map_err(io::Error::other)?
+            .is_empty()
         {
+            return Ok(false);
+        }
+        let mut photo = None;
+        let mut unresolved = false;
+        for key in missing {
+            let Some((page, name)) = key
+                .split_once('/')
+                .filter(|(page, name)| uuid(page) && valid_asset_filename(name))
+            else {
+                return Ok(false);
+            };
+            if unreferenced_photo(&log, &pin, key, saved)? {
+                continue;
+            }
+            // A live image can be missing alongside an unused one. Restore
+            // the referenced image first, regardless of filename order.
+            unresolved = true;
+            if photo.is_none()
+                && log
+                    .read(&pin, &format!("{page}/ink"))?
+                    .and_then(|ink| weft_revisions::ink::images(&ink))
+                    .is_some_and(|names| names.iter().any(|n| n == name))
+            {
+                photo = Some((key, page, name));
+            }
+        }
+        if unresolved && photo.is_none() {
             return Ok(false);
         }
         let (path, stamp) = &saved["content"];
         let source = read_stamped(path, stamp)?;
         let target = log.read(&pin, "content")?.ok_or_else(invalid)?;
-        if source == target || !weft_revisions::catalogue::same_stock_sheets(&target, &source) {
+        if source == target && photo.is_none() && sidecar.is_none() {
             return Ok(false);
+        }
+        let mut repair_listing = None;
+        if sidecar.is_some()
+            || source != target && !weft_revisions::catalogue::same_stock_sheets(&target, &source)
+        {
+            use weft_revisions::catalogue::{
+                generated_stock_copy, legacy_blank_layout, prefer_published_layout,
+            };
+            let Some((file, stamp)) = saved.get("metadata") else {
+                return Ok(false);
+            };
+            let listing = read_stamped(file, stamp)?;
+            let original = log.read(&pin, "metadata")?.ok_or_else(invalid)?;
+            let compatible = if let Some((file, stamp)) = sidecar {
+                legacy_blank_layout(
+                    &target,
+                    &source,
+                    &original,
+                    &listing,
+                    &read_stamped(file, stamp)?,
+                )
+            } else {
+                prefer_published_layout(&target, &source, &original, &listing)
+                    || generated_stock_copy(&target, &source, &original, &listing)
+            };
+            if !compatible {
+                return Ok(false);
+            }
+            if original != listing
+                && (sidecar.is_some() || !log.independent_file(&pin, "metadata", &listing)?)
+            {
+                repair_listing = Some((file, original));
+            }
         }
         // Exact bytes for all ink, photos and source chunks. Never treat a
         // missing annotation or a new source as an encoding difference.
@@ -355,18 +443,47 @@ impl OpenBook {
             let (key, bytes) = input?;
             if key != "content"
                 && !log.verify_entry(&pin, &key, &bytes)?
-                && !(key == "metadata" && log.independent_file(&pin, &key, &bytes)?)
-                && !(key == "pagedata" && log.initialized_file(&pin, &key, &bytes)?)
+                && !(key == "metadata"
+                    && (repair_listing.is_some() || log.independent_file(&pin, &key, &bytes)?))
+                && !(key == "pagedata"
+                    && (sidecar.is_some() || log.initialized_file(&pin, &key, &bytes)?))
             {
                 return Ok(false);
             }
         }
-        crate::store::atomic_write_checked(path, &target, || {
-            if !current() || inventory(root, doc)? != *saved {
+        let check = || {
+            if !current() || store.hidden(doc)? || window::settled(root, doc)? != *saved {
                 return Err(invalid());
             }
             Ok(())
-        })?;
+        };
+        if let Some((file, original)) = repair_listing.filter(|_| photo.is_none()) {
+            // Recheck the entire inventory on the next pass. If interrupted,
+            // the generated catalogue is still recognizable on its own.
+            crate::store::atomic_write_checked(file, &original, check)?;
+        } else if let Some((key, page, name)) = photo {
+            if !weft_revisions::catalogue::document_pages(&target)
+                .is_ok_and(|pages| pages.iter().any(|id| id == page))
+            {
+                return Ok(false);
+            }
+            let photo = log.read(&pin, key)?.ok_or_else(invalid)?;
+            if !weft_revisions::catalogue::valid_image(name, &photo) {
+                return Ok(false);
+            }
+            check()?;
+            let dir = root.join(doc).join(page);
+            if restore::absent(&dir)? {
+                fs::create_dir(&dir)?;
+                sync_directory(&root.join(doc))?;
+            }
+            crate::store::install_new_file(&dir.join(name), &photo, 0o666, check)?;
+        } else if source != target {
+            crate::store::atomic_write_checked(path, &target, check)?;
+        } else if let Some((file, stamp)) = sidecar {
+            // Both catalogues now express the exact archived blank template.
+            super::folders::remove_sibling(file, stamp, check)?;
+        }
         Ok(true)
     }
 
@@ -377,7 +494,6 @@ impl OpenBook {
         files: Option<&Native>,
         deferred: bool,
     ) -> io::Result<bool> {
-        self.stock_pending = files.is_some_and(|f| !f.siblings.is_empty());
         let mut book = Notebook {
             document: doc.to_owned(),
             library: self.key.library.clone(),
@@ -416,6 +532,15 @@ impl OpenBook {
         }
         .await;
         self.stock = book.stamps;
+        // A failed projection, including one with no files left on disk,
+        // is not a receipt. Neither is a postponed first install.
+        match &result {
+            Err(_) => self.stock_pending = true,
+            Ok(installed) if *installed || files.is_some() => {
+                self.stock_pending = files.is_some_and(|f| !f.siblings.is_empty());
+            }
+            _ => (),
+        }
         result
     }
 }
@@ -691,6 +816,155 @@ fn test_stock(tmp: &Path, live: &Path) -> io::Result<(Directory, relay::Connecti
         model: String::new(),
     };
     Ok((directory, sync, stock))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_projection_recovers_between_files() -> io::Result<()> {
+    for case in ["generated", "layout", "legacy"] {
+        let legacy = case == "legacy";
+        use weft_revisions::catalogue::{create, PageEntry};
+        let tmp = tempfile::tempdir()?;
+        let live = tempfile::tempdir()?;
+        let root = &live.path().canonicalize()?;
+        let (mut dir, sync, stock) = test_stock(tmp.path(), root)?;
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "10000000-1111-2222-3333-444444444444";
+        let pages = [PageEntry {
+            id: page.into(),
+            template: None,
+            last_modified: None,
+            file_index: None,
+            native_index: None,
+        }];
+        let (mut metadata, mut content) = create("Book", "", 10, 11, &pages, None).unwrap();
+        metadata["lastOpened"] = "0".into();
+        content["coverPageNumber"] = (-1).into();
+        content["cPages"]["uuids"][0]["first"] = doc.into();
+        let sidecar = root.join(format!("{doc}.pagedata"));
+        let (listing, projection) = if legacy {
+            metadata["lastOpened"] = "12".into();
+            content["coverPageNumber"] = 0.into();
+            let mut old = content.clone();
+            old.as_object_mut().unwrap().remove("cPages");
+            old["pages"] = serde_json::json!([page]);
+            old["formatVersion"] = 1.into();
+            old["lastOpenedPage"] = 0.into();
+            let mut listing = metadata.clone();
+            listing["lastModified"] = "10".into();
+            fs::write(&sidecar, b"Blank\n")?;
+            (listing, old)
+        } else if case == "layout" {
+            let mut layout = content.clone();
+            layout["orientation"] = "landscape".into();
+            layout["cPages"]["pages"][0]["template"]["value"] = "Grid".into();
+            (metadata.clone(), layout)
+        } else {
+            create("Book", "", 20, 11, &pages, None).unwrap()
+        };
+        let listing = serde_json::to_vec(&listing)?;
+        let projection = serde_json::to_vec(&projection)?;
+        let metadata = serde_json::to_vec(&metadata)?;
+        let content = serde_json::to_vec(&content)?;
+        let scope = "01".repeat(16);
+        let writer = relay::Relay::book_writer(&dir.relay.writer, &scope, true);
+        fs::create_dir(dir.path.join(&scope))?;
+        let mut log = Journal::open(
+            &dir.path.join(&scope),
+            Vault::new(&[1; 16], &[2; 32]).unwrap(),
+        )?;
+        let ink = weft_revisions::ink::empty_page(page).unwrap();
+        log.capture(
+            &scope,
+            [
+                ("document".into(), doc.as_bytes()),
+                ("metadata".into(), &metadata),
+                ("content".into(), &content),
+                (format!("{page}/ink"), &ink),
+            ]
+            .map(|(k, v)| Ok((k, v.to_vec())))
+            .into_iter(),
+            || Ok(()),
+        )?;
+        let pin = log.history().head(&scope).unwrap();
+        log.receive(&pin, &log.packet(&pin)?, &scope, "new")?;
+        let key = Book {
+            library: scope,
+            key: "02".repeat(32),
+            kind: "notebook".into(),
+            revision: pin,
+        };
+        let log = Arc::new(Mutex::new(log));
+        let meta = root.join(format!("{doc}.metadata"));
+        let catalogue = root.join(format!("{doc}.content"));
+        fs::create_dir(root.join(doc))?;
+        let file = root.join(doc).join(format!("{page}.rm"));
+        fs::write(&meta, &listing)?;
+        fs::write(&catalogue, &projection)?;
+        let pass = || {
+            OpenBook::new(&key, &log).align_stock(
+                &stock.store,
+                doc,
+                &writer,
+                &inventory(root, doc)?,
+                &|| true,
+            )
+        };
+        fs::write(
+            &file,
+            include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm"),
+        )?;
+        assert!(!pass()?);
+        assert_eq!(fs::read(&meta)?, listing);
+        fs::write(&file, ink)?;
+        let signal = relay::Signal::new(&log.lock().unwrap());
+        signal
+            .recording
+            .store(true, std::sync::atomic::Ordering::Release);
+        let reg = Registry::default();
+        reg.lock()
+            .unwrap()
+            .insert(doc.into(), (key.library.clone(), signal));
+        dir.local.deferred.insert(key.library.clone(), 0);
+        dir.opened
+            .insert(doc.into(), Some(OpenBook::new(&key, &log)));
+        let entries = [Entry {
+            document: doc.into(),
+            metadata: String::from_utf8(metadata.clone()).unwrap(),
+            excluded: false,
+            trashed_by: BTreeSet::new(),
+            book: Some(key),
+            indexed: None,
+        }];
+        let scan = async |dir: &mut Directory| {
+            dir.moves.begin(&entries)?;
+            dir.mirror(&entries, &reg, &stock, &|| true, true, (&sync, &mut vec![]))
+                .await
+        };
+        assert!(scan(&mut dir).await?);
+        assert_eq!(fs::read(&meta)?, metadata);
+        if case != "layout" {
+            assert_eq!(fs::read(&catalogue)?, projection);
+            assert!(scan(&mut dir).await?);
+        }
+        assert_eq!(fs::read(&catalogue)?, content);
+        if legacy {
+            assert_eq!(fs::read(&sidecar)?, b"Blank\n");
+            assert!(scan(&mut dir).await?);
+            assert!(!sidecar.exists());
+        }
+        assert!(!scan(&mut dir).await?);
+        assert!(log.lock().unwrap().history().head(&writer).is_some());
+        assert!(!dir.incomplete[1].contains_key(doc));
+        let (_, saved) = dir
+            .local_history("stock-partial", &dir.relay.writer, doc, true)?
+            .unwrap();
+        assert!(saved
+            .ids()
+            .any(|id| saved.matches_entry(id, "content", &projection)
+                && saved.matches_entry(id, "metadata", &listing)
+                && (!legacy || saved.matches_entry(id, "pagedata", b"Blank\n"))));
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1276,7 +1550,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..13 {
+    for stage in 0..15 {
         let modern = serde_json::to_vec(&serde_json::json!({
             "fileType":"pdf","formatVersion":2,"pageCount":2,
             "cPages":{"uuids":[],"original":{"timestamp":"0:1","value":2},"pages":[
@@ -1444,6 +1718,27 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
             assert!(saved
                 .ids()
                 .any(|id| saved.matches_entry(id, "content", &original)));
+            // A disappearing joined copy has no remaining files to archive.
+            // The failed inventory must still prevent a clean status and proof.
+            assert!(!dir.opened[doc].as_ref().unwrap().stock_pending);
+            fs::create_dir_all(&folder)?;
+            for empty_dir in [true, false] {
+                if !empty_dir {
+                    fs::remove_dir(&folder)?;
+                }
+                for ext in ["metadata", "content", "pdf"] {
+                    fs::remove_file(root.join(format!("{doc}.{ext}")))?;
+                }
+                assert!(!scan(&mut dir, true).await?);
+                assert_eq!(folder.exists(), empty_dir);
+                assert!(!dir.incomplete[1].contains_key(doc));
+                assert!(dir.opened[doc].as_ref().unwrap().stock_pending);
+                fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+                fs::write(&catalogue, &modern)?;
+                fs::write(&source, pdf)?;
+                scan(&mut dir, true).await?;
+                assert!(!dir.opened[doc].as_ref().unwrap().stock_pending);
+            }
             continue;
         }
         if stage == 9 {
@@ -1567,35 +1862,114 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 .ids()
                 .any(|id| saved.matches_entry(id, "content", &changed)));
             drop(saved);
+            // A stopped scan can find a deletion instead of the rest of this
+            // download. A failed private capture must still block offload.
+            dir.offline.0.lock().unwrap().scanned = true;
+            let pending = |dir: &Directory| {
+                dir.report_status(&entries, false);
+                let mut health = serde_json::json!({});
+                dir.offline.report(&mut health);
+                let held = dir.opened[doc].as_ref().unwrap().stock_pending;
+                assert_eq!(health["pairedPending"], usize::from(held));
+                held
+            };
+            assert!(pending(&dir));
+            let marker = root.join(format!("{doc}.tombstone"));
+            let trash = dir.path.join(format!("trash-{doc}"));
+            fs::write(&marker, b"deleted")?;
+            fs::write(&trash, b"unavailable")?;
+            assert!(scan(&mut dir, true).await.is_err());
+            assert!(pending(&dir));
+            assert!(dir.incomplete[1].contains_key(doc));
+            fs::remove_file(trash)?;
+            assert!(!scan(&mut dir, true).await?);
+            assert!(dir.trash[1][doc].contains_key("tombstone"));
+            assert!(!dir.incomplete[1].contains_key(doc));
+            assert!(!pending(&dir));
+            assert!(log.lock().unwrap().history().head(&writer).is_none());
+            fs::remove_file(marker)?;
+            assert!(!scan(&mut dir, true).await?);
+            assert!(pending(&dir));
             fs::write(&path, content)?;
             scan(&mut dir, true).await?;
+            assert!(!pending(&dir));
             assert!(log.lock().unwrap().history().head(&writer).is_some());
             continue;
         }
-        if stage == 8 {
+        if matches!(stage, 8 | 13 | 14) {
             // First annotation on a sparse PDF. Stock can deliver the photo
             // and its native placement (ink/native/tests.rs::photo) separately.
             let name = "de000000-0000-4000-a000-000000000001.png";
             let png = include_bytes!("../../../../../fixtures/test-photo.png");
-            let placement = hex::decode(concat!(
-                "72654d61726b61626c65202e6c696e65732066696c652c2076657273696f6e3d36202020202020202020203100000000",
-                "000009020c13000000100101010101010101010101010101010101000c13000000100202020202020202020202020202",
-                "0202020007000000000101001f010121013100190000000000010a140100000024000000003400000000440000000054",
-                "0000000010000000000101011f000b2f000031014c030000001f00011c000000000102021f00012c0a0000001f00002c",
-                "0200000000013c050000001f0000210123000000000102021f000b2c110000001f000c2c0900000007014c6179657220",
-                "313c050000001f000021011a000000000101041f00012f000d3f00004f000054000000006c04000000022f000b610000",
-                "000003030e1c5c000000010c56000000000000de00000040a0000000000000011c320000001f020e2c2a000000280164",
-                "653030303030302d303030302d343030302d613030302d3030303030303030303030312e706e672c0a0000001f020e2c",
-                "0200000011009b0000000002020f1f000b2f020f3f00004f000054000000006c85000000071c180000001f020e2c1000",
-                "0000000000de00000040a0000000000000012f020f3c4100000010000000000000964300000000000000000000484300",
-                "0096430000803f0000000000004843000016440000803f0000803f0000000000001644000000000000803f4c19000000",
-                "06000000000100000002000000020000000300000000000000",
-            )).unwrap();
+            let placement = stock_photo_placement();
             fs::write(root.join(format!("{doc}.metadata")), metadata)?;
             fs::write(root.join(format!("{doc}.content")), content)?;
             fs::create_dir_all(folder.join(second))?;
             let photo = folder.join(second).join(name);
             let page_file = folder.join(format!("{second}.rm"));
+            if stage != 8 {
+                let key = entries[0].book.as_ref().unwrap();
+                let scene: &[u8] = if stage == 13 { &placement } else { ink };
+                {
+                    let mut journal = log.lock().unwrap();
+                    journal.capture(
+                        &key.library,
+                        [
+                            Ok((format!("{second}/ink"), scene.to_vec())),
+                            Ok((format!("{second}/{name}"), png.to_vec())),
+                        ],
+                        || Ok(()),
+                    )?;
+                    let tip = journal.history().head(&key.library).unwrap();
+                    let packet = journal.packet(&tip)?;
+                    journal.receive(&tip, &packet, &key.library, &key.revision)?;
+                }
+                // A different scene and an unreferenced original must not
+                // restore a deleted image, even if its filename is known.
+                fs::write(&page_file, ink)?;
+                assert!(!scan(&mut dir, true).await?);
+                assert!(!photo.exists());
+                if stage == 14 {
+                    assert!(log.lock().unwrap().history().head(&writer).is_some());
+                    assert!(!dir.incomplete[1].contains_key(doc));
+                    assert!(!scan(&mut dir, true).await?);
+                    assert!(!photo.exists());
+                    continue;
+                }
+                fs::write(&page_file, scene)?;
+                assert!(!scan(&mut dir, false).await?);
+                assert!(!photo.exists());
+                // A deletion or a different download after the archive was
+                // sealed must win over a repair based on the stale inventory.
+                let repair = || {
+                    dir.opened[doc].as_ref().unwrap().align_stock(
+                        &stock.store,
+                        doc,
+                        &writer,
+                        &dir.incomplete[1][doc],
+                        &|| true,
+                    )
+                };
+                let marker = root.join(format!("{doc}.tombstone"));
+                fs::write(&marker, b"deleted")?;
+                assert!(repair().is_err());
+                assert!(!photo.exists());
+                fs::remove_file(marker)?;
+                fs::write(&photo, b"incoming")?;
+                assert!(repair().is_err());
+                assert_eq!(fs::read(&photo)?, b"incoming");
+                fs::remove_file(&photo)?;
+                fs::remove_dir(folder.join(second))?;
+                assert!(scan(&mut dir, true).await?);
+                assert_eq!(fs::read(&photo)?, png);
+                assert_eq!(fs::read(&page_file)?, scene);
+                assert!(dir.incomplete[1].contains_key(doc));
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+                assert!(!scan(&mut dir, true).await?);
+                assert!(!dir.incomplete[1].contains_key(doc));
+                assert!(log.lock().unwrap().history().head(&writer).is_some());
+                continue;
+            }
             fs::write(&photo, b"not a photo")?;
             assert!(scan(&mut dir, true).await.is_err());
             fs::write(&photo, png)?;

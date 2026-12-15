@@ -1,6 +1,10 @@
 //! The tablet and browser must agree which pages a v2 notebook contains.
 mod create;
 pub use create::*;
+#[cfg(unix)]
+mod legacy;
+#[cfg(unix)]
+pub use legacy::legacy_blank_layout;
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -189,7 +193,8 @@ pub fn same_stock_sheets(editor: &[u8], stock: &[u8]) -> bool {
         // A visually identical sheet may carry unseen tombstones or newer
         // template clocks. Use the same directed proof as normal installation.
         return check_catalogue(stock, editor)
-            .is_some_and(|change| change.added.is_empty() && change.retired.is_empty());
+            .is_some_and(|change| change.added.is_empty() && change.retired.is_empty())
+            || retains_stock_pages(live, old).is_some();
     }
     let Some(count) = old["originalPageCount"].as_i64() else {
         return false;
@@ -203,6 +208,11 @@ pub fn same_stock_sheets(editor: &[u8], stock: &[u8]) -> bool {
     {
         return false;
     }
+    // A newer PDF reader can populate an empty document metadata object.
+    // Never replace a nonempty stock object with a different one.
+    let empty = old
+        .get("documentMetadata")
+        .is_none_or(|v| v.as_object().is_some_and(|m| m.is_empty()));
     let normalized = |v: Value| -> Option<Value> {
         let (mut data, _) = structure(v, true)?;
         let root = data.as_object_mut()?;
@@ -216,7 +226,7 @@ pub fn same_stock_sheets(editor: &[u8], stock: &[u8]) -> bool {
         ] {
             root.remove(name);
         }
-        if root.get("documentMetadata") == Some(&json!({})) {
+        if empty && root.get("documentMetadata").is_some_and(Value::is_object) {
             root.remove("documentMetadata");
         }
         Some(data)
@@ -224,6 +234,227 @@ pub fn same_stock_sheets(editor: &[u8], stock: &[u8]) -> bool {
     normalized(live)
         .zip(normalized(old))
         .is_some_and(|(a, b)| a == b)
+}
+
+/// A previous Weft install could materialize a second native catalogue
+/// with the first page as its synthetic author and a new creation time.
+/// Reproduce that exact projection, including its defaults, before replacing
+/// it. The caller archives both files, checks every payload and installs the
+/// metadata first. A retry can then see the exact editor metadata.
+#[cfg(unix)]
+pub fn generated_stock_copy(
+    editor: &[u8],
+    stock: &[u8],
+    editor_metadata: &[u8],
+    stock_metadata: &[u8],
+) -> bool {
+    let matches = || -> Option<()> {
+        let parse = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).ok();
+        let live = parse(editor)?;
+        let original = parse(stock)?;
+        let meta = parse(editor_metadata)?;
+        let observed = parse(stock_metadata)?;
+        let created = timestamp(&observed["createdTime"])?;
+        let live_created = timestamp(&meta["createdTime"])?;
+        let (version, modified) = update(&meta, &meta)?;
+        if live["orientation"] != "portrait"
+            || live["coverPageNumber"] != -1
+            || editor_metadata != stock_metadata && created <= live_created
+            || stamps(&observed)?.0 > version
+        {
+            return None;
+        }
+        let pages = ordered_pages(&live)?
+            .map(|(id, page)| {
+                Some(PageEntry {
+                    id: id.into(),
+                    template: Some(
+                        page["template"]["value"]
+                            .as_str()
+                            .filter(|s| template_name(s))?
+                            .into(),
+                    ),
+                    native_index: Some(position(page)?.into()),
+                    file_index: None,
+                    last_modified: None,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (mut expected, mut projected) = create(
+            meta["visibleName"].as_str()?,
+            document_parent(&meta)?,
+            created,
+            modified,
+            &pages,
+            None,
+        )?;
+        // A reader may have turned a page on both copies. Never infer
+        // equivalence from a page number that points at a different ID.
+        let slot = usize::try_from(meta["lastOpenedPage"].as_u64()?).ok()?;
+        let opened = &live["cPages"]["lastOpened"];
+        if opened["value"] != pages.get(slot)?.id || opened != &original["cPages"]["lastOpened"] {
+            return None;
+        }
+        projected["cPages"]["lastOpened"] = opened.clone();
+        if observed["lastOpened"] == meta["lastOpened"] {
+            expected["lastOpened"] = meta["lastOpened"].clone();
+            expected["lastOpenedPage"] = meta["lastOpenedPage"].clone();
+        } else if meta["lastOpened"] != "0" || slot != 0 {
+            return None;
+        }
+        if let Some(value) = observed.get("version") {
+            expected["version"] = value.clone();
+        }
+        if observed != expected || original != projected {
+            return None;
+        }
+        // Verify the post-metadata-write retry too. Listing equality ignores
+        // revision fields, even missing or noncanonical modification times.
+        expected["createdTime"] = live_created.to_string().into();
+        expected["lastOpened"] = timestamp(&meta["lastOpened"])?.to_string().into();
+        expected["lastOpenedPage"] = slot.into();
+        expected.as_object_mut()?.remove("version");
+        if meta.get("version").is_some() {
+            expected["version"] = version.into();
+        }
+        (expected == meta).then_some(())?;
+        structure(live, true)?;
+        structure(original, true)?;
+        Some(())
+    };
+    matches().is_some()
+}
+
+/// Two complete initial copies can have identical native pages but no
+/// shared edit clocks. Use the published layout when its edit is at least
+/// as recent. This policy is only for a stopped, archived stock copy with
+/// byte-verified ink, images and sources. It is not an edit/merge rule.
+#[cfg(unix)]
+pub fn prefer_published_layout(
+    editor: &[u8],
+    stock: &[u8],
+    editor_meta: &[u8],
+    stock_meta: &[u8],
+) -> bool {
+    let compatible = || -> Option<()> {
+        let parse = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
+        let (a, b) = (parse(editor)?, parse(stock)?);
+        let (m, n) = (parse(editor_meta)?, parse(stock_meta)?);
+        if document_kind(&a)? != "notebook"
+            || document_kind(&b)? != "notebook"
+            || a["formatVersion"] != 2
+            || b["formatVersion"] != 2
+            || layout(&a)? != layout(&b)?
+            || timestamp(&m["lastModified"])? < timestamp(&n["lastModified"])?
+            // A proven later template edit belongs in ordinary enrollment.
+            // A rewritten position key alone doesn't change the page order.
+            || ordered_pages(&a)?
+                .map(|(_, p)| &p["template"]["value"])
+                .ne(ordered_pages(&b)?.map(|(_, p)| &p["template"]["value"]))
+                && check_catalogue(editor, stock).is_some()
+            // Matching listings keep their independent metadata. Only
+            // restore older metadata when normalizing legacy defaults.
+            || same_listing(&m, &n) != Some(true)
+                && (stamps(&n)?.0 > stamps(&m)?.0 || reading(&n)?.0 > reading(&m)?.0)
+        {
+            return None;
+        }
+        let listing = |mut meta: Value| {
+            update(&meta, &meta)?;
+            let fields = meta.as_object_mut()?;
+            for k in ["version", "lastModified", "lastOpened", "lastOpenedPage"] {
+                fields.remove(k);
+            }
+            if fields.get("source").is_some_and(|v| v == "") {
+                fields.remove("source");
+            }
+            if fields.get("new").is_some_and(|v| v == false) {
+                fields.remove("new");
+            }
+            Some(meta)
+        };
+        if listing(m)? != listing(n)? {
+            return None;
+        }
+        let settings = |content: Value| {
+            let (mut normalized, _) = structure(content, true)?;
+            let root = normalized.as_object_mut()?;
+            for name in ["orientation", "customZoomOrientation"] {
+                if let Some(v) = root.remove(name) {
+                    if v != "portrait" && v != "landscape" {
+                        return None;
+                    }
+                }
+            }
+            root.remove("coverPageNumber");
+            let rows = root.remove("cPages")?;
+            if rows
+                .get("original")
+                .is_some_and(|v| v["value"] != -1 && v["value"] != 0)
+            {
+                return None;
+            }
+            let mut retired = HashSet::new();
+            for entry in rows["pages"].as_array()? {
+                if deleted(entry)? {
+                    retired.insert(entry["id"].as_str()?.to_owned());
+                }
+                if let Some(t) = entry.get("template") {
+                    template_name(t["value"].as_str()?).then_some(())?;
+                }
+            }
+            Some((normalized, retired))
+        };
+        let (live, retired) = settings(a)?;
+        let (prior, old) = settings(b)?;
+        (live == prior && old.is_subset(&retired)).then_some(())
+    };
+    compatible().is_some()
+}
+
+// The live order and source map already match. Compare the remaining
+// registers by author UUID so different local slot assignments are harmless.
+// Keep every stock row, even retired ones. Extra editor rows must be retired.
+#[cfg(unix)]
+fn retains_stock_pages(editor: Value, stock: Value) -> Option<()> {
+    let (_, slots) = authors(stock["cPages"]["uuids"].as_array()?)?;
+    let prior = clock(stock["cPages"]["pages"].as_array()?, &slots, true)?;
+    let (mut before, old) = structure(stock, true)?;
+    let (mut after, new) = structure(editor, true)?;
+    let left = before["cPages"]["pages"].take();
+    let right = after["cPages"]["pages"].take();
+    if before != after || !old.is_subset(&new) {
+        return None;
+    }
+    let mut rows = left.as_array()?.iter().peekable();
+    let mut clocks = HashSet::new();
+    for page in right.as_array()? {
+        let Some(original) = rows.next_if(|p| p["id"] == page["id"]) else {
+            deleted(page)?.then_some(())?;
+            continue;
+        };
+        if page == original {
+            continue;
+        }
+        // A repeated template pick can restamp the same value. A changed
+        // value still requires the normal edit proof in check_catalogue.
+        let template = &page["template"];
+        let stamp = template["timestamp"].as_str()?;
+        let (author, counter) = stamp.rsplit_once(':')?;
+        if deleted(page)?
+            || !new.contains(author)
+            || !clocks.insert(stamp)
+            || counter.parse::<u64>().ok()? <= prior
+            || !template_name(template["value"].as_str()?)
+            || original["template"]["value"] != template["value"]
+        {
+            return None;
+        }
+        let mut expected = original.clone();
+        expected["template"] = template.clone();
+        (page == &expected).then_some(())?;
+    }
+    rows.next().is_none().then_some(())
 }
 
 // Source documents and v1 notebooks can be read without granting the
@@ -1623,6 +1854,8 @@ fn stock_alignment_never_rewinds_a_template_or_drops_a_tombstone() {
     let grid = set_template(&blank, &page, "Grid", &actor).unwrap();
     assert!(same_stock_sheets(&grid, &blank));
     assert!(!same_stock_sheets(&blank, &grid));
+    let listing = br#"{"type":"DocumentType","parent":"","visibleName":"Book","lastModified":"5"}"#;
+    assert!(!prefer_published_layout(&blank, &grid, listing, listing));
     let blank_again = set_template(&grid, &page, "Blank", &actor).unwrap();
     assert!(!same_stock_sheets(&blank, &blank_again));
 
@@ -1633,6 +1866,215 @@ fn stock_alignment_never_rewinds_a_template_or_drops_a_tombstone() {
     let stock = doc.to_string().into_bytes();
     assert_eq!(notebook_pages(&stock), notebook_pages(&blank));
     assert!(!same_stock_sheets(&blank, &stock));
+    assert!(same_stock_sheets(&stock, &blank));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stock_slots_are_local_but_author_and_clock_are_not() {
+    let [page, a, b] = [1, 2, 3].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
+    let doc = |first: &str, second: &str, position: &str, template: &str, name: &str| {
+        json!({"fileType":"notebook","formatVersion":2,"pageCount":1,
+            "cPages":{"uuids":[{"first":first,"second":1},{"first":second,"second":2}],
+                "pages":[{"id":page,"idx":{"timestamp":position,"value":"aa"},
+                    "template":{"timestamp":template,"value":name}}]}})
+        .to_string()
+        .into_bytes()
+    };
+    let stock = doc(&a, &b, "1:1", "2:1", "Blank");
+    let live = doc(&b, &a, "2:1", "2:3", "Blank");
+    assert!(same_stock_sheets(&live, &stock));
+    assert!(!same_stock_sheets(&stock, &live));
+    for other in [
+        doc(&b, &a, "1:1", "2:3", "Blank"),
+        doc(&b, &a, "2:1", "2:1", "Blank"),
+        doc(&b, &a, "2:1", "2:3", "Grid"),
+        doc(&a, &b, "1:1", "2:1", "Grid"),
+    ] {
+        assert!(!same_stock_sheets(&other, &stock));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stock_template_picks_need_unique_registered_clocks() {
+    let [one, two, a, b] = [1, 2, 3, 4].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
+    let doc = |first: &str, second: &str| {
+        json!({"fileType":"notebook","formatVersion":2,"pageCount":2,
+        "cPages":{"uuids":[{"first":a,"second":1},{"first":b,"second":2}],
+            "pages":[
+                {"id":one,"idx":{"timestamp":"1:1","value":"aa"},
+                    "template":{"timestamp":first,"value":"Blank"}},
+                {"id":two,"idx":{"timestamp":"1:3","value":"bb"},
+                    "template":{"timestamp":second,"value":"Blank"}}
+            ]}})
+        .to_string()
+        .into_bytes()
+    };
+    // Reordering the author table requires the UUID-based comparison.
+    let mut old: Value = serde_json::from_slice(&doc("1:2", "1:4")).unwrap();
+    old["cPages"]["uuids"].as_array_mut().unwrap().reverse();
+    let stock = old.to_string().into_bytes();
+    assert!(!same_stock_sheets(&doc("1:5", "1:5"), &stock));
+    assert!(!same_stock_sheets(&doc("0:5", "1:6"), &stock));
+    assert!(same_stock_sheets(&doc("1:5", "2:5"), &stock));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn layout_ties_are_broken_only_for_the_same_archived_notebook() {
+    let pages = [1, 2].map(|n| PageEntry {
+        id: format!("{n:08}-1111-4111-8111-111111111111"),
+        last_modified: None,
+        template: Some("Blank".into()),
+        native_index: None,
+        file_index: None,
+    });
+    let (meta, live) = create("Book", "", 10, 15, &pages, None).unwrap();
+    let accepts = |b: &Value, n: &Value| {
+        prefer_published_layout(
+            live.to_string().as_bytes(),
+            b.to_string().as_bytes(),
+            meta.to_string().as_bytes(),
+            n.to_string().as_bytes(),
+        )
+    };
+    let mut repositioned = live.clone();
+    repositioned["cPages"]["pages"][0]["idx"] = json!({"timestamp":"1:100","value":"aa"});
+    assert!(accepts(&repositioned, &meta));
+    let mut stock = live.clone();
+    stock["orientation"] = "landscape".into();
+    stock["coverPageNumber"] = 1.into();
+    stock["cPages"]["pages"][1]["template"]["value"] = "Grid".into();
+    assert!(accepts(&stock, &meta));
+    let mut newer = meta.clone();
+    newer["lastModified"] = "16".into();
+    assert!(!accepts(&stock, &newer));
+    newer["lastModified"] = "12".into();
+    assert!(accepts(&stock, &newer));
+    newer["visibleName"] = "Moved".into();
+    assert!(!accepts(&stock, &newer));
+    for (path, value) in [
+        ("/tags", json!(["Private"])),
+        ("/orientation", json!("other")),
+        ("/cPages/pages/0/idx/value", json!("zz")),
+        ("/cPages/pages/0/template/timestamp", json!("3:4")),
+        (
+            "/cPages/pages/0/id",
+            json!("55555555-1111-4111-8111-111111111111"),
+        ),
+    ] {
+        let mut b = stock.clone();
+        *b.pointer_mut(path).unwrap() = value;
+        assert!(!accepts(&b, &meta), "{path}");
+    }
+    let mut tombstone = stock["cPages"]["pages"][1].clone();
+    tombstone["id"] = "55555555-1111-4111-8111-111111111111".into();
+    tombstone["deleted"] = json!({"timestamp":"1:4","value":1});
+    stock["cPages"]["pages"]
+        .as_array_mut()
+        .unwrap()
+        .push(tombstone);
+    assert!(!accepts(&stock, &meta));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn generated_stock_requires_the_exact_projection_and_matching_listing() {
+    let [one, two, author] = [1, 2, 3].map(|n| format!("{n:08}-1111-4111-8111-111111111111"));
+    let pages = [&one, &two].map(|id| PageEntry {
+        id: id.clone(),
+        last_modified: None,
+        template: Some("Grid".into()),
+        native_index: None,
+        file_index: None,
+    });
+    let (mut meta, mut editor) = create("Book", "", 1, 5, &pages, None).unwrap();
+    let (mut observed, mut stock) = create("Book", "", 10, 5, &pages, None).unwrap();
+    editor["coverPageNumber"] = (-1).into();
+    editor["cPages"]["uuids"][0]["first"] = author.into();
+    meta["lastOpened"] = "0".into();
+    let accepts = |a: &Value, b: &Value, m: &Value, n: &Value| {
+        generated_stock_copy(
+            a.to_string().as_bytes(),
+            b.to_string().as_bytes(),
+            m.to_string().as_bytes(),
+            n.to_string().as_bytes(),
+        )
+    };
+    assert!(accepts(&editor, &stock, &meta, &observed));
+    assert!(accepts(&editor, &stock, &meta, &meta));
+    assert!(!accepts(&stock, &editor, &observed, &meta));
+    assert!(same_listing(&meta, &observed).is_none());
+    for (key, value) in [
+        ("createdTime", json!("01")),
+        ("lastModified", json!("05")),
+        ("version", json!(0)),
+    ] {
+        let mut changed = meta.clone();
+        changed[key] = value;
+        assert!(!accepts(&editor, &stock, &changed, &observed));
+    }
+    let mut missing = meta.clone();
+    missing.as_object_mut().unwrap().remove("lastModified");
+    let mut zero = observed.clone();
+    zero["lastModified"] = "0".into();
+    assert!(!accepts(&editor, &stock, &missing, &zero));
+    for m in [&mut meta, &mut observed] {
+        m["lastOpenedPage"] = 1.into();
+        m["lastOpened"] = "12".into();
+    }
+    meta["version"] = 4.into();
+    observed["version"] = 2.into();
+    for c in [&mut editor, &mut stock] {
+        c["cPages"]["lastOpened"]["value"] = two.clone().into();
+    }
+    assert!(accepts(&editor, &stock, &meta, &observed));
+    assert!(accepts(&editor, &stock, &meta, &meta));
+    for (path, value) in [
+        ("/cPages/pages/0/template/value", json!("Blank")),
+        ("/cPages/pages/0/idx/value", json!("az")),
+        ("/cPages/pages/1/template/timestamp", json!("1:3")),
+        ("/cPages/lastOpened/value", json!(one)),
+        ("/coverPageNumber", json!(-1)),
+        ("/tags", json!(["Important"])),
+    ] {
+        let mut changed = stock.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(!accepts(&editor, &changed, &meta, &observed));
+        assert!(!accepts(&editor, &changed, &meta, &meta));
+    }
+    for (key, value) in [
+        ("version", json!(5)),
+        ("createdTime", json!("0")),
+        ("visibleName", json!("New")),
+        ("parent", json!(one)),
+        ("lastModified", json!("6")),
+        ("lastOpened", json!("14")),
+        ("lastOpenedPage", json!(0)),
+        ("unknown", json!(true)),
+    ] {
+        let mut changed = observed.clone();
+        changed[key] = value;
+        assert!(!accepts(&editor, &stock, &meta, &changed));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stock_pdf_metadata_can_be_filled_but_never_overwritten() {
+    let page = "40000000-0000-0000-0000-000000000000";
+    let live = json!({"formatVersion":2,"fileType":"pdf","documentMetadata":{"title":"A"},
+        "cPages":{"uuids":[],"original":{"value":1,"timestamp":"0:1"},
+        "pages":[{"id":page,"idx":{"value":"aa","timestamp":"0:2"},
+            "redir":{"value":0,"timestamp":"0:3"}}]}})
+    .to_string()
+    .into_bytes();
+    let mut stock = json!({"formatVersion":1,"fileType":"pdf","pages":[page],
+        "originalPageCount":1,"documentMetadata":{}});
+    assert!(same_stock_sheets(&live, stock.to_string().as_bytes()));
+    stock["documentMetadata"]["title"] = "B".into();
+    assert!(!same_stock_sheets(&live, stock.to_string().as_bytes()));
 }
 
 #[cfg(all(test, unix))]

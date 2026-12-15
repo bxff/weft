@@ -307,6 +307,7 @@ impl Directory {
                         .and_then(relay::StorageLimit::from_error);
                 }
                 if pull || result.is_err() {
+                    self.offline.0.lock().unwrap().paired_pending = None;
                     self.status.checking();
                 }
                 match result {

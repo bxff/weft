@@ -205,7 +205,8 @@ impl Reports {
 
 impl Directory {
     pub(super) fn report_status(&self, entries: &[Entry], publishing: bool) {
-        let progress = self.offline.0.lock().unwrap();
+        let progress = &mut *self.offline.0.lock().unwrap();
+        progress.paired_pending = None;
         if !progress.scanned {
             // An oversized stock file can prevent a complete inventory.
             // Report the cause without claiming a total for the library.
@@ -273,6 +274,8 @@ impl Directory {
             }
             pending.insert(doc);
         }
+        // The local health report and encrypted heartbeat use the same union.
+        progress.paired_pending = Some(paired.len());
         if pending.is_empty() && (publishing || self.local.waiting() || !self.renewing.is_empty()) {
             return self.status.checking();
         }

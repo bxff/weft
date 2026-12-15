@@ -10,13 +10,17 @@ test('doctor fails and shows the reason when the firmware guard left a marker', 
         writeFileSync(join(dir, 'ssh'), `#!/bin/sh
 for arg do remote=$arg; done
 case "$remote" in
+    *api/health*) echo '{"historyPending":0,"pairedPending":16}' ;;
     *is-enabled*rm-sync*) /bin/sh -c "$remote" ;;
     *firmware-mismatch*) cd "$MOCK_BIN" && printf '%s\\n' "$remote" | sed 's|/home/root/weft/|./|g' | /bin/sh ;;
 esac`, { mode: 0o755 })
         const run = (STOCK_STATE = 'masked') => Bun.spawnSync([process.execPath, join(import.meta.dir, '../src/cli.ts'), 'doctor', '--host', 'fixture.invalid'], {
             env: { ...process.env, RM_SSH_PASS: '', PATH: dir + ':' + process.env.PATH, MOCK_BIN: dir, STOCK_STATE },
         })
-        expect(run().exitCode).toBe(0)
+        const healthy = run()
+        expect(healthy.exitCode).toBe(0)
+        expect(healthy.stdout.toString()).toContain('16 reMarkable copies are still pending')
+        expect(healthy.stdout.toString()).toContain('Offline history is ready')
         expect(run('masked-runtime').exitCode).toBe(0)
         const enabled = run('enabled')
         expect(enabled.exitCode).toBe(1)

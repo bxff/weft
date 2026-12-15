@@ -96,7 +96,7 @@ fn rejects_missing_partial_or_incompatible_interfaces() {
     }
 }
 
-async fn private_bus() -> Option<(Child, String)> {
+pub(crate) async fn private_bus() -> Option<(Child, String)> {
     let mut command = Command::new("dbus-daemon");
     command
         .args([

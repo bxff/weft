@@ -309,12 +309,13 @@ impl Notebook {
             .filter_map(Change::page)
             .chain(pages.retired.iter().map(String::as_str))
             .collect::<BTreeSet<_>>();
+        let mut photos = Vec::new();
         if !resume && local.stock.is_some() {
             // An earlier capture can include files stock is still fetching.
             // Require the original backing files and affected sheets before
             // staging, without waiting on unrelated or retired sheets.
             let log = self.journal.lock().unwrap();
-            if log.keys(&delivery.parent).into_iter().any(|key| {
+            for key in log.keys(&delivery.parent).into_iter().filter(|&key| {
                 key != "document"
                     && !private_file(key)
                     && !self.stamps.contains_key(key)
@@ -322,7 +323,23 @@ impl Notebook {
                         .split_once('/')
                         .is_none_or(|(page, _)| affected.contains(page))
             }) {
-                return Err(io::ErrorKind::WouldBlock.into());
+                if !unreferenced_photo(&log, &delivery.parent, key, &self.stamps)? {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let (page, name) = key.split_once('/').ok_or_else(invalid)?;
+                let scene = log
+                    .read(&delivery.source, &format!("{page}/ink"))?
+                    .ok_or_else(invalid)?;
+                if !framed(&scene) {
+                    return Err(invalid());
+                }
+                if weft_revisions::ink::images(&scene)
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .any(|n| n == name)
+                {
+                    photos.push(key.to_owned());
+                }
             }
         }
         let mut guards = Vec::new();
@@ -421,6 +438,38 @@ impl Notebook {
             }
             verify_session()?;
             if !resume {
+                // Undo can reuse an image without changing its bytes, so it
+                // need not appear in the delta. Complete the verified parent
+                // before staging. A restart then sees a normal full copy.
+                if !photos.is_empty() {
+                    let mut expected = inventory(&store.xochitl_dir, doc)?;
+                    if expected != self.stamps {
+                        return Err(invalid());
+                    }
+                    let root = store.xochitl_dir.join(doc);
+                    for key in photos {
+                        let log = self.journal.lock().unwrap();
+                        let bytes = log.read(&delivery.parent, &key)?.ok_or_else(invalid)?;
+                        if !log.verify_entry(&delivery.source, &key, &bytes)? {
+                            return Err(invalid());
+                        }
+                        let path = root.join(&key);
+                        let dir = path.parent().ok_or_else(invalid)?;
+                        if restore::absent(dir)? {
+                            fs::create_dir(dir)?;
+                            sync_directory(&root)?;
+                        }
+                        install_new_file(&path, &bytes, 0o666, || {
+                            verify_session()?;
+                            if inventory(&store.xochitl_dir, doc)? != expected {
+                                return Err(invalid());
+                            }
+                            Ok(())
+                        })?;
+                        add(&mut expected, key, path)?;
+                    }
+                    verify_session()?;
+                }
                 self.journal.lock().unwrap().stage_delivery(&delivery)?;
             }
             for (link, (path, stamp)) in links {
@@ -702,8 +751,13 @@ impl Notebook {
                     return Err(invalid());
                 }
             }
-            if !expected.is_empty() {
-                return Err(invalid());
+            for key in expected {
+                if !store.stock_owns_index
+                    || !(unreferenced_photo(&log, &delivery.parent, key, &files)?
+                        || unreferenced_photo(&log, &delivery.source, key, &files)?)
+                {
+                    return Err(invalid());
+                }
             }
         }
         for c in changes {

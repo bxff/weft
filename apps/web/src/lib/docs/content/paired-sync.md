@@ -25,7 +25,9 @@ Weft can keep a browser underline and a circle from the reMarkable app if it can
 
 A missing underline could mean someone erased it, or that the other device never saw it. Weft checks earlier saves before removing ink. When it can’t tell, look for the other version in [History](/docs/editing#when-edits-overlap).
 
-A new notebook appears once its pages and photos arrive. Other notebooks can sync while you wait. A file Weft can’t identify stays on the tablet and may pause paired sync.
+When you first pair a notebook, Weft checks both copies. If the pages, ink and photos match but the template or orientation differs, Weft keeps the published layout when it’s at least as recent. It saves the original reMarkable copy privately on the tablet first.
+
+A new notebook appears once its pages and the photos they use arrive. Other notebooks can sync while you wait. A file Weft can’t identify stays on the tablet and may pause paired sync.
 
 ## Return to Weft alone
 
