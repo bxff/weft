@@ -327,89 +327,154 @@ pub fn generated_stock_copy(
 
 /// Two complete initial copies can have identical native pages but no
 /// shared edit clocks. Use the published layout when its edit is at least
-/// as recent. This policy is only for a stopped, archived stock copy with
-/// byte-verified ink, images and sources. It is not an edit/merge rule.
+/// as recent, retaining later template edits separately. The caller must
+/// archive the stopped copy and verify the ink, images and sources first.
 #[cfg(unix)]
-pub fn prefer_published_layout(
+pub fn paired_layout(
     editor: &[u8],
     stock: &[u8],
     editor_meta: &[u8],
     stock_meta: &[u8],
-) -> bool {
-    let compatible = || -> Option<()> {
-        let parse = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
-        let (a, b) = (parse(editor)?, parse(stock)?);
-        let (m, n) = (parse(editor_meta)?, parse(stock_meta)?);
-        if document_kind(&a)? != "notebook"
-            || document_kind(&b)? != "notebook"
-            || a["formatVersion"] != 2
-            || b["formatVersion"] != 2
-            || layout(&a)? != layout(&b)?
-            || timestamp(&m["lastModified"])? < timestamp(&n["lastModified"])?
-            // A proven later template edit belongs in ordinary enrollment.
-            // A rewritten position key alone doesn't change the page order.
-            || ordered_pages(&a)?
-                .map(|(_, p)| &p["template"]["value"])
-                .ne(ordered_pages(&b)?.map(|(_, p)| &p["template"]["value"]))
-                && check_catalogue(editor, stock).is_some()
-            // Matching listings keep their independent metadata. Only
-            // restore older metadata when normalizing legacy defaults.
-            || same_listing(&m, &n) != Some(true)
-                && (stamps(&n)?.0 > stamps(&m)?.0 || reading(&n)?.0 > reading(&m)?.0)
+) -> Option<Vec<u8>> {
+    let parse = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
+    let (a, b) = (parse(editor)?, parse(stock)?);
+    let (m, n) = (parse(editor_meta)?, parse(stock_meta)?);
+    if document_kind(&a)? != "notebook"
+        || document_kind(&b)? != "notebook"
+        || a["formatVersion"] != 2
+        || b["formatVersion"] != 2
+        || layout(&a)? != layout(&b)?
+        || timestamp(&m["lastModified"])? < timestamp(&n["lastModified"])?
+    {
+        return None;
+    }
+    // Matching listings retain their independent metadata. Never replace
+    // newer metadata when normalizing legacy defaults.
+    if same_listing(&m, &n) != Some(true)
+        && (stamps(&n)?.0 > stamps(&m)?.0 || reading(&n)?.0 > reading(&m)?.0)
+    {
+        return None;
+    }
+    let listing = |mut meta: Value| {
+        update(&meta, &meta)?;
+        let fields = meta.as_object_mut()?;
+        for k in ["version", "lastModified", "lastOpened", "lastOpenedPage"] {
+            fields.remove(k);
+        }
+        if fields.get("source").is_some_and(|v| v == "") {
+            fields.remove("source");
+        }
+        if fields.get("new").is_some_and(|v| v == false) {
+            fields.remove("new");
+        }
+        Some(meta)
+    };
+    if listing(m)? != listing(n)? {
+        return None;
+    }
+    let settings = |content: Value| {
+        let (mut normalized, _) = structure(content, true)?;
+        let root = normalized.as_object_mut()?;
+        for name in ["orientation", "customZoomOrientation"] {
+            if let Some(v) = root.remove(name) {
+                if v != "portrait" && v != "landscape" {
+                    return None;
+                }
+            }
+        }
+        root.remove("coverPageNumber");
+        let rows = root.remove("cPages")?;
+        if rows
+            .get("original")
+            .is_some_and(|v| v["value"] != -1 && v["value"] != 0)
         {
             return None;
         }
-        let listing = |mut meta: Value| {
-            update(&meta, &meta)?;
-            let fields = meta.as_object_mut()?;
-            for k in ["version", "lastModified", "lastOpened", "lastOpenedPage"] {
-                fields.remove(k);
+        let mut retired = HashSet::new();
+        for entry in rows["pages"].as_array()? {
+            if deleted(entry)? {
+                retired.insert(entry["id"].as_str()?.to_owned());
             }
-            if fields.get("source").is_some_and(|v| v == "") {
-                fields.remove("source");
+            if let Some(t) = entry.get("template") {
+                template_name(t["value"].as_str()?).then_some(())?;
             }
-            if fields.get("new").is_some_and(|v| v == false) {
-                fields.remove("new");
-            }
-            Some(meta)
-        };
-        if listing(m)? != listing(n)? {
-            return None;
         }
-        let settings = |content: Value| {
-            let (mut normalized, _) = structure(content, true)?;
-            let root = normalized.as_object_mut()?;
-            for name in ["orientation", "customZoomOrientation"] {
-                if let Some(v) = root.remove(name) {
-                    if v != "portrait" && v != "landscape" {
-                        return None;
-                    }
-                }
-            }
-            root.remove("coverPageNumber");
-            let rows = root.remove("cPages")?;
-            if rows
-                .get("original")
-                .is_some_and(|v| v["value"] != -1 && v["value"] != 0)
-            {
-                return None;
-            }
-            let mut retired = HashSet::new();
-            for entry in rows["pages"].as_array()? {
-                if deleted(entry)? {
-                    retired.insert(entry["id"].as_str()?.to_owned());
-                }
-                if let Some(t) = entry.get("template") {
-                    template_name(t["value"].as_str()?).then_some(())?;
-                }
-            }
-            Some((normalized, retired))
-        };
-        let (live, retired) = settings(a)?;
-        let (prior, old) = settings(b)?;
-        (live == prior && old.is_subset(&retired)).then_some(())
+        Some((normalized, retired))
     };
-    compatible().is_some()
+    let (live, retired) = settings(a.clone())?;
+    let (prior, old) = settings(b.clone())?;
+    (live == prior && old.is_subset(&retired)).then_some(())?;
+
+    // The cover and orientation have no edit clocks. Neither can tell us
+    // whether a page received a newer template, even a second Blank pick.
+    let mut result = a.clone();
+    let cp = &mut result["cPages"];
+    let (_, slots) = authors(cp["uuids"].as_array()?)?;
+    let high = clock(cp["pages"].as_array()?, &slots, true)?;
+    let incoming = &b["cPages"];
+    let (actors, incoming_slots) = authors(incoming["uuids"].as_array()?)?;
+    let mut next = high.max(clock(incoming["pages"].as_array()?, &incoming_slots, true)?);
+    let owners: HashMap<_, _> = actors.into_iter().map(|(id, slot)| (slot, id)).collect();
+    let mut remapped = HashMap::new();
+    let mut updates = HashMap::new();
+    let mut used = HashSet::new();
+    let resolver = std::cell::OnceCell::new();
+    // Compare the two picks on the same sheet. A later change to another
+    // sheet determines the next free clock, never the winning template.
+    for ((id, page), (_, prior)) in ordered_pages(&b)?.zip(ordered_pages(&a)?) {
+        let Some(template) = page.get("template") else {
+            continue;
+        };
+        let (owner, version) = revision(template)?;
+        if version
+            <= prior
+                .get("template")
+                .map_or(Some(0), |t| Some(revision(t)?.1))?
+        {
+            continue;
+        }
+        let actor = owners.get(&owner)?;
+        used.insert((owner, version)).then_some(())?;
+        let (author, stamp) = if version > high {
+            (actor.clone(), version)
+        } else {
+            // A concurrent pick cannot be replayed at an occupied clock.
+            // Record the resolution as a new Weft edit, never as the author.
+            use sha2::{Digest, Sha256};
+            let actor = resolver.get_or_init(|| {
+                let digest = Sha256::new()
+                    .chain_update(b"weft/paired-template/1")
+                    .chain_update(editor)
+                    .chain_update(stock)
+                    .finalize();
+                crate::ink::uuid_string(digest[..16].try_into().unwrap())
+            });
+            next += 1;
+            (actor.clone(), next)
+        };
+        let slot = match remapped.entry(author) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let slot = register(cp, e.key())?.0;
+                *e.insert(slot)
+            }
+        };
+        updates.insert(
+            id,
+            json!({"timestamp":format!("{slot}:{stamp}"), "value": template["value"]}),
+        );
+    }
+    if updates.is_empty() {
+        return Some(editor.to_vec());
+    }
+    for page in cp["pages"].as_array_mut()? {
+        if let Some(next) = updates.remove(page["id"].as_str()?) {
+            page["template"] = next;
+        }
+    }
+    let bytes = serde_json::to_vec(&result).ok()?;
+    check_catalogue(editor, &bytes)?;
+    Some(bytes)
 }
 
 // The live order and source map already match. Compare the remaining
@@ -847,6 +912,7 @@ pub fn revise_pages(
 pub struct PageChanges {
     pub added: HashSet<String>,
     pub retired: HashSet<String>,
+    pub(crate) templates_only: bool,
 }
 
 fn pen_setting(key: &str) -> bool {
@@ -1464,7 +1530,10 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
         before.insert(page["id"].as_str()?.to_owned(), page);
     }
     let after = new["cPages"]["pages"].take();
-    let mut changes = PageChanges::default();
+    let mut changes = PageChanges {
+        templates_only: true,
+        ..Default::default()
+    };
     let mut clocks = HashSet::new();
     for page in after.as_array()? {
         let id = page["id"].as_str()?;
@@ -1484,6 +1553,7 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
             if prior.get(field) == page.get(field) {
                 continue;
             }
+            changes.templates_only &= field == "template";
             let register = &page[field];
             let (owner, version) = revision(register)?;
             if !slots.contains(&owner)
@@ -1855,9 +1925,28 @@ fn stock_alignment_never_rewinds_a_template_or_drops_a_tombstone() {
     assert!(same_stock_sheets(&grid, &blank));
     assert!(!same_stock_sheets(&blank, &grid));
     let listing = br#"{"type":"DocumentType","parent":"","visibleName":"Book","lastModified":"5"}"#;
-    assert!(!prefer_published_layout(&blank, &grid, listing, listing));
+    assert_eq!(
+        paired_layout(&blank, &grid, listing, listing).as_ref(),
+        Some(&grid)
+    );
     let blank_again = set_template(&grid, &page, "Blank", &actor).unwrap();
     assert!(!same_stock_sheets(&blank, &blank_again));
+    for picked in [&grid, &blank_again] {
+        let mut rotated: Value = serde_json::from_slice(picked).unwrap();
+        rotated["orientation"] = "landscape".into();
+        rotated["coverPageNumber"] = 0.into();
+        // Same author, different local slot.
+        rotated["cPages"]["uuids"][0]["second"] = 3.into();
+        let row = &mut rotated["cPages"]["pages"][0];
+        for field in ["idx", "template"] {
+            let (_, n) = revision(&row[field]).unwrap();
+            row[field]["timestamp"] = format!("3:{n}").into();
+        }
+        assert_eq!(
+            paired_layout(&blank, rotated.to_string().as_bytes(), listing, listing).as_ref(),
+            Some(picked)
+        );
+    }
 
     doc["cPages"]["pages"]
         .as_array_mut()
@@ -1932,13 +2021,28 @@ fn layout_ties_are_broken_only_for_the_same_archived_notebook() {
     });
     let (meta, live) = create("Book", "", 10, 15, &pages, None).unwrap();
     let accepts = |b: &Value, n: &Value| {
-        prefer_published_layout(
+        paired_layout(
             live.to_string().as_bytes(),
             b.to_string().as_bytes(),
             meta.to_string().as_bytes(),
             n.to_string().as_bytes(),
         )
+        .is_some()
     };
+    let base = live.to_string();
+    let actor = "33333333-1111-4111-8111-111111111111";
+    let one = set_template(base.as_bytes(), &pages[0].id, "Grid", &pages[0].id).unwrap();
+    let two = set_template(base.as_bytes(), &pages[1].id, "Lines", actor).unwrap();
+    let two = set_template(&two, &pages[1].id, "Dots", actor).unwrap();
+    let metadata = meta.to_string();
+    let reconcile =
+        |stock| paired_layout(&two, stock, metadata.as_bytes(), metadata.as_bytes()).unwrap();
+    let merged = reconcile(&one);
+    assert_eq!(merged, reconcile(&merged));
+    assert!(check_catalogue(&two, &merged).unwrap().templates_only);
+    let agreed: Value = serde_json::from_slice(&merged).unwrap();
+    assert_eq!(agreed["cPages"]["pages"][0]["template"]["value"], "Grid");
+    assert_eq!(agreed["cPages"]["pages"][1]["template"]["value"], "Dots");
     let mut repositioned = live.clone();
     repositioned["cPages"]["pages"][0]["idx"] = json!({"timestamp":"1:100","value":"aa"});
     assert!(accepts(&repositioned, &meta));

@@ -1041,6 +1041,36 @@ impl Notebook {
                 })?;
             }
         }
+        // An already-paired download can reuse an old filename before the
+        // corresponding asset arrives. Keep the partial scan private until
+        // stock finishes it or the confirmed mirror can prove the binding.
+        if let Some(pin) = writer
+            .filter(|_| !enrolling && local.stock.is_some() && self.kind.is_some())
+            .and_then(|id| journal.history().head(id))
+        {
+            let known = journal.keys(&pin);
+            let pages = known
+                .iter()
+                .filter_map(|&key| {
+                    let (page, name) = key.split_once('/')?;
+                    (valid_asset_filename(name) && !files.contains_key(key)).then_some(page)
+                })
+                .collect::<BTreeSet<_>>();
+            for page in pages {
+                let Some((path, stamp)) = files.get(&format!("{page}/ink")) else {
+                    continue;
+                };
+                let scene = read_stamped(path, stamp)?;
+                if weft_revisions::ink::images(&scene).is_some_and(|names| {
+                    names.iter().any(|n| {
+                        let key = format!("{page}/{n}");
+                        known.contains(key.as_str()) && !files.contains_key(&key)
+                    })
+                }) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
+        }
         let inputs = changed_files(&files, &self.stamps).map(|input| {
             let (key, bytes) = input?;
             if self.kind.is_some() {
@@ -1633,6 +1663,13 @@ mod tests {
         assert!(book.join(local, &pin, false).await?);
         assert!(!folder.join(&photo).exists());
         let placement = stock_photo_placement();
+        // A stock-side change cannot use the old photo on filename alone.
+        fs::write(&path, &placement)?;
+        assert!(incomplete(&book.update(local).await.unwrap_err()));
+        assert_eq!(fs::read(&path)?, placement);
+        assert!(!folder.join(&photo).exists());
+        fs::write(&path, &blank)?;
+        book.update(local).await?;
         let mut prior = pin;
         for scene in [
             include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm").as_slice(),
@@ -1657,15 +1694,151 @@ mod tests {
             assert_eq!(folder.join(&photo).exists(), scene == placement);
             assert!(!folder.join(&orphan).exists());
         }
-        let log = book.journal.lock().unwrap();
-        assert_eq!(fs::read(folder.join(&photo))?, png);
-        assert_eq!(log.read(&prior, &orphan)?.unwrap(), png);
-        let files = inventory(root.path(), doc)?;
-        assert!(unreferenced_photo(&log, &prior, &orphan, &files)?);
-        fs::remove_file(folder.join(&photo))?;
-        let missing = inventory(root.path(), doc)?;
-        assert!(!unreferenced_photo(&log, &prior, &photo, &missing)?);
-        assert!(!unreferenced_photo(&log, &prior, &orphan, &missing)?);
+        {
+            let log = book.journal.lock().unwrap();
+            assert_eq!(fs::read(folder.join(&photo))?, png);
+            assert_eq!(log.read(&prior, &orphan)?.unwrap(), png);
+            let files = inventory(root.path(), doc)?;
+            assert!(unreferenced_photo(&log, &prior, &orphan, &files)?);
+            fs::remove_file(folder.join(&photo))?;
+            let missing = inventory(root.path(), doc)?;
+            assert!(!unreferenced_photo(&log, &prior, &photo, &missing)?);
+            assert!(!unreferenced_photo(&log, &prior, &orphan, &missing)?);
+        }
+        // An incomplete later download is not accepted as another omission.
+        assert!(incomplete(&book.update(local).await.unwrap_err()));
+        fs::write(folder.join(&photo), png)?;
+        book.update(local).await?;
+        assert!(!folder.join(&orphan).exists());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stock_restore_reconciles_absent_photos_after_restart() -> io::Result<()> {
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "11111111-0000-1111-0000-111111111111";
+        let ink = format!("{page}/ink");
+        let photo = format!("{page}/de000000-0000-4000-a000-000000000001.png");
+        let png = include_bytes!("../../../fixtures/test-photo.png");
+        let blank = weft_revisions::ink::empty_page(page).unwrap();
+        let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+        let content = format!(r#"{{"fileType":"notebook","pages":["{page}"]}}"#);
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let old = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm").as_slice();
+        let placement = stock_photo_placement();
+        let red = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082").unwrap();
+        // History can contain different bytes under the same filename
+        // even when neither the current nor restored ink uses that image.
+        for (first, replacement, restart) in [
+            (blank.as_slice(), false, false),
+            (old, false, false),
+            (old, false, true),
+            (old, true, false),
+            (old, true, true),
+            (&placement, true, false),
+            (&placement, true, true),
+        ] {
+            let root = tempfile::tempdir()?;
+            let history = tempfile::tempdir()?;
+            let state = test_state(Store::new(root.path().into()).with_stock_index());
+            let open = || Journal::open(history.path(), Vault::new(&[1; 16], &[2; 32]).unwrap());
+            let mut log = open()?;
+            fs::create_dir(root.path().join(doc))?;
+            fs::write(root.path().join(format!("{doc}.metadata")), metadata)?;
+            fs::write(root.path().join(format!("{doc}.content")), &content)?;
+            let path = state.store.page_path(doc, page);
+            fs::write(&path, &blank)?;
+            let confirm = |log: &mut Journal, previous: &str| -> io::Result<_> {
+                let next = log.history().head(&main).unwrap();
+                log.receive(&next, &log.packet(&next)?, &main, previous)?;
+                Ok(next)
+            };
+            log.capture(
+                &main,
+                [
+                    ("document", doc.as_bytes()),
+                    ("metadata", metadata.as_slice()),
+                    ("content", content.as_bytes()),
+                    (&ink, first),
+                ]
+                .map(|(k, v)| Ok((k.into(), v.to_vec())))
+                .into_iter()
+                .chain(replacement.then(|| Ok((photo.clone(), red.clone())))),
+                || Ok(()),
+            )?;
+            let base = confirm(&mut log, "new")?;
+            log.capture(
+                &main,
+                [
+                    Ok((ink.clone(), stock_photo_placement())),
+                    Ok((photo.clone(), png.to_vec())),
+                ],
+                || Ok(()),
+            )?;
+            let placed = confirm(&mut log, &base)?;
+            log.capture(&main, [Ok((ink.clone(), blank.clone()))], || Ok(()))?;
+            let pin = confirm(&mut log, &placed)?;
+            let local = Local {
+                state: &state,
+                writer: Some(&writer),
+                stock: Some(&|| true),
+                wake: &tokio::sync::Notify::new(),
+                deliver: true,
+            };
+            let mut book = Notebook {
+                document: doc.into(),
+                library: main.clone(),
+                kind: Some("notebook".into()),
+                journal: Arc::new(Mutex::new(log)),
+                relay: None,
+                stamps: Files::new(),
+                indexed: None,
+            };
+            assert!(book.join(local, &pin, false).await?);
+            {
+                let mut log = book.journal.lock().unwrap();
+                let changes = log.history().page_restore(&pin, &base, page).unwrap();
+                let catalog = Some(content.as_bytes().to_vec());
+                let packet = log
+                    .history()
+                    .prepare_restore(
+                        main.clone(),
+                        pin.clone(),
+                        base,
+                        changes,
+                        catalog.clone(),
+                        catalog,
+                    )
+                    .unwrap();
+                log.receive(&Vault::id(&packet), &packet, &main, &pin)?;
+                if restart {
+                    let delivery = log.delivery(&writer, false)?.unwrap();
+                    log.stage_delivery(&delivery)?;
+                    if first != placement {
+                        fs::write(&path, first)?;
+                    }
+                }
+            }
+            if restart {
+                drop(book.journal);
+                book.journal = Arc::new(Mutex::new(open()?));
+                book.stamps.clear();
+            }
+            book.update(local).await?;
+            assert!(!book.update(local).await?);
+            assert_eq!(fs::read(&path)?, first);
+            let file = root.path().join(doc).join(&photo);
+            if first == placement {
+                assert_eq!(fs::read(file)?, red);
+            } else {
+                assert!(!file.exists());
+            }
+            let log = book.journal.lock().unwrap();
+            assert!(log.delivery(&writer, true)?.is_none());
+            assert!(log.delivery(&writer, false)?.is_none());
+            assert_eq!(log.read(&placed, &photo)?.unwrap(), png);
+        }
         Ok(())
     }
 

@@ -199,7 +199,20 @@ impl Journal {
                     let before =
                         crate::catalogue::document_pages(&old).map_err(io::Error::other)?;
                     let retained = pages.iter().filter(|id| !changes.added.contains(*id));
-                    pending |= changes.added.is_empty() || retained.ne(before.iter());
+                    pending |= retained.ne(before.iter());
+                    if changes.added.is_empty() {
+                        // A forward template pick belongs to the latest catalogue.
+                        // Never rebase older ink or a restored file along with it.
+                        let h = &self.history;
+                        let forward = changes.templates_only
+                            && added.is_empty()
+                            && h.tip(&h.live).is_some_and(|id| id == pin)
+                            && h.is_confirmed(pin)
+                            && h.live_range(&h.live, base, pin)
+                            && !self.saw(pin, "content", &content)
+                            && self.stock_template_payload(base, pin, &pages, &read)?;
+                        pending |= !forward;
+                    }
                 }
             } else if !changes.retired.is_empty() || changes.added.is_empty() {
                 return Ok(false);
@@ -253,6 +266,49 @@ impl Journal {
         }
         if pending || missing_image || !missing_ink.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(true)
+    }
+
+    // A newer template does not establish which ink stock has seen. Read
+    // each changed sheet once and compare with its final, confirmed bytes.
+    fn stock_template_payload(
+        &self,
+        base: &str,
+        pin: &str,
+        pages: &[String],
+        read: impl Fn(&str) -> io::Result<Vec<u8>>,
+    ) -> io::Result<bool> {
+        let h = &self.history;
+        let mut changed = BTreeSet::new();
+        for (id, entry) in h.path(pin).take_while(|(id, _)| *id != base) {
+            if h.restored.contains_key(id) {
+                return Ok(false);
+            }
+            for (key, file) in &entry.files {
+                if file.value.is_none() {
+                    return Ok(false);
+                }
+                if !matches!(key.as_str(), "content" | "metadata") {
+                    if !native_ink(key) {
+                        return Ok(false);
+                    }
+                    changed.insert(key.as_str());
+                }
+            }
+        }
+        for key in changed {
+            if !pages.iter().any(|p| p == page(key)) {
+                return Ok(false);
+            }
+            match read(key) {
+                Ok(bytes) if self.matches_entry(pin, key, &bytes) => (),
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && e.raw_os_error().is_none() => {
+                    return Ok(false)
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(true)
     }
@@ -1010,6 +1066,89 @@ fn enrollment_requires_listed_additions_and_bound_assets() -> io::Result<()> {
         log.enrollment_point(&tip, &end, files.into_iter())?,
         Some(last.as_str())
     );
+    Ok(())
+}
+
+#[cfg(all(test, feature = "relay"))]
+#[test]
+fn stock_template_advances_the_confirmed_catalogue_without_replaying_old_files() -> io::Result<()> {
+    use crate::catalogue::{create, set_template, PageEntry};
+    let dir = tempfile::tempdir()?;
+    let mut log = Journal::open(dir.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let [live, stock, reader] = ["01", "02", "03"].map(|s| s.repeat(16));
+    let page = "11111111-0000-1111-0000-111111111111";
+    let pages = [PageEntry {
+        id: page.into(),
+        template: Some("Blank".into()),
+        file_index: None,
+        native_index: None,
+        last_modified: None,
+    }];
+    let blank = serde_json::to_vec(&create("Book", "", 1, 2, &pages, None).unwrap().1)?;
+    let grid = set_template(&blank, page, "Grid", page).unwrap();
+    let lines = set_template(&grid, page, "Lines", page).unwrap();
+    let first = save(&mut log, &live, ROOT, Action::Edit, ("content", &blank));
+    let latest = save(&mut log, &live, &first, Action::Edit, ("content", &grid));
+    let enroll = |log: &Journal, pin: &str, bytes: &[u8]| {
+        log.enrollment_additions(pin, Some(&first), &BTreeSet::new(), |key| {
+            assert_eq!(key, "content");
+            Ok(bytes.to_vec())
+        })
+    };
+    let pending = |result: io::Result<bool>| {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock)
+    };
+    pending(enroll(&log, &latest, &lines));
+    log.history.confirm(&latest);
+    assert!(enroll(&log, &latest, &lines)?);
+    log.fork_writer(&reader, Some(&latest))?;
+    log.fork_mirror(&stock, Some(&latest))?;
+    log.capture(&stock, [Ok(("content".into(), lines.clone()))], || Ok(()))?;
+    let source = log.history.head(&stock).unwrap();
+    log.history.confirm(&source);
+    let (parent, packet) = log.prepare_merge(&source)?.unwrap();
+    let merged = Vault::id(&packet);
+    log.receive(&merged, &packet, &live, &parent)?;
+    assert_eq!(log.read(&merged, "content")?.unwrap(), lines);
+    let delivery = log.delivery(&reader, false)?.unwrap();
+    assert!(log.installation_pages(&delivery, &grid, &lines).is_some());
+    let again = set_template(&lines, page, "Grid", page).unwrap();
+    assert!(enroll(&log, &merged, &again)?);
+    pending(enroll(&log, &latest, &again));
+
+    // A later comparison can encounter the same apparent forward edit
+    // after an older catalogue was put back. Preserve the old exact match.
+    let back = save(&mut log, &live, &merged, Action::Edit, ("content", &grid));
+    log.history.confirm(&back);
+    let old = [Ok(("content".into(), lines.clone()))];
+    assert_eq!(
+        log.enrollment_point(&first, &back, old.into_iter())?,
+        Some(merged.as_str())
+    );
+    pending(enroll(&log, &back, &lines));
+    assert!(enroll(&log, &merged, &lines)?);
+    let ink = format!("{page}/ink");
+    let empty = crate::ink::empty_page(page).unwrap();
+    let old_ink = save(&mut log, &live, &back, Action::Edit, (&ink, &empty));
+    let updated = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
+    let last = save(&mut log, &live, &old_ink, Action::Edit, (&ink, updated));
+    log.history.confirm(&last);
+    let check = |bytes: Option<&[u8]>| {
+        let read_ink = std::cell::Cell::new(false);
+        log.enrollment_additions(&last, Some(&first), &BTreeSet::new(), |key| {
+            if key == "content" {
+                return Ok(again.clone());
+            }
+            assert_eq!(key, ink);
+            assert!(!read_ink.replace(true));
+            bytes
+                .map(<[u8]>::to_vec)
+                .ok_or(io::ErrorKind::NotFound.into())
+        })
+    };
+    pending(check(None));
+    pending(check(Some(&empty)));
+    assert!(check(Some(updated))?);
     Ok(())
 }
 

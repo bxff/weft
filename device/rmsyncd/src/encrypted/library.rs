@@ -23,6 +23,16 @@ pub(crate) struct Key {
     pins: Option<weft_revisions::Pins>,
 }
 
+// Waiting for a first install or delivery is visible in progress, but
+// isn't a local change that should recall a Free file or pause previews.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StockState {
+    Clear,
+    #[cfg(any(test, target_os = "linux"))]
+    Waiting,
+    Unresolved,
+}
+
 struct OpenBook {
     task: Option<tokio::task::JoinHandle<()>>,
     key: Book,
@@ -31,7 +41,7 @@ struct OpenBook {
     checked: Option<(String, String)>,
     waiting: Option<String>,
     last_open: Option<(String, u64)>,
-    stock_pending: bool,
+    stock_state: StockState,
     cover: Arc<Mutex<Option<cover::Seen>>>,
     #[cfg(any(test, target_os = "linux"))]
     stock: Files,
@@ -47,7 +57,7 @@ impl OpenBook {
             checked: None,
             waiting: None,
             last_open: None,
-            stock_pending: false,
+            stock_state: StockState::Clear,
             cover: Arc::default(),
             #[cfg(any(test, target_os = "linux"))]
             stock: Files::new(),
