@@ -18,8 +18,8 @@ impl Directory {
     ) {
         self.renewing.insert(
             doc.into(),
-            tokio::spawn(async move {
-                let _slot = relay::TRANSFERS.acquire().await.unwrap();
+            relay::Download::start(move |slot| async move {
+                let _slot = slot;
                 let staged = relay.refresh_key(&mut journal).await?;
                 Ok(staged.map(|folder| Prepared {
                     registration,

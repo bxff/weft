@@ -8,6 +8,7 @@ use tokio::sync::watch;
 struct Counts {
     scanned: u32,
     pending: u32,
+    transferring: u32,
     paired: u32,
     oversized: bool,
     checking: bool,
@@ -15,6 +16,25 @@ struct Counts {
 
 impl Counts {
     fn encode(self, stalled: bool) -> [u8; 9] {
+        // Extended progress shares the fixed encrypted envelope. Preserve
+        // full-width legacy counts for large inventories and error reports.
+        let counts = [self.scanned, self.pending, self.transferring, self.paired];
+        if !self.oversized
+            && !self.checking
+            && self.pending > 0
+            && counts.iter().all(|&n| n <= u16::MAX as u32)
+        {
+            let mut body = [0; 9];
+            body[0] = if stalled && self.transferring == 0 {
+                6
+            } else {
+                5
+            };
+            for (field, count) in body[1..].chunks_exact_mut(2).zip(counts) {
+                field.copy_from_slice(&(count as u16).to_be_bytes());
+            }
+            return body;
+        }
         // Preserve the legacy encrypted envelope. Only phase 3 repurposes
         // the pending count, after all Weft journals have receipts.
         let (phase, count) = if self.oversized {
@@ -197,6 +217,7 @@ impl Directory {
                 scanned: 0,
                 paired: 0,
                 pending: 0,
+                transferring: 0,
                 oversized: true,
                 checking: true,
             }));
@@ -264,9 +285,29 @@ impl Directory {
                     .and_then(|writer| writer.upgrade())
                     .is_some_and(|s| s.oversized.load(std::sync::atomic::Ordering::Acquire))
         });
+        let transferring = pending
+            .iter()
+            .filter(|doc| {
+                self.renewing
+                    .get(**doc)
+                    .is_some_and(|job| job.transferring())
+                    || self
+                        .local
+                        .books
+                        .get(**doc)
+                        .and_then(|b| b.download.as_ref())
+                        .is_some_and(|job| job.transferring())
+                    || progress
+                        .writers
+                        .get(**doc)
+                        .and_then(|w| w.upgrade())
+                        .is_some_and(|s| s.transferring())
+            })
+            .count() as u32;
         let pending = pending.len() as u32;
         self.status.latest.send_replace(Some(Counts {
             scanned: confirmed + pending,
+            transferring,
             paired: paired.len() as u32,
             pending,
             oversized,
@@ -281,6 +322,7 @@ impl Directory {
 fn report_separates_stock_waits_from_weft_and_preserves_error_precedence() {
     let mut c = Counts {
         scanned: 273,
+        transferring: 0,
         pending: 0,
         paired: 16,
         oversized: false,
@@ -288,8 +330,10 @@ fn report_separates_stock_waits_from_weft_and_preserves_error_precedence() {
     };
     assert_eq!(c.encode(true), [3, 0, 0, 1, 17, 0, 0, 0, 16]);
     c.pending = 1;
-    assert_eq!(c.encode(false), [1, 0, 0, 1, 17, 0, 0, 0, 1]);
-    assert_eq!(c.encode(true)[0], 4);
+    assert_eq!(c.encode(false), [5, 1, 17, 0, 1, 0, 0, 0, 16]);
+    assert_eq!(c.encode(true)[0], 6);
+    c.transferring = 1;
+    assert_eq!(c.encode(false), [5, 1, 17, 0, 1, 0, 1, 0, 16]);
     c.checking = true;
     assert_eq!(c.encode(true)[0], 0);
     c.oversized = true;

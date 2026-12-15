@@ -6,6 +6,38 @@ pub(super) use weft_revisions::relay::{Connection, Relay, StorageLimit};
 // Bound simultaneous downloads on startup without blocking local saves.
 pub(super) static TRANSFERS: Semaphore = Semaphore::const_new(weft_revisions::relay::MAX_TRANSFERS);
 
+// Initial downloads and key refreshes start before a book has a writer.
+// Count only the time they own a transfer slot, excluding queue and backoff.
+type Transfer = (
+    tokio::sync::SemaphorePermit<'static>,
+    tokio::sync::OwnedMutexGuard<()>,
+);
+
+pub(super) struct Download<T> {
+    pub task: tokio::task::JoinHandle<T>,
+    active: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<T: Send + 'static> Download<T> {
+    pub(super) fn start<F, W>(work: W) -> Self
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        W: FnOnce(Transfer) -> F + Send + 'static,
+    {
+        let active = Arc::new(tokio::sync::Mutex::new(()));
+        let mark = active.clone();
+        let task = tokio::spawn(async move {
+            let slot = TRANSFERS.acquire().await.unwrap();
+            work((slot, mark.lock_owned().await)).await
+        });
+        Self { task, active }
+    }
+
+    pub(super) fn transferring(&self) -> bool {
+        self.active.try_lock().is_err()
+    }
+}
+
 // Keep cold PDF scans independent of network backoff.
 pub(super) static SCANS: Semaphore = Semaphore::const_new(2);
 
@@ -15,6 +47,9 @@ pub(super) struct Signal {
     pub wake: Notify,
     pub directory: Mutex<String>,
     pub received: Notify,
+    // Held by the worker only while it has a transfer slot. A status
+    // sample never waits and cancellation drops the guard.
+    transferring: tokio::sync::Mutex<()>,
     ready: AtomicBool,
     confirmed: AtomicUsize,
     paused: AtomicBool,
@@ -32,6 +67,7 @@ impl Signal {
             wake: Notify::new(),
             directory: Mutex::default(),
             received: Notify::new(),
+            transferring: tokio::sync::Mutex::new(()),
             ready: AtomicBool::new(false),
             confirmed: AtomicUsize::new(0),
             paused: AtomicBool::new(false),
@@ -65,6 +101,10 @@ impl Signal {
 
     pub(super) fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) || self.hidden()
+    }
+
+    pub(super) fn transferring(&self) -> bool {
+        self.transferring.try_lock().is_err()
     }
 
     pub fn ready(&self) -> bool {
@@ -165,6 +205,7 @@ pub(super) async fn run(
             if signal.paused() {
                 continue;
             }
+            let _transfer = signal.transferring.lock().await;
             let ready = relay.ready(&journal.lock().unwrap());
             if ready {
                 relay.exchange(&journal).await

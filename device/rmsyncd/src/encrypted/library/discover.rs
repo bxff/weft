@@ -27,7 +27,7 @@ pub(super) struct Pending {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_join: Option<String>,
     #[serde(skip)]
-    pub download: Option<tokio::task::JoinHandle<()>>,
+    pub download: Option<relay::Download<()>>,
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -208,8 +208,7 @@ impl Pending {
             let mut remote = child.relay.take().ok_or_else(invalid)?;
             let log = child.journal.clone();
             let pin = listed.to_owned();
-            self.download = Some(tokio::spawn(async move {
-                let slot = relay::TRANSFERS.acquire().await.unwrap();
+            self.download = Some(relay::Download::start(move |slot| async move {
                 let result = remote.bootstrap(&log, &pin).await;
                 drop(slot);
                 if let Err(e) = result {

@@ -125,6 +125,12 @@ test('only current tablet grants can publish encrypted, library-specific status'
         body[0] = 0x24
         expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
         expect(await latest()).toMatchObject({ phase: 'stalled', display: 'asleep', confirmed: 1, pending: 2 })
+        body.set([0x15, 0, 3, 0, 2, 0, 1, 0, 4])
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect(await latest()).toMatchObject({ phase: 'syncing', confirmed: 1, pending: 2, transferring: 1, pairedPending: 4 })
+        body[6] = 3
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect(await latest()).toBeUndefined()
         body[0] = 0x34
         expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
         expect(await latest()).toBeUndefined()
