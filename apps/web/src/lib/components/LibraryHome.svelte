@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from 'svelte'
-    import { replaceState } from '$app/navigation'
+    import { onNavigate, replaceState } from '$app/navigation'
     import { legacyPlace, resumedPlace, selfHostSignIn, signInPath } from '$lib/library-link'
     import { clerkEnabled, signIn } from '$lib/auth'
     import { watchAccess, type Access } from '$lib/keys'
@@ -14,10 +14,31 @@
     let reconnect = $state(false)
 
     onMount(registerNotebookWorker)
+    onMount(() => {
+        if (settings) return
+        const target = location.hash === '#resume' ? resumedPlace() : legacyPlace(new URL(location.href))
+        if (target !== undefined) replaceState('/library' + target, {})
+    })
 
     let view = $state.raw<ReturnType<typeof EncryptedAccess>>()
     let leaving = $state<'saving' | 'failed'>()
     let incoming: Access | undefined
+    let generation = $state(0)
+
+    // Keep ordinary navigation inside this account. A different profile or
+    // an unfinished setup follows the same path as opening the URL directly.
+    onNavigate(({ to }) => {
+        if (!view || !to || !['/settings', '/library'].includes(to.url.pathname)) return
+        const next = to.url.pathname === '/settings'
+        if (next === settings) return
+        const current = view
+        const reuse = current.switchSection(next, () => { if (view === current) generation++ })
+        return () => {
+            if (view !== current) return
+            if (reuse) reuse()
+            else generation++
+        }
+    })
 
     // Hide the outgoing account before waiting for IndexedDB. If another
     // account change arrives meanwhile, only the last selection can open.
@@ -51,7 +72,9 @@
         {/if}
         <main class:wf-content-column={!access} hidden={!!leaving} inert={!!leaving}>
             {#if access}
-                {#key access.signal}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
+                {#key access.signal}
+                    {#key generation}<EncryptedAccess bind:this={view} {access} {settings} />{/key}
+                {/key}
             {:else if ready && reconnect}
                 <p class="text-gray-7 mt-6">Sign in to open your library.</p>
                 <button class="wf-link" onclick={() => location.reload()}>Reconnect</button>

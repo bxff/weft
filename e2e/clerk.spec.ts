@@ -1,6 +1,40 @@
 import { expect } from '@playwright/test'
 import { button, createItem, createLibrary, login, test } from './notebook'
 
+test('Library and Settings share the unlocked view while browser history keeps the folder', async ({ page }) => {
+    await createLibrary(page)
+    await createItem(page, 'Projects', 'folder')
+    await button(page, 'Projects').click()
+    await expect(button(page, 'Back to Library')).toBeVisible()
+    const folder = page.url()
+    const shell = await page.locator('main header.wf-topbar').elementHandle()
+    let release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/api/account/library', async route => { await wait; await route.continue() }, { times: 1 })
+    const checked = page.waitForResponse('**/api/account/library')
+    try {
+        await page.getByRole('link', { name: 'Settings', exact: true }).click()
+        await expect(page.getByRole('heading', { name: 'Your tablet' })).toBeVisible()
+        await expect(button(page, 'Add tablet')).toBeDisabled()
+    } finally { release() }
+    expect((await checked).ok()).toBe(true)
+    await expect(button(page, 'Add tablet')).toBeEnabled()
+    await expect(page).toHaveURL(/\/settings$/)
+    await expect(button(page, 'Replace recovery code')).toBeVisible()
+    expect(await shell!.evaluate(node => node.isConnected)).toBe(true)
+    await page.goBack()
+    await expect(page).toHaveURL(folder)
+    await expect(button(page, 'Back to Library')).toBeVisible()
+    await page.goForward()
+    await expect(button(page, 'Add tablet')).toBeVisible()
+    await page.getByRole('link', { name: 'Library', exact: true }).click()
+    await expect(page).toHaveURL(/\/library$/)
+    await expect(button(page, 'Projects')).toBeVisible()
+    expect(await shell!.evaluate(node => node.isConnected)).toBe(true)
+    await button(page, 'Sign out').click()
+    await expect(page.getByTestId('selfhost-login')).toBeVisible()
+})
+
 test('only shows an API key at creation, revokes it and signs out across tabs', async ({ page, context }) => {
     await createLibrary(page)
     const other = await context.newPage()
@@ -28,6 +62,11 @@ test('only shows an API key at creation, revokes it and signs out across tabs', 
     await expect(other.getByTestId('revoke-Notes export')).toBeVisible()
     await expect(other.getByTestId('key-secret')).toHaveCount(0)
     expect((await other.locator('body').innerText()).includes(key)).toBe(false)
+    const controls = other.locator('[data-testid="key-label"], [data-testid="key-create"], [data-testid="revoke-Notes export"], main a[href="/docs/api"]')
+    await expect(controls).toHaveCount(4)
+    expect(await controls.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).fontSize))).toEqual(Array(4).fill('14px'))
+    const input = await other.getByTestId('key-label').boundingBox()
+    expect((await other.getByTestId('key-create').boundingBox())?.height).toBe(input!.height)
     await other.getByTestId('revoke-Notes export').click()
     await other.getByTestId('revoke-confirm').click()
     await expect(other.getByTestId('revoke-Notes export')).toHaveCount(0)

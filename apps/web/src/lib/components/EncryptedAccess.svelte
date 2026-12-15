@@ -5,7 +5,7 @@
     import { currentUserLabel, signOut } from '$lib/auth'
     import { ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
-    import { type LibraryAccess } from '$lib/library-access'
+    import { LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
     import SyncSelection from './SyncSelection.svelte'
     import LibrarySettings from './LibrarySettings.svelte'
@@ -18,6 +18,7 @@
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
     import Editor from '../Editor.svelte'
+    import { loadNotebookEditor } from '../loadNotebookEditor'
     import { NotebookPdf, inspectPdf } from '../pdf-render'
     import type { NotebookPage } from '../tldraw/controller'
     import { onDestroy, onMount, tick, untrack } from 'svelte'
@@ -173,6 +174,7 @@
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
         Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
+    const tabletOnly = $derived([...entries.values()].filter(item => item.availability === 'tablet').length)
     const syncLabel = (item: Item) => item.availability === 'tablet' ? 'Not syncing'
         : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'
 
@@ -402,6 +404,48 @@
     $effect(() => {
         if (pendingLink && library && !settings && !busy && !following) untrack(() => void follow())
     })
+
+    // Paint the grid first, then warm the same modules used by Editor.
+    // A click before the first frame starts the download alongside the journal.
+    let warmed = false
+    function warmEditor() {
+        warmed = true
+        void loadNotebookEditor().catch(() => {})
+    }
+    $effect(() => {
+        if (warmed || settings || !library || !notebooks.some(item => !item.availability)) return
+        let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(warmEditor) })
+        return () => cancelAnimationFrame(frame)
+    })
+
+    let checkingAccount = $state(false)
+    let section = 0
+    export function switchSection(nextSettings: boolean, reset: () => void) {
+        if (!library || !account || !access.signedIn() || session || busy || managing || profile ||
+            imports.length || editing || terms?.open || syncDialog?.open) return
+        const prior = account
+        const opened = library
+        return () => {
+            const visit = ++section
+            status = error = ''
+            checkingAccount = nextSettings
+            if (!nextSettings) {
+                pendingLink = true
+                return
+            }
+            selection = opened.list()
+            // Never enable account actions from a stale or device-only profile.
+            const current = () => visit === section && access.current() && opened === library
+            void LibraryAccess.load(access).then(async fresh => {
+                if (!fresh.recognized || await fresh.saved() !== await prior.saved()) {
+                    if (current()) reset()
+                } else if (current()) {
+                    account = fresh
+                    checkingAccount = false
+                }
+            }).catch(() => { if (current()) reset() })
+        }
+    }
 
     function address(push = false) {
         if (!library || settings || pendingLink || following || !access.current()) return
@@ -846,6 +890,7 @@
         if (item.kind === 'folder') return enter(item.document)
         folder = here(item)
         if (item.availability) return showSync(item, page)
+        if (!warmed) warmEditor()
         return run(async () => {
             if (!session) {
                 // A warm click uses the same authenticated journal as offline
@@ -1391,14 +1436,14 @@
                 <a class="wf-link" href={profile.name === 'tablet.json' ? '/install' : '/docs/self-hosting#install-an-updated-profile'} target="_blank" rel="noopener">Install over USB</a>
             </p>
         {:else if settings && library && account && !access.localOnly}
-            <LibrarySettings {account} {access} {identity} {busy} {onPlan}
+            <LibrarySettings {account} {access} {identity} busy={busy || checkingAccount} {onPlan}
                 pair={() => pairTablet()} manage={() => run(async () => { managing = true })} storage={() => showSync()} />
         {:else}
             {#if status}<p class="mb-3 text-gray-7" role="status">{message}</p>{/if}
             {#if library}
                 {#if !folder && connected && !access.localOnly}
                     {#key library}
-                        <TabletSync {library} {access} empty={!visible.length && !imports.length} />
+                        <TabletSync {library} {access} {tabletOnly} free={!!policy?.free} empty={!visible.length && !imports.length} />
                     {/key}
                 {/if}
                 {#if imports[0]}

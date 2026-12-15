@@ -258,6 +258,7 @@
                     {#if item.metadata.pinned}<Pin size={14} class="shrink-0" aria-hidden="true" />{/if}
                     {#if item.availability}
                         <button class="cursor-pointer hover:underline" disabled={busy || selecting()}
+                            style:color={item.availability === 'tablet' ? 'var(--red)' : item.availability === 'returning' ? 'var(--blue)' : undefined}
                             onclick={() => visit(item)}>{syncLabel(item)}</button>
                     {:else}
                         <span>{item.kind === 'pdf' ? 'PDF' : item.kind === 'epub' ? 'EPUB' : 'Notebook'}</span>
