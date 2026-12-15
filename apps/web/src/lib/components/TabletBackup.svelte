@@ -55,19 +55,25 @@
                 class="wf-link" target="_blank" rel="noreferrer">50-day sync window</a> may exist only on the tablet.
         </p>
         <p class="my-2">
-            Run this command in Terminal. Choose a new folder for the backup.
+            From the Weft folder you used in step 1, run this command in Terminal. Choose a new folder for the backup.
         </p>
-        <ShellCommand command={'bunx @bxff/weft backup --output "$HOME/reMarkable backup"'} />
+        <ShellCommand command={'bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"'} />
         <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
-            The backup command checks each editable <code class="wf-icode">.rmdoc</code> archive as it saves
-            it. Check the Terminal summary and the report in the backup folder. Make sure all the
-            notebooks you need were saved. A successful backup is not a test restore.
+            You can back up large PDFs. To restore one, the whole <code class="wf-icode">.rmdoc</code> upload
+            must be <strong>under 100 MB</strong>. Weft checks each upload and lists any files that won’t fit.
         </p>
         <p class="my-2">
-            USB import accepts up to <strong>100 MB per file</strong>. Don’t reset if a file is missing or
-            you haven’t verified a way to restore it. The checkbox below records your confirmation;
-            it can’t check your files.
+            If two folders under the same parent share a name, USB restore can’t tell them apart.
+            Give each folder a unique name on the tablet and make a new backup.
+        </p>
+        <p class="my-2">
+            Leave the tablet connected and close the USB library tab. This check reads the files again without uploading anything.
+        </p>
+        <ShellCommand command={'bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"'} />
+        <p class="my-2">
+            <strong>Do not reset</strong> unless the check verifies every file and folder.
+            If it fails, keep the originals on your tablet. If you edit a file after the check, back up again.
         </p>
     {:else}
         <p class="my-2">
@@ -78,7 +84,7 @@
 
     <label class="my-3 flex items-start gap-2 text-[14px]">
         <input type="checkbox" bind:checked={acknowledged} class="mt-1 accent-[var(--blue)]" />
-        <span>{makeBackup ? 'I’ve reviewed the backup coverage and protected the files I need.' : 'I have a backup I can restore, or my tablet is empty.'}</span>
+        <span>{makeBackup ? 'The pre-reset check verified every document and folder in My files.' : 'I have a backup I can restore, or my tablet is empty.'}</span>
     </label>
 </section>
 
@@ -88,5 +94,4 @@
         color: var(--gray-f);
         font-weight: 600;
     }
-
 </style>

@@ -88,25 +88,26 @@
                 Verify your USB backup first. After the reset, <a href="#restore" class="wf-link">restore it in step 4</a>.
             </p>
             {#if !backupConfirmed}
-                <p id="reset-preflight" class="my-2">Complete the backup checklist before resetting.</p>
+                <p id="reset-preflight" class="my-2">Complete the backup checklist in step 2 to see the reset instructions.</p>
+            {:else}
+                <PaperProSetupTour label="Developer Mode screens" slides={[
+                    { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
+                    { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
+                    { screen: 'general-software', caption: 'Open Software in General settings.' },
+                    { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
+                    { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
+                    { screen: 'software-advanced', caption: 'Tap Developer mode.' },
+                ]} />
+                <ol class="my-3 list-decimal space-y-1 pl-[3ch]" aria-label="Developer Mode reset instructions">
+                    <li>Read the warning, then tap <strong>Accept</strong>.</li>
+                    <li>Enter your tablet’s unlock passcode if asked.</li>
+                    <li>If you can restore every notebook you need, tap <strong>Continue</strong> to reset and restart.</li>
+                    <li>On the setup screen, tap <strong>Next</strong> and follow the setup assistant.</li>
+                </ol>
+                <p>
+                    See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
+                </p>
             {/if}
-            <PaperProSetupTour label="Developer Mode screens" slides={[
-                { screen: 'menu-button', caption: 'Open the menu in the upper-left corner.' },
-                { screen: 'settings-entry', caption: 'Tap Settings at the bottom of the menu.' },
-                { screen: 'general-software', caption: 'Open Software in General settings.' },
-                { screen: 'software-version', caption: 'Tap your current software version to show Advanced, if it isn’t visible.' },
-                { screen: 'software', caption: 'Turn on Advanced to reveal Developer mode.' },
-                { screen: 'software-advanced', caption: 'Tap Developer mode.' },
-            ]} />
-            <ol class="my-3 list-decimal space-y-1 pl-[3ch]" aria-label="Developer Mode reset instructions">
-                <li>Read the warning, then tap <strong>Accept</strong>.</li>
-                <li>Enter your tablet’s unlock passcode if asked.</li>
-                <li>If you can restore every notebook you need, tap <strong>Continue</strong> to reset and restart.</li>
-                <li>On the setup screen, tap <strong>Next</strong> and follow the setup assistant.</li>
-            </ol>
-            <p>
-                See <a href="https://support.remarkable.com/s/article/Developer-mode" class="wf-link" target="_blank" rel="noreferrer">reMarkable’s instructions and reset screenshot</a>.
-            </p>
         </section>
 
         <h2 id="restore" class="setup-step">4. Restore and check your notebooks.</h2>
@@ -120,27 +121,22 @@
             Keep the tablet awake and close any browser tab showing the USB library before running the restore.
         </p>
         <p class="my-2">
-            Use the folder created by <code class="wf-icode">weft backup</code>. Recreate its folder structure
-            on the tablet, or add <code class="wf-icode">--to-root</code> to put all documents in My files.
+            Recreate the folders on the tablet with the names they had before the reset.
+            Use the backup folder on your computer as the input.
         </p>
-        <ShellCommand command={'bunx @bxff/weft restore --input "$HOME/reMarkable backup"'} />
+        <ShellCommand command={'bun apps/cli/src/cli.ts restore --input "$HOME/reMarkable backup"'} />
         <p class="my-2">
             Confirm when prompted. Weft checks the restored files and native ink.
-            The USB importer supports files up to 100 MB each.
+            Adding <code class="wf-icode">--to-root</code> discards the folder layout and puts all documents in My files.
         </p>
         <p class="my-2">
             Open the restored notebooks on the tablet. Check their pages and ink before continuing.
             Keep the backup on your computer.
         </p>
         <p class="my-2">
-            To import selected files manually, drag their <code class="wf-icode">.rmdoc</code> archives onto
+            To import individual files within the USB limit, open their destination folder and drag the <code class="wf-icode">.rmdoc</code> archives onto
             <a href="http://10.11.99.1" class="wf-link" target="_blank" rel="noreferrer">the tablet’s USB library</a>.
         </p>
-        <p class="my-2">
-            If Bun runs an older CLI that doesn’t recognize <code class="wf-icode">restore</code>, replace
-            <code class="wf-icode">@bxff/weft</code> with <code class="wf-icode">@bxff/weft@latest</code> once.
-        </p>
-
         {/if}
 
         <h2 id="connect" class="setup-step">{legacyTablet ? '2. Connect over SSH.' : '5. Connect the tablet over USB.'}</h2>

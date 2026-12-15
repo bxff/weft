@@ -16,7 +16,7 @@ Turn on the tablet’s USB web interface before backing up. Choose a new output 
 bunx @bxff/weft backup --output "$HOME/reMarkable backup"
 ```
 
-Follow the [USB backup steps](/install#backup) before enabling Developer Mode. After a reset, restore from the same folder.
+Before a factory reset, follow the [USB setup guide](/install#backup). It checks that the backup matches the tablet and flags files or folders USB restore can’t handle. After a reset, recreate the folders on the tablet and restore from the same backup.
 
 ```sh
 bunx @bxff/weft restore --input "$HOME/reMarkable backup"

@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import {
-    backupAvailableSpace, saveStockBackup, scanStockLibrary, verifyStockBackup,
+    backupAvailableSpace, saveStockBackup, scanStockLibrary, usbImportBlocker, verifyStockBackup,
     type BackupReport, type SavedDocument, type StockItem,
 } from './backup'
 import html from './desktop/index.html' with { type: 'text' }
@@ -25,7 +25,10 @@ export function startBackupWizard(stockOrigin?: string) {
     let phase: 'scan' | 'backup' | 'verify' | undefined
     let closing = false
 
-    const getState = () => ({ output, inventory, available, report, freshBackup, error, progress, phase })
+    const getState = () => ({
+        output, inventory, available, report, freshBackup, error, progress, phase,
+        blocker: report && usbImportBlocker(report),
+    })
     const begin = (name: NonNullable<typeof phase>, run: (signal: AbortSignal) => Promise<void>) => {
         active = new AbortController()
         const signal = active.signal

@@ -39,7 +39,7 @@ compatibility still need validation.
    folder for the backup.
 
    ```sh
-   bunx @bxff/weft backup --output "$HOME/reMarkable backup"
+   bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"
    ```
 
    Before it starts, the command shows any sizes the tablet reports and how
@@ -63,15 +63,25 @@ compatibility still need validation.
    Existing backup folders aren't overwritten; run again into a new folder after
    addressing the problem. The USB interface may need to be toggled off and on
    after a stuck transfer.
-4. Review the manifest and confirm that you have a restore path for everything
-   you need. The [stock USB importer](https://support.remarkable.com/s/article/Importing-and-exporting-files)
-   documents a **100 MB per file** limit. Verify a separate restore path
-   for any larger or unsupported archive before changing the tablet. If you
-   have a separate disposable test tablet, you can try an archive there.
-   After the intended tablet has reset, import the supported archives and open
-   them to verify editable ink and text, pages, and PDF annotations before
-   installing Weft. Save the Weft recovery key separately. USB backups do not
-   include encrypted revision history.
+4. Keep the tablet connected. Close the USB library tab. From the same
+   Weft checkout, check every file and folder against the backup.
+
+   ```sh
+   bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"
+   ```
+
+   **Do not reset if either command fails.** The [100 MB USB limit](https://support.remarkable.com/s/article/Importing-and-exporting-files)
+   applies to imports. You can back up a larger PDF. To restore it, the
+   compressed `.rmdoc` with its annotations, filename and upload headers must
+   fit in a request body smaller than 100,000,000 bytes. Weft lists any files
+   that won’t fit and stops before uploading anything. Keep the originals on the tablet. If the check
+   reports a name conflict, rename the folder on the tablet and start again
+   with a new backup. Run both commands again if anything changes.
+
+5. After a reset, recreate the original folders on the tablet. Turn on the USB
+   interface again, then run the same restore command without `--before-reset`.
+   Check the notebooks, editable ink and PDF annotations on the tablet.
+   Keep a separate encrypted export and recovery key for Weft history.
 
 Without Connect, [reMarkable's 50-day window](https://support.remarkable.com/s/article/Using-reMarkable-without-a-subscription)
 applies to files you've opened or used **and** successfully synced online.
