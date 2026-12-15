@@ -55,10 +55,10 @@
                 <div>
                     {#if phase === 'waiting'}
                         {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
-                        Keep it awake and on Wi-Fi.
+                        Sync starts when your tablet is online.
                     {:else if phase === 'oversized'}
                         {name} ·
-                        {#if scanned}{confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'} synced.{/if}
+                        {#if scanned}{confirmed} {confirmed === 1 ? 'file' : 'files'} synced so far.{/if}
                         A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
                         <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
                     {:else if phase === 'synced'}
@@ -73,8 +73,10 @@
                             <progress aria-label="Files synced" value={confirmed} max={scanned}></progress>
                         {:else}
                             {name} connected · Checking files…
+                            {#if scanned}
+                                {confirmed} {confirmed === 1 ? 'file' : 'files'} synced so far.
+                            {/if}
                         {/if}
-                        Keep your tablet awake and on Wi-Fi.
                     {/if}
                 </div>
             </div>
