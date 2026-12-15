@@ -19,10 +19,10 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         }
         ("read-display-state", []) => println!("{}", display_state().await?),
         ("read-orientation", []) => println!("{}", rotation(model, "auto").await?),
-        ("hold-kernel-awake", [duration]) => acquire_wake_lock(awake_duration(duration)?)?,
-        ("release-kernel-awake", [id]) if lease_id(id) => {
-            kernel_attribute("/sys/power/wake_unlock", id)?
+        ("hold-awake" | "hold-kernel-awake", [duration]) => {
+            acquire_wake_lock(awake_duration(duration)?).await?
         }
+        ("release-kernel-awake", [id]) if lease_id(id) => release_wake_lock(id).await?,
         ("kernel-power-log", []) => power_log().await?,
         ("native-export", _) => native_export(args).await?,
         ("capture", [] | [_]) => {
@@ -147,7 +147,7 @@ async fn change_display(sleep: bool) -> Result<()> {
     bail!("power-button press sent, but the requested display state was not observed")
 }
 
-fn acquire_wake_lock(duration: Duration) -> Result<()> {
+async fn acquire_wake_lock(duration: Duration) -> Result<()> {
     let mut random = [0_u8; 12];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id = format!(
@@ -162,10 +162,75 @@ fn acquire_wake_lock(duration: Duration) -> Result<()> {
         "/sys/power/wake_lock",
         &format!("{id} {}", duration.as_nanos()),
     )?;
+    if let Err(error) = inhibit_sleep(&id, duration).await {
+        let _ = release_wake_lock(&id).await;
+        return Err(error.context("could not inhibit system sleep"));
+    }
     println!(
         "{}",
         serde_json::json!({"id": id, "duration": humantime::format_duration(duration).to_string()})
     );
+    Ok(())
+}
+
+// Xochitl can ask logind to suspend even with a kernel wake lock. Give each
+// caller an independent timed service so holds survive SSH disconnects.
+async fn inhibit_sleep(id: &str, duration: Duration) -> Result<()> {
+    process::check(
+        process::command("systemd-run").args([
+            "--quiet",
+            "--collect",
+            "--service-type=exec",
+            &format!("--unit={id}"),
+            &format!("--property=RuntimeMaxSec={}", duration.as_secs() + 2),
+            "/usr/bin/systemd-inhibit",
+            "--what=idle:sleep",
+            "--mode=block",
+            &format!("--who={id}"),
+            "--why=Weft tablet session",
+            "/bin/sleep",
+            &duration.as_secs_f64().to_string(),
+        ]),
+        Duration::from_secs(5),
+    )
+    .await?;
+    // The service can start before logind has granted the lock.
+    for _ in 0..10 {
+        if inhibited(id).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    bail!("no sleep inhibitor registered for {id}")
+}
+
+async fn inhibited(id: &str) -> Result<bool> {
+    let result = process::output(
+        process::command("systemd-inhibit").args(["--list", "--no-pager"]),
+        Duration::from_secs(2),
+    )
+    .await?;
+    ensure!(result.status.success(), "could not list sleep inhibitors");
+    Ok(String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(id)))
+}
+
+async fn release_wake_lock(id: &str) -> Result<()> {
+    // Older leases only held the kernel lock. Either half may already have expired.
+    if fs::read_to_string("/sys/power/wake_lock")?
+        .split_whitespace()
+        .any(|s| s == id)
+    {
+        kernel_attribute("/sys/power/wake_unlock", id)?;
+    }
+    if inhibited(id).await? {
+        process::check(
+            process::command("systemctl").args(["stop", &format!("{id}.service")]),
+            Duration::from_secs(5),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -194,6 +259,12 @@ async fn power_log() -> Result<()> {
             println!("active developer wake lock: {id}");
         }
     }
+    println!("System sleep inhibitors");
+    process::check(
+        process::command("systemd-inhibit").args(["--list", "--no-pager"]),
+        Duration::from_secs(3),
+    )
+    .await?;
     println!("Recent kernel power events");
     process::check(process::command("sh").args(["-c", r#"journalctl -k -b -o short-iso --no-pager --quiet |
 awk '/PM: suspend|PM: Triggering wakeup|sleep-monitor: Exit|PM: hibernation/ {print}' | tail -n 20"#]),

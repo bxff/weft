@@ -50,6 +50,7 @@ async fn run(args: &[String]) -> Result<()> {
         | "request-sleep"
         | "request-wake"
         | "native-export"
+        | "hold-awake"
         | "hold-kernel-awake"
         | "release-kernel-awake"
         | "kernel-power-log" => {

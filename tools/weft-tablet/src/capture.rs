@@ -143,6 +143,10 @@ fn frame_address(
     const HEADER: u64 = 16;
     const MAX_DISTANCE: usize = 16;
     let exact = (size + HEADER).next_multiple_of(PAGE);
+    // Paper Pro 3.29.1 allocates 14,102,528 bytes for 2,154 visible rows
+    // (2,160 with padding). Other mappings can separate it from card0.
+    let padded_size = (format.width * format.height.next_multiple_of(16) * format.bytes) as u64;
+    let padded = (padded_size + HEADER).next_multiple_of(PAGE);
     let mut last_drm = None;
     let mut best = None;
     let mut tied = false;
@@ -162,9 +166,9 @@ fn frame_address(
         }
 
         let mut address = region.start;
-        for _ in 0..128 {
+        while region.end - address >= exact {
             let mut header = [0; 8];
-            if region.end - address < HEADER || read_at(address + 8, &mut header).is_err() {
+            if read_at(address + 8, &mut header).is_err() {
                 break;
             }
             let raw = u64::from_le_bytes(header);
@@ -183,7 +187,10 @@ fn frame_address(
             {
                 break;
             }
-            if chunk >= exact && chunk < 2 * size && (distance == 1 || chunk == exact) {
+            if chunk == exact
+                || chunk == padded
+                || (distance == 1 && chunk > exact && chunk < 2 * size)
+            {
                 let data = address + HEADER;
                 let opacity = opaque_samples(&mut read_at, data, size);
                 if opacity >= 94 {
@@ -288,9 +295,15 @@ mod tests {
         let regions = [
             Region {
                 start: 0,
-                end: 0x1000,
+                end: 0x800,
                 path: "/dev/dri/card0",
                 perms: "rw-s",
+            },
+            Region {
+                start: 0x800,
+                end: 0x1000,
+                path: "",
+                perms: "r--p",
             },
             Region {
                 start: 0x1000,
@@ -299,15 +312,22 @@ mod tests {
                 perms: "rw-p",
             },
         ];
-        let find = |memory: &[u8]| {
+        let find = |memory: &[u8], format| {
             frame_address(Model::PaperPro, &regions, format, |offset, dest| {
                 dest.copy_from_slice(&memory[offset as usize..offset as usize + dest.len()]);
                 Ok(())
             })
         };
-        assert_eq!(find(&memory).unwrap(), 0x2010);
+        // The same allocation can store 48 rows or 33 rows padded to 48.
+        let padded = Format {
+            height: 33,
+            ..format
+        };
+        for layout in [format, padded] {
+            assert_eq!(find(&memory, layout).unwrap(), 0x2010);
+        }
         memory[0x2010..].fill(0);
-        assert!(find(&memory).is_err());
+        assert!(find(&memory, padded).is_err());
     }
 
     #[test]

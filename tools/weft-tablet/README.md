@@ -92,7 +92,7 @@ On the Paper Pro, the stock sleep hooks bring Wi-Fi down during system suspend. 
 
 Periodic RTC wake is off by default (`0`). Choose `120`, `300`, `600`, `900`, `1800` or `3600` seconds to enable it. The tablet can suspend between wake windows. A longer interval reduces how often the tablet powers up the network at the cost of a longer potential wait. For a 30-minute schedule, run `weft-tablet --wait 31m wake --ssh-only` to wait through the interval and allow time for Wi-Fi to return. A shutdown, hibernation, missing network, or a locked first boot can require someone at the tablet. `power-log` shows kernel success and failure counts and the latest suspend and resume events. A display state named `DeepSleep` can coexist with running Linux.
 
-For a bounded job, `keep-awake` takes a timed kernel wake lock and leaves the display alone. The hold expires even if the caller disconnects. It guards kernel autosleep. Firmware can still request systemd-managed sleep independently of the kernel wake lock.
+`weft-tablet keep-awake 6h` holds a kernel wake lock and a system sleep inhibitor on the tablet. It works after you disconnect. Each hold expires on its own, or you can release it early with `weft-tablet allow-suspend ID`. Use a duration between one second and 24 hours. Update the helper on the tablet as well as the command on your computer.
 
 ```sh
 set -eu

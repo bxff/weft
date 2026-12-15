@@ -35,8 +35,8 @@ pub const HELP: &str =
   orientation                    Print the current clockwise capture rotation
   display-state                  Print Xochitl's display power state
   power-log                      Show kernel suspend counters and recent events
-  keep-awake DURATION            Hold a temporary kernel wake lock
-  allow-suspend ID               Release a temporary kernel wake lock
+  keep-awake DURATION            Hold kernel and system sleep locks for 1s to 24h
+  allow-suspend ID               Release a timed wake lock early
   wake [--ssh-only]              Wait for SSH and optionally wake the display
   sleep                          Ask Xochitl for normal sleep
   ssh [COMMAND ...]              Open a shell or run an SSH command
@@ -338,8 +338,9 @@ pub async fn run(options: Options, command: &str, args: &[String]) -> Result<()>
         "keep-awake" => {
             let nanoseconds = duration.context("missing duration")?.as_nanos();
             options
-                .call(&[HELPER, "hold-kernel-awake", &format!("{nanoseconds}ns")])
+                .call(&[HELPER, "hold-awake", &format!("{nanoseconds}ns")])
                 .await
+                .context("keep-awake needs the current weft-tablet helper on the tablet")
         }
         "allow-suspend" => {
             options
