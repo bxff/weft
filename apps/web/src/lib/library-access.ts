@@ -1,8 +1,8 @@
 import { temporarilyUnavailable } from '../../../../device/revisions/offline'
 import { passwordKey } from './password'
 import type { Access } from './keys'
-import type { Enrollment } from '../../../../device/revisions/client'
-import { browserDevice, cacheAccess, clearBrowserAccess } from './trusted-browser'
+import type { Enrollment, TransferProgress } from '../../../../device/revisions/client'
+import { browserDevice, cacheAccess, clearBrowserAccess, saveTransfer } from './trusted-browser'
 
 const encode = (value: string) => new TextEncoder().encode(value)
 const random = (n: number) => crypto.getRandomValues(new Uint8Array(n))
@@ -140,6 +140,18 @@ export class LibraryAccess {
     }
 
     get upgrading() { return this.record.upgrade === true && this.existing && !this.enrolled }
+    async transferProgress() {
+        if (!this.device.transfer) return
+        const bytes = await open(this.device.key, this.context('upgrade'), this.device.transfer)
+        return JSON.parse(new TextDecoder().decode(bytes)) as TransferProgress
+    }
+
+    async saveProgress(progress?: TransferProgress) {
+        const { scope, signedIn } = this.session
+        const sealed = progress && await seal(this.device.key, this.context('upgrade'), encode(JSON.stringify(progress)))
+        this.device = (await saveTransfer(scope.key, this.device, signedIn, sealed))!
+    }
+
     async transfer() {
         if (!this.upgrading || !this.session.signedIn()) throw Error('Sign in to upgrade')
         const { signal, scope, token } = this.session

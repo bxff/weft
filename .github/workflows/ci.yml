@@ -163,7 +163,7 @@ jobs:
           PUBLIC_CLERK_PUBLISHABLE_KEY: ""
           PUBLIC_DOCS_URL: ""
           PUBLIC_TLDRAW_LICENSE_KEY: ""
-      - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build
+      - run: tar -cf "$RUNNER_TEMP/e2e-inputs.tar" apps/web/build device/target/revisions
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-inputs

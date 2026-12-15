@@ -191,6 +191,7 @@
         if (!busy) address()
     }
     let busy = $state(false)
+    let opening = $state<string>()
     let saving = $state(false)
     let error = $state('')
     let pageFiles = $state.raw<{ page: string; ink: Blob | null; shapes: Blob | null }>()
@@ -634,6 +635,7 @@
         const { current, signal } = access
         if (!current() || busy || (excluded && !options.exit)) return
         busy = true
+        opening = options.item?.metadata.visibleName
         error = ''
         pageFiles = undefined
         saving = !!canvas && !canvas.preview
@@ -667,6 +669,7 @@
                 : cause === 'Unsupported notebook catalogue' ? 'The browser editor needs a v2 notebook. Open this document on your tablet.'
                 : typeof fallback === 'string' ? fallback : fallback(code)
         } finally {
+            opening = undefined
             busy = saving = false
             if (options.resume && current()) {
                 await tick()
@@ -845,8 +848,12 @@
         if (item.availability) return showSync(item, page)
         return run(async () => {
             if (!session) {
+                // A warm click uses the same authenticated journal as offline
+                // editing. The normal editor poll reconciles newer revisions.
+                // Deep links and Trash need the requested live view first.
                 const opened = item.trashed ? await library!.previewTrash(item.document, mode())
-                    : await library!.open(item.document, mode())
+                    : page || mode() === 'local' ? await library!.open(item.document, mode())
+                    : await library!.open(item.document, 'local').catch(() => library!.open(item.document, mode()))
                 if (!access.current()) return opened.book.close()
                 inspecting = !!item.trashed
                 session = opened
@@ -1242,7 +1249,11 @@
             done={() => { managing = false; list(); schedule(0) }} />
     </section>
 {:else if !canvas}
-    <section class="wf-library wf-content-column text-sm" class:entry={!library && !session}>
+    <section class="wf-library text-sm" class:wf-content-column={settings || !library || !!profile}
+        class:entry={!library && !session}>
+        {#if opening}
+            <p class="open-status" role="status">Opening {opening}…</p>
+        {/if}
         <dialog bind:this={terms} class="wf-dialog wf-library-dialog" aria-labelledby="terms-title"
             onclose={() => { requested = undefined; schedule() }}>
             <h3 id="terms-title">Hosted Weft</h3>
@@ -1438,12 +1449,26 @@
                 match={editing.match} {recover}
                 close={dismiss} rename={name => update(item, { name })} move={parent => move([item], parent)} />
         {:else if error && !grid?.inDialog()}
-            <p role="alert" class="mt-3 text-red">{@render pageError()}</p>
+            <p role="alert" class="mt-3 text-red" class:open-status={!!library && !settings}>{@render pageError()}</p>
         {/if}
     </section>
 {/if}
 
 <style>
+    .open-status {
+        position: fixed;
+        inset: auto 1rem 1.5rem;
+        margin-inline: auto;
+        z-index: 10;
+        width: fit-content;
+        max-width: min(calc(100% - 2rem), 32rem);
+        overflow-wrap: anywhere;
+        padding: .625rem 1rem;
+        background: var(--gray-0);
+        border: 1px solid var(--gray-2);
+        border-radius: .5rem;
+        box-shadow: 0 2px 10px #0001;
+    }
     .entry { max-width: 28rem; margin: clamp(0rem, 7vh, 5rem) auto 2rem; }
     .plus-plan {
         display: grid;

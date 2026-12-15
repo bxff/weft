@@ -6,6 +6,7 @@ type BrowserDevice = {
     epoch: string
     root?: string
     cache?: string
+    transfer?: string
 }
 
 function device(account: string, update: (stored?: BrowserDevice) => BrowserDevice | undefined) {
@@ -57,6 +58,18 @@ export function cacheAccess(account: string, original: BrowserDevice, current: (
         const next = { ...prior, root }
         if (cache) next.cache = cache
         else delete next.cache
+        return next
+    })
+}
+
+// A second tab must reload the latest checkpoint before taking over.
+export function saveTransfer(account: string, original: BrowserDevice, current: () => boolean, transfer?: string) {
+    return device(account, prior => {
+        if (!current() || prior?.epoch !== original.epoch || prior.transfer !== original.transfer)
+            throw Error('Transfer changed')
+        const next = { ...prior }
+        if (transfer) next.transfer = transfer
+        else delete next.transfer
         return next
     })
 }
