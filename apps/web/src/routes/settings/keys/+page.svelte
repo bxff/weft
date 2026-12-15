@@ -128,106 +128,119 @@
 </script>
 
 {#snippet row(kind: 'device' | 'key', id: string, label: string, preview: string, used: number | null)}
-    <li class="flex items-center justify-between gap-4 py-3.5">
-        <div class="min-w-0 [overflow-wrap:anywhere]">
-            <div class="text-[14px]" style="color: var(--gray-f)">{label}</div>
-            <div class="mt-0.5 text-[11.5px]" style="color: var(--gray-7)">
-                {kind === 'device' ? 'device' : 'API key'} · <code>{preview}</code> · {fmtUsed(used)}
+    <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-3">
+        <div class="min-w-0 flex-[1_1_12rem] wrap-anywhere">
+            <div class="text-gray-f">{label}</div>
+            <div class="mt-1">
+                {kind === 'device' ? 'Tablet' : 'API key'} · <code>{preview}</code> · {fmtUsed(used)}
             </div>
         </div>
-        <div class="flex shrink-0 items-center gap-4 text-[11px] uppercase tracking-wider">
-            {#if confirming === id}
-                <span class="flex items-center gap-3">
-                    <button onclick={() => void doRevoke(kind, id)} class="cursor-pointer" style="color: var(--red)" data-testid="revoke-confirm">Confirm</button>
-                    <button onclick={() => (confirming = null)} class="cursor-pointer" style="color: var(--gray-7)">Cancel</button>
-                </span>
-            {:else}
-                <button class="cursor-pointer transition hover:text-[var(--red)]" style="color: var(--gray-7)" onclick={() => (confirming = id)} data-testid={`revoke-${label}`}>Revoke</button>
-            {/if}
-        </div>
+        {#if confirming === id}
+            <div class="flex items-center gap-4">
+                <button onclick={() => void doRevoke(kind, id)} class="cursor-pointer py-2" style="color: var(--red)" data-testid="revoke-confirm">Confirm revoke</button>
+                <button onclick={() => (confirming = null)} class="wf-nav cursor-pointer py-2">Cancel</button>
+            </div>
+        {:else}
+            <button class="wf-link cursor-pointer py-2" onclick={() => (confirming = id)} data-testid={`revoke-${label}`}>Revoke</button>
+        {/if}
     </li>
 {/snippet}
 
-<div class="mx-auto grid min-h-screen max-w-[1280px] grid-rows-[min-content_auto_min-content] gap-4 p-4">
-    <SiteHeader />
-
-  <main class="wf-content-column">
-    <h1 class="mt-4 mb-6 text-2xl font-medium text-gray-f">Access</h1>
-
-    {#if loading}
-        <p class="text-gray-7">Loading…</p>
-    {:else if !access}
-        <h2 style="color: var(--gray-f); font-size: 1.5rem; font-weight: 400">Sign in to manage access</h2>
-        <a href="/library" class="wf-link mt-4 inline-block">Go to sign in →</a>
-        <a href="/docs/api" class="wf-link ml-4">API reference</a>
+<div class="wf-library mx-auto grid min-h-screen max-w-[1280px] grid-cols-1 grid-rows-[min-content_auto_min-content] p-4">
+    {#if access}
+        <SiteHeader>
+            {#snippet libraryAccount()}
+                <a class="wf-nav" href="/library">Library</a>
+                <a class="wf-nav" href="/settings">Settings</a>
+                <button class="wf-nav cursor-pointer" onclick={() => void signOut()}>Sign out</button>
+            {/snippet}
+        </SiteHeader>
     {:else}
-        {#if error}<p class="mb-4 text-[13px]" style="color: var(--red)" data-testid="access-error">{error}</p>{/if}
+        <SiteHeader />
+    {/if}
 
-        {#if access.scope.clerkAccount}
-            {#key access}
-                {@const email = guardedAccountEmail(access.scope)}
-                <div class="mb-4 grid gap-2">
-                    {#if email}<p class="wf-account-identity">{email}</p>{/if}
-                    <AccountDataControls />
+    <main class="wf-content-column text-sm text-gray-7">
+        <div class="wf-library-toolbar">
+            <h1 class="wf-library-heading">Access</h1>
+        </div>
+
+        {#if loading}
+            <p>Loading…</p>
+        {:else if !access}
+            <p class="mb-4">Sign in to manage access.</p>
+            <div class="flex flex-wrap gap-4">
+                <a href="/library" class="wf-link">Go to sign in →</a>
+                <a href="/docs/api" class="wf-link whitespace-nowrap">API reference</a>
+            </div>
+        {:else}
+            {#if error}<p class="mb-4 wrap-anywhere" style="color: var(--red)" role="alert" data-testid="access-error">{error}</p>{/if}
+            <div class="wf-settings">
+                {#if access.scope.clerkAccount}
+                    {#key access}
+                        {@const email = guardedAccountEmail(access.scope)}
+                        <section>
+                            <h2>Account</h2>
+                            {#if email}<p class="wf-account-identity">{email}</p>{/if}
+                            <AccountDataControls />
+                        </section>
+                        {#if account && !account.recognized}
+                            <CreemBilling {access} />
+                        {/if}
+                    {/key}
+                {/if}
+                <section>
+                    <h2>Create an API key</h2>
+                    <p>
+                        A key lets an app read and edit your notes. Only share it with trusted apps.
+                        <a href="/docs/api" class="wf-link whitespace-nowrap">API reference</a>
+                    </p>
                     {#if account && !account.recognized}
-                        <div class="wf-settings text-sm text-gray-7"><CreemBilling {access} /></div>
+                        <p><a href="/library" class="wf-link">Open your library</a> in this browser to create an API key.</p>
+                        {#if !account.enrolled && !account.upgrading}
+                            <details class="mt-4">
+                                <summary class="cursor-pointer">Import an existing library</summary>
+                                <label class="mt-2 block">
+                                    Choose the library key from the offline import. The key stays on this computer.
+                                    <input class="mt-2 block max-w-full" type="file" onchange={event => initial = event.currentTarget.files?.[0]} />
+                                </label>
+                            </details>
+                        {/if}
                     {/if}
-                </div>
-            {/key}
-        {/if}
-        <a class="wf-link mr-4" href="/library">Open library</a>
-        <button class="wf-link mb-4" onclick={() => void signOut()}>Sign out</button>
-        <p class="text-[14px] leading-relaxed" style="color: var(--gray-7)">
-            An API key lets an app read and edit your library. Only give it to apps you trust.
-            <a href="/docs/api" class="wf-link">API reference</a>
-        </p>
-
-        {#if account && !account.recognized}
-            <p class="mt-4 text-sm text-gray-7">Open your library on this browser to create an API key.</p>
-            {#if !account.enrolled && !account.upgrading}
-                <details class="mt-4 text-sm text-gray-7">
-                    <summary class="cursor-pointer">Import an existing library</summary>
-                    <label class="mt-2 block">
-                        Choose the library key from the offline import. The key stays on this computer.
-                        <input class="mt-2 block max-w-full" type="file" onchange={event => initial = event.currentTarget.files?.[0]} />
-                    </label>
-                </details>
-            {/if}
-        {/if}
-        {#if account?.recognized || initial}
-            <form onsubmit={(e) => { e.preventDefault(); void create() }} class="mt-6 flex min-w-0 flex-wrap items-center gap-3">
-                <input
-                    bind:value={newLabel}
-                    aria-label="API key name" placeholder="API key name"
-                    data-testid="key-label"
-                    class="w-72 max-w-full border px-3 py-2 text-sm outline-none focus:border-[var(--blue)]"
-                    style="border-color: var(--gray-3); border-radius: var(--radius); background: var(--gray-0); color: var(--gray-b)"
-                />
-                <button class="wf-link cursor-pointer whitespace-nowrap" type="submit" disabled={creating || !newLabel.trim()} data-testid="key-create">
-                    {creating ? 'Creating…' : 'Create API key →'}
-                </button>
-            </form>
-        {/if}
-        {#if fresh}
-            <div class="mt-4 border p-4" style="border-color: var(--blue); border-radius: var(--radius); background: var(--gray-0)">
-                <p class="text-[13px]" style="color: var(--blue)">Save this key now. It’s only shown once.</p>
-                <code class="mt-2 block max-h-24 overflow-auto break-all text-xs select-all" data-testid="key-secret">{fresh.key}</code>
-                <div class="mt-3 flex gap-4">
-                    <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
-                    <button class="wf-link cursor-pointer" type="button" onclick={downloadKey}>Save as file</button>
-                </div>
+                    {#if account?.recognized || initial}
+                        <form onsubmit={event => { event.preventDefault(); void create() }} class="mt-4 flex flex-wrap items-end gap-3">
+                            <label class="w-full min-w-0 sm:w-72">API key name
+                                <input bind:value={newLabel} data-testid="key-label" class="wf-dialog-input text-gray-b" />
+                            </label>
+                            <button class="wf-library-action wf-library-action--primary py-[0.45rem]! cursor-pointer disabled:cursor-default disabled:opacity-60"
+                                type="submit" disabled={creating || !newLabel.trim()} data-testid="key-create">
+                                {creating ? 'Creating…' : 'Create API key'}
+                            </button>
+                        </form>
+                    {/if}
+                    {#if fresh}
+                        <div class="mt-4 rounded-md border border-gray-3 px-4 pt-1 pb-4">
+                            <p class="text-gray-f">Save this key now. It’s only shown once.</p>
+                            <code class="block max-h-24 overflow-auto break-all text-xs select-all" data-testid="key-secret">{fresh.key}</code>
+                            <div class="mt-3 flex flex-wrap gap-4">
+                                <button class="wf-link cursor-pointer" type="button" onclick={() => void copy(fresh!.key, 'fresh')}>{copiedId === 'fresh' ? 'Copied' : 'Copy'}</button>
+                                <button class="wf-link cursor-pointer" type="button" onclick={downloadKey}>Save as file</button>
+                            </div>
+                        </div>
+                    {/if}
+                </section>
+                <section>
+                    <h2>Devices and API keys</h2>
+                    {#if all.length}
+                        <ul class="mt-1 divide-y divide-gray-2">
+                            {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.preview, r.lastUsedAt)}{/each}
+                        </ul>
+                    {:else}
+                        <p>No devices or keys yet.</p>
+                    {/if}
+                </section>
             </div>
         {/if}
+    </main>
 
-        {#if all.length}
-            <ul class="mt-8 divide-y border-t" style="border-color: var(--gray-2)">
-                {#each all as r (r.id)}{@render row(r.kind, r.id, r.label, r.preview, r.lastUsedAt)}{/each}
-            </ul>
-        {:else}
-            <p class="mt-8 text-gray-7">No devices or keys yet.</p>
-        {/if}
-    {/if}
-  </main>
-
-  <SiteFooter />
+    <SiteFooter />
 </div>
