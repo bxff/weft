@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
-import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
+import { constants, createReadStream, createWriteStream } from 'node:fs'
+import { copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { get, request, type IncomingMessage, type RequestOptions } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -362,19 +362,63 @@ async function inspectArchive(input: string, document: Pick<StockItem, 'id' | 'f
     }
 }
 
-async function exportDocument(origin: string, output: string, document: Pick<StockItem, 'id' | 'fileType' | 'localPath'>, signal?: AbortSignal, comparePayload = false) {
+// Start with a private copy-on-write clone, never a hard link. Compare
+// against the actual USB stream even when the tablet revision is unchanged.
+async function updateClone(response: IncomingMessage, filename: string, signal?: AbortSignal) {
+    const file = await open(filename, 'r+')
+    let offset = 0, reused = 0
+    const hash = createHash('sha256')
+    try {
+        await file.chmod(0o600)
+        for await (const chunk of response) {
+            signal?.throwIfAborted()
+            hash.update(chunk)
+            const prior = Buffer.allocUnsafe(chunk.length)
+            const { bytesRead } = await file.read(prior, 0, prior.length, offset)
+            if (bytesRead === chunk.length && prior.equals(chunk)) reused += bytesRead
+            else {
+                const { bytesWritten } = await file.write(chunk, 0, chunk.length, offset)
+                if (bytesWritten !== chunk.length) throw Error('Incomplete archive write')
+            }
+            offset += chunk.length
+        }
+        await file.truncate(offset)
+        return { reused, digest: hash.digest('hex') }
+    } finally {
+        await file.close()
+    }
+}
+
+async function exportDocument(origin: string, output: string, document: Pick<StockItem, 'id' | 'fileType' | 'localPath'>, signal?: AbortSignal, comparePayload = false, previous?: string) {
     const destination = join(output, document.localPath)
     const temporary = join(output, `.${document.id}.partial`)
     try {
+        let cloned = false
+        if (previous) {
+            try {
+                await copyFile(previous, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE)
+                cloned = true
+            } catch (error) {
+                if (!['EXDEV', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+            }
+        }
         const response = await requestUsb(origin, `/download/${document.id}/rmdoc`, signal)
         const hash = createHash('sha256')
-        const checksum = new Transform({
-            transform(chunk, _encoding, done) {
-                hash.update(chunk)
-                done(null, chunk)
-            },
-        })
-        await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
+        let reused = 0
+        if (cloned) {
+            const result = await updateClone(response, temporary, signal)
+            for await (const chunk of createReadStream(temporary, { signal })) hash.update(chunk)
+            if (hash.copy().digest('hex') !== result.digest) throw Error('Incremental backup differs from the USB archive')
+            reused = result.reused
+        } else {
+            const checksum = new Transform({
+                transform(chunk, _encoding, done) {
+                    hash.update(chunk)
+                    done(null, chunk)
+                },
+            })
+            await pipeline(response, checksum, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }), { signal })
+        }
         if (!response.complete) throw Error('USB response was interrupted')
         const { archiveType, payloadDigest } = await inspectArchive(temporary, document, signal, comparePayload)
         signal?.throwIfAborted()
@@ -387,7 +431,7 @@ async function exportDocument(origin: string, output: string, document: Pick<Sto
             await file.close()
         }
         await rename(temporary, destination)
-        return { archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex'), ...(payloadDigest ? { payloadDigest } : {}) }
+        return { reused, archiveBytes: measured, archiveType, archiveSha256: hash.digest('hex'), ...(payloadDigest ? { payloadDigest } : {}) }
     } finally {
         await rm(temporary, { force: true })
     }
@@ -447,11 +491,13 @@ type BackupResult = 'scan' | 'skipped' | 'complete' | 'incomplete' | 'blocked'
 /** An explicit PC command, independent from installing Weft or contacting any relay. */
 export async function backupLibrary(options: {
     output?: string
+    previous?: string | undefined
     dryRun?: boolean
     confirm?: () => Promise<boolean>
 }, origin = USB_ORIGIN): Promise<BackupResult> {
     if (!options.dryRun && !options.output) throw Error('Usage: weft backup --output NEW_FOLDER (or weft backup --dry-run)')
     if (options.output === '') throw Error('Choose a new destination folder with --output')
+    if (options.previous !== undefined && (!options.previous || options.dryRun)) throw Error('Use --previous BACKUP_FOLDER with --output NEW_FOLDER')
     console.log(CONNECT_HELP)
     console.log(LOCAL_HELP)
     const items = await scanStockLibrary(origin)
@@ -477,7 +523,19 @@ export async function backupLibrary(options: {
     }
 
     try {
-        const result = await saveStockBackup({ output: output!, items, log: console }, origin)
+        const previous = new Map<string, string>()
+        if (options.previous) {
+            const root = await realpath(options.previous)
+            // Deleting a prior backup must never delete the new one with it.
+            const parent = relative(root, await realpath(dirname(output!)))
+            if (!isAbsolute(parent) && parent !== '..' && !parent.startsWith('..' + sep)) {
+                throw Error('Choose a destination outside the previous backup folder.')
+            }
+            const backup = await verifyStockBackup(root)
+            if (!backup.downloadComplete) throw Error('Previous backup failed verification. Choose a complete backup or omit --previous.')
+            for (const { document } of backup.documents) previous.set(document.id, join(root, document.localPath))
+        }
+        const result = await saveStockBackup({ output: output!, items, previous, log: console }, origin)
         if (!result.downloadComplete) return 'incomplete'
         return usbImportBlocker(result) ? 'blocked' : 'complete'
     } catch (error) {
@@ -490,6 +548,7 @@ export async function backupLibrary(options: {
 export async function saveStockBackup(options: {
     output: string
     items: StockItem[]
+    previous?: Map<string, string>
     signal?: AbortSignal
     progress?: (result: SavedDocument) => void
     log?: BackupLog
@@ -514,11 +573,13 @@ export async function saveStockBackup(options: {
     let total = 0
     let saved = 0
     let overLimit = 0
+    let reusedBytes = 0
     const results: SavedDocument[] = []
     for (const [index, document] of documents.entries()) {
         const prefix = `[${index + 1}/${documents.length}] ${displayStockPath(document.sourcePath)}`
         try {
-            const archive = await exportDocument(origin, output, document, signal)
+            const { reused, ...archive } = await exportDocument(origin, output, document, signal, false, options.previous?.get(document.id))
+            reusedBytes += reused
             const { archiveBytes } = archive
             const overUsbImportLimit = stockUpload(basename(document.localPath), archiveBytes).tooLarge
             results.push({ document, ...archive, overUsbImportLimit })
@@ -545,6 +606,7 @@ export async function saveStockBackup(options: {
         }
         progress?.(results.at(-1)!)
     }
+    if (options.previous?.size) log.log(`Matching archive bytes left unchanged in cloned files: ${bytes(reusedBytes)}. Actual disk savings depend on the drive.`)
     let verificationError: string | undefined
     if (signal?.aborted) verificationError = 'The backup was canceled.'
     else if (saved === documents.length) {
