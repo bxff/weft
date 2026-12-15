@@ -93,6 +93,28 @@ impl Journal {
                 .is_some_and(|b| crate::ink::framed(&b)))
     }
 
+    pub fn initialized_file(&self, pin: &str, key: &str, bytes: &[u8]) -> io::Result<bool> {
+        if !matches!(key, "content" | "pagedata") {
+            return Ok(false);
+        }
+        let Some(old) = self.read_entry(pin, key)? else {
+            return Ok(false);
+        };
+        if key == "content" {
+            return Ok(crate::catalogue::initialized_view(&old, bytes).is_some());
+        }
+        // Xochitl spells a blank PDF template as either an empty line or
+        // "Blank". A different count or any named template is significant.
+        let blanks = |v: &[u8]| {
+            std::str::from_utf8(v)
+                .ok()
+                .filter(|s| s.ends_with('\n') && s.lines().all(|l| matches!(l, "" | "Blank")))
+                .map(|s| s.lines().count())
+        };
+        Ok(blanks(&old).is_some_and(|n| Some(n) == blanks(bytes))
+            && self.history.version(pin, "pdf").is_some())
+    }
+
     /// First enrollment can extend a verified snapshot, never remove files.
     /// Accept added pages, first annotations and their bound images.
     /// A stopped stock inventory can also prove an independent page order.
@@ -130,11 +152,29 @@ impl Journal {
         let content = read("content")?;
         let pages = crate::catalogue::document_pages(&content).map_err(io::Error::other)?;
         let mut pending = false;
-        let inserted = if old == content || crate::catalogue::same_catalogue(&old, &content) {
+        let inserted = if old == content
+            || crate::catalogue::same_catalogue(&old, &content)
+            || crate::catalogue::initialized_view(&old, &content).is_some()
+        {
             std::collections::HashSet::new()
         } else {
-            let Some(changes) = crate::catalogue::check_catalogue(&old, &content) else {
-                return Ok(false);
+            let changes = match crate::catalogue::check_catalogue(&old, &content) {
+                Some(changes) => changes,
+                None if stock_base.is_some() => {
+                    // A different catalogue is private until a later match.
+                    // Still validate new ink against both page lists below.
+                    let before =
+                        crate::catalogue::document_pages(&old).map_err(io::Error::other)?;
+                    if added
+                        .iter()
+                        .any(|k| k.contains('/') && !before.iter().any(|id| id == page(k)))
+                    {
+                        return Ok(false);
+                    }
+                    pending = true;
+                    Default::default()
+                }
+                None => return Ok(false),
             };
             if changes
                 .added
@@ -146,7 +186,7 @@ impl Journal {
             // An independent order or cover needs the registered catalogue.
             // A later pin can still anchor extra sheets in their existing order.
             if let Some(base) = stock_base {
-                pending = !changes.retired.is_empty();
+                pending |= !changes.retired.is_empty();
                 if !self.matches_entry(base, "content", &old) {
                     let before =
                         crate::catalogue::document_pages(&old).map_err(io::Error::other)?;
@@ -159,6 +199,9 @@ impl Journal {
             changes.added
         };
         let mut extra = added.clone();
+        if stock_base.is_some() && extra.remove("pagedata") {
+            pending = true;
+        }
         let mut missing_ink = BTreeSet::new();
         let mut missing_image = false;
         let affected: BTreeSet<_> = added.iter().map(|key| page(key)).collect();
@@ -960,10 +1003,14 @@ fn a_stock_cover_change_can_include_first_ink() -> io::Result<()> {
         [
             Ok(("content".into(), serde_json::to_vec(&content)?)),
             Ok(("pdf".into(), b"%PDF".to_vec())),
+            Ok(("pagedata".into(), b"\n\n".to_vec())),
         ],
         || Ok(()),
     )?;
     let tip = log.history.head(&branch).unwrap();
+    assert!(log.initialized_file(&tip, "pagedata", b"Blank\nBlank\n")?);
+    assert!(!log.initialized_file(&tip, "pagedata", b"Blank\n")?);
+    assert!(!log.initialized_file(&tip, "pagedata", b"Blank\nGrid\n")?);
     let key = format!("{a}/ink");
     content["coverPageNumber"] = 1.into();
     for added in [BTreeSet::new(), BTreeSet::from([key.as_str()])] {

@@ -675,9 +675,17 @@ fn matching_snapshot<'a>(
                 } else if !matches!(mode, Snapshot::Exact)
                     && (added.contains(key.as_str())
                         || log.independent_file(pin, &key, &bytes)?
+                        || log.initialized_file(pin, &key, &bytes)?
                         || key == "metadata" && log.enrollment_metadata(pin, &bytes)?)
                 {
                     independent.push(key.clone());
+                } else if matches!(mode, Snapshot::Stock)
+                    && matches!(key.as_str(), "metadata" | "content" | "pagedata")
+                {
+                    // A valid but divergent stock listing is not a base for
+                    // installation. Preserve it privately, then let rm-sync
+                    // fetch updates. Keep checking the actual ink and assets.
+                    *partial = true;
                 } else {
                     candidates.remove(i);
                 }
@@ -917,19 +925,35 @@ impl Notebook {
             local.fork(&mut journal, None)?;
         }
         let mut private = Files::new();
+        let mut missing = BTreeMap::new();
         if self.kind.is_some() {
             let (path, stamp) = files.get("content").ok_or_else(invalid)?;
             let content = serde_json::from_slice(&read_stamped(path, stamp)?)?;
-            weft_revisions::catalogue::complete(&content, self.kind.as_deref(), |key| {
-                files.contains_key(key)
-            })
-            .map_err(|e| {
+            let has = |key: &str| files.contains_key(key);
+            let incomplete_book = |e: &'static str| {
                 if local.stock.is_some() {
                     io::Error::from(io::ErrorKind::WouldBlock)
                 } else {
                     io::Error::other(e)
                 }
-            })?;
+            };
+            if enrolling && self.kind.as_deref() == Some("notebook") {
+                let (kind, pages) = weft_revisions::catalogue::inventory_kind(&content, has)
+                    .map_err(incomplete_book)?;
+                if kind != "notebook" {
+                    return Err(incomplete_book("Notebook type changed"));
+                }
+                for page in pages {
+                    let key = format!("{page}/ink");
+                    if !has(&key) {
+                        let blank = weft_revisions::ink::empty_page(&page).ok_or_else(invalid)?;
+                        missing.insert(key, blank);
+                    }
+                }
+            } else {
+                weft_revisions::catalogue::complete(&content, self.kind.as_deref(), has)
+                    .map_err(incomplete_book)?;
+            }
             if local.stock.is_none() && writer.is_some() {
                 let retired = journal.retired_originals(&self.library, &content)?;
                 private = files
@@ -939,7 +963,7 @@ impl Notebook {
                     .collect();
             }
         }
-        let verify = || {
+        let verify = |files: &Files| {
             let current = inventory(root, &self.document)?;
             if current.len() != files.len() + private.len()
                 || files
@@ -962,7 +986,7 @@ impl Notebook {
             if let Some(history) = private_log(&root, path, key, changed)? {
                 archive_files(history, &private, || {
                     journal.check_root()?;
-                    verify()
+                    verify(&files)
                 })?;
             }
         }
@@ -993,7 +1017,13 @@ impl Notebook {
             let intermediate = if let Some(first) = &candidates.first {
                 let document = ("document".to_owned(), self.document.as_bytes().to_vec());
                 let prior = Files::new();
-                let local = std::iter::once(Ok(document)).chain(changed_files(&files, &prior));
+                let local = std::iter::once(Ok(document))
+                    .chain(changed_files(&files, &prior))
+                    .chain(
+                        missing
+                            .iter()
+                            .map(|(key, blank)| Ok((key.clone(), blank.clone()))),
+                    );
                 journal
                     .enrollment_point(first, &candidates.selected, local)?
                     .filter(|id| *id != first && *id != candidates.selected)
@@ -1014,7 +1044,12 @@ impl Notebook {
                 // A sparse PDF is complete without ink, but the registered
                 // copy can have an annotation still in transit. Check every
                 // present byte before allowing stock to fetch missing files.
-                let mut partial = !expected.is_subset(&keys);
+                let mut partial = missing
+                    .iter()
+                    .any(|(k, v)| !journal.matches_entry(pin, k, v))
+                    || expected
+                        .difference(&keys)
+                        .any(|key| !missing.contains_key(*key));
                 if partial && local.stock.is_none() {
                     continue;
                 }
@@ -1056,7 +1091,27 @@ impl Notebook {
             let (selected, independent) = matching_snapshot(&journal, pins, inputs, mode)?;
             candidates.selected = selected.to_owned();
             let selected = candidates.selected.as_str();
-            verify()?;
+            verify(&files)?;
+            // The exact selected revision proves a never-materialized blank.
+            // Create it without replacement so the normal delivery path has
+            // its real parent bytes, even on a restart or concurrent pen save.
+            for (key, bytes) in missing {
+                if !journal.verify_entry(selected, &key, &bytes)? {
+                    return Err(invalid());
+                }
+                let path = delivery::native_file(store, &self.document, &key, &bytes)?.1;
+                let folder = root.join(&self.document);
+                if restore::absent(&folder)? {
+                    fs::create_dir(&folder)?;
+                    sync_directory(root)?;
+                }
+                crate::store::install_new_file(&path, &bytes, 0o666, || verify(&files))?;
+                add(&mut files, key.clone(), path)?;
+                let (path, stamp) = &files[&key];
+                if read_stamped(path, stamp)? != bytes {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+            }
             if !independent.is_empty() {
                 let writer = writer.ok_or_else(invalid)?;
                 if local.stock.is_some() {
@@ -1070,7 +1125,7 @@ impl Notebook {
                     let (path, stamp) = &files[&key];
                     Ok((key, read_stamped(path, stamp)?))
                 });
-                journal.capture(writer, inputs, verify)?;
+                journal.capture(writer, inputs, || verify(&files))?;
                 files.append(&mut private);
                 self.stamps = files;
                 local.wake.notify_one();
@@ -1086,7 +1141,7 @@ impl Notebook {
                 .head(branch)
                 .is_none()
                 .then(|| Ok(("document".into(), self.document.as_bytes().to_vec())));
-            journal.capture(branch, first.into_iter().chain(inputs), verify)?;
+            journal.capture(branch, first.into_iter().chain(inputs), || verify(&files))?;
             None
         };
         if enrolling || start == 0 {
@@ -1375,6 +1430,67 @@ mod tests {
         let tip = log.history().head(&book(2).library).unwrap();
         assert_eq!(log.read(&tip, "document")?.unwrap(), doc.as_bytes());
         assert_eq!(fs::read(&bad)?, b"unavailable");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enrollment_materializes_only_a_proven_empty_page_before_remote_ink() -> io::Result<()>
+    {
+        let doc = "00000000-1111-2222-3333-444444444444";
+        let page = "00000000-1111-2222-3333-444444444445";
+        let key = format!("{page}/ink");
+        let main = "01".repeat(16);
+        let writer = "02".repeat(16);
+        let root = tempfile::tempdir()?;
+        let home = tempfile::tempdir()?;
+        let state = test_state(Store::new(root.path().canonicalize()?));
+        let mut log = Journal::open(home.path(), Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+        let blank = weft_revisions::ink::empty_page(page).unwrap();
+        let metadata = br#"{"type":"DocumentType","parent":"","visibleName":"Book"}"#;
+        let content = serde_json::to_vec(
+            &serde_json::json!({"fileType":"notebook","formatVersion":1,"pages":[page]}),
+        )?;
+        fs::write(root.path().join(format!("{doc}.content")), &content)?;
+        fs::write(root.path().join(format!("{doc}.metadata")), metadata)?;
+        let ink = include_bytes!("../../../fixtures/ferrari-bridge-real-page.rm");
+        log.capture(
+            &main,
+            [
+                Ok(("document".into(), doc.as_bytes().to_vec())),
+                Ok(("metadata".into(), metadata.to_vec())),
+                Ok(("content".into(), content)),
+                Ok((key.clone(), blank.clone())),
+            ],
+            || Ok(()),
+        )?;
+        let base = log.history().head(&main).unwrap();
+        log.receive(&base, &log.packet(&base)?, &main, "new")?;
+        log.capture(&main, [Ok((key.clone(), ink.to_vec()))], || Ok(()))?;
+        let next = log.history().head(&main).unwrap();
+        log.receive(&next, &log.packet(&next)?, &main, &base)?;
+        let local = Local {
+            state: &state,
+            writer: Some(&writer),
+            stock: None,
+            wake: &tokio::sync::Notify::new(),
+            deliver: true,
+        };
+        let mut book = Notebook {
+            document: doc.into(),
+            library: main.clone(),
+            kind: Some("notebook".into()),
+            journal: Arc::new(Mutex::new(log)),
+            relay: None,
+            stamps: Files::new(),
+            indexed: None,
+        };
+        let path = state.store.page_path(doc, page);
+        assert!(book.join(local, &next, false).await.is_err());
+        assert!(!path.exists());
+        assert!(book.join(local, &base, false).await?);
+        assert_eq!(fs::read(&path)?, blank);
+        book.update(local).await?;
+        assert_eq!(fs::read(path)?, ink);
         Ok(())
     }
 

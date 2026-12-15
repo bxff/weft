@@ -247,15 +247,24 @@ impl Directory {
                     files.and_then(|f| f.siblings.get("metadata")),
                 )
             };
-            local.remove(doc);
             match action {
-                Ok(installed) => changed |= installed,
+                Ok(installed) => {
+                    local.remove(doc);
+                    changed |= installed;
+                }
                 Err(e) => {
                     if e.kind() == io::ErrorKind::FileTooLarge {
                         self.offline.0.lock().unwrap().skipped[1].insert(doc.clone(), true);
                     }
                     result = Err(e);
                 }
+            }
+        }
+        // A failed inspection or capture cannot count as confirmed even
+        // when the editor writer is current and private archival must wait.
+        for doc in local.keys() {
+            if let Some(Some(book)) = self.opened.get_mut(doc) {
+                book.stock_pending = true;
             }
         }
         result?;
@@ -270,9 +279,6 @@ impl Directory {
             for (doc, native) in &local {
                 if native.blocked || !native.markers.is_empty() {
                     return Err(invalid());
-                }
-                if let Some(Some(book)) = self.opened.get_mut(doc) {
-                    book.stock_pending = true;
                 }
                 self.keep_partial(doc, &state.store, &native.siblings, current)?;
             }
@@ -1199,7 +1205,7 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
     let second = "20000000-1111-2222-3333-444444444444";
     let page = "10000000-1111-2222-3333-444444444444";
     let ink = include_bytes!("../../../../../fixtures/ferrari-bridge-real-page.rm");
-    for stage in 0..11 {
+    for stage in 0..12 {
         let tmp = tempfile::tempdir()?;
         let live = tempfile::tempdir()?;
         let root = live.path();
@@ -1421,6 +1427,34 @@ async fn resume_stock_install_and_keep_syncing_before_publication() -> io::Resul
                 "remote/metadata",
                 metadata.as_bytes()
             )));
+            continue;
+        }
+        if stage == 11 {
+            // A different catalogue must neither replace the live one nor
+            // prevent stock from fetching other files. A later match joins.
+            let mut other: serde_json::Value = serde_json::from_slice(content)?;
+            other["orientation"] = "landscape".into();
+            let changed = serde_json::to_vec(&other)?;
+            let path = root.join(format!("{doc}.content"));
+            fs::write(&path, &changed)?;
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join(format!("{second}.rm")), ink)?;
+            fs::write(root.join(format!("{doc}.metadata")), metadata)?;
+            for baseline in [false, true] {
+                assert!(!scan(&mut dir, baseline).await?);
+                assert!(log.lock().unwrap().history().head(&writer).is_none());
+                assert_eq!(fs::read(&path)?, changed);
+            }
+            let (_, saved) = dir
+                .local_history("stock-partial", &dir.relay.writer, doc, true)?
+                .unwrap();
+            assert!(saved
+                .ids()
+                .any(|id| saved.matches_entry(id, "content", &changed)));
+            drop(saved);
+            fs::write(&path, content)?;
+            scan(&mut dir, true).await?;
+            assert!(log.lock().unwrap().history().head(&writer).is_some());
             continue;
         }
         if stage == 8 {

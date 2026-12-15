@@ -184,7 +184,7 @@ impl Writer {
 
 // Same v6 empty layer as RmDocument.empty. Source pages have no .rm
 // until the first annotation. Every reader uses the page ID for its author.
-pub(crate) fn empty_page(page: &str) -> Option<Vec<u8>> {
+pub fn empty_page(page: &str) -> Option<Vec<u8>> {
     let mut id = [0; 16];
     hex::decode_to_slice(page.replace('-', ""), &mut id).ok()?;
     Some(blank(&[uuid(id)]).data)

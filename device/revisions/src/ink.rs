@@ -70,13 +70,13 @@ fn pen_payload(data: &mut &[u8], version: u8, erasers: bool) -> Option<()> {
 }
 
 mod native;
+pub use native::empty_page;
 pub(crate) use native::images::PhotoErases;
 #[cfg(unix)]
 pub(crate) use native::{appended_to, erased_new, extended_parent};
 pub(crate) use native::{
-    empty_page, line_changes, live_lines, merge as reconcile, merge_recording, observe_from,
-    offline_undo, retire_lines, unused_aliases, uuid_string, LineChanges, Observation, Origin,
-    Portable,
+    line_changes, live_lines, merge as reconcile, merge_recording, observe_from, offline_undo,
+    retire_lines, unused_aliases, uuid_string, LineChanges, Observation, Origin, Portable,
 };
 
 /// Legacy pages have no v6 image bindings. A malformed v6 page must not
