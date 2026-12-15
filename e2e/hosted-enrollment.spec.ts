@@ -165,7 +165,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     await expect(progress.locator('path')).toHaveCount(0)
                     await expect(progress.locator('circle').last()).toHaveAttribute('stroke-dashoffset', String(100 * (total - done) / total))
                 }
-                await expect(page.getByText(/16 reMarkable copies pending/)).toBeVisible()
+                await expect(page.getByRole('tooltip')).toContainText(/reMarkable pending\s*16/)
                 await page.getByRole('button', { name: /Tablet awake/ }).press('Escape')
                 await expect(page.getByRole('tooltip')).toBeHidden()
                 const column = (await page.locator('.wf-library-toolbar').boundingBox())!
