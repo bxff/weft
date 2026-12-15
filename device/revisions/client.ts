@@ -517,7 +517,7 @@ export class Library {
                 if (pending > scanned || data[0] === 2 && scanned > 0 && !pending) continue
                 const phase = ageMs > 150_000 ? 'disconnected' : !data[0] ? 'checking'
                     : data[0] === 2 ? 'oversized' : pending ? 'syncing' : scanned ? 'synced' : 'empty'
-                const counted = data[0] === 1 || scanned > 0 && data[0] === 2
+                const counted = data[0] === 1 || scanned > 0
                 result.push({ device, ageMs, phase, ...(counted && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result

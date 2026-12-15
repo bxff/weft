@@ -764,6 +764,74 @@ pub(crate) fn same_catalogue(left: &[u8], right: &[u8]) -> bool {
     matches!(views(left, right), Ok(Some(_)))
 }
 
+// First open in Xochitl can fill in default view fields and stamp a
+// generated page with a tablet author. Only accept the same page registers,
+// including templates and positions. Keep both versions in the journal.
+pub(crate) fn initialized_view(prior: &[u8], incoming: &[u8]) -> Option<()> {
+    let mut before: Value = serde_json::from_slice(prior).ok()?;
+    let after: Value = serde_json::from_slice(incoming).ok()?;
+    let ids = live_order(&after)?;
+    if ids != live_order(&before)? || after["pageCount"].as_u64()? != ids.len() as u64 {
+        return None;
+    }
+    if before["pageCount"].as_u64()? < ids.len() as u64 {
+        before["pageCount"] = after["pageCount"].clone();
+        return (before == after).then_some(());
+    }
+    let (mut a, old) = structure(before, true)?;
+    let (mut b, new) = structure(after, true)?;
+    if old.len() != 1 || !old.contains(&ids[0]) || !old.is_subset(&new) {
+        return None;
+    }
+    for (field, empty) in [
+        ("fontName", json!("")),
+        ("documentMetadata", json!({})),
+        ("pageTags", json!([])),
+    ] {
+        if a.get(field).is_none() && b.get(field) == Some(&empty) {
+            b.as_object_mut()?.remove(field);
+        }
+    }
+    for field in [
+        "customZoomCenterX",
+        "customZoomCenterY",
+        "customZoomOrientation",
+        "customZoomPageHeight",
+        "customZoomPageWidth",
+        "customZoomScale",
+        "zoomMode",
+    ] {
+        if a.get(field).is_none() {
+            if let Some(value) = b.as_object_mut()?.remove(field) {
+                let valid = match field {
+                    "customZoomOrientation" => matches!(value.as_str()?, "portrait" | "landscape"),
+                    "zoomMode" => value == "bestFit",
+                    "customZoomCenterX" | "customZoomCenterY" => value.is_number(),
+                    _ => value.as_f64()? > 0.,
+                };
+                if !valid {
+                    return None;
+                }
+            }
+        }
+    }
+    for doc in [&mut a, &mut b] {
+        let pages = doc["cPages"]["pages"].as_array_mut()?;
+        if pages.len() != ids.len() {
+            return None;
+        }
+        for page in pages {
+            let idx = page["idx"].as_object_mut()?.remove("timestamp")?;
+            let template = page["template"].as_object_mut()?.remove("timestamp")?;
+            let author = idx.as_str()?.strip_suffix(":2")?;
+            if author == "0" || template.as_str()?.strip_suffix(":1")? != author {
+                return None;
+            }
+        }
+    }
+    (a == b).then_some(())
+}
+
 // A page turn can overtake the installation of a joined catalogue.
 // The writer's own structural registers and author slots must be intact.
 pub(crate) fn same_native_structure(left: &[u8], right: &[u8]) -> bool {
@@ -1049,7 +1117,7 @@ pub(crate) fn join_appends(base: &[u8], live: &[u8], draft: &[u8]) -> Option<Vec
 
 // Compare by page ID. Several edits can arrive together after a tablet reconnects.
 pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
-    if same_page_structure(prior, next).ok()? {
+    if initialized_view(prior, next).is_some() || same_page_structure(prior, next).ok()? {
         return Some(PageChanges::default());
     }
     let mut old: Value = serde_json::from_slice(prior).ok()?;
@@ -1154,30 +1222,39 @@ pub fn check_catalogue(prior: &[u8], next: &[u8]) -> Option<PageChanges> {
     (old == new && before.is_empty() && !clocks.is_empty()).then_some(changes)
 }
 
+/// Identify a directory member while its ink may still be downloading.
+/// This validates the catalogue and source, never permission to publish a save.
+pub fn inventory_kind(
+    content: &Value,
+    has: impl Fn(&str) -> bool,
+) -> Result<(&str, Vec<String>), &'static str> {
+    let pages = document_order(content).ok_or(crate::INVALID)?;
+    let (pdf, epub) = (has("pdf"), has("epub"));
+    let actual = document_kind(content).ok_or(crate::INVALID)?;
+    let ready = match actual {
+        "notebook" => {
+            !pdf && !epub
+                && content
+                    .get("pageCount")
+                    .is_none_or(|n| n.as_u64().is_some_and(|n| n <= pages.len() as u64))
+        }
+        "pdf" => pdf && !epub,
+        "epub" => epub,
+        _ => false,
+    };
+    ready.then_some((actual, pages)).ok_or(crate::INVALID)
+}
+
 // A PDF or EPUB can have pages with no annotations.
 pub fn complete(
     content: &Value,
     kind: Option<&str>,
     has: impl Fn(&str) -> bool,
 ) -> Result<(), &'static str> {
-    let pages = document_order(content).ok_or(crate::INVALID)?;
-    let (pdf, epub) = (has("pdf"), has("epub"));
-    let actual = document_kind(content).ok_or(crate::INVALID)?;
-    let ready = match actual {
-        "notebook" => {
-            // The counter may lag an insertion. Check every listed file,
-            // and wait if the tablet says more pages are still to come.
-            !pdf && !epub
-                && content
-                    .get("pageCount")
-                    .is_none_or(|n| n.as_u64().is_some_and(|n| n <= pages.len() as u64))
-                && pages.iter().all(|id| has(&format!("{id}/ink")))
-        }
-        "pdf" => pdf && !epub,
-        "epub" => epub,
-        _ => false,
-    };
-    if !ready || kind.is_some_and(|k| k != actual) {
+    let (actual, pages) = inventory_kind(content, &has)?;
+    if kind.is_some_and(|k| k != actual)
+        || actual == "notebook" && pages.iter().any(|id| !has(&format!("{id}/ink")))
+    {
         return Err(crate::INVALID);
     }
     Ok(())
@@ -1473,6 +1550,73 @@ pub(crate) fn merge_metadata(
     } else {
         serde_json::to_vec(&result).ok()
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn first_open_preserves_page_identity_template_and_clock() -> std::io::Result<()> {
+    let page = "40000000-0000-0000-0000-000000000000";
+    let author = "50000000-0000-0000-0000-000000000000";
+    let mut doc = json!({"fileType":"notebook","formatVersion":2,"pageCount":1,
+        "cPages":{"uuids":[{"first":page,"second":1}],"pages":[{"id":page,
+            "idx":{"timestamp":"1:2","value":"ba"},"template":{"timestamp":"1:1","value":"Blank"}}]}});
+    let old = doc.to_string();
+    let accepts = |v: &Value| initialized_view(old.as_bytes(), v.to_string().as_bytes()).is_some();
+    doc["cPages"]["uuids"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"first":author,"second":2}));
+    doc["cPages"]["pages"][0]["idx"]["timestamp"] = "2:2".into();
+    doc["cPages"]["pages"][0]["template"]["timestamp"] = "2:1".into();
+    doc["zoomMode"] = "bestFit".into();
+    doc["pageTags"] = json!([]);
+    assert!(accepts(&doc));
+    // The same transition must propagate through the journal and install
+    // on a second writer, not just pass the first tablet's enrollment.
+    let home = tempfile::tempdir()?;
+    let mut log =
+        crate::Journal::open(home.path(), crate::Vault::new(&[1; 16], &[2; 32]).unwrap())?;
+    let [live, reader, tablet] = [1, 2, 3].map(|i| format!("{i:02}").repeat(16));
+    log.capture(
+        &live,
+        [Ok(("content".into(), old.as_bytes().to_vec()))],
+        || Ok(()),
+    )?;
+    let base = log.history().head(&live).unwrap();
+    log.receive(&base, &log.packet(&base)?, &live, "new")?;
+    log.fork_writer(&reader, Some(&base))?;
+    log.fork_import(&tablet, &base)?;
+    let fork = log.history().head(&tablet).unwrap();
+    log.receive(&fork, &log.packet(&fork)?, &tablet, &base)?;
+    let opened = doc.to_string();
+    log.capture(
+        &tablet,
+        [Ok(("content".into(), opened.as_bytes().to_vec()))],
+        || Ok(()),
+    )?;
+    let tip = log.history().head(&tablet).unwrap();
+    log.receive(&tip, &log.packet(&tip)?, &tablet, &fork)?;
+    let (_, packet) = log.prepare_merge(&tip)?.unwrap();
+    let merged = crate::Vault::id(&packet);
+    log.receive(&merged, &packet, &live, &base)?;
+    let install = log.delivery(&reader, false)?.unwrap();
+    assert!(log.matches_entry(&install.source, "content", opened.as_bytes()));
+    assert!(log
+        .installation_pages(&install, old.as_bytes(), opened.as_bytes())
+        .is_some());
+    for (path, value) in [
+        ("/cPages/pages/0/id", author),
+        ("/cPages/pages/0/template/value", "Grid"),
+        ("/cPages/pages/0/idx/timestamp", "2:3"),
+        ("/cPages/pages/0/idx/value", "bb"),
+    ] {
+        let mut changed = doc.clone();
+        *changed.pointer_mut(path).unwrap() = value.into();
+        assert!(!accepts(&changed));
+    }
+    doc["pageTags"] = json!([{"name":"Important"}]);
+    assert!(!accepts(&doc));
+    Ok(())
 }
 
 #[test]

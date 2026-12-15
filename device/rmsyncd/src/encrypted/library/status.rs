@@ -9,6 +9,7 @@ struct Counts {
     scanned: u32,
     pending: u32,
     oversized: bool,
+    checking: bool,
 }
 
 pub(super) struct Reports {
@@ -43,7 +44,11 @@ impl Reports {
                 }) {
                     let mut body = [0u8; 9];
                     if let Some(counts) = next {
-                        body[0] = if counts.oversized { 2 } else { 1 };
+                        body[0] = if counts.oversized {
+                            2
+                        } else {
+                            u8::from(!counts.checking)
+                        };
                         body[1..5].copy_from_slice(&counts.scanned.to_be_bytes());
                         body[5..].copy_from_slice(&counts.pending.to_be_bytes());
                     }
@@ -66,7 +71,7 @@ impl Reports {
 impl Directory {
     pub(super) fn report_status(&self, entries: &[Entry], publishing: bool) {
         let progress = self.offline.0.lock().unwrap();
-        if !progress.scanned || progress.stock_pending {
+        if !progress.scanned {
             // An oversized stock file can prevent a complete inventory.
             // Report the cause without claiming a total for the library.
             let blocked = progress
@@ -77,6 +82,7 @@ impl Directory {
                 scanned: 0,
                 pending: 0,
                 oversized: true,
+                checking: true,
             }));
             return;
         }
@@ -145,6 +151,9 @@ impl Directory {
             scanned: confirmed + pending,
             pending,
             oversized,
+            // Completed local captures can be shown during paired discovery.
+            // Never claim a final count before the stock scan succeeds.
+            checking: progress.stock_pending,
         }));
     }
 }

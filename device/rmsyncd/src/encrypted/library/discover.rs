@@ -45,9 +45,14 @@ fn parent(meta: &serde_json::Value) -> Option<&str> {
     meta["parent"].as_str().filter(|p| *p != "trash")
 }
 
-pub(super) fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
+fn catalogue_files(root: &Path, doc: &str) -> io::Result<(serde_json::Value, Files)> {
     let files = inventory(root, doc)?;
     let content: serde_json::Value = serde_json::from_slice(&read(&files["content"].0)?)?;
+    Ok((content, files))
+}
+
+pub(super) fn book_kind(root: &Path, doc: &str) -> io::Result<String> {
+    let (content, files) = catalogue_files(root, doc)?;
     weft_revisions::catalogue::complete(&content, None, |key| files.contains_key(key))
         .map_err(io::Error::other)?;
     Ok(weft_revisions::catalogue::document_kind(&content)
@@ -107,7 +112,16 @@ pub(super) fn check_import(root: PathBuf, entries: &[Entry]) -> io::Result<()> {
         let (listing, kind) = expected.remove(&doc).ok_or_else(invalid)?;
         let actual = match meta["type"].as_str() {
             Some("CollectionType") => None,
-            Some("DocumentType") => Some(book_kind(root, &doc)?),
+            Some("DocumentType") => {
+                // Compare membership here. Enrollment still requires every notebook
+                // page before it can start a branch or install anything over it.
+                let (content, files) = catalogue_files(root, &doc)?;
+                let (kind, _) = weft_revisions::catalogue::inventory_kind(&content, |key| {
+                    files.contains_key(key)
+                })
+                .map_err(io::Error::other)?;
+                Some(kind.to_owned())
+            }
             _ => return Err(invalid()),
         };
         if Listing::read(&meta).as_ref() != Some(&listing) || kind != actual.as_deref() {
@@ -737,6 +751,10 @@ fn import_verifies_implicit_notebooks_without_changing_tablet_files() -> io::Res
         check()?;
         assert_eq!(fs::read(&file)?, bytes.as_bytes());
     }
+    fs::remove_file(root.join(doc).join(format!("{page}.rm")))?;
+    check()?;
+    assert!(book_kind(root, doc).is_err());
+    assert!(!root.join(doc).join(format!("{page}.rm")).exists());
     fs::write(root.join(format!("{doc}.pdf")), b"source")?;
     assert!(check().is_err());
     Ok(())
