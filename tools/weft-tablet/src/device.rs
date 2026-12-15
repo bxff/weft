@@ -19,10 +19,16 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         }
         ("read-display-state", []) => println!("{}", display_state().await?),
         ("read-orientation", []) => println!("{}", rotation(model, "auto").await?),
-        ("hold-kernel-awake", [duration]) => acquire_wake_lock(awake_duration(duration)?)?,
-        ("release-kernel-awake", [id]) if lease_id(id) => {
-            kernel_attribute("/sys/power/wake_unlock", id)?
+        ("watch-idle", [duration]) => {
+            if let Ok(result) = tokio::time::timeout(awake_duration(duration)?, watch_idle()).await
+            {
+                result?;
+            }
         }
+        ("hold-awake" | "hold-kernel-awake", [duration]) => {
+            acquire_wake_lock(awake_duration(duration)?).await?
+        }
+        ("release-kernel-awake", [id]) if lease_id(id) => release_wake_lock(id).await?,
         ("kernel-power-log", []) => power_log().await?,
         ("native-export", _) => native_export(args).await?,
         ("capture", [] | [_]) => {
@@ -147,7 +153,39 @@ async fn change_display(sleep: bool) -> Result<()> {
     bail!("power-button press sent, but the requested display state was not observed")
 }
 
-fn acquire_wake_lock(duration: Duration) -> Result<()> {
+// Xochitl can blank the display even though Linux stays awake. Follow only
+// new events and recheck the current display under the normal input lock.
+async fn watch_idle() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut journal = process::command("journalctl")
+        .args([
+            "-b",
+            "-u",
+            "xochitl.service",
+            "-f",
+            "-n0",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,_PID",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(journal.stdout.take().context("no journal stream")?).lines();
+    let mut idle = crate::idle::Idle::default();
+    while let Some(line) = lines.next_line().await? {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_micros() as u64;
+        if idle.wake(&line, now) {
+            if let Err(error) = change_display(false).await {
+                eprintln!("could not restore the display after idle sleep: {error}");
+            }
+        }
+    }
+    bail!("display journal stopped")
+}
+
+async fn acquire_wake_lock(duration: Duration) -> Result<()> {
     let mut random = [0_u8; 12];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let id = format!(
@@ -162,11 +200,96 @@ fn acquire_wake_lock(duration: Duration) -> Result<()> {
         "/sys/power/wake_lock",
         &format!("{id} {}", duration.as_nanos()),
     )?;
+    if let Err(error) = inhibit_sleep(&id, duration).await {
+        // Listing inhibitors can itself be the failing operation. Always
+        // attempt both halves of rollback, even if one is unavailable.
+        let stopped = stop_inhibitor(&id).await;
+        let unlocked = release_kernel(&id);
+        if let Err(cleanup) = stopped.and(unlocked) {
+            return Err(error.context(format!(
+                "could not inhibit sleep or confirm cleanup for {id}: {cleanup:#}"
+            )));
+        }
+        return Err(error.context("could not inhibit system sleep"));
+    }
     println!(
         "{}",
         serde_json::json!({"id": id, "duration": humantime::format_duration(duration).to_string()})
     );
     Ok(())
+}
+
+// Xochitl can ask logind to suspend even with a kernel wake lock. Give each
+// caller an independent timed service so holds survive SSH disconnects.
+async fn inhibit_sleep(id: &str, duration: Duration) -> Result<()> {
+    process::check(
+        process::command("systemd-run").args([
+            "--quiet",
+            "--collect",
+            "--service-type=exec",
+            &format!("--unit={id}"),
+            &format!("--property=RuntimeMaxSec={}", duration.as_secs() + 2),
+            "/usr/bin/systemd-inhibit",
+            "--what=idle:sleep",
+            "--mode=block",
+            &format!("--who={id}"),
+            "--why=Weft tablet session",
+            std::env::current_exe()?
+                .to_str()
+                .context("invalid helper path")?,
+            "watch-idle",
+            &format!("{}ns", duration.as_nanos()),
+        ]),
+        Duration::from_secs(5),
+    )
+    .await?;
+    // The service can start before logind has granted the lock.
+    for _ in 0..10 {
+        if inhibited(id).await? {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    bail!("no sleep inhibitor registered for {id}")
+}
+
+async fn inhibited(id: &str) -> Result<bool> {
+    let result = process::output(
+        process::command("systemd-inhibit").args(["--list", "--no-pager"]),
+        Duration::from_secs(2),
+    )
+    .await?;
+    ensure!(result.status.success(), "could not list sleep inhibitors");
+    Ok(String::from_utf8_lossy(&result.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(id)))
+}
+
+fn release_kernel(id: &str) -> Result<()> {
+    // Older leases only held the kernel lock. Either half may already have expired.
+    if fs::read_to_string("/sys/power/wake_lock")?
+        .split_whitespace()
+        .any(|s| s == id)
+    {
+        kernel_attribute("/sys/power/wake_unlock", id)?;
+    }
+    Ok(())
+}
+
+async fn stop_inhibitor(id: &str) -> Result<()> {
+    process::check(
+        process::command("systemctl").args(["stop", &format!("{id}.service")]),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn release_wake_lock(id: &str) -> Result<()> {
+    let unlocked = release_kernel(id);
+    if inhibited(id).await.unwrap_or(true) {
+        stop_inhibitor(id).await?;
+    }
+    unlocked
 }
 
 fn kernel_attribute(path: &str, value: &str) -> Result<()> {
@@ -194,6 +317,12 @@ async fn power_log() -> Result<()> {
             println!("active developer wake lock: {id}");
         }
     }
+    println!("System sleep inhibitors");
+    process::check(
+        process::command("systemd-inhibit").args(["--list", "--no-pager"]),
+        Duration::from_secs(3),
+    )
+    .await?;
     println!("Recent kernel power events");
     process::check(process::command("sh").args(["-c", r#"journalctl -k -b -o short-iso --no-pager --quiet |
 awk '/PM: suspend|PM: Triggering wakeup|sleep-monitor: Exit|PM: hibernation/ {print}' | tail -n 20"#]),
