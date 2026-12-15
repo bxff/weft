@@ -3,7 +3,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs, writeFile } from 'node:fs/promises'
 import { get, request, type IncomingMessage, type RequestOptions } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { addAbortSignal, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { crc32 } from 'node:zlib'
@@ -145,11 +145,9 @@ function requestUsb(
         }
         const req = upload ? request(origin + path, { ...options, method: 'POST' }, onResponse)
             : get(origin + path, options, onResponse)
-        const connectTimer = setTimeout(() => req.destroy(Error('Could not connect to the stock USB interface')), 10_000)
+        // Bun can deliver the socket after it connects. A separate connect timer
+        // then aborts a healthy download while the tablet prepares a large ZIP.
         req.on('error', reject)
-        req.on('response', () => clearTimeout(connectTimer))
-        req.on('close', () => clearTimeout(connectTimer))
-        req.on('socket', (socket) => socket.once('connect', () => clearTimeout(connectTimer)))
         req.setTimeout(30_000, () => req.destroy(Error('USB transfer timed out (30 seconds without data)')))
         if (upload) {
             for (const part of upload.parts) req.write(part)
@@ -158,17 +156,26 @@ function requestUsb(
     })
 }
 
-export async function uploadStockArchive(origin: string, filename: string, archive: Buffer, signal?: AbortSignal) {
+function stockUpload(filename: string, size: number) {
     // The filename comes from a validated local backup path and cannot contain
     // header delimiters or control characters.
     const boundary = `weft-${randomUUID()}`
     const start = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`)
     const end = Buffer.from(`\r\n--${boundary}--\r\n`)
+    // Paper Pro rejects the entire multipart body at 100,000,000 bytes,
+    // including the UTF-8 filename. The boundary UUID always has the same length.
+    const length = start.length + size + end.length
+    return { boundary, start, end, length, tooLarge: length >= USB_IMPORT_LIMIT }
+}
+
+export async function uploadStockArchive(origin: string, filename: string, archive: Buffer, signal?: AbortSignal) {
+    const { boundary, start, end, length, tooLarge } = stockUpload(filename, archive.length)
+    if (tooLarge) throw Error('The USB upload must be smaller than 100 MB.')
     const response = await requestUsb(origin, '/upload', signal, {
         parts: [start, archive, end],
         headers: {
             'Content-Type': `multipart/form-data; boundary=${boundary}`,
-            'Content-Length': start.length + archive.length + end.length,
+            'Content-Length': length,
             Origin: origin,
             Referer: `${origin}/`,
         },
@@ -404,12 +411,14 @@ export function usbImportBlocker(backup: BackupReport, toRoot = false) {
             problems.push(`USB restore cannot verify the document type for ${displayStockPath(document.sourcePath)}.`)
         }
     }
-    const large = backup.documents.filter(doc => (doc.archiveBytes ?? 0) > USB_IMPORT_LIMIT)
+    const large = backup.documents.flatMap(({ document, archiveBytes }) => {
+        if (!archiveBytes) return []
+        const upload = stockUpload(basename(document.localPath), archiveBytes)
+        return upload.tooLarge ? [`  ${displayStockPath(document.sourcePath)} (${bytes(upload.length)} to upload)`] : []
+    })
     if (large.length) {
-        problems.push('USB restore cannot import this backup. These files exceed the 100 MB limit.')
-        for (const { document, archiveBytes } of large) {
-            problems.push(`  ${displayStockPath(document.sourcePath)} (${bytes(archiveBytes!)})`)
-        }
+        problems.push('USB restore blocked. These uploads reach the 100 MB limit including the file name and form data.')
+        problems.push(large.join('\n'))
     }
     if (!toRoot) {
         // Backup disambiguates local names. Stock restore matches the original
@@ -511,12 +520,12 @@ export async function saveStockBackup(options: {
         try {
             const archive = await exportDocument(origin, output, document, signal)
             const { archiveBytes } = archive
-            const overUsbImportLimit = archiveBytes > USB_IMPORT_LIMIT
+            const overUsbImportLimit = stockUpload(basename(document.localPath), archiveBytes).tooLarge
             results.push({ document, ...archive, overUsbImportLimit })
             total += archiveBytes
             saved++
             if (overUsbImportLimit) overLimit++
-            log.log(`${prefix}: saved ${bytes(archiveBytes)}${overUsbImportLimit ? ' (over the documented 100 MB USB import limit)' : ''}.`)
+            log.log(`${prefix}: saved ${bytes(archiveBytes)}${overUsbImportLimit ? ' (too large to restore over USB)' : ''}.`)
         } catch (error) {
             results.push({ document, error: describe(error) })
             log.error(`${prefix}: NOT backed up: ${describe(error)}`)
@@ -563,10 +572,13 @@ export async function saveStockBackup(options: {
     log.log(`Saved ${saved} of ${documents.length} file(s), ${bytes(total)}, to ${output}.`)
     log.log(`Report: ${report}`)
     if (verificationError) log.error(verificationError)
+    for (const { document, error } of results) {
+        if (error) log.error(`Not saved: ${displayStockPath(document.sourcePath)} — ${error}`)
+    }
     if (!downloadComplete) log.error('Backup incomplete. Do not enable Developer Mode until missing or changed files are protected.')
     const blocked = usbImportBlocker(manifest)
     if (blocked) log.error(`${blocked}\nDo not reset the tablet. Keep the original files and the backup.`)
-    else if (downloadComplete) log.log('Keep the tablet connected. Before resetting, check this folder with weft restore --before-reset --input BACKUP_FOLDER.')
+    else if (downloadComplete) log.log('All archives passed local checks. Keep the tablet connected and run weft restore --before-reset --input BACKUP_FOLDER before resetting.')
     return manifest
 }
 
@@ -586,7 +598,7 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal, co
             archiveSizes.some(size => !Number.isSafeInteger(size) || size! <= 0) ||
             !Number.isSafeInteger(manifest.totalArchiveBytes) ||
             manifest.totalArchiveBytes !== archiveSizes.reduce<number>((sum, size) => sum + size!, 0) ||
-            manifest.overUsbImportLimit !== archiveSizes.filter(size => size! > USB_IMPORT_LIMIT).length) {
+            manifest.overUsbImportLimit !== manifest.documents.filter(row => row.overUsbImportLimit).length) {
             throw Error('The completed backup manifest has inconsistent archive counts or sizes')
         }
     }
@@ -639,7 +651,8 @@ export async function verifyStockBackup(output: string, signal?: AbortSignal, co
             }
             signal?.throwIfAborted()
             totalArchiveBytes += archiveBytes
-            documents.push({ ...prior, archiveType, payloadDigest, overUsbImportLimit: archiveBytes > USB_IMPORT_LIMIT })
+            // Older manifests counted only the file. Always recalculate before restore.
+            documents.push({ ...prior, archiveType, payloadDigest, overUsbImportLimit: stockUpload(basename(document.localPath), archiveBytes).tooLarge })
         } catch (error) {
             documents.push({ document, error: describe(error) })
         }

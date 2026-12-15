@@ -187,7 +187,10 @@ test('saves native documents byte-for-byte, handles names and does not overwrite
         expect(await readFile(join(output, report.documents[1].document.localPath))).toEqual(secondBytes)
         expect(await readFile(join(output, report.documents[2].document.localPath))).toEqual(pdfBytes)
         expect(requests.filter((p) => p === '/documents/')).toHaveLength(2)
-        report.documents[2].archiveBytes = 100_000_000
+        // The Paper Pro accepts 99,999,999 bytes and rejects 100,000,000.
+        // Weft's multipart fields add 194 bytes plus the UTF-8 filename.
+        report.documents[2].document.localPath = 'library/AUX/筆.rmdoc'
+        report.documents[2].archiveBytes = 99_999_999 - 194 - Buffer.byteLength('筆.rmdoc')
         expect(usbImportBlocker(report)).toBeUndefined()
         report.documents[2].archiveBytes++
         for (const flat of [true, false]) expect(usbImportBlocker(report, flat)).toContain('"AUX" / "../annotated"')
@@ -272,7 +275,7 @@ test('a cut-off USB response does not leave a published or partial archive', asy
     }, async (origin, output) => {
         const result = await runCli(origin, '--output', output)
         expect(result.code).toBe(1)
-        expect(result.stderr).toContain('NOT backed up')
+        expect(result.stderr).toContain('Not saved: "interrupted"')
         const report = JSON.parse(await readFile(join(output, 'manifest.json'), 'utf8'))
         expect(report.downloadComplete).toBe(false)
         expect(report.saved).toBe(0)

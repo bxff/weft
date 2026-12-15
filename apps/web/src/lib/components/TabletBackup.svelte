@@ -60,8 +60,8 @@
         <ShellCommand command={'bun apps/cli/src/cli.ts backup --output "$HOME/reMarkable backup"'} />
         <h3 class="backup-subhead">2.3. Check the backup before resetting.</h3>
         <p class="my-2">
-            Check the file list in Terminal. USB restore accepts up to <strong>100 MB per file</strong>.
-            One larger <code class="wf-icode">.rmdoc</code> stops the entire restore, even if the backup saved every file.
+            You can back up large PDFs. To restore one, the whole <code class="wf-icode">.rmdoc</code> upload
+            must be <strong>under 100 MB</strong>. Weft checks each upload and lists any files that won’t fit.
         </p>
         <p class="my-2">
             If two folders under the same parent share a name, USB restore can’t tell them apart.

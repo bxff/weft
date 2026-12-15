@@ -70,9 +70,11 @@ compatibility still need validation.
    bun apps/cli/src/cli.ts restore --before-reset --input "$HOME/reMarkable backup"
    ```
 
-   **Do not reset if either command fails.** One archive over the
-   [100 MB USB import limit](https://support.remarkable.com/s/article/Importing-and-exporting-files)
-   blocks the whole restore. Keep the originals on the tablet. If the check
+   **Do not reset if either command fails.** The [100 MB USB limit](https://support.remarkable.com/s/article/Importing-and-exporting-files)
+   applies to imports. You can back up a larger PDF. To restore it, the
+   compressed `.rmdoc` with its annotations, filename and upload headers must
+   fit in a request body smaller than 100,000,000 bytes. Weft lists any files
+   that won’t fit and stops before uploading anything. Keep the originals on the tablet. If the check
    reports a name conflict, rename the folder on the tablet and start again
    with a new backup. Run both commands again if anything changes.
 

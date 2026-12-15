@@ -26,7 +26,7 @@ function itemPath(item) {
 function statusOf(result) {
     if (!result) return 'Not downloaded'
     if (result.error) return `Unverified — ${result.error}`
-    if (result.overUsbImportLimit) return 'Archive checked — over the 100 MB USB import limit'
+    if (result.overUsbImportLimit) return 'Saved — too large to restore over USB'
     if (!allowedTypes.has(result.archiveType)) return 'Archive checked — document type is not supported by this wizard'
     if (result.document.revision == null && result.document.modified == null) {
         return 'Archive checked — tablet reported no revision to compare'
