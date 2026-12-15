@@ -42,10 +42,10 @@
 
 {#if unavailable || reports.length}
     <div role="status" class="mb-5 space-y-2 text-[13px] text-(--library-muted)">
-        {#each reports as { device, phase, confirmed, scanned, pending }, i (device)}
+        {#each reports as { device, phase, confirmed, scanned, pending, display, pairedPending }, i (device)}
             {@const name = reports.length > 1 ? 'Tablet ' + (i + 1) : 'Tablet'}
             <div class="flex items-start gap-2">
-                {#if phase === 'synced' || phase === 'empty'}
+                {#if phase === 'synced' || phase === 'empty' || phase === 'paired' && confirmed}
                     <CloudCheck size={16} class="mt-0.5 shrink-0" />
                 {:else if phase === 'checking' || phase === 'syncing'}
                     <RefreshCw size={16} class="mt-0.5 shrink-0" />
@@ -56,23 +56,26 @@
                     {#if phase === 'waiting'}
                         {reports.length > 1 ? name + ' · Waiting for a report.' : 'Waiting for your tablet.'}
                         Sync starts when your tablet is online.
-                    {:else if phase === 'oversized'}
-                        {name} ·
-                        {#if scanned}{confirmed} {confirmed === 1 ? 'file' : 'files'} synced so far.{/if}
-                        A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
-                        <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
-                    {:else if phase === 'synced'}
-                        {name} synced · {confirmed} {confirmed === 1 ? 'file' : 'files'}
                     {:else if phase === 'disconnected'}
                         {name} offline{pending ? ' · ' + pending + ' waiting to sync' : ''}
-                    {:else if phase === 'empty'}
-                        {name} connected · No files to sync
                     {:else}
-                        {#if phase === 'syncing'}
-                            {name} syncing · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'}
+                        {name} {display === 'awake' ? 'awake' : display === 'asleep' ? 'asleep' : 'online'} ·
+                        {#if phase === 'oversized'}
+                            {#if scanned}{confirmed} {confirmed === 1 ? 'file' : 'files'} synced so far.{/if}
+                            A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
+                            <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
+                        {:else if phase === 'synced' || phase === 'paired'}
+                            {#if confirmed}{confirmed} {confirmed === 1 ? 'file' : 'files'} synced with Weft{/if}
+                            {#if pairedPending}
+                                {confirmed ? ' · ' : ''}{pairedPending} reMarkable {pairedPending === 1 ? 'copy' : 'copies'} pending
+                            {/if}
+                        {:else if phase === 'empty'}
+                            No files to sync
+                        {:else if phase === 'syncing' || phase === 'stalled'}
+                            {phase === 'stalled' ? 'Sync waiting' : 'Syncing'} · {confirmed} of {scanned} {scanned === 1 ? 'file' : 'files'}
                             <progress aria-label="Files synced" value={confirmed} max={scanned}></progress>
                         {:else}
-                            {name} connected · Checking files…
+                            Checking files…
                             {#if scanned}
                                 {confirmed} {confirmed === 1 ? 'file' : 'files'} synced so far.
                             {/if}

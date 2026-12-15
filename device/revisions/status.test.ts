@@ -114,6 +114,20 @@ test('only current tablet grants can publish encrypted, library-specific status'
         fault.stale = true
         expect((await latest())?.phase).toBe('disconnected')
         fault.stale = false
+        body[0] = 0x13
+        body[8] = 2
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect(await latest()).toMatchObject({ phase: 'paired', display: 'awake', confirmed: 3, pending: 0, pairedPending: 2 })
+        fault.stale = true
+        expect((await latest())?.phase).toBe('disconnected')
+        expect((await latest())?.display).toBeUndefined()
+        fault.stale = false
+        body[0] = 0x24
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect(await latest()).toMatchObject({ phase: 'stalled', display: 'asleep', confirmed: 1, pending: 2 })
+        body[0] = 0x34
+        expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
+        expect(await latest()).toBeUndefined()
         cloud.store.revokeDeviceToken('self', device)
         expect(await latest()).toBeUndefined()
         expect(await publish(tablet, packet)).toBe(401)

@@ -26,7 +26,7 @@ You can also choose **Link another browser** in [Settings](/settings) on a devic
 
 Choose **Settings → Add tablet → Save tablet profile**, then follow [tablet setup](/install). Each tablet needs its own `tablet.json`. Keep the file private. It contains your library key and a device token. If access expires, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet).
 
-Keep your tablet awake and on Wi-Fi. [Library](/library) shows how many files have synced. **Tablet synced** means Weft has a copy of every file included in this sync. [Files marked **Not syncing**](/docs/library#free-sync) stay on the tablet.
+[Library](/library) shows your tablet’s last reported state and how many files have synced with Weft. If the tablet goes offline, sync resumes when it reconnects. A pending reMarkable copy means the separate reMarkable sync still has work to do. Changes in that copy may still be missing from Weft. [Files marked **Not syncing**](/docs/library#free-sync) stay on the tablet.
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. Paper Pro Move and Paper Pure are untested.
 

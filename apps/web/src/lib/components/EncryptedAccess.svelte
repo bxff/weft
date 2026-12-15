@@ -1075,15 +1075,15 @@
         {:else if selected.trashed && (!connected || access.localOnly)}
             <p>Reconnect to Weft to request the last synced copy.</p>
         {:else if selected.trashed && selected.availability === 'tablet'}
-            <p>Keep your tablet awake and online to retrieve the last synced copy. If this {kind} never synced, restore it on your tablet first.</p>
+            <p>Weft can retrieve the last synced copy when your tablet connects. If this {kind} never synced, restore it on your tablet first.</p>
         {:else if !connected || access.localOnly}
             <p>Open this {kind} on your tablet while it’s online. To request it here, reconnect to Weft.</p>
         {:else if selected.availability === 'requested'}
-            <p>Sync will start when your tablet comes online. Keep it awake until this {kind} is ready.</p>
+            <p>Sync will start when your tablet comes online.</p>
         {:else if selected.availability === 'returning'}
-            <p>Syncing this {kind}. Keep your tablet awake and connected.</p>
+            <p>Syncing this {kind}.</p>
         {:else}
-            <p>Open this {kind} on your tablet or request it here. Keep your tablet awake and online while it syncs.</p>
+            <p>Open this {kind} on your tablet or request it here.</p>
         {/if}
         {#if policy?.free && !subject}
             <p class="mt-2 text-(--library-muted)">Weft Free syncs files for 50 days after you last open them. Older files can stop syncing sooner if you reach {allowance}.</p>

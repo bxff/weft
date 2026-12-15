@@ -201,8 +201,8 @@
 
         <h2 id="first-sync" class="setup-step">{legacyTablet ? '4. Check your first sync.' : '7. Check your first sync.'}</h2>
         <p class="mt-2 mb-4">
-            Keep the tablet awake and on Wi-Fi. Open <a href="/library" class="wf-link">Library</a>
-            to follow the file count. When you see <strong>Tablet synced</strong>, open a notebook and check
+            Open <a href="/library" class="wf-link">Library</a>
+            to follow the file count. When the files show as <strong>synced with Weft</strong>, open a notebook and check
             your latest page. <a class="wf-link" href="/docs/library#free-sync">Why are some files marked Not syncing?</a>
         </p>
 
