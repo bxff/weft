@@ -19,6 +19,12 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         }
         ("read-display-state", []) => println!("{}", display_state().await?),
         ("read-orientation", []) => println!("{}", rotation(model, "auto").await?),
+        ("watch-idle", [duration]) => {
+            if let Ok(result) = tokio::time::timeout(awake_duration(duration)?, watch_idle()).await
+            {
+                result?;
+            }
+        }
         ("hold-awake" | "hold-kernel-awake", [duration]) => {
             acquire_wake_lock(awake_duration(duration)?).await?
         }
@@ -147,6 +153,38 @@ async fn change_display(sleep: bool) -> Result<()> {
     bail!("power-button press sent, but the requested display state was not observed")
 }
 
+// Xochitl can blank the display even though Linux stays awake. Follow only
+// new events and recheck the current display under the normal input lock.
+async fn watch_idle() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut journal = process::command("journalctl")
+        .args([
+            "-b",
+            "-u",
+            "xochitl.service",
+            "-f",
+            "-n0",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,_PID",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(journal.stdout.take().context("no journal stream")?).lines();
+    let mut idle = crate::idle::Idle::default();
+    while let Some(line) = lines.next_line().await? {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_micros() as u64;
+        if idle.wake(&line, now) {
+            if let Err(error) = change_display(false).await {
+                eprintln!("could not restore the display after idle sleep: {error}");
+            }
+        }
+    }
+    bail!("display journal stopped")
+}
+
 async fn acquire_wake_lock(duration: Duration) -> Result<()> {
     let mut random = [0_u8; 12];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
@@ -188,8 +226,11 @@ async fn inhibit_sleep(id: &str, duration: Duration) -> Result<()> {
             "--mode=block",
             &format!("--who={id}"),
             "--why=Weft tablet session",
-            "/bin/sleep",
-            &duration.as_secs_f64().to_string(),
+            std::env::current_exe()?
+                .to_str()
+                .context("invalid helper path")?,
+            "watch-idle",
+            &format!("{}ns", duration.as_nanos()),
         ]),
         Duration::from_secs(5),
     )

@@ -1,5 +1,10 @@
 mod client;
 mod geometry;
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64"))
+))]
+mod idle;
 mod process;
 mod relay;
 
@@ -50,6 +55,7 @@ async fn run(args: &[String]) -> Result<()> {
         | "request-sleep"
         | "request-wake"
         | "native-export"
+        | "watch-idle"
         | "hold-awake"
         | "hold-kernel-awake"
         | "release-kernel-awake"

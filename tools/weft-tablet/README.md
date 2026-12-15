@@ -104,7 +104,7 @@ weft-tablet power-log
 weft-tablet export-pdf "$DOCUMENT_ID" actual.pdf
 ```
 
-For a continuously available development session, use the tablet's Auto sleep setting under General → Battery.
+On Paper Pro, Xochitl can still blank the screen independently. During a hold the helper wakes it after a confirmed automatic idle transition. The sleep screen can appear briefly. Manual sleep, closing the cover and passcode prompts remain under your control. This depends on the firmware reporting the idle timer and display transition in the system journal.
 
 ## Notebook fixtures and PDF comparison
 
