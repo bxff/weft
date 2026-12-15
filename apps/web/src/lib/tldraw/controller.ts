@@ -19,6 +19,7 @@ import {
     getIndicesBetween,
     isPageId,
     type IndexKey,
+    type PathBuilder,
     type TLContent,
     type TLInstance,
     type TLAssetId,
@@ -2882,32 +2883,14 @@ export class StudioController {
             case 'draw': {
                 const ink = drawShapeToInk(shape as TLDrawShape, colorOf(shape), this.pageMapper(shape))
                 if (!ink) return null
-                // A dashed/dotted freehand stroke is, on the RM, MANY short
-                // strokes — the device has no dash attribute. drawShapeToInk
-                // emits ONE continuous stroke (props.dash only tapers it), so
-                // before this, geo/line/arrow honored dash but a freehand draw
-                // shape silently projected SOLID (owner-reported: "dotted shows
-                // on the canvas but stays a solid line on the reMarkable").
-                const dash = (shape.props as { dash?: string }).dash
-                if (ink.points.length > 1 && (dash === 'dashed' || dash === 'dotted')) {
-                    const rendered = this.dashStrokes([ink], shape, dash)
-                    if (rendered.length === 0) return null
-                    return {
-                        type: 'upsert-shape',
-                        shape: base,
-                        parts: rendered.map((stroke, i) => ({
-                            partKey: `contour:${i}`,
-                            strokes: [stroke],
-                        })),
-                        ...(layer && { layer }),
-                    }
-                }
-                return {
-                    type: 'upsert-shape',
-                    shape: base,
-                    parts: [{ partKey: 'whole', strokes: [ink] }],
-                    ...(layer && { layer }),
-                }
+                const { isClosed, fill, dash } = (shape as TLDrawShape).props
+                const rendered = ink.points.length > 1 ? this.dashStrokes([ink], shape, dash) : [ink]
+                if (!rendered.length) return null
+                const parts = isClosed ? this.fillParts(shape, [ink], fill) : []
+                rendered.forEach((stroke, i) => parts.push({
+                    partKey: stroke === ink ? 'whole' : `contour:${i}`, strokes: [stroke],
+                }))
+                return { type: 'upsert-shape', shape: base, parts, ...(layer && { layer }) }
             }
             case 'highlight': {
                 // A highlight IS ink — the tablet has a native highlighter. Same
@@ -2984,64 +2967,28 @@ export class StudioController {
             }
             case 'geo':
             case 'arrow':
+            case 'note':
             case 'line': {
-                // Full (solid) body first — arrowheads derive from the real
-                // endpoints, so they must be computed BEFORE the body is broken
-                // into dash segments.
                 const body = this.projectGeometry(shape)
-                const dash = (shape.props as { dash?: string }).dash
+                const { dash, fill } = shape.props as { dash?: string; fill?: string }
+                const heads = shape.type === 'arrow' ? this.projectArrowheads(shape, body) : []
+                // The tablet draws parts in paint order. Only closed arrowheads
+                // have an interior. Never close the shaft or an open chevron.
+                const parts = shape.type === 'note' ? this.fillParts(shape, body, 'tint')
+                    : shape.type === 'geo' && fill && fill !== 'none'
+                        ? this.fillParts(shape, this.projectGeometry(shape, true), fill)
+                        : this.fillParts(shape, heads.filter(h => h.points.length >= 4), fill)
                 const rendered = this.dashStrokes(body, shape, dash)
-                // heads stay solid even on a dashed arrow (matches tldraw)
-                if (shape.type === 'arrow') rendered.push(...this.projectArrowheads(shape, body))
-                const parts: { partKey: string; strokes: InkStroke[] }[] = []
-                // FILL first (under the outline): the RM has no fill primitive, so
-                // a filled geo shape reads HOLLOW on-device unless we hatch it.
-                const fill = (shape.props as { fill?: string }).fill
-                if (shape.type === 'geo' && fill && fill !== 'none') {
-                    this.projectFill(shape, body, fill).forEach((s, i) =>
-                        parts.push({ partKey: `fill:${i}`, strokes: [s] }),
-                    )
-                }
+                rendered.push(...heads)
                 rendered.forEach((stroke, i) => parts.push({ partKey: `contour:${i}`, strokes: [stroke] }))
-                // LABEL: text typed inside a shape (a rectangle/arrow/line label)
-                // renders on the web but was dropped from the tablet entirely.
                 const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
                 if (label.trim()) {
                     const labelParts = this.projectLabel(shape, label)
                     if (!labelParts) return RETRY_TEXT_PROJECTION
                     parts.push(...labelParts)
                 }
-                if (parts.length === 0) return null
-                return {
-                    type: 'upsert-shape',
-                    shape: base,
-                    parts,
-                    ...(layer && { layer }),
-                }
-            }
-            case 'note': {
-                // a sticky note is a filled square + centered text on the web;
-                // it was dropped entirely on the tablet. RM can't do the color
-                // fill, so project the square OUTLINE + the note's label (its
-                // whole point) — the note's content survives to the device.
-                const body = this.projectGeometry(shape)
-                const parts: { partKey: string; strokes: InkStroke[] }[] = body.map((stroke, i) => ({
-                    partKey: `contour:${i}`,
-                    strokes: [stroke],
-                }))
-                const label = extractPlainText(shape.props as { richText?: unknown; text?: string })
-                if (label.trim()) {
-                    const labelParts = this.projectLabel(shape, label)
-                    if (!labelParts) return RETRY_TEXT_PROJECTION
-                    parts.push(...labelParts)
-                }
-                if (parts.length === 0) return null
-                return {
-                    type: 'upsert-shape',
-                    shape: base,
-                    parts,
-                    ...(layer && { layer }),
-                }
+                if (!parts.length) return null
+                return { type: 'upsert-shape', shape: base, parts, ...(layer && { layer }) }
             }
             default:
                 return null
@@ -3060,7 +3007,7 @@ export class StudioController {
         }
     }
 
-    private projectGeometry(shape: TLShape): InkStroke[] {
+    private projectGeometry(shape: TLShape, fillOnly = false): InkStroke[] {
         const geometry = this.editor.getShapeGeometry(shape)
         const props = shape.props as { size?: string; scale?: number; dash?: string }
         const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
@@ -3073,29 +3020,25 @@ export class StudioController {
         // (owner: hexagon/cloud "extremely rough, sharp corners")
         const draw =
             props.dash === 'draw' ? { strokeWidth: sw, randomSeed: shape.id } : undefined
-        return collectSubpaths(geometry, draw).map((pts) => ({
+        return collectSubpaths(geometry, draw, fillOnly).map((pts) => ({
             points: polylineToPoints(pts.map(toRm), { width }),
             color,
         }))
     }
 
-    /** Hatch-fill a filled geo shape's interior — the RM has no fill, so a
-     *  filled rectangle/ellipse is otherwise a hollow outline on-device. Uses
-     *  the SOLID outline contours (pre-dash), scanline-filled; 'semi'/'pattern'
-     *  hatch sparser so they read lighter, as they do on the web. */
-    private projectFill(shape: TLShape, body: InkStroke[], fill: string): InkStroke[] {
+    // Native pages have no vector fill. Use denser ink for solid fills
+    // and a light hatch behind labels so text remains legible on e-ink.
+    private fillParts(shape: TLShape, body: InkStroke[], fill?: string): GlyphPart[] {
+        if (!body.length || !fill || fill === 'none') return []
         const props = shape.props as { size?: string; scale?: number }
         const sw = (STROKE_SIZES[props.size ?? 'm'] ?? 3.5) * (props.scale ?? 1)
         const width = tldrawWidthToRmMarkerWidth(sw)
-        const rmSw = sw / RM_SCALE
-        const pitch = Math.max(rmSw * (fill === 'solid' ? 1.4 : 3), 3)
-        const contours = body.map((s) => s.points.map((p) => ({ x: p.x, y: p.y })))
-        const color = body[0]?.color ?? colorOf(shape)
-        const out: InkStroke[] = []
-        for (const line of fillContours(contours, pitch)) {
-            if (line.length >= 2) out.push({ points: polylineToPoints(line, { width }), color })
-        }
-        return out
+        const pitch = Math.max(sw / RM_SCALE * (fill === 'solid' ? 1.4 : 3), 3)
+        const color = colorOf(shape)
+        return fillContours(body.map(s => s.points), pitch).map((line, i) => ({
+            partKey: `fill:${i}`,
+            strokes: [{ points: polylineToPoints(line, { width }), color }],
+        }))
     }
 
     private measureStyled(
@@ -3229,6 +3172,7 @@ export class StudioController {
      *  it. Local glyph coords are composed with the shape page transform so a
      *  grouped/rotated shape's label follows. */
     private projectLabel(shape: TLShape, label: string): GlyphPart[] | null {
+        const labelColor = (shape.props as { labelColor?: string }).labelColor ?? colorOf(shape)
         const font = this.fonts.get(projectionFamily(shape))
         if (!font) return []
         const rich = shapeRichText(shape)
@@ -3269,7 +3213,7 @@ export class StudioController {
                 m: [t.a, t.b, t.c, t.d, t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f],
             }
             const fontSize = baseSize * scale
-            const color = colorOf(shape)
+            const color = labelColor
             const parts = textToGlyphParts(font, { text: label, fontSize }, transform, color, { spans: measured.spans })
             return [...this.projectTextExtras(measured, font, fontSize, transform, color), ...parts]
                 .map(({ partKey, strokes }) => ({ partKey: `label:${partKey}`, strokes }))
@@ -3332,7 +3276,7 @@ export class StudioController {
             font,
             { text: label, fontSize },
             { x: shape.x, y: shape.y, rotation: shape.rotation, m },
-            colorOf(shape),
+            labelColor,
             spans
                 ? { spans }
                 : { width: innerW, align: align as 'start' | 'middle' | 'end' },
@@ -3578,11 +3522,11 @@ const PROJECTION_VERSION: Record<string, number> = {
     // web-authored ink was written at the huge ratio and shrinks to its
     // device-natural size on the next open of its page
     text: 3,
-    geo: 4,
-    arrow: 4,
+    geo: 5,
+    arrow: 5,
     line: 4,
-    note: 4,
-    draw: 2,
+    note: 5,
+    draw: 3,
     highlight: 2,
 }
 
@@ -3628,6 +3572,7 @@ function hashOf(shape: TLShape, editor: Editor): string {
 function collectSubpaths(
     geometry: unknown,
     draw?: { strokeWidth: number; randomSeed: string },
+    fillOnly = false,
 ): { x: number; y: number }[][] {
     const out: { x: number; y: number }[][] = []
     // A multi-subpath PathBuilder (x-box, check-box) is exposed by tldraw as a
@@ -3640,7 +3585,7 @@ function collectSubpaths(
         const node = g as {
             children?: unknown[]
             isLabel?: boolean
-            path?: unknown
+            path?: PathBuilder
             vertices?: { x: number; y: number }[]
             isClosed?: boolean
         }
@@ -3652,17 +3597,21 @@ function collectSubpaths(
         if (node.path) {
             if (seenPaths.has(node.path)) return
             seenPaths.add(node.path)
+            if (fillOnly) {
+                // Match GeoShapeBody. Two sketch passes cancel in an even-odd
+                // fill, and decorative check marks aren't interior boundaries.
+                const path = draw
+                    ? node.path.toDrawD({ ...draw, passes: 1, offset: 0, onlyFilled: true })
+                    : node.path.toD({ onlyFilled: true })
+                out.push(...flattenSvgD(path))
+                return
+            }
             if (draw) {
                 // ship the SAME hand-drawn outline the browser renders for
                 // dash:'draw' (default toDrawD passes/offset/roundness match
                 // toSvg's draw style; the seed makes it deterministic)
                 try {
-                    const d = (
-                        node.path as {
-                            toDrawD: (o: { strokeWidth: number; randomSeed: string }) => string
-                        }
-                    ).toDrawD({ strokeWidth: draw.strokeWidth, randomSeed: draw.randomSeed })
-                    out.push(...flattenSvgD(d))
+                    out.push(...flattenSvgD(node.path.toDrawD(draw)))
                     return
                 } catch {
                     // fall through to the skeleton path
