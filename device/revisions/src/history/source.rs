@@ -2,7 +2,7 @@ use super::*;
 
 pub const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 const PIECES: usize = 8;
-const CHUNK: usize = if cfg!(test) {
+pub(super) const CHUNK: usize = if cfg!(test) {
     4096
 } else {
     MAX_SOURCE_BYTES as usize / PIECES

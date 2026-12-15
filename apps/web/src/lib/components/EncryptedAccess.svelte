@@ -806,7 +806,7 @@
 
     function originalPdf(item: Item) {
         return run(async () => {
-            const { book } = await library!.open(item.document, mode())
+            const { book } = await library!.open(item.document, { pdf: mode() })
             try {
                 const source = await book.read(book.editorTip(), 'pdf')
                 if (!source) throw Error()
@@ -896,9 +896,11 @@
                 // A warm click uses the same authenticated journal as offline
                 // editing. The normal editor poll reconciles newer revisions.
                 // Deep links and Trash need the requested live view first.
+                const open = (access: ReturnType<typeof mode>) =>
+                    library!.open(item.document, item.kind === 'pdf' ? { pdf: access } : access)
                 const opened = item.trashed ? await library!.previewTrash(item.document, mode())
-                    : page || mode() === 'local' ? await library!.open(item.document, mode())
-                    : await library!.open(item.document, 'local').catch(() => library!.open(item.document, mode()))
+                    : page || mode() === 'local' ? await open(mode())
+                    : await open('local').catch(() => open(mode()))
                 if (!access.current()) return opened.book.close()
                 inspecting = !!item.trashed
                 session = opened

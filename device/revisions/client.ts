@@ -382,7 +382,7 @@ export class TabletRequired extends Error {
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
-type OpenMode = Access | { preview: Access }
+type OpenMode = Access | { preview: Access } | { pdf: Access }
 class RelayUnavailable extends Error {}
 
 // Fetch can resolve at the headers and lose the connection while reading.
@@ -536,7 +536,7 @@ export class Library {
                 result.push({ device, ageMs, phase,
                     ...(screen && phase !== 'disconnected' && { display: screen === 1 ? 'awake' : 'asleep' }),
                     ...(pairedPending && { pairedPending }),
-                    ...(extended && phase !== 'disconnected' && { transferring }),
+                    ...(transferring !== undefined && phase !== 'disconnected' && { transferring }),
                     ...((mode === 1 || scanned > 0) && { scanned, confirmed: scanned - pending, pending }) })
             }
             return result
@@ -1326,7 +1326,7 @@ export class Library {
         return waiting + held.size
     }
 
-    async open(document: string, mode: Access = 'online', stop?: AbortSignal) {
+    async open(document: string, mode: Access | { pdf: Access } = 'online', stop?: AbortSignal) {
         this.#guard(document)
         const item = await this.#open(document, mode, stop)
         try { this.#guard(document) }
@@ -1863,8 +1863,8 @@ export class Notebook {
     }
 
     static async open(credential: NotebookKey, token: Token, store: KeyValueStorage, signal?: AbortSignal, access: OpenMode = 'local') {
-        const preview = typeof access !== 'string'
-        const mode = preview ? access.preview : access
+        const preview = typeof access !== 'string' && 'preview' in access
+        const mode = typeof access === 'string' ? access : preview ? access.preview : access.pdf
         const book = new Notebook(credential, token, store, preview)
         if (signal) book.signal = signal
         try {
@@ -1877,6 +1877,8 @@ export class Notebook {
                 book.onFailure = []
                 await book.refill(store, mode)
             }
+            const pdf = typeof access !== 'string' && 'pdf' in access
+            if (pdf) book.history.opening_pdf(true)
             await book.resumeHistory()
             // A lost reply may have left an accepted prefix in the local
             // queue. Receive those exact IDs and any key change first.
@@ -1891,6 +1893,7 @@ export class Notebook {
                     book.checkOpen()
                 }
             }
+            if (pdf) book.history.opening_pdf(false)
             if (!preview) await book.resumeWriters()
             if (holds(await store.get(path)).status[credential.library]) throw new TabletRequired()
             return book
@@ -3447,6 +3450,10 @@ export class Notebook {
 
     private async readEntry(tip: string, key: string) {
         this.checkOpen()
+        if (key === 'pdf' || key.startsWith('pdf.')) {
+            const piece = this.history.take_pdf_piece(tip, key)
+            if (piece) return piece
+        }
         const reader = this.history.reader(tip, key)
         let finished = false
         try {
