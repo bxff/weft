@@ -201,7 +201,15 @@ async fn acquire_wake_lock(duration: Duration) -> Result<()> {
         &format!("{id} {}", duration.as_nanos()),
     )?;
     if let Err(error) = inhibit_sleep(&id, duration).await {
-        let _ = release_wake_lock(&id).await;
+        // Listing inhibitors can itself be the failing operation. Always
+        // attempt both halves of rollback, even if one is unavailable.
+        let stopped = stop_inhibitor(&id).await;
+        let unlocked = release_kernel(&id);
+        if let Err(cleanup) = stopped.and(unlocked) {
+            return Err(error.context(format!(
+                "could not inhibit sleep or confirm cleanup for {id}: {cleanup:#}"
+            )));
+        }
         return Err(error.context("could not inhibit system sleep"));
     }
     println!(
@@ -257,7 +265,7 @@ async fn inhibited(id: &str) -> Result<bool> {
         .any(|line| line.split_whitespace().next() == Some(id)))
 }
 
-async fn release_wake_lock(id: &str) -> Result<()> {
+fn release_kernel(id: &str) -> Result<()> {
     // Older leases only held the kernel lock. Either half may already have expired.
     if fs::read_to_string("/sys/power/wake_lock")?
         .split_whitespace()
@@ -265,14 +273,23 @@ async fn release_wake_lock(id: &str) -> Result<()> {
     {
         kernel_attribute("/sys/power/wake_unlock", id)?;
     }
-    if inhibited(id).await? {
-        process::check(
-            process::command("systemctl").args(["stop", &format!("{id}.service")]),
-            Duration::from_secs(5),
-        )
-        .await?;
-    }
     Ok(())
+}
+
+async fn stop_inhibitor(id: &str) -> Result<()> {
+    process::check(
+        process::command("systemctl").args(["stop", &format!("{id}.service")]),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn release_wake_lock(id: &str) -> Result<()> {
+    let unlocked = release_kernel(id);
+    if inhibited(id).await.unwrap_or(true) {
+        stop_inhibitor(id).await?;
+    }
+    unlocked
 }
 
 fn kernel_attribute(path: &str, value: &str) -> Result<()> {
