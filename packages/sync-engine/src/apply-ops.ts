@@ -77,13 +77,15 @@ export type LocalOp =
           shapeId: string
           version: OpVersion
       }
-    | { type: 'paste-ink'; source: Line; layer?: LayerRef; argb?: number | undefined }
+    | { type: 'paste-ink'; source: Line; onNewLayer?: true; layer?: LayerRef; argb?: number | undefined }
     | { type: 'restore-ink' | 'copy-ink'; item: ItemRef; source: Line | Image; argb?: number | undefined }
     | { type: 'remove-ink'; items: ItemRef[] }
     | {
           /** Native move: offset original samples for a translation, or use
            * baked points for a general transform. Both use native page units. */
           type: 'transform-ink'
+          /** Preserve f32 translation even for imports with a newer minimum reader. */
+          exactTranslation?: true
           items: { ref: ItemRef; points: Point[]; translation?: { x: number; y: number } }[]
       }
     | { type: 'create-layer'; label: string }
@@ -326,6 +328,7 @@ function applyLocalOps(
     appendFresh?: (lines: Line[]) => SceneLineItemBlock[],
 ): ApplyResult {
     const result: ApplyResult = {}
+    let newLayer: CrdtId | undefined
     let groups: Set<string> | undefined
     // The fork starts on the same page, so clocks are unchanged. Rebind
     // only references minted within this batch. Keep all older authors.
@@ -577,7 +580,8 @@ function applyLocalOps(
                 break
             }
             case 'paste-ink': {
-                const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const parentId = op.onNewLayer ? newLayer : op.layer && layerRefToId(doc, resolve(op.layer))
                 if (op.layer && !parentId) break
                 const line = doc.appendLine(op.source, { authorUuid: opts.authorUuid, ...(parentId && { parentId }) })
                 writeInkColor(line, op.argb)
@@ -665,7 +669,7 @@ function applyLocalOps(
                 break
             }
             case 'create-layer': {
-                doc.createLayer(op.label, { authorUuid: opts.authorUuid })
+                newLayer = doc.createLayer(op.label, { authorUuid: opts.authorUuid })
                 break
             }
             case 'set-layer-visible': {
@@ -698,7 +702,7 @@ function applyLocalOps(
                             if (!id) continue
                             const block = doc.findLineItem(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
-                            const translation = block.version.min === 0 && block.version.current === 2 &&
+                            const translation = (move.exactTranslation || block.version.min === 0) && block.version.current === 2 &&
                                 block.extraData.length === 0 && block.extraValueData.length === 0 ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({

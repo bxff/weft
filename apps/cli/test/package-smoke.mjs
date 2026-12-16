@@ -32,6 +32,12 @@ try {
         assert.ok(help.includes(subcommand))
     }
     assert.doesNotMatch(help, /restore-notebook|restore-duplicate/)
+    assert.match(run(bin, ['mcp', '--help'], consumer), /Read-only by default/)
+    const tools = JSON.parse(run(bin, ['tool', '--write'], consumer))
+    assert.ok(tools.some(t => t.name === 'apply_ops' && t.inputSchema.properties.ops))
+    execFileSync('bun', ['test', 'test/mcp.test.ts'], {
+        cwd: source, env: { ...process.env, WEFT_TEST_CLI: realpathSync(bin) }, timeout: 45_000,
+    })
     const packed = readFileSync(join(consumer, 'node_modules/@bxff/weft/dist/cli.js'), 'utf8')
     assert.doesNotMatch(packed, /WEFT_RESTORE_API_KEY|api\/recovery\/(notebook|duplicate)/)
     assert.throws(

@@ -1,0 +1,189 @@
+import { Schema } from 'effect'
+import { encode } from 'fast-png'
+import type { Notebook } from '../../../device/revisions/client'
+import { crdtIdKey, type SceneItem } from '../../../packages/rm-format/src/index'
+import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
+import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
+import { layerIdToRef } from '../../../packages/sync-engine/src/apply-ops'
+import { RefResolver } from '../../../packages/sync-engine/src/refs'
+import { itemRefKey } from '../../../packages/sync-engine/src/types'
+import { colors, pens } from './planner'
+
+const coordinate = Schema.Finite.check(Schema.isBetween({ minimum: -100000, maximum: 100000 }))
+const pixels = Schema.Int.check(Schema.isBetween({ minimum: 32, maximum: 1600 }))
+export const viewport = Schema.Struct({
+    x: coordinate, y: coordinate, width: pixels, height: pixels,
+    scale: Schema.Finite.check(Schema.isBetween({ minimum: 0.05, maximum: 3 })),
+}).annotate({ description: 'Native top-left x,y, PNG width and height in pixels, pixels per native unit' })
+
+type Page = Awaited<ReturnType<Notebook['page']>>
+type Bounds = { left: number; top: number; right: number; bottom: number }
+
+function include(bounds: Bounds | null, x: number, y: number): Bounds {
+    if (!bounds) return { left: x, top: y, right: x, bottom: y }
+    bounds.left = Math.min(bounds.left, x)
+    bounds.top = Math.min(bounds.top, y)
+    bounds.right = Math.max(bounds.right, x)
+    bounds.bottom = Math.max(bounds.bottom, y)
+    return bounds
+}
+
+function union(bounds: Bounds | null, other: Bounds | null): Bounds | null {
+    return other ? include(include(bounds, other.left, other.top), other.right, other.bottom) : bounds
+}
+
+// Match the editor's initial page fit without a stored browser camera. Only
+// explicit Paper Pro dimensions disambiguate right-only ink on older pages.
+function geometry({ doc, source }: Page, inkBounds: Bounds | null, images: Bounds | null, paintBounds: Bounds | null) {
+    const paperSize = doc.blocks.find(b => b.type === 'sceneInfo')?.paperSize ?? null
+    const pro = paperSize?.includes(1620) && paperSize.includes(2160)
+    const background = source && source.fileIndex !== null ? source : null
+    const minX = Math.min(inkBounds?.left ?? Infinity, images?.left ?? Infinity, doc.rootTextBlock?.text.posX ?? Infinity)
+    const maxY = Math.max(inkBounds?.bottom ?? 0, images?.bottom ?? 0)
+    const centered = !!background || !!pro || minX === Infinity || minX < -50
+    const width = background ? background.zoom?.pageWidth ?? 1404 : pro ? 2160 : centered ? 1872 : 1404
+    const height = background ? Math.max(background.zoom?.pageHeight ?? 1872, maxY + 60) : Math.max(2954, maxY + 400)
+    const left = centered ? -width / 2 : 0
+    const bounds = { left, top: 0, right: left + width, bottom: height }
+    // Include off-sheet ink where possible. Very long pages need extra crops.
+    const fit = union({ ...bounds }, paintBounds)!
+    const scale = Math.max(0.05, Math.min(0.5, 1600 / (fit.right - fit.left), 1600 / (fit.bottom - fit.top)))
+    const size = (n: number) => Math.max(32, Math.min(1600, Math.ceil(n * scale)))
+    const defaultViewport = { x: Math.max(-100000, fit.left), y: Math.max(-100000, fit.top),
+        width: size(fit.right - fit.left), height: size(fit.bottom - fit.top), scale }
+    return { centered, bounds, paperSize, inkBounds, paintBounds, defaultViewport,
+        source: background && { type: background.docType, fileIndex: background.fileIndex, zoom: background.zoom } }
+}
+
+// IDs are local to one revision. Ownership follows item references, even on
+// detached browser objects. A projected line is rendered only as native ink.
+export function scene(page: Page) {
+    const { doc, overlay, source, template } = page
+    const refs = new RefResolver(doc)
+    // The reverse lookup in RefResolver cannot distinguish two author slots
+    // for one UUID. Keep these imports viewable without retargeting mutations.
+    const authors = [...doc.authorTable().values()].map(id => id.toLowerCase())
+    let ambiguous = new Set(authors).size !== authors.length
+    // Tombstoning is global, even across layers and non-line placements.
+    const placements = new Set<string>()
+    for (const block of doc.blocks) {
+        if (block.type !== 'sceneLineItem' && block.type !== 'sceneImageItem' && block.type !== 'sceneGlyphItem') continue
+        const id = crdtIdKey(block.itemId)
+        if (placements.has(id)) ambiguous = true
+        placements.add(id)
+    }
+    const owned = new Map<string, string>()
+    for (const shape of overlay.shapes) for (const part of shape.rendered) {
+        for (const item of part.items) owned.set(itemRefKey(item), shape.shapeId)
+    }
+    const lines = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem'
+        ? [[crdtIdKey(b.itemId), b] as const] : []))
+    const layers = [], strokes = []
+    const projections = new Map<string, { strokeIds: string[]; bounds: Bounds | null }>()
+    const warnings = new Set<string>()
+    let omitted = 0, inkBounds: Bounds | null = null, paintBounds: Bounds | null = null, images: Bounds | null = null
+    function omit(reason: string) {
+        omitted++
+        warnings.add(reason)
+    }
+    function skip(item: SceneItem) {
+        if (item.kind === 'image') {
+            const v = item.vertices
+            for (let i = 0; i + 1 < v.length; i += 4) images = include(images, v[i]!, v[i + 1]!)
+            omit('Embedded images omitted.')
+        } else if (item.kind === 'group') {
+            omit(item.anchorId ? 'Text-anchored groups omitted.' : 'Nested groups omitted.')
+        } else if (item.kind === 'glyphRange') omit('Text highlights omitted.')
+        else omit('Items outside native layers omitted.')
+    }
+    if (ambiguous) warnings.add('Duplicate author or item IDs. Ink is read-only on this page.')
+    const tree = doc.tree()
+    for (const [, group] of tree.root.children.entries()) {
+        if (group.kind !== 'group') { skip(group); continue }
+        const ref = layerIdToRef(doc, group.nodeId)
+        const layer = {
+            id: crdtIdKey(group.nodeId), name: group.label?.value ?? '', visible: group.visible?.value ?? true,
+            editable: !ambiguous && !group.anchorId && (group.nodeId.part1 === 0 || ref.authorUuid !== null), ref,
+        }
+        layers.push(layer)
+        if (group.anchorId) { if (layer.visible) skip(group); continue }
+        for (const [itemId, line] of group.children.entries()) {
+            if (line.kind !== 'line') { if (layer.visible) skip(line); continue }
+            const id = crdtIdKey(itemId)
+            const ref = refs.toRef(itemId)
+            const block = lines.get(id)
+            const argb = block?.extraValueData.length ? readViewerInkArgb(block.extraValueData) : undefined
+            const shapeId = ref ? owned.get(itemRefKey(ref)) : undefined
+            // Moving appends a v2 line. Floating samples and opaque extensions
+            // cannot safely be converted. Keep them inspectable and protected.
+            const supported = supportsPaperProInk(line.tool, line.color, argb)
+            const editable = layer.editable && layer.visible && !!ref && shapeId === undefined && supported &&
+                block?.version.current === 2 && !block.extraData.length && !block.extraValueData.length
+            let bounds: Bounds | null = null
+            for (const { x, y, width } of line.points) {
+                bounds = include(bounds, x, y)
+                // Keep centerline bounds for selection. Fit the overview to
+                // the brush footprint with room for the antialiased edge.
+                if (layer.visible) {
+                    const pad = width / 4 + 4
+                    paintBounds = include(include(paintBounds, x - pad, y - pad), x + pad, y + pad)
+                }
+            }
+            if (layer.visible) {
+                inkBounds = union(inkBounds, bounds)
+                if (!supported) omit('Unsupported pens or colors omitted.')
+            }
+            if (shapeId !== undefined) {
+                const projection = projections.get(shapeId) ?? { strokeIds: [], bounds: null }
+                projection.strokeIds.push(id)
+                projection.bounds = union(projection.bounds, bounds)
+                projections.set(shapeId, projection)
+            }
+            strokes.push({ id, layer: layer.id, ref, editable, visible: layer.visible, line, bounds, supported,
+                shapeId, ...(argb !== undefined && { argb }) })
+        }
+    }
+    const shapes = overlay.shapes.map(({ shapeId, kind, state, x, y, rotation, coordinateSpace, rendered }) => {
+        const { strokeIds, bounds } = projections.get(shapeId) ?? { strokeIds: [], bounds: null }
+        if (!strokeIds.length || rendered.reduce((n, p) => n + p.items.length, 0) > strokeIds.length)
+            omit('Browser shapes with missing native projections may be incomplete.')
+        // Legacy local transforms cannot be resolved without the browser parent.
+        const known = coordinateSpace === 'page'
+        return { shapeId, kind, state, editable: false, strokeIds, bounds,
+            x: known ? x / RM_SCALE : null, y: known ? y / RM_SCALE : null, rotation: known ? rotation : null }
+    })
+    if (tree.rootText?.items.entries().some(([, value]) => typeof value === 'string' && value.trim()))
+        omit('Native typed text omitted.')
+    if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
+    if (template && template !== 'Blank') omit('Paper template omitted.')
+    if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')
+    return { layers, strokes, shapes, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
+        omitted, warnings: [...warnings], complete: omitted === 0 }
+}
+
+type Scene = ReturnType<typeof scene>
+export function describeStroke({ id, layer, editable, visible, line, argb, shapeId, bounds }: Scene['strokes'][number]) {
+    return { id, layer, editable, visible, shapeId,
+        brush: Object.keys(pens).find(k => pens[k as keyof typeof pens] === line.tool) ?? line.tool,
+        color: Object.keys(colors).find(k => colors[k as keyof typeof colors] === line.color) ?? line.color,
+        argb, thicknessScale: line.thicknessScale, samples: line.points.length, bounds }
+}
+
+export function render(page: Page, crop?: typeof viewport.Type) {
+    const view = scene(page)
+    const ink = view.strokes.filter(s => s.visible && s.supported)
+    const selected = crop ?? view.geometry.defaultViewport
+    const { width, height, scale, x, y } = selected
+    // Shader spans address pixels on the tile grid, even for fractional pans.
+    const data = rasterizePaperProInk(ink, { width, height, scale, x: -x * scale, y: -y * scale,
+        shaderGrid: { x: Math.round(-x * scale), y: Math.round(-y * scale), width: 810, height: 1080 },
+    })
+    const png = encode({ width, height, data, channels: 4, depth: 8 })
+    const bounds = { left: x, top: y, right: x + width / scale, bottom: y + height / scale }
+    const { paintBounds: inkBounds } = view.geometry
+    const clipped = !crop && inkBounds && (inkBounds.left < bounds.left || inkBounds.top < bounds.top ||
+        inkBounds.right > bounds.right || inkBounds.bottom > bounds.bottom)
+    if (clipped) view.warnings.push('The default viewport cannot fit all ink. Request additional crops using inkBounds.')
+    return { png: Buffer.from(png).toString('base64'), viewport: selected, bounds,
+        omitted: view.omitted, warnings: view.warnings, complete: view.complete && !clipped }
+}

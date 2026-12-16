@@ -36,6 +36,16 @@ if (!inputArgs.length && process.stdin.isTTY && process.stdout.isTTY) {
     else inputArgs.push(...chosen)
 }
 const [command, ...commandArgs] = inputArgs
+if (command === 'mcp' || command === 'tool') {
+    try {
+        const { run } = await import(new URL(import.meta.url.endsWith('.ts') ? './mcp.ts' : './mcp.js', import.meta.url).href)
+        await run(command, commandArgs)
+    } catch (error) {
+        console.error(error instanceof Error ? error.message : 'Weft tool failed')
+        process.exitCode = 1
+    }
+    await exitAfterOutput()
+}
 const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]'
 if (command === 'verify-native-capture') {
     try {
@@ -1067,5 +1077,6 @@ switch (command) {
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
         console.log(`       ${captureUsage} (check a held archive locally)`)
+        console.log('       weft mcp [--write] | weft tool [--write] [name]')
         process.exit(command && command !== '--help' && command !== '-h' ? 1 : 0)
 }

@@ -2928,7 +2928,7 @@ export class Notebook {
 
     // Scripts supply a full draft and the save they read. Allocate text IDs
     // on the live page and commit the retry receipt alongside the edit.
-    async updateText(revision: string, page: string, text: string) {
+    async updateText(revision: string, page: string, text: string, mode: 'merge' | 'exact' = 'merge') {
         this.requireWriter()
         if (typeof text === 'string' && text.length > MAX_TEXT_UNITS) throw new PageTextError(413, 'Text too long')
         checkText(text)
@@ -2937,7 +2937,7 @@ export class Notebook {
             await this.pull()
             const parent = this.head(this.library)
             const stale = new PageTextError(409, 'Page changed. Read the page again')
-            if (!parent) throw stale
+            if (!parent || (mode === 'exact' && parent !== revision)) throw stale
             let check
             try { check = this.index.text_request(parent, revision, page, receipt) }
             catch { throw stale }
@@ -2960,7 +2960,7 @@ export class Notebook {
                 this.read(parent, 'api/text'), this.read(parent, page + '/overlay'),
             ])
             if (this.head(this.library) !== parent) {
-                if (attempt < 2) continue
+                if (mode === 'merge' && attempt < 2) continue
                 throw stale
             }
             const changes = new Changes()
@@ -2973,7 +2973,7 @@ export class Notebook {
                 await this.send(id, sealed, [this.library, parent], undefined, true)
                 return { revision: id, text: result }
             } catch (error) {
-                if (attempt >= 2 || (error as { status?: number })?.status !== 409) throw error
+                if (mode === 'exact' || attempt >= 2 || (error as { status?: number })?.status !== 409) throw error
             }
         }
     }
@@ -3160,7 +3160,7 @@ export class Notebook {
                             if (retry === parent || this.head(this.editorId) !== this.tips.get(this.editorId)) {
                                 peer = await this.followCanvas(parent, live, page, ops)
                             }
-                            const view = await this.savePage(peer?.parent ?? parent, page, ops, photo, authorUuid, peer)
+                            const view = await this.savePage(peer?.parent ?? parent, page, ops, { photo, author: authorUuid, join: peer })
                             if (peer?.fork) authorUuid = this.editorAuthor
                             live = this.head(this.library)!
                             retry = undefined
@@ -3205,7 +3205,20 @@ export class Notebook {
         return { previous, writer, parent, fork: true }
     }
 
-    private async savePage(parent: string, page: string, edit: string | LocalOp[], photo?: Uint8Array, author?: string, join?: CanvasSave) {
+    // API clients have no durable editor outbox. Publish one reviewed batch
+    // against the exact live revision, with the same projection checks as the editor.
+    async updateInk(parent: string, page: string, ops: Extract<LocalOp, {
+        type: 'paste-ink' | 'transform-ink' | 'remove-ink' | 'create-layer' | 'set-layer-visible'
+    }>[]) {
+        if (parent !== this.head(this.library)) throw Object.assign(Error('Read the page again'), { status: 409 })
+        if (!(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')
+        return this.savePage(parent, page, ops, 'live')
+    }
+
+    private async savePage(parent: string, page: string, edit: string | LocalOp[], target?: 'live' | {
+        photo: Uint8Array | undefined; author: string; join: CanvasSave | undefined
+    }) {
+        const { photo, author, join } = target && target !== 'live' ? target : {}
         const fromCanvas = author !== undefined
         const inkOnly = typeof edit !== 'string' && !edit.some(op => op.type === 'edit-root-text')
         const { key, before, doc } = await this.nativePage(parent, page, inkOnly)
@@ -3222,7 +3235,8 @@ export class Notebook {
         if (!join) this.requireParent(parent, fromCanvas)
         const originalPage = doc.serialize()
         if (before && !sameBytes(before, originalPage)) throw Error('Unsupported native page')
-        const authorUuid = join?.fork ? bytesToUuidLE(bytes(join.writer)) : author ?? this.editorAuthor
+        const authorUuid = target === 'live' ? bytesToUuidLE(bytes(this.library))
+            : join?.fork ? bytesToUuidLE(bytes(join.writer)) : author ?? this.editorAuthor
         let next, overlay: OverlayDocument | undefined, asset: string | undefined
         let bindings: ApplyResult = {}
         if (typeof edit === 'string') {
@@ -3264,7 +3278,8 @@ export class Notebook {
                 if (overlay) overlay = parseOverlay(projected)
             } else if (next) changes.put(shapes, prior, next)
             if (asset) changes.put(asset, undefined, photo)
-            revision = join ? await this.append(join.writer, parent, changes,
+            revision = target === 'live' ? await this.commitLive(parent, changes)
+                : join ? await this.append(join.writer, parent, changes,
                 join.fork ? Action.Replica : Action.Edit, '', join.previous) : await this.recordEdit(parent, changes)
         } else if (join?.previous[0]?.tip === parent) {
             // A no-op can still advance the canvas to another tab's save.

@@ -3039,6 +3039,7 @@ test('two scripts can save from one revision and retry after a restore', async (
         expect((await fetch(url)).status).toBe(401)
         const [, saved] = await Promise.all([a.updateText(root, page, 'A'), save(root, 'B')])
         expect(saved.ok).toBe(true)
+        await expect(reader.updateText(root, page, 'C', 'exact')).rejects.toMatchObject({ status: 409 })
         const merged = await reader.updateText(root, page, 'B')
         expect([...merged.text].sort()).toEqual(['A', 'B'])
         await expect(reader.stageRestore(key.library, merged.revision, root, 'api')).rejects.toBe('Revision does not follow this history')

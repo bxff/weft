@@ -6,15 +6,19 @@
     "weft": "./dist/cli.js"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js",
+    "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js && bun build src/mcp.ts --target=node --minify --outfile=dist/mcp.js && cp ../../device/target/revisions/weft_revisions_bg.wasm dist/",
     "prepack": "bun run build",
     "test:package": "node test/package-smoke.mjs"
   },
   "files": [
-    "dist/cli.js"
+    "dist/cli.js",
+    "dist/mcp.js",
+    "dist/weft_revisions_bg.wasm"
   ],
-  "description": "Weft tooling for reMarkable: USB notebook backup and restore, installer, and doctor. Run it with npx or bunx.",
-  "engines": { "node": ">=22.2.0" },
+  "description": "Weft tooling for reMarkable: USB notebook backup and restore, installer, doctor, and local MCP tools. Run it with npx or bunx.",
+  "engines": {
+    "node": ">=22.2.0"
+  },
   "homepage": "https://weft.page",
   "license": "MIT",
   "publishConfig": {
@@ -30,5 +34,11 @@
   },
   "dependencies": {
     "yauzl": "3.4.0"
+  },
+  "devDependencies": {
+    "@effect/platform-node": "4.2.1",
+    "@modelcontextprotocol/client": "2.5.0",
+    "effect": "4.2.1",
+    "fast-png": "8.0.0"
   }
 }
