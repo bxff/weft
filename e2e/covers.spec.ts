@@ -44,14 +44,28 @@ test('cached tablet covers render together even while all three relay reads are 
 
     const images = page.locator('.wf-library-cover img')
     const ready = () => images.evaluateAll(nodes => nodes.filter(n => (n as HTMLImageElement).naturalWidth > 0).length)
+    // Start with the last card several screens away. No scroll should
+    // be necessary to warm the browser cache, even beyond the lookahead.
+    await page.setViewportSize({ width: 360, height: 520 })
+    await page.addInitScript(() => {
+        window.addEventListener('DOMContentLoaded', () => {
+            const style = document.createElement('style')
+            style.textContent = '@media (max-width: 360px) { .wf-library-grid { grid-template-columns: 1fr; row-gap: 500px } }'
+            document.head.append(style)
+        })
+    })
     await page.goto('/library')
+    await expect(images).toHaveCount(4)
+    expect((await images.last().locator('..').boundingBox())!.y).toBeGreaterThan(1600)
     await expect.poll(ready).toBe(4)
     // Returning to recently visible cards reuses their decoded images.
     const sources = () => images.evaluateAll(nodes => nodes.map(n => n.getAttribute('src')))
     const first = await sources()
-    await page.addStyleTag({ content: 'body { padding-bottom: 200vh }' })
+    await expect(images.last()).not.toBeInViewport()
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
     await expect(images.first()).not.toBeInViewport()
+    await expect(images.last()).toBeInViewport()
+    expect(await sources()).toEqual(first)
     await page.evaluate(() => window.scrollTo(0, 0))
     await expect(images.first()).toBeInViewport()
     expect(await sources()).toEqual(first)
@@ -60,6 +74,7 @@ test('cached tablet covers render together even while all three relay reads are 
     await expect(images).toHaveCount(0)
     expect(await page.evaluate(url => fetch(url).then(() => true, () => false), first[0]!)).toBe(false)
 
+    await page.setViewportSize({ width: 1280, height: 720 })
     let running = 0
     let release!: () => void
     const resume = new Promise<void>(resolve => { release = resolve })

@@ -173,7 +173,9 @@
             This pauses reMarkable Cloud sync. Run the command from the Weft repository.
             Enter the tablet’s SSH password when asked. Open the private link printed in your terminal
             on this computer. Sign in, unlock your library and choose <strong>Connect tablet</strong>.
-            If your browser blocks the connection, <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">use a profile file</a>.
+            If your browser blocks the connection, save the profile it offers. You can also get a file from
+            <a class="wf-link" href="/settings#tablet" target="_blank" rel="noopener">Settings → Add tablet → Save tablet profile</a>.
+            Follow the <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">file instructions</a>.
         </p>
 
         <div class="my-3 flex flex-col gap-2 text-[14px]">

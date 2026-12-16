@@ -110,9 +110,9 @@ test('only current tablet grants can publish encrypted, library-specific status'
         body[0] = 1
         expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)
         const latest = () => library.tabletStatus().then(rows => rows.find(s => s.device === device))
-        expect((await latest())?.phase).toBe('synced')
+        expect(await latest()).toMatchObject({ phase: 'synced', syncConfirmed: true })
         fault.stale = true
-        expect((await latest())?.phase).toBe('disconnected')
+        expect(await latest()).toMatchObject({ phase: 'disconnected', syncConfirmed: true })
         fault.stale = false
         body[0] = 0x13
         body[8] = 2
@@ -121,6 +121,7 @@ test('only current tablet grants can publish encrypted, library-specific status'
         fault.stale = true
         expect((await latest())?.phase).toBe('disconnected')
         expect((await latest())?.display).toBeUndefined()
+        expect((await latest())?.syncConfirmed).toBeUndefined()
         fault.stale = false
         body[0] = 0x24
         expect(await publish(tablet, vault.seal(Kind.TabletStatus, body))).toBe(204)

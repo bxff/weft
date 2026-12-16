@@ -105,7 +105,7 @@
 </div>
 {#if books.length}
     <div class="mb-3 flex flex-wrap gap-x-3 text-xs text-(--library-muted)">
-        <span role="status">Tags and typed text · {complete} of {books.length} synced files checked{running ? '…' : ''}</span>
+        <span role="status">Tags and typed text · {complete} of {books.length} synced files indexed{running ? '…' : ''}</span>
         {#if running}
             <button class="wf-link" onclick={() => stop?.abort()}>Stop</button>
         {:else if online}

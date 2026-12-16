@@ -721,9 +721,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
         const body = req.method === "POST" ? await readJson(req, rotate || (commit && device && directory) ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
         if ("error" in body) return body.error;
+        const have = body.value;
+        if (windowRequest && device && creem && syncWindow.confirmingOffload(user, device, library, have) &&
+            store.creem.checkoutFor(user)?.remote_id &&
+            creem.plan(user) === "free") {
+          const retry = rateLimited(`confirm-plan:${user}`, 1, 8);
+          if (retry !== null) return rateError(retry);
+          try { await creem.refresh(user); }
+          catch { return json({ error: "Could not confirm plan" }, 409, headers); }
+        }
         if (store.isAccountFenced(user)) return accountClosed();
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
-        const have = body.value;
         if (windowRequest) {
           if (pending && Object.keys(have ?? {}).some(k => k !== "head" && k !== "scopes")) return locked();
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
@@ -868,14 +876,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
       };
       try {
         if (billingPath === "checkout") {
-          const body = await readJson(req, 128);
+          const body = await readJson(req, 1024);
           if ("error" in body) return body.error;
           const period = (body.value as { period?: unknown } | null)?.period;
           if (period !== "month" && period !== "annual") return json({ error: "invalid period" }, 400, billingHeaders);
           if (store.isAccountFenced(user)) return accountClosed();
           if (newAccountWatermark() || !store.hasDatabaseHeadroom()) return json({ error: "capacity" }, 503, billingHeaders);
           if (!larger()) return json({ error: "plan-unavailable" }, 409, billingHeaders);
-          const checkout = await creem.checkout(user, period);
+          // Optional billing hint only. Ownership always follows the authenticated account.
+          const email = (body.value as { email?: unknown }).email;
+          const prefill = typeof email === "string" && email.length <= 254 && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) ? email : undefined;
+          const checkout = await creem.checkout(user, period, prefill);
           return json(checkout, checkout.url ? 200 : 409, billingHeaders);
         }
         const state = billingPath === "portal" ? await creem.portal(user) : await creem.refresh(user);

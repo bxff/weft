@@ -4,7 +4,7 @@ import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtemp
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { BACKUP_SERIES, forgetRelayGrants, verifyRestoredHistory } from "./backup";
 import { EncryptedRevisions } from "./encrypted-revisions";
-import { durableAccountWrite, initAccountPurge, stageAccountPurge } from "./account-purge";
+import { durableAccountWrite, initAccountPurge, isAccountFenced, stageAccountPurge } from "./account-purge";
 
 export const RESTORE_WITNESS_KEY = "restore-deletion-witness-required";
 export const RESTORE_LEDGER_KEY = "restore-deletion-ledger-id";
@@ -207,7 +207,55 @@ export function enrollDeletionWitness(dbPath: string, env: NodeJS.ProcessEnv, wi
   finally { db.close(); }
 }
 
-type Capture = { archive: string; finalDir: string };
+// Only the stopped primary can attest today's sign-in methods. An archive
+// (including the read-only Free recovery copy) may predate their revocation.
+function restoreLibraryAccess(db: Database, archive: string, primary?: string) {
+  if (!primary) return db.run("DELETE FROM library_access");
+  if (!lstatSync(primary, { throwIfNoEntry: false })?.isFile() || inside(realpathSync(primary), archive) ||
+      !lstatSync(primary + "-files", { throwIfNoEntry: false })?.isDirectory()) {
+    throw Error("CLOUD_DB must point to the stopped primary");
+  }
+  const source = new Database(primary, { readonly: true });
+  try {
+    source.transaction(() => {
+      const binding = (store: Database, key: string) =>
+        store.query<{ value: string }, [string]>("SELECT value FROM config WHERE key=?").get(key)?.value;
+      if (source.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode !== "wal" ||
+          !binding(db, BACKUP_SERIES) || [BACKUP_SERIES, RESTORE_LEDGER_KEY, RESTORE_WITNESS_KEY]
+            .some(key => binding(source, key) !== binding(db, key))) {
+        throw Error("CLOUD_DB must be the stopped primary for this backup series");
+      }
+      for (const { user } of source.query<{ user: string }, []>("SELECT user_id user FROM account_purge_fences").iterate()) {
+        if (!isAccountFenced(db, user)) throw Error("Deletion ledger predates the stopped primary");
+      }
+      const live = EncryptedRevisions.open(source, true);
+      const restored = EncryptedRevisions.open(db, true);
+      // Only consider owners still present after deletion replay. Password
+      // changes rewrap the same profile. A rotation replaces the profile and
+      // can require newer revisions, so never splice across that boundary.
+      for (const { user } of db.query<{ user: string }, []>("SELECT user_id user FROM library_access").all()) {
+        const { root, tag, envelope } = restored.access(user);
+        const current = live.access(user);
+        const anchor = root && restored.head(user, root);
+        if (current.envelope && new Bun.CryptoHasher("sha256").update(current.envelope).digest("hex") !== current.tag)
+          throw Error("Invalid library access on the stopped primary");
+        const profile = current.envelope && JSON.parse(current.envelope);
+        if (!root || !anchor || !envelope || current.root !== root || !profile ||
+            !live.anchored(user, root, anchor) || JSON.parse(envelope)[0] !== profile[0]) {
+          db.run("DELETE FROM library_access WHERE user_id=?", [user]);
+          continue;
+        }
+        // Omit browser grants and single-use links. Reuse enrollment's
+        // validation and version hashing for the retained methods.
+        const [box, { password, salt, passkey, credential, recovery }] = profile;
+        restored.enroll(user, { root, anchor, before: tag,
+          envelope: JSON.stringify([box, { password, salt, passkey, credential, recovery }]) });
+      }
+    })();
+  } finally { source.close(); }
+}
+
+type Capture = { archive: string; finalDir: string; currentPrimary?: string | undefined };
 type Ledger = {
   ledger: string;
   deployment: string;
@@ -217,8 +265,8 @@ type Ledger = {
 };
 
 /** Quiesce the previous primary. Obtain the trusted generation independently. */
-export function restoreWithLedger({ archive, finalDir, ...ledger }: Capture & Ledger) {
-  return restoreCapture({ archive, finalDir }, ledger);
+export function restoreWithLedger(options: Capture & Ledger) {
+  return restoreCapture(options, options);
 }
 
 export function restoreCapture(options: Capture, ledger?: Ledger) {
@@ -283,16 +331,14 @@ export function restoreCapture(options: Capture, ledger?: Ledger) {
       } else {
         replayDeletionFences(db, []);
       }
-      // Older captures can contain revoked grants. Keep the encrypted
-      // profile in the original archive, never reactivate its old slots.
       forgetRelayGrants(db);
+      restoreLibraryAccess(db, archive, options.currentPrimary);
       // A refund can post after the backup. Preserve the binding and
       // reversals, but recheck the invoice before restoring paid capacity.
       db.run("UPDATE creem_subscriptions SET paid_until=0 WHERE paid_until>0");
       // A first checkout can postdate the entire capture. The backup alone
       // cannot establish that an unlisted account is Free. Inert until bound.
       db.run("INSERT OR REPLACE INTO config VALUES ('creem_restore_pending','1')");
-      db.run("DELETE FROM library_access");
       db.run("DELETE FROM config WHERE key=?", [BACKUP_SERIES]);
       db.run("PRAGMA wal_checkpoint(TRUNCATE)");
     } finally { db.close(); }

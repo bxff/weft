@@ -28,6 +28,12 @@ Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` 
 
 Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it. An explicit per-account allowance takes precedence on both plans. Weft hides checkout while a library transfer is pending or a subscription would leave the allowance unchanged.
 
+## Test switching before payment
+
+Use [two recurring products](https://docs.creem.io/guides/faq). Start a monthly checkout, go back to Settings and choose **Change billing cycle**. Open the annual checkout without paying. Switch back and verify that Weft reuses the first monthly link. Pay once in test mode and confirm that Settings shows the period you paid for.
+
+Creem can still accept an earlier link. Weft tracks both links until payment or expiry and stops offering checkout while either payment is processing. Settings flags both duplicate payments and a second subscription that could still renew. Check both customer records, even if one renewal is overdue. Match both receipts to the account in Creem and confirm which subscription the buyer wants before canceling the extra renewal and arranging a refund. Two payments never double the storage allowance.
+
 ## Check a subscription
 
 1. In **Settings → Plan**, choose a period and complete a test checkout. Refresh the plan. Check that **Storage & sync** shows the paid limit. A second account should still show Free.

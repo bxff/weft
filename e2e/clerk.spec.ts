@@ -16,9 +16,13 @@ test('Library and Settings share the unlocked view while browser history keeps t
         await page.getByRole('link', { name: 'Settings', exact: true }).click()
         await expect(page.getByRole('heading', { name: 'Your tablet' })).toBeVisible()
         await expect(button(page, 'Add tablet')).toBeDisabled()
+        await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'default')
     } finally { release() }
     expect((await checked).ok()).toBe(true)
     await expect(button(page, 'Add tablet')).toBeEnabled()
+    await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'pointer')
+    await expect(page.getByRole('link', { name: 'Devices and API keys' })).toHaveCount(0)
+    await expect(page.getByText(/For a new or reset tablet, run the USB installer/)).toBeVisible()
     await expect(page).toHaveURL(/\/settings$/)
     await expect(button(page, 'Replace recovery code')).toBeVisible()
     expect(await shell!.evaluate(node => node.isConnected)).toBe(true)
@@ -106,7 +110,7 @@ async function hostedAccount(page: import('@playwright/test').Page) {
 test('Creem checkout leaves the account on Free until the relay confirms payment', async ({ page }) => {
     await hostedAccount(page)
     await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
-    let paid = false, outage = false
+    let paid = false, outage = false, multipleSubscriptions = false, bothPaid = false
     let checkout = ''
     const plan = { plusLimit: 8 * 1024 ** 3 }
     await page.route('**/api/account/creem/*', async route => {
@@ -117,9 +121,10 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
             case 'status':
                 if (outage) return route.fulfill({ status: 503, json: { plan: 'unknown', manage: true } })
                 return route.fulfill({ json: paid
-                    ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true }
+                    ? { ...plan, plan: 'plus', period: 'annual', paidThrough: Date.now() + 86_400_000, manage: true, multipleSubscriptions, bothPaid }
                     : { ...plan, plan: 'free', checkout: true, pendingPeriod: checkout || undefined } })
             case 'checkout':
+                expect(req.postDataJSON().email).toBe('clerk@example.com')
                 checkout = req.postDataJSON().period
                 return route.fulfill({ json: { period: checkout, url: 'https://checkout.creem.io/annual' } })
             case 'portal':
@@ -132,7 +137,7 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
     await button(page, 'Upgrade to Weft+').click()
     await expect(page.getByLabel('US$3.99 a month')).toBeChecked()
     await page.getByLabel('US$39.99 a year').check()
-    await button(page, 'Continue to Creem').click()
+    await button(page, 'Continue to checkout').click()
     await expect(page).toHaveURL('https://checkout.creem.io/annual')
     expect(checkout).toBe('annual')
     await page.goto('/settings/keys')
@@ -140,12 +145,65 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
     paid = true
     await button(page, 'Refresh plan').click()
     await expect(page.getByText('Weft+ · Annual · 8 GiB')).toBeVisible()
+    multipleSubscriptions = true
+    await button(page, 'Refresh plan').click()
+    await expect(page.getByText(/Another subscription may still renew/)).toBeVisible()
+    bothPaid = true
+    await button(page, 'Refresh plan').click()
+    await expect(page.getByText(/You paid for two Weft/)).toBeVisible()
     outage = true
     await page.reload()
     await expect(page.getByText('Couldn’t check your plan.')).toBeVisible()
     await expect(button(page, 'Upgrade to Weft+')).toHaveCount(0)
     await button(page, 'Manage subscription').click()
     await expect(page).toHaveURL('https://portal.creem.io/manage')
+})
+
+test('unpaid checkout switches either way while processing and lost responses restrict new sales', async ({ page }) => {
+    await hostedAccount(page)
+    await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
+    let state = 'processing', pendingRef = 'first'
+    const orders: string[] = []
+    await page.route('**/api/account/creem/status', route => route.fulfill({ json: {
+        plan: 'free', plusLimit: 8 * 1024 ** 3, checkout: state !== 'processing',
+        pendingPeriod: state === 'both' ? 'annual' : 'month', pendingRef,
+        retryPeriod: state === 'lost' ? 'month' : undefined, bothPeriods: state === 'both',
+    } }))
+    await page.route('**/api/account/creem/checkout', route => {
+        const period = route.request().postDataJSON().period
+        orders.push(period)
+        return route.fulfill({ json: { period, url: 'https://checkout.creem.io/' + period } })
+    })
+    await page.route('https://*.creem.io/**', route => route.fulfill({ body: 'Payment fixture' }))
+    await page.goto('/settings/keys')
+    await expect(page.getByText(/check payment status/)).toBeVisible()
+    await expect(button(page, 'Resume checkout')).toHaveCount(0)
+    await expect(button(page, 'Change billing cycle')).toHaveCount(0)
+    state = 'lost'
+    await button(page, 'Refresh plan').click()
+    await expect(button(page, 'Resume checkout')).toBeVisible()
+    await expect(button(page, 'Change billing cycle')).toHaveCount(0)
+    await expect(button(page, 'Dismiss checkout')).toHaveCount(0)
+    state = 'pending'
+    await button(page, 'Refresh plan').click()
+    await button(page, 'Dismiss checkout').click()
+    await expect(page.getByText(/link still works/)).toBeVisible()
+    await page.reload()
+    await expect(page.getByText(/link still works/)).toBeVisible()
+    pendingRef = 'second'
+    await button(page, 'Refresh plan').click()
+    await button(page, 'Change billing cycle').click()
+    await expect(page.getByLabel('US$39.99 a year')).toBeChecked()
+    await expect(page.getByText(/Earlier links may still work/)).toBeVisible()
+    await button(page, 'Continue to checkout').click()
+    await expect(page).toHaveURL('https://checkout.creem.io/annual')
+    state = 'both'
+    await page.goto('/settings/keys')
+    await button(page, 'Choose billing cycle').click()
+    await expect(page.getByLabel('US$3.99 a month')).toBeChecked()
+    await button(page, 'Resume checkout').click()
+    await expect(page).toHaveURL('https://checkout.creem.io/month')
+    expect(orders).toEqual(['annual', 'month'])
 })
 
 test('hosted account deletion confirms the selected account email', async ({ page }) => {
