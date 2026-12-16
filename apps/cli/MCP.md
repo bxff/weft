@@ -1,6 +1,6 @@
 # Draw in Weft with your own agent
 
-Weft runs a local MCP server over stdio. It reads and saves encrypted notebooks through the same SDK as the browser. You can close the editor. Your agent can work with editable pen strokes without running scripts in Weft.
+Weft runs a local MCP server over stdio. It reads and saves encrypted notebooks through the same SDK as the browser. You can close the editor. Your agent can work with editable pen strokes and tldraw objects without running scripts in Weft.
 
 ## Connect
 
@@ -52,7 +52,7 @@ Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement
 
 1. Use `list_documents`, then `list_pages` to find a page. Call `read_page` for its current revision, geometry, layers and marks. Pass the revision again when paging with `next` as the new `offset`.
 2. Call `render_ink` and check the warnings. It shows supported visible ink using Weft’s Paper Pro renderer. A blank area can contain native text, a template, a PDF, an image or nested marks. Read typed notes separately with `read_text`.
-3. Call `get_brushes` for the palette, default widths and pressure support. Send the following example to `preview_ops`, replacing the three placeholders.
+3. Call `get_brushes` for the palette, required inputs for each pen. Send the following example to `preview_ops`, replacing the three placeholders.
 
 ```json
 {
@@ -63,15 +63,16 @@ Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement
     { "type": "add_layer", "name": "Study" },
     {
       "type": "draw", "layer": "$new", "brush": "pencil", "color": "blue",
+      "thicknessScale": 2, "tiltX": 0.65, "tiltY": 0,
       "strokes": [{
         "start": [40, 200],
         "cubics": [[[95, 65], [240, 65], [295, 200]]],
-        "pressureProfile": [[0, 0.15], [0.5, 0.9], [1, 0.15]],
-        "widthProfile": [[0, 1], [0.5, 7], [1, 1]]
+        "pressureProfile": [[0, 0.15], [0.5, 0.9], [1, 0.15]]
       }]
     },
     {
       "type": "draw", "layer": "$new", "brush": "fineliner",
+      "color": "black", "thicknessScale": 1, "pressure": 0.7,
       "strokes": [{ "points": [[40, 214], [295, 214]] }]
     }
   ]
@@ -85,16 +86,86 @@ Every drawing batch produces at most one save. The response includes the revisio
 ## Controls
 
 - **Position** uses native page units, x right and y down. Follow `geometry.bounds` for the editor’s estimated paper area. For a detail view pass `viewport` to `render_ink` or `preview_ops` with native top-left `x`, `y`, pixel `width`, `height`, and pixels per unit in `scale`. The crop affects only the preview. Saving applies every operation.
-- **Path** takes a list of points or a start and connected cubic segments. Each segment has two control points and an endpoint. Weft samples the curves, calculates direction and uses a steady speed.
-- **Pressure** ranges from 0 to 1 for pencil, ballpoint, mechanical pencil, paintbrush and shader. It controls brush response, not a fixed opacity. Use `pressure` for constant force or `pressureProfile` for variation. All nine pens support `width` in quarter-unit increments. A `widthProfile` replaces that width. Profiles use distance along the stroke from 0 to 1.
-- **Exact samples** use `type: "raw"` and a layer. Each stroke has its own brush, width and points. Copy supported samples from `read_page` with `strokeId`. Each point accepts x, y, width, pressure and direction bytes, and 16-bit speed. Raw points bypass resampling. Coordinates are stored as float32 and widths round to quarter units.
-- **Edits** use `move` with `ids`, `dx`, `dy`, or `erase` with `ids`. Only whole editable native marks can change. Browser objects and their projected strokes stay protected. Use `visibility` with `layer` and `visible` separately from editing that layer.
-- **Limits** per batch are 32 operations, one new layer, 128 new strokes, 4,096 samples per stroke and 16,384 total, before and after expansion. Move or erase up to 256 marks once each.
+- **Path** accepts `points` or a `start` and connected `cubics`. Each cubic contains two control pairs and an endpoint. Weft samples the path and calculates direction.
+- **Pen inputs** include `brush`, `color`, `thicknessScale` and pressure from 0 to 1. Set pressure once on `draw` for all its strokes, or specify it per stroke. You can vary pressure, speed and either tilt axis on individual vertices and cubic endpoints. For example, replace `[50, 30]` with `{"x":50,"y":30,"pressure":0.7,"speed":2}`.
+- **Profiles** vary an input by distance along the path. Use `pressureProfile`, `speedProfile`, `tiltXProfile` or `tiltYProfile` with increasing distance fractions from 0 to 1. A stroke profile supersedes the group value. For each input, choose a profile or individual values on that stroke. With individual values, either supply both endpoints or provide a shared value to fill missing endpoints.
+- **Edits** use `move` with `ids`, `dx`, `dy`, or `erase` with `ids` for whole editable native marks. Use `visibility` with `layer` and `visible` separately from editing that layer.
+- **Limits** per batch are 32 operations, one new layer, 128 new native strokes, 4,096 samples per stroke and 16,384 total, before and after expansion. Move or erase up to 256 marks once each.
 - **Recovery** uses `page_history` and `restore_page` with the current revision and an earlier ID as `source`. This restores the entire page, including other edits since that save. `replace_text` takes the entire revised native text.
+
+## Let the pen calculate width
+
+For a pencil line that starts light, gets heavier and tapers off, add this operation after `add_layer`. Here the agent supplies pressure at three points. Weft derives width, speed and direction. Use `raw` if you already know the exact output widths.
+
+```json
+{
+  "type": "draw", "layer": "$new", "brush": "pencil",
+  "color": "black", "thicknessScale": 2, "tiltX": 0.65, "tiltY": 0,
+  "strokes": [{
+    "points": [
+      {"x": 0, "y": 100, "pressure": 0.1},
+      {"x": 50, "y": 130, "pressure": 0.9, "tiltX": 0.85},
+      {"x": 100, "y": 100, "pressure": 0.1}
+    ]
+  }]
+}
+```
+
+Weft calculates speed from the distance between successive samples. You can multiply that distance by `speedScale` or supply speed directly from 0 to 16383.75 before the pen filters it. Changing sample spacing can affect the result. Tilt uses radians. Each stroke starts with fresh pen state.
+
+| Brush | Additional inputs | How the pen responds |
+| --- | --- | --- |
+| `pencil` | `tiltX`, `tiltY` | Blends 80% of the previous stored pressure with 20% of the current input. Tilt broadens the mark. |
+| `marker` | `tiltX`, `tiltY` | Pressure changes width as the pen tilts. |
+| `paintbrush` | `tiltX`, `tiltY`, `zoom` | Faster motion reduces effective pressure. |
+| `calligraphy` | `tiltX`, `tiltY`, `rightHandMode`, `rotationDegrees` | Direction relative to the nib and pressure determine width. |
+| `ballpoint` | None | Pressure widens the line above a threshold. |
+| `mechanicalPencil` | None | Pressure is remapped while width stays fixed. |
+| `shader` | None | Pressure widens the mark and speed is smoothed. |
+| `fineliner`, `highlighter` | None | Thickness sets width independently of pressure. |
+
+The [pen model](./src/pen-dynamics.ts) takes normalized pressure and a sampled path. Physical pens also respond to sensor calibration and the tablet can simplify strokes. A drawing can therefore differ from marks made directly on the tablet. Pressure has no universal mapping to grain.
+
+## Copy native samples with `raw`
+
+Use `raw` to replay a supported v2 stroke or supply a precise sequence of output samples. Read it with `read_page` and `strokeId`, collecting all `items` at the same revision. Copy `brush`, `color`, `thicknessScale` and `startingLength` from `stroke`. Put the items in `points`. For a new line set `startingLength` to zero.
+
+```json
+{
+  "type": "raw", "layer": "$new",
+  "strokes": [{
+    "brush": "fineliner", "color": "black", "thicknessScale": 2, "startingLength": 0,
+    "points": [
+      {"x": 20, "y": 40, "width": 16, "speed": 0, "direction": 0, "pressure": 170},
+      {"x": 24, "y": 40, "width": 16, "speed": 16, "direction": 0, "pressure": 178}
+    ]
+  }]
+}
+```
+
+Each point requires all six fields. Coordinates use float32 page units. Width and speed are unsigned 16-bit integers. A stored width of 16 means four page units. Direction and pressure are bytes. Weft preserves sample order, including repeated positions. It creates new item IDs and does no resampling or brush calculations. Legacy floating samples and opaque file extensions are outside this interface.
+
+For a custom tablet color, copy both `"color":"custom"` and the unsigned 32-bit `argb` value. Place them on the `draw` operation or on each custom `raw` stroke. For example, opaque blue is `4278190335` (0xFF0000FF).
+
+## Edit tldraw objects
+
+Use `create_shape` for objects you want to select and move in the browser. Weft saves the object and its tablet strokes together. These operations can share a batch with native ink.
+
+```json
+[
+  {"type":"add_layer","name":"Diagram"},
+  {"type":"create_shape","layer":"$new","kind":"geo","geo":"rectangle","x":20,"y":200,"w":320,"h":160,"text":"Sensor"},
+  {"type":"create_shape","layer":"$new","kind":"arrow","x":360,"y":280,"points":[[0,0],[180,0]]}
+]
+```
+
+Positions and dimensions use native page units. Paths are relative to the object’s origin. Rotation uses radians. `line`, `draw` and `highlight` take a list of points. `arrow` takes two endpoints. `text` and `note` take plain text. Labels on `geo` and `arrow` also support plain text.
+
+Read `shapes` from `read_page`. For an editable shape, send `{"type":"update_shape","shapeId":"SHAPE_ID","text":"Camera"}` or `{"type":"delete_shape","shapeId":"SHAPE_ID"}`. Edit each object once per batch. Never erase its projected strokes individually. If Weft cannot reproduce the saved strokes, the object stays read-only. This can happen with browser text wrapping, bindings, unsupported styles or tablet edits.
 
 ## Run the same batch in a shell
 
-Save the example as `edit.json`. Separate CLI invocations share no preview state. Review the PNG and warnings before sending the same file to `apply_ops`.
+Save the full example under Draw a stroke as `edit.json`. Separate CLI invocations share no preview state. Review the PNG and warnings before sending the same file to `apply_ops`.
 
 ```sh
 node apps/cli/dist/cli.js tool preview_ops < edit.json > preview.json

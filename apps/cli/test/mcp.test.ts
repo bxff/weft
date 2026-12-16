@@ -83,9 +83,9 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const target = { document, page: items[0].page }
         const start = await call('read_page', target)
         const layer = start.layers[0].id
-        const first = { x: 20, y: 20, width: 3.5, pressure: 99, speed: 23, direction: 14 }
-        const stroke = { brush: 'fineliner', color: 'blue', width: 4,
-            points: [first, { x: 80, y: 80 }] }
+        const first = { x: 20, y: 20, width: 14, pressure: 99, speed: 23, direction: 14 }
+        const stroke = { brush: 'fineliner', color: 'blue', thicknessScale: 1.2, startingLength: 0.5,
+            points: [first, { x: 80, y: 80, width: 16, speed: 65535, direction: 255, pressure: 0 }] }
         const raw = { type: 'raw', layer, strokes: [stroke] }
         const draw = { ...target, revision, ops: [raw] }
         const viewport = { x: 0, y: 0, width: 120, height: 120, scale: 1 }
@@ -95,7 +95,7 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(decode(Buffer.from(preview.png, 'base64')).data.some(n => n === 0)).toBe(true)
         expect((await call('read_page', target)).revision).toBe(revision)
         await call('apply_ops', { ...draw, ops: [{ ...raw, layer: 'missing' }] }, true)
-        await call('apply_ops', { ...draw, ops: [{ ...raw, strokes: [stroke, { ...stroke, width: -1 }] }] }, true)
+        await call('apply_ops', { ...draw, ops: [{ ...raw, strokes: [stroke, { ...stroke, points: [first, { ...first, width: -1 }] }] }] }, true)
         const saved = await call('apply_ops', draw)
         expect(saved.revision).not.toBe(revision)
         await call('apply_ops', draw, true)
@@ -111,6 +111,12 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const detail = await call('read_page', { ...target, strokeId: ids[0], limit: 1 })
         expect(detail.items[0]).toEqual(stroke.points[0])
         expect(detail.next).toBe(1)
+        const rest = await call('read_page', { ...target, strokeId: ids[0], revision: detail.revision, offset: detail.next })
+        expect([...detail.items, ...rest.items]).toEqual(stroke.points)
+        const { brush, color, thicknessScale, startingLength } = detail.stroke
+        const copy = { brush, color, thicknessScale, startingLength, points: [...detail.items, ...rest.items] }
+        expect(copy).toEqual(stroke)
+        await reader.call('preview_ops', { ...target, revision: detail.revision, ops: [{ ...raw, strokes: [copy] }] })
         const text = await call('replace_text', { ...target, revision: saved.revision, text: 'Robot studies' })
         const fresh = await Library.fromApiKey(key, url, new MemoryStorage())
         const { book, tip } = await fresh.open(document)
@@ -122,7 +128,7 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             if (line?.kind !== 'line') throw Error('Missing native ink')
             expect(line.tool).toBe(Pen.FINELINER_2)
             expect(line.color).toBe(PenColor.BLUE)
-            expect(line.points[0]).toEqual({ ...first, width: 14 })
+            expect(line.points[0]).toEqual(first)
         } finally { book.close(); fresh.close() }
         const edit = (revision: string, operation: unknown, error = false) =>
             call('apply_ops', { ...target, revision, ops: [operation] }, error)
@@ -146,9 +152,9 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const curve = {
             start: [20, 80], cubics: [[[20, 20], [100, 20], [100, 80]]],
             pressureProfile: [[0, 0.2], [0.5, 1], [1, 0.4]],
-            widthProfile: [[0, 2], [0.5, 8], [1, 3]],
+            tiltXProfile: [[0, 0], [0.5, 1], [1, 0]],
         }
-        const pencil = { type: 'draw', layer: '$new', brush: 'pencil', color: 'red', strokes: [curve] }
+        const pencil = { type: 'draw', layer: '$new', brush: 'pencil', color: 'red', thicknessScale: 2, tiltY: 0, strokes: [curve] }
         const sketch = { ...target, revision: erased.revision, ops: [add, pencil] }
         const crop = { ...sketch, viewport }
         const proposed = await reader.call('preview_ops', crop)
@@ -181,9 +187,13 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
             id: added.created[0], layer: detailLayer.id, brush: 'pencil', color: 'red', editable: true,
         })])
         const samples = await reader.call('read_page', { ...target, strokeId: added.created[0], limit: 200 })
-        expect(samples.items[0]).toMatchObject({ x: 20, y: 80, pressure: 51, width: 2 })
-        expect(samples.items).toContainEqual(expect.objectContaining({ x: 60, y: 35, pressure: 255, width: 8 }))
-        expect(samples.items.at(-1)).toMatchObject({ x: 100, y: 80, pressure: 102, width: 3 })
+        expect(samples.items[0]).toMatchObject({ x: 20, y: 80, pressure: 51, width: 18 })
+        const middle = samples.items.find((p: {x: number}) => p.x === 60)
+        expect(middle.y).toBe(35)
+        expect(middle.pressure).toBeGreaterThan(180)
+        expect(middle.pressure).toBeLessThan(255)
+        expect(middle.width).toBeGreaterThan(140)
+        expect(samples.items.at(-1)).toMatchObject({ x: 100, y: 80, direction: 62 })
         expect((await reader.call('render_ink', { ...target, viewport })).png).toBe(proposed.png)
         const history = await call('page_history', target)
         expect(history.items.slice(0, 2)).toEqual([{ id: added.revision }, { id: erased.revision }])
@@ -222,7 +232,11 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(guide.brushes.map((b: { brush: string }) => b.brush).sort()).toEqual([...brushes].sort())
         expect(await tool('get_brushes', {}, childEnv)).toEqual(guide)
         const batch = { ...old, revision: prior.revision, ops: brushes.map((brush, i) => ({
-            type: 'draw', layer: prior.layers[0].id, brush,
+            type: 'draw', layer: prior.layers[0].id, brush, pressure: 0.75, thicknessScale: 2,
+            color: brush === 'highlighter' ? 'yellow' : 'black',
+            ...(['marker', 'paintbrush', 'calligraphy', 'pencil'].includes(brush) && { tiltX: 0.6, tiltY: 0 }),
+            ...(brush === 'paintbrush' && { zoom: 1 }),
+            ...(brush === 'calligraphy' && { rightHandMode: true, rotationDegrees: 0 }),
             strokes: [{ points: [[20 + i * 4, 20], [80 + i * 4, 80]] }],
         })) }
         const proof = await reader.call('preview_ops', { ...batch, viewport })
@@ -236,6 +250,43 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         expect(marks.map((s: { id: string }) => s.id).sort()).toEqual(receipt.created.sort())
         expect(marks.map((s: { brush: string }) => s.brush).sort()).toEqual(brushes.sort())
         expect((await reader.call('render_ink', { ...old, viewport })).png).toBe(proof.png)
+        // Mix a tldraw object and tablet samples, then reopen on an independent reader.
+        const object = { type: 'create_shape', kind: 'geo', layer, x: 10, y: 8, w: 100, h: 85, text: 'A' }
+        const drawing = { ...target, revision: restored.revision }
+        const outlined = { ...drawing, viewport, ops: [{ ...object, geo: 'cloud', dash: 'draw' }] }
+        const standalone = await tool('preview_ops', outlined)
+        const again = await reader.call('preview_ops', outlined)
+        expect(again.shapes).toEqual(standalone.shapes)
+        expect(again.png).toEqual(standalone.png)
+        const mixed = await call('preview_ops', { ...drawing, viewport, ops: [object, { type: 'draw', layer,
+            brush: 'pencil', color: 'black', thicknessScale: 2, tiltX: 0, tiltY: 0, strokes: [{ points: [{ x: 10, y: 10, pressure: 0.1 }, { x: 88, y: 18, pressure: 1 }] }] }] })
+        const created = await call('apply_preview', { ...drawing, previewId: mixed.previewId })
+        expect(created.shapes).toEqual(mixed.shapes)
+        expect((await reader.call('render_ink', { ...target, viewport })).png).toEqual(mixed.png)
+        const shapeId = created.shapes[0]
+        const record = (await reader.call('read_page', target)).shapes.items[0]
+        expect(record).toMatchObject({ editable: true, shapeId, fields: { text: 'A' } })
+        const mod = { type: 'update_shape', shapeId, text: 'B', color: 'red' }
+        await call('apply_ops', { ...drawing, ops: [mod] }, true)
+        const updated = await call('apply_ops', { ...target, revision: created.revision, ops: [mod] })
+        expect((await reader.call('read_page', target)).shapes.items[0].fields.text).toBe('B')
+        const deleted = await call('apply_ops', { ...target, revision: updated.revision, ops: [{ type: 'delete_shape', shapeId }] })
+        expect((await reader.call('read_page', target)).shapes.total).toBe(0)
+
+        expect(reader.names).not.toContain('preview_handwriting')
+        expect((await reader.call('read_page', target)).revision).toBe(deleted.revision)
+        const highlight = { ...stroke, brush: 'highlighter', color: 'custom', argb: 0xffaaff00,
+            points: [{ ...first, x: 20.125, width: 120 }, { ...first, x: 75, width: 120 }] }
+        const custom = { ...target, revision: deleted.revision, ops: [{ ...raw, strokes: [highlight] }] }
+        const colored = await call('preview_ops', { ...custom, viewport })
+        const pasted = await call('apply_preview', { ...target, revision: deleted.revision, previewId: colored.previewId })
+        expect((await reader.call('render_ink', { ...target, viewport })).png).toEqual(colored.png)
+        const shifted = await edit(pasted.revision, { type: 'move', ids: pasted.created, dx: 1, dy: 0 })
+        const shiftedId = shifted.moved[pasted.created[0]]
+        const mark = await reader.call('read_page', { ...target, strokeId: shiftedId })
+        expect(mark.stroke).toMatchObject({ color: 'custom', argb: highlight.argb, editable: true })
+        expect(mark.items[0]).toEqual({ ...highlight.points[0], x: 21.125 })
+        await edit(shifted.revision, { type: 'erase', ids: [shiftedId] })
         relay.store.revokeApiKey('u', account.id)
         await call('list_documents', {}, true)
     } finally {
@@ -255,7 +306,10 @@ test('native pages saved before MCP keep existing ink and omit nested marks from
     const original = scene(page)
     expect(original.strokes).toHaveLength(7)
     const ops = edits(original, [{ type: 'raw', layer: original.layers[0]!.id, strokes: [
-        { brush: 'ballpoint', width: 3, points: [{ x: 0, y: 10 }, { x: 30, y: 40 }] },
+        { brush: 'ballpoint', color: 'black', thicknessScale: 2, startingLength: 0, points: [
+            { x: 0, y: 10, pressure: 128, direction: 32, width: 12, speed: 0 },
+            { x: 30, y: 40, pressure: 128, direction: 32, width: 12, speed: 170 },
+        ] },
     ] }])
     applyOps(page.doc, page.overlay, ops, { authorUuid: crypto.randomUUID() })
     const saved = scene({ ...page, doc: parseTextPage(page.doc.serialize(), true) })
@@ -319,7 +373,10 @@ test('shader previews retain coverage and opaque alpha on fractional crops', () 
     const page = { doc: RmDocument.empty(crypto.randomUUID()), overlay: { shapes: [] }, template: undefined, source: undefined }
     const view = scene(page)
     const ops = edits(view, [{ type: 'raw', layer: view.layers[0]!.id, strokes: [
-        { brush: 'shader', width: 12, points: [{ x: 20, y: 20 }, { x: 80, y: 80 }] },
+        { brush: 'shader', color: 'black', thicknessScale: 1, startingLength: 0, points: [
+            { x: 20, y: 20, width: 48, pressure: 128, direction: 32, speed: 0 },
+            { x: 80, y: 80, width: 48, pressure: 128, direction: 32, speed: 339 },
+        ] },
     ] }])
     applyOps(page.doc, page.overlay, ops, { authorUuid: crypto.randomUUID() })
     for (const [x, y] of [[0.15, 0.2], [-0.5, 0]] as const) {
@@ -335,7 +392,7 @@ test('batch limits include repeated vertices, separate draw calls and expanded p
     const view = scene({ doc, overlay: { shapes: [] }, template: undefined, source: undefined })
     const layer = view.layers[0]!.id
     const stroke = { points: [[0, 0], [1, 1]] } as const
-    const draw = { type: 'draw', layer, brush: 'fineliner', strokes: [stroke] } as const
+    const draw = { type: 'draw', layer, brush: 'fineliner', color: 'black', thicknessScale: 2, pressure: 1, strokes: [stroke] } as const
     const repeated = { ...draw, strokes: [{ points: [...Array(4095).fill([0, 0]), [1, 1]] }] }
     const expanded = { ...draw, strokes: [{ points: [[0, 0], [16000, 0]] }] } as const
     expect(() => edits(view, Array(5).fill(repeated))).toThrow('samples')
@@ -348,7 +405,7 @@ test('the overview fits wide marks, and duplicate author slots make ink read-onl
     const doc = RmDocument.empty(authorUuid)
     const page = { doc, overlay: { shapes: [] }, template: undefined, source: undefined }
     const layer = scene(page).layers[0]!.id
-    const draw = { type: 'draw', layer, brush: 'fineliner', width: 100,
+    const draw = { type: 'draw', layer, brush: 'highlighter', color: 'yellow', pressure: 1, thicknessScale: 3,
         strokes: [{ points: [[0, 0], [0, 100]] }] } as const
     applyOps(doc, page.overlay, edits(scene(page), [draw]), { authorUuid })
     const { bounds, complete } = render(page)

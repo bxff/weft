@@ -6,14 +6,16 @@
     "weft": "./dist/cli.js"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js && bun build src/mcp.ts --target=node --minify --outfile=dist/mcp.js && cp ../../device/target/revisions/weft_revisions_bg.wasm dist/",
+    "build": "bun build src/cli.ts --target=node --packages=external --outfile=dist/cli.js && bun build src/mcp.ts --target=node --minify --outfile=dist/mcp.js && cp ../../device/target/revisions/weft_revisions_bg.wasm dist/ && mkdir -p dist/fonts && cp ../web/static/fonts/ShantellSans.ttf ../web/static/fonts/projection/WeftOverlaySans.woff ../web/static/fonts/projection/WeftOverlayMono.woff ../web/static/fonts/projection/WeftOverlaySerif.woff ../web/static/licenses/ibm-plex.txt ../web/static/licenses/shantell-sans.txt dist/fonts/ && cp node_modules/tldraw/LICENSE.md dist/tldraw-license.md",
     "prepack": "bun run build",
     "test:package": "node test/package-smoke.mjs"
   },
   "files": [
     "dist/cli.js",
     "dist/mcp.js",
-    "dist/weft_revisions_bg.wasm"
+    "dist/weft_revisions_bg.wasm",
+    "dist/fonts",
+    "dist/tldraw-license.md"
   ],
   "description": "Weft tooling for reMarkable: USB notebook backup and restore, installer, doctor, and local MCP tools. Run it with npx or bunx.",
   "engines": {
@@ -39,6 +41,7 @@
     "@effect/platform-node": "4.2.1",
     "@modelcontextprotocol/client": "2.5.0",
     "effect": "4.2.1",
-    "fast-png": "8.0.0"
+    "fast-png": "8.0.0",
+    "tldraw": "5.7.0"
   }
 }

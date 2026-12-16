@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Schema } from 'effect'
 import { decode } from 'fast-png'
-import { Pen, crdtIdKey } from '../../../packages/rm-format/src/index'
+import { DataStream, Pen, PenColor, TagType, crdtIdKey } from '../../../packages/rm-format/src/index'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { parseTextPage } from '../../../packages/sync-engine/src/page-text'
 import { describeStroke, render, scene, viewport } from '../src/scene'
@@ -87,6 +87,27 @@ test('text, template, unsupported ink and opaque records do not silently become 
     expect(view.strokes[0]!.editable).toBe(false)
     expect(view.omitted).toBe(1)
     expect(view.warnings.join(' ')).toContain('Unsupported')
+})
+
+test('only a complete standalone custom color field can be moved as native ink', async () => {
+    const page = await fixture()
+    const first = scene(page).strokes[0]!
+    const block = page.doc.blocks.find(b => b.type === 'sceneLineItem' && crdtIdKey(b.itemId) === first.id)
+    if (block?.type !== 'sceneLineItem' || !block.line) throw Error('Missing line')
+    const data = new DataStream()
+    data.writeTag(8, TagType.Byte4)
+    data.writeUint32(0x80aabbcc)
+    const tag = data.getBytes()
+    block.line.color = PenColor.HIGHLIGHT
+    block.extraValueData = tag
+    expect(scene(page).strokes[0]).toMatchObject({ editable: true, argb: 0x80aabbcc })
+    for (const extra of [tag.subarray(0, 5), new Uint8Array([...tag, 1]), new Uint8Array(6)]) {
+        block.extraValueData = extra
+        expect(scene(page).strokes[0]!.editable).toBe(false)
+    }
+    block.extraValueData = tag
+    block.line.color = PenColor.BLACK
+    expect(scene(page).strokes[0]!.editable).toBe(false)
 })
 
 test('a very tall page warns if the bounded overview clips visible ink', async () => {

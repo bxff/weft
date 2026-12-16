@@ -1,5 +1,4 @@
 import { parse, type Font } from 'opentype.js'
-import type { editorAssets } from './editor-assets'
 
 const families = ['draw', 'sans', 'serif', 'mono'] as const
 const styles = ['bold', 'italic', 'bold-italic'] as const
@@ -48,7 +47,7 @@ export class ProjectionFontLoader {
     private readonly loaded = new Map<ProjectionFontKey, Font>()
     private readonly pending = new Map<ProjectionFontKey, Promise<Font | null>>()
 
-    constructor(private readonly sources: typeof editorAssets.fonts) {}
+    constructor(private readonly sources: Record<Face['asset'], string>) {}
 
     get(key: ProjectionFontKey): Font | undefined {
         return this.loaded.get(key)

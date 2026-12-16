@@ -497,7 +497,7 @@ export function meshSurface(canvas: HTMLCanvasElement) {
                     }
                     if (!marker) {
                         const m =
-                            (Math.fround(line.thicknessScale) * (line.tool === Pen.BALLPOINT_2 ? 18 : 4) +
+                            (Math.fround(line.thicknessScale) * (line.tool === Pen.PENCIL_2 ? 18 : 4) +
                                 2) /
                             2
                         r = l + Math.fround(r - l) + m

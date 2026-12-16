@@ -5,6 +5,7 @@ import { checkText } from '../../../packages/sync-engine/src/page-text'
 import { RefResolver } from '../../../packages/sync-engine/src/refs'
 import type { Notebook } from '../../../device/revisions/client'
 import { drawingBudget, compileDrawing, draw, InputError, raw } from './planner'
+import { createShape, updateShape, deleteShape, shapeEdit } from './shapes'
 import type { scene } from './scene'
 
 const id = S.String.check(S.isBetweenLength(1, 80))
@@ -12,7 +13,7 @@ const ids = S.Array(id).check(S.isBetweenLength(1, 256))
 const delta = S.Finite.check(S.isBetween({ minimum: -100000, maximum: 100000 }))
 export const name = S.String.check(S.isBetweenLength(1, 128), S.isTrimmed())
 const operation = S.Union([
-    draw, raw,
+    draw, raw, createShape, updateShape, deleteShape,
     S.Struct({ type: S.Literal('move'), ids, dx: delta, dy: delta }),
     S.Struct({ type: S.Literal('erase'), ids }),
     S.Struct({ type: S.Literal('add_layer'), name }),
@@ -24,7 +25,7 @@ export const ops = S.Array(operation).check(S.isBetweenLength(1, 32)).annotate({
 type Scene = ReturnType<typeof scene>
 type Edits = Parameters<Notebook['updateInk']>[2]
 
-export function edits(view: Scene, operations: typeof ops.Type): Edits {
+export function edits(view: Scene, operations: typeof ops.Type, seed?: string): Edits {
     if (view.ambiguous) throw new InputError('Cannot edit ink on a page with duplicate author or item IDs.')
     const result: Edits = []
     const strokes = new Map(view.strokes.map(s => [s.id, s]))
@@ -32,6 +33,8 @@ export function edits(view: Scene, operations: typeof ops.Type): Edits {
     const toggled = new Set<string>()
     const modified = new Set<string>()
     const budget = drawingBudget()
+    const projectionBudget = { points: 150000 }
+    const touchedShapes = new Set<string>()
     let added = false
     for (const op of operations) {
         if (op.type === 'add_layer') {
@@ -44,14 +47,30 @@ export function edits(view: Scene, operations: typeof ops.Type): Edits {
             if (!target?.editable || toggled.has(op.layer)) throw new InputError('Choose an editable layer once per batch.')
             toggled.add(op.layer)
             result.push({ type: 'set-layer-visible', layer: target.ref, visible: op.visible })
-        } else if (op.type === 'draw' || op.type === 'raw') {
+        } else if (op.type === 'update_shape' || op.type === 'delete_shape') {
+            const entry = view.shapes.find(s => s.shapeId === op.shapeId)
+            const target = view.layers.find(l => l.id === entry?.layer)
+            if (!entry?.editable || !target || touchedShapes.has(op.shapeId))
+                throw new InputError('Choose an editable browser shape once per batch.')
+            touchedShapes.add(op.shapeId)
+            modified.add(target.id)
+            const edit = shapeEdit(op, view.overlay.shapes.find(s => s.shapeId === op.shapeId), projectionBudget)
+            if (edit.type === 'upsert-shape') edit.layer = target.ref
+            result.push(edit)
+        } else if (op.type === 'draw' || op.type === 'raw' || op.type === 'create_shape') {
             const target = view.layers.find(l => l.id === op.layer)
             const layer = op.layer === '$new' && added ? { onNewLayer: true as const }
                 : target?.visible && target.editable ? { layer: target.ref } : null
             if (!layer) throw new InputError('Choose a visible editable layer or add a layer first and use "$new".')
             modified.add(op.layer)
-            for (const source of compileDrawing(op, budget)) {
-                result.push({ type: 'paste-ink', ...layer, source })
+            if (op.type === 'create_shape') {
+                const edit = shapeEdit(op, undefined, projectionBudget, seed && seed + ':' + result.length)
+                if (edit.type !== 'upsert-shape') throw new InputError('Invalid shape.')
+                if (view.overlay.tombstones?.[edit.shape.shapeId] || view.shapes.some(s => s.shapeId === edit.shape.shapeId))
+                    throw new InputError('Shape ID already in use. Read the page again.')
+                result.push({ ...edit, ...layer })
+            } else for (const stroke of compileDrawing(op, budget)) {
+                result.push({ type: 'paste-ink', ...layer, ...stroke })
             }
         } else {
             const items = op.ids.map(id => {
@@ -99,5 +118,7 @@ export function changes(doc: Parameters<typeof applyOps>[0], batch: Edits, bindi
             else created.push(crdtIdKey(id))
         }
     }
-    return { created, moved }
+    const shapes = batch.flatMap(op => op.type === 'upsert-shape' ? [op.shape.shapeId] : [])
+    const removedShapes = batch.flatMap(op => op.type === 'remove-shape' ? [op.shapeId] : [])
+    return { created, moved, shapes, removedShapes }
 }

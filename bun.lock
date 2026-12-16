@@ -26,6 +26,7 @@
         "@modelcontextprotocol/client": "2.5.0",
         "effect": "4.2.1",
         "fast-png": "8.0.0",
+        "tldraw": "5.7.0",
       },
     },
     "apps/cloud": {

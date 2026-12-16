@@ -3208,7 +3208,7 @@ export class Notebook {
     // API clients have no durable editor outbox. Publish one reviewed batch
     // against the exact live revision, with the same projection checks as the editor.
     async updateInk(parent: string, page: string, ops: Extract<LocalOp, {
-        type: 'paste-ink' | 'transform-ink' | 'remove-ink' | 'create-layer' | 'set-layer-visible'
+        type: 'paste-ink' | 'transform-ink' | 'remove-ink' | 'create-layer' | 'set-layer-visible' | 'upsert-shape' | 'remove-shape'
     }>[]) {
         if (parent !== this.head(this.library)) throw Object.assign(Error('Read the page again'), { status: 409 })
         if (!(await this.pages(parent)).includes(page)) throw Error('Page is no longer in this notebook')

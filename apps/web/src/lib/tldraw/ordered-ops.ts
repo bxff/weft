@@ -19,7 +19,7 @@ function core() {
 }
 export function gpuGrain(s: NativeStroke) {
     const { line } = s
-    if (![Pen.PENCIL_2, Pen.MARKER_2, Pen.BALLPOINT_2].includes(line.tool)) return false
+    if (![Pen.MECHANICAL_PENCIL_2, Pen.MARKER_2, Pen.PENCIL_2].includes(line.tool)) return false
     const pts = line.points
     if (pts.length < 2 || (pts[0]!.x === pts.at(-1)!.x && pts[0]!.y === pts.at(-1)!.y)) return false
     let lastX = 0,
@@ -238,9 +238,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                             ? 1
                             : line.tool === Pen.PAINTBRUSH_2
                               ? 3
-                              : line.tool === Pen.MECHANICAL_PENCIL_2
+                              : line.tool === Pen.BALLPOINT_2
                                 ? 4
-                                : [Pen.PENCIL_2, Pen.BALLPOINT_2].includes(line.tool)
+                                : [Pen.MECHANICAL_PENCIL_2, Pen.PENCIL_2].includes(line.tool)
                                   ? 0
                                   : 2
                 const hl = brush === 5 || brush === 1
@@ -267,9 +267,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                             Math.fround(line.thicknessScale) *
                                 (line.tool === Pen.CALLIGRAPHY
                                     ? 6
-                                    : line.tool === Pen.PENCIL_2
+                                    : line.tool === Pen.MECHANICAL_PENCIL_2
                                       ? 4
-                                      : line.tool === Pen.BALLPOINT_2
+                                      : line.tool === Pen.PENCIL_2
                                         ? 18
                                         : brush === 3
                                           ? 15
@@ -305,9 +305,9 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                             ? 1
                             : line.tool === Pen.PAINTBRUSH_2
                               ? 3
-                              : line.tool === Pen.MECHANICAL_PENCIL_2
+                              : line.tool === Pen.BALLPOINT_2
                                 ? 4
-                                : [Pen.PENCIL_2, Pen.BALLPOINT_2].includes(line.tool)
+                                : [Pen.MECHANICAL_PENCIL_2, Pen.PENCIL_2].includes(line.tool)
                                   ? 0
                                   : 2
                 bytes[start + 4] =
@@ -315,7 +315,7 @@ export function orderedOps(gl: WebGL2RenderingContext) {
                         ? bytes[start] === a && bytes[start + 1] === a && bytes[start + 2] === a
                             ? 4
                             : 3
-                        : [Pen.PENCIL_2, Pen.BALLPOINT_2, Pen.PAINTBRUSH_2, Pen.MARKER_2].includes(line.tool)
+                        : [Pen.MECHANICAL_PENCIL_2, Pen.PENCIL_2, Pen.PAINTBRUSH_2, Pen.MARKER_2].includes(line.tool)
                           ? 2
                           : Number(line.tool === Pen.HIGHLIGHTER_2 && line.color !== PenColor.GRAY_OVERLAP)
             })

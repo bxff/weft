@@ -1,12 +1,13 @@
 import { Schema } from 'effect'
 import { encode } from 'fast-png'
 import type { Notebook } from '../../../device/revisions/client'
-import { crdtIdKey, type SceneItem } from '../../../packages/rm-format/src/index'
+import { crdtIdKey, PenColor, type SceneItem } from '../../../packages/rm-format/src/index'
 import { rasterizePaperProInk, readViewerInkArgb, supportsPaperProInk } from '../../../packages/rm-ink/src/paper-pro'
 import { RM_SCALE } from '../../../packages/rm-ink/src/pen'
 import { layerIdToRef } from '../../../packages/sync-engine/src/apply-ops'
 import { RefResolver } from '../../../packages/sync-engine/src/refs'
 import { itemRefKey } from '../../../packages/sync-engine/src/types'
+import { matchesProjection, shapeDetails } from './shapes'
 import { colors, pens } from './planner'
 
 const coordinate = Schema.Finite.check(Schema.isBetween({ minimum: -100000, maximum: 100000 }))
@@ -73,8 +74,21 @@ export function scene(page: Page) {
         placements.add(id)
     }
     const owned = new Map<string, string>()
-    for (const shape of overlay.shapes) for (const part of shape.rendered) {
-        for (const item of part.items) owned.set(itemRefKey(item), shape.shapeId)
+    const protectedIds = new Set<string>()
+    for (const shape of overlay.shapes) {
+        const links = (shape.props as { weftArrowLinks?: unknown } | null)?.weftArrowLinks
+        if (Array.isArray(links)) {
+            protectedIds.add(shape.shapeId)
+            for (const link of links) if (typeof link?.toId === 'string') protectedIds.add(link.toId)
+        }
+        for (const part of shape.rendered) for (const item of part.items) {
+            const key = itemRefKey(item)
+            if (owned.has(key)) {
+                protectedIds.add(owned.get(key)!)
+                protectedIds.add(shape.shapeId)
+            }
+            owned.set(key, shape.shapeId)
+        }
     }
     const lines = new Map(doc.blocks.flatMap(b => b.type === 'sceneLineItem'
         ? [[crdtIdKey(b.itemId), b] as const] : []))
@@ -117,8 +131,14 @@ export function scene(page: Page) {
             // Moving appends a v2 line. Floating samples and opaque extensions
             // cannot safely be converted. Keep them inspectable and protected.
             const supported = supportsPaperProInk(line.tool, line.color, argb)
-            const editable = layer.editable && layer.visible && !!ref && shapeId === undefined && supported &&
-                block?.version.current === 2 && !block.extraData.length && !block.extraValueData.length
+            // Only tag 8 (two-byte tag plus uint32) is understood. Never
+            // treat trailing data or a projected object as custom native ink.
+            const custom = line.color === PenColor.HIGHLIGHT && argb !== undefined &&
+                block?.extraValueData.length === 6 && shapeId === undefined
+            const writable = layer.editable && layer.visible && !!ref && supported &&
+                block?.version.current === 2 && !block.extraData.length && (!block.extraValueData.length || custom)
+            const editable = writable && shapeId === undefined
+            if (!writable && shapeId !== undefined) protectedIds.add(shapeId)
             let bounds: Bounds | null = null
             for (const { x, y, width } of line.points) {
                 bounds = include(bounds, x, y)
@@ -143,13 +163,26 @@ export function scene(page: Page) {
                 shapeId, ...(argb !== undefined && { argb }) })
         }
     }
-    const shapes = overlay.shapes.map(({ shapeId, kind, state, x, y, rotation, coordinateSpace, rendered }) => {
+    const byId = new Map(strokes.map(stroke => [stroke.id, stroke.layer]))
+    const byRef = new Map(strokes.flatMap(s => s.ref && s.shapeId ? [[itemRefKey(s.ref), s.line] as const] : []))
+    const shapes = overlay.shapes.map(record => {
+        const { shapeId, kind, state, x, y, rotation, coordinateSpace, rendered } = record
         const { strokeIds, bounds } = projections.get(shapeId) ?? { strokeIds: [], bounds: null }
-        if (!strokeIds.length || rendered.reduce((n, p) => n + p.items.length, 0) > strokeIds.length)
+        const intact = strokeIds.length > 0 && rendered.reduce((n, p) => n + p.items.length, 0) === strokeIds.length
+        if (!intact)
             omit('Browser shapes with missing native projections may be incomplete.')
         // Legacy local transforms cannot be resolved without the browser parent.
         const known = coordinateSpace === 'page'
-        return { shapeId, kind, state, editable: false, strokeIds, bounds,
+        const layer = byId.get(strokeIds[0]!)
+        let fields
+        if (known && intact && state === 'live' && !protectedIds.has(shapeId) &&
+            strokeIds.every(id => byId.get(id) === layer)) {
+            try {
+                const details = shapeDetails(record)
+                if (details && matchesProjection(record, key => byRef.get(key))) fields = details
+            } catch { /* Unsupported browser shapes remain inspectable. */ }
+        }
+        return { shapeId, kind, state, editable: !!fields, layer, fields, strokeIds, bounds,
             x: known ? x / RM_SCALE : null, y: known ? y / RM_SCALE : null, rotation: known ? rotation : null }
     })
     if (tree.rootText?.items.entries().some(([, value]) => typeof value === 'string' && value.trim()))
@@ -157,7 +190,7 @@ export function scene(page: Page) {
     if (source && source.fileIndex !== null) omit(source.docType === 'pdf' ? 'PDF background omitted.' : 'EPUB background omitted.')
     if (template && template !== 'Blank') omit('Paper template omitted.')
     if (doc.blocks.some(b => b.type === 'raw')) omit('Unrecognized native blocks omitted.')
-    return { layers, strokes, shapes, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
+    return { layers, strokes, shapes, overlay, ambiguous, geometry: geometry(page, inkBounds, images, paintBounds),
         omitted, warnings: [...warnings], complete: omitted === 0 }
 }
 
@@ -166,7 +199,7 @@ export function describeStroke({ id, layer, editable, visible, line, argb, shape
     return { id, layer, editable, visible, shapeId,
         brush: Object.keys(pens).find(k => pens[k as keyof typeof pens] === line.tool) ?? line.tool,
         color: Object.keys(colors).find(k => colors[k as keyof typeof colors] === line.color) ?? line.color,
-        argb, thicknessScale: line.thicknessScale, samples: line.points.length, bounds }
+        argb, thicknessScale: line.thicknessScale, startingLength: line.startingLength, samples: line.points.length, bounds }
 }
 
 export function render(page: Page, crop?: typeof viewport.Type) {

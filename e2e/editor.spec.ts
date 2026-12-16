@@ -1,5 +1,6 @@
 import { expect, type Page } from '@playwright/test'
-import { readFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { Pen, PenColor, RmDocument } from '../packages/rm-format/src/index'
 import { colorPagesPdf } from './pdf-fixture'
 import { addText, button, canvas, createItem, createLibrary, login, openNotebook, test, unlock } from './notebook'
@@ -87,6 +88,44 @@ async function publish(page: Page, edit: () => Promise<unknown>) {
     ])
     await expect(page.getByText('Synced with Weft.', { exact: true })).toBeVisible()
 }
+
+test('move encrypted CLI shapes in the web editor and read them back', async ({ page, baseURL }, info) => {
+    await createLibrary(page)
+    await page.goto('/settings#devices')
+    await page.getByTestId('key-label').fill('Editor test')
+    await page.getByTestId('key-create').click()
+    const key = info.outputPath('cli-key')
+    const tool = (name: string, args: object) => JSON.parse(execFileSync('bun',
+        ['--no-env-file', 'apps/cli/src/cli.ts', 'tool', '--write', name], {
+            env: { PATH: process.env.PATH, WEFT_RELAY: baseURL, WEFT_API_KEY_FILE: key },
+            input: JSON.stringify(args), encoding: 'utf8',
+        }))
+    try {
+        await writeFile(key, await page.getByTestId('key-secret').innerText(), { mode: 0o600 })
+        const { document } = tool('create_notebook', { name: 'Diagram' })
+        const { items } = tool('list_pages', { document })
+        const target = { document, page: items[0].page }
+        const { layers, revision } = tool('read_page', target)
+        const points = [[0, 0], [150, 70]]
+        const ops = [
+            { kind: 'geo', w: 180, h: 100 }, { kind: 'text', text: 'Title' }, { kind: 'note', text: 'Plan' },
+            { kind: 'arrow', points }, { kind: 'draw', points }, { kind: 'highlight', points }, { kind: 'line', points },
+        ].map((shape, i) => ({ type: 'create_shape', layer: layers[0].id, x: -250, y: 140 + 180 * i, ...shape }))
+        const { shapes } = tool('apply_ops', { ...target, revision, ops })
+
+        await page.goto('/library')
+        await openNotebook(page, 'Diagram')
+        for (const { kind } of ops) {
+            await expect(page.locator(`.tl-shape[data-shape-type=${kind}]:not(.tl-shape-background)`)).toBeVisible()
+        }
+        await page.locator('.tl-shape[data-shape-type=text]').filter({ hasText: 'Title' }).click()
+        await page.keyboard.press('ControlOrMeta+a')
+        await publish(page, () => page.keyboard.press('Shift+ArrowRight'))
+        const saved: { shapeId: string; x: number }[] = tool('read_page', target).shapes.items
+        expect(saved.map(shape => shape.shapeId).sort()).toEqual(shapes.sort())
+        for (const { x } of saved) expect(x).toBeGreaterThan(-250)
+    } finally { await rm(key, { force: true }) }
+})
 
 for (const absent of [false, true]) test(`restore an attached arrow after its target disappears · ${absent ? 'removed' : 'visible'}`, async ({ page, browser }) => {
     const key = await createLibrary(page)

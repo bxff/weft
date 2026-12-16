@@ -34,14 +34,14 @@ type Writer = {
 
 function brushFor(tool: Pen) {
     switch (tool) {
+        case Pen.MECHANICAL_PENCIL_2:
         case Pen.PENCIL_2:
-        case Pen.BALLPOINT_2:
             return 0
         case Pen.MARKER_2:
             return 1
         case Pen.PAINTBRUSH_2:
             return 3
-        case Pen.MECHANICAL_PENCIL_2:
+        case Pen.BALLPOINT_2:
             return 4
         case Pen.FINELINER_1:
         case Pen.FINELINER_2:
@@ -82,15 +82,15 @@ function pack(line: Line) {
     }
     const extent = { left, right, top, bottom, pad: maxWidth / 8 + 1 }
     const nominal =
-        line.tool === Pen.BALLPOINT_2
+        line.tool === Pen.PENCIL_2
             ? 18
-            : line.tool === Pen.PENCIL_2
+            : line.tool === Pen.MECHANICAL_PENCIL_2
               ? 4
               : line.tool === Pen.CALLIGRAPHY
                 ? 6
                 : line.tool === Pen.PAINTBRUSH_2
                   ? 15
-                  : line.tool === Pen.MECHANICAL_PENCIL_2
+                  : line.tool === Pen.BALLPOINT_2
                     ? 2
                     : 3
     const margin = Math.fround(Math.fround(line.thicknessScale) * nominal + 2) / 2

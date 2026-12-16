@@ -10,7 +10,7 @@ import { describeStroke, render, scene, viewport } from './scene'
 import { version } from '../package.json'
 import { apiAccess, init, MemoryStorage, type Library, type Notebook } from '../../../device/revisions/client'
 import { readSecret } from '../../../device/revisions/examples/key-file'
-import { MAX_TEXT_UNITS, PageTextError } from '../../../packages/sync-engine/src/page-text'
+import { MAX_TEXT_UNITS, PageTextError, parseTextPage } from '../../../packages/sync-engine/src/page-text'
 
 const uuid = S.String.check(S.isPattern(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/))
 const revision = S.String.check(S.isPattern(/^[a-f0-9]{64}$/))
@@ -48,7 +48,7 @@ function defineTool<P extends S.Codec<unknown>>(name: string, description: strin
 
 function registry(write: boolean, persistent: boolean, scope: string | undefined, access?: ReturnType<typeof apiAccess>) {
     const tools: ReturnType<typeof defineTool<S.Codec<unknown>>>[] = []
-    tools.push(defineTool('get_brushes', 'Native pen defaults, supported controls, colors and limits. Consult before drawing.',
+    tools.push(defineTool('get_brushes', 'Native pen inputs, supported controls, colors and limits. Consult before drawing.',
         Tool.EmptyParams, false, async () => brushGuide))
     function add<F extends Record<string, S.Codec<unknown>>>(name: string, description: string, fields: F,
         handle: (lib: Library, input: S.Struct<F>['Type']) => Promise<Result>, mutation = false) {
@@ -63,7 +63,8 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
 
     const remember = write && persistent
     type Plan = { document: string; page: string; revision: string; ops: typeof ops.Type }
-    let preview: (Plan & { previewId: string }) | undefined
+    type Compiled = Omit<Plan, 'ops'> & { batch: ReturnType<typeof edits> }
+    let preview: (Compiled & { previewId: string }) | undefined
     const visible = (lib: Library) => lib.list(true).filter(d => scope === undefined || d.document === scope)
     async function open(lib: Library, input: { document: string; page?: string; revision?: string | undefined },
         use: (book: Notebook, tip: string, order: string[]) => Promise<Result>) {
@@ -92,7 +93,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return { revision: tip, ...pages, items: pages.items.map(page => ({ page, name: names[page] })) }
         }))
 
-    add('read_page', 'Inspect native layers and strokes, plus browser shape summaries. Supply strokeId to page through its samples. Coordinates are native, x right and y down. IDs belong to this revision.',
+    add('read_page', 'Inspect native layers and strokes, plus editable tldraw shapes and their projected strokes. Supply strokeId for native samples. V2 width and speed are uint16, direction and pressure are bytes. Coordinates are native, x right and y down. IDs belong to this revision.',
         { ...read, ...pagination, strokeId: S.optionalKey(S.String.check(S.isMaxLength(80))) }, (lib, input) => open(lib, input, async (book, tip) => {
             const data = await book.page(tip, input.page, true)
             const view = scene(data)
@@ -100,8 +101,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
                 const entry = view.strokes.find(s => s.id === input.strokeId)
                 if (!entry) throw new InputError('Unknown stroke. Inspect the page again.')
                 const samples = batch(entry.line.points, input)
-                return { revision: tip, stroke: describeStroke(entry), ...samples,
-                    items: samples.items.map(p => ({ ...p, width: p.width / 4 })) }
+                return { revision: tip, stroke: describeStroke(entry), ...samples }
             }
             const strokes = batch(view.strokes, input)
             const shapes = batch(view.shapes, input)
@@ -115,20 +115,25 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         { ...read, viewport: S.optionalKey(viewport) }, (lib, input) => open(lib, input, async (book, tip) =>
             ({ revision: tip, ...render(await book.page(tip, input.page, true), input.viewport) })))
 
-    add('preview_ops', 'Preview native ink without saving. Check the PNG, viewport and omissions.' +
-        (remember ? ' Use apply_preview to save this exact batch by previewId.' : ''),
-        { ...change, ops, viewport: S.optionalKey(viewport) }, (lib, input) => open(lib, input, async (book, tip) => {
+    function previewPlan(lib: Library, input: Plan & { viewport?: typeof viewport.Type | undefined }) {
+        return open(lib, input, async (book, tip) => {
             const data = await book.page(tip, input.page, true)
-            const batch = edits(scene(data), input.ops)
+            const batch = edits(scene(data), input.ops, input.page + ':' + tip)
             const bindings = applyOps(data.doc, data.overlay, batch, { authorUuid: crypto.randomUUID() })
-            const { created, moved } = changes(data.doc, batch, bindings)
-            const image = render(data, input.viewport)
+            const { created, moved, shapes, removedShapes } = changes(data.doc, batch, bindings)
+            // Preview the packed widths and coordinates, including fractional dashes.
+            const image = render({ ...data, doc: parseTextPage(data.doc.serialize(), true) }, input.viewport)
             // Keep a single plan in the writer process so an agent need not
             // transcribe thousands of coordinates a second time.
-            if (remember) preview = { ...input, previewId: crypto.randomUUID() }
+            if (remember) preview = { document: input.document, page: input.page, revision: tip, batch, previewId: crypto.randomUUID() }
             return { revision: tip, previewId: preview?.previewId, created: created.length,
-                moved: Object.keys(moved).length, ...image }
-        }))
+                moved: Object.keys(moved).length, shapes, removedShapes, ...image }
+        })
+    }
+
+    add('preview_ops', 'Preview native ink and tldraw projections without saving. Check the PNG, viewport and omissions.' +
+        (remember ? ' Use apply_preview to save this exact batch by previewId.' : ''),
+        { ...change, ops, viewport: S.optionalKey(viewport) }, previewPlan)
 
     add('read_text', 'Read the native typed text of a page.', read, (lib, input) =>
         open(lib, input, async (book, tip) => ({ revision: tip, text: await book.text(tip, input.page) })))
@@ -143,9 +148,9 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         { name }, async (lib, input) =>
             ({ document: await lib.createItem('notebook', input.name) }), true)
 
-    function save(lib: Library, input: Plan) {
+    function save(lib: Library, input: Plan | Compiled) {
         return open(lib, input, async (book, tip) => {
-            const batch = edits(scene(await book.page(tip, input.page, true)), input.ops)
+            const batch = 'batch' in input ? input.batch : edits(scene(await book.page(tip, input.page, true)), input.ops, input.page + ':' + tip)
             const saved = await book.updateInk(tip, input.page, batch)
             return { revision: saved.revision, ...changes(saved.doc, batch, saved) }
         })
@@ -161,7 +166,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return save(lib, plan)
         }, true)
 
-    add('apply_ops', 'Save a reviewed batch of native strokes, moves, erasures and layer changes once. Read the page again if the revision changed or a response was lost.',
+    add('apply_ops', 'Save a reviewed batch of native strokes, tldraw creates, updates, deletes and layer changes once. Read the page again if the revision changed or a response was lost.',
         { ...change, ops }, save, true)
 
     add('replace_text', 'Replace the entire native typed text. Read it first and supply the full revised draft.',

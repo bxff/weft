@@ -34,6 +34,11 @@ function stroke(
 
 const pens = [
   [
+    "Mechanical Pencil",
+    Pen.MECHANICAL_PENCIL_2,
+    "b2ab9d5a988d180f723848e5fef64cf1da9cbdc960bfe1dbbbd455c8d9f24271",
+  ],
+  [
     "Pencil",
     Pen.PENCIL_2,
     "b2ab9d5a988d180f723848e5fef64cf1da9cbdc960bfe1dbbbd455c8d9f24271",
@@ -41,11 +46,6 @@ const pens = [
   [
     "Ballpoint",
     Pen.BALLPOINT_2,
-    "b2ab9d5a988d180f723848e5fef64cf1da9cbdc960bfe1dbbbd455c8d9f24271",
-  ],
-  [
-    "Mechanical Pencil",
-    Pen.MECHANICAL_PENCIL_2,
     "41793992b2caa7ee5ab9b933b839230e69acebb29e8d86ee072c884b3a9ad1ae",
   ],
   [
@@ -138,8 +138,8 @@ test("Paper Pro Shader uses the backing bytes of a zero-alpha custom Marker", ()
   );
 });
 
-test("Paper Pro Pencil at fractional zoom", () => {
-  expect(digest([stroke(Pen.PENCIL_2)], { ...camera, scale: 1.915323 })).toBe(
+test("Paper Pro Mechanical Pencil at fractional zoom", () => {
+  expect(digest([stroke(Pen.MECHANICAL_PENCIL_2)], { ...camera, scale: 1.915323 })).toBe(
     "0552e417752a69a3aa97f904ea35571e790b35fffa331e4dcfbdbcf38a2c0410",
   );
 });
@@ -174,7 +174,7 @@ test("compiled ink preserves device pixels across tile edges, alpha layers and z
     const view = { width: 64, height: 64, x: -5, y: -14, scale: 1 };
     expect(paint([tapered], view)).toEqual(rasterizePaperProInk([tapered], view));
   }
-  const extreme = stroke(Pen.PENCIL_2);
+  const extreme = stroke(Pen.MECHANICAL_PENCIL_2);
   extreme.line.startingLength = 2 ** 38;
   expect(paint([extreme], camera)).toBeUndefined();
   const outside = stroke(Pen.MARKER_2);

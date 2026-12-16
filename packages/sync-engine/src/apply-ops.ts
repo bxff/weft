@@ -66,6 +66,9 @@ export type LocalOp =
           parts: ProjectedPart[]
           /** Target layer; omitted = the document's default (first) layer. */
           layer?: LayerRef
+          onNewLayer?: true
+          /** Check wire samples as well as the quantized part hash before reuse. */
+          exactProjection?: true
       }
     | { type: 'set-opacity'; shapeId: string; opacity: number; version: OpVersion }
     | { type: 'set-browser-index'; shapeId: string; from?: string; index: string; version: OpVersion }
@@ -371,7 +374,7 @@ function applyLocalOps(
                 if (
                     existing &&
                     existing.state !== 'detached' &&
-                    op.shape.renderRevision !== '' &&
+                    !op.exactProjection && op.shape.renderRevision !== '' &&
                     existing.renderRevision === op.shape.renderRevision
                 ) {
                     // Opacity affects the browser only. Keep the accepted native refs.
@@ -390,7 +393,8 @@ function applyLocalOps(
                     }
                     break
                 }
-                const parentId = op.layer ? (layerRefToId(doc, resolve(op.layer)) ?? undefined) : undefined
+                if (op.onNewLayer && (!newLayer || op.layer)) throw Error('Expected a layer created in this batch')
+                const parentId = op.onNewLayer ? newLayer : op.layer ? (layerRefToId(doc, resolve(op.layer)) ?? undefined) : undefined
                 // PER-PART incremental re-mint: a part
                 // whose contentHash is unchanged REUSES its already-minted
                 // strokes — no tombstone, no re-add — so a one-character text
@@ -405,19 +409,20 @@ function applyLocalOps(
                 const reused = new Map<string, RenderedPart>()
                 if (existing && existing.state !== 'detached') {
                     const resolver = new RefResolver(doc)
-                    const incomingHash = new Map(
-                        op.parts.map((p) => [p.partKey, hashStrokes(p.strokes)]),
-                    )
+                    const incoming = new Map(op.parts.map(p => [p.partKey, p.strokes]))
                     const targetParent = parentId ?? doc.defaultLayerId()
                     for (const part of existing.rendered) {
                         if (part.contentHash === undefined) continue
-                        if (incomingHash.get(part.partKey) !== part.contentHash) continue
+                        const strokes = incoming.get(part.partKey)
+                        if (!strokes || hashStrokes(strokes) !== part.contentHash) continue
+                        if (op.exactProjection && strokes.length !== part.items.length) continue
                         let allLive = part.items.length > 0
                         let sameLayer = true
-                        for (const ref of part.items) {
+                        for (const [i, ref] of part.items.entries()) {
                             const id = resolver.toId(ref)
                             const block = id ? doc.findLineItem(id) : null
-                            if (!block || block.deletedLength > 0) {
+                            if (!block || block.deletedLength > 0 ||
+                                (op.exactProjection && (!block.line || !matchesProjectedStroke(block.line, strokes[i]!, opts.pen)))) {
                                 allLive = false
                                 break
                             }
@@ -703,7 +708,7 @@ function applyLocalOps(
                             const block = doc.findLineItem(id)
                             if (!block || block.deletedLength > 0 || !block.line) continue
                             const translation = (move.exactTranslation || block.version.min === 0) && block.version.current === 2 &&
-                                block.extraData.length === 0 && block.extraValueData.length === 0 ? it.translation : undefined
+                                block.extraData.length === 0 && (move.exactTranslation || block.extraValueData.length === 0) ? it.translation : undefined
                             const points = translation
                                 ? block.line.points.map((point) => ({
                                     ...point,
@@ -738,6 +743,20 @@ function applyLocalOps(
         }
     }
     return result
+}
+
+// Compare the native representation after coordinate rounding and v2 sample
+// packing. A matching part hash alone cannot establish ownership or exactness.
+export function matchesProjectedStroke(line: Line, stroke: InkStroke, pen = Pen.MARKER_2) {
+    const stored = (n: number) => Math.fround(Math.round(n * 100) / 100)
+    return line.tool === (stroke.pen ?? pen) && line.thicknessScale === 2 &&
+        line.color === tldrawColorToPenColor(stroke.color) && line.points.length === stroke.points.length &&
+        stroke.points.every((p, k) => {
+            const q = line.points[k]!
+            return Math.fround(q.x) === stored(p.x) && Math.fround(q.y) === stored(p.y) &&
+                Math.trunc(q.width) === Math.trunc(p.width) && q.speed === p.speed &&
+                q.direction === p.direction && q.pressure === p.pressure
+        })
 }
 
 export function hashStrokes(strokes: InkStroke[]): string {

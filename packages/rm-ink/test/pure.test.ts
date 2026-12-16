@@ -44,6 +44,10 @@ describe('pen formulas', () => {
 })
 
 describe('palette', () => {
+    test('Paper Pro tool names keep legacy SVG and browser styles by file ID', () => {
+        expect([Pen.MECHANICAL_PENCIL_2, Pen.PENCIL_2, Pen.BALLPOINT_2]).toEqual([13, 14, 15])
+        expect([13, 14, 15].map(penToBrush)).toEqual(['pencil', 'ballpoint', 'mechanicalPencil'])
+    })
     test('pen -> brush family', () => {
         expect(penToBrush(Pen.MARKER_2)).toBe('marker')
         expect(penToBrush(Pen.ERASER)).toBeNull()
