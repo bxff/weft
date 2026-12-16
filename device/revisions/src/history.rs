@@ -80,8 +80,28 @@ fn unchanged_middle(before: &[u8], insert: &[u8]) -> Option<CopyRun> {
     if before.len().min(insert.len()) < 4096 {
         return None;
     }
-    let at = (insert.len() - SEED) / 2;
-    let found = memchr::memmem::find(before, &insert[at..at + SEED])?;
+    // A stroke edit may land on the center seed. Probe either side too,
+    // without changing the one-copy wire format or indexing the whole page.
+    let span = insert.len() - SEED;
+    let mut best = None;
+    let mut longest = 0;
+    for at in [span / 2, span / 4, span - span / 4] {
+        let Some(run) = matching_run(before, insert, at, SEED) else {
+            continue;
+        };
+        if run.len > longest {
+            longest = run.len;
+            best = Some(run);
+            if at == span / 2 && longest as usize * 2 >= insert.len() {
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn matching_run(before: &[u8], insert: &[u8], at: usize, seed: usize) -> Option<CopyRun> {
+    let found = memchr::memmem::find(before, &insert[at..at + seed])?;
     let left = before[..found]
         .iter()
         .rev()
@@ -175,6 +195,88 @@ impl Patch {
             return Err(INVALID);
         }
         Ok(Some(data))
+    }
+}
+
+#[test]
+fn changed_center_still_reuses_shifted_ink() {
+    let first: Vec<_> = (0..65536u32).flat_map(u32::to_le_bytes).collect();
+    let mut second = first.clone();
+    second[0] ^= 1;
+    second[131072] ^= 1;
+    second.extend_from_slice(b"stroke");
+    second.splice(8..32, b"author".iter().copied());
+
+    for (old, new) in [(&first, &second), (&second, &first)] {
+        let mut changes = Changes::new();
+        changes
+            .put("ink".into(), Some(old.clone()), Some(new.clone()))
+            .unwrap();
+        let patch = &changes.0[0].1;
+        assert_eq!(patch.apply(Some(old.clone())).unwrap().as_ref(), Some(new));
+        assert!(patch.insert.len() < 132_000);
+    }
+}
+
+#[test]
+fn a_mostly_incompressible_revision_still_keeps_meaningful_savings() {
+    let mut data: Vec<_> = (0u32..4096)
+        .flat_map(|n| Sha256::digest(n.to_le_bytes()))
+        .collect();
+    data.extend_from_slice(&[0; 8192]);
+    let mut changes = Changes::new();
+    changes.put("ink".into(), None, Some(data.clone())).unwrap();
+    let mut history = History::new(Vault::new(&[1; 16], &[2; 32]).unwrap());
+    let branch = "01".repeat(16);
+    let bytes = history
+        .prepare(
+            branch.clone(),
+            ROOT.into(),
+            Action::Edit,
+            String::new(),
+            changes,
+        )
+        .unwrap();
+    assert!(bytes.len() < data.len() - 4096);
+    history
+        .receive(&branch, ROOT, &Vault::id(&bytes), &bytes)
+        .unwrap();
+}
+
+#[test]
+fn a_short_center_match_does_not_hide_the_longer_run() {
+    let new: Vec<_> = (0..4096u32).flat_map(u32::to_le_bytes).collect();
+    let old = [
+        &[244u8][..],
+        &new[7936..8448],
+        &[233],
+        &new[..9000],
+        &[226],
+        &new[4000..],
+        &[144],
+    ]
+    .concat();
+    let run = unchanged_middle(&old, &new).unwrap();
+    assert_eq!((run.split, run.len), (4000, 12384));
+}
+
+#[test]
+fn copy_runs_are_exact_for_repeated_or_unrelated_bytes() {
+    for size in [4095, 4096, 16384] {
+        let old = vec![1; size];
+        let mut repeated = vec![1; size + 12];
+        repeated[0] = 2;
+        repeated[size / 2] = 3;
+        repeated[size + 11] = 4;
+        for new in [repeated, vec![2; size]] {
+            let mut changes = Changes::new();
+            changes
+                .put("ink".into(), Some(old.clone()), Some(new.clone()))
+                .unwrap();
+            let patch = &changes.0[0].1;
+            assert!(patch.valid(Action::Edit, false));
+            assert_eq!(patch.apply(Some(old.clone())).unwrap(), Some(new));
+        }
     }
 }
 
@@ -705,7 +807,9 @@ impl History {
         // Bound the extra scratch allocation on the tablet.
         if (512..=4 * 1024 * 1024).contains(&plain.len()) {
             let packed = block::compress_prepend_size(&plain);
-            if packed.len() < plain.len() - plain.len() / 8 {
+            // A relative cutoff could make a smaller patch cost more on
+            // the wire when the remaining literals are less compressible.
+            if packed.len() + 64 < plain.len() {
                 plain.clear();
                 plain.push(0);
                 plain.extend(packed);
