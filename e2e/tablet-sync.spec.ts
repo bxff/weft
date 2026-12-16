@@ -14,7 +14,7 @@ test('the tablet report opens above Library tools without flashing the Free expl
     const save = page.waitForEvent('download')
     await button(page, 'Save tablet profile').click()
     const file = await (await save).path()
-    await promisify(execFile)(homedir() + '/.bun/bin/bun', ['--no-env-file', '-e', `
+    const { stdout } = await promisify(execFile)(homedir() + '/.bun/bin/bun', ['--no-env-file', '-e', `
         import { init, Library, MemoryStorage } from './device/revisions/client'
         import { Vault, Kind } from './device/target/revisions/weft_revisions.js'
         await init({ module_or_path: await Bun.file('device/target/revisions/weft_revisions_bg.wasm').arrayBuffer() })
@@ -28,14 +28,17 @@ test('the tablet report opens above Library tools without flashing the Free expl
         await owner.add(['', 'trash'].map(parent => ({ document: crypto.randomUUID(),
             metadata: JSON.stringify({ type: 'CollectionType', parent, visibleName: parent ? 'Old' : 'Fieldwork' }) })))
         owner.close()
-        const body = Vault.from_hex(directory.library, directory.key)
-            .seal(Kind.TabletStatus, Uint8Array.of(3, 0, 0, 0, 242, 0, 0, 0, 16))
+        const vault = Vault.from_hex(directory.library, directory.key)
+        console.log(Buffer.from(vault.seal(Kind.TabletStatus, Uint8Array.of(17, 0, 0, 0, 12, 0, 0, 0, 0))).toString('hex'))
+        const body = vault.seal(Kind.TabletStatus, Uint8Array.of(3, 0, 0, 0, 242, 0, 0, 0, 16))
         const response = await fetch(origin + '/api/encrypted/' + directory.library + '/status', {
             method: 'PUT', body, headers: { 'x-device-token': sync.token } })
         if (!response.ok) throw Error('Could not send tablet status')
     `, baseURL!, file])
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
+    let secondTablet = false, reporting = false
+    const waiting = { device: crypto.randomUUID(), ageMs: null, sealed: null }
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request()
         const url = new URL(req.url())
@@ -46,6 +49,10 @@ test('the tablet report opens above Library tools without flashing the Free expl
                 status: scopes.length ? [[scopes[0], 'tablet']] : [] }, headers: { 'x-weft-window': '1' } })
         }
         const response = await route.fetch()
+        if (secondTablet && url.pathname.endsWith('/status')) {
+            const other = reporting ? { device: waiting.device, ageMs: 1000, sealed: stdout.trim() } : waiting
+            return route.fulfill({ response, json: [other, ...await response.json()] })
+        }
         await route.fulfill({ response, headers: { ...response.headers(), 'x-weft-window': '1' } })
     })
     await page.goto('/library')
@@ -111,4 +118,46 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await expect(trigger).toBeVisible()
     await button(page, 'Trash').click()
     await expect(button(page, 'Old')).toBeVisible()
+
+    secondTablet = true
+    await page.goto('/library')
+    const multi = button(page, '2 tablets')
+    await expect(multi).toBeVisible()
+    await expect(page.locator('[data-tablet-sync] > button')).toHaveCount(1)
+    for (const [index, width] of widths.entries()) {
+        expect(await layout(width)).toEqual(before[index])
+        const label = (await multi.boundingBox())!
+        if (width >= 640) {
+            const bar = (await tools.boundingBox())!
+            expect(label.y + label.height / 2).toBeCloseTo(bar.y + bar.height / 2, 0)
+        }
+        await multi.tap()
+        await expect(panel.getByText('Tablet 1 waiting')).toBeVisible()
+        await expect(panel.getByText('Tablet 2 online')).toBeVisible()
+        await expect(panel.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '242')
+        await expect(panel.getByText('Tablet only')).toHaveCount(1)
+        await expect(free).toHaveCount(1)
+        await expect(panel).toBeInViewport({ ratio: 1 })
+        await multi.tap()
+        await expect(panel).toBeHidden()
+    }
+    await multi.hover()
+    await expect(panel).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(panel).toBeHidden()
+
+    reporting = true
+    await page.reload()
+    await multi.tap()
+    await expect(panel.getByText('Tablet 1 awake')).toBeVisible()
+    const rings = panel.getByRole('progressbar')
+    await expect(rings.first()).toHaveAttribute('aria-valuemax', '12')
+    await expect(rings.nth(1)).toHaveAttribute('aria-valuemax', '258')
+    await expect(panel.getByText('Tablet only')).toHaveCount(1)
+    await page.context().setOffline(true)
+    await expect(button(page, 'Browser offline')).toBeVisible()
+    await expect(panel).toBeVisible()
+    await expect(panel).not.toContainText(/online|awake/)
+    await expect(panel.locator('time')).toHaveCount(2)
+    await page.context().setOffline(false)
 })
