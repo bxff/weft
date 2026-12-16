@@ -4,7 +4,7 @@
     import SiteHeader from './SiteHeader.svelte'
     import AccountDataControls from './AccountDataControls.svelte'
     import { currentUserLabel, signOut } from '$lib/auth'
-    import { ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
+    import { Search, ArchiveRestore, ArrowDownUp, ArrowLeft, ArrowUpRight, Check, ChevronDown, ChevronRight, Cloud, CloudOff, Download, History, FileText, FolderInput, Shapes, SquareCheck, Pencil, Pin, PinOff, Trash2, Upload } from '@lucide/svelte'
     import syncPaused from './sync-paused.svg?inline'
     import { LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
@@ -15,6 +15,9 @@
     import LibraryDialog, { folderPath } from './LibraryDialog.svelte'
     import NotebookHeader from './NotebookHeader.svelte'
     import TabletSync from './TabletSync.svelte'
+    import LibrarySearch from './LibrarySearch.svelte'
+    import { SvelteMap } from 'svelte/reactivity'
+    import type { Index } from '$lib/library-search'
     import LibraryGrid from './LibraryGrid.svelte'
     import LibraryCreate from './LibraryCreate.svelte'
     import PdfRevision from './PdfRevision.svelte'
@@ -42,6 +45,10 @@
     let terms = $state<HTMLDialogElement>()
     let accepted = false
     let requested: File | undefined
+    let search = $state<{ query: string; tag: string; kind: string; index: Index }>()
+    function toggleSearch() {
+        search = search ? undefined : { query: '', tag: '', kind: '', index: new SvelteMap() }
+    }
     let folder = $state('')
     let entries = $state.raw<Map<string, Item>>(new Map())
     let trash = $state.raw<Map<string, Item>>(new Map())
@@ -457,6 +464,8 @@
     }
 
     function enter(id: string) {
+        // Back from a page restores the active search. Choosing a folder exits it.
+        if (!following || id === 'trash') search = undefined
         folder = id
         status = error = ''
         address(true)
@@ -493,6 +502,7 @@
     function closeBook() {
         visited = false
         pdf.close()
+        if (session) search?.index.delete(session.document)
         session?.book.close()
         inspecting = false
         session = canvas = preview = retained = undefined
@@ -1350,6 +1360,14 @@
             {/if}
             {#if library || session}
                 <div class="wf-library-actions flex flex-wrap items-center gap-4">
+                    {#snippet searchTool()}
+                        {#if !inTrash && !imports.length}
+                            <button class="wf-library-tool" aria-label="Search library" aria-expanded={!!search}
+                                data-tooltip="Search library" disabled={busy || grid?.selecting()} onclick={toggleSearch}>
+                                <Search size={16} aria-hidden="true" />
+                            </button>
+                        {/if}
+                    {/snippet}
                     {#snippet trashTool()}
                         {#if !folder && trash.size && !imports.length}
                             <button class="wf-library-tool" aria-label="Trash" data-tooltip="Trash" disabled={busy || grid?.selecting()}
@@ -1357,11 +1375,12 @@
                         {/if}
                     {/snippet}
                     {#if library && !settings && access.localOnly}
+                        {@render searchTool()}
                         {@render trashTool()}
                     {/if}
                     {#if library && !settings && !access.localOnly && !inTrash}
                         {#key folder}
-                            <LibraryCreate disabled={busy} submit={create} {trashTool}>
+                            <LibraryCreate disabled={busy} submit={create} {trashTool} {searchTool}>
                                 {#snippet upload()}
                                     <label class="wf-library-tool" data-tooltip="Import PDF or .rm">
                                         <Upload size={16} aria-hidden="true" />
@@ -1474,7 +1493,9 @@
                         <a class="wf-link" href="/docs/library#trash" target="_blank" rel="noopener">How to restore items</a>
                     </p>
                 {/if}
-                {#if visible.length}
+                {#if search && !inTrash && !imports.length}
+                    <LibrarySearch {library} {entries} {cards} {search} {busy} {visit} online={connected && !access.localOnly} close={toggleSearch} />
+                {:else if visible.length}
                     {#key folder}
                         <LibraryGrid bind:this={grid} {library} online={!access.localOnly && connected} {folders} {notebooks} docs={cards} {busy} {fileTarget}
                             readOnly={inTrash || access.localOnly || !connected || !!imports.length} {caption} {syncLabel} menu={inTrash ? restoreAction : actions} {visit}
