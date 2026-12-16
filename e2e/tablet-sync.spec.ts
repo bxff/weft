@@ -125,6 +125,31 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await page.goto('/library')
     const multi = button(page, '2 tablets')
     const devices = panel.locator('summary')
+    const checkAlignment = async (open: boolean) => {
+        const positions = await panel.evaluate(node => {
+            const center = (el: Element) => {
+                const { x, y, width, height } = el.getBoundingClientRect()
+                return { x: x + width / 2, y: y + height / 2 }
+            }
+            const close = center(node.querySelector('button')!)
+            const devices = Array.from(node.querySelectorAll('summary'), summary => {
+                const [ring, name, state, arrow] = Array.from(summary.children, center)
+                return { ring, name, state, arrow }
+            })
+            return { close, devices }
+        })
+        for (const { ring, name, state, arrow } of positions.devices) {
+            expect(arrow!.x).toBeCloseTo(positions.close.x, 0)
+            for (const el of [ring, state, arrow]) expect(el!.y).toBeCloseTo(name!.y, 0)
+        }
+        if (open) {
+            const name = (await devices.nth(1).locator('.device-name').boundingBox())!
+            const state = (await devices.nth(1).locator('.device-state').boundingBox())!
+            const info = (await panel.locator('.breakdown').nth(1).boundingBox())!
+            expect(info.x).toBeCloseTo(name.x, 0)
+            expect(info.x + info.width).toBeCloseTo(state.x + state.width, 0)
+        }
+    }
     await expect(multi).toBeVisible()
     await expect(page.locator('[data-tablet-sync] > button')).toHaveCount(1)
     for (const [index, width] of widths.entries()) {
@@ -147,9 +172,11 @@ test('the tablet report opens above Library tools without flashing the Free expl
             expect(sheet.y + sheet.height).toBeCloseTo(720, 0)
             expect(sheet.y).toBeGreaterThan((await tools.boundingBox())!.y + 48)
         }
+        await checkAlignment(false)
         await devices.nth(1).tap()
         await expect(panel.getByText('Last report')).toBeVisible()
         await expect(panel).toContainText(/reMarkable pending\s*16/)
+        await checkAlignment(true)
         await devices.nth(1).tap()
         await button(page, 'Close tablet sync').tap()
         await expect(panel).toBeHidden()

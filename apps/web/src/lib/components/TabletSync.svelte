@@ -131,7 +131,7 @@
         <div id={panelId} hidden={!expanded} role="group" aria-label="Tablet sync details"
             class:multiple class="sync-panel absolute right-0 top-full z-30 w-max rounded-lg border px-3 py-2 text-xs leading-5 shadow-md">
             {#if multiple}
-                <div class="flex items-center justify-between">
+                <div class="flex items-center justify-between pb-1">
                     <strong class="text-base font-semibold text-(--gray-f)">Tablet sync</strong>
                     <button type="button" aria-label="Close tablet sync" class="-mr-2 grid size-9 cursor-pointer place-items-center rounded-full hover:bg-(--library-control)" onclick={dismiss}>
                         <X size={18} aria-hidden="true" />
@@ -142,18 +142,14 @@
                 {#if multiple}
                     {@const counts = progress(report)}
                     <details>
-                        <summary class="flex cursor-pointer items-center gap-3 py-3">
+                        <summary>
                             {@render indicator(report)}
-                            <span class="flex-1">
-                                <span class="flex items-center justify-between gap-2">
-                                    <span class="text-[15px] font-medium text-(--gray-f)">Tablet {i + 1}</span>
-                                    <span>{statusLabel(report)}</span>
-                                </span>
-                                {#if counts}<span class="counts block text-[13px] tabular-nums">{counts}</span>{/if}
-                            </span>
-                            <ChevronDown size={16} aria-hidden="true" />
+                            <span class="device-name">Tablet {i + 1}</span>
+                            <span class="device-state">{statusLabel(report)}</span>
+                            <ChevronDown size={18} aria-hidden="true" />
+                            {#if counts}<span class="counts">{counts}</span>{/if}
                         </summary>
-                        <div class="mb-3 ml-9 text-[13px]">{@render breakdown(report)}</div>
+                        <div class="breakdown">{@render breakdown(report)}</div>
                     </details>
                 {:else}
                     {@render breakdown(report)}
@@ -237,8 +233,8 @@
 {#snippet windowInfo()}
     {#if tabletOnly}
         {#if multiple}
-            <div class="flex items-center gap-2 border-t border-(--library-edge) pt-3">
-                <span class="size-2 rounded-full bg-(--red)"></span>
+            <div class="held-files">
+                <span class="size-2 justify-self-center rounded-full bg-(--red)"></span>
                 {tabletOnly} {tabletOnly === 1 ? 'file' : 'files'} on tablet only
             </div>
         {:else}
@@ -246,7 +242,7 @@
         {/if}
     {/if}
     {#if free}
-        <div class="wf-plan mt-1 flex flex-wrap items-center justify-between gap-x-3 border-t border-(--library-edge) pt-1 text-gray-7">
+        <div class="wf-plan flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
             <span>Free · 50 days after last open</span>
             {#if access.scope.clerkAccount && connected}
                 <a class="wf-link" href="/settings#weft-plus">Upgrade to Weft+</a>
@@ -272,19 +268,64 @@
         max-height: 60dvh;
         overflow-y: auto;
     }
+    .wf-plan {
+        margin-top: 4px;
+        border-top: 1px solid var(--library-edge);
+        padding-top: 4px;
+    }
     .multiple {
-        width: 19rem;
+        --ring: 22px;
+        --gap: 10px;
+        --arrow: 20px;
+        width: 20rem;
         font: 14px/1.5 system-ui, sans-serif;
         border-radius: 16px;
         padding: 10px 18px 16px;
         box-shadow: 0 5px 22px #0001, 0 2px 4px #0001;
     }
-    details[open] .counts { display: none; }
-    details + details { border-top: 1px solid var(--library-edge); }
+    details + details, .held-files { border-top: 1px solid var(--library-edge); }
+    summary, .held-files {
+        display: grid;
+        grid-template-columns: var(--ring) minmax(0, 1fr);
+        align-items: center;
+        column-gap: var(--gap);
+        line-height: 22px;
+    }
+    summary {
+        cursor: pointer;
+        grid-template-columns: var(--ring) minmax(0, 1fr) auto var(--arrow);
+        padding: 14px 0;
+    }
     summary::-webkit-details-marker { display: none; }
-    summary > svg:first-child { width: 24px; height: 24px; }
-    details[open] summary > :global(svg:last-child) { transform: rotate(180deg); }
-    .multiple :global(.wf-plan) { border: 0; padding: 0; font-size: 13px; }
+    summary > :first-child { width: var(--ring); height: var(--ring); }
+    summary > :global(svg:last-of-type) { justify-self: center; }
+    details[open] summary > :global(svg:last-of-type) { transform: rotate(180deg); }
+    .device-name { color: var(--gray-f); font-size: 15px; font-weight: 500; }
+    .device-state { font-size: 14px; }
+    .counts, .breakdown {
+        font-size: 13px;
+        line-height: 20px;
+        font-variant-numeric: tabular-nums;
+    }
+    .counts { grid-column: 2 / -1; margin-top: 2px; }
+    details[open] .counts { display: none; }
+    details[open] summary { padding-bottom: 6px; }
+    .breakdown {
+        margin-inline: calc(var(--ring) + var(--gap)) calc(var(--arrow) + var(--gap));
+        padding-bottom: 14px;
+        line-height: 23px;
+    }
+    .held-files { padding-top: 12px; color: var(--gray-e); }
+    .multiple .wf-plan {
+        padding-top: 12px;
+        margin-top: 0;
+        font-size: 13px;
+    }
+    .held-files + .wf-plan {
+        margin-left: calc(var(--ring) + var(--gap));
+        padding-top: 2px;
+        border: 0;
+    }
     @media (max-width: 639px) {
         .multiple {
             position: fixed;
@@ -292,7 +333,7 @@
             width: 100%;
             max-width: none;
             border-radius: 20px 20px 0 0;
-            padding: 14px 22px max(22px, env(safe-area-inset-bottom));
+            padding: 14px 20px max(22px, env(safe-area-inset-bottom));
             box-shadow: 0 -6px 24px #0001, 0 -1px 4px #0001;
         }
     }
