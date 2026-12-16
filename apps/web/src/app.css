@@ -299,6 +299,15 @@
     margin-inline: auto;
 }
 
+:where(.wf-settings button, button.wf-link, button.wf-nav, button.wf-library-action):enabled,
+.wf-settings :is(input[type="radio"], input[type="checkbox"]):enabled,
+.wf-settings label:has(input:is([type="radio"], [type="checkbox"]):enabled) {
+    cursor: pointer;
+}
+:where(.wf-settings button, button.wf-link, button.wf-nav, button.wf-library-action):disabled {
+    cursor: default;
+}
+
 .wf-settings {
     & > section { padding-block: 1.5rem; }
     & > section:first-child { padding-top: 0; }

@@ -10,7 +10,7 @@
     } = $props()
     type Period = 'month' | 'annual'
     type Plan = { plusLimit: number } & (
-        { plan: 'free'; checkout: boolean; pendingPeriod?: Period; paymentDue?: boolean } |
+        { plan: 'free'; checkout: boolean; pendingPeriod?: Period; pendingRef?: string; paymentDue?: boolean } |
         { plan: 'plus'; period: Period; paidThrough: number; ending: boolean }
     )
     let plan = $state<Plan>()
@@ -18,6 +18,16 @@
     let manage = $state(false)
     let busy = $state(false)
     let choosing = $state(false)
+    const dismissalKey = 'weft.dismissed-checkout'
+    let hiddenRef = $state<string>()
+    let dismissed = $derived(plan?.plan === 'free' && !!hiddenRef && plan.pendingRef === hiddenRef)
+
+    function dismiss(ref: string) {
+        hiddenRef = ref
+        try { sessionStorage.setItem(dismissalKey, ref) } catch {}
+    }
+
+    let checked = $state(false)
     let period = $state<Period>('month')
     let section = $state<HTMLElement>()
     const lifetime = new AbortController()
@@ -25,6 +35,7 @@
     onMount(() => {
         const relay = (import.meta.env.PUBLIC_CLOUD_URL || location.origin).trim().replace(/\/$/, '')
         if (!access.scope.clerkAccount || access.scope.relay !== relay) return
+        try { hiddenRef = sessionStorage.getItem(dismissalKey) ?? undefined } catch {}
         const direct = location.hash === '#weft-plus'
         void request('status').then(async () => {
             if (!direct) return
@@ -37,6 +48,7 @@
     async function request(action: 'status' | 'checkout' | 'portal', choice?: Period) {
         if (busy || !access.signedIn()) return
         busy = true
+        checked = false
         message = ''
         const signal = AbortSignal.any([lifetime.signal, access.signal, AbortSignal.timeout(15_000)])
         try {
@@ -60,7 +72,8 @@
                 if (!response.ok || (result.plan !== 'free' && result.plan !== 'plus')) throw Error()
                 plan = result
                 if (result.usage) onPlan?.(result.plan === 'free', result.usage)
-                choosing = false
+                if (result.plan !== 'free' || !result.checkout || result.paymentDue) choosing = false
+                checked = choosing && !!result.pendingPeriod
             } else {
                 if (choice && choice !== result.period) throw Error()
                 const url = new URL(result.url)
@@ -85,11 +98,20 @@
                 <p>{plan.ending ? 'Your subscription ends' : 'Your next renewal is'} on {new Date(plan.paidThrough).toLocaleDateString(undefined, { dateStyle: 'long' })}.</p>
             {:else if plan.paymentDue}
                 <p>Weft+ renewal payment is overdue. Free storage limits apply until payment succeeds. Choose Manage subscription to update your payment method.</p>
-            {:else if plan.pendingPeriod}
+            {:else if plan.pendingPeriod && !plan.checkout}
+                <p role="status">Free · Checkout is unavailable. Refresh your plan to check payment status.</p>
+            {:else if plan.pendingPeriod && !choosing && !dismissed}
                 {@const pending = plan.pendingPeriod}
                 <p>Free · Your {pending === 'month' ? 'monthly' : 'annual'} Weft+ checkout is pending.</p>
-                {#if plan.checkout}
-                    <button class="wf-link mr-4" disabled={busy} onclick={() => request('checkout', pending)}>Resume checkout</button>
+                <button class="wf-link mr-4" disabled={busy} onclick={() => request('checkout', pending)}>Resume checkout</button>
+                <button class="wf-link mr-4" disabled={busy} onclick={() => {
+                    period = pending === 'month' ? 'annual' : 'month'
+                    choosing = true
+                    checked = false
+                }}>Change billing cycle</button>
+                {#if plan.pendingRef}
+                    {@const ref = plan.pendingRef}
+                    <button class="wf-link mr-4" disabled={busy} onclick={() => dismiss(ref)}>Dismiss checkout</button>
                 {/if}
             {:else}
                 <p>Free · Notebooks stay in sync for 50 days after you open them.</p>
@@ -101,8 +123,18 @@
                                 <label><input type="radio" bind:group={period} value="month" /> US$3.99 a month</label>
                                 <label><input type="radio" bind:group={period} value="annual" /> US$39.99 a year</label>
                             </div>
-                            <p>Renews {period === 'month' ? 'monthly' : 'annually'} until you cancel. Creem handles payment.</p>
-                            <button class="wf-library-action wf-library-action--primary mr-4" onclick={() => request('checkout', period)}>Continue to checkout</button>
+                            {#if plan.pendingPeriod && plan.pendingPeriod !== period}
+                                <p role="status">
+                                    {checked ? 'The previous payment link is still active.' : 'Close the previous payment tab.'}
+                                    You can switch to {period === 'annual' ? 'annual' : 'monthly'} billing once that link expires.
+                                </p>
+                                <button class="wf-link mr-4" onclick={() => request('status')}>Check availability</button>
+                            {:else}
+                                <p>Renews {period === 'month' ? 'monthly' : 'annually'} until you cancel. Creem handles payment.</p>
+                                <button class="wf-library-action wf-library-action--primary mr-4" onclick={() => request('checkout', period)}>
+                                    {plan.pendingPeriod ? 'Resume checkout' : 'Continue to checkout'}
+                                </button>
+                            {/if}
                             <button class="wf-nav" onclick={() => choosing = false}>Cancel</button>
                             <div class="mt-4 flex flex-wrap gap-4 text-[13px]">
                                 <a class="wf-link" href="/terms" target="_blank" rel="noreferrer">Hosted Terms</a>
@@ -111,7 +143,10 @@
                             </div>
                         </fieldset>
                     {:else}
-                        <button class="wf-link mr-4" disabled={busy} onclick={() => choosing = true}>Upgrade to Weft+</button>
+                        {#if dismissed && plan.pendingPeriod}
+                            <p role="status">Close the payment tab to stay on Free. The link still works until it expires.</p>
+                        {/if}
+                        <button class="wf-link mr-4" disabled={busy} onclick={() => { choosing = true; checked = false }}>Upgrade to Weft+</button>
                     {/if}
                 {/if}
             {/if}

@@ -186,7 +186,7 @@
         <div class="mt-1 flex flex-wrap items-center justify-between gap-x-3 border-t border-(--library-edge) pt-1 text-gray-7">
             <span>Free · 50 days after last open</span>
             {#if access.scope.clerkAccount && connected}
-                <a class="wf-link" href="/settings#weft-plus">Upgrade</a>
+                <a class="wf-link" href="/settings#weft-plus">Upgrade to Weft+</a>
             {/if}
         </div>
     {/if}

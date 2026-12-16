@@ -1441,6 +1441,7 @@
             }} />
         {:else if profile}
             <p class="mb-4 text-gray-7">
+                Your profile is ready. Save it on your computer, then install it over USB.
                 Keep <code>{profile.name}</code> private. It gives the tablet access to
                 {#if library}your library. Keep a copy for recovery.{:else}this notebook. Save <code>notebook.weft-key</code> for recovery.{/if}
                 <a class="wf-link" href={profile.name === 'tablet.json' ? '/install' : '/docs/self-hosting#install-an-updated-profile'} target="_blank" rel="noopener">Install over USB</a>

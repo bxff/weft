@@ -1,6 +1,6 @@
 import { withFullDurability } from "./sqlite-durability";
 import type { Database } from "bun:sqlite";
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 type Period = "month" | "annual";
 type Json = Record<string, unknown>;
@@ -267,7 +267,10 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
     if (restoring) throw new Error("Billing reconciliation required after restore");
     const pending = ledger.checkoutFor(userId);
     const paymentDue = rows.some(row => row.status === "past_due" || row.status === "unpaid");
-    return { plan: "free", plusLimit, ...paymentDue && { paymentDue }, checkout: checkoutEnabled && rows.every(terminal), pendingPeriod: pending?.period, manage: rows.length > 0 };
+    return { plan: "free", plusLimit, ...paymentDue && { paymentDue }, checkout: checkoutEnabled && rows.every(terminal),
+      // Let the tab dismiss only this prompt without storing the payment link or request ID.
+      ...pending && { pendingPeriod: pending.period, pendingRef: createHash("sha256").update(pending.id).digest("hex") },
+      manage: rows.length > 0 };
   }
 
   return {

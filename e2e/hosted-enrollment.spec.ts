@@ -179,7 +179,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     await expect(progress.locator('path')).toHaveCount(0)
                     await expect(progress.locator('circle').last()).toHaveAttribute('stroke-dashoffset', String(100 * (total - done) / total))
                 }
-                const upgrade = panel.getByRole('link', { name: 'Upgrade' })
+                const upgrade = panel.getByRole('link', { name: 'Upgrade to Weft+', exact: true })
                 await expect(upgrade).toHaveAttribute('href', '/settings#weft-plus')
                 await upgrade.hover()
                 await expect(panel).toBeVisible()

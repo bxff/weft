@@ -208,9 +208,13 @@ test("checkout requires Clerk origin and exact planned product; retry is one dur
     expect(await (await f.request("checkout", { period: "month" })).json()).toEqual(await created.json());
     expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(2);
     const checkout = f.checkouts.get("ch_fixture_1")!;
+    const ref = (await (await f.request("status")).json()).pendingRef;
+    expect(ref).toMatch(/^[0-9a-f]{64}$/);
+    expect((await (await f.request("status")).json()).pendingRef).toBe(ref);
     checkout.status = "expired";
     expect(await (await f.request("checkout", { period: "annual" })).json()).toMatchObject({ period: "annual" });
     expect(f.requests.size).toBe(2);
+    expect((await (await f.request("status")).json()).pendingRef).not.toBe(ref);
   } finally { f.close(); }
 });
 

@@ -16,9 +16,13 @@ test('Library and Settings share the unlocked view while browser history keeps t
         await page.getByRole('link', { name: 'Settings', exact: true }).click()
         await expect(page.getByRole('heading', { name: 'Your tablet' })).toBeVisible()
         await expect(button(page, 'Add tablet')).toBeDisabled()
+        await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'default')
     } finally { release() }
     expect((await checked).ok()).toBe(true)
     await expect(button(page, 'Add tablet')).toBeEnabled()
+    await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'pointer')
+    await expect(page.getByRole('link', { name: 'Devices and API keys' })).toHaveCount(0)
+    await expect(page.getByText(/install it on your reMarkable over USB/)).toBeVisible()
     await expect(page).toHaveURL(/\/settings$/)
     await expect(button(page, 'Replace recovery code')).toBeVisible()
     expect(await shell!.evaluate(node => node.isConnected)).toBe(true)
@@ -147,6 +151,46 @@ test('Creem checkout leaves the account on Free until the relay confirms payment
     await expect(button(page, 'Upgrade to Weft+')).toHaveCount(0)
     await button(page, 'Manage subscription').click()
     await expect(page).toHaveURL('https://portal.creem.io/manage')
+})
+
+test('switching checkout keeps the chosen period and waits for the old payment link to expire', async ({ page }) => {
+    await hostedAccount(page)
+    await page.route('**/api/account/library', route => route.fulfill({ json: { existing: true } }))
+    let state = 'processing', pendingRef = 'first'
+    const orders: string[] = []
+    await page.route('**/api/account/creem/status', route => route.fulfill({ json: {
+        plan: 'free', plusLimit: 8 * 1024 ** 3, checkout: state !== 'processing',
+        pendingPeriod: state === 'expired' ? undefined : 'month', pendingRef: state === 'expired' ? undefined : pendingRef,
+    } }))
+    await page.route('**/api/account/creem/checkout', route => {
+        orders.push(route.request().postDataJSON().period)
+        return route.fulfill({ json: { period: 'annual', url: 'https://checkout.creem.io/annual' } })
+    })
+    await page.route('https://*.creem.io/**', route => route.fulfill({ body: 'Payment fixture' }))
+    await page.goto('/settings/keys')
+    await expect(page.getByText(/check payment status/)).toBeVisible()
+    await expect(button(page, 'Resume checkout')).toHaveCount(0)
+    await expect(button(page, 'Change billing cycle')).toHaveCount(0)
+    state = 'pending'
+    await button(page, 'Refresh plan').click()
+    await button(page, 'Dismiss checkout').click()
+    await expect(page.getByText(/link still works/)).toBeVisible()
+    await page.reload()
+    await expect(page.getByText(/link still works/)).toBeVisible()
+    pendingRef = 'second'
+    await button(page, 'Refresh plan').click()
+    await button(page, 'Change billing cycle').click()
+    await expect(page.getByLabel('US$39.99 a year')).toBeChecked()
+    await expect(button(page, 'Continue to checkout')).toHaveCount(0)
+    await button(page, 'Check availability').click()
+    await expect(page.getByText(/still active/)).toBeVisible()
+    expect(orders).toEqual([])
+    state = 'expired'
+    await button(page, 'Check availability').click()
+    await expect(page.getByLabel('US$39.99 a year')).toBeChecked()
+    await button(page, 'Continue to checkout').click()
+    await expect(page).toHaveURL('https://checkout.creem.io/annual')
+    expect(orders).toEqual(['annual'])
 })
 
 test('hosted account deletion confirms the selected account email', async ({ page }) => {

@@ -93,15 +93,12 @@
     <section>
         <h2>Account</h2>
         {#if identity}<p class="wf-account-identity">{identity}</p>{/if}
-        <div class="flex flex-wrap gap-x-5 gap-y-2">
-            <button class="wf-link" {disabled} onclick={storage}>Storage &amp; sync</button>
-            <a class="wf-link" href="#devices">Devices and API keys</a>
-        </div>
+        <button class="wf-link" {disabled} onclick={storage}>Storage &amp; sync</button>
     </section>
     {#if access.scope.clerkAccount}<CreemBilling {access} {onPlan} />{/if}
     <section>
         <h2>Your tablet</h2>
-        <p>Connect your reMarkable to sync notebooks with Weft.</p>
+        <p>To start syncing, save a private setup file (<code>tablet.json</code>) on your computer, then install it on your reMarkable over USB.</p>
         <button class="wf-link" {disabled} onclick={pair}>Add tablet</button>
         <a class="wf-link ml-4" href="/install">Setup guide</a>
     </section>
