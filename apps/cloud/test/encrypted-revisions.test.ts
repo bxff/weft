@@ -264,15 +264,6 @@ test("one encrypted history survives forks, offline catch-up, retries, export an
     const inline = async (query: string) => (await (await pull([b, c], query)).json() as {packet?: string}[]).map(r => r.packet);
     expect(await inline("?inline=2")).toEqual([undefined, undefined, undefined]);
     expect(await inline("?inline=2&batch=1")).toEqual([undefined, full.toString("base64"), undefined]);
-    const packed = await pull([b, c], "?inline=2&batch=1&packed=1");
-    expect(packed.headers.get("content-type")).toBe("application/octet-stream");
-    const body = Buffer.from(await packed.arrayBuffer());
-    const end = body.indexOf(10);
-    expect(body[0]).toBe(0);
-    const routes = JSON.parse(body.subarray(1, end).toString());
-    expect(routes.map((r: { packet?: number }) => r.packet)).toEqual([undefined, full.length, large.length]);
-    expect(body.subarray(end + 1)).toEqual(Buffer.concat([full, large]));
-    expect(await (await pull([routes[0].id, digest(large)], "?inline=1&packed=1")).json()).toEqual([]);
     const total = server.store.usageTotal("owner");
     server.stop();
     server.store.close();
@@ -501,36 +492,4 @@ test("encrypted covers follow the live key, never a branch, renewal or usage cha
     store.stageAccountPurge("u");
     expect(db.query("SELECT 1 FROM encrypted_covers").get()).toBeNull();
   } finally { server.stop(); server.store.close(); }
-});
-
-test("packed catch-up stays within the receipt budget across pages and omits confirmed payloads", () => {
-  const store = new CloudStore();
-  try {
-    const log = store.encrypted, ids: string[] = [];
-    for (let i = 0; i < 137; i++) {
-      const bytes = Buffer.alloc(i < 128 ? 4096 : 65536, i);
-      bytes[0] = 1;
-      const id = digest(bytes);
-      log.append("u", { library, branch: library, parent: ids.at(-1) ?? "new", id, bytes }, () => null);
-      ids.push(id);
-    }
-    const read = (known: string[], count: number, size: number) => {
-      const batch = log.since("u", library, known, 1, "packed");
-      if (!Buffer.isBuffer(batch)) throw Error("Expected packed receipts");
-      const end = batch.indexOf(10);
-      expect(JSON.parse(batch.subarray(1, end).toString())).toHaveLength(count);
-      expect(batch.byteLength - end - 1).toBe(size);
-      expect(batch.byteLength).toBeLessThan(768 << 10);
-      return batch;
-    };
-    read([], 128, 512 << 10);
-    // Nine 64 KiB packets cannot fit. All their headers must still arrive.
-    const detached = log.since("u", library, [ids[127]!], 1, "packed");
-    expect(Array.isArray(detached) && detached.map(row => row.id)).toEqual(ids.slice(128));
-    expect(log.since("u", library, [ids[128]!], 1, "batch")).toEqual(
-      ids.slice(129).map((id, i) => ({ id, branch: library, parent: ids[128 + i]! })));
-    const tail = read([ids[128]!], 8, 512 << 10);
-    expect(tail.subarray(-65536).equals(log.read("u", library, ids[136]!)!.bytes)).toBe(true);
-    expect(log.since("u", library, [ids[136]!], 1, "packed")).toEqual([]);
-  } finally { store.close(); }
 });

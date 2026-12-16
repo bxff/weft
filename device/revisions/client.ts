@@ -84,35 +84,6 @@ async function waitForToken(token: Token, signal?: AbortSignal) {
 
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 const decode = (value: Uint8Array) => JSON.parse(new TextDecoder().decode(value))
-
-// A new relay can append ciphertext after the JSON line. Old relays
-// reply with ordinary JSON and optional base64 strings.
-function receiptBatch(bytes: Uint8Array): (Header & { packet?: Uint8Array })[] {
-    const packed = bytes[0] === 0
-    const end = packed ? bytes.indexOf(10, 1) : -1
-    if (bytes.length > 768 * 1024 || packed && (end < 2 || bytes.length - end - 1 > 512 * 1024))
-        throw Error('Invalid revision batch')
-    const rows = decode(packed ? bytes.subarray(1, end) : bytes)
-    if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
-    let offset = end + 1
-    for (const row of rows) {
-        const packet = row.packet
-        if (packet === undefined) continue
-        if (packed) {
-            if (!Number.isInteger(packet) || packet < 1 || packet > 65536 || offset + packet > bytes.length)
-                throw Error('Invalid packet length')
-            row.packet = bytes.slice(offset, offset + packet)
-            offset += packet
-        } else {
-            if (typeof packet !== 'string' || packet.length > 4 * Math.ceil(INLINE_LIMIT / 3)) throw Error('Invalid inline revision')
-            const decoded = atob(packet)
-            if (decoded.length > INLINE_LIMIT || btoa(decoded) !== packet) throw Error('Invalid inline revision')
-            row.packet = Uint8Array.from(decoded, c => c.charCodeAt(0))
-        }
-    }
-    if (packed && offset !== bytes.length) throw Error('Unexpected packet bytes')
-    return rows
-}
 const bytes = (hex: string) => Uint8Array.from(hex.match(/../g)!, pair => parseInt(pair, 16))
 
 function origin(url: string) {
@@ -1770,7 +1741,7 @@ export class Notebook {
         const { key, library } = entry.book!
         const book = await Notebook.open({ relay: session.key.relay, library, key }, session.token, session.store, signal)
         try {
-            await book.receive(false, signal, new Map(parts.map((bytes, i) => [initial[i]![3], bytes])))
+            await book.receive(true, signal, new Map(parts.map((bytes, i) => [initial[i]![3], bytes])))
         } finally { book.close() }
     }
 
@@ -2851,13 +2822,21 @@ export class Notebook {
         const previous = this.count
         feedLoop: while (true) {
             let expected = this.count
-            const feed = await this.request(inline ? '?inline=1&batch=1&packed=1' : '', signal, { body: encode(this.index.frontier()) })
-            const rows = receiptBatch(await feed.bytes())
+            const feed = await this.request(inline ? '?inline=1&batch=1' : '', signal, { body: encode(this.index.frontier()) })
+            const rows: (Header & { packet?: string })[] = await feed.json()
+            if (!Array.isArray(rows) || rows.length > 128) throw Error('Invalid revision list')
             for (const { id, branch, parent, packet } of rows) {
                 if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) ||
                     typeof parent !== 'string' || typeof branch !== 'string') throw Error('Invalid revision header')
                 const [local, staged] = await this.store.getPair(this.prefix + id, this.prefix + 'pending/' + id)
-                const sealed = packet ?? local ?? staged ?? imported?.get(id) ?? await (await this.request('/' + id, signal)).bytes()
+                let sealed = local ?? staged ?? imported?.get(id)
+                if (packet !== undefined) {
+                    if (typeof packet !== 'string' || packet.length > 4 * Math.ceil(INLINE_LIMIT / 3)) throw Error('Invalid inline revision')
+                    const decoded = atob(packet)
+                    if (decoded.length > INLINE_LIMIT || btoa(decoded) !== packet) throw Error('Invalid inline revision')
+                    sealed = Uint8Array.from(decoded, c => c.charCodeAt(0))
+                }
+                sealed ??= await (await this.request('/' + id, signal)).bytes()
                 await this.write(async () => {
                     // A local canvas retry can install this exact receipt while the request is in flight.
                     if (this.count !== expected) return

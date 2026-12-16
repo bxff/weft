@@ -112,69 +112,6 @@ function interruptedResponse(headers: HeadersInit = {}, abort?: AbortController)
     }), { headers })
 }
 
-test('a packed pull transfers only new edits, survives an old relay and detects corruption', async () => {
-    const relay = startCloud({ port: 0, testLocal: true })
-    const token = async () => api
-    const api = relay.store.mintApiKey('u', 'sync').key
-    let legacy = false, damage = '', reads = 0
-    let feed = Buffer.alloc(0)
-    const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
-        const url = new URL(req.url)
-        if (legacy) url.searchParams.delete('packed')
-        if (req.method === 'GET') reads++
-        const response = await fetch('http://127.0.0.1:' + relay.port + url.pathname + url.search, req)
-        if (!url.searchParams.has('inline')) return response
-        feed = Buffer.from(await response.arrayBuffer())
-        if (damage === 'truncate') return new Response(feed.subarray(0, -1))
-        if (damage === 'extend') return new Response(Buffer.concat([feed, Buffer.of(0)]))
-        if (damage === 'corrupt') {
-            const last = feed.at(-1)
-            if (last === undefined) throw Error('Missing packet to corrupt')
-            feed[feed.length - 1] = last ^ 1
-        }
-        return new Response(feed)
-    } })
-    const key = newNotebookKey('http://127.0.0.1:' + proxy.port)
-    const open = () => Notebook.open(key, token, new MemoryStorage())
-    const writer = await open(), reader = await open()
-    try {
-        const seed = edit('', 'first')
-        seed.put('source', undefined, crypto.getRandomValues(new Uint8Array(8192)))
-        const root = await writer.stage(key.library, 'new', seed)
-        await writer.publish(root)
-        legacy = true
-        reads = 0
-        await reader.pull()
-        expect(reads).toBe(1)
-        expect(reader.head(key.library)).toBe(root)
-        legacy = false
-        const next = edit('first', 'second')
-        const data = crypto.getRandomValues(new Uint8Array(8192))
-        next.put('image', undefined, data)
-        const id = await writer.stage(key.library, root, next)
-        await writer.publish(id)
-        reads = 0
-        for (damage of ['truncate', 'extend', 'corrupt']) {
-            await expect(reader.pull()).rejects.toBeTruthy()
-            expect(reader.head(key.library)).toBe(root)
-        }
-        damage = ''
-        await reader.pull()
-        expect(feed[0]).toBe(0)
-        expect(JSON.parse(feed.subarray(1, feed.indexOf(10)).toString()).map((r: { id: string }) => r.id)).toEqual([id])
-        expect(reads).toBe(0)
-        expect(await reader.read(id, 'image')).toEqual(data)
-        await reader.pull()
-        expect(feed.toString()).toBe('[]')
-    } finally {
-        writer.close()
-        reader.close()
-        proxy.stop(true)
-        relay.stop()
-        relay.store.close()
-    }
-})
-
 test('a deferred packet outage keeps a verified notebook readable until the next open', async () => {
     const relay = startCloud({ port: 0, testLocal: true })
     let failure = 0
@@ -190,14 +127,14 @@ test('a deferred packet outage keeps a verified notebook readable until the next
     const writer = await Notebook.open(source, token, new MemoryStorage())
     try {
         const seed = edit('', 'cached')
-        seed.put('source', undefined, crypto.getRandomValues(new Uint8Array(65536)))
+        seed.put('source', undefined, crypto.getRandomValues(new Uint8Array(8192)))
         const root = await writer.stage(source.library, 'new', seed)
         await writer.publish(root)
         const cached = await reopen()
         expect(cached.head(source.library)).toBe(root)
         cached.close()
         const change = edit('cached', 'newer')
-        change.put('photo', undefined, crypto.getRandomValues(new Uint8Array(65536)))
+        change.put('photo', undefined, crypto.getRandomValues(new Uint8Array(8192)))
         const next = await writer.stage(source.library, root, change)
         await writer.publish(next)
         failure = 502
@@ -247,7 +184,6 @@ test('two encrypted clients can retry, fork and read history offline', async () 
     const proxy = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(request) {
         const url = new URL(request.url)
         if (unavailable) return new Response(null, { status: unavailable })
-        if (corrupt) url.searchParams.delete('packed') // a legacy relay returns base64
         if (damaged && request.method === 'GET' && url.pathname.endsWith(damaged)) return new Response('bad data')
         const response = await fetch(endpoint + url.pathname + url.search, request)
         if ((request.method === 'PUT' || url.pathname === '/api/encrypted/commit') && response.ok && drop) {
@@ -2824,9 +2760,7 @@ test('the encrypted editor reopens its unsent version and adopts a concurrent pa
         expect(await book.read(joined, 'other/ink')).toEqual(encode('concurrent'))
         expect(await book.pending()).toEqual([])
         await second.pull()
-        const receipts = relay.store.encrypted.since('u', library, [root])
-        if (!Array.isArray(receipts)) throw Error('Expected a JSON revision list')
-        const writer = receipts.find(row => row.id === saved)!.branch
+        const writer = relay.store.encrypted.since('u', library, [root])!.find(row => row.id === saved)!.branch
         await expect(second.stageAdoption(writer, joined, book.head(library)!)).rejects.toThrow('Reopen this draft')
         second.close()
         book.close()

@@ -257,102 +257,20 @@ impl Storage<'_> {
 }
 
 #[derive(Deserialize)]
-struct Row<T> {
+struct Row<T = Option<String>> {
     id: String,
     branch: String,
     parent: String,
-    #[serde(default)]
     packet: T,
 }
 
-type Receipt<'a> = Row<Option<std::borrow::Cow<'a, [u8]>>>;
-
-fn receipts(body: &[u8]) -> io::Result<Vec<Receipt<'_>>> {
-    use std::borrow::Cow;
-    let (header, mut bytes) = if let Some(rest) = body.strip_prefix(&[0]) {
-        let end = memchr::memchr(b'\n', rest).ok_or_else(invalid)?;
-        (&rest[..end], &rest[end + 1..])
-    } else {
-        (body, &[][..])
-    };
-    if bytes.len() > 512 << 10 {
-        return Err(invalid());
-    }
-    // An older relay ignores packed=1 and returns JSON with base64 packets.
-    let packed = body.first() == Some(&0);
-    #[derive(Default, Deserialize)]
-    #[serde(untagged)]
-    enum Packet {
-        #[default]
-        #[serde(skip)]
-        Detached,
-        Legacy(String),
-        Length(usize),
-    }
-    let rows: Vec<Row<Packet>> = serde_json::from_slice(header)?;
-    if rows.len() > 128 {
-        return Err(invalid());
-    }
-    let mut result = Vec::with_capacity(rows.len());
-    for Row {
-        id,
-        branch,
-        parent,
-        packet,
-    } in rows
-    {
-        let packet = match packet {
-            Packet::Detached => None,
-            Packet::Length(len @ 1..=65536) if packed => {
-                let (data, remaining) = bytes.split_at_checked(len).ok_or_else(invalid)?;
-                bytes = remaining;
-                Some(Cow::Borrowed(data))
-            }
-            Packet::Legacy(value) if !packed => {
-                let data = STANDARD.decode(value).map_err(|_| invalid())?;
-                if data.len() > SMALL {
-                    return Err(invalid());
-                }
-                Some(Cow::Owned(data))
-            }
-            _ => return Err(invalid()),
-        };
-        result.push(Row {
-            id,
-            branch,
-            parent,
-            packet,
-        });
-    }
-    if !bytes.is_empty() {
-        return Err(invalid());
-    }
-    Ok(result)
-}
-
-#[test]
-fn reads_old_and_packed_feeds_and_rejects_bad_lengths() {
-    let row =
-        |value: &str| format!(r#"[{{"id":"a","branch":"b","parent":"new","packet":{value}}}]"#);
-    let packed = |value: &str| format!("\0{}\nabc", row(value));
-    assert_eq!(
-        receipts(row("\"YWJj\"").as_bytes()).unwrap()[0]
-            .packet
-            .as_deref(),
-        Some(&b"abc"[..])
-    );
-    assert_eq!(
-        receipts(packed("3").as_bytes()).unwrap()[0]
-            .packet
-            .as_deref(),
-        Some(&b"abc"[..])
-    );
-    for length in ["0", "-1", "2", "4", "65537", "null", "3.1", "\"YWJj\""] {
-        assert!(receipts(packed(length).as_bytes()).is_err());
-    }
-    assert!(receipts(format!("\0{}\n", row("null")).as_bytes()).is_err());
-    assert!(receipts(row("3").as_bytes()).is_err());
-    assert!(receipts(b"\0[]").is_err());
+fn inline(body: &str) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; SMALL];
+    let len = STANDARD
+        .decode_slice(body, &mut data)
+        .map_err(|_| invalid())?;
+    data.truncate(len);
+    Ok(data)
 }
 
 #[derive(serde::Serialize)]
@@ -669,11 +587,14 @@ impl Feed {
             let request = self
                 .client
                 .post(&self.url)
-                .query(&[("inline", "1"), ("batch", "1"), ("packed", "1")])
+                .query(&[("inline", "1"), ("batch", "1")])
                 .body(have);
             let (body, window) = self.response(request, 768 << 10).await?;
-            let rows = receipts(&body)?;
+            let rows: Vec<Row> = serde_json::from_slice(&body)?;
             let count = rows.len();
+            if count > 128 {
+                return Err(invalid());
+            }
             if count > 0 {
                 let result = self.receive(&mut disk, writers, rows).await;
                 // Keep the verified prefix even if a later download failed.
@@ -690,7 +611,7 @@ impl Feed {
         &self,
         disk: &mut Storage<'_>,
         writers: &[&str],
-        rows: Vec<Receipt<'_>>,
+        rows: Vec<Row>,
     ) -> io::Result<()> {
         let mut rows = rows.as_slice();
         while let Some((row, rest)) = rows.split_first() {
@@ -699,7 +620,7 @@ impl Feed {
                     if !log.ids().len().is_multiple_of(GROUP) {
                         return Ok(false);
                     }
-                    let mut data = [&[][..]; GROUP];
+                    let mut data = [const { Vec::new() }; GROUP];
                     for (row, bytes) in group.iter().zip(&mut data) {
                         if log.history().contains(&row.id)
                             || writers.contains(&row.branch.as_str())
@@ -707,14 +628,19 @@ impl Feed {
                         {
                             return Ok(false);
                         }
-                        let Some(body) = row.packet.as_deref().filter(|b| b.len() <= SMALL) else {
+                        let Some(Ok(body)) = row.packet.as_deref().map(inline) else {
                             return Ok(false);
                         };
                         *bytes = body;
                     }
                     log.receive_group(std::array::from_fn(|i| {
                         let r = &group[i];
-                        (r.branch.as_str(), r.parent.as_str(), r.id.as_str(), data[i])
+                        (
+                            r.branch.as_str(),
+                            r.parent.as_str(),
+                            r.id.as_str(),
+                            data[i].as_slice(),
+                        )
                     }))
                 })? {
                     rows = &rows[GROUP..];
@@ -739,16 +665,14 @@ impl Feed {
                 if !known && writers.contains(&branch.as_str()) {
                     return Err(invalid());
                 }
-                let downloaded;
-                let bytes = if let Some(data) = packet {
-                    data.as_ref()
-                } else {
-                    downloaded = self
-                        .request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
-                        .await?;
-                    &downloaded
+                let bytes = match packet {
+                    Some(body) => inline(body)?,
+                    None => {
+                        self.request(self.client.get(format!("{}/{id}", self.url)), 32 << 20)
+                            .await?
+                    }
                 };
-                disk.with(|log| log.receive(id, bytes, branch, parent))?;
+                disk.with(|log| log.receive(id, &bytes, branch, parent))?;
             } else {
                 disk.with(|log| log.received_locally(id))?;
             }

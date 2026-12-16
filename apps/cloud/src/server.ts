@@ -793,8 +793,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
           return json({ verified: true }, 200, headers);
         }
         const rows = revisions.since(user, library, have, Number(url.searchParams.get("inline")),
-          url.searchParams.get("packed") === "1" ? "packed" : url.searchParams.get("batch") === "1" ? "batch" : undefined);
-        if (Buffer.isBuffer(rows)) return new Response(rows, { headers: { ...headers, "content-type": "application/octet-stream" } });
+          url.searchParams.get("batch") === "1" ? "batch" : undefined);
         return rows ? json(rows, 200, headers) : json({ error: "Unknown or duplicate branch tip" }, 409, headers);
       }
       if (req.method === "GET" && id) {

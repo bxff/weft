@@ -369,7 +369,7 @@ export class EncryptedRevisions {
 
   // Seek once per branch, including branches this reader has never seen.
   // Sequence numbers only order this batch. They never leave the relay.
-  since(user: string, library: string, have: string[], inline = 0, mode?: "probe" | "batch" | "packed", before = Number.MAX_SAFE_INTEGER) {
+  since(user: string, library: string, have: string[], inline = 0, mode?: "probe" | "batch", before = Number.MAX_SAFE_INTEGER) {
     const scope = this.key(library);
     const probe = mode === "probe";
     return this.db.transaction(() => {
@@ -401,27 +401,17 @@ export class EncryptedRevisions {
       }
       if (!batch.length) return [];
       const first = Number.isInteger(inline) && inline > 0 ? batch[inline - 1] ?? null : null;
-      // Keep the same 128 × 4 KiB budget. A short binary batch can fit
-      // medium-sized edits without issuing one more request per packet.
-      const packets: Uint8Array[] = [];
-      const limit = mode === "packed" ? Math.min(65536, Math.floor(128 * INLINE_BYTES / batch.length))
-        : mode === "batch" ? INLINE_BYTES : 1024;
-      const rows = this.db.query<Revision<Identifier> & { bytes: Uint8Array | null }, [number | null, number, string, Identifier, string]>(`
+      // The original readers reserve 1 KiB per row. Opt in to 128 × 4 KiB.
+      return this.db.query<Revision<Identifier> & { bytes: Uint8Array | null }, [number | null, number, string, Identifier, string]>(`
         SELECT id, branch, parent, CASE WHEN seq>=? AND length(bytes)<=? THEN bytes END AS bytes
         FROM encrypted_revisions WHERE user_id=? AND library=? AND seq IN (SELECT value FROM json_each(?)) ORDER BY seq
-      `).all(first, limit, user, scope, JSON.stringify(batch)).map(record => {
+      `).all(first, mode === "batch" ? INLINE_BYTES : 1024, user, scope, JSON.stringify(batch)).map(record => {
         const { bytes } = record;
         const row = route(record);
         if (!bytes) return row;
         verify({ id: row.id, bytes });
-        if (mode !== "packed") return { ...row, packet: Buffer.from(bytes).toString("base64") };
-        packets.push(bytes);
-        return { ...row, packet: bytes.length };
+        return { ...row, packet: Buffer.from(bytes).toString("base64") };
       });
-      // Zero distinguishes a packed reply from legacy JSON. The lengths
-      // in the single header line delimit the ciphertext in receipt order.
-      if (packets.length) return Buffer.concat([Buffer.from("\0" + JSON.stringify(rows) + "\n"), ...packets]);
-      return rows;
     })();
   }
 
