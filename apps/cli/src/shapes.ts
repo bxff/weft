@@ -107,6 +107,26 @@ function propsFor(op: Exclude<Edit, typeof deleteShape.Type>, kind: Kind, prior?
     return p
 }
 
+function lineVertices(props: Props) {
+    return Object.values(props.points as Record<string, { x: number, y: number, index: string }>)
+        .sort((a, b) => a.index < b.index ? -1 : 1)
+        .map(({ x, y }) => ({ x, y }))
+}
+
+// A copy has a new ID. Only copy objects whose full styling can be
+// recreated from the exposed fields before any edits in this batch.
+export function checkDuplicate(shape: typeof createShape.Type, prior: OverlayShape) {
+    const copy = propsFor(shape, shape.kind)
+    const original = { ...prior.props as Props }
+    // Each line gets fresh handles. Only their order and coordinates matter.
+    if (shape.kind === 'line') {
+        copy.points = lineVertices(copy)
+        original.points = lineVertices(original)
+    }
+    if ((prior.opacity ?? 1) !== 1 || !isEqual(copy, original))
+        throw new InputError('This shape has additional styling that cannot be copied.')
+}
+
 const validators = Object.fromEntries(Object.entries(utils).map(([kind, util]) => [kind, T.object<{}>(util.props)]))
 // Validate existing browser data before handing it to a projector. Unresolved
 // bindings, styled spans and legacy transforms require the full editor.
@@ -135,8 +155,7 @@ export function shapeDetails(shape: OverlayShape) {
     if (allowed[kind].includes('points')) {
         let vertices: {x: number; y: number}[]
         if (kind === 'arrow') vertices = [props.start, props.end] as typeof vertices
-        else if (kind === 'line') vertices = Object.values(props.points as Record<string, typeof vertices[number] & {index: string}>)
-            .sort((a, b) => a.index < b.index ? -1 : 1)
+        else if (kind === 'line') vertices = lineVertices(props)
         else {
             const segments = props.segments as { path: string }[]
             if (segments.length !== 1 || !segments[0]?.path || segments[0].path.length > 8192) return

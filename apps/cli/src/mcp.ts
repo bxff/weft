@@ -131,7 +131,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
         })
     }
 
-    add('preview_ops', 'Preview native ink and tldraw projections without saving. Check the PNG, viewport and omissions.' +
+    add('preview_ops', 'Preview native ink and tldraw projections without saving. Use op for tldraw commands and type for native ink or direct shape edits. Check the PNG, viewport and omissions.' +
         (remember ? ' Use apply_preview to save this exact batch by previewId.' : ''),
         { ...change, ops, viewport: S.optionalKey(viewport) }, previewPlan)
 
@@ -166,7 +166,7 @@ function registry(write: boolean, persistent: boolean, scope: string | undefined
             return save(lib, plan)
         }, true)
 
-    add('apply_ops', 'Save a reviewed batch of native strokes, tldraw creates, updates, deletes and layer changes once. Read the page again if the revision changed or a response was lost.',
+    add('apply_ops', 'Save one atomic batch of native strokes, tldraw commands and layer changes. Reference earlier canvas creations by id in the same batch. Read the page again if the revision changed or a response was lost.',
         { ...change, ops }, save, true)
 
     add('replace_text', 'Replace the entire native typed text. Read it first and supply the full revised draft.',

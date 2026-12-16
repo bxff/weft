@@ -111,7 +111,10 @@ test('move encrypted CLI shapes in the web editor and read them back', async ({ 
             { kind: 'geo', w: 180, h: 100 }, { kind: 'text', text: 'Title' }, { kind: 'note', text: 'Plan' },
             { kind: 'arrow', points }, { kind: 'draw', points }, { kind: 'highlight', points }, { kind: 'line', points },
         ].map((shape, i) => ({ type: 'create_shape', layer: layers[0].id, x: -250, y: 140 + 180 * i, ...shape }))
-        const { shapes } = tool('apply_ops', { ...target, revision, ops })
+        const { shapes } = tool('apply_ops', { ...target, revision, ops: [
+            { op: 'add', kind: 'box', layer: layers[0].id, at: { x: -250, y: 140 }, w: 180, h: 100 },
+            ...ops.slice(1),
+        ] })
 
         await page.goto('/library')
         await openNotebook(page, 'Diagram')

@@ -111,3 +111,86 @@ test('dotted paths and subpixel or hash-colliding translations round-trip on the
         expect(shape.bounds?.left).toBeCloseTo(x, 3)
     }
 })
+
+const card = { op: 'add', kind: 'box', id: 'a', text: 'Draft', w: 240, h: 120, at: { x: 10, y: 30 } }
+
+test('tldraw commands resolve aliases, place relatively, and collapse changes before projection', () => {
+    const { write } = sheet()
+    const initial = write(card,
+        { op: 'add', kind: 'ellipse', id: 'b', w: 180, h: 80, target: 'a', relation: 'right_of', gap: 40 },
+        { op: 'rename', target: { created: 'last' }, text: 'End' },
+        { op: 'restyle', targets: [{ created: 0 }, 'b'], color: 'blue' },
+        { op: 'duplicate', subject: 'a', id: 'c', at: { x: 10, y: 300 }, text: 'Copy' },
+        { op: 'place', subject: 'a', text: 'Start', at: { x: 0, y: 10 } },
+        { op: 'resize', target: 'a', w: 200, h: 80, anchor: 'center' })
+    expect(initial.shapes).toHaveLength(3)
+    const [a, b, c] = initial.shapes
+    expect(a!.y).toBeCloseTo(30)
+    expect(a).toMatchObject({ x: 20, editable: true, fields: { geo: 'rectangle', text: 'Start', color: 'blue', w: 200, h: 80 } })
+    expect(b).toMatchObject({ x: 290, y: 50, editable: true, fields: { geo: 'ellipse', text: 'End', color: 'blue' } })
+    expect(c).toMatchObject({ x: 10, y: 300, editable: true, fields: { text: 'Copy', color: 'blue' } })
+    const changed = write({ op: 'place', subject: a!.shapeId, relation: 'below', target: b!.shapeId, gap: 20, align: 'end' },
+        { op: 'rename', target: a!.shapeId, text: 'New' },
+        { op: 'duplicate', subject: a!.shapeId, at: { x: 30, y: 600 } },
+        { op: 'remove', targets: [b!.shapeId, c!.shapeId] })
+    expect(changed.shapes).toHaveLength(2)
+    expect(changed.shapes[0]).toMatchObject({ shapeId: a!.shapeId, x: 270, y: 150, fields: { text: 'New' } })
+    expect(changed.shapes[1]!.x).toBeCloseTo(30)
+    expect(changed.shapes[1]).toMatchObject({ y: 600, fields: { text: 'New' } })
+    expect(changed.strokes.every(s => s.shapeId && !s.editable)).toBe(true)
+})
+
+test('canvas page points become local object coordinates and share a layer with native ink', () => {
+    const { write } = sheet()
+    const layer = '$new'
+    const view = write({ type: 'add_layer', name: 'Chart' },
+        { op: 'add', layer, kind: 'shape', geo: 'diamond', at: { x: 80, y: 80 }, w: 120, h: 120 },
+        { op: 'label', layer, target: { point: { x: 0, y: 400 } }, text: 'Draft' },
+        { op: 'path', layer, points: [{ x: -20, y: 10 }, { x: 0, y: 30 }, { x: 50, y: 80 }] },
+        { op: 'connect', layer, from: { point: { x: 30, y: 60 } }, to: { point: { x: 30, y: 200 } }, text: 'Go' },
+        { type: 'draw', layer, brush: 'fineliner', pressure: 1, thicknessScale: 2, color: 'blue', strokes: [{ points: path }] })
+    expect(view.shapes.map(s => s.kind)).toEqual(['geo', 'text', 'line', 'arrow'])
+    expect(view.shapes.every(s => s.editable && s.layer === view.layers.find(l => l.name === 'Chart')!.id)).toBe(true)
+    expect(view.shapes[2]).toMatchObject({ x: -20, y: 10, fields: { points: [[0, 0], [20, 20], [70, 70]] } })
+    expect(view.shapes[3]!.x).toBeCloseTo(30)
+    expect(view.shapes[3]!.y).toBeCloseTo(60)
+    expect(view.shapes[3]).toMatchObject({ fields: { points: [[0, 0], [0, 140]], text: 'Go' } })
+    expect(view.strokes.filter(s => s.editable)).toHaveLength(1)
+    expect(() => write(card)).toThrow('destination layer')
+})
+
+test('copying a saved path preserves its ordered vertices and rejects lossy copies', () => {
+    const { write, overlay } = sheet()
+    const line = write({ op: 'path', points: [{ x: 0, y: 0 }, { x: 20, y: 30 }, { x: 200, y: 100 }] }).shapes[0]!
+    const copy = { op: 'duplicate', subject: line.shapeId, at: { x: 180, y: 10 } }
+    const result = write(copy).shapes[1]!
+    expect(result.shapeId).not.toBe(line.shapeId)
+    expect(result.fields).toEqual(line.fields)
+    overlay.shapes[0]!.opacity = 0.5
+    expect(() => write(copy)).toThrow('styling')
+})
+
+test('unsupported canvas commands cannot silently change a different object or partly save', () => {
+    const { write, read, overlay } = sheet()
+    const { shapeId } = write(card).shapes[0]!
+    const before = read().strokes
+    for (const batch of [
+        [card, card],
+        [card, { op: 'remove', targets: ['a'] }],
+        [{ op: 'remove', targets: [shapeId, shapeId] }],
+        [{ op: 'rename', target: { created: 'last' }, text: 'No object' }],
+        [{ op: 'remove', targets: [shapeId] }, { op: 'rename', target: shapeId, text: 'After' }],
+        [{ type: 'delete_shape', shapeId }, { op: 'rename', target: shapeId, text: 'Mixed' }],
+        [{ op: 'connect', from: shapeId, to: { point: { x: 0, y: 50 } } }],
+        [{ op: 'path', points: [{ x: 0, y: 0 }, { x: 8000, y: 0 }] }],
+        [{ ...card, relation: 'above', target: shapeId }],
+        [{ op: 'place', subject: shapeId, target: shapeId }],
+        [{ op: 'resize', target: shapeId, anchor: 'center' }],
+        [{ op: 'restyle', targets: [shapeId] }],
+        [{ op: 'add', kind: 'box', id: 'unfinished' }],
+        [{ op: 'add', kind: 'label', at: card.at, text: 'A', w: 100, h: 100 }],
+    ]) expect(() => write(...batch)).toThrow()
+    expect(read().strokes).toEqual(before)
+    overlay.shapes[0]!.state = 'detached'
+    expect(() => write({ op: 'remove', targets: [shapeId] })).toThrow('editable')
+})

@@ -286,7 +286,22 @@ test('encrypted native ink and text survive MCP preview, save, history and a fre
         const mark = await reader.call('read_page', { ...target, strokeId: shiftedId })
         expect(mark.stroke).toMatchObject({ color: 'custom', argb: highlight.argb, editable: true })
         expect(mark.items[0]).toEqual({ ...highlight.points[0], x: 21.125 })
-        await edit(shifted.revision, { type: 'erase', ids: [shiftedId] })
+        const cleared = await edit(shifted.revision, { type: 'erase', ids: [shiftedId] })
+        const diagram = { ...target, revision: cleared.revision, ops: [
+            { op: 'add', kind: 'box', layer, id: 'a', at: { x: 0, y: 100 }, w: 200, h: 110, text: 'Hi' },
+            { op: 'duplicate', subject: 'a', id: 'b', at: { x: 220, y: 100 }, text: 'Yo' },
+            { op: 'restyle', targets: ['a', 'b'], color: 'blue' },
+        ] }
+        const diagramPreview = await reader.call('preview_ops', { ...diagram, viewport })
+        expect(diagramPreview.shapes).toHaveLength(2)
+        await call('apply_ops', { ...diagram, ops: [...diagram.ops, { op: 'remove', targets: ['missing'] }] }, true)
+        expect((await reader.call('read_page', target)).revision).toBe(cleared.revision)
+        const diagramSaved = await call('apply_ops', diagram)
+        const objects = (await reader.call('read_page', target)).shapes.items
+        expect(objects).toHaveLength(2)
+        for (const [i, text] of ['Hi', 'Yo'].entries()) {
+            expect(objects[i]).toMatchObject({ editable: true, shapeId: diagramSaved.shapes[i], fields: { text, color: 'blue' } })
+        }
         relay.store.revokeApiKey('u', account.id)
         await call('list_documents', {}, true)
     } finally {

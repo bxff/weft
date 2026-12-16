@@ -52,7 +52,7 @@ Add `"--write"` after `"mcp"` in the arguments to enable saves, text replacement
 
 1. Use `list_documents`, then `list_pages` to find a page. Call `read_page` for its current revision, geometry, layers and marks. Pass the revision again when paging with `next` as the new `offset`.
 2. Call `render_ink` and check the warnings. It shows supported visible ink using Weft’s Paper Pro renderer. A blank area can contain native text, a template, a PDF, an image or nested marks. Read typed notes separately with `read_text`.
-3. Call `get_brushes` for the palette, required inputs for each pen. Send the following example to `preview_ops`, replacing the three placeholders.
+3. Call `get_brushes` for the palette and required inputs for each pen. Send the following example to `preview_ops`, replacing the three placeholders.
 
 ```json
 {
@@ -149,6 +149,34 @@ For a custom tablet color, copy both `"color":"custom"` and the unsigned 32-bit 
 
 ## Edit tldraw objects
 
+For diagrams, pass these operations to `preview_ops`. This example puts two editable boxes on a new layer. The second box starts 80 page units to the right of the first. The arrow joins two fixed points. Moving a box later leaves the arrow in place.
+
+```json
+[
+  {"type":"add_layer","name":"Flow"},
+  {"op":"add","layer":"$new","id":"sensor","kind":"box","at":{"x":20,"y":200},"w":240,"h":120,"text":"Sensor"},
+  {"op":"add","layer":"$new","id":"screen","kind":"box","target":"sensor","relation":"right_of","gap":80,"w":240,"h":120,"text":"Display"},
+  {"op":"restyle","targets":["sensor","screen"],"color":"blue"},
+  {"op":"connect","layer":"$new","from":{"point":{"x":260,"y":260}},"to":{"point":{"x":340,"y":260}}}
+]
+```
+
+Each `id` is a temporary name for this batch. You can also use `{"created":"last"}` or `{"created":0}` for the latest or first object created by an `op` command. For saved objects use the editable `shapeId` from `read_page`. Specify the layer when several are visible and editable. Duplicates inherit the source layer unless you specify another.
+
+| Command | What to send |
+| --- | --- |
+| `add` | A `kind` of `box`, `ellipse`, `shape` with `geo`, `label` or `note` and a position. |
+| `place` | A `subject` and either `at` or a `target` with `relation`. You can also change style or text. |
+| `rename`, `resize` | A `target` and new `text` or dimensions (`w`, `h`). Use `anchor: "center"` to keep the center fixed. |
+| `duplicate` | A `subject` and `at`. Optionally replace the text. Copies require reproducible styling. |
+| `restyle`, `remove` | A list of `targets`. Supply style fields for `restyle`. Remove only unchanged saved objects. |
+| `path` | A list of `{x,y}` page points for an open polyline. |
+| `label`, `connect` | Supply a `target` and `text` for labels or `from` and `to` for straight arrows. Each endpoint takes `{"point":{"x":0,"y":0}}`. |
+
+Relative placement and center resizing need unrotated geometry with explicit width and height. Use `above`, `below`, `left_of` or `right_of` with optional `gap` and `align` (`start`, `center` or `end`), or use `centered_on` alone. Positions are resolved in order. Repeated edits to one object produce one projection. Both the input and expanded batch must fit the 32-operation limit. A failed command cancels the entire batch.
+
+### Direct shape edits
+
 Use `create_shape` for objects you want to select and move in the browser. Weft saves the object and its tablet strokes together. These operations can share a batch with native ink.
 
 ```json
@@ -161,7 +189,7 @@ Use `create_shape` for objects you want to select and move in the browser. Weft 
 
 Positions and dimensions use native page units. Paths are relative to the object’s origin. Rotation uses radians. `line`, `draw` and `highlight` take a list of points. `arrow` takes two endpoints. `text` and `note` take plain text. Labels on `geo` and `arrow` also support plain text.
 
-Read `shapes` from `read_page`. For an editable shape, send `{"type":"update_shape","shapeId":"SHAPE_ID","text":"Camera"}` or `{"type":"delete_shape","shapeId":"SHAPE_ID"}`. Edit each object once per batch. Never erase its projected strokes individually. If Weft cannot reproduce the saved strokes, the object stays read-only. This can happen with browser text wrapping, bindings, unsupported styles or tablet edits.
+Read `shapes` from `read_page`. For an editable shape, send `{"type":"update_shape","shapeId":"SHAPE_ID","text":"Camera"}` or `{"type":"delete_shape","shapeId":"SHAPE_ID"}`. Use at most one direct edit per object in a batch and keep that object out of the `op` commands. Never erase its projected strokes individually. If Weft cannot reproduce the saved strokes, the object stays read-only. This can happen with browser text wrapping, bindings, unsupported styles or tablet edits.
 
 ## Run the same batch in a shell
 

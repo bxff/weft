@@ -1,3 +1,4 @@
+import { canvasOps, expandCanvas } from './canvas-ops'
 import { Schema as S } from 'effect'
 import { crdtIdKey } from '../../../packages/rm-format/src/index'
 import type { applyOps, ApplyResult } from '../../../packages/sync-engine/src/apply-ops'
@@ -19,8 +20,8 @@ const operation = S.Union([
     S.Struct({ type: S.Literal('add_layer'), name }),
     S.Struct({ type: S.Literal('visibility'), layer: id, visible: S.Boolean }),
 ])
-export const ops = S.Array(operation).check(S.isBetweenLength(1, 32)).annotate({
-    description: 'One batch. Use layer "$new" after add_layer. Draw with points or start and cubics. See get_brushes.',
+export const ops = S.Array(S.Union([operation, ...canvasOps])).check(S.isBetweenLength(1, 32)).annotate({
+    description: 'One atomic batch. Use layer "$new" after add_layer. For tldraw use op (add, place, rename, resize, duplicate, restyle, remove, label, path, connect). Refer to earlier creations by id within this batch. Use native page units. For pen input see get_brushes.',
 })
 type Scene = ReturnType<typeof scene>
 type Edits = Parameters<Notebook['updateInk']>[2]
@@ -36,7 +37,7 @@ export function edits(view: Scene, operations: typeof ops.Type, seed?: string): 
     const projectionBudget = { points: 150000 }
     const touchedShapes = new Set<string>()
     let added = false
-    for (const op of operations) {
+    for (const op of expandCanvas<typeof operation.Type>(view, operations)) {
         if (op.type === 'add_layer') {
             if (added) throw new InputError('Add at most one layer per batch.')
             checkText(op.name)
