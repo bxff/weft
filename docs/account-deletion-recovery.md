@@ -25,6 +25,21 @@ bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
 
 Restart with the trusted settings. Check `/api/health` for `encryptedOnly: true` and `authMode: "clerk"`. If you enabled `WEFT_ACCOUNT_DELETION=1`, check that `accountDeletion` becomes `true` after provider verification.
 
+## Keep off-site copies
+
+The relay publishes a complete backup directory. Back up that directory after publication, including `weft.db`, `encrypted.sha256` and `files/`. The live database alone can be missing archived notebooks. Skip `.incomplete-*` directories.
+
+For example, with [restic](https://restic.readthedocs.io/en/stable/040_backup.html) configured for a separate repository, run these commands from a completed backup directory. Keep it available until the upload finishes.
+
+```sh
+restic backup --force .
+restic snapshots
+```
+
+Record the snapshot ID. Restic reads the whole backup and stores only chunks missing from the repository. Monitor the last successful upload independently of local rotation. Keep the repository password and deletion witness available if the relay host is lost.
+
+Periodically run `restic check --read-data`. Restore a snapshot into an empty directory with `restic restore "$SNAPSHOT_ID" --target "$EMPTY_DIR" --verify`. Use that directory as the archive below. Rehearse a full restore before reducing local retention. Keep the read-only Free recovery database separate.
+
 ## Restore a backup
 
 Stop the previous primary and keep public access closed. Obtain the endpoint, token, witness key, provider binding, deployment name and trusted minimum generation independently of the archive. Export those settings as above. On a replacement host, provision a new mirror if needed. The command compares an existing mirror with the witness and catches up a stale copy.
