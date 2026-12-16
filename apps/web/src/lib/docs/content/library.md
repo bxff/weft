@@ -62,6 +62,12 @@ A notebook keeps its ID when you move it, even offline. Its history and editable
 
 A rename and a move can sync together. If two devices move the same item, check where it landed. The first move the library accepts wins.
 
+## Search
+
+Choose **Search library** to find a file or folder by name, even inside another folder. Choose a tag to narrow the results. Select a page number to open that page.
+
+Your browser checks saved notebooks for tablet tags, page names and typed text. **Search synced files** also checks copies on the relay. If a file’s history exceeds 64 MiB, open it first. The search runs in your browser and skips handwriting and the text printed in PDFs.
+
 ## Import a file
 
 Open the destination folder and choose **Import PDF or .rm** while online.

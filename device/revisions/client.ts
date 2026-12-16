@@ -1334,6 +1334,48 @@ export class Library {
         return item
     }
 
+    // Search the verified live revision. Never renew a Free window or
+    // adopt a draft. Remote searches must not evict the user's offline books.
+    async searchPages(document: string, source: 'local' | 'online', signal: AbortSignal, prior?: string[]) {
+        this.#guard(document)
+        if (prior?.length && source === 'online') {
+            const { key, entries, token, signal: account } = this.#current
+            const book = entries.find(e => e.document === document)?.book
+            if (!book || this.#unavailable[book.library]) throw new TabletRequired()
+            const stop = AbortSignal.any([this.#children.signal, signal, ...account ? [account] : []])
+            const current = await Notebook[confirmPins]({ ...book, relay: key.relay }, prior, token, stop)
+            stop.throwIfAborted()
+            this.#guard(document)
+            if (current) return
+        }
+        const scratch = source === 'online' ? new MemoryStorage() : undefined
+        const { book, tip } = await this.#open(document, { preview: source }, signal, scratch)
+        try {
+            const content = await book.read(tip, 'content')
+            if (!content) throw Error('Missing notebook catalogue')
+            const { tags, pageTags, fileType } = decode(content)
+            const ids = document_pages(content)
+            const names = await book.pageNames(tip, ids)
+            const pages = []
+            let partial = false
+            for (const [index, id] of ids.entries()) {
+                // Yield even when the entire book is already in memory.
+                if (index % 16 === 0) await new Promise(resolve => setTimeout(resolve, 0))
+                signal.throwIfAborted()
+                let text = ''
+                try {
+                    const ink = await book.read(tip, id + '/ink')
+                    if (ink) text = pageText(parseTextPage(ink))
+                    else if (fileType !== 'pdf' && fileType !== 'epub') partial = true
+                } catch { partial = true }
+                pages.push({ id, name: names[id] ?? '', text })
+            }
+            this.#guard(document)
+            if (prior?.some(id => !book.hasRevision(id))) throw Error('Incomplete notebook history')
+            return { tags: tags as unknown, pageTags: pageTags as unknown, pages, partial, tips: book.confirmedTips() }
+        } finally { book.close() }
+    }
+
     // Open the last saved version for inspection without adopting local
     // drafts, advancing reading position or granting write access.
     async previewTrash(document: string, mode: Access = 'online') {
@@ -1347,7 +1389,7 @@ export class Library {
 
     // Key checks and rotation must include previously synced history even
     // for excluded notebooks. Writes still require the current selection.
-    async #open(document: string, mode: OpenMode = 'online', stop?: AbortSignal) {
+    async #open(document: string, mode: OpenMode = 'online', stop?: AbortSignal, scratch?: MemoryStorage) {
         const { key: { relay }, entries, token, store, signal } = this.#current
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
@@ -1356,7 +1398,7 @@ export class Library {
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const local = this.#children.signal
         const lifetime = AbortSignal.any([local, ...signal ? [signal] : [], ...stop ? [stop] : []])
-        const child = await Notebook.recover(file, relay, token, store, lifetime, mode).catch(async error => {
+        const child = await Notebook.recover(file, relay, token, scratch ?? store, lifetime, mode).catch(async error => {
             if (error instanceof TabletRequired && !lifetime.aborted) await this.#readWindow()
             throw error
         })
@@ -1709,7 +1751,9 @@ export class Notebook {
         const book = new Notebook(key, token, new MemoryStorage())
         try {
             const response = await book.request('', signal, { body: encode(tips) })
-            if (!Array.isArray(await response.json())) throw Error('Incomplete notebook history')
+            const rows = await response.json()
+            if (!Array.isArray(rows)) throw Error('Incomplete notebook history')
+            return rows.length === 0
         } finally { book.close() }
     }
 

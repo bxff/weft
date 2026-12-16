@@ -3,12 +3,13 @@
     import type { Snippet } from 'svelte'
 
     type Kind = 'notebook' | 'folder'
-    let { submit, disabled = false, upload, sort, trashTool }: {
+    let { submit, disabled = false, upload, sort, trashTool, searchTool }: {
         submit: (kind: Kind, name: string, document: string) => Promise<boolean | void>
         disabled?: boolean
         upload?: Snippet
         sort?: Snippet
         trashTool?: Snippet
+        searchTool?: Snippet
     } = $props()
 
     let draft = $state<{ kind: Kind; name: string; id: string }>()
@@ -52,6 +53,7 @@
             <FolderPlus size={16} aria-hidden="true" />
         </button>
         {@render trashTool?.()}
+        {@render searchTool?.()}
         {@render sort?.()}
     </div>
 {/if}
