@@ -23,7 +23,7 @@ If you still have your notes open elsewhere, choose **Link another browser** in 
 
 **[Enabling Developer Mode](https://support.remarkable.com/s/article/Developer-mode) erases your Paper Pro.** Make and verify a [USB backup](/install#backup) first.
 
-Choose **Settings → Add tablet → Save tablet profile** and follow [tablet setup](/install). Save a separate `tablet.json` for each tablet. Keep it private. It contains your library key and a device token. If access expires, [reconnect that tablet](/docs/self-hosting#reconnect-a-tablet).
+Follow [tablet setup](/install) for each new or reset tablet. Open the link from the installer on this computer and choose **Connect tablet**.
 
 Hover over the ring in [Library](/library) or tap it to check progress. A **pending reMarkable copy** means paired sync hasn’t finished. Edits from reMarkable may still be missing here. A file marked [**Not syncing**](/docs/library#free-sync) stays on the tablet.
 

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { rememberInstaller } from '$lib/tablet-connect'
     import { onMount } from 'svelte'
     import { onNavigate, replaceState } from '$app/navigation'
     import { legacyPlace, resumedPlace, selfHostSignIn, signInPath } from '$lib/library-link'
@@ -15,7 +16,10 @@
 
     onMount(registerNotebookWorker)
     onMount(() => {
-        if (settings) return
+        if (settings) {
+            if (rememberInstaller(location.hash)) queueMicrotask(() => replaceState('/settings', {}))
+            return
+        }
         const target = location.hash === '#resume' ? resumedPlace() : legacyPlace(new URL(location.href))
         if (target !== undefined) replaceState('/library' + target, {})
     })

@@ -9,6 +9,7 @@
     import { LibraryAccess } from '$lib/library-access'
     import LibrarySignIn from './LibrarySignIn.svelte'
     import SyncSelection from './SyncSelection.svelte'
+    import { forgetInstaller, installer, sendProfile } from '$lib/tablet-connect'
     import LibrarySettings from './LibrarySettings.svelte'
     import LibraryKeys from './LibraryKeys.svelte'
     import { DropdownMenu } from 'bits-ui'
@@ -256,6 +257,7 @@
             imports = []
             managing = false
             profile = undefined
+            sent = undefined
         }
     })
 
@@ -796,6 +798,16 @@
         })
     }
 
+    let terminal = $state.raw<ReturnType<typeof installer>>()
+    let sent = $state<string>()
+    let transferFailed = $state(false)
+    onMount(() => { if (settings) terminal = installer() })
+
+    function dismissInstaller() {
+        forgetInstaller()
+        terminal = undefined
+    }
+
     function pairTablet(file?: File) {
         if (!accepted && ['https://api.weft.page', 'https://weft.page'].includes(access.scope.relay)) {
             requested = file
@@ -810,7 +822,19 @@
             } else await session!.book.pull()
             const paired = file ? await library!.reconnectTablet(await file.text(), pair)
                 : library ? await library.pairTablet(pair) : session!.tabletProfile(await pair())
-            if (current()) profile = { name: file ? 'updated-tablet.json' : 'tablet.json', data: JSON.stringify(paired) }
+            if (!current()) return
+            const data = JSON.stringify(paired)
+            if (settings && terminal && !file) {
+                try {
+                    await sendProfile(terminal, data)
+                    if (current()) sent = data
+                    return
+                } catch {
+                    if (!current()) return
+                    transferFailed = true
+                } finally { dismissInstaller() }
+            }
+            profile = { name: file ? 'updated-tablet.json' : 'tablet.json', data }
         }, file ? 'Couldn’t reconnect. Choose the last profile installed on this tablet and check your connection.'
             : 'Couldn’t create the tablet profile.')
     }
@@ -1405,7 +1429,7 @@
                     {/if}
                     {#if profile}
                         <button class="wf-link" onclick={() => download(profile!.name, profile!.data)}>Save tablet profile</button>
-                        <button class="wf-nav" onclick={() => profile = undefined}>Done</button>
+                        <button class="wf-nav" onclick={() => { profile = undefined; transferFailed = false }}>Done</button>
                     {/if}
                 </div>
             {/if}
@@ -1446,7 +1470,22 @@
                     schedule(0)
                 }
             }} />
+        {:else if settings && terminal && library && account && !access.localOnly}
+            <h2 class="mb-3">Connect a tablet</h2>
+            <p class="mb-4 text-gray-7">Only continue if you started Weft setup on this computer. The installer will give the connected tablet access to read and edit this library.</p>
+            <div class="flex gap-5">
+                <button class="wf-link" disabled={busy || checkingAccount} onclick={() => pairTablet()}>Connect tablet</button>
+                <button class="wf-nav" disabled={busy} onclick={dismissInstaller}>Cancel</button>
+            </div>
+        {:else if settings && sent}
+            <p role="status">Profile sent. Return to your terminal to finish installing Weft.</p>
+            <p class="my-3 text-gray-7">You can save a private copy to reconnect this tablet later. Anyone with the file can read and edit your library.</p>
+            <button class="wf-link mr-5" onclick={() => download('tablet.json', sent!)}>Save tablet profile</button>
+            <button class="wf-nav" onclick={() => sent = undefined}>Done</button>
         {:else if profile}
+            {#if transferFailed}
+                <p role="alert">Couldn’t reach the installer. Save this profile, stop the waiting command and run setup with <code>--profile ~/Downloads/tablet.json</code> instead of <code>--connect</code>. Check the file name first.</p>
+            {/if}
             <p class="mb-4 text-gray-7">
                 Keep <code>{profile.name}</code> private. It gives the tablet access to
                 {#if library}your library. Keep a copy for recovery.{:else}this notebook. Save <code>notebook.weft-key</code> for recovery.{/if}

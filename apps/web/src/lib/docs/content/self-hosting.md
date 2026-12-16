@@ -43,9 +43,9 @@ docker compose -f docker-compose.yml \
 ```
 
 1. On your domain, open `/login` and sign in. Choose a Weft password.
-2. Choose **Settings → Add tablet** and **Save tablet profile**. Create a separate profile for each tablet. Keep the original `tablet.json` private. It contains the library key and a device credential.
+2. For a new or reset tablet, use the same account and Weft password on the computer connected to it.
 3. [Back up your files](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md) before enabling Developer Mode on Paper Pro. Enabling it erases the tablet. Follow `/install` on your domain for USB and SSH setup.
-4. [Build the tablet companion](#build-the-tablet-companion) on your computer and install the profile.
+4. [Build the tablet companion](#build-the-tablet-companion) on your computer and run setup.
 
 ## Build the tablet companion
 
@@ -60,14 +60,16 @@ For reMarkable 1 or 2 (experimental), use `armv7-unknown-linux-musleabihf` in bo
 
 ## Install an encrypted profile
 
-If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB.
+If you use paired sync, [switch to Weft alone](/docs/paired-sync#return-to-weft-alone) before installing a profile or updating the companion. Connect over USB. Replace the example address with your Weft site. Open the private link from your terminal on this computer, sign in and choose **Connect tablet**. Each tablet gets its own credential. Choose **Save tablet profile** if you want a private copy for reconnecting that tablet later.
 
 ```sh
-bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json --no-auto-reinstall
+bun apps/cli/src/cli.ts setup --connect https://your-domain.example --no-auto-reinstall
 bun apps/cli/src/cli.ts doctor
 ```
 
-Keep the tablet online until `doctor` reports that offline history is ready. You can then resume paired sync. To update the companion, rebuild it and rerun `setup` without `--profile` to keep its keys and history.
+If your browser blocks the local connection, choose **Save tablet profile**. You can also get a file from **Settings → Add tablet**. Replace `--connect https://your-domain.example` with `--profile ~/Downloads/tablet.json` using the exact file name. Keep it private. It gives access to your notes.
+
+Keep the tablet online until `doctor` reports that offline history is ready. You can then resume paired sync. To update the companion, rebuild it and rerun `setup` without `--connect` or `--profile` to keep its keys and history.
 
 ## Reconnect a tablet
 

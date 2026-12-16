@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onMount } from 'svelte'
     import SiteHeader from '$lib/components/SiteHeader.svelte'
     import SiteFooter from '$lib/components/SiteFooter.svelte'
     import ShellCommand from '$lib/components/ShellCommand.svelte'
@@ -14,9 +15,11 @@
     // faster tablet->web sync (daemon sees the write sooner). Default 1000ms.
     let storeTimeout = $state(500)
 
+    let origin = $state('https://weft.page')
+    onMount(() => { origin = location.origin })
     const command = $derived(
         'bun apps/cli/src/cli.ts setup' + (legacyTablet ? ' --experimental-rm2' : '') +
-            ' --profile ~/Downloads/tablet.json' +
+            ' --connect ' + origin +
             (storeTimeout && storeTimeout > 500 ? ' --store-timeout ' + Math.round(storeTimeout) : '') +
             (autoUpdate ? '' : ' --no-auto-reinstall'),
     )
@@ -70,8 +73,7 @@
         <p class="my-4">
             Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
             The first time, choose a Weft password.
-            Choose <strong>Settings → Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
-            Anyone with this file can read and change your notes.
+            <strong>Use the same installer for a new or reset tablet.</strong> You can sign in on this computer without your old tablet.
         </p>
         <p class="my-4">
             Already syncing with Weft? <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">Update your installation</a>
@@ -169,7 +171,9 @@
         <h2 id="install" class="setup-step">{legacyTablet ? '3. Run the installer.' : '6. Run the installer.'}</h2>
         <p class="mt-2 mb-4">
             This pauses reMarkable Cloud sync. Run the command from the Weft repository.
-            Check the path points to the profile you just saved. Enter the tablet’s SSH password when asked.
+            Enter the tablet’s SSH password when asked. Open the private link printed in your terminal
+            on this computer. Sign in, unlock your library and choose <strong>Connect tablet</strong>.
+            If your browser blocks the connection, <a class="wf-link" href="/docs/self-hosting#install-an-encrypted-profile">use a profile file</a>.
         </p>
 
         <div class="my-3 flex flex-col gap-2 text-[14px]">

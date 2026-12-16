@@ -37,3 +37,16 @@ test('setup refuses old credentials before opening SSH', () => {
     expect(result.stderr.toString()).not.toContain('test-device-token')
     expect(result.stdout.toString()).toBe('')
 })
+
+test('setup validates the site and companion and dry run never starts linking', () => {
+    const dry = run('--dry-run', '--connect', 'https://weft.page')
+    expect(dry.exitCode).toBe(0)
+    expect(dry.stdout.toString()).toContain('cloud=encrypted')
+    expect(dry.stdout.toString()).not.toContain('tablet-connect=')
+    for (const url of ['http://weft.page', 'https://user@example.org', 'https://weft.page/settings']) {
+        expect(run('--dry-run', '--connect', url).exitCode).toBe(1)
+    }
+    for (const extra of ['--profile', '--paired-profile', '--companion']) {
+        expect(run('--dry-run', '--connect', 'https://weft.page', extra, '/does/not/exist').exitCode).toBe(1)
+    }
+})
