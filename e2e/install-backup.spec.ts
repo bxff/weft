@@ -103,12 +103,12 @@ test('reset instructions require a confirmed restore check', async ({ page }) =>
     expect(deviceRequests).toEqual([])
 })
 
-test('setup uses a local profile without issuing or displaying credentials', async ({ page }) => {
+test('setup uses the current site without issuing or displaying credentials', async ({ page }) => {
     const pairs: string[] = []
     page.on('request', req => { if (req.url().includes('/api/pair')) pairs.push(req.url()) })
     await page.goto('/install')
     const command = page.locator('.installer-cmd')
-    await expect(command).toHaveText('bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json')
+    await expect(command).toHaveText('bun apps/cli/src/cli.ts setup --connect ' + new URL(page.url()).origin)
     await page.getByRole('checkbox', { name: 'Try to keep Weft after firmware updates' }).uncheck()
     await page.getByRole('spinbutton').fill('900')
     await expect(command).toContainText('--store-timeout 900 --no-auto-reinstall')
@@ -137,12 +137,12 @@ test('reMarkable 1/2 skips reset and uses the explicit experimental SSH command'
     await page.goto('/install')
     await page.getByRole('link', { name: 'Go to SSH setup' }).click()
     await expect(page).toHaveURL(/#prepare$/)
-    await expect(page.getByText('Settings → Add tablet → Save tablet profile')).toBeInViewport()
+    await expect(page.getByText('Use the same installer for a new or reset tablet.')).toBeInViewport()
     await expect(page.getByRole('heading', { name: '2. Connect over SSH.' })).toBeVisible()
     await expect(page.locator('#backup')).toHaveCount(0)
     await expect(page.locator('#developer-mode')).toHaveCount(0)
     await expect(page.locator('#restore')).toHaveCount(0)
-    await expect(page.locator('.installer-cmd')).toContainText('bun apps/cli/src/cli.ts setup --experimental-rm2 --profile ~/Downloads/tablet.json')
+    await expect(page.locator('.installer-cmd')).toContainText('bun apps/cli/src/cli.ts setup --experimental-rm2 --connect ' + new URL(page.url()).origin)
     await page.getByRole('button', { name: 'Switch to Paper Pro instructions' }).click()
     await expect(page.locator('#backup')).toBeVisible()
     await expect(page.locator('.installer-cmd')).toContainText('bun apps/cli/src/cli.ts setup')

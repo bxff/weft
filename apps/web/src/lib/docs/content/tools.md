@@ -44,10 +44,10 @@ weft-tablet screenshot after.png
 
 ## Install a verified tablet release
 
-Use an authenticated GitHub CLI and a stable release that supports encrypted profiles. In your checkout, replace the tag and [tablet profile](/install) path below.
+Use an authenticated GitHub CLI and a stable release that supports encrypted profiles. In your checkout, replace the tag and use your Weft site address. Follow [tablet setup](/install) to connect the tablet.
 
 ```sh
-bun apps/cli/src/cli.ts setup --profile ~/Downloads/tablet.json \
+bun apps/cli/src/cli.ts setup --connect https://weft.page \
   --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall
 ```
 

@@ -22,7 +22,7 @@ test('Library and Settings share the unlocked view while browser history keeps t
     await expect(button(page, 'Add tablet')).toBeEnabled()
     await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'pointer')
     await expect(page.getByRole('link', { name: 'Devices and API keys' })).toHaveCount(0)
-    await expect(page.getByText(/The USB installer needs a private setup file/)).toBeVisible()
+    await expect(page.getByText(/For a new or reset tablet, run the USB installer/)).toBeVisible()
     await expect(page).toHaveURL(/\/settings$/)
     await expect(button(page, 'Replace recovery code')).toBeVisible()
     expect(await shell!.evaluate(node => node.isConnected)).toBe(true)

@@ -103,7 +103,7 @@
     {#if access.scope.clerkAccount}<CreemBilling {access} {onPlan} />{/if}
     <section id="tablet">
         <h2>Your tablet</h2>
-        <p>The USB installer needs a private setup file (<code>tablet.json</code>) to unlock your library on this reMarkable.</p>
+        <p>For a new or reset tablet, run the USB installer and open its link on this computer. Use Add tablet if you need a private setup file instead.</p>
         <button class="wf-link" {disabled} onclick={pair}>Add tablet</button>
         <a class="wf-link ml-4" href="/install">Setup guide</a>
     </section>

@@ -24,7 +24,7 @@ If you’re locked out, choose **Forgot your password?** and enter your recovery
 
 **[Enabling Developer Mode](https://support.remarkable.com/s/article/Developer-mode) erases your Paper Pro.** Make and verify a [USB backup](/install#backup) first.
 
-Choose **Settings → Add tablet → Save tablet profile** and follow [tablet setup](/install). Save a separate `tablet.json` for each tablet. Keep it private. It contains your library key and a device token. If access expires, [reconnect that tablet](/docs/self-hosting#reconnect-a-tablet).
+Follow [tablet setup](/install) for each new or reset tablet. Open the link from the installer on this computer and choose **Connect tablet**.
 
 Tap the ring beside the Library tools or hover over it. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for [paired sync](/docs/paired-sync). [Tablet only](/docs/library#free-sync) files stay on the tablet.
 

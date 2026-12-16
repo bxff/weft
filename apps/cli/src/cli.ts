@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
  * weft — installer & doctor for the reMarkable tablet daemon.
  *
@@ -6,7 +6,7 @@
  *   weft restore --before-reset --input BACKUP_FOLDER
  *   weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]
  *   weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]
- *   weft setup     --host root@10.11.99.1 [--profile tablet.json] [--password X] [--dry-run]
+ *   weft setup     --host root@10.11.99.1 [--connect SITE | --profile tablet.json] [--password X] [--dry-run]
  *   weft doctor    --host root@10.11.99.1 [--password X]
  *   weft uninstall --host root@10.11.99.1 [--password X]
  *
@@ -17,16 +17,30 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-const command = process.argv[2]
+async function exitAfterOutput(): Promise<never> {
+    await Promise.all([process.stdout, process.stderr].map(stream =>
+        new Promise<void>(resolve => stream.write('', () => resolve())),
+    ))
+    process.exit()
+}
+
+const inputArgs = process.argv.slice(2)
+if (!inputArgs.length && process.stdin.isTTY && process.stdout.isTTY) {
+    const { installerMenu } = await import('./installer-menu')
+    const chosen = await installerMenu()
+    if (!chosen) await exitAfterOutput()
+    else inputArgs.push(...chosen)
+}
+const [command, ...commandArgs] = inputArgs
 const captureUsage = 'weft verify-native-capture /absolute/path/to/capture-UUID [--expect-manifest-sha256 SHA256]'
 if (command === 'verify-native-capture') {
     try {
         const { values, positionals } = parseArgs({
-            args: process.argv.slice(3), allowPositionals: true,
+            args: commandArgs, allowPositionals: true,
             options: { help: { type: 'boolean', short: 'h' }, 'expect-manifest-sha256': { type: 'string' } },
         })
         if (values.help) {
@@ -40,7 +54,7 @@ if (command === 'verify-native-capture') {
         console.error(error instanceof Error ? error.message : 'Native capture verification failed')
         process.exitCode = 1
     }
-    process.exit()
+    await exitAfterOutput()
 }
 
 // Stock USB backup takes neither a relay nor SSH options.
@@ -48,7 +62,7 @@ const backupUsage = 'weft backup --output NEW_FOLDER [--previous BACKUP_FOLDER] 
 if (command === 'backup') {
     try {
         const { values } = parseArgs({
-            args: process.argv.slice(3),
+            args: commandArgs,
             options: { output: { type: 'string' }, previous: { type: 'string' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' } },
         })
         if (values.help) {
@@ -71,14 +85,14 @@ if (command === 'backup') {
         console.error(error instanceof Error ? error.message : 'USB backup failed')
         process.exitCode = 1
     }
-    process.exit()
+    await exitAfterOutput()
 }
 const restoreUsage = 'weft restore --before-reset --input BACKUP_FOLDER\n       weft restore --input BACKUP_FOLDER [--dry-run | --yes] [--to-root]'
 if (command === 'restore') {
     let beforeReset = false
     try {
         const { values } = parseArgs({
-            args: process.argv.slice(3),
+            args: commandArgs,
             options: {
                 input: { type: 'string' }, 'dry-run': { type: 'boolean' }, yes: { type: 'boolean' },
                 'to-root': { type: 'boolean' }, 'before-reset': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
@@ -111,7 +125,7 @@ if (command === 'restore') {
         if (beforeReset) console.error('Do not reset the tablet. Keep the original files and the backup.')
         process.exitCode = 1
     }
-    process.exit()
+    await exitAfterOutput()
 }
 
 async function confirmUsbAction(question: string, defaultYes: boolean): Promise<boolean> {
@@ -140,13 +154,15 @@ async function confirmUsbAction(question: string, defaultYes: boolean): Promise<
 const flags = (() => {
     try {
         return parseArgs({
-            args: process.argv.slice(3),
+            args: commandArgs,
             options: {
                 host: { type: 'string' },
                 password: { type: 'string' },
                 cloud: { type: 'string' },
                 token: { type: 'string' },
                 profile: { type: 'string' },
+                connect: { type: 'string' },
+                companion: { type: 'string' },
                 'from-v1': { type: 'string' },
                 release: { type: 'string' },
                 'store-timeout': { type: 'string' },
@@ -171,17 +187,25 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..')
 const DAEMON_BIN = join(REPO_ROOT, 'device/target/aarch64-unknown-linux-musl/release/rmsyncd')
 
 function daemonBinary(arch: 'aarch64' | 'armv7'): string {
+    if (flags.companion !== undefined) {
+        const file = resolve(flags.companion)
+        if (!lstatSync(file).isFile()) throw Error('Choose a built rmsyncd file.')
+        return file
+    }
     const target = arch === 'armv7' ? 'armv7-unknown-linux-musleabihf' : 'aarch64-unknown-linux-musl'
     const local = join(REPO_ROOT, `device/target/${target}/release/rmsyncd`)
     if (DRY || existsSync(local)) return local
-    throw Error('Use --release tablet-vMAJOR.MINOR.PATCH --no-auto-reinstall or build the tablet companion from source.')
+    throw Error('Build the tablet companion from source. You can supply it with --companion /path/to/rmsyncd.')
 }
 
 function tabletProfile(path: string): string {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || stat.size > 1 << 20) throw Error('Invalid tablet profile.')
+    return checkedProfile(readFileSync(path, 'utf8'))
+}
+
+function checkedProfile(data: string): string {
     try {
-        const stat = lstatSync(path)
-        if (!stat.isFile() || stat.size > 1 << 20) throw Error()
-        const data = readFileSync(path, 'utf8')
         const value = JSON.parse(data)
         const record = (item: unknown) => !!item && typeof item === 'object' && !Array.isArray(item)
         const library = record(value.directory) && value.encrypted === undefined
@@ -226,7 +250,7 @@ function openMux(): void {
         '-o', 'StrictHostKeyChecking=accept-new',
         '-o', 'ConnectTimeout=10',
         '-o', `ControlPath=${CONTROL_PATH}`,
-        '-o', 'ControlPersist=120',
+        '-o', flags.connect ? 'ControlPersist=720' : 'ControlPersist=120',
     ]
     const r = spawnSync('ssh', ['-fNM', ...base, HOST], { stdio: 'inherit', timeout: 60_000 })
     // On failure each ssh/scp falls back to its own connection (may prompt).
@@ -455,7 +479,7 @@ chmod +x ${stageDir}/rmsyncd.new
 ${firmwarePreflight(`${stageDir}/rmsyncd.new`)}
 check_sync_profile
 ${digest ? `printf '%s  %s\\n' '${digest}' '${incoming}' | sha256sum -c - >/dev/null` : ''}
-if [ "$encrypted" = 0 ] && [ "${flags.profile ? 1 : 0}" = 0 ]; then
+if [ "$encrypted" = 0 ] && [ "${config ? 1 : 0}" = 0 ]; then
     echo 'Use setup --profile tablet.json. Existing installations need the imported library revision.' >&2
     exit 1
 fi
@@ -463,7 +487,7 @@ if ! ${supports(binary, 'weft-encrypted-profile=v1')}; then
     echo 'This build cannot install an encrypted tablet profile.' >&2
     exit 1
 fi
-set -- ${flags.profile ? incoming : installed}
+set -- ${config ? incoming : installed}
 if [ -e ${installed} ] || [ -L ${installed} ]; then
     set -- "$@" --cloud-config ${installed}
 else
@@ -532,7 +556,7 @@ rollback() {
     set +e
     failed=0
     if [ "$weft_attempted" -eq 1 ]; then systemctl stop weft.service || failed=1; fi
-${flags.profile ? `    # A first launch opens empty journals while setup still holds the lock.
+${config ? `    # A first launch opens empty journals while setup still holds the lock.
     # Never remove an existing history, a symlink or a file.
     if [ "$encrypted:$weft_attempted:$failed" = 0:1:0 ]; then
         for journal in ${histories}; do
@@ -667,7 +691,7 @@ async function setup(): Promise<void> {
     if (flags.release !== undefined && AUTO_REINSTALL) {
         throw Error('Verified GitHub releases require --no-auto-reinstall for rollback-safe installation.')
     }
-    const config = flags.profile !== undefined ? tabletProfile(flags.profile) : undefined
+    let config = flags.profile !== undefined ? tabletProfile(flags.profile) : undefined
     console.log(`Installing weft on ${HOST}${DRY ? ' (dry run)' : ''}\n`)
 
     // Probe BEFORE fetching a binary or touching the device: the arch decides
@@ -703,11 +727,15 @@ async function setup(): Promise<void> {
     if (release) console.log(`  verified GitHub release ${release.tag}`)
     const stageDir = `${INSTALL_DIR}/setup-stage-${crypto.randomUUID()}`
     try {
+        if (flags.connect !== undefined) {
+            const { connectTablet } = await import('./connect-tablet')
+            config = await connectTablet(flags.connect, DRY, checkedProfile)
+        }
         setupStep('create private staging dir', ssh(`mkdir -p ${INSTALL_DIR} && mkdir -m 700 ${stageDir}`))
         setupStep('deploy daemon', scp(daemonBin, `${stageDir}/rmsyncd.new`))
         console.log(
             `  config: store-timeout=${STORE_TIMEOUT}ms, auto-reinstall=${AUTO_REINSTALL ? 'on' : 'off'}, ` +
-                `cloud=${flags.profile ? 'encrypted' : 'unchanged'}`,
+                `cloud=${config || flags.connect ? 'encrypted' : 'unchanged'}`,
         )
         setupStep('stage boot guard', run(
             [...sshBase(), `umask 077; cat > ${stageDir}/boot-guard.sh.new`], bootGuard(STORE_TIMEOUT),
@@ -1004,6 +1032,14 @@ if (migration !== undefined && (command !== 'setup' || !flags.profile || !/^[a-f
     console.error('Use weft setup --profile tablet.json --from-v1 REVISION with directory.from from the new tablet profile.')
     process.exit(1)
 }
+if (flags.companion !== undefined && (command !== 'setup' || flags.release !== undefined || flags['paired-profile'] !== undefined || flags['weft-only'])) {
+    console.error('Use --companion only with setup and a locally built tablet companion.')
+    process.exit(1)
+}
+if (flags.connect !== undefined && (command !== 'setup' || flags.profile !== undefined || flags['paired-profile'] !== undefined || flags['weft-only'])) {
+    console.error('Use setup --connect SITE on its own for a new or reset tablet.')
+    process.exit(1)
+}
 if (flags.profile !== undefined && command !== 'setup') {
     console.error('Use weft setup --profile tablet.json.')
     process.exit(1)
@@ -1026,7 +1062,7 @@ switch (command) {
         uninstall()
         break
     default:
-        console.log('usage: weft <setup [--profile tablet.json [--from-v1 REVISION]] [--release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
+        console.log('usage: weft <setup [--connect SITE | --profile tablet.json [--from-v1 REVISION]] [--companion PATH | --release tablet-vMAJOR.MINOR.PATCH] [--store-timeout ms] [--no-auto-reinstall] [--experimental-rm2]|doctor|uninstall> --host root@10.11.99.1 [--password X] [--dry-run]')
         console.log('       weft setup --paired-profile PROFILE | weft setup --weft-only')
         console.log(`       ${backupUsage} (local USB backup before Developer Mode)`)
         console.log(`       ${restoreUsage} (import a stock USB backup)`)
