@@ -130,7 +130,7 @@ export class LibraryAccess {
                 !(cause instanceof TypeError || (cause as Error).name === 'TimeoutError' || temporarilyUnavailable(cause))) throw cause
             record = cached()
         }
-        // Restoring a backup clears enrollment, including revoked methods.
+        // A restore without the original primary clears enrollment.
         // Keep the original root pinned while the owner proves access again.
         if (!session.current() || device.root && record.root !== device.root &&
             !(record.existing && !record.root && !record.envelope)) throw Error('Account changed')

@@ -27,10 +27,12 @@ try {
     console.log(standalone);
     console.log(usage);
     console.log(enrollUsage);
+    console.log("For a rollback, CLOUD_DB must name the stopped primary. Without it, restore clears library sign-in methods.");
     console.log("Stop the previous primary first. Verify untagged storage provenance before adoption. Witness mode contacts the independent witness before replay.");
   } else {
     const { offline, archive, destination, ledger, deployment, "minimum-generation": generation,
       witness: useWitness, "adopt-witness": adoptWitness, "adopt-existing-db": existing } = values;
+    const currentPrimary = process.env.CLOUD_DB;
     const witness = deletionWitnessConfig(process.env);
     if (Boolean(witness) !== Boolean(useWitness)) throw new Error("Witnessed recovery requires --witness and its external configuration");
     if (values["no-ledger"]) {
@@ -39,7 +41,7 @@ try {
           process.env.WEFT_DELETION_LEDGER_PATH || process.env.WEFT_DELETION_DEPLOYMENT) {
         throw new Error("Use --no-ledger only for an offline restore of a deployment without a deletion ledger");
       }
-      console.log(restoreCapture({ archive, finalDir: destination }));
+      console.log(restoreCapture({ archive, currentPrimary, finalDir: destination }));
     } else if (existing) {
       if (!offline || !witness || archive || destination || ledger || deployment || generation || adoptWitness) {
         throw new Error("Offline, witnessed enrollment must specify only the existing database");
@@ -54,7 +56,7 @@ try {
         throw new Error("Archive recovery requires the matching deployment witness");
       }
       const snapshot = witness ? { binding: witness.binding, rows: await witness.list() } : undefined;
-      console.log(restoreWithLedger({ archive, finalDir: destination, ledger, deployment,
+      console.log(restoreWithLedger({ archive, currentPrimary, finalDir: destination, ledger, deployment,
         minimumGeneration: Number(generation), adoptWitness: Boolean(adoptWitness), ...(snapshot && { witness: snapshot }) }));
     }
   }

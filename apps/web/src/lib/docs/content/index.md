@@ -48,7 +48,7 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 If you can open your notes, choose **Change password** in [Settings](/settings). Otherwise, use **Recover from a file** with a matching `.weft-key`, `tablet.json` or `updated-tablet.json`.
 
-After a server restore, old sign-in details stop working. Choose **Use this browser’s key** in a browser that remembers your library, or recover from a file. You can save a key in advance under **Settings → Advanced recovery → Save recovery key**.
+If a server restore leaves your library without a sign-in method, choose **Use this browser’s key** in a browser that remembers your library, or recover from a file. You can save a key in advance under **Settings → Advanced recovery → Save recovery key**.
 
 For a missing tablet, [revoke its access](/settings#devices) and [change your library key](/docs/self-hosting#change-your-recovery-key). This protects future edits. Copies already on the tablet stay there.
 

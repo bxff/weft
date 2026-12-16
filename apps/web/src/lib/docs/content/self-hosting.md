@@ -85,7 +85,7 @@ Use **Add tablet** for a new tablet or if you erased Weft’s files. Weft compar
 
 ## Update or back up Weft
 
-Back up the `cloud-data` volume and keep the key somewhere else. Sync your devices first, then choose **Settings → Advanced recovery → Save recovery key**. A password or recovery code alone can’t open a restored database.
+Keep a backup of the relay and store the key separately. Sync your devices first, then choose **Settings → Advanced recovery → Save recovery key**. You’ll need the matching key if you lose the server and its current sign-in settings.
 
 Set up [backups and restore](/docs/self-hosting-operations#back-up-and-restore-the-relay) before your first [manual upgrade](/docs/self-hosting-operations#upgrade-a-same-origin-compose-installation). You can then [enable automatic updates](/docs/self-hosting-operations#opt-in-to-compatible-self-host-updates).
 

@@ -36,15 +36,20 @@ restic backup --force .
 restic snapshots
 ```
 
-Record the snapshot ID. Restic reads the whole backup and stores only chunks missing from the repository. Monitor the last successful upload independently of local rotation. Keep the repository password and deletion witness available if the relay host is lost.
+Record the snapshot ID and the backup directory’s timestamped name. Restic reads the whole backup and stores only chunks missing from the repository. Monitor the last successful upload independently of local rotation. Keep the repository password and deletion witness available if the relay host is lost.
 
-Periodically run `restic check --read-data`. Restore a snapshot into an empty directory with `restic restore "$SNAPSHOT_ID" --target "$EMPTY_DIR" --verify`. Use that directory as the archive below. Rehearse a full restore before reducing local retention. Keep the read-only Free recovery database separate.
+Periodically run `restic check --read-data`. Set `EMPTY_DIR` to a fresh path with the original timestamped name, then run `restic restore "$SNAPSHOT_ID" --target "$EMPTY_DIR" --verify`. Use that directory as the archive below. Rehearse a full restore before reducing local retention. Keep the read-only Free recovery database separate.
 
 ## Restore a backup
 
 Stop the previous primary and keep public access closed. Obtain the endpoint, token, witness key, provider binding, deployment name and trusted minimum generation independently of the archive. Export those settings as above. On a replacement host, provision a new mirror if needed. The command compares an existing mirror with the witness and catches up a stale copy.
 
-Select a complete timestamped backup and a fresh destination outside it. If the encrypted archive predates witness enrollment, independently verify its deployment identity before adding `--adopt-witness`.
+Select a complete timestamped backup and a fresh destination outside it.
+
+- **Rollback with the stopped primary available.** Export `CLOUD_DB` with its path on the restore host. Keep its SQLite sidecars and `-files/` directory together. The command reads the latest password, passkey and recovery code settings only for matching encrypted profiles in the same backup series. A password changed after the backup still works. A replaced password stays revoked.
+- **Host loss or uncertain primary.** Unset `CLOUD_DB`. Never substitute an older database or the Free recovery copy. Neither can confirm which methods an owner has revoked.
+
+If the encrypted archive predates witness enrollment, independently verify its deployment identity before adding `--adopt-witness`.
 
 ```sh
 bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
@@ -61,7 +66,7 @@ The command checks the copied database and encrypted history, replays deletion i
 
 If the deployment uses the Free sync window or still has archived notebooks, restore the **same complete backup a second time** to a fresh directory on independent storage outside primary storage and backup rotation. Published backups include archived packets. The primary checks a separate copy before releasing those packets from active storage. This check also applies after removing an account from `WEFT_FREE_SYNC_WINDOW_ACCOUNTS`.
 
-Run the same command with the same deletion witness, ledger, trusted minimum generation and any verified adoption option. Change only `--destination`.
+Run the same command with the same deletion witness, ledger, trusted minimum generation and any verified adoption option. Unset `CLOUD_DB` for this copy. It never handles sign-in. Change `--destination`.
 
 ```sh
 bun --no-env-file apps/cloud/src/restore-backup.ts --offline --witness \
@@ -107,6 +112,6 @@ Deployments without Creem can skip this step. If enabling billing after a restor
 
 Start the relay with the trusted settings and the restored `CLOUD_DB`. Check `/api/health` for Clerk mode and encrypted storage. Check that the deletion ledger covers the trusted minimum generation and that any previously deleted accounts remain closed. If exports are enabled, have a test account owner [open an archived notebook offline with its matching saved key](../device/revisions/README.md#open-an-account-export-offline). Reopen access only after verifying recovery.
 
-Offline restore clears tablet and API grants and browser sign-in methods that might have been revoked since the capture. Owners can verify the key saved in a previously signed-in browser or use the matching `.weft-key` file in Settings.
+All restores clear remembered browser grants, one-time links, tablet tokens and API keys. If the primary was lost or the library key changed, recover with a matching `.weft-key` file or **Use this browser’s key** on a browser that remembers the library. A key pinned to a later revision needs a newer backup.
 
 Boot old disk images in isolation so an earlier service cannot serve accounts before replay.

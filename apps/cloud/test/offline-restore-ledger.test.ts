@@ -40,6 +40,9 @@ test("offline restore fails closed without its current external deletion ledger"
     provisionLedger(foreign, "other-" + deployment);
     const erased = seedRevision(store, target, 1);
     const retained = seedRevision(store, peer, 2);
+    const envelope = JSON.stringify(["a".repeat(128), { recovery: "b".repeat(80) }]);
+    store.encrypted.enroll(target, { root: erased.library, before: null, anchor: erased.id, envelope });
+    store.encrypted.enroll(peer, { root: retained.library, before: null, anchor: retained.id, envelope });
     const targetToken = store.mintDeviceToken(target, "synthetic target");
     const peerToken = store.mintDeviceToken(peer, "synthetic peer");
     const legacyArchive = store.backup(join(root, "legacy-archives"));
@@ -90,7 +93,7 @@ test("offline restore fails closed without its current external deletion ledger"
     const input = ["--archive", archive, "--destination", dest, "--ledger", ledger,
       "--deployment", deployment, "--minimum-generation", String(generation)];
     const run = (...args: string[]) => Bun.spawnSync([process.execPath, command, ...args], {
-      env: {}, stdout: "pipe", stderr: "pipe",
+      env: { CLOUD_DB: join(root, "live.db") }, stdout: "pipe", stderr: "pipe",
     });
     const fail = (args: string[], reason: string) => {
       const result = run(...args);
@@ -158,10 +161,15 @@ test("offline restore fails closed without its current external deletion ledger"
       expect((await list(peerToken)).status).toBe(401);
       expect((await list(relay.store.mintDeviceToken(peer, "new tablet"))).status).toBe(200);
       expect(relay.store.isAccountFenced(target)).toBe(true);
+      expect(relay.store.encrypted.access(target)).toEqual({ existing: false });
+      expect(relay.store.encrypted.access(peer).envelope).toBe(envelope);
       expect([...relay.store.encrypted.export(target)]).toEqual([]);
       expect([...relay.store.encrypted.export(peer)]).toEqual([retained]);
       expect(() => seedRevision(relay.store, target, 99)).toThrow("Account is fenced");
     } finally { relay.stop(); relay.store["db"].close(); }
+    store.stageAccountPurge(peer);
+    expect(() => restoreWithLedger({ ...guard, finalDir: join(root, "stale-replay"),
+      currentPrimary: join(root, "live.db") })).toThrow("Deletion ledger predates");
   } finally { store["db"].close(); rmSync(root,{recursive:true,force:true}); }
 });
 
