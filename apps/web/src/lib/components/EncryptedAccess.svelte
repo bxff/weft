@@ -848,6 +848,13 @@
             : 'Couldn’t confirm the new ' + kind + '. Try again.')
     }
 
+    function trashFolder(item: Item) {
+        if (!confirm('Move “' + item.metadata.visibleName + '” and its contents to Weft Trash? You can restore them here. To delete the originals, use your tablet.')) return
+        return directory(lib => lib.trashFolder(item.document, item.listingRevision), code => code === 409
+            ? 'This folder changed. Refresh the library and try again.'
+            : 'Couldn’t move this folder to Trash. Check your connection and try again.')
+    }
+
     function update(item: Item, patch: Parameters<Library['updateItem']>[2]) {
         return directory(lib => lib.updateItem(item.document, item.listingRevision, patch), code => code === 409
             ? 'This item changed. Reopen the menu to try again.'
@@ -1069,6 +1076,11 @@
                 <DropdownMenu.Item onSelect={() => void update(item, { pinned: !item.metadata.pinned })}>
                     {#if item.metadata.pinned}<PinOff size={16} /> Unpin{:else}<Pin size={16} /> Pin{/if}
                 </DropdownMenu.Item>
+                {#if item.kind === 'folder'}
+                    <DropdownMenu.Item disabled={!connected || !!imports.length} onSelect={() => void trashFolder(item)}>
+                        <Trash2 size={16} /> Move to Trash
+                    </DropdownMenu.Item>
+                {/if}
             </DropdownMenu.Content>
         </DropdownMenu.Portal>
     </DropdownMenu.Root>
@@ -1423,7 +1435,7 @@
         {#if !access.localOnly && !session && heldEdits.trash.length}
             <p role="status" class="mb-3 wrap-anywhere text-gray-7">
                 Edits to {heldEdits.trash.map(name => '“' + name + '”').join(', ')} are saved only in this browser.
-                Restore the notebook or its folder from Trash on your tablet to sync them.
+                Restore the notebook or its folder in Weft or on the tablet that moved it to Trash.
             </p>
         {/if}
         {#if !access.localOnly && !session && heldEdits.paused.length}
@@ -1448,6 +1460,7 @@
             }} />
         {:else if profile}
             <p class="mb-4 text-gray-7">
+                Your profile is ready. Save it on your computer, then install it over USB.
                 Keep <code>{profile.name}</code> private. It gives the tablet access to
                 {#if library}your library. Keep a copy for recovery.{:else}this notebook. Save <code>notebook.weft-key</code> for recovery.{/if}
                 <a class="wf-link" href={profile.name === 'tablet.json' ? '/install' : '/docs/self-hosting#install-an-updated-profile'} target="_blank" rel="noopener">Install over USB</a>
@@ -1476,7 +1489,7 @@
                 {/if}
                 {#if inTrash && visible.length}
                     <p class="mb-4 text-(--library-muted)">
-                        You can read the last synced copy here.
+                        Weft keeps the last synced copy. To permanently delete the original, use Trash on your tablet.
                         <a class="wf-link" href="/docs/library#trash" target="_blank" rel="noopener">How to restore items</a>
                     </p>
                 {/if}

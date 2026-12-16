@@ -72,6 +72,63 @@ test('standalone restore verifies the complete archive without restoring old acc
     } finally { live.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
+test('offline rollback keeps the current password only for the same encrypted library profile', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-rollback-'))
+    const path = join(root, 'live.db')
+    const live = new CloudStore(path)
+    const browser = crypto.randomUUID()
+    const old = { password: 'a'.repeat(80), salt: 'a'.repeat(22) + '==', recovery: 'b'.repeat(80) }
+    const current = { password: 'p'.repeat(80), salt: 's'.repeat(22) + '==', passkey: 'k'.repeat(80), credential: 'abcd' }
+    const box = 'x'.repeat(128)
+    const enroll = (user: string, profile: string, methods: object) => {
+        const { library: root } = revision(1)
+        const envelope = JSON.stringify([profile, { ...methods, [browser]: 'd'.repeat(80), link: 'l'.repeat(92) }])
+        live.encrypted.enroll(user, { root, envelope, anchor: live.encrypted.head(user, root),
+            before: live.encrypted.access(user).tag ?? null })
+    }
+    try {
+        let archive: string
+        try {
+            for (const user of ['same', 'changed', 'removed', 'rotated']) {
+                seedRevision(live, user, 1)
+                enroll(user, box, old)
+            }
+            archive = live.backup(join(root, 'snapshots'))
+            seedRevision(live, 'changed', 2, revision(1).id)
+            enroll('changed', box, current)
+            enroll('rotated', 'y'.repeat(128), current)
+            live['db'].run("DELETE FROM library_access WHERE user_id='removed'")
+        } finally { live.close() }
+        const finalDir = join(root, 'rollback')
+        const command = new URL('../src/restore-backup.ts', import.meta.url).pathname
+        const run = (primary: string) => Bun.spawnSync([process.execPath, '--no-env-file', command,
+            '--offline', '--no-ledger', '--archive', archive, '--destination', finalDir], { env: { CLOUD_DB: primary } })
+        const other = join(root, 'different.db')
+        new CloudStore(other).close()
+        expect(run(other).stderr.toString()).toContain('backup series')
+        // A refreshed Free recovery copy may carry the original series ID and
+        // an obsolete password. Even a leftover mount marker must not admit it.
+        const recovery = join(root, 'recovery.db')
+        cpSync(join(archive, 'weft.db'), recovery)
+        mkdirSync(recovery + '-files')
+        expect(run(recovery).stderr.toString()).toContain('stopped primary')
+        expect(run(join(archive, 'weft.db')).stderr.toString()).toContain('stopped primary')
+        expect(existsSync(finalDir)).toBe(false)
+        const ok = run(path)
+        expect(ok.stderr.toString()).toBe('')
+        expect(ok.exitCode).toBe(0)
+        const copy = new CloudStore(join(finalDir, 'weft.db'))
+        try {
+            expect(copy.encrypted.access('same').envelope).toEqual(JSON.stringify([box, old]))
+            expect(copy.encrypted.access('changed').envelope).toEqual(JSON.stringify([box, current]))
+            expect(copy.encrypted.access('removed')).toEqual({ existing: true })
+            expect(copy.encrypted.access('rotated')).toEqual({ existing: true })
+            expect([...copy.encrypted.export('changed')]).toEqual([revision(1)])
+            copy.backup(join(root, 'next'))
+        } finally { copy.close() }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('a reused backup mount never rotates out v1 or unrelated archives', () => {
     const root = mkdtempSync(join(tmpdir(), 'weft-backup-upgrade-'))
     const store = new CloudStore(join(root, 'live.db'))

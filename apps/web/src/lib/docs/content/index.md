@@ -7,17 +7,18 @@ description: Open a notebook, connect your tablet and keep a copy of your notes.
 
 ## Open your first notebook
 
-Sign in to [Library](/library) and choose a Weft password. Use a different password from your Google account. Then choose **New notebook** or [import a file](/docs/library#import-a-file).
+Sign in to [Library](/library). Pick a Weft password you don’t use for Google. Your browser uses it to unlock your notes.
 
-Save a recovery code in [Settings](/settings). If you forget your password, Weft can’t reset it for you.
+Choose **New notebook** to start writing, or [import a PDF or handwritten page](/docs/library#import-a-file). Save a recovery code in [Settings](/settings) while you have access. Weft can’t reset a forgotten password.
 
 ## Open your notes on another device
 
-Sign in with the same account and enter your Weft password. You can also use a saved passkey. This browser will remember your library.
+Sign in with the same account and enter your Weft password or use a saved passkey. You can leave your other devices at home.
 
-If you forget your password, choose **Forgot your password?** and enter your recovery code.
+If you’re locked out, choose **Forgot your password?** and enter your recovery code. If you still have a browser with your notes open, you can also link the new one.
 
-If you still have your notes open elsewhere, choose **Link another browser** in [Settings](/settings) there. On the new device, choose **Forgot your password? → Link this browser**. Enter the single-use code within ten minutes.
+1. On the old device, open **Settings → Link another browser**.
+2. On the new device, choose **Forgot your password? → Link this browser**. Enter the code within ten minutes.
 
 ## Connect your tablet
 
@@ -25,7 +26,7 @@ If you still have your notes open elsewhere, choose **Link another browser** in 
 
 Choose **Settings → Add tablet → Save tablet profile** and follow [tablet setup](/install). Save a separate `tablet.json` for each tablet. Keep it private. It contains your library key and a device token. If access expires, [reconnect that tablet](/docs/self-hosting#reconnect-a-tablet).
 
-Hover over the ring in [Library](/library) or tap it to check progress. A **pending reMarkable copy** means paired sync hasn’t finished. Edits from reMarkable may still be missing here. A file marked [**Not syncing**](/docs/library#free-sync) stays on the tablet.
+Tap the ring beside the Library tools or hover over it. **Last synced** shows when the tablet last confirmed its files were up to date. **Last report** means it checked in without confirming a finished sync. A pending reMarkable copy is still waiting for [paired sync](/docs/paired-sync). [Tablet only](/docs/library#free-sync) files stay on the tablet.
 
 We’ve tested Paper Pro. Support for reMarkable 1 and 2 is experimental. We haven’t tested Paper Pro Move or Paper Pure.
 
@@ -47,7 +48,7 @@ Your tablet keeps readable files. Paired sync sends a separate copy to reMarkabl
 
 If you can open your notes, choose **Change password** in [Settings](/settings). Otherwise, use **Recover from a file** with a matching `.weft-key`, `tablet.json` or `updated-tablet.json`.
 
-After a server restore, old sign-in details stop working. Choose **Use this browser’s key** in a browser that remembers your library, or recover from a file. You can save a key in advance under **Settings → Advanced recovery → Save recovery key**.
+If a server restore leaves your library without a sign-in method, choose **Use this browser’s key** in a browser that remembers your library, or recover from a file. You can save a key in advance under **Settings → Advanced recovery → Save recovery key**.
 
 For a missing tablet, [revoke its access](/settings#devices) and [change your library key](/docs/self-hosting#change-your-recovery-key). This protects future edits. Copies already on the tablet stay there.
 

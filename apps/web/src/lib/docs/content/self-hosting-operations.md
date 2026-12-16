@@ -64,9 +64,10 @@ The relay checks encrypted revisions before publishing a snapshot. Copy each fin
 
 ### Restore a capture
 
-Before a planned restore, make sure each owner has a matching key file or tablet profile. Passwords and recovery codes alone won’t open a restored library.
-
 **Stop the relay and keep public access closed.** Starting a backup directly could restore revoked access. For scheduled and upgrade backups, choose the folder containing `encrypted.sha256` and `weft.db`.
+
+- **Rolling back a working server?** Export `CLOUD_DB` with the path to the stopped primary’s `weft.db` as seen by the restore command. Keep its SQLite sidecars and `weft.db-files/` together. For the same backup series and library key, owners can sign in on a new device with their current password, passkey or recovery code.
+- **Lost the server?** Unset `CLOUD_DB`. Never point it at an older copy. An old backup can’t tell which passwords or codes an owner has replaced.
 
 Set `CAPTURE` to that folder and `NEW_DIRECTORY` to a path that doesn’t exist. Run the restore from the repository root. It verifies the encrypted history and leaves the original backup untouched.
 
@@ -94,11 +95,11 @@ Ledger recovery replays subsequent deletions. Point `CLOUD_DB` at the restored `
 
 **Before reopening access**
 
-The restore command resets passwords for encrypted libraries, passkeys, recovery codes, browser access, tablet pairings and API keys. A backup can predate a revocation. If you set `WEFT_JWT_SECRET` yourself, replace it before starting the restored relay.
+Replace `WEFT_JWT_SECRET` if you set it yourself. Check `/api/health` and sign in again.
 
-1. Check `/api/health`. Open **Settings** in a browser you used before the restore. Sign in if prompted. Signing out first removes the local key.
-2. Choose **Use this browser’s key**, or **Recover from a file** with a matching `.weft-key` or tablet profile (`tablet.json` or `updated-tablet.json`). If the file requires a later revision, restore a newer backup.
-3. Set a new Weft password. Check a known page, an image and an earlier save. Pair the tablets again and replace API keys in your scripts.
+If the primary was lost or the library key changed, choose **Use this browser’s key** on a browser that remembers the library. Don’t sign out first. Or choose **Recover from a file** with a matching `.weft-key` or tablet profile and set a new password. If the file requires a later revision, restore a newer backup.
+
+Check a known page, image and earlier save. All restores clear remembered browsers, one-time links, tablet pairings and API keys. [Reconnect tablets](/docs/self-hosting#reconnect-a-tablet) and replace API keys in your scripts.
 
 ### Account exports
 

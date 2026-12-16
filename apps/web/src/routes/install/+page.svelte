@@ -70,7 +70,8 @@
         <p class="my-4">
             Sign in to <a href="/library" class="wf-link" target="_blank" rel="noopener">Library</a>.
             The first time, choose a Weft password.
-            Choose <strong>Settings → Add tablet → Save tablet profile</strong>. Keep <code>tablet.json</code> private.
+            Choose <a class="wf-link" href="/settings#tablet" target="_blank" rel="noopener">Settings → Add tablet → Save tablet profile</a>.
+            The installer uses <code>tablet.json</code> to unlock your library on this tablet. Keep it private.
             Anyone with this file can read and change your notes.
         </p>
         <p class="my-4">

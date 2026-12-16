@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { onMount } from 'svelte'
     import type { Access } from '$lib/keys'
     import { signOut } from '$lib/auth'
     import LibraryPassword from './LibraryPassword.svelte'
@@ -28,6 +29,10 @@
     let hasPasskey = $derived(account.passkey)
     let hasRecovery = $derived(account.recovery)
     const disabled = $derived(working || busy)
+
+    onMount(() => {
+        if (location.hash === '#tablet') document.getElementById('tablet')?.scrollIntoView({ block: 'center' })
+    })
 
     async function update(choice: Choice, password = '') {
         if (disabled) return
@@ -93,15 +98,12 @@
     <section>
         <h2>Account</h2>
         {#if identity}<p class="wf-account-identity">{identity}</p>{/if}
-        <div class="flex flex-wrap gap-x-5 gap-y-2">
-            <button class="wf-link" {disabled} onclick={storage}>Storage &amp; sync</button>
-            <a class="wf-link" href="#devices">Devices and API keys</a>
-        </div>
+        <button class="wf-link" {disabled} onclick={storage}>Storage &amp; sync</button>
     </section>
     {#if access.scope.clerkAccount}<CreemBilling {access} {onPlan} />{/if}
-    <section>
+    <section id="tablet">
         <h2>Your tablet</h2>
-        <p>Connect your reMarkable to sync notebooks with Weft.</p>
+        <p>The USB installer needs a private setup file (<code>tablet.json</code>) to unlock your library on this reMarkable.</p>
         <button class="wf-link" {disabled} onclick={pair}>Add tablet</button>
         <a class="wf-link ml-4" href="/install">Setup guide</a>
     </section>

@@ -9,13 +9,13 @@ To find large files, choose **Sort documents → Synced size** while online. The
 
 ## Trash
 
-Once the tablet reports a deletion, open **Trash** in [Library](/library) to read the last synced copy. Deleted folders keep their contents.
+Open a folder’s menu and choose **Move to Trash**. The folder disappears from Library with everything inside it. The originals stay on your tablet.
 
-Restore the item on the tablet that moved it to Trash. You can edit it in Weft after the next sync. For a paused item, choose **Restore** in **Settings → Storage & sync**, then turn sync back on.
+To undo this, open **Trash** in the Library toolbar and choose **Restore** beside the folder. If you moved it to Trash on the tablet, restore it there. You can edit it again after it syncs.
 
-If the copy has dropped out of [Free sync](#free-sync), choose **Request sync** and keep your tablet online. If the notebook never synced, restore it on the original tablet first.
+For a paused item, use **Restore** in **Settings → Storage & sync**, then turn sync back on. For a [tablet-only file](#free-sync), choose **Request sync** while your tablet is online. If it never synced, restore it on the tablet first.
 
-Changes you make in the tablet’s Trash stay on that tablet. Emptying Trash there won’t erase a copy already saved to Weft.
+Only the tablet can permanently delete the original. Emptying its Trash leaves the last synced copy in Weft.
 
 ## Recover shapes on a duplicate
 
@@ -33,20 +33,17 @@ In [Settings](/settings), open **Storage & sync**. Uncheck a file or folder to h
 
 ## Free sync
 
-On Free, Weft syncs files you’ve opened in the last 50 days. Older titles stay in [Library](/library), even if the file never left your tablet. Check your limit in **Settings → Storage & sync**.
+Open a notebook today and Weft keeps it in sync for 50 days. Open it again next week and the 50 days start over. Scrolling past its cover doesn’t count.
 
-If a file says **Not syncing**, you can see its name and folder. To open its pages, attachments or history again, do either of the following.
+After 50 days, you may still see the title and folder with **Not syncing** beside the file. To get it back, open it on your connected tablet or choose **Request sync** in Weft. If the tablet is offline, the request waits. Weft brings back up to eight files at once and gives pending edits priority.
 
-- Open it on your connected tablet.
-- Choose **Request sync** in Weft. The request waits until your tablet comes online. Weft handles up to eight requests at a time and gives pending edits priority.
+Open the file when it returns. You have at least five minutes to do this. Requesting the file alone doesn’t restart the 50 days.
 
-Open the file when it returns. You have at least five minutes. Opening it starts another 50 days. Requesting it or browsing the list doesn’t.
+**If storage fills up**, older files can pause sooner. Weft checks that your tablet and a separate backup have the current version before taking a synced file out of active storage. Large uploads leave room for small edits. At the limit, new uploads wait. Check your usage in **Settings → Storage & sync**.
 
-If storage fills up, older files can stop syncing sooner. Before removing a synced file from active storage, Weft verifies a current tablet copy and a separate backup. Large uploads leave room for smaller edits. At the limit, new uploads wait.
+[Weft+](/settings#weft-plus) removes the time limit and gives you more storage. If you switch back to Free, you get a fresh 50 days, subject to available space.
 
-[Weft+](/docs#is-weft-free-what-s-weft) keeps older files in sync up to the storage limit shown in [Settings](/settings#weft-plus). If you switch back to Free, the 50 days start again. Older files can still move back to the tablet sooner if you need space.
-
-**Before resetting your tablet**, [back up your notes](/docs/editing#download-your-notes). A file or edit that never synced may exist only on the tablet. [reMarkable Cloud](/docs/paired-sync) has its own sync status.
+[Back up your notes](/docs/editing#download-your-notes) before resetting a tablet. It may hold the only copy of an unsynced edit. [reMarkable Cloud](/docs/paired-sync) tracks sync separately.
 
 ## Offline in the browser
 

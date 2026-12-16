@@ -2,34 +2,63 @@ import { onDestroy } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 import type { Library } from '../../../../device/revisions/client'
 
-// Cancel offscreen requests but keep a bounded set of recently seen
-// thumbnails mounted. The encrypted disk cache survives grid navigation.
+// Start before a card scrolls into view. Warm the rest of the grid in one
+// background slot, leaving two relay slots free for jumps and fast scrolling.
 export function previews(library: () => Library, online: () => boolean) {
-    const visible = new SvelteSet<Element>()
+    const nearby = new SvelteSet<Element>()
     const observer = new IntersectionObserver(entries => {
-        for (const e of entries) if (e.isIntersecting) visible.add(e.target)
-        else visible.delete(e.target)
-    })
+        for (const e of entries) if (e.isIntersecting) nearby.add(e.target)
+        else nearby.delete(e.target)
+    }, { rootMargin: '1000px 0px' })
     const recent = new Map<() => void, number>()
-    let running = 0
-    const queue = new Set<() => Promise<void>>()
+    let bytes = 0
+    type Task = () => Promise<void>
+    const priority = new Set<Task>(), background = new Set<Task>()
+    let running = 0, warming = false
     function pump() {
-        for (const load of queue) {
-            if (running >= 3) break
-            running++
+        while (running < 3) {
+            const warm = !priority.size
+            if (warm && (warming || document.hidden || bytes >= (16 << 20) || recent.size >= 512)) return
+            const queue = warm ? background : priority
+            const load = queue.values().next().value
+            if (!load) return
             queue.delete(load)
-            void load().finally(() => { running--; pump() })
+            running++
+            if (warm) warming = true
+            void load().finally(() => {
+                running--
+                if (warm) warming = false
+                pump()
+            })
         }
     }
     // A tablet can replace its cover without changing the directory.
     let refresh = $state(0)
     const timer = setInterval(() => { if (!document.hidden && online()) refresh++ }, 120_000)
-    onDestroy(() => { clearInterval(timer); observer.disconnect() })
+    document.addEventListener('visibilitychange', pump)
+    onDestroy(() => {
+        clearInterval(timer)
+        document.removeEventListener('visibilitychange', pump)
+        observer.disconnect()
+    })
 
     return (node: HTMLImageElement) => {
         let id = '', owner = library(), size = 0, checked = -1
+        function forget() {
+            if (recent.delete(release)) bytes -= size
+        }
+        function keep() {
+            if (id && !recent.has(release)) {
+                recent.set(release, size)
+                bytes += size
+            }
+            for (const drop of recent.keys()) {
+                if (recent.size <= 512 && bytes <= (16 << 20)) break
+                drop()
+            }
+        }
         function release() {
-            recent.delete(release)
+            forget()
             if (id) URL.revokeObjectURL(node.src)
             node.removeAttribute('src')
             node.hidden = true
@@ -52,19 +81,13 @@ export function previews(library: () => Library, online: () => boolean) {
         $effect(() => {
             const open = library()
             if (open !== owner) { release(); owner = open }
-            if (!visible.has(card)) {
-                if (!id) return
-                recent.set(release, size)
-                let bytes = [...recent.values()].reduce((n, b) => n + b, 0)
-                for (const [drop, n] of recent) {
-                    if (recent.size <= 64 && bytes <= (16 << 20)) break
-                    drop()
-                    bytes -= n
-                }
-                return
+            const near = nearby.has(card), offline = !online()
+            if (near) forget()
+            else {
+                keep()
+                if (id || checked >= 0) return
             }
-            recent.delete(release)
-            const generation = refresh, offline = !online()
+            const generation = near ? refresh : -1
             if (id && (offline || checked === generation)) return
             const stop = new AbortController()
             const doc = node.dataset.document!
@@ -74,29 +97,34 @@ export function previews(library: () => Library, online: () => boolean) {
                     const cover = await open.cover(doc, 'prefer-online', signal)
                     if (signal.aborted) return
                     show(cover)
-                    checked = generation
+                    checked = near ? generation : refresh
                 } catch {
                     // Keep the last verified image during a transient outage.
                 }
             }
-            // Only relay reads contend for the three transfer slots. Render
-            // the encrypted local cache first, even if every slot is stalled.
             async function hydrate() {
                 if (!id) {
                     const cached = await open.cover(doc, 'local', stop.signal).catch(() => undefined)
                     if (stop.signal.aborted) return
                     show(cached)
                 }
-                if (offline) return
-                queue.add(load)
-                pump()
+                if (!near) {
+                    // A cache hit needs no network until the user approaches it.
+                    if (!offline && !id) await load()
+                    if (!stop.signal.aborted) keep()
+                } else if (!offline) {
+                    priority.add(load)
+                    pump()
+                }
             }
-            void hydrate()
-            return () => { queue.delete(load); stop.abort() }
+            // Nearby local reads never wait behind relay transfers.
+            if (near) void hydrate()
+            else { background.add(hydrate); pump() }
+            return () => { priority.delete(load); background.delete(hydrate); stop.abort() }
         })
         return { destroy() {
             observer.unobserve(card)
-            visible.delete(card)
+            nearby.delete(card)
             release()
         } }
     }

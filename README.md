@@ -2,12 +2,12 @@
   <a href="https://weft.page/"><img src="./apps/web/static/weft.svg" alt="Weft" width="72" height="72"></a>
 </p>
 
-Weft lets you edit reMarkable notebooks in [tldraw](https://tldraw.dev). Draw on the tablet, rearrange a diagram in your browser, then keep writing on the tablet.
+[Weft](https://weft.page/) is a browser editor for reMarkable notebooks and annotated PDFs. It uses [tldraw](https://tldraw.dev). You can import a file or connect your tablet to sync edits both ways.
 
-- [Try Weft locally](./device/revisions/README.md#try-it-locally) or [host your own relay](./apps/web/src/lib/docs/content/self-hosting.md).
+Your browser and tablet encrypt your notes before they reach the relay. The standard tablet install pauses reMarkable Cloud. On Paper Pro, experimental [paired sync](./apps/web/src/lib/docs/content/paired-sync.md) keeps it on and sends a readable copy to reMarkable.
+
+- [Open Weft](https://weft.page/library) or [host it yourself](./apps/web/src/lib/docs/content/self-hosting.md).
 - [Back up your tablet over USB](./apps/cli/BACKUP.md) before [setup](https://weft.page/install). Enabling Developer Mode erases the Paper Pro.
-- [Connect a script](./apps/web/src/lib/docs/content/api.md) or work with individual pages using [`@bxff/rm-format`](./packages/rm-format).
-
-Your browser and tablet encrypt changes before sending them to Weft. Choose a Weft password the first time you sign in. [Paired sync](./apps/web/src/lib/docs/content/paired-sync.md) also sends a readable copy to reMarkable Cloud.
+- [Connect a script](./apps/web/src/lib/docs/content/api.md) or read and write individual pages with [`@bxff/rm-format`](./packages/rm-format).
 
 Weft’s source is under the [MIT License](./LICENSE).
