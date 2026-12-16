@@ -58,7 +58,7 @@ test('search native tags and typed text without sending the query or opening a n
     await expect(results.getByRole('link', { name: 'Trip plans' })).toBeVisible()
     await expect(results.getByText('Course notes')).toBeVisible()
     await button(page, 'Search synced files').click()
-    await expect(page.getByText('1 of 1 synced files checked', { exact: false })).toBeVisible()
+    await expect(page.getByText('1 of 1 synced files indexed', { exact: false })).toBeVisible()
     // A second search should only check tips. Replaying the entire journal
     // would issue another inline feed request even for an unchanged notebook.
     expect(sent.join(' ')).not.toMatch(/plans trip/i)
