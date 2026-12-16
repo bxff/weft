@@ -290,6 +290,32 @@ test("copied checkout return parameters cannot grant either account access", asy
   } finally { f.close(); }
 });
 
+test("a bundled annual purchase on a monthly checkout uses the final product and invoice in either event order", async () => {
+  for (const first of ["checkout", "subscription"]) {
+    const f = fixture();
+    try {
+      await f.request("checkout", { period: "month" });
+      f.checkouts.get("ch_fixture_1")!.product = "prod_annual";
+      const completed = f.complete();
+      const notify = () => first === "checkout" ? f.event("checkout.completed", completed) : f.event("subscription.paid", f.sub);
+      f.tx.amount = 399;
+      expect((await notify()).status).toBe(503);
+      expect((await f.usage()).limit).toBe(free);
+      f.tx.amount = 3999;
+      f.sub.product = "prod_monthly";
+      expect((await notify()).status).toBe(503);
+      f.sub.product = "prod_annual";
+      f.faults.wrongPrice = true;
+      expect((await notify()).status).toBe(503);
+      f.faults.wrongPrice = false;
+      expect((await notify()).status).toBe(204);
+      expect((await f.event("checkout.completed", completed)).status).toBe(204);
+      expect(await (await f.request("status")).json()).toMatchObject({ plan: "plus", period: "annual" });
+      expect(f.requests.size).toBe(1);
+    } finally { f.close(); }
+  }
+});
+
 test("a signed checkout needs an authoritative invoice for the matching product and current period", async () => {
   const f = fixture();
   try {
@@ -419,7 +445,7 @@ test("Settings receives current usage when its plan request settles a checkout",
   } finally { f.close(); }
 });
 
-test("a tablet can resume Free offload after checkout expires without a Settings visit", async () => {
+test("a verified unpaid checkout allows Free rotation and expiry is polled without a Settings visit", async () => {
   const f = fixture();
   try {
     const token = f.store.mintDeviceToken(owner, "Tablet");
@@ -429,15 +455,47 @@ test("a tablet can resume Free offload after checkout expires without a Settings
     await f.request("checkout", { period: "month" });
     f.restart();
     const lookups = () => f.calls.filter(c => c.path.startsWith("checkouts?")).length;
-    for (let i = 0; i < 4; i++) expect(await survey()).toMatchObject({ limit: free, checks: [] });
+    for (let i = 0; i < 4; i++) {
+      const current = await survey();
+      expect(current).toMatchObject({ free: true, limit: free });
+      expect(current.checks).toHaveLength(1);
+    }
     expect(lookups()).toBe(1);
+    f.faults.providerDown = true;
+    setSystemTime(Date.now() + 61_000);
+    expect((await survey()).checks).toHaveLength(0);
+    expect(lookups()).toBe(2);
+    f.faults.providerDown = false;
     f.checkouts.get("ch_fixture_1")!.status = "expired";
     setSystemTime(Date.now() + 61_000);
     expect((await survey()).checks).toHaveLength(1);
     expect(f.store.creem.pending(owner)).toBe(false);
-    expect(lookups()).toBe(2);
+    expect(lookups()).toBe(3);
     expect(f.calls.filter(c => c.body)).toHaveLength(1);
   } finally { setSystemTime(); f.close(); }
+});
+
+test("an unpaid checkout cannot hold old files online, but a payment in flight or an outage keeps them safe", async () => {
+  for (const state of ["pending", "processing", "offline", "completed"]) {
+    const f = fixture();
+    try {
+      const token = f.store.mintDeviceToken(owner, "Tablet");
+      const send = (data: object) => f.raw("/api/encrypted/" + f.root + "?window=1", "POST",
+        JSON.stringify({ head: f.head.id, ...data }), { "x-device-token": token });
+      await f.request("checkout", { period: "month" });
+      const items = [[libraryId, f.child.id, "cd".repeat(16), Date.now() - 51 * 86400_000, "seen"]];
+      const { checks } = await (await send({ items })).json();
+      const nonce = checks[0][1];
+      const proof = new Bun.CryptoHasher("sha256").update(nonce).update(Buffer.from(f.child.id, "hex")).update(f.child.bytes);
+      if (state === "offline") f.faults.providerDown = true;
+      else if (state === "completed") f.complete();
+      else f.checkouts.get("ch_fixture_1")!.status = state;
+      const response = await send({ confirm: [nonce, proof.digest("hex")] });
+      expect(response.status).toBe(state === "pending" ? 200 : 409);
+      expect(f.store.encrypted.read(owner, libraryId, f.child.id)).toEqual(state === "pending" ? null : f.child);
+      expect(await f.usage()).toMatchObject({ limit: state === "completed" ? plus : free });
+    } finally { f.close(); }
+  }
 });
 
 test("a write can confirm a missed renewal up to the exact paid limit", async () => {

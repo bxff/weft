@@ -130,6 +130,15 @@ export class SyncWindow {
     return Date.now() - Math.max(book.used, freeSince) >= WINDOW || !!need && need.growth <= limit && book.used < need.priority;
   }
 
+  // Only a live offload proof needs a final billing lookup. Returning a
+  // notebook must still work if the payment provider is unavailable.
+  confirmingOffload(user: string, device: string, root: string, input: unknown) {
+    if (!input || typeof input !== "object" || !("confirm" in input) || !Array.isArray(input.confirm)) return false;
+    const grant = this.proofs.get(input.confirm[0]);
+    return grant?.state === "online" && grant.user === user && grant.device === device &&
+      grant.root === root && grant.expires > Date.now();
+  }
+
   // Challenge every ciphertext in a stable order. The tablet's local insert
   // order may differ from both the relay and a second offline writer.
   private confirm(user: string, device: string, root: string, head: string, nonce: string, proof: string, limit: number) {

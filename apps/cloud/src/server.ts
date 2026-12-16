@@ -721,9 +721,17 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (url.searchParams.has("after")) return json({ error: "Update the sync client" }, 409, headers);
         const body = req.method === "POST" ? await readJson(req, rotate || (commit && device && directory) ? MAX_PACKET : FRONTIER_BYTES) : { value: [] };
         if ("error" in body) return body.error;
+        const have = body.value;
+        if (windowRequest && device && creem && syncWindow.confirmingOffload(user, device, library, have) &&
+            store.creem.checkoutFor(user)?.remote_id &&
+            creem.plan(user) === "free") {
+          const retry = rateLimited(`confirm-plan:${user}`, 1, 8);
+          if (retry !== null) return rateError(retry);
+          try { await creem.refresh(user); }
+          catch { return json({ error: "Could not confirm plan" }, 409, headers); }
+        }
         if (store.isAccountFenced(user)) return accountClosed();
         if (req.method === "POST" && expired()) return json({ error: "unauthorized" }, 401);
-        const have = body.value;
         if (windowRequest) {
           if (pending && Object.keys(have ?? {}).some(k => k !== "head" && k !== "scopes")) return locked();
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),

@@ -22,7 +22,7 @@ test('Library and Settings share the unlocked view while browser history keeps t
     await expect(button(page, 'Add tablet')).toBeEnabled()
     await expect(button(page, 'Add tablet')).toHaveCSS('cursor', 'pointer')
     await expect(page.getByRole('link', { name: 'Devices and API keys' })).toHaveCount(0)
-    await expect(page.getByText(/install it on your reMarkable over USB/)).toBeVisible()
+    await expect(page.getByText(/The USB installer needs a private setup file/)).toBeVisible()
     await expect(page).toHaveURL(/\/settings$/)
     await expect(button(page, 'Replace recovery code')).toBeVisible()
     expect(await shell!.evaluate(node => node.isConnected)).toBe(true)
@@ -180,6 +180,8 @@ test('switching checkout keeps the chosen period and waits for the old payment l
     pendingRef = 'second'
     await button(page, 'Refresh plan').click()
     await button(page, 'Change billing cycle').click()
+    await expect(button(page, 'View monthly checkout')).toBeVisible()
+    await expect(page.getByText(/If checkout offers annual billing/)).toBeVisible()
     await expect(page.getByLabel('US$39.99 a year')).toBeChecked()
     await expect(button(page, 'Continue to checkout')).toHaveCount(0)
     await button(page, 'Check availability').click()

@@ -28,6 +28,12 @@ Use a disk-backed relay with `CLERK_SECRET_KEY`, `WEFT_ACCOUNT_PROVIDER_ISSUER` 
 
 Billing applies the Free window to every account without a subscription. The default Free allowance is 1 GiB. Set `WEFT_FREE_SYNC_CAP_BYTES` to change it. An explicit per-account allowance takes precedence on both plans. Weft hides checkout while a library transfer is pending or a subscription would leave the allowance unchanged.
 
+## Offer yearly billing during monthly checkout
+
+In the Creem test store, put the monthly and yearly products in one [product bundle](https://docs.creem.io/features/product-bundles) and enable **Checkout Upsells**. Leave self-service plan changes off for this test.
+
+Start a monthly checkout and look for the yearly option before paying. Check the price and interval, then complete the test payment. Confirm that Creem reports the yearly product on the same completed checkout and that Settings shows an annual subscription. Weft verifies the product, subscription and invoice before granting Weft+. If Creem does not offer the switch or the records disagree, leave the live bundle disabled.
+
 ## Check a subscription
 
 1. In **Settings → Plan**, choose a period and complete a test checkout. Refresh the plan. Check that **Storage & sync** shows the paid limit. A second account should still show Free.

@@ -100,13 +100,13 @@ export function creemLedger(db: Database) {
     pending(userId: string) {
       return this.restoring() || !!this.checkoutFor(userId) || this.forUser(userId).some(row => !terminal(row) || active(row));
     },
-    // A timed-out renewal or unfinished checkout grants no extra space. It
-    // also cannot authorize moving history off the relay. Read this again at
-    // proof confirmation, even when the original challenge was issued on Free.
-    plan(userId: string): StoragePlan {
+    // An unpaid checkout is still Free only while the provider confirms it.
+    // A lost response, processing payment or overdue renewal is inconclusive.
+    plan(userId: string, unpaid?: string): StoragePlan {
       const rows = this.forUser(userId);
       if (rows.some(active)) return "plus";
-      return this.restoring() || this.checkoutFor(userId) || rows.some(row => !terminal(row)) ? "unknown" : "free";
+      const checkout = this.checkoutFor(userId);
+      return this.restoring() || (checkout && checkout.id !== unpaid) || rows.some(row => !terminal(row)) ? "unknown" : "free";
     },
     publish: (row: Subscription, checkoutId: string | undefined, canWrite: (id: string) => boolean, invoice?: Invoice) => withFullDurability(db, () => db.transaction(() => {
       if (!canWrite(row.user_id)) return;
@@ -201,7 +201,7 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
       if (!period || !customer || sub.id !== id || !expectedMode(sub.mode) ||
           (bound && meta != null && meta !== bound.id) ||
           (bound && (bound.period !== period || bound.user_id !== owner)) ||
-          (pending && (pending.period !== period || pending.user_id !== owner)) ||
+          (pending && (pending.user_id !== owner || (!bound && pending.period !== period))) ||
           (existing && existing.customer !== customer)) throw new Error("Invalid subscription binding");
       const updated = time(sub.updated_at);
       const status = typeof sub.status === "string" ? sub.status : "";
@@ -237,18 +237,33 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
     });
   }
 
+  // Cache only the survey decision. Moving a notebook requires another
+  // provider check at proof time. Losing this cache always defers rotation.
+  const unpaid = new Map<string, { id: string; until: number }>();
   async function settle(checkout: Checkout, remoteId: string) {
-    const state = object(await provider("checkouts?checkout_id=" + encodeURIComponent(remoteId)));
-    if (state.id !== remoteId || state.request_id !== checkout.id || !expectedMode(state.mode) ||
-        entityId(state.product, "prod") !== products[checkout.period] || !checkoutStates.has(String(state.status))) {
-      throw new Error("Invalid Creem checkout binding");
-    }
-    if (state.status === "completed") {
-      const id = entityId(state.subscription, "sub");
-      if (!id) throw new Error("Missing checkout subscription");
-      await reconcile(id, checkout);
-    } else if (state.status === "expired") ledger.closeCheckout(checkout.id);
-    return state;
+    return serialize("settle:" + checkout.id, async () => {
+      unpaid.delete(checkout.user_id);
+      const state = object(await provider("checkouts?checkout_id=" + encodeURIComponent(remoteId)));
+      const period = periodOf(entityId(state.product, "prod"));
+      if (state.id !== remoteId || state.request_id !== checkout.id || !expectedMode(state.mode) ||
+          !period || !checkoutStates.has(String(state.status)) ||
+          (period !== checkout.period && state.status !== "completed")) {
+        throw new Error("Invalid Creem checkout binding");
+      }
+      if (state.status === "completed") {
+        const id = entityId(state.subscription, "sub");
+        if (!id) throw new Error("Missing checkout subscription");
+        // A bundle can change the product in this same checkout. Verify
+        // the final catalogue price, subscription and invoice together.
+        if (period !== checkout.period) await requireCatalog(period);
+        await reconcile(id, { ...checkout, period });
+      } else if (state.status === "expired") ledger.closeCheckout(checkout.id);
+      else if (state.status === "pending" && !state.subscription && !state.order) {
+        if (unpaid.size >= 4096) unpaid.delete(unpaid.keys().next().value!);
+        unpaid.set(checkout.user_id, { id: checkout.id, until: Date.now() + 60_000 });
+      }
+      return state;
+    });
   }
 
   async function requireCatalog(period: Period) {
@@ -275,7 +290,10 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
 
   return {
     origin, plusLimit, checkoutEnabled,
-    plan: (userId: string) => ledger.plan(userId),
+    plan(userId: string) {
+      const check = unpaid.get(userId);
+      return ledger.plan(userId, check && check.until > Date.now() ? check.id : undefined);
+    },
     // Offline operator recovery. A lost create response can leave no
     // provider ID to poll, even after checkout has been disabled.
     async recoverCheckout(requestId: string, remoteId: string) {
@@ -373,7 +391,12 @@ export function createCreemBilling(env: NodeJS.ProcessEnv, ledger: ReturnType<ty
         const sub = event.eventType.startsWith("subscription.") ? payload : object(payload.subscription);
         const id = entityId(sub, "sub") || entityId(payload.subscription, "sub") || entityId(object(payload.transaction).subscription, "sub");
         const meta = object(sub.metadata).referenceId;
-        if (id && (ledger.subscription(id) || (typeof meta === "string" && ledger.checkoutBy(meta)))) await reconcile(id);
+        const pending = typeof meta === "string" ? ledger.checkoutBy(meta) : null;
+        // A subscription notification may arrive first. Only the checkout
+        // read can establish that the buyer switched to a bundled product.
+        if (id && pending?.remote_id && periodOf(entityId(sub.product, "prod")) !== pending.period)
+          await settle(pending, pending.remote_id);
+        else if (id && (ledger.subscription(id) || pending)) await reconcile(id);
         else if (restoring && id) throw new Error("Unreconciled subscription");
       }
       return 204;

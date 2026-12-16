@@ -124,10 +124,19 @@
                                 <label><input type="radio" bind:group={period} value="annual" /> US$39.99 a year</label>
                             </div>
                             {#if plan.pendingPeriod && plan.pendingPeriod !== period}
+                                {@const original = plan.pendingPeriod}
                                 <p role="status">
-                                    {checked ? 'The previous payment link is still active.' : 'Close the previous payment tab.'}
-                                    You can switch to {period === 'annual' ? 'annual' : 'monthly'} billing once that link expires.
+                                    {checked ? 'The previous payment link is still active.' : ''}
+                                    {#if original === 'month'}
+                                        If checkout offers annual billing, select it there and check the total before paying.
+                                        Otherwise, wait for the monthly link to expire.
+                                    {:else}
+                                        Close the annual checkout. Monthly billing becomes available when that link expires.
+                                    {/if}
                                 </p>
+                                {#if original === 'month'}
+                                    <button class="wf-link mr-4" onclick={() => request('checkout', original)}>View monthly checkout</button>
+                                {/if}
                                 <button class="wf-link mr-4" onclick={() => request('status')}>Check availability</button>
                             {:else}
                                 <p>Renews {period === 'month' ? 'monthly' : 'annually'} until you cancel. Creem handles payment.</p>
