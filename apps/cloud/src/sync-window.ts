@@ -177,7 +177,7 @@ export class SyncWindow {
     return scope;
   }
 
-  handle(user: string, device: string | undefined, root: string, input: unknown, limit: number, admit: Admission) {
+  handle(user: string, device: string | undefined, root: string, input: unknown, limit: number, admit: Admission, showHolders = false) {
     if (!input || typeof input !== "object") throw invalid();
     const { head, open, request, items, confirm, scopes } = input as Record<string, unknown>;
     if (!id(head, 64) || [open, request, items, confirm].filter(x => x !== undefined).length > 1) throw invalid();
@@ -230,6 +230,12 @@ export class SyncWindow {
           // The first survey can describe a tablet's existing reading position.
           const book = this.member(user, root, scope, anchor, time, replica, action === "open" ? "seen" : action, plan, parts);
           if (!book) continue;
+          // A deferred first upload has no archive proof yet. Attribute it
+          // only to the original replica, including on the next legacy survey.
+          if (book.state === "tablet" && !book.charge && !book.device &&
+              book.root === root && book.anchor === anchor && book.replica === replica) {
+            this.db.run("UPDATE sync_window SET device=? WHERE user_id=? AND library=?", [device, user, key(scope)]);
+          }
           const renewed = action === "open" && time > book.opened;
           if (renewed && book.state === "online" && this.log.anchored(user, scope, anchor)) {
             this.db.run("UPDATE sync_window SET used=max(used,?), opened=? WHERE user_id=? AND library=?",
@@ -246,7 +252,8 @@ export class SyncWindow {
           const original = book.root === root && book.anchor === anchor;
           if (book.state === "online" && !original) continue;
           if (book.state !== "online") {
-            const retired = book.device && !this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? AND id=?")
+            // A display association on a deferred book grants no replacement rights.
+            const retired = (book.charge || book.state === "returning") && book.device && !this.db.query("SELECT 1 FROM device_tokens WHERE user_id=? AND id=?")
               .get(user, book.device);
             // A retired holder's replacement may use a later directory pin.
             // Check that pin against the archived live branch, then against
@@ -337,7 +344,10 @@ export class SyncWindow {
       ).all(user, all ? root : JSON.stringify([...visible]));
       if (held.length > 8192) throw invalid();
       const status = held.map(row => [row.scope, row.state === "returning" && row.device === device ? "upload" : row.state]);
-      return { free, limit, status, checks, paused: !!this.waiting(user, limit), capacity: (this.capacity.get(user) ?? 0) > Date.now() };
+      const holders = showHolders ? Object.fromEntries(held
+        .filter(row => row.state === "tablet" && row.device)
+        .map(row => [row.scope, row.device])) : undefined;
+      return { free, limit, status, checks, ...(holders && { holders }), paused: !!this.waiting(user, limit), capacity: (this.capacity.get(user) ?? 0) > Date.now() };
     }).immediate());
   }
 }

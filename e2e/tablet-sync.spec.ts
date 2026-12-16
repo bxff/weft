@@ -40,6 +40,8 @@ test('the tablet report opens above Library tools without flashing the Free expl
     const gate = new Promise<void>(resolve => { release = resolve })
     const [awake, onlyCopies] = stdout.trim().split('\n')
     let secondTablet = false, report: string | undefined
+    const online = crypto.randomUUID()
+    let holder: string | undefined = online
     const waiting = { device: crypto.randomUUID(), ageMs: null, sealed: null }
     await page.route('**/api/encrypted/**', async route => {
         const req = route.request()
@@ -48,12 +50,14 @@ test('the tablet report opens above Library tools without flashing the Free expl
         if (url.searchParams.has('window')) {
             const { scopes } = req.postDataJSON()
             return route.fulfill({ json: { free: true, limit: 1024 ** 3, paused: false, capacity: false,
+                ...(scopes.length && holder && { holders: { [scopes[0]]: holder } }),
                 status: scopes.length ? [[scopes[0], 'tablet']] : [] }, headers: { 'x-weft-window': '1' } })
         }
         const response = await route.fetch()
-        if (secondTablet && url.pathname.endsWith('/status')) {
+        if (url.pathname.endsWith('/status')) {
+            const actual = { ...(await response.json())[0], device: online }
             const other = report ? { device: waiting.device, ageMs: 1000, sealed: report } : waiting
-            return route.fulfill({ response, json: [other, ...await response.json()] })
+            return route.fulfill({ response, json: secondTablet ? [other, actual] : [actual] })
         }
         await route.fulfill({ response, headers: { ...response.headers(), 'x-weft-window': '1' } })
     })
@@ -83,7 +87,13 @@ test('the tablet report opens above Library tools without flashing the Free expl
     expect(toggle.y + toggle.height / 2).toBeCloseTo(toolbar.y + toolbar.height / 2, 0)
     await trigger.hover()
     await expect(panel).toHaveCSS('background-color', 'rgb(255, 255, 255)')
-    await expect(panel).toContainText(/reMarkable pending\s*16/)
+    await expect(panel).toContainText(/Local copies to sync\s*16/)
+    const help = panel.getByRole('button', { name: /Local copies to sync/ })
+    const explanation = panel.getByText(/in reMarkable’s folder on your tablet/)
+    await help.press('Enter')
+    await expect(explanation).toBeVisible()
+    await help.press('Enter')
+    await expect(explanation).toBeHidden()
     await expect(panel.getByText('Last report')).toBeVisible()
     await expect(panel.locator('time')).toHaveAttribute('datetime', /T.*Z$/)
     await expect(panel.getByRole('link', { name: 'Upgrade' })).toHaveCount(0)
@@ -115,7 +125,7 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await expect(panel).toBeHidden()
     await page.context().setOffline(true)
     await page.getByRole('button', { name: /Browser offline/ }).tap()
-    await expect(panel).toContainText(/reMarkable pending\s*16/)
+    await expect(panel).toContainText(/Local copies to sync\s*16/)
     await page.context().setOffline(false)
     await expect(trigger).toBeVisible()
     await button(page, 'Trash').click()
@@ -162,9 +172,11 @@ test('the tablet report opens above Library tools without flashing the Free expl
         await multi.tap()
         await expect(devices.first()).toContainText(/Tablet 1\s*Waiting/)
         await expect(devices.nth(1)).toContainText(/Tablet 2\s*Online/)
-        await expect(devices.nth(1)).toContainText('242 synced · 16 copies pending')
+        await expect(devices.nth(1)).toContainText('242 synced · 16 local copies to sync')
         await expect(panel.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '242')
-        await expect(panel.getByText('1 file on tablet only')).toHaveCount(1)
+        await expect(devices.nth(1).getByText('1 tablet-only file')).toBeVisible()
+        await expect(devices.first()).not.toContainText('tablet-only')
+        await expect(panel.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '243')
         await expect(free).toHaveCount(1)
         await expect(panel).toBeInViewport({ ratio: 1 })
         if (width < 640) {
@@ -175,8 +187,14 @@ test('the tablet report opens above Library tools without flashing the Free expl
         await checkAlignment(false)
         await devices.nth(1).tap()
         await expect(panel.getByText('Last report')).toBeVisible()
-        await expect(panel).toContainText(/reMarkable pending\s*16/)
+        await expect(panel).toContainText(/Local copies to sync\s*16/)
+        await expect(panel.locator('.breakdown').nth(1)).toContainText(/Tablet only\s*1/)
+        await expect(devices.nth(1).getByText('1 tablet-only file')).toBeHidden()
         await checkAlignment(true)
+        await help.tap()
+        await expect(explanation).toBeVisible()
+        await help.tap()
+        await expect(explanation).toBeHidden()
         await devices.nth(1).tap()
         await button(page, 'Close tablet sync').tap()
         await expect(panel).toBeHidden()
@@ -186,6 +204,11 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await page.keyboard.press('Escape')
     await expect(panel).toBeHidden()
 
+    holder = waiting.device
+    await page.reload()
+    await multi.tap()
+    await expect(devices.first().getByText('1 tablet-only file')).toBeVisible()
+    await expect(devices.nth(1)).not.toContainText('tablet-only')
     report = awake
     await page.reload()
     await multi.tap()
@@ -194,9 +217,10 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await devices.nth(1).press('Enter')
     await expect(panel.locator('time').filter({ visible: true })).toHaveCount(2)
     const rings = panel.getByRole('progressbar')
-    await expect(rings.first()).toHaveAttribute('aria-valuemax', '12')
-    await expect(rings.nth(1)).toHaveAttribute('aria-valuemax', '258')
-    await expect(panel.getByText('1 file on tablet only')).toHaveCount(1)
+    await expect(rings.first()).toHaveAttribute('aria-valuemax', '13')
+    await expect(rings.nth(1)).toHaveAttribute('aria-valuemax', '242')
+    await expect(panel.locator('.breakdown').first()).toContainText(/Tablet only\s*1/)
+    await expect(panel.locator('.breakdown').nth(1)).not.toContainText('Tablet only')
     await page.context().setOffline(true)
     await expect(button(page, 'Browser offline')).toBeVisible()
     await expect(panel).toBeVisible()
@@ -207,7 +231,13 @@ test('the tablet report opens above Library tools without flashing the Free expl
     await expect(multi).toBeFocused()
     await expect(panel).toBeHidden()
     report = onlyCopies
-    await page.reload()
-    await multi.tap()
-    await expect(devices.first()).toContainText('1 copy pending')
+    for (holder of [crypto.randomUUID(), undefined]) {
+        await page.reload()
+        await multi.tap()
+        await expect(devices.first()).toContainText('1 local copy to sync')
+        await expect(rings.first()).not.toHaveAttribute('aria-valuemax')
+        await expect(rings.first()).toHaveAttribute('aria-valuetext', /1 local copy to sync/)
+        await expect(panel).toContainText(/Tablet only · Device unknown\s*1/)
+        await expect(panel.locator('details').getByText(/tablet[- ]only/i)).toHaveCount(0)
+    }
 })

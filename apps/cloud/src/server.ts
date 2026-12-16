@@ -735,7 +735,7 @@ function startPreparedCloud(opts: CloudOptions, prepared?: { witness: DeletionWi
         if (windowRequest) {
           if (pending && Object.keys(have ?? {}).some(k => k !== "head" && k !== "scopes")) return locked();
           const result = respondToAdmission(() => syncWindow.handle(user, device, library, have, quotaFor(user),
-            (n, scope) => storageGuard(user, scope, n, { useReserve: true })));
+            (n, scope) => storageGuard(user, scope, n, { useReserve: true }), !!canEnroll));
           return result instanceof Response ? failure(result) : json(result, 200, headers);
         }
         if (commit || rotate) {

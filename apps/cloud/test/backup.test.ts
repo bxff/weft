@@ -291,9 +291,14 @@ test('Free requests wait for refused edits and start at most one batch until pro
         }
         for (let i = 0; i < 2; i++) send({ items }).checks!.forEach(confirm)
         const request = old[0]!.library
+        const owner = (scope: string) => window.handle('u', undefined, directory.library,
+            { head: directory.id, scopes: [scope] }, limit, admit, true)
+        expect(owner(request)).toMatchObject({ holders: { [request]: device } })
+        expect(send({ scopes: [request] })).not.toHaveProperty('holders')
         expect(() => send({ request }, alias)).toThrow()
         send({ request, scopes: [request] }, alias)
         for (const row of old) send({ request: row.library })
+        expect(owner(request)).toHaveProperty('holders', {})
         expect(send({}).status).toHaveLength(9)
         expect(send({ scopes: [request] }).status).toEqual([[request, 'requested']])
         expect(send({ scopes: [current.library] }).status).toEqual([])
@@ -550,3 +555,41 @@ test('pending large imports cannot crowd out an import within quota', () => {
         expect(store.usageTotal('u')).toBe((32 << 20) + 2 * 512)
     } finally { store.close() }
 }, 20_000)
+
+test('a deferred first upload belongs to its original tablet, including pre-upgrade surveys', () => {
+    const root = mkdtempSync(join(tmpdir(), 'weft-deferred-'))
+    const store = new CloudStore(join(root, 'live.db'))
+    try {
+        const db = store['db']
+        db.run('INSERT INTO config VALUES (?,?)', [RESTORE_LEDGER_KEY, crypto.randomUUID()])
+        const tablet = store.deviceId(store.mintDeviceToken('u', 'tablet'))!
+        const other = store.deviceId(store.mintDeviceToken('u', 'other'))!
+        const directory = seedRevision(store, 'u', 12)
+        const copy = join(root, 'independent.db')
+        cpSync(join(store.backup(join(root, 'archive')), 'weft.db'), copy)
+        store.mount(copy)
+        const window = new SyncWindow(db, store.encrypted, store.recovery, { WEFT_FREE_SYNC_WINDOW_ACCOUNTS: 'u' }, true)
+        const scope = 'ab'.repeat(16), anchor = 'cd'.repeat(32), replica = 'ef'.repeat(16)
+        const call = (device: string | undefined, input: object, owner = false) => window.handle('u', device,
+            directory.library, { head: directory.id, ...input }, 1024 ** 3, () => null, owner)
+        const survey = (device: string, writer = replica, pin = anchor, action = 'seen') =>
+            call(device, { items: [[scope, pin, writer, Date.now() - 51 * 86_400_000, action]] })
+        const read = () => call(undefined, { scopes: [scope] }, true)
+        expect(survey(tablet, replica, anchor, 'defer')).not.toHaveProperty('holders')
+        expect(call(undefined, { scopes: [scope] })).not.toHaveProperty('holders')
+        expect(read()).toMatchObject({ status: [[scope, 'tablet']], holders: { [scope]: tablet } })
+        expect(call(undefined, { scopes: [] }, true)).toHaveProperty('holders', {})
+        db.run('UPDATE sync_window SET device=NULL WHERE user_id=?', ['u'])
+        survey(other, 'bb'.repeat(16))
+        survey(other, replica, 'ee'.repeat(32))
+        expect(read()).toHaveProperty('holders', {})
+        survey(tablet)
+        survey(other, 'bb'.repeat(16))
+        expect(read()).toMatchObject({ holders: { [scope]: tablet } })
+        call(undefined, { request: scope })
+        expect(read()).toMatchObject({ status: [[scope, 'requested']] })
+        expect(read()).toHaveProperty('holders', {})
+        expect(survey(other, 'bb'.repeat(16))).toMatchObject({ status: [[scope, 'requested']] })
+        expect(survey(tablet)).toMatchObject({ status: [[scope, 'upload']] })
+    } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})

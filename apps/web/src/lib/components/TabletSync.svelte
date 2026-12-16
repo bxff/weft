@@ -4,8 +4,8 @@
     import type { Library, TabletSyncStatus } from '../../../../../device/revisions/client'
     import type { Access } from '$lib/keys'
 
-    let { library, access, connected, empty, tabletOnly, free }: {
-        library: Library; access: Access; connected: boolean; empty: boolean; tabletOnly: number; free: boolean
+    let { library, access, connected, empty, tabletHolders, free }: {
+        library: Library; access: Access; connected: boolean; empty: boolean; tabletHolders: (string | undefined)[]; free: boolean
     } = $props()
     let reports = $state.raw<TabletSyncStatus[]>([])
     const reportTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
@@ -14,11 +14,23 @@
     let unavailable = $state(false)
 
     const multiple = $derived(reports.length > 1)
+    // Match the last reporting device by ID even if the list changes order.
+    const allocation = $derived.by(() => {
+        const counts = new Map(reports.map(report => [report.device, 0]))
+        let unknown = 0
+        for (const device of tabletHolders) {
+            if (device && counts.has(device)) counts.set(device, counts.get(device)! + 1)
+            else unknown++
+        }
+        return { counts, unknown }
+    })
     const panelId = $props.id()
     let trigger = $state<HTMLButtonElement>()
     let expanded = $state(false)
     let pinned = $state(false)
+    let explaining = $state<string>()
     function close() {
+        explaining = undefined
         expanded = pinned = false
     }
     function dismiss() {
@@ -40,6 +52,7 @@
         if (!connected) return 'Browser offline'
         return report.phase === 'oversized' ? statusLabel(report) : 'Tablet ' + statusLabel(report).toLowerCase()
     }
+    const copies = (count: number) => count + (count === 1 ? ' local copy to sync' : ' local copies to sync')
     function progress({ phase, scanned, confirmed, pending, pairedPending, transferring }: TabletSyncStatus) {
         if (phase === 'checking' && connected) return 'Checking files…'
         const queued = (pending ?? 0) - (transferring ?? 0)
@@ -47,7 +60,7 @@
             scanned && (confirmed ?? 0) + ' synced',
             transferring && transferring + (connected ? ' syncing' : ' syncing at last check'),
             queued && queued + ' queued',
-            pairedPending && pairedPending + (pairedPending === 1 ? ' copy pending' : ' copies pending'),
+            pairedPending && copies(pairedPending),
         ].filter(Boolean).join(' · ')
     }
     function handleKey(event: KeyboardEvent) {
@@ -96,11 +109,11 @@
 
 <svelte:window onpointerdown={closeOutside} onkeydown={handleKey} />
 
-{#if connected && !unavailable && checked && !reports.length && !tabletOnly && empty}
+{#if connected && !unavailable && checked && !reports.length && !tabletHolders.length && empty}
     <div role="status" class="wf-tablet-sync ml-auto text-[13px] text-(--library-muted)">
         Create a notebook or add your tablet in Settings.
     </div>
-{:else if !connected || unavailable || reports.length || checked && tabletOnly}
+{:else if !connected || unavailable || reports.length || checked && tabletHolders.length}
     <div role="group" data-tablet-sync class="wf-tablet-sync relative ml-auto flex justify-end text-[13px] text-(--library-muted)"
         onfocusout={event => {
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) close()
@@ -141,13 +154,19 @@
             {#each reports as report, i (report.device)}
                 {#if multiple}
                     {@const counts = progress(report)}
+                    {@const held = allocation.counts.get(report.device)}
                     <details>
                         <summary>
                             {@render indicator(report)}
                             <span class="device-name">Tablet {i + 1}</span>
                             <span class="device-state">{statusLabel(report)}</span>
                             <ChevronDown size={18} aria-hidden="true" />
-                            {#if counts}<span class="counts">{counts}</span>{/if}
+                            {#if counts || held}
+                                <span class="counts">
+                                    {counts}
+                                    {#if held}<span class="held">{held} tablet-only {held === 1 ? 'file' : 'files'}</span>{/if}
+                                </span>
+                            {/if}
                         </summary>
                         <div class="breakdown">{@render breakdown(report)}</div>
                     </details>
@@ -164,6 +183,7 @@
 
 {#snippet breakdown(report: TabletSyncStatus)}
     {@const { ageMs, syncConfirmed, phase, confirmed, scanned, pending, pairedPending, transferring } = report}
+    {@const held = allocation.counts.get(report.device)}
     {#if ageMs !== undefined}
         {@const time = new Date(received - ageMs)}
         <div class="flex justify-between gap-3">
@@ -173,7 +193,7 @@
     {/if}
     {#if phase === 'waiting'}
         Sync starts when your tablet is online.
-    {:else if phase === 'empty' && !tabletOnly}No files to sync
+    {:else if phase === 'empty' && !held && !allocation.unknown}No files to sync
     {:else if phase === 'oversized'}
         A PDF or EPUB exceeds 128 MiB. Back up that file and its annotations separately.
         <a class="wf-link" href="/docs/library#import-a-file">File limits</a>
@@ -182,18 +202,30 @@
     {#if scanned}{@render row('Synced with Weft', confirmed ?? 0, 'var(--green)')}{/if}
     {#if transferring}{@render row(connected ? 'Syncing now' : 'Syncing at last check', transferring, 'var(--blue)')}{/if}
     {#if pending && pending > (transferring ?? 0)}{@render row('Queued', pending - (transferring ?? 0))}{/if}
-    {#if pairedPending}{@render row('reMarkable pending', pairedPending)}{/if}
+    {#if pairedPending}
+        {@const showHelp = explaining === report.device}
+        <button type="button" class="flex w-full cursor-pointer justify-between gap-3" aria-expanded={showHelp}
+            onclick={() => explaining = showHelp ? undefined : report.device}>
+            <span class="underline decoration-dotted underline-offset-2">{pairedPending === 1 ? 'Local copy' : 'Local copies'} to sync</span>
+            <span class="tabular-nums">{pairedPending}</span>
+        </button>
+        {#if showHelp}
+            <p class="max-w-64 py-1 leading-5">Weft still needs to check or update {pairedPending === 1 ? 'this file' : 'these files'} in reMarkable’s folder on your tablet.</p>
+        {/if}
+    {/if}
+    {#if held}{@render row('Tablet only', held, 'var(--red)')}{/if}
 {/snippet}
 
 {#snippet indicator(report: TabletSyncStatus)}
     {@const { phase, confirmed, pending, pairedPending, transferring } = report}
     {@const done = confirmed ?? 0}
-    {@const remaining = (pending ?? 0) + (pairedPending ?? 0)}
-    <!-- Only the library knows the number of tablet-only files, not which tablet holds them. -->
-    {@const held = reports.length === 1 ? tabletOnly : 0}
+    <!-- The same file can be confirmed by Weft and waiting on a local reMarkable copy. -->
+    {@const remaining = pending ?? 0}
+    {@const held = allocation.counts.get(report.device) ?? 0}
     {@const total = done + remaining + held}
     {@const waiting = remaining - (transferring ?? 0)}
-    {@const details = done + ' synced' + (transferring ? ', ' + transferring + (connected ? ' syncing' : ' syncing at last check') : '') + ', ' + waiting + ' pending' + (held ? ', ' + held + ' not syncing' : '')}
+    {@const details = done + ' synced' + (transferring ? ', ' + transferring + (connected ? ' syncing' : ' syncing at last check') : '') + ', ' + waiting + ' pending' + (held ? ', ' + held + ' not syncing' : '')
+        + (pairedPending ? ', ' + copies(pairedPending) : '')}
     {@const checking = connected && phase === 'checking'}
     {#if phase === 'waiting'}
         {#if multiple}
@@ -231,15 +263,8 @@
 {/snippet}
 
 {#snippet windowInfo()}
-    {#if tabletOnly}
-        {#if multiple}
-            <div class="held-files">
-                <span class="size-2 justify-self-center rounded-full bg-(--red)"></span>
-                {tabletOnly} {tabletOnly === 1 ? 'file' : 'files'} on tablet only
-            </div>
-        {:else}
-            {@render row('Tablet only', tabletOnly, 'var(--red)')}
-        {/if}
+    {#if allocation.unknown}
+        {@render row('Tablet only · Device unknown', allocation.unknown, 'var(--red)')}
     {/if}
     {#if free}
         <div class="wf-plan flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -283,15 +308,12 @@
         padding: 10px 18px 16px;
         box-shadow: 0 5px 22px #0001, 0 2px 4px #0001;
     }
-    details + details, .held-files { border-top: 1px solid var(--library-edge); }
-    summary, .held-files {
+    details + details { border-top: 1px solid var(--library-edge); }
+    summary {
         display: grid;
-        grid-template-columns: var(--ring) minmax(0, 1fr);
         align-items: center;
         column-gap: var(--gap);
         line-height: 22px;
-    }
-    summary {
         cursor: pointer;
         grid-template-columns: var(--ring) minmax(0, 1fr) auto var(--arrow);
         padding: 14px 0;
@@ -315,16 +337,11 @@
         padding-bottom: 14px;
         line-height: 23px;
     }
-    .held-files { padding-top: 12px; color: var(--gray-e); }
+    .held { display: block; color: var(--red); }
     .multiple .wf-plan {
         padding-top: 12px;
         margin-top: 0;
         font-size: 13px;
-    }
-    .held-files + .wf-plan {
-        margin-left: calc(var(--ring) + var(--gap));
-        padding-top: 2px;
-        border: 0;
     }
     @media (max-width: 639px) {
         .multiple {
