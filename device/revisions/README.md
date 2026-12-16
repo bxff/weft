@@ -290,11 +290,17 @@ If a publish returns `409`, pull and check the latest version. A new revision, a
 
 ### What sync transfers
 
-Each writer has a chain of saves. The client sends the last revision it verified on each chain. The relay returns missing packets in groups of up to 128. A new client downloads the retained history.
+The relay stores encrypted saves in SQLite. Each packet has an ID, a branch and a parent. The relay can see which account sent it, its size and how it connects to earlier saves. Your browser or tablet reconstructs the notebook. The tablet keeps its native files in plaintext.
 
-An edit stores the changed bytes where possible. The client periodically saves an encrypted checkpoint so it can open the page without applying every earlier edit. The tablet can pack several verified packets into one file. Both operations preserve the original revision IDs.
+An edit can reuse unchanged parts of the previous file. Adding a stroke to a PDF usually sends the ink change and any updated page information. The PDF stays where it is. A new file or a rewrite with little in common with the previous version can still take a full upload.
 
-The relay sees account activity, packet sizes and revision links. The tablet keeps its native files in plaintext. Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
+On reconnect, your device sends the last confirmed revision ID for each branch it knows. If it has the first 100 saves and three more arrived on that branch, it gets those three. A new device opening the same notebook needs all 103. The same applies if the browser cleared its local copy.
+
+The relay lists up to 128 missing packets per response. Compatible clients can receive up to 512 KiB of encrypted data with that list. They fetch larger packets separately by ID. Older clients still get JSON with small packets encoded as base64.
+
+Local encrypted checkpoints speed up page reads. The tablet can also pack several verified packets into one file. Both preserve the original revision IDs and history.
+
+Revoking a token stops network access with that token. Anyone who saved the key and encrypted history can still read that copy.
 
 ### Earlier page versions
 
