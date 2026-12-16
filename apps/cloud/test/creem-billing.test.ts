@@ -58,6 +58,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
   for (const [k, v] of Object.entries(rawEnv)) set(k, v);
   type Data = Record<string, unknown>;
   const checkouts = new Map<string, Data>();
+  const subscriptions = new Map<string, Data>(), invoices = new Map<string, Data>();
   const requests = new Map<string, string>();
   const calls: { path: string; body: Data | undefined }[] = [];
   const from = Date.now() - 60_000;
@@ -71,7 +72,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
     id: "tran_fixture", subscription: "sub_fixture", customer: "cust_fixture", mode: "test",
     currency: "USD", amount: 399, type: "invoice", status: "paid", period_start: from, period_end: end,
   };
-  const faults = { transactionDown: false, wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false };
+  const faults = { transactionDown: false, wrongPrice: false, lostCheckout: false, providerDown: false, outbound: false, duringCreate: undefined as (() => void) | undefined };
   const fakeProvider: CreemProvider = async (path, body) => {
     calls.push({ path, body });
     if (faults.providerDown || faults.transactionDown && path.startsWith("transactions?")) throw new Error("fixture provider is offline");
@@ -82,6 +83,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
         billing_type: "recurring", billing_period: monthly ? "every-month" : "every-year" };
     }
     if (path === "checkouts") {
+      faults.duringCreate?.();
       const request = body!.request_id as string;
       let id = requests.get(request);
       if (!id) {
@@ -94,8 +96,8 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
       return checkouts.get(id)!;
     }
     if (path.startsWith("checkouts?")) return { ...checkouts.get(path.split("=")[1]!), checkout_url: undefined };
-    if (path.startsWith("subscriptions?")) return { ...sub };
-    if (path.startsWith("transactions?")) return { ...tx };
+    if (path.startsWith("subscriptions?")) return { ...(subscriptions.get(path.split("=")[1]!) ?? sub) };
+    if (path.startsWith("transactions?")) return { ...(invoices.get(path.split("=")[1]!) ?? tx) };
     if (path === "customers/billing") return { customer_portal_link: "https://creem.io/portal/fixture-only" };
     throw new Error("Unexpected fixture call");
   };
@@ -129,7 +131,7 @@ function fixture(flags: NodeJS.ProcessEnv = {}) {
     tx.amount = checkout.product === "prod_annual" ? 3999 : 399;
     return { id, request_id: checkout.request_id };
   }
-  return { request, event, complete, sub, tx, calls, faults, checkouts, requests, end, fakeProvider,
+  return { request, event, complete, sub, tx, subscriptions, invoices, calls, faults, checkouts, requests, end, fakeProvider,
     get store() { return relay.store; },
     child, root, head,
     raw(path: string, method = "GET", body?: string | Uint8Array<ArrayBuffer>, headers = {}) {
@@ -197,6 +199,7 @@ test("checkout requires Clerk origin and exact planned product; retry is one dur
       expect(await response.json()).toEqual({ pendingPeriod: "month" });
     };
     await wrongPeriod(); // No remote ID yet.
+    expect(await (await f.request("status")).json()).toMatchObject({ retryPeriod: "month", checkout: true });
     const created = await f.request("checkout", { period: "month" });
     expect(created.status).toBe(200);
     const repeats = f.calls.filter(c => c.path === "checkouts").map(c => c.body);
@@ -204,7 +207,6 @@ test("checkout requires Clerk origin and exact planned product; retry is one dur
     expect(repeats[0]).toEqual(repeats[1]);
     expect(f.requests.size).toBe(1);
     f.restart();
-    await wrongPeriod(); // Known remote checkout.
     expect(await (await f.request("checkout", { period: "month" })).json()).toEqual(await created.json());
     expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(2);
     const checkout = f.checkouts.get("ch_fixture_1")!;
@@ -216,6 +218,98 @@ test("checkout requires Clerk origin and exact planned product; retry is one dur
     expect(f.requests.size).toBe(2);
     expect((await (await f.request("status")).json()).pendingRef).not.toBe(ref);
   } finally { f.close(); }
+});
+
+test("the old checkout migrates in place and both periods reuse one link across switches and restarts", async () => {
+  const f = fixture();
+  try {
+    const buy = async (period: string) => (await f.request("checkout", { period })).json();
+    const monthly = await buy("month");
+    f.store["db"].exec(`ALTER TABLE creem_checkouts RENAME TO tmp_checkout;
+      CREATE TABLE creem_checkouts (id TEXT PRIMARY KEY NOT NULL, user_id TEXT UNIQUE NOT NULL,
+        period TEXT NOT NULL, remote_id TEXT UNIQUE, checkout_url TEXT);
+      INSERT INTO creem_checkouts SELECT * FROM tmp_checkout;
+      DROP TABLE tmp_checkout;`);
+    f.restart();
+    const [first, second] = await Promise.all([buy("annual"), buy("annual")]);
+    expect(first).toEqual({ period: "annual", url: "https://checkout.creem.io/chk_fixture_2" });
+    expect(second).toEqual(first);
+    expect(await buy("month")).toEqual(monthly);
+    f.restart();
+    expect(await buy("annual")).toEqual(first);
+    expect(f.calls.filter(c => c.path === "checkouts")).toHaveLength(2);
+    expect(f.store.creem.checkoutsFor(owner)).toHaveLength(2);
+    expect(await (await f.request("status")).json()).toMatchObject({ checkout: true, bothPeriods: true });
+    expect(f.store.creem.pending(owner)).toBe(true);
+    const old = f.checkouts.get("ch_fixture_1")!;
+    old.order = "ord_processing";
+    expect(await (await f.request("status")).json()).toMatchObject({ checkout: false });
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    delete old.order;
+    old.status = "processing";
+    expect((await f.request("checkout", { period: "annual" })).status).toBe(409);
+    old.status = "expired";
+    expect(await buy("annual")).toEqual(first);
+    expect(f.store.creem.pending(owner)).toBe(true);
+    expect(f.store.creem.checkoutsFor(owner)).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("payment on the original link during a switch blocks redirect even without a webhook", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "month" });
+    f.faults.duringCreate = () => f.complete("ch_fixture_1");
+    const response = await f.request("checkout", { period: "annual" });
+    expect(response.status).toBe(409);
+    expect(await response.json()).not.toHaveProperty("url");
+    expect(await (await f.request("status")).json()).toMatchObject({
+      plan: "plus", period: "month", otherCheckout: true,
+    });
+    expect(f.store.creem.checkoutFor(owner)?.period).toBe("annual");
+  } finally { f.close(); }
+});
+
+test("an earlier link can still be paid and a second receipt is surfaced without doubling storage", async () => {
+  const f = fixture();
+  try {
+    await f.request("checkout", { period: "annual" });
+    await f.request("checkout", { period: "month" });
+    const first = f.complete("chk_fixture_1");
+    f.sub.current_period_end_date = f.tx.period_end = f.end + 364 * 86400_000;
+    expect((await f.event("checkout.completed", first)).status).toBe(204);
+    expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    expect(f.store.creem.checkoutsFor(owner)).toHaveLength(1);
+    f.subscriptions.set(String(f.sub.id), { ...f.sub });
+    f.invoices.set(String(f.tx.id), { ...f.tx });
+    f.sub.id = f.tx.subscription = "sub_second";
+    f.sub.customer = f.tx.customer = "cust_second";
+    f.sub.current_period_end_date = f.tx.period_end = f.end;
+    f.sub.last_transaction_id = f.tx.id = "tran_second";
+    const second = f.complete("ch_fixture_2");
+    expect((await f.event("subscription.paid", f.sub)).status).toBe(204);
+    expect((await f.event("checkout.completed", second)).status).toBe(204);
+    f.restart();
+    expect(await (await f.request("status")).json()).toMatchObject({
+      plan: "plus", multipleSubscriptions: true, bothPaid: true, usage: { limit: plus },
+    });
+    // The second customer can still incur a renewal while the first has
+    // paid coverage. A portal for one customer cannot manage the other.
+    setSystemTime(f.end + 1);
+    f.sub.updated_at = Date.now();
+    for (const status of ["past_due", "unpaid"]) {
+      f.sub.status = status;
+      expect(await (await f.request("status")).json()).toMatchObject({
+        plan: "plus", multipleSubscriptions: true, bothPaid: false, usage: { limit: plus },
+      });
+      expect((await f.request("checkout", { period: "month" })).status).toBe(409);
+    }
+    f.sub.status = "canceled";
+    expect(await (await f.request("status")).json()).not.toHaveProperty("multipleSubscriptions");
+    expect(f.store.creem.checkoutsFor(owner)).toHaveLength(0);
+    expect(f.store.creem.forUser(owner)).toHaveLength(2);
+    expect(f.requests.size).toBe(2);
+  } finally { setSystemTime(); f.close(); }
 });
 
 test("signed announcements resolve only linked payments, renewals, scheduled cancellation and revoked periods", async () => {
@@ -483,12 +577,13 @@ test("an unpaid checkout cannot hold old files online, but a payment in flight o
       const send = (data: object) => f.raw("/api/encrypted/" + f.root + "?window=1", "POST",
         JSON.stringify({ head: f.head.id, ...data }), { "x-device-token": token });
       await f.request("checkout", { period: "month" });
+      await f.request("checkout", { period: "annual" });
       const items = [[libraryId, f.child.id, "cd".repeat(16), Date.now() - 51 * 86400_000, "seen"]];
       const { checks } = await (await send({ items })).json();
       const nonce = checks[0][1];
       const proof = new Bun.CryptoHasher("sha256").update(nonce).update(Buffer.from(f.child.id, "hex")).update(f.child.bytes);
       if (state === "offline") f.faults.providerDown = true;
-      else if (state === "completed") f.complete();
+      else if (state === "completed") f.complete("ch_fixture_1");
       else f.checkouts.get("ch_fixture_1")!.status = state;
       const response = await send({ confirm: [nonce, proof.digest("hex")] });
       expect(response.status).toBe(state === "pending" ? 200 : 409);
