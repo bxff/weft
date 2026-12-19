@@ -778,10 +778,12 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
         let doc = name.split('.').next().unwrap();
-        // Thumbnail caches can outlive the document. They never establish
-        // a stock notebook or require a capture of their own.
+        // Neither a thumbnail cache nor a verified local format marker
+        // establishes that the document itself is still on the tablet.
         if !uuid(doc)
             || name.strip_suffix(".thumbnails") == Some(doc) && entry.file_type()?.is_dir()
+            || name.strip_suffix(".local") == Some(doc)
+                && opaque::local_metadata(root, doc, &entry.path())?
         {
             continue;
         }
@@ -2626,5 +2628,43 @@ fn missing_editor_ancestry_keeps_local_bytes_pending() -> io::Result<()> {
         )?;
         assert_eq!(scan(&mut dir)?, pending);
     }
+    Ok(())
+}
+
+#[test]
+fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let doc = "10000000-1111-2222-3333-444444444444";
+    let name = format!("{doc}.local");
+    let path = root.join(&name);
+    let marker = b"{\n    \"contentFormatVersion\": 2\n}\n";
+    fs::write(&path, marker)?;
+    assert!(documents(&root)?.is_empty());
+    let editor = crate::store::Store::new(root.clone());
+    let stock = crate::store::Store::new(root.clone()).with_stock_index();
+    for store in [&editor, &stock] {
+        assert!(scan_pages(Files::new(), store, doc)?.is_empty());
+    }
+
+    // Changing an existing file does not change the directory listing.
+    // Preserve any unrecognized payload in the ordinary opaque inventory.
+    let future = br#"{"contentFormatVersion":2,"more":true}"#;
+    fs::write(&path, future)?;
+    assert!(documents(&root)?.contains_key(doc));
+    let key = opaque::key(&name);
+    for store in [&editor, &stock] {
+        let files = scan_pages(Files::new(), store, doc)?;
+        let (path, stamp) = &files[&key];
+        let bytes = opaque::read(&root, &key, path, stamp)?;
+        assert_eq!(opaque::validate(&key, doc, &bytes)?, future);
+    }
+    fs::write(&path, marker)?;
+    fs::create_dir(root.join(doc))?;
+    let nested = format!("{doc}/{name}");
+    fs::write(root.join(&nested), marker)?;
+    let files = scan_pages(Files::new(), &editor, doc)?;
+    assert!(!files.contains_key(&key));
+    assert!(files.contains_key(&opaque::key(&nested)));
     Ok(())
 }

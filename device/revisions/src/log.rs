@@ -1024,9 +1024,18 @@ impl Log {
             return vec!["content".into()];
         };
         keys.into_iter()
-            .filter(|k| {
-                k.starts_with("native/")
-                    || matches!(self.view(k, None), Err(_) | Ok(delta::Cached::Opaque(_)))
+            .filter(|k| match self.view(k, None) {
+                Err(_) | Ok(delta::Cached::Opaque(_)) => true,
+                Ok(delta::Cached::File(delta::File::Inline(bytes))) if k.starts_with("native/") => {
+                    let Ok(delta::Cached::File(delta::File::Inline(doc))) =
+                        self.view("document", None)
+                    else {
+                        return true;
+                    };
+                    !std::str::from_utf8(&doc)
+                        .is_ok_and(|doc| crate::catalogue::local_metadata(k, &bytes, doc))
+                }
+                _ => k.starts_with("native/"),
             })
             .collect()
     }

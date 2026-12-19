@@ -109,6 +109,9 @@ impl Journal {
         let source = &selection.tag;
         let mut keys = self.changes(parent, source)?;
         keys.extend(copy.view.files.keys().cloned());
+        if let Some(local) = self.local_metadata_key(source)? {
+            keys.remove(local);
+        }
         let mut blocked = self.unresolved();
         blocked.extend(copy.stale.iter().cloned());
         // A reorder can also change the reading slot derived from the
