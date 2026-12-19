@@ -37,7 +37,12 @@
     })
 
     async function report(next: TransferProgress) {
-        await account.saveProgress(next)
+        // A receipt includes the entire selection. Persist its boundaries and
+        // at most 128 intermediate steps. A reload rechecks the unsaved suffix.
+        const receipt = next.receipt
+        if (!receipt || receipt.verified === 0 || receipt.verified === receipt.pins.length ||
+            receipt.verified % Math.ceil(receipt.pins.length / 128) === 0)
+            await account.saveProgress(next)
         progress = next
     }
 
@@ -90,6 +95,8 @@
         } catch (cause) {
             if (!current()) return
             if (cause instanceof Error && 'pendingDocument' in cause) error = cause.message
+            else if ((cause as { status?: number })?.status === 413)
+                error = 'This key change exceeds the relay’s size limit. Your current key is still active.'
             else if ((cause as { status?: number })?.status === 423) {
                 waiting = library.list().filter(item => item.availability).map(item =>
                     item.metadata.visibleName + (item.trashed ? ' (Trash)' : item.excluded ? ' (paused)' : ''))
