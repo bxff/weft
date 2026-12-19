@@ -6,6 +6,11 @@ mod order;
 mod repeated;
 pub(super) use order::TextOrder;
 
+struct Anchors<'a> {
+    layers: &'a IndexMap<Key, Node<'a>>,
+    styles: &'a IndexMap<Key, Register<'a>>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Run<'a> {
     links: Links,
@@ -692,6 +697,7 @@ impl<'a> Text<'a> {
         mut texts: Vec<Self>,
         table: &Table,
         order: &mut TextOrder,
+        layers: Option<&IndexMap<Key, Node<'_>>>,
     ) -> Option<Option<Self>> {
         let Some(best) = texts.iter().map(|t| &t.shell).max_by_key(|s| {
             s.stamp
@@ -801,7 +807,11 @@ impl<'a> Text<'a> {
         }
         require(disputed.is_empty())?;
         runs.split_origins(&splits)?;
-        let runs = order.arrange(runs.checked_boundaries()?, table)?;
+        let anchors = layers.map(|layers| Anchors {
+            layers,
+            styles: &styles,
+        });
+        let runs = order.arrange(runs.checked_boundaries()?, table, anchors)?;
         styles.sort_unstable_keys();
         Some(Some(Self {
             shell,
@@ -896,7 +906,7 @@ impl<'a> Text<'a> {
         let desired = if let Some(t) = target {
             let mut layout = TextOrder::default();
             layout.observe(t, table);
-            layout.arrange(t.runs.clone(), table)?
+            layout.arrange(t.runs.clone(), table, None)?
         } else {
             Runs::default()
         };
@@ -1028,7 +1038,7 @@ impl<'a> Text<'a> {
             }
         }
         out.runs = live;
-        let joined = Self::join(vec![out], table, &mut observed)??;
+        let joined = Self::join(vec![out], table, &mut observed, None)??;
         if restore.anchored {
             let actual = joined
                 .runs

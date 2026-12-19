@@ -2,18 +2,14 @@ import {
     type RmBlock, type RootTextBlock, type TextItem, storedTextSequence, textActors,
 } from './blocks.js'
 import { type CrdtId, crdtId } from './crdt-id.js'
-import { sequenceAuthors } from './crdt-sequence.js'
+import { runLength, sequenceAuthors } from './crdt-sequence.js'
 import { EMPTY, transfer } from './codec.js'
 import { DataStream } from './bytes.js'
 
 const encoder = new TextEncoder()
 
-function length(item: TextItem) {
-    return item.deletedLength || (typeof item.value === 'string' ? item.value.length : Number(item.value !== null))
-}
-
 function slice(item: TextItem, offset: number, size: number): TextItem {
-    if (!offset && length(item) === size) return item
+    if (!offset && runLength(item) === size) return item
     const { part1, part2 } = item.itemId
     const value = typeof item.value === 'string' ? item.value.slice(offset, offset + size) : null
     // A string slice beginning with a BOM loses its first character on a
@@ -70,7 +66,7 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
             }
             const bytes = typeof row.value === 'string' ? encoder.encode(row.value) : EMPTY
             contents.writeBytes(bytes)
-            numbers.push(row.deletedLength ? -row.deletedLength : length(row), bytes.length)
+            numbers.push(row.deletedLength ? -row.deletedLength : runLength(row), bytes.length)
         }
         for (const [target, style] of paragraphs[i]!) {
             if (style.extra?.length) transfer(style.extra, [], api => api.style(true))

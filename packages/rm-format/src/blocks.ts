@@ -13,9 +13,9 @@
 
 import { type CrdtId, type LwwValue, crdtId, crdtIdKey, END_MARKER, isEndMarker } from './crdt-id.js'
 import { HEADER_V6 } from './bytes.js'
-import { EMPTY, effectiveRootTextWidth, transfer } from './codec.js'
+import { EMPTY, effectiveRootTextWidth, imageMoveOrigin, sceneStamps, transfer } from './codec.js'
 import type { TaggedBlockWriter } from './tagged-block.js'
-import { type CrdtSequenceItem, CrdtSequence, sequenceAuthors } from './crdt-sequence.js'
+import { type CrdtSequenceItem, CrdtSequence, runLength, sequenceAuthors } from './crdt-sequence.js'
 import {
     type Line,
     type Text,
@@ -281,8 +281,7 @@ export function storedTextSequence(items: readonly TextItem[], authors?: Readonl
     let tail = END_MARKER
     const sequence = new CrdtSequence<string | number>(undefined, authors)
     for (const item of items) {
-        const count = item.deletedLength || (typeof item.value === 'string'
-            ? item.value.length : Number(typeof item.value === 'number'))
+        const count = runLength(item)
         if (!count) continue
         sequence.merge({ ...item, leftId: tail, rightId: END_MARKER, value: item.value ?? '' })
         tail = crdtId(item.itemId.part1, item.itemId.part2 + count - 1)
@@ -588,16 +587,29 @@ const tags = {
     sceneInfo: 13, sceneImageInfo: 14, sceneImageItem: 15,
 } as const
 
-/** Collect object fields for one bulk call. No wire tags or sizes cross JS. */
+/** Use the same field walk for allocation and encoding, even for mutable
+ * blocks. An ID scan never copies point arrays or serializes the page. */
+export function visitBlockIds(blocks: Iterable<RmBlock>, visit: (id: CrdtId, span?: number) => void) {
+    const projection = new Projection(visit)
+    for (const block of blocks) projection.body(block)
+}
+
 class Projection {
-    private values = new Float64Array(256)
-    private data = new Uint8Array(256)
+    constructor(private readonly visit?: (id: CrdtId, span?: number) => void) {
+        if (visit) {
+            this.id = visit
+            this.n = this.bytes = () => {}
+        }
+    }
+
+    private values = new Float64Array(0)
+    private data = EMPTY
     private offset = 0
     private count = 0
 
     private reserve(n: number) {
         if (this.count + n <= this.values.length) return
-        const next = new Float64Array(Math.max(this.values.length * 2, this.count + n))
+        const next = new Float64Array(Math.max(256, this.values.length * 2, this.count + n))
         next.set(this.values)
         this.values = next
     }
@@ -605,7 +617,7 @@ class Projection {
         this.reserve(1)
         this.values[this.count++] = +value
     }
-    id({ part1, part2 }: CrdtId) { this.n(part1); this.n(part2) }
+    id({ part1, part2 }: CrdtId, _span?: number) { this.n(part1); this.n(part2) }
     present(value: unknown) {
         const yes = value != null
         this.n(yes)
@@ -615,7 +627,7 @@ class Projection {
         if (!fixed) this.n(bytes.length)
         if (!bytes.length) return
         if (this.offset + bytes.length > this.data.length) {
-            const next = new Uint8Array(Math.max(this.data.length * 2, this.offset + bytes.length))
+            const next = new Uint8Array(Math.max(256, this.data.length * 2, this.offset + bytes.length))
             next.set(this.data)
             this.data = next
         }
@@ -637,12 +649,12 @@ class Projection {
         this.bytes(block.extraData)
     }
 
-    private body(block: RmBlock) {
+    body(block: RmBlock) {
         if ('itemId' in block) {
             this.id(block.parentId)
-            this.id(block.itemId)
-            this.id(block.leftId)
-            this.id(block.rightId)
+            this.id(block.itemId, block.deletedLength)
+            if (block.leftId || !this.visit) this.id(block.leftId)
+            if (block.rightId || !this.visit) this.id(block.rightId)
             this.n(block.deletedLength)
         }
         switch (block.type) {
@@ -650,6 +662,7 @@ class Projection {
                 this.bytes(block.data)
                 return
             case 'authorIds':
+                if (this.visit) return
                 this.n(block.authors.size)
                 for (const [slot, name] of block.authors) {
                     this.bytes(uuidToBytesLE(name), true)
@@ -676,19 +689,18 @@ class Projection {
                 return
             case 'treeNode':
                 this.id(block.nodeId)
-                this.stamp(block.label, name => this.bytes(encoder.encode(name)))
+                this.stamp(block.label, name => !this.visit && this.bytes(encoder.encode(name)))
                 this.scalar(block.visible)
-                if (this.present(block.anchorId)) {
-                    this.stamp(block.anchorId!, value => this.id(value))
-                    this.scalar(block.anchorType!)
-                    this.scalar(block.anchorThreshold!)
-                    this.scalar(block.anchorOriginX!)
+                if (this.present(block.anchorId)) this.stamp(block.anchorId!, value => this.id(value))
+                for (const field of [block.anchorType, block.anchorThreshold, block.anchorOriginX]) {
+                    if (this.visit ? field : block.anchorId) this.scalar(field!)
                 }
                 return
             case 'sceneInfo':
                 this.stamp(block.currentLayer, value => this.id(value))
                 if (this.present(block.backgroundVisible)) this.scalar(block.backgroundVisible!)
                 if (this.present(block.rootDocumentVisible)) this.scalar(block.rootDocumentVisible!)
+                if (this.visit) for (const id of sceneStamps(block.extraData)) this.id(id)
                 if (this.present(block.paperSize)) {
                     this.n(block.paperSize![0])
                     this.n(block.paperSize![1])
@@ -697,35 +709,21 @@ class Projection {
             case 'sceneImageInfo':
                 this.n(block.images.length)
                 for (const entry of block.images) {
-                    this.bytes(uuidToBytesLE(entry.uuid), true)
-                    this.stamp(entry.filename, name => this.bytes(encoder.encode(name)))
+                    if (!this.visit) this.bytes(uuidToBytesLE(entry.uuid), true)
+                    this.stamp(entry.filename, name => !this.visit && this.bytes(encoder.encode(name)))
                     this.stamp(entry.flags, flags => this.bytes(flags))
                 }
                 return
             case 'sceneLineItem': {
                 const { line } = block
-                this.n(line !== null)
-                if (!line) return
-                this.n(line.tool)
-                this.n(line.color)
-                this.n(line.thicknessScale)
-                this.n(line.startingLength)
-                this.n(line.points.length)
-                this.reserve(line.points.length * 6)
-                const v = this.values
-                let i = this.count
-                for (const p of line.points) {
-                    v[i++] = p.x
-                    v[i++] = p.y
-                    v[i++] = p.speed
-                    v[i++] = p.width
-                    v[i++] = p.direction
-                    v[i++] = p.pressure
+                if (!this.visit) {
+                    this.n(line !== null)
+                    if (line) this.line(line)
                 }
-                this.count = i
+                if (!line) return
                 this.id(line.timestamp)
                 const moveId = line.moveId ?? (block.emptyMoveId ? END_MARKER : null)
-                if (this.present(moveId)) this.id(moveId!)
+                if (this.visit ? line.moveId : this.present(moveId)) this.id(moveId!)
                 break
             }
             case 'sceneGroupItem':
@@ -733,6 +731,7 @@ class Projection {
                 this.id(block.nodeId!)
                 break
             case 'sceneGlyphItem': {
+                if (this.visit) return
                 const { glyph } = block
                 this.n(glyph !== null)
                 if (!glyph) return
@@ -751,6 +750,7 @@ class Projection {
                 break
             }
             case 'sceneTombstoneItem':
+                if (this.visit) return
                 this.n(block.extraValueData.length > 0)
                 if (!block.extraValueData.length) return
                 break
@@ -760,6 +760,11 @@ class Projection {
                 if (!image) return
                 this.stamp(image.uuid, uuid => this.bytes(uuid))
                 this.id(image.timestamp)
+                if (this.visit) {
+                    const origin = imageMoveOrigin(block.extraValueData)
+                    if (origin) this.id(origin)
+                    return
+                }
                 this.n(image.vertices.length)
                 for (const value of image.vertices) this.n(value)
                 this.n(image.indices.length)
@@ -773,13 +778,34 @@ class Projection {
         this.bytes(block.extraValueData)
     }
 
+    private line(line: Line) {
+        this.n(line.tool)
+        this.n(line.color)
+        this.n(line.thicknessScale)
+        this.n(line.startingLength)
+        this.n(line.points.length)
+        this.reserve(line.points.length * 6)
+        const v = this.values
+        let i = this.count
+        for (const p of line.points) {
+            v[i++] = p.x
+            v[i++] = p.y
+            v[i++] = p.speed
+            v[i++] = p.width
+            v[i++] = p.direction
+            v[i++] = p.pressure
+        }
+        this.count = i
+    }
+
     private text(block: RootTextBlock) {
         this.id(block.blockId)
         this.n(block.textItems.length)
         for (const item of block.textItems) {
-            this.id(item.itemId)
+            this.id(item.itemId, runLength(item, 1))
             this.id(item.leftId)
             this.id(item.rightId)
+            if (this.visit) continue
             this.n(item.deletedLength)
             const { value, valueWire } = item
             this.n(value !== null)
@@ -792,14 +818,14 @@ class Projection {
         this.n(block.text.styles.size)
         for (const [key, style] of block.text.styles) {
             const [slot, clock] = key.split(':').map(Number)
-            this.n(slot!)
-            this.n(clock!)
+            this.id(crdtId(slot!, clock!))
             this.scalar(style)
             this.bytes(style.extra ?? EMPTY)
         }
         this.n(block.text.posX)
         this.n(block.text.posY)
         const data = block.widthData, register = data?.register
+        if (this.visit) return register && this.id(register.timestamp)
         const width = data ? effectiveRootTextWidth(data.legacy, register?.value) : block.text.width
         const edited = !Object.is(width, block.text.width)
         this.n(edited || !data ? block.text.width : data.legacy)

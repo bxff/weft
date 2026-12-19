@@ -13,6 +13,9 @@ interface Native {
     split_lines(): number
     convert(width: number, height: number, landscape: boolean): number
     encode(): number
+    clock_last(slot: number, clock: number, span: number): number
+    reserve_clock(previous: number, count: number): number
+    free_slot(): number
     blank(): number
     layer(): number
     roots(): number
@@ -59,6 +62,15 @@ export function transfer(
     if (!ok) throw new Error(decoder.decode(data))
     return { data, numbers: new Float64Array(memory.buffer, api.values(1), api.value_count()) }
 }
+
+export function nextClock(previous: number, count = 1): number {
+    const first = Number.isSafeInteger(count) && native().reserve_clock(previous, count)
+    if (!first) throw new Error('Page clock exhausted')
+    return first
+}
+
+export function clockReader() { return native().clock_last }
+export function freeSlot(used: Uint8Array) { return transfer(used, [], api => api.free_slot()).numbers[0]! }
 
 export function effectiveRootTextWidth(legacy: number, registered = 0): number {
     return native().text_width(legacy, registered)

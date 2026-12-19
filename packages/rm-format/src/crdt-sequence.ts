@@ -28,6 +28,12 @@ export interface CrdtSequenceItem<T> {
     value: T
 }
 
+/** An absent value contributes no displayed characters. Its physical row
+ * still owns one ID. Strings use UTF-16 units, including surrogate tails. */
+export function runLength({ deletedLength, value }: CrdtSequenceItem<unknown>, absent = 0): number {
+    return deletedLength || (typeof value === 'string' ? value.length : value === null ? absent : 1)
+}
+
 export class CrdtSequence<T> {
     private items = new Map<string, CrdtSequenceItem<T>>()
 
@@ -149,7 +155,7 @@ export function toposortItems<T>(
         put(item.itemId)
         put(item.leftId)
         put(item.rightId)
-        rows[cursor++] = ranks ? 1 : item.deletedLength || (typeof item.value === 'string' ? item.value.length : 1)
+        rows[cursor++] = ranks ? 1 : runLength(item, 1)
     }
     const indices = sequence_order(rows, table, rejectCycles, !!ranks, scene)
     return Array.from(indices, i => items[i]!.itemId)

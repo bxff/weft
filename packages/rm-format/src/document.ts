@@ -13,7 +13,7 @@ import {
     type ReadOptions,
     type SceneLineItemBlock,
     type SceneImageItemBlock,
-    type AuthorIdsBlock,
+    visitBlockIds,
     blankPage,
     canonicalAuthor,
     layerBlocks,
@@ -25,13 +25,7 @@ import { type Line, type Image } from './scene-items.js'
 import { lww, type LwwValue } from './crdt-id.js'
 import { ROOT_ID, SceneSequence, SceneTree, buildTree, displayedRootTextBlock, resolvedNodes } from './scene-tree.js'
 import { sequenceAuthors } from './crdt-sequence.js'
-import { imageMoveOrigin, sceneStamps } from './codec.js'
-
-/** Check a whole edit before allocating its first ID. */
-function nextClock(previous: number, count = 1): number {
-    if (!Number.isSafeInteger(count) || count < 1 || previous + count >= RESERVED_CLOCK_FLOOR) throw new Error('Page clock exhausted')
-    return previous + 1
-}
+import { clockReader, freeSlot, nextClock } from './codec.js'
 
 export class RmDocument {
     readonly blocks: RmBlock[]
@@ -110,18 +104,12 @@ export class RmDocument {
         }
         // A later registration must not give unresolved old references a
         // new owner. This includes stamps, style keys and image move links.
-        const stamps = new Set<number>()
-        this.visitIds(id => stamps.add(id.part1))
-        let index = 1
-        while (merged.has(index) || reservedSlots?.has(index) || stamps.has(index)) index++
-        if (index > 0xffff) throw new Error('No author slots remain in the page')
-        let table: AuthorIdsBlock | null = null
-        for (const block of this.blocks) {
-            if (block.type === 'authorIds') {
-                table = block
-                break
-            }
-        }
+        const used = new Uint8Array(0x10000)
+        for (const slot of merged.keys()) used[slot] = 1
+        if (reservedSlots) for (const slot of reservedSlots) used[slot] = 1
+        visitBlockIds(this.blocks, id => { used[id.part1] = 1 })
+        const index = freeSlot(used)
+        let table = this.blocks.find(block => block.type === 'authorIds')
         if (!table) {
             table = {
                 type: 'authorIds', version: { min: 0, current: 0 },
@@ -138,88 +126,11 @@ export class RmDocument {
      * text anchors. Neither is part of the allocation clock. */
     maxClock(_authorIndex?: number): number {
         let max = this.clockFloor
-        this.visitIds((id, count = 1) => {
-            if (id.part1 === 0 && id.part2 >= RESERVED_CLOCK_FLOOR) return
-            max = Math.max(max, id.part2 + Math.max(1, count) - 1)
+        const last = clockReader()
+        visitBlockIds(this.blocks, ({ part1, part2 }, span = 1) => {
+            if (part2 > max || span > 1) max = Math.max(max, last(part1, part2, span))
         })
         return max
-    }
-
-    private visitIds(visit: (id: CrdtId, count?: number) => void): void {
-        for (const block of this.blocks) {
-            if ('itemId' in block) {
-                visit(block.parentId)
-                visit(block.itemId, block.deletedLength)
-                if (block.leftId) visit(block.leftId)
-                if (block.rightId) visit(block.rightId)
-            }
-            switch (block.type) {
-                case 'migrationInfo':
-                    visit(block.migrationId)
-                    break
-                case 'sceneTree':
-                    visit(block.treeId)
-                    visit(block.nodeId)
-                    visit(block.parentId)
-                    break
-                case 'treeNode':
-                    visit(block.nodeId)
-                    visit(block.label.timestamp)
-                    visit(block.visible.timestamp)
-                    if (block.anchorId) {
-                        visit(block.anchorId.timestamp)
-                        visit(block.anchorId.value)
-                    }
-                    if (block.anchorType) visit(block.anchorType.timestamp)
-                    if (block.anchorThreshold) visit(block.anchorThreshold.timestamp)
-                    if (block.anchorOriginX) visit(block.anchorOriginX.timestamp)
-                    break
-                case 'sceneInfo':
-                    visit(block.currentLayer.timestamp)
-                    visit(block.currentLayer.value)
-                    if (block.backgroundVisible) visit(block.backgroundVisible.timestamp)
-                    if (block.rootDocumentVisible) visit(block.rootDocumentVisible.timestamp)
-                    for (const stamp of sceneStamps(block.extraData)) visit(stamp)
-                    break
-                case 'sceneGroupItem':
-                    if (block.nodeId) visit(block.nodeId)
-                    break
-                case 'sceneLineItem':
-                    if (block.line) {
-                        visit(block.line.timestamp)
-                        if (block.line.moveId) visit(block.line.moveId)
-                    }
-                    break
-                case 'sceneImageInfo':
-                    for (const image of block.images) {
-                        visit(image.filename.timestamp)
-                        visit(image.flags.timestamp)
-                    }
-                    break
-                case 'sceneImageItem':
-                    if (block.image) {
-                        visit(block.image.timestamp)
-                        visit(block.image.uuid.timestamp)
-                        const first = imageMoveOrigin(block.extraValueData)
-                        if (first) visit(first)
-                    }
-                    break
-                case 'rootText':
-                    visit(block.blockId)
-                    if (block.widthData?.register) visit(block.widthData.register.timestamp)
-                    for (const item of block.textItems) {
-                        visit(item.itemId, item.deletedLength || (typeof item.value === 'string' ? item.value.length : 1))
-                        visit(item.leftId)
-                        visit(item.rightId)
-                    }
-                    for (const [key, style] of block.text.styles) {
-                        const [slot, clock] = key.split(':').map(Number)
-                        visit(crdtId(slot!, clock!))
-                        visit(style.timestamp)
-                    }
-                    break
-            }
-        }
     }
 
     /** Resolve just the root sequence without building an entire stroke tree. */

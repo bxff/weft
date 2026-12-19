@@ -411,6 +411,7 @@ export function setParagraphStyle(
 ): void {
     const block = doc.rootTextBlock
     if (!block) throw new Error('no root text')
+    checkTextIds(block)
     const ts = doc.nextId(opts.authorUuid)
     const key = crdtIdKey(anchorId)
     const extra = paragraphStyleWriteExtra(block.text.styles.get(key)?.extra, opts.extra, opts.indent)
