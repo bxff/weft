@@ -150,6 +150,8 @@ test('overlapping IDs from a scalar-counting writer remain readable without dest
     expect(textOf(copy)).toBe('🌱a')
     expect(() => insertText(copy, first, '!', { authorUuid: TABLET })).toThrow(/overlapping native text/i)
     expect(() => deleteText(copy, [first])).toThrow(/overlapping native text/i)
+    expect(() => setParagraphStyle(copy, crdtId(0, 0), ParagraphStyle.PLAIN, { authorUuid: TABLET }))
+        .toThrow(/overlapping native text/i)
     expect(copy.serialize()).toEqual(bytes)
 })
 

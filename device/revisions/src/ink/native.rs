@@ -15,7 +15,10 @@ pub(crate) use scene::{appended_to, extended_parent};
 mod text;
 
 use super::{block, field, number, pen_payload, require, tag, HEADER};
-use crate::codec::{prelude_frame, read_id, read_var as var, write_var};
+use crate::codec::{
+    clock_end, next_author_slot, prelude_frame, read_id, read_var as var, write_var,
+    CLOCK_LIMIT as LIMIT,
+};
 use images::{Placement, Registry};
 use indexmap::{IndexMap, IndexSet};
 use scene::acyclic;
@@ -28,7 +31,6 @@ type Uuid = [u8; 16];
 type Table = BTreeMap<Slot, Uuid>;
 const END: Key = (0, 0);
 const ROOT: Key = (0, 1);
-const LIMIT: u64 = (1 << 48) - 2;
 const MAX_BYTES: usize = 32 << 20;
 
 // Three input indexes and a result coexist in WASM. Bound decoded records
@@ -113,13 +115,13 @@ fn assign(
     reserved: &BTreeSet<Slot>,
 ) -> Option<Vec<(Slot, Uuid)>> {
     let mut present: BTreeSet<_> = table.values().copied().collect();
-    let mut available = 1..=Slot::MAX;
+    let mut last = 0;
     let mut extra = Vec::new();
     for name in names {
         if present.insert(name) {
-            let slot = available.find(|k| !table.contains_key(k) && !reserved.contains(k))?;
-            table.insert(slot, name);
-            extra.push((slot, name));
+            last = next_author_slot(last, |k| table.contains_key(&k) || reserved.contains(&k))?;
+            table.insert(last, name);
+            extra.push((last, name));
         }
     }
     Some(extra)
@@ -276,7 +278,7 @@ impl Links {
         let right = s.key(b, 0x4f)?;
         tag(b, 0x54)?;
         let deleted = number(b)?;
-        require(id != END && id.1 + u64::from(deleted.max(1)) <= LIMIT)?;
+        require(id != END && clock_end(id.1, deleted.into()) <= LIMIT)?;
         Some(Self {
             id,
             left,
@@ -496,7 +498,7 @@ impl<'a> Item<'a> {
         });
     }
     fn end(&self) -> u64 {
-        self.links.id.1 + u64::from(self.links.deleted.max(1))
+        clock_end(self.links.id.1, self.links.deleted.into())
     }
     fn erase(&self, header: Header) -> Self {
         Self {

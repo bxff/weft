@@ -347,6 +347,7 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
     let mut context = Context::default();
     let mut items = items::ItemsById::default();
     let mut text = Vec::new();
+    let mut witnessed_text = false;
     let mut registries = Vec::new();
     for source in sources {
         let mode = winner.combine(source.migration);
@@ -437,6 +438,14 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
             require(observed == source.records.evidence.text)?;
         }
         if let Some(mut t) = page.text {
+            witnessed_text = source.initial
+                && mode == Include::All
+                && page
+                    .order
+                    .iter()
+                    .filter(|r| matches!(r, Record::Text))
+                    .count()
+                    == 1;
             evidence
                 .text
                 .include(&mut t, &source.records.evidence.text, &table)?;
@@ -447,7 +456,13 @@ pub(super) fn join(sources: &[Source], mut usage: RangeUse) -> Option<Records> {
     if let Some(info) = &mut result.info {
         info.bind_size()?;
     }
-    result.text = Text::join(text, &table, &mut evidence.text)?;
+    let intact = witnessed_text && usage == RangeUse::Display && text.len() == 1;
+    result.text = Text::join(
+        text,
+        &table,
+        &mut evidence.text,
+        intact.then_some(&result.layers),
+    )?;
     result.images = Registry::join(registries, &table)?;
     result.items = items.finish(&table, &by_uuid, &mut evidence)?;
     result.unbound.retain(|id, _| {

@@ -69,34 +69,21 @@ export function* expandItem(
     item: CrdtSequenceItem<string | number>,
     scalarIds = false,
 ): Generator<CrdtSequenceItem<string | number>> {
-    if (item.deletedLength > 0) {
-        // deleted run: per-char tombstones keep the implicit ids alive for
-        // ordering and style anchoring
-        let leftId = item.leftId
-        let id = item.itemId
-        for (let k = 0; k < item.deletedLength; k++) {
-            const last = k === item.deletedLength - 1
-            const rightId = last ? item.rightId : crdtId(id.part1, id.part2 + 1)
-            yield { itemId: id, leftId, rightId, deletedLength: 1, value: '' }
-            leftId = id
-            id = rightId
-        }
-        return
-    }
-    if (typeof item.value === 'number') {
+    const deleted = item.deletedLength > 0
+    if (!deleted && typeof item.value === 'number') {
         yield item
         return
     }
-    // Native QString lengths and offsets count UTF-16 units. Keep the same
-    // two wire IDs for an astral character even after it is tombstoned.
-    const chars = scalarIds ? [...item.value] : item.value
-    if (chars.length === 0) return
+    // Keep tombstone origins and both clocks of a UTF-16 surrogate pair.
+    // Scalar offsets apply only to the historical recovery view.
+    const value = !deleted && typeof item.value === 'string' ? item.value : ''
+    const chars = scalarIds ? [...value] : value
+    const count = deleted ? item.deletedLength : chars.length
     let leftId = item.leftId
     let id = item.itemId
-    for (let k = 0; k < chars.length; k++) {
-        const last = k === chars.length - 1
-        const rightId = last ? item.rightId : crdtId(id.part1, id.part2 + 1)
-        yield { itemId: id, leftId, rightId, deletedLength: 0, value: chars[k]! }
+    for (let k = 0; k < count; k++) {
+        const rightId = k === count - 1 ? item.rightId : crdtId(id.part1, id.part2 + 1)
+        yield { itemId: id, leftId, rightId, deletedLength: deleted ? 1 : 0, value: chars[k] ?? '' }
         leftId = id
         id = rightId
     }

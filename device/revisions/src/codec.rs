@@ -4,6 +4,28 @@
 
 pub const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
 
+/// Two clocks are reserved for the system's text anchors.
+pub const CLOCK_LIMIT: u64 = (1 << 48) - 2;
+
+/// Exclusive end of a scene item or text run. A live item occupies at least one clock.
+pub fn clock_end(start: u64, span: u64) -> u64 {
+    start.saturating_add(span.max(1))
+}
+
+/// Check the whole edit before registering an author or assigning any IDs.
+pub fn reserve_clock(last: &mut u64, count: u64) -> Option<u64> {
+    let first = last.checked_add(1)?;
+    *last = last
+        .checked_add(count)
+        .filter(|&end| count > 0 && end < CLOCK_LIMIT)?;
+    Some(first)
+}
+
+/// Slots are local to a page. Skip both declared and unresolved references.
+pub fn next_author_slot(last: u16, occupied: impl Fn(u16) -> bool) -> Option<u16> {
+    (last.checked_add(1)?..=u16::MAX).find(|&s| !occupied(s))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reader {
     PaperPro326,

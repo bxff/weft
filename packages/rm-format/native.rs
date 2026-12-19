@@ -72,6 +72,29 @@ pub fn encode() -> bool {
 }
 
 #[no_mangle]
+pub fn clock_last(slot: f64, clock: f64, span: f64) -> f64 {
+    if slot == 0. && clock >= codec::CLOCK_LIMIT as f64 {
+        return 0.;
+    }
+    (codec::clock_end(clock as u64, span as u64) - 1) as f64
+}
+
+#[no_mangle]
+pub fn reserve_clock(previous: f64, count: f64) -> f64 {
+    codec::reserve_clock(&mut (previous as u64), count as u64).unwrap_or_default() as f64
+}
+
+#[no_mangle]
+pub fn free_slot() -> bool {
+    run(|input, output| {
+        let slot = codec::next_author_slot(0, |s| input.bytes.get(s as usize) != Some(&0))
+            .ok_or("No author slots remain in the page")?;
+        output.numbers.push(slot.into());
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub fn blank() -> bool {
     run(|input, output| {
         let name = input.bytes[..]

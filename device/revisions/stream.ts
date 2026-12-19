@@ -16,7 +16,12 @@ export type StreamKey = { library: string; relay: string; key: string }
 type Units = ReadonlyMap<string, Uint8Array>
 type Tx = { batch: EditSet; native?: Record<string, number>; modified?: number }
 type Input = { from?: string; kind?: string; guard?: Guard }
+export type ReplayProgress = {
+    verified?(stream: string, count: number): void
+    object?(id: string): void
+}
 export type Connection = {
+    replayProgress?: ReplayProgress | undefined
     store: KeyValueStorage
     token: (signal: AbortSignal) => Promise<string>
     signal?: AbortSignal | undefined
@@ -138,14 +143,13 @@ export class Stream {
     private serial: Promise<unknown> = Promise.resolve()
     private checkpoints = 0
     private sealedSinceCheckpoint = 0
-    private verification?: { tag: string; at: number }
+    private lastCheck?: { tag: string; at: number }
     private mismatch = false
     private needsRefill = false
     private appliedRepair: Uint8Array | null | undefined
     private repairs = 0
     get repairCount() { return this.repairs }
-    private diagnostic: Promise<void> | undefined
-    private diagnosticTimer: ReturnType<typeof setTimeout> | undefined
+    private requestedCheck: string | undefined
     policy = false
 
     constructor(private readonly key: StreamKey, readonly connection: Connection, private readonly source?: Stream) {
@@ -185,7 +189,6 @@ export class Stream {
     private get epochKey() { return 'v3/' + this.scope + '/changed' }
 
     close() {
-        clearTimeout(this.diagnosticTimer)
         if (this.stop.signal.aborted) return
         this.stop.abort()
         this.state.free()
@@ -240,11 +243,11 @@ export class Stream {
         return view
     }
 
-    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache = true, repair = false) {
+    async objects(ids: string[], given?: Units, allowNetwork = true, signal?: AbortSignal, cache: boolean | 'checkpoint' = true, repair = false) {
         const map = new Map<string, Uint8Array>()
         await parallel([...new Set(ids)], async id => {
             if (!hex.test(id)) throw Error('Invalid object reference')
-            let value = given?.get(id) ?? await this.cache.object(id)
+            let value = given?.get(id) ?? await (cache === 'checkpoint' ? this.cache.checkpointObject(id) : this.cache.object(id))
             if (!value && this.source) value = await this.source.cache.object(id)
             if (!value && this.connection.lineage) value = await this.connection.lineage.cache.object(id)
             if (repair && value && Vault.id(value) !== id) value = null
@@ -254,9 +257,10 @@ export class Stream {
                 const response = await source.request(source.path + 'objects/' + id, { signal: signal ?? null })
                 value = new Uint8Array(await network(() => response.arrayBuffer(), signal))
                 if (Vault.id(value) !== id) throw Error('Incorrect attachment')
+                if (value.byteLength) this.connection.replayProgress?.object?.(id)
                 // A save and all its objects are cached atomically by receive.
                 // Partial downloads must not displace a working offline book.
-                if (cache) await source.cache.cache(id, value).catch(() => {})
+                if (cache === true) await source.cache.cache(id, value).catch(() => {})
             }
             map.set(id, value)
         })
@@ -289,6 +293,7 @@ export class Stream {
             await this.cache.receive([save], objects, { repair })
             this.unsaved.delete(save.commitment)
         }
+        if (fresh) this.connection.replayProgress?.verified?.(this.scope, this.log.count())
     }
 
     private async resume(ids: string[], remote: boolean, signal?: AbortSignal) {
@@ -296,18 +301,21 @@ export class Stream {
         // A relay may still advertise the signed checkpoint that produced
         // the disagreement. This scope can use locally rebuilt ones instead.
         if (remote && this.appliedRepair) return
+        const epoch = this.epoch
         for (const id of ids) {
             try {
-                const material = await this.objects([id], undefined, remote, signal, false)
+                const material = await this.objects([id], undefined, remote, signal, 'checkpoint')
                 const manifest = material.get(id)!
                 const refs = this.log.checkpoint_objects(id, manifest)
-                const parts = await this.objects(refs, undefined, remote, signal, false)
+                const parts = await this.objects(refs, undefined, remote, signal, 'checkpoint')
                 for (const [k, v] of parts) material.set(k, v)
                 if (!await this.unchanged(this.appliedRepair ?? null) || this.log.count()) return
                 withBlobs(material, b => this.log.resume(id, b))
                 this.checkpoints = this.log.count()
                 this.sealedSinceCheckpoint = 0
-                if (remote) await this.cache.checkpoint(id, manifest, parts).catch(() => {})
+                if (remote && epoch !== undefined)
+                    await this.cache.checkpoint(id, manifest, parts, null, epoch).catch(() => {})
+                this.connection.replayProgress?.verified?.(this.scope, this.checkpoints)
                 return
             } catch {
                 signal?.throwIfAborted()
@@ -364,7 +372,12 @@ export class Stream {
                     if (!missing(this.have, fresh.have).length) this.adoptRepair(fresh, repaired)
                 } finally { fresh.close() }
             }
-            await this.resume(await this.cache.checkpoints(), false)
+            const snapshots = await this.cache.checkpoints()
+            await this.resume(snapshots, false)
+            // A sleeping tab can outlive both fallback generations. Retry
+            // a changed list once before replaying the cached suffix.
+            if (snapshots.length && !this.log.count() && !sameBytes(before, await this.store.get(this.epochKey)))
+                await this.resume(await this.cache.checkpoints(), false)
             const empty = !this.log.count()
             try {
                 await this.replay()
@@ -689,21 +702,40 @@ export class Stream {
 
     get disagreement() { return this.mismatch }
 
-    // Coalesce typing and pen gestures. A comparison and an optional
-    // checkpoint run after the edit is durably saved, off the write path.
+    // Coalesce a burst into one check of the latest confirmed selection.
+    // A new exchange during a check queues one more pass, never a second
+    // concurrent agreement or checkpoint upload.
     maintain() {
-        if (this.connection.guest || this.connection.shared || this.connection.lineage ||
-            this.signal.aborted || this.diagnostic || this.diagnosticTimer) return
+        if (this.connection.guest || this.connection.shared || this.connection.lineage || this.signal.aborted) return
         const tag = this.tag
-        if (this.verification?.tag === tag && Date.now() - this.verification.at < 60_000) return
-        this.diagnosticTimer = setTimeout(() => {
-            this.diagnosticTimer = undefined
-            if (this.signal.aborted || tag !== this.tag || tag !== this.log.tag()) return
-            const signal = AbortSignal.timeout(30_000)
-            this.diagnostic = this.verifyPeers(signal).then(async () => {
-                if (tag === this.tag && !this.disagreement) await this.checkpoint(signal)
-            }).catch(() => {}).finally(() => { this.diagnostic = undefined })
-        }, 1200)
+        if (this.lastCheck?.tag === tag && Date.now() - this.lastCheck.at < 60_000) return
+        const idle = this.requestedCheck === undefined
+        this.requestedCheck = tag
+        if (idle) void this.runMaintenance()
+    }
+
+    private async runMaintenance() {
+        await pause(this.signal, 1200)
+        const tag = this.requestedCheck
+        if (this.signal.aborted || tag !== this.tag || tag !== this.log.tag()) {
+            this.requestedCheck = undefined
+            return
+        }
+        const pass = new AbortController()
+        try {
+            const signal = AbortSignal.any([this.signal, pass.signal, AbortSignal.timeout(30_000)])
+            if (await this.verifyPeers(signal) === 'conflict') return
+            if (!signal.aborted && tag === this.tag && !this.disagreement) await this.checkpoint(signal)
+        } catch {
+            // Optional work. Retry on an ordinary exchange, without polling.
+        } finally {
+            // A failed parallel upload may leave other requests in flight.
+            pass.abort()
+            this.lastCheck = { tag, at: Date.now() }
+            const changed = tag !== this.requestedCheck
+            this.requestedCheck = undefined
+            if (changed) this.maintain()
+        }
     }
 
     async verifyPeers(signal?: AbortSignal) {
@@ -738,10 +770,7 @@ export class Stream {
             return matched ? 'checked' : 'waiting'
         }
         const verdict = compare(this.log)
-        if (verdict === 'waiting') {
-            this.verification = { tag: view.tag, at: Date.now() }
-            return verdict
-        }
+        if (verdict === 'waiting') return verdict
         if (verdict === 'conflict' || this.mismatch) {
             // Protect the local copy before the first fallible read. The
             // fresh log receives originals only, never a checkpoint. Cache
@@ -764,7 +793,6 @@ export class Stream {
                 }
             } finally { fresh.close() }
         }
-        this.verification = { tag: view.tag, at: Date.now() }
         return 'checked'
     }
 
@@ -772,8 +800,12 @@ export class Stream {
         if (this.connection.guest || this.connection.shared || this.connection.lineage || this.log.held() ||
             this.disagreement || this.unsaved.size || this.last?.tag !== this.log.tag() ||
             (this.log.count() < this.checkpoints + 256 && this.sealedSinceCheckpoint < 1024 * 1024)) return
+        const tag = this.last.tag
+        const current = () => !this.signal.aborted && !signal?.aborted && !this.disagreement &&
+            this.last?.tag === tag && this.log.tag() === tag
         const token = this.appliedRepair ?? null
-        if (!await this.unchanged(token)) return
+        if (!await this.unchanged(token) || !current()) return
+        const epoch = this.verifiedEpoch
         const coveredBytes = this.sealedSinceCheckpoint
         const index = this.log.checkpoint(randomKey(), this.generation)
         const info = JSON.parse(index.info())
@@ -781,15 +813,15 @@ export class Stream {
         const manifest = objects.get(info.id)!
         const count = this.log.count()
         await this.stage({ objects }, signal)
-        if (!await this.unchanged(token) || this.last?.tag !== this.log.tag() || this.log.count() !== count) return
+        if (!await this.unchanged(token) || !current() || this.log.count() !== count) return
         const accepted = await json<{ ok: boolean }>(await this.request(this.path + 'checkpoints', post(info, signal)))
         if (!accepted.ok) throw Error('Checkpoint not confirmed')
-        if (this.checkpoints >= count || !await this.unchanged(token)) return
+        if (this.checkpoints >= count || !await this.unchanged(token) || this.signal.aborted || signal?.aborted) return
         this.checkpoints = count
         // Edits made during the upload belong to the next interval.
         this.sealedSinceCheckpoint -= coveredBytes
         objects.delete(info.id)
-        await this.cache.checkpoint(info.id, manifest, objects, token)
+        if (epoch !== undefined) await this.cache.checkpoint(info.id, manifest, objects, token, epoch)
     }
 
     async prune(signal?: AbortSignal) {

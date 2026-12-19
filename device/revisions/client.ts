@@ -10,7 +10,7 @@ import type { PageJournal } from '../../packages/sync-engine/src/offline-session
 import { isPageOverlay, type OverlayDocument } from '../../packages/sync-engine/src/types'
 import init, { EditSet, Vault, Kind, create_api_key, parse_api_key, parse_recovery_key, read_directory, edit_listing, new_catalogue, document_pages, page_index, revise_pages, set_template, valid_image } from '../target/revisions/weft_revisions.js'
 import { IdbStorage, MemoryStorage, sameBytes, type KeyValueStorage } from '../../packages/sync-engine/src/storage'
-import { Stream, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
+import { Stream, type ReplayProgress, origin, json, post, randomKey, RelayUnavailable, TabletRequired, withBlobs } from './stream'
 import type { Allocation, Save, Sealed } from './browser'
 import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { OpenOptions } from './convert'
@@ -19,6 +19,7 @@ import { recent, type Cursor, type RecentSaves } from './recent'
 import { RotationRequest } from './rotation-request'
 
 export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
+type NotebookOpenOptions = OpenOptions & { replayProgress?: ReplayProgress | undefined }
 export type NotebookKey = { relay: string; library: string; key: string }
 export type PageSource = {
     docType: 'pdf' | 'epub'
@@ -1538,9 +1539,9 @@ export class Library {
         return waiting + held.size + branches.size
     }
 
-    async open(document: string, mode: Access | { pdf: Access } = 'online', stop?: AbortSignal) {
+    async open(document: string, mode: Access | { pdf: Access } = 'online', stop?: AbortSignal, replayProgress?: ReplayProgress) {
         this.#guard(document)
-        const item = await this.#open(document, mode, stop)
+        const item = await this.#open(document, mode, stop, undefined, replayProgress)
         try { this.#guard(document) }
         catch (error) { item.book.close(); throw error }
         return item
@@ -1617,10 +1618,10 @@ export class Library {
 
     // Open the last saved version for inspection without adopting local
     // drafts, advancing reading position or granting write access.
-    async previewTrash(document: string, mode: Access = 'online', signal?: AbortSignal) {
+    async previewTrash(document: string, mode: Access = 'online', signal?: AbortSignal, replayProgress?: ReplayProgress) {
         const allowed = () => this.#current.trash.has(document) && !this.#current.excluded.has(document)
         if (!allowed()) throw Error('Not in Trash')
-        const item = await this.#open(document, { preview: mode }, signal)
+        const item = await this.#open(document, { preview: mode }, signal, undefined, replayProgress)
         if (allowed()) return item
         item.book.close()
         throw Error('Trash changed')
@@ -1628,7 +1629,7 @@ export class Library {
 
     // Key checks and rotation must include previously synced history even
     // for excluded notebooks. Writes still require the current selection.
-    async #open(document: string, mode: OpenMode = 'online', stop?: AbortSignal, scratch?: MemoryStorage) {
+    async #open(document: string, mode: OpenMode = 'online', stop?: AbortSignal, scratch?: MemoryStorage, replayProgress?: ReplayProgress) {
         const { key: { relay }, entries, token, store, signal } = this.#current
         const entry = entries.find(item => item.document === document)
         if (!entry?.book) throw Error('Unknown notebook')
@@ -1637,7 +1638,7 @@ export class Library {
         const file = JSON.stringify({ version: 1, document, relay, library, key, revision })
         const local = this.#children.signal
         const lifetime = AbortSignal.any([local, ...signal ? [signal] : [], ...stop ? [stop] : []])
-        const child = await Notebook.recover(file, relay, token, scratch ?? store, lifetime, mode, { generation: this.generation }).catch(async error => {
+        const child = await Notebook.recover(file, relay, token, scratch ?? store, lifetime, mode, { generation: this.generation, replayProgress }).catch(async error => {
             if (error instanceof TabletRequired && !lifetime.aborted) await this.#readWindow()
             throw error
         })
@@ -2073,10 +2074,10 @@ export class Notebook {
         catch (error) { s.close(); throw error }
     }
 
-    static async open(key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal,access:OpenMode='local',options:OpenOptions={}) {
+    static async open(key:NotebookKey,token:Token,store:KeyValueStorage,signal?:AbortSignal,access:OpenMode='local',options:NotebookOpenOptions={}) {
         const preview=typeof access!=='string' && 'preview' in access
         const mode=typeof access==='string' ? access : preview ? access.preview : access.pdf
-        const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation }
+        const connection={ store,token:(s:AbortSignal)=>credential(token,s),signal,generation:options.generation,replayProgress:options.replayProgress }
         const stream=new Stream(key,connection)
         const book=new Notebook(key,stream,preview)
         try {
@@ -2127,7 +2128,7 @@ export class Notebook {
 
     // The relay comes from the user's connection settings. A file must never
     // choose the destination for the caller's access token.
-    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online', options:OpenOptions = {}) {
+    static async recover(file: string, relay: string, token: Token, store: KeyValueStorage, signal?: AbortSignal, mode: OpenMode = 'online', options:NotebookOpenOptions = {}) {
         const invalid = Error('Invalid notebook key file')
         const { library, key, document, revision } = readKey(file, relay)
         if (!document) throw invalid

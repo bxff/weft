@@ -43,6 +43,7 @@ struct List {
     nodes: Vec<Node>,
     starts: BTreeMap<Id, usize>,
     head: usize,
+    tail_erase: Option<(Id, Id)>,
 }
 
 impl List {
@@ -126,6 +127,27 @@ impl List {
         let item = self.nodes[i].item;
         let left = self.find(item.left);
         let mut right = self.find(item.right);
+        if let Some((_, target)) = self.tail_erase.filter(|&(id, _)| id == item.id) {
+            // At the last clock C96090 returns the unsplit node. C9F1B4
+            // takes its predecessor and the forward scan finds this same
+            // node immediately. Keep both original links for later siblings.
+            if left == END
+                || left == self.head
+                || right != left
+                || self.nodes[left].item.id != target
+                || target.1.checked_add(self.nodes[left].item.len - 1) != item.left.map(|id| id.1)
+            {
+                return Err("Missing text erase target");
+            }
+            let mut prev = self.head;
+            while self.nodes[prev].next != left {
+                prev = self.nodes[prev].next;
+                if prev == END {
+                    return Err("Missing native predecessor");
+                }
+            }
+            return self.link(prev, i);
+        }
         if left != END && right == left {
             let after = item.left.unwrap();
             if item.right.unwrap().1 > after.1 {
@@ -211,7 +233,9 @@ impl List {
         {
             let left = self.find(node.item.left);
             let right = self.find(node.item.right);
-            if (left != END && self.nodes[left].seen >= node.seen)
+            if (left != END
+                && self.tail_erase.is_none_or(|(id, _)| id != node.item.id)
+                && self.nodes[left].seen >= node.seen)
                 || (right != END && !node.right_before_left && self.nodes[right].seen <= node.seen)
             {
                 return Err("Cyclic CRDT sequence origins");
@@ -226,8 +250,10 @@ fn integrate(
     order: &mut [usize],
     stored: &[usize],
     native_text: bool,
+    tail_erase: Option<(Id, Id)>,
 ) -> Result<List, &'static str> {
     let mut list = List {
+        tail_erase,
         head: END,
         nodes: items
             .into_iter()
@@ -283,7 +309,7 @@ fn replay(
     native_text: bool,
 ) -> Result<Vec<usize>, &'static str> {
     let count = items.len();
-    let mut list = integrate(items, order, &[], native_text)?;
+    let mut list = integrate(items, order, &[], native_text, None)?;
     let mut out = Vec::with_capacity(count);
     let mut cursor = list.head;
     let mut position = 0;
@@ -408,19 +434,44 @@ pub struct Run {
 /// operations. The result includes all parts of a split run, including
 /// erased portions, without enumerating its clocks.
 pub fn sequence_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
-    ordered_runs(source, stored, false)
+    ordered_runs(source, stored, false, None, None)
 }
 
 /// Chronological native text uses a directional right lookup. A witnessed
 /// snapshot or an unverified combination of repeated roots stays strict.
 pub fn native_text_runs(source: &[Item], stored: &[usize]) -> Result<Vec<Run>, &'static str> {
-    ordered_runs(source, stored, stored.is_empty())
+    ordered_runs(source, stored, stored.is_empty(), None, None)
+}
+
+// Only the page reader can prove the value types of the erased row
+// and its target. Ordinary scene and text sequences remain strict.
+pub fn native_tail_erase(
+    source: &[Item],
+    erased: Id,
+    target: Id,
+) -> Result<Vec<Run>, &'static str> {
+    // The browser coalesces reciprocal character links before replay.
+    // It can place this hidden row on the opposite side of the target.
+    // Reject any effect on the order of the remaining positions.
+    let native = ordered_runs(source, &[], true, Some((erased, target)), None)?;
+    let browser = ordered_runs(source, &[], true, None, Some(erased))?;
+    let visible = |r: &&Run| source[r.index].id != erased;
+    if !native
+        .iter()
+        .filter(visible)
+        .eq(browser.iter().filter(visible))
+    {
+        return Err("Unstable text erase order");
+    }
+    Ok(native)
 }
 
 fn ordered_runs(
     source: &[Item],
     stored: &[usize],
     native_text: bool,
+    tail_erase: Option<(Id, Id)>,
+    browser_erase: Option<Id>,
 ) -> Result<Vec<Run>, &'static str> {
     let mut pinned = vec![false; source.len()];
     for &i in stored {
@@ -476,7 +527,7 @@ fn ordered_runs(
             })
             .collect());
     }
-    let mut list = integrate(items, &mut order, stored, native_text)?;
+    let mut list = integrate(items, &mut order, stored, native_text, tail_erase)?;
     let mut out = Vec::with_capacity(source.len());
     let mut cursor = list.head;
     let mut position = 0;
@@ -507,11 +558,12 @@ fn ordered_runs(
         cursor = node.next;
     }
     list.validate(|id| {
-        !stored.is_empty()
-            && by_id
-                .range(..=id)
-                .next_back()
-                .is_some_and(|(_, &i)| pinned[i])
+        browser_erase == Some(id)
+            || (!stored.is_empty()
+                && by_id
+                    .range(..=id)
+                    .next_back()
+                    .is_some_and(|(_, &i)| pinned[i]))
     })?;
     Ok(out)
 }

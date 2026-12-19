@@ -1,8 +1,9 @@
 import { downloadBytes } from '../download'
 import { PaperProInk } from './PaperProInk'
+import { DeviceTextDraft } from './DeviceTextDraft'
 import { DetachedActions } from './DetachedActions'
 
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import { createPortal } from 'react-dom'
 import { Eye, EyeOff } from 'lucide-react'
@@ -483,6 +484,7 @@ export interface TldrawAppProps {
     notebook: NotebookPage
     onController: (controller: StudioController | null) => void
     menuTarget?: HTMLElement | undefined
+    draftTarget?: HTMLElement | undefined
     suspended?: boolean
     inline?: boolean
     failed?: (message: string) => void
@@ -490,12 +492,13 @@ export interface TldrawAppProps {
 
 const fonts = new ProjectionFontLoader(editorAssets.fonts)
 
-export function TldrawApp({ pageId, notebook, onController, menuTarget, suspended, inline, failed }: TldrawAppProps) {
+export function TldrawApp({ pageId, notebook, onController, menuTarget, draftTarget, suspended, inline, failed }: TldrawAppProps) {
     const [failure, setFailure] = useState('')
     const preview = !!notebook.preview
     const [hiddenText, setHiddenText] = useState(false)
     const [conflictDraft, setConflict] = useState<DeviceTextConflict | null>(null)
     const [draftCopied, setDraftCopied] = useState(false)
+    const discardedWhileReadOnly = useRef(false)
     const [canvasPage, setCanvasPage] = useState<PageGeometry | null>(null)
     const [editor, setEditor] = useState<Editor | null>(null)
     const controller = useMemo(() => new StudioController({
@@ -525,7 +528,16 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
         // A new page can mount inside a modal switch. The SDK also blocks
         // its initial createShapes calls while read-only. Keep the surface
         // inert until it is populated, then suspend interactive editing.
-        if (!editor || !suspended || pageBlocked) return
+        if (!editor || pageBlocked) return
+        if (!suspended) {
+            // SDK shape updates are ignored in read-only mode. Repaint the
+            // existing journal text when the owner restores this notebook.
+            if (discardedWhileReadOnly.current && !preview && notebook.current()) {
+                discardedWhileReadOnly.current = false
+                controller.syncDeviceTextShape()
+            }
+            return
+        }
         editor.blur()
         editor.updateInstanceState({ isReadonly: true })
         return () => {
@@ -536,7 +548,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             // Leave DOM focus where the browser restored it.
             if (!preview) editor.focus({ focusContainer: false })
         }
-    }, [editor, suspended, preview, pageBlocked])
+    }, [editor, suspended, preview, pageBlocked, controller, notebook])
 
     // Carry only drawing preferences between pages, never shapes or Undo.
     useLayoutEffect(() => {
@@ -656,36 +668,21 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             </div>
         </div>
     )
+    const ownerTarget = draftTarget && conflictDraft && suspended && !preview && !pageBlocked && !notebook.sharedEditor && notebook.current()
+        ? draftTarget : undefined
+    const conflict = conflictDraft && (
+        <DeviceTextDraft draft={conflictDraft} copied={draftCopied}
+            copy={() => { if (notebook.current()) void copyConflictDraft() }}
+            edit={suspended ? undefined : () => controller.editDeviceTextDraft()}
+            discard={() => {
+                if (!notebook.current()) return
+                discardedWhileReadOnly.current = !!ownerTarget
+                controller.useCurrentDeviceText()
+            }} />
+    )
     const dock = (
         <div className="wf-dock" role="document" inert={pageBlocked}>
-        {conflictDraft && (
-            <div data-testid="device-text-conflict" className="wf-panel">
-                <div role="alert" className="wf-panel-head">
-                    {conflictDraft.problem ? 'Couldn’t save device text' : 'Device text changed'}
-                </div>
-                <div className="wf-panel-body" style={panelProse}>
-                    <p>{conflictDraft.problem ?? 'Another device or tab changed this text. Copy your draft before discarding it, then reapply the edits you want.'}</p>
-                    <p>This draft isn’t saved on this device. Copy it before closing this tab.</p>
-                    <textarea
-                        aria-label="Your unsaved device text"
-                        readOnly
-                        value={conflictDraft.text}
-                        onFocus={(event) => event.currentTarget.select()}
-                    />
-                    <div>
-                        {conflictDraft.editable && (
-                            <button type="button" onClick={() => controller.editDeviceTextDraft()}>Edit draft</button>
-                        )}{' '}
-                        <button type="button" onClick={() => void copyConflictDraft()}>
-                            {draftCopied ? 'Copied' : 'Copy draft'}
-                        </button>{' '}
-                        <button type="button" onClick={() => controller.useCurrentDeviceText()}>
-                            Discard my draft
-                        </button>
-                    </div>
-                </div>
-            </div>
-        )}
+        {!ownerTarget && conflict}
         {textNotice}
         <LayersPanel controller={controller} />
         {panel}
@@ -697,6 +694,7 @@ export function TldrawApp({ pageId, notebook, onController, menuTarget, suspende
             className={'wf-editor-surface inset-0 ' + (inline ? 'absolute' : 'fixed')}
             data-testid="editor-root"
         >
+            {ownerTarget && conflict && createPortal(conflict, ownerTarget)}
             <div
                 style={{ position: 'absolute', inset: 0 }}
                 inert={pageBlocked}

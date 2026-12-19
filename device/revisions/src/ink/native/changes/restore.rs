@@ -1,6 +1,7 @@
 //! Restore the confirmed selection by adding a new edit. Never roll back the
 //! native author clocks or replace the page under a peer's later ink.
 use super::*;
+use crate::codec::reserve_clock;
 
 // Restore generations belong to individual positions. Earlier revivals of
 // some other character must not advance the generation of this character.
@@ -27,8 +28,7 @@ impl Restore {
     }
 
     pub(in crate::ink::native) fn next(&mut self) -> Option<Key> {
-        self.clock = self.clock.checked_add(1)?;
-        (self.clock < LIMIT).then_some((self.author, self.clock))
+        Some((self.author, reserve_clock(&mut self.clock, 1)?))
     }
 
     pub(in crate::ink::native) fn allocate(&mut self, old: Key, len: u64) -> Option<Key> {
@@ -38,9 +38,7 @@ impl Restore {
             .map_or((self.author, &mut self.clock), |(slot, clock)| {
                 (*slot, clock)
             });
-        let id = (slot, clock.checked_add(1)?);
-        *clock = clock.checked_add(len)?;
-        require(len > 0 && *clock < LIMIT)?;
+        let id = (slot, reserve_clock(clock, len)?);
         let id = self.record_id(id);
         for offset in 0..len {
             let prior = (old.0, old.1 + offset);
@@ -189,6 +187,20 @@ impl Restore {
     }
 
     fn restore_node<'a>(&mut self, node: &mut Node<'a>, target: &Node<'a>) -> Option<()> {
+        // An authenticated older SceneInfo may predate the orientation
+        // register. Preserve the first assignment and its native stamp.
+        // A missing field never resets one that is already present.
+        if self.imported
+            && node.header[3] == 13
+            && node.header == target.header
+            && node.header[0] == 0
+            && node.extra.is_empty()
+            && !node.fields.contains_key(&0x9c)
+        {
+            if let Some(&orientation) = target.fields.get(&0x9c).filter(|r| r.stamp.1 > 0) {
+                node.fields.insert(0x9c, orientation);
+            }
+        }
         require(node.extra == target.extra && node.fields.keys().eq(target.fields.keys()))?;
         let stamped_size = node.fields.contains_key(&0x8c);
         for (&code, reg) in &mut node.fields {
@@ -612,4 +624,40 @@ fn restore(
         .map(|(old, new)| (portable(old), portable(new)))
         .collect();
     Some((bytes, remapped))
+}
+
+#[test]
+fn only_an_imported_scene_can_gain_an_assigned_orientation() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/ferrari-text-sizes-numbered.rm"
+    ));
+    let names = authors(bytes).unwrap();
+    let slots = Slots::new(&names, &names).unwrap();
+    let mut info = Page::read(bytes, &slots).unwrap().info.unwrap();
+    info.bind_size().unwrap();
+    let mut earlier = info.clone();
+    assert!(earlier.fields.remove(&0x9c).unwrap().stamp.1 > 0);
+    let mut state = Restore {
+        prior: vec![],
+        used: Ranges::new(),
+        author: 0,
+        clock: 0,
+        records: None,
+        anchored: false,
+        imported: false,
+        remapped: BTreeMap::new(),
+    };
+    assert!(state.restore_node(&mut earlier.clone(), &info).is_none());
+    state.imported = true;
+    assert!(state.restore_node(&mut info.clone(), &earlier).is_none());
+    // An author slot alone does not establish an assignment.
+    for stamp in [END, (1, 0)] {
+        let mut unset = info.clone();
+        unset.fields.get_mut(&0x9c).unwrap().stamp = stamp;
+        assert!(state.restore_node(&mut earlier.clone(), &unset).is_none());
+        state.restore_node(&mut unset.clone(), &unset).unwrap();
+    }
+    state.restore_node(&mut earlier, &info).unwrap();
+    assert!(earlier == info);
 }
