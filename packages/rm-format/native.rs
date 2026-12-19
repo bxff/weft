@@ -266,6 +266,27 @@ pub fn scene_stamps() -> bool {
     })
 }
 
+/// Pure scalar operation: callers may still be copying a decoded page.
+#[no_mangle]
+pub fn text_width(legacy: f64, registered: f64) -> f64 {
+    codec::roots::display_width(legacy, registered)
+}
+
+/// One (dense author index, clock) pair per physical run. Missing author
+/// slots display as the system UUID, as for the other read-only projections.
+#[no_mangle]
+pub fn stored_text_order() -> bool {
+    run(|input, output| {
+        let authors = input.bytes.as_chunks::<16>().0;
+        let ids = input.numbers.chunks_exact(2).map(|id| {
+            let uuid = authors.get(id[0] as usize).copied().unwrap_or_default();
+            order::Id(uuid, id[1] as u64)
+        });
+        output.numbers.push(f64::from(codec::roots::stored(ids)));
+        Ok(())
+    })
+}
+
 /// One transfer for every physical root. The UUID table uses dense indices,
 /// including the system UUID at zero. Negative lengths denote erasures.
 #[no_mangle]
@@ -284,6 +305,8 @@ pub fn roots() -> bool {
                 .ok_or("Missing text author")?;
             Ok::<_, &'static str>(Id(*actor, next(it)? as u64))
         };
+        let origin = [next(&mut numbers)?, next(&mut numbers)?];
+        let legacy = next(&mut numbers)?;
         let mut frames = Vec::new();
         while let Some(&runs) = numbers.next() {
             let styles = next(&mut numbers)? as usize;
@@ -312,10 +335,18 @@ pub fn roots() -> bool {
             frames.push(frame);
         }
         let view = assemble(&frames)?;
+        let geometry = view.geometry(&frames);
+        let legacy = geometry.legacy.map_or(legacy, f64::from);
+        let width = view
+            .width
+            .and_then(|i| frames[i].width)
+            .map_or(legacy, |(_, value)| text_width(legacy, f64::from(value)));
         let out = &mut output.numbers;
+        out.extend(geometry.origin.unwrap_or(origin));
         out.extend([
+            legacy,
+            width,
             view.width.map_or(-1., |i| i as f64),
-            view.center as u8 as f64,
             view.styles.len() as f64,
         ]);
         for (frame, style) in view.styles {

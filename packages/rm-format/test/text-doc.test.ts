@@ -158,6 +158,60 @@ describe('rootTextCharPositions', () => {
     })
 })
 
+test('repeated roots keep displayed and physical widths distinct through edits and reopen', () => {
+    const authorUuid = '13370000-0000-4000-8000-000000000001'
+    function column(clock: number, legacy: number, value: number, width: number) {
+        const doc = RmDocument.empty(authorUuid)
+        createRootText(doc, { posX: -410, posY: 250, width })
+        const extraData = new Uint8Array()
+        const register = { timestamp: crdtId(1, clock), value, extraData }
+        doc.rootTextBlock!.widthData = { legacy, register, extraData }
+        return doc
+    }
+    for (const [first, posX, posY, legacy] of [
+        // A new register changes the fallback and recenters from its raw value.
+        [column(101, 936, 700, 700), 100, 234, -200],
+        // Equal nonpositive values retain the first column's raw geometry.
+        [column(101, -100, -200, 0), -410, 250, -100],
+    ] as const) {
+        first.blocks.push(column(102, 936, -200, 936).rootTextBlock!)
+        const bytes = first.serialize()
+        const doc = RmDocument.parse(bytes)
+        const expected = {
+            text: { posX, posY, width: 0 },
+            widthData: { legacy, register: { timestamp: crdtId(1, 102), value: -200 } },
+        }
+        expect(doc.rootTextBlock).toMatchObject(expected)
+        expect(doc.serialize()).toEqual(bytes)
+        insertText(doc, null, 'A', { authorUuid })
+        expect(doc.rootTextBlock).toMatchObject(expected)
+        expect(RmDocument.parse(doc.serialize()).rootTextBlock).toMatchObject(expected)
+    }
+})
+
+test('a repeated width with an unknown field cannot be consolidated by a text edit', () => {
+    const authorUuid = '13370000-0000-4000-8000-000000000001'
+    for (const insideRegister of [true, false]) {
+        const doc = RmDocument.empty(authorUuid)
+        createRootText(doc)
+        const peer = RmDocument.empty(authorUuid)
+        createRootText(peer, { width: 700 })
+        const root = peer.rootTextBlock!
+        const extension = Uint8Array.of(0x31, 67)
+        const empty = new Uint8Array()
+        root.widthData = {
+            legacy: 936,
+            register: { timestamp: crdtId(1, 100), value: 700, extraData: insideRegister ? extension : empty },
+            extraData: insideRegister ? empty : extension,
+        }
+        doc.blocks.push(root)
+        const bytes = doc.serialize()
+        const parsed = RmDocument.parse(bytes)
+        expect(() => insertText(parsed, null, 'A', { authorUuid })).toThrow('Unsupported repeated native text fields')
+        expect(parsed.serialize()).toEqual(bytes)
+    }
+})
+
 test('direct text edits consolidate repeated roots while retaining the first record’s fields', () => {
     const authorUuid = '13370000-0000-4000-8000-000000000001'
     const doc = RmDocument.empty(authorUuid)

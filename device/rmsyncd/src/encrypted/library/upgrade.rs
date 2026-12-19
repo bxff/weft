@@ -169,7 +169,11 @@ impl Upgrade {
             Ok(Some(book)) => book,
             Ok(None) => return,
             Err(e) => {
-                eprintln!("Encrypted local upgrade pending: {}", e.kind());
+                eprintln!(
+                    "Encrypted local upgrade pending: {}{}",
+                    e.kind(),
+                    pending_reason(&e)
+                );
                 return;
             }
         };

@@ -18,12 +18,13 @@ export function archiveFile(dir: string, name: string): ArchiveFile {
 
 /** The latest independent restore drill, never the existence of a scheduled job,
  * attests which scopes are eligible. Missing or replaced files suspend offload. */
-export async function verifiedBackup(tx: SQL, dir: string | undefined): Promise<string | null> {
+export async function verifiedBackup(tx: SQL, dir: string | undefined, expected?: readonly string[]): Promise<string | null> {
   if (!dir) return null;
   const value = await config(tx, "verified_backup");
   if (!value) return null;
   try {
     const { id, files } = JSON.parse(value) as Recovery;
+    if (expected && (files.length !== expected.length || files.some((file, i) => file.name !== expected[i]))) return null;
     if (id && files.length && files.every(({ name, bytes, modified }) => {
       const file = archiveFile(dir, name);
       return file.bytes === bytes && file.modified === modified;

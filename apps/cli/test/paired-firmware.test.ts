@@ -32,6 +32,7 @@ esac
         expect(run(folder, early).exitCode).toBe(0)
         expect(readlinkSync(join(early, 'rm-sync.service'))).toBe('/dev/null')
         const service = readFileSync(join(early, 'weft.service'), 'utf8')
+        expect(service).toContain('CPUWeight=25\nIOWeight=25')
         expect(service).toContain('After=xochitl.service dbus.service home.mount')
         expect(service).toContain(`--paired-profile ${paired.deployment}/profile.json --cloud-config ${paired.config}`)
         expect(service).not.toContain('--ota-survival')

@@ -8,12 +8,12 @@ description: Work with native pages, back up tablet files and install a companio
 <a id="read-and-write-a-rm-page"></a>
 [`@bxff/rm-format`](https://www.npmjs.com/package/@bxff/rm-format) reads and writes standalone reMarkable v6 pages. Install it with `npm install @bxff/rm-format` and [try the Node.js example](https://github.com/bxff/weft/tree/main/packages/rm-format). For whole notebooks and their history, use the [encrypted SDK](/docs/api#sdk).
 
-Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.8` for commands or `bunx @bxff/weft@0.1.8 restore --help` for restore options.
+Use [`@bxff/weft`](https://www.npmjs.com/package/@bxff/weft) for native USB backups. Run `bunx @bxff/weft@0.1.9` for commands or `bunx @bxff/weft@0.1.9 restore --help` for restore options.
 
 Turn on the USB web interface on your tablet. Choose a new backup folder.
 
 ```sh
-bunx @bxff/weft@0.1.8 backup --output "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.9 backup --output "$HOME/reMarkable backup"
 ```
 
 Before a factory reset, follow the [USB setup guide](/install#backup) to compare the backup with your tablet. **Stop if the check fails.** USB can back up a file too large to put back. The entire upload, including the compressed `.rmdoc` and multipart headers, must fit below 100,000,000 bytes. Duplicate folder paths can also prevent a restore.
@@ -21,13 +21,13 @@ Before a factory reset, follow the [USB setup guide](/install#backup) to compare
 Keep the tablet connected and close the USB library tab before running this check.
 
 ```sh
-bunx @bxff/weft@0.1.8 restore --before-reset --input "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.9 restore --before-reset --input "$HOME/reMarkable backup"
 ```
 
 After a reset, recreate the original folders on the tablet and restore from the verified backup.
 
 ```sh
-bunx @bxff/weft@0.1.8 restore --input "$HOME/reMarkable backup"
+bunx @bxff/weft@0.1.9 restore --input "$HOME/reMarkable backup"
 ```
 
 See [Restore and check your notebooks](/install#restore) for folder options. For another backup, use a new folder. [Repeat a USB backup](https://github.com/bxff/weft/blob/main/apps/cli/BACKUP.md#repeat-a-usb-backup) explains how to reuse unchanged data on supported drives.
@@ -55,22 +55,24 @@ Install Bun, Node.js 22.2 or later, OpenSSH and a recent [GitHub CLI](https://cl
 Follow [tablet setup](/install) for the backup, reset and SSH instructions. On a **new or reset tablet**, run this command from Terminal. If you host Weft yourself, replace `https://weft.page` with your site’s address. For reMarkable 1 or 2, add `--experimental-rm2` after `setup` in every install or update command.
 
 ```sh
-bunx @bxff/weft@0.1.8 setup --connect https://weft.page --release tablet-v0.3.0 --no-auto-reinstall
+bunx @bxff/weft@0.1.9 setup --connect https://weft.page --release tablet-v0.3.1 --no-auto-reinstall
 ```
 
 Open the private link on this computer, unlock Library and choose **Connect tablet**. If your browser blocks the connection, save the tablet profile and replace `--connect https://weft.page` with `--profile ~/Downloads/tablet.json`.
 
-Verified releases require `--no-auto-reinstall`. The installer rejects older verified releases and changed copies of the same release. After a firmware update, run `bunx @bxff/weft@0.1.8 doctor` over USB and reinstall if needed.
+Verified releases require `--no-auto-reinstall`. The installer rejects older verified releases and changed copies of the same release. After a firmware update, run `bunx @bxff/weft@0.1.9 doctor` over USB and reinstall if needed.
 
 ## Update an encrypted tablet
 
-**Keep the existing profile and history.** Leave Developer Mode on and skip the factory reset. Connect over USB. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first with `bunx @bxff/weft@0.1.8 setup --weft-only`.
+Use the same release for both sync modes. Version 0.3.1 can read the earlier local history. After it converts a page restored by an older tablet, downgrading can leave that tablet unable to open its local history.
+
+**Keep the existing profile and history.** Leave Developer Mode on and skip the factory reset. Connect over USB. If you use [paired sync](/docs/paired-sync#return-to-weft-alone), switch to Weft alone first with `bunx @bxff/weft@0.1.9 setup --weft-only`.
 
 To update the companion, run these commands without `--connect` or `--profile`.
 
 ```sh
-bunx @bxff/weft@0.1.8 setup --release tablet-v0.3.0 --no-auto-reinstall
-bunx @bxff/weft@0.1.8 doctor
+bunx @bxff/weft@0.1.9 setup --release tablet-v0.3.1 --no-auto-reinstall
+bunx @bxff/weft@0.1.9 doctor
 ```
 
 Keep the tablet online until the offline history check finishes. If access expired, [reconnect the same tablet](/docs/self-hosting#reconnect-a-tablet) and add `--profile ~/Downloads/updated-tablet.json` to the update command.
@@ -78,7 +80,7 @@ Keep the tablet online until the offline history check finishes. If access expir
 If you switched off paired sync, resume it with the same release and the original paired profile.
 
 ```sh
-bunx @bxff/weft@0.1.8 setup --paired-profile paired.json --release tablet-v0.3.0 --no-auto-reinstall
+bunx @bxff/weft@0.1.9 setup --paired-profile paired.json --release tablet-v0.3.1 --no-auto-reinstall
 ```
 
 ## Build from source

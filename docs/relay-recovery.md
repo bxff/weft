@@ -60,9 +60,14 @@ For direct installs, run `seed` once and `scheduled` every six hours as the clus
 bun --no-env-file apps/cloud/src/backup.ts seed
 bun --no-env-file apps/cloud/src/backup.ts scheduled
 bun --no-env-file apps/cloud/src/backup.ts verify
+bun --no-env-file apps/cloud/src/backup.ts verify-wal
 ```
 
 The first scheduled run can create a missing initial seed. Later runs transfer changed blocks, reconstruct the chain locally and boot an isolated copy before issuing verification receipts. A scheduled run combines the chain after 28 incrementals. `incremental` and `combine` are also available separately. No command prunes a published ancestor or WAL segment. Monitor `pg_stat_archiver`, backup logs, free disk, WAL growth and scratch space. Keep every file needed by a retained recovery receipt.
+
+After verifying a backup, run `verify-wal` with the relay online to check the configured archive. It switches WAL, replays the current chain through a new named point on an isolated copy and verifies the recovered data. The result reports the timeline and WAL position. Writers can continue throughout. The check leaves credentials and backup receipts unchanged and discards its copy.
+
+The result covers commits through that point only. It cannot authorize a writable restore or prove that later writes survived a sudden loss of the primary. Verify the off-host copy, deletion evidence and transfer receipts separately. For a planned replacement, follow [Replay before reopening](#replay-before-reopening).
 
 ## Manual database service maintenance
 

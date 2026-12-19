@@ -57,7 +57,14 @@ impl Log {
         }
         let later = missing(&self.index.have, &frozen)?;
         let current = self.background(&frozen)?.ok_or(MISSING)?;
-        let mask = self.paper_scope(Some(&missing(&frozen, &self.archived)?))?;
+        // The editor has already checked the current paper for separated
+        // annotations. Only reuse that scope for the complete active log.
+        // A frozen selection can differ after a late arrival.
+        let mask = if later.is_empty() && self.archived.is_empty() && self.waiting.is_empty() {
+            self.paper_scope(None)?
+        } else {
+            self.paper_scope(Some(&missing(&frozen, &self.archived)?))?
+        };
         let stop = if before.is_empty() {
             Unbounded
         } else {
@@ -245,6 +252,50 @@ mod tests {
             assert!(log.already_restored("", target, PAGE).unwrap());
             assert!(log.pending().is_empty());
         }
+    }
+
+    #[test]
+    fn late_replacement_does_not_hide_a_frozen_annotation() {
+        let mut log = blank();
+        let root = signed_root(&mut log);
+        let mut peer = blank();
+        peer.receive(&root.save, &root.objects).unwrap();
+        let mut annotation = Batch::default();
+        annotation
+            .put(
+                format!("{PAGE}/ink"),
+                None,
+                Some(ink::empty_page(PAGE).unwrap()),
+            )
+            .unwrap();
+        let mark = add(&mut log, 2, 1, 20, annotation, "edit");
+        let original = log.pin();
+        assert!(log.separate().unwrap().is_empty());
+        let first = log.page_history(PAGE, &original, "").unwrap();
+        assert_eq!(first.saves.len(), 2);
+
+        // Arrives later but sorts before the mark, which belongs to the
+        // original PDF. History on that earlier selection stays identical.
+        let mut replacement = Batch::default();
+        replacement
+            .put(
+                "pdf".into(),
+                Some(b"original".to_vec()),
+                Some(b"replacement".to_vec()),
+            )
+            .unwrap();
+        let late = add(&mut peer, 3, 1, 15, replacement, "edit");
+        log.receive(&late.save, &late.objects).unwrap();
+        let current = log.pin();
+        assert_eq!(log.separate().unwrap(), vec![mark.save.commitment]);
+        let live = log.page_history(PAGE, &current, "").unwrap();
+        assert_eq!(live.saves.len(), 1);
+        assert_eq!(live.saves[0].time, 15);
+        let frozen = log.page_history(PAGE, &original, "").unwrap();
+        assert_eq!(
+            serde_json::to_value(frozen).unwrap(),
+            serde_json::to_value(first).unwrap()
+        );
     }
 
     #[test]

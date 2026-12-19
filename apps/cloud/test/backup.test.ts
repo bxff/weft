@@ -1,11 +1,14 @@
 import { expect,test } from "bun:test";
+import type { SQL } from "bun";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { Archive } from "../src/archive";
-import { readSeal, runBackup, sealForRecovery } from "../src/backup";
+import { readSeal, runBackup, sealForRecovery, verifyWal } from "../src/backup";
+import { PgAdmin, type Target } from "../src/pg-admin";
+import { startCloud } from "../src/server";
 import { restoreBackup } from "../src/restore-backup";
 import { markBoundary } from "../src/recovery";
 import { config } from "../src/account-purge";
@@ -14,7 +17,7 @@ import { CloudStore } from "../src/store";
 import { verifiedBackup, attestBackup, archiveFile } from "../src/backup-proof";
 import { testDatabase } from "./postgres";
 import { walFixture } from "./wal-fixture";
-import { copyFixture, libraryId, seed, verifiedFixture } from "./relay-fixture";
+import { copyFixture, feed, libraryId, seed, verifiedFixture } from "./relay-fixture";
 import { identity,save } from "./pack-fixture";
 
 test("archive authentication rejects truncation, renaming, corruption and key mixups before exposing data", () => {
@@ -80,6 +83,7 @@ test("a live DB is not recovery evidence, and a damaged copy never replaces the 
     await seed(store,"two");
     const file=await verifiedFixture(store,db.url,dir);
     const last=await verifiedBackup(store.sql,dir);
+    expect(await verifiedBackup(store.sql,dir,["another-image.wft"])).toBeNull();
     await expect(attestBackup(store.sql,db.sql,[file])).rejects.toThrow("independent");
     await using copy=await copyFixture(db.url,dir);
     await copy.sql`UPDATE pack_runs SET bodies=set_byte(bodies,0,get_byte(bodies,0)#1) WHERE user_id='two'`;
@@ -89,6 +93,52 @@ test("a live DB is not recovery evidence, and a damaged copy never replaces the 
     expect(archiveFile(dir,file.name)).toEqual(file);
   } finally { await store.close(); rmSync(dir,{recursive:true,force:true}); }
 });
+
+test("online WAL verification checks a fixed prefix without sealing or interrupting the relay", async () => {
+  await using f=await walFixture();
+  const relay=await startCloud({db:f.db,port:0,testLocal:true});
+  try {
+    const sql=relay.store.sql, writer=identity();
+    const append=(n:number)=>seed(relay.store,"owner",libraryId,save(writer,libraryId,n));
+    const count=async (db:SQL)=>(await db`SELECT sum(n)::int AS n FROM pack_runs WHERE prior=0`)[0].n;
+    await append(1);
+    const token=await relay.store.mintDeviceToken("owner","active");
+    await expect(verifyWal(f.pg)).rejects.toThrow("Missing verified backup");
+    await runBackup(f.pg,"seed");
+    const evidence=await config(sql,"verified_backup");
+    const stillServing=async ()=>{
+      const request=new Request("http://127.0.0.1:"+relay.port+feed+"/inventory",{headers:{"x-device-token":token}});
+      expect((await relay.fetch(request)).status).toBe(200);
+      expect(await config(sql,"verified_backup")).toBe(evidence);
+      expect(await config(sql,"recovery_boundary")).toBeFalsy();
+      expect(readdirSync(f.archive).some(name=>name.startsWith("seal-"))).toBe(false);
+    };
+    await append(2);
+    await expect(sealForRecovery(f.pg)).rejects.toThrow("Stop the relay");
+    const observer=new class extends PgAdmin {
+      override isolated<T>(data:string,work:(db:SQL,address:string)=>Promise<T>,target?:Target) {
+        return super.isolated(data,async (copy,address)=>{
+          await append(3);
+          await stillServing();
+          expect(await count(copy)).toBe(2);
+          expect(await count(sql)).toBe(3);
+          return work(copy,address);
+        },target);
+      }
+    }(f.env);
+    const result=await verifyWal(observer);
+    expect(result).toEqual({action:"verify-wal",verified:true,timeline:1,lsn:expect.any(String)});
+    const destination=join(f.root,"unpublished");
+    await expect(restoreBackup(f.pg,result.lsn,destination)).rejects.toThrow("recovery receipt");
+    expect(existsSync(destination)).toBe(false);
+    await stillServing();
+    const [wal]=await sql`SELECT pg_walfile_name(${result.lsn}::pg_lsn) AS file`;
+    renameSync(join(f.archive,"wal-"+wal.file+".wft"),join(f.root,"missing"));
+    await expect(verifyWal(f.pg)).rejects.toThrow("recovery did not complete");
+    await append(4);
+    await stillServing();
+  } finally { await relay.stop(); }
+},180_000);
 
 test("real PostgreSQL full, incremental, synthetic full and journal replay preserve the latest history and recovery methods", async () => {
   await using f=await walFixture();
@@ -129,6 +179,7 @@ test("real PostgreSQL full, incremental, synthetic full and journal replay prese
     await store.sql`UPDATE library_access SET envelope=${after},tag=${Bun.SHA256.hash(after,"hex")} WHERE user_id=${user}`;
     const seal=await sealForRecovery(f.pg);
     const info=readSeal(f.pg,seal);
+    await expect(verifyWal(f.pg)).rejects.toThrow("Sealed deployment");
     expect(info.chain.images.length).toBe(2);
     await expect(append(4)).rejects.toMatchObject({status:503});
     await expect(Promise.resolve(store.sql`UPDATE accounts SET quota=1`)).rejects.toThrow("sealed");
@@ -163,6 +214,7 @@ test("a damaged signed save written after the backup prevents final WAL publicat
     await runBackup(f.pg,"seed");
     await seed(store,"bob");
     await store.sql`UPDATE pack_runs SET bodies=set_byte(bodies,0,get_byte(bodies,0)#1) WHERE user_id='bob'`;
+    await expect(verifyWal(f.pg)).rejects.toBeDefined();
     await expect(sealForRecovery(f.pg)).rejects.toBeDefined();
     expect(await config(store.sql,"recovery_boundary")).toBeFalsy();
     expect(readdirSync(f.archive).some(name=>name.startsWith("seal-"))).toBe(false);

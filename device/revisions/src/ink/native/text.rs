@@ -178,11 +178,11 @@ impl Runs<'_> {
     }
 
     fn stored(&self, table: &Table) -> bool {
-        !self
-            .0
-            .keys()
-            .map(|&(slot, clock)| (clock, table[&slot]))
-            .is_sorted()
+        crate::codec::roots::stored(
+            self.0
+                .keys()
+                .map(|&(slot, clock)| crate::order::Id(table[&slot], clock)),
+        )
     }
 
     fn validate(&self, old: &Self) -> Option<()> {

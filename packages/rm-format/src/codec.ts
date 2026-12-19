@@ -14,6 +14,8 @@ interface Native {
     convert(width: number, height: number, landscape: boolean): number
     encode(): number
     roots(): number
+    text_width(legacy: number, registered: number): number
+    stored_text_order(): number
     image_origin(): number
     scene_stamps(): number
     varuint(): number
@@ -53,6 +55,10 @@ export function transfer(
     const data = new Uint8Array(memory.buffer, api.data(1), api.byte_count())
     if (!ok) throw new Error(decoder.decode(data))
     return { data, numbers: new Float64Array(memory.buffer, api.values(1), api.value_count()) }
+}
+
+export function effectiveRootTextWidth(legacy: number, registered = 0): number {
+    return native().text_width(legacy, registered)
 }
 
 /** Native image value field 5, preserved inside extraValueData. */

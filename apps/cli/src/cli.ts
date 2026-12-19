@@ -421,6 +421,9 @@ After=dbus.service home.mount
 Type=simple
 ExecCondition=${INSTALL_DIR}/boot-guard.sh
 ${autoReinstall ? `ExecStartPre=${INSTALL_DIR}/boot-guard.sh --repair\n` : ''}ExecStart=${INSTALL_DIR}/rmsyncd --cloud-config ${INSTALL_DIR}/cloud.json${autoReinstall ? ' --ota-survival' : ''}
+# Yield to the editor when CPU or storage is busy.
+CPUWeight=25
+IOWeight=25
 Restart=always
 RestartPreventExitStatus=78
 RestartSec=3

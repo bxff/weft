@@ -238,6 +238,46 @@ struct Notebook {
 
 type Files = BTreeMap<String, (PathBuf, FileStamp)>;
 
+// Never include a path, a notebook identifier, an untrusted error, or an
+// encrypted frame in diagnostics. Only an exact, known error gets a label.
+fn pending_reason(error: &io::Error) -> &'static str {
+    if error.kind() != io::ErrorKind::Other {
+        return "";
+    }
+    match error.to_string().as_str() {
+        "Incomplete legacy journal" => " (legacy layout)",
+        "Revision does not follow this history" => " (legacy sequence)",
+        "Invalid encrypted object" => " (object validation)",
+        "Invalid encrypted notebook" => " (notebook validation)",
+        "Invalid installed registration" => " (registration)",
+        "Invalid installed membership" => " (membership)",
+        "Invalid installed catalogue" => " (installed catalogue)",
+        "Invalid native inventory" => " (native inventory)",
+        "Incomplete native ancestry" => " (native ancestry)",
+        "Notebook changed during capture" => " (concurrent edit)",
+        "Tablet account changed" => " (account switch)",
+        "Missing original tablet journal" => " (deferred journal)",
+        "Page needs an earlier edit or an updated reader" => " (page dependencies)",
+        "Read the original saves for this version" => " (history dependencies)",
+        _ => "",
+    }
+}
+
+#[test]
+fn pending_reason_is_redacted() {
+    assert_eq!(pending_reason(&invalid()), " (notebook validation)");
+    assert_eq!(
+        pending_reason(&io::Error::other(
+            "Invalid encrypted notebook at /private/document"
+        )),
+        ""
+    );
+    assert_eq!(
+        pending_reason(&io::Error::from(io::ErrorKind::NotFound)),
+        ""
+    );
+}
+
 fn invalid() -> io::Error {
     io::Error::other("Invalid encrypted notebook")
 }
@@ -577,7 +617,7 @@ impl Enrollment {
             if let Some(pin) = journal.attached(&r.writer) {
                 let registered = r.from.as_deref().ok_or_else(invalid)?;
                 if !journal.live_range(&library, registered, pin) || !nested && pin != registered {
-                    return Err(invalid());
+                    return Err(io::Error::other("Invalid installed registration"));
                 }
                 if nested {
                     verify_member(&journal, registered, &document, kind.as_deref())?;
@@ -605,7 +645,7 @@ impl Enrollment {
 
 fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::Result<()> {
     if log.read(id, "document")?.as_deref() != Some(doc.as_bytes()) {
-        return Err(invalid());
+        return Err(io::Error::other("Invalid installed membership"));
     }
     if let Some(kind) = kind {
         let bytes = log.read(id, "content")?.ok_or_else(invalid)?;
@@ -613,7 +653,7 @@ fn verify_member(log: &Journal, id: &str, doc: &str, kind: Option<&str>) -> io::
         if weft_revisions::catalogue::document_kind(&content) != Some(kind)
             || weft_revisions::catalogue::document_order(&content).is_none()
         {
-            return Err(invalid());
+            return Err(io::Error::other("Invalid installed catalogue"));
         }
     }
     Ok(())
@@ -1142,7 +1182,7 @@ impl Notebook {
                 }
             } else {
                 weft_revisions::catalogue::complete(&content, self.kind.as_deref(), has)
-                    .map_err(incomplete_book)?;
+                    .map_err(|_| incomplete_book("Invalid native inventory"))?;
             }
             // An older .lines file cannot replace a newer native save just
             // because its individual files are temporarily unavailable.
