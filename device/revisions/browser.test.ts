@@ -3,6 +3,7 @@ import { MemoryStorage } from '../../packages/sync-engine/src/storage'
 import init, { Vault, Kind } from '../target/revisions/weft_revisions.js'
 import { LocalLog, type Allocation, type Clock, type Save, type Wrapper } from './browser'
 import { readOldJournal } from './browser-import'
+import { Stream } from './stream'
 
 const id = (n: number) => n.toString(16).padStart(64, '0')
 const stream = '12'.repeat(16), draft = '98'.repeat(16)
@@ -219,9 +220,101 @@ test('temporary checkpoint downloads are immutable and evictable until a manifes
     await log.cache(id(9), Uint8Array.of(9))
     await log.checkpoint(id(1), Uint8Array.of(1), new Map([[id(8), Uint8Array.of(8)]]))
     expect(await log.prune([])).toBeTrue()
-    expect(await log.object(id(8))).toEqual(Uint8Array.of(8))
+    expect(await log.checkpointObject(id(8))).toEqual(Uint8Array.of(8))
     expect(await log.object(id(9))).toBeNull()
     expect(await log.prune([])).toBeFalse()
+})
+
+test('two checkpoint generations keep shared parts and never retire ordinary objects', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const bytes = (n: number) => Uint8Array.of(n)
+    const snapshot = (n: number, ...parts: number[]) =>
+        log.checkpoint(id(n), bytes(n), new Map(parts.map(ref => [id(ref), bytes(ref)])))
+    const all = db.keys.bind(db)
+    db.visit = db.keys = async () => { throw Error('Retirement must not scan storage') }
+    await log.cache(id(6), bytes(6))
+    await log.cache(id(7), bytes(7))
+    await snapshot(1, 4, 5, 6)
+    await snapshot(2, 5)
+    await snapshot(3)
+    expect(await log.checkpoints()).toEqual([id(3), id(2)])
+    expect(await log.checkpointObject(id(1))).toBeNull()
+    expect(await log.checkpointObject(id(4))).toBeNull()
+    expect(await log.checkpointObject(id(5))).toEqual(bytes(5))
+    await snapshot(3)
+    expect(await log.checkpoints()).toEqual([id(3), id(2)])
+    await snapshot(8)
+    expect(await log.checkpointObject(id(5))).toBeNull()
+    expect(await log.checkpointObject(id(6))).toEqual(bytes(6))
+    expect(await log.checkpointObject(id(7))).toEqual(bytes(7))
+    expect(await all('v3/' + stream + '/object/')).toHaveLength(2)
+    expect(await all('v3/' + stream + '/checkpoint/')).toHaveLength(2)
+})
+
+test('a sleeping reader retries a retired list once and survives an older tab’s object prune', async () => {
+    const db = new MemoryStorage(), cache = new LocalLog(db, stream, undefined, wrap)
+    const install = (n: number) => cache.checkpoint(id(n), Uint8Array.of(n))
+    await install(1)
+    await install(2)
+    const reads: string[][] = []
+    let ready = false
+    const reader: Stream = Object.assign(Object.create(Stream.prototype), {
+        connection: { store: db }, scope: stream, cache, signal: new AbortController().signal,
+        state: { count: () => Number(ready) },
+        async resume(ids: string[]) {
+            reads.push(ids)
+            if (reads.length === 1) {
+                await install(3)
+                await install(4)
+                // An older tab can discard anything under object/ except
+                // bare IDs explicitly named in its own index.
+                const prefix = 'v3/' + stream + '/object/'
+                for (const key of await db.keys(prefix)) await db.delete(key)
+            }
+            ready = !!await cache.checkpointObject(ids[0]!)
+        },
+        async replay() { expect(ready).toBe(true) },
+    })
+    await reader.local()
+    expect(reads).toEqual([[id(2), id(1)], [id(4), id(3)]])
+    expect(await cache.checkpointObject(id(3))).toEqual(Uint8Array.of(3))
+})
+
+test('a racing install, invalid part or interrupted verification cannot evict the fallback', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const epoch = 'v3/' + stream + '/changed'
+    await log.checkpoint(id(1), Uint8Array.of(1))
+    const before = await db.get(epoch)
+    const other = new LocalLog(db, stream, undefined, wrap)
+    await other.checkpoint(id(2), Uint8Array.of(2), undefined, null, before)
+    const latest = await db.get(epoch)
+    await log.checkpoint(id(3), Uint8Array.of(3), undefined, null, before)
+    await expect(log.checkpoint(id(4), Uint8Array.of(4), new Map([[id(5), new Uint8Array()]])))
+        .rejects.toThrow('Invalid checkpoint object')
+    await db.set(log.verifierKey, Uint8Array.of(1))
+    await log.checkpoint(id(6), Uint8Array.of(6), undefined, null, latest)
+    expect(await log.checkpoints()).toEqual([id(2), id(1)])
+    expect(await db.get(epoch)).toEqual(latest)
+    for (const n of [1, 2]) expect(await log.checkpointObject(id(n))).toEqual(Uint8Array.of(n))
+    for (const n of [3, 4, 5, 6]) expect(await log.checkpointObject(id(n))).toBeNull()
+})
+
+test('old mixed-cache checkpoints remain readable and retire through the existing guarded prune', async () => {
+    const db = new MemoryStorage(), log = new LocalLog(db, stream, undefined, wrap)
+    const legacy = [{ id: id(1), objects: [id(2)] }]
+    await db.set('v3/' + stream + '/checkpoints', encode(legacy))
+    await log.cache(id(1), Uint8Array.of(1))
+    await log.cache(id(2), Uint8Array.of(2))
+    await log.checkpoint(id(3), Uint8Array.of(3))
+    expect(await log.checkpoints()).toEqual([id(3), id(1)])
+    expect(await log.prune([])).toBeFalse()
+    expect(await log.checkpointObject(id(2))).toEqual(Uint8Array.of(2))
+    await log.checkpoint(id(4), Uint8Array.of(4))
+    expect(await log.checkpoints()).toEqual([id(4), id(3)])
+    expect(await log.checkpointObject(id(2))).toEqual(Uint8Array.of(2))
+    expect(await log.prune([])).toBeTrue()
+    expect(await log.checkpointObject(id(2))).toBeNull()
+    expect(await log.checkpointObject(id(4))).toEqual(Uint8Array.of(4))
 })
 
 test('a duplicate download never rewrites the epoch or its objects, including a mixed batch', async () => {
@@ -287,7 +380,8 @@ test('a stalled comparison cannot clear another tab’s hold or replace its loca
     expect(await one.checkpoints()).toEqual([])
     await one.checkpoint(id(7), Uint8Array.of(7), undefined, second)
     expect(await one.checkpoints()).toEqual([id(7)])
-    expect(await one.prune([])).toBeTrue()
+    expect(await one.checkpointObject(id(8))).toBeNull()
+    expect(await one.prune([])).toBeFalse()
 })
 
 test('a full cache records a conflict with a deletion and keeps originals across restart', async () => {
@@ -345,7 +439,9 @@ test('receive verifies completeness atomically, handles gaps, and keeps signed r
     expect(await log.prune([first, save])).toBeTrue()
     expect(await log.receipts()).toEqual(observed)
     expect(await log.object(id(1))).toBeNull()
-    for (const n of [2, 3, 8, 9]) expect(await log.object(id(n))).toEqual(Uint8Array.of(n))
+    expect(await log.object(id(2))).toEqual(Uint8Array.of(2))
+    expect(await log.object(id(3))).toBeNull()
+    for (const n of [3, 8, 9]) expect(await log.checkpointObject(id(n))).toEqual(Uint8Array.of(n))
     expect(await log.pending()).toEqual([save])
     await expect(log.receive([conflict], resources)).rejects.toThrow('Conflicting save ID')
     await log.receive([first], resources)

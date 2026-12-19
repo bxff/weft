@@ -20,7 +20,7 @@ export type Receipt = Pick<Save, 'writer' | 'seq' | 'commitment' | 'signature'>
 
 type Native = Pick<Allocation, 'authorUuid' | 'native'> & { lineage: string }
 type Writer = { stream: string; seed: string; writer: string; seq: number; clock: Clock }
-type Checkpoint = { id: string; objects: string[] }
+type Checkpoint = { id: string; objects: string[]; isolated?: true }
 type Write = [string, Uint8Array | null]
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value))
 const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
@@ -226,9 +226,17 @@ export class LocalLog {
         else if (!(await this.store.keys(prefix)).length) await this.store.delete(retired)
     }
 
-    private objectKey(id: string) {
+    private objectKey(id: string, isolated = false) {
         if (!digest.test(id)) throw Error('Invalid object ID')
-        return this.root + 'object/' + id
+        return this.root + (isolated ? 'checkpoint/' : 'object/') + id
+    }
+
+    // Older manifests share the ordinary object cache with queued saves.
+    // New snapshots own their bytes so retiring one never requires scanning
+    // every saved body or guessing whether an offline edit still needs it.
+    async checkpointObject(id: string) {
+        const [snapshot, legacy] = await this.store.getPair(this.objectKey(id, true), this.objectKey(id))
+        return snapshot ?? legacy
     }
 
     object(id: string) { return this.store.get(this.objectKey(id)) }
@@ -425,7 +433,8 @@ export class LocalLog {
 
     private manifests(bytes: Uint8Array | null) {
         const list: Checkpoint[] = bytes ? decode(bytes) : []
-        if (!Array.isArray(list) || list.some(row => !digest.test(row.id) || !Array.isArray(row.objects) ||
+        if (!Array.isArray(list) || list.some(row => row.isolated !== undefined && row.isolated !== true ||
+            !digest.test(row.id) || !Array.isArray(row.objects) ||
             row.objects.length > 4096 || row.objects.some(id => id === row.id || !digest.test(id))))
             throw Error('Invalid checkpoint index')
         return list
@@ -473,31 +482,48 @@ export class LocalLog {
     }
 
     async release(token: Uint8Array, current: () => boolean) {
+        // No snapshot can be installed while this comparison is held.
+        // Only inspect this stream's dedicated snapshot keys on repair.
+        const snapshots = await this.store.keys(this.root + 'checkpoint/')
         return this.store.update([this.holdKey], ([prior]) => {
             if (!prior || !sameBytes(token, prior) || !current()) return { result: false }
             // A verified replay has already cached the original saves.
-            // Leave object cleanup to prune, which knows which are shared.
-            return { result: true, writes: [[this.holdKey, null], [this.repairKey, token], [this.readyKey, token],
-                [this.root + 'checkpoints', null], [this.epoch, random()]] }
+            // Leave legacy shared objects to the ordinary guarded prune.
+            const writes: Write[] = [[this.holdKey, null], [this.repairKey, token], [this.readyKey, token],
+                [this.root + 'checkpoints', null], [this.epoch, random()]]
+            for (const key of snapshots) writes.push([key, null])
+            return { result: true, writes }
         }, { evict: false })
     }
 
-    async checkpoint(id: string, data: Uint8Array, objects?: ReadonlyMap<string, Uint8Array>, repair: Uint8Array | null = null) {
+    async checkpoint(id: string, data: Uint8Array, objects?: ReadonlyMap<string, Uint8Array>,
+        repair: Uint8Array | null = null, expected?: Uint8Array | null) {
         const key = this.root + 'checkpoints'
         if (!data.length || data.length > 4 << 20) throw Error('Invalid checkpoint manifest')
-        await this.store.update([key, this.holdKey, this.repairKey, this.verifierKey, this.readyKey], ([bytes, held, repaired, seed, ready]) => {
-            if (held || !sameBytes(repaired!, repair) || seed && !ready) return { result: undefined }
-            const prior = this.manifests(bytes!).filter(row => row.id !== id)
+        const keys = [key, this.holdKey, this.repairKey, this.verifierKey, this.readyKey, this.epoch]
+        await this.store.update(keys, ([bytes, held, repaired, seed, ready, epoch]) => {
+            if (held || !sameBytes(repaired!, repair) || seed && !ready ||
+                expected !== undefined && !sameBytes(expected, epoch!)) return { result: undefined }
+            const prior = this.manifests(bytes!)
             const refs = [...(objects?.keys() ?? [])].filter(ref => ref !== id).sort()
             if (refs.length > 4096 || objects?.has(id) && !sameBytes(objects.get(id)!, data))
                 throw Error('Invalid checkpoint references')
-            const writes: Write[] = [[this.epoch, random()], [this.objectKey(id), data],
-                [key, encode([{ id, objects: refs }, ...prior])]]
+            // Keep one verified fallback. Publish, pin and retire together.
+            const next: Checkpoint[] = [{ id, objects: refs, isolated: true }]
+            const fallback = prior.find(row => row.id !== id)
+            if (fallback) next.push(fallback)
+            const writes: Write[] = [[this.epoch, random()], [this.objectKey(id, true), data], [key, encode(next)]]
             if (objects) for (const ref of refs) {
                 const bytes = objects.get(ref)!
                 if (!bytes.length || bytes.length > 4 << 20) throw Error('Invalid checkpoint object')
-                writes.push([this.objectKey(ref), bytes])
+                writes.push([this.objectKey(ref, true), bytes])
             }
+            const retired = new Set(prior.filter(row => row.isolated).flatMap(row => [row.id, ...row.objects]))
+            for (const row of next) {
+                retired.delete(row.id)
+                for (const ref of row.objects) retired.delete(ref)
+            }
+            for (const ref of retired) writes.push([this.objectKey(ref, true), null])
             return { result: undefined, writes }
         }, { evict: false })
     }
@@ -520,6 +546,7 @@ export class LocalLog {
             else for (const obj of save.objects) keep.add(obj)
         }
         for (const row of this.manifests(await this.store.get(this.root + 'checkpoints'))) {
+            if (row.isolated) continue
             keep.add(row.id)
             for (const obj of row.objects) keep.add(obj)
         }
