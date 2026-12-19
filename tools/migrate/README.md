@@ -1,5 +1,7 @@
 # Import a library
 
+Moving a relay with existing encrypted accounts? Follow the [PostgreSQL cutover](../../docs/relay-recovery.md#one-cutover-of-an-encrypted-sqlite-relay).
+
 The importer reads one account from a local backup. It can’t see unsent edits. It preserves both v1 and v2 notebook catalogues. The browser editor needs v2. Open older notebooks on the tablet.
 
 1. Sync your browsers and tablets with the previous release. If you use paired sync, run that release’s `weft setup --weft-only` and keep both tablet folders.

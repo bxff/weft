@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="150" viewBox="0 0 480 150" role="img" aria-labelledby="order-title" aria-describedby="order-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="order-title">Delivery numbers and History order</title>
+<desc id="order-desc">The relay has browser saves 5 and 6 and tablet save 8. The device reads their encrypted times and places tablet save 8 between browser saves 6 and 5 in History, newest first.</desc>
+<text x="4" y="32" fill="#252c33" text-anchor="start">Relay</text>
+<rect x="108" y="8" width="118" height="36" rx="3" fill="none" stroke="#b6bfc7"/>
+<path d="M167 8v36" stroke="#b6bfc7" fill="none"/>
+<text x="138" y="32" fill="#252c33" text-anchor="middle">5</text>
+<text x="197" y="32" fill="#252c33" text-anchor="middle">6</text>
+<text x="239" y="32" fill="#566270" text-anchor="start">Browser</text>
+<rect x="332" y="8" width="47" height="36" rx="3" fill="none" stroke="#1858d3"/>
+<text x="356" y="32" fill="#1858d3" text-anchor="middle">8</text>
+<text x="393" y="32" fill="#566270" text-anchor="start">Tablet</text>
+<path d="M4 63H474" stroke="#b6bfc7" fill="none"/>
+<text x="4" y="105" fill="#252c33" text-anchor="start">History</text>
+<rect x="109" y="81" width="111" height="36" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="164.5" y="105" fill="#252c33" text-anchor="middle">B6</text>
+<text x="164.5" y="142" fill="#566270" text-anchor="middle">10:46</text>
+<rect x="234" y="81" width="111" height="36" rx="3" fill="none" stroke="#1858d3"/>
+<text x="289.5" y="105" fill="#1858d3" text-anchor="middle">T8</text>
+<text x="289.5" y="142" fill="#1858d3" text-anchor="middle">10:45</text>
+<rect x="359" y="81" width="111" height="36" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="414.5" y="105" fill="#252c33" text-anchor="middle">B5</text>
+<text x="414.5" y="142" fill="#566270" text-anchor="middle">10:44</text>
+</svg>

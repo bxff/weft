@@ -7,7 +7,7 @@ You draw on a PDF while your tablet is offline. A minute later, you add a label 
 
 ![The tablet sends a stroke and the browser sends a label through the encrypted relay.](./figures/relay.svg)
 
-Each device compresses and encrypts its edits. The relay stores the sealed saves in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
+Each device compresses its edits when that saves space, then encrypts them. The relay stores the sealed saves in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
 
 ## Which saves are missing?
 
@@ -21,7 +21,7 @@ Now open the PDF on a third device. It already has browser saves 1–4 and 6, pl
 
 ![Browser save 5 and tablet save 8 are missing.](./figures/ranges.svg)
 
-A **version vector** records how far each writer has got. Weft also records gaps. If the receiver only remembered the largest browser number, 6, it would skip 5 forever.
+A **version vector** usually gives one number per writer. Here the browser has a gap, so Weft lists two ranges for it, 1–4 and 6. Reporting just 6 would make the device skip save 5 forever.
 
 The device gets the relay’s list of ranges and subtracts what it already has, one writer at a time.
 
@@ -92,7 +92,20 @@ A pack belongs to one account, stream, writer and key generation. The relay comb
 
 The row has three parts. Fixed-size records identify the signed saves. Two byte arrays hold the sealed headers and bodies, each with its own list of offsets. For the six bodies above, the offsets are `[0, 120, 220, 360, 480, 560, 720]`.
 
-Repacking changes the rows and offsets. The signatures, range coverage and encrypted contents stay the same. Packing reduces database overhead. Compressing the contents again requires a device with the key.
+Repacking changes the rows and offsets. The signatures, range coverage and encrypted contents stay the same.
+
+</details>
+
+<details>
+<summary>What can a device with the key do?</summary>
+
+Before upload, the device tries LZ4 on an edit larger than 96 bytes and keeps the smaller result. Each save has its own seal so another device can still download just one.
+
+Changing keys requires opening each save and sealing it again. Here B5 means browser save 5. The short code stands for the fingerprint the writer signed.
+
+![The same save and signed fingerprint survive a change of encryption key.](./figures/reseal.svg)
+
+The writer signs the original save. The device that encrypts it signs the new header, body fingerprint and attachment references together. The relay checks that the original signature and fingerprint still match. A reader with the key checks the contents.
 
 </details>
 
@@ -116,9 +129,20 @@ At 11:00, the browser knows about seven tablet saves. It makes a checkpoint. The
 
 History puts the drawing before the label. The checkpoint’s ranges tell the browser to apply the drawing even though its time is earlier.
 
-Each device stores a time and a small counter together. The counter keeps its saves in order when two happen in the same millisecond or the clock goes backwards. A browser can combine the writers’ sorted lists as you scroll through History.
-
 Restoring a page adds a new save. Earlier versions remain available.
+
+<details>
+<summary>How does History sort two writers’ saves?</summary>
+
+The relay groups saves by writer and number. The device opens their headers to sort by time. B5 and B6 came from the browser. T8 came from the tablet.
+
+![History shows B6, T8 and B5, newest first. The relay can still store B5 and B6 together.](./figures/order.svg)
+
+Each save carries a **hybrid logical clock**. It stores a time in milliseconds and a counter. If the device clock is ahead of every time it has seen, the counter starts at zero. Otherwise the device keeps the latest time and increments the counter. That keeps a reply after the change it responds to, even if a device clock runs slow.
+
+If two clocks match exactly, the stream ID, writer ID and save number break the tie. Each device inserts new entries into a local ordered index. Opening History reads it backwards. A checkpoint includes the index entries up to that point.
+
+</details>
 
 ## Branches and public links
 

@@ -164,7 +164,14 @@ test('the sync guide keeps each diagram readable on a phone and desktop', async 
         await expect(page.getByRole('heading', { name: 'How sync works', level: 1 })).toBeVisible()
         await page.evaluate(() => document.fonts.ready)
         const figures = page.locator('.wf-docs-article .wf-figure svg')
-        await expect(figures).toHaveCount(14)
+        await expect(figures).toHaveCount(16)
+        const disclosures = page.locator('.wf-docs-article details')
+        await expect(disclosures).toHaveCount(4)
+        for (const disclosure of await disclosures.all()) {
+            await expect(disclosure).not.toHaveAttribute('open')
+            await disclosure.locator('summary').click()
+        }
+        await expect(figures.last()).toBeVisible()
         for (const figure of await figures.all()) {
             await expect(figure).toHaveAccessibleName((await figure.locator('title').textContent())!)
             await expect(figure).toHaveAccessibleDescription((await figure.locator('desc').textContent())!)
@@ -189,7 +196,8 @@ test('the sync guide keeps each diagram readable on a phone and desktop', async 
             return problems
         })
         expect(issues).toEqual([])
-        await page.getByText('What goes over the wire?', { exact: true }).click()
+        await expect(page.getByRole('img', { name: 'A new key for the same save' })).toBeVisible()
+        await expect(page.getByRole('img', { name: 'Delivery numbers and History order' })).toBeVisible()
         await expect(page.locator('.wf-docs-article details pre')).toContainText('"want"')
         await expect(page.locator('.wf-docs-article img')).toHaveCount(0)
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)

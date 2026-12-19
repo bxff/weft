@@ -6,7 +6,7 @@
 
 Your browser and tablet encrypt your notes before they reach the relay. The standard tablet install pauses reMarkable Cloud. On Paper Pro, experimental [paired sync](./apps/web/src/lib/docs/content/paired-sync.md) keeps it on and sends a readable copy to reMarkable.
 
-- [Open Weft](https://weft.page/library) or [host it yourself](./apps/web/src/lib/docs/content/self-hosting.md).
+- [Open Weft](https://weft.page/library), see [how sync works](./apps/web/src/lib/docs/content/sync.md) or [host it yourself](./apps/web/src/lib/docs/content/self-hosting.md).
 - [Back up your tablet over USB](./apps/cli/BACKUP.md) before [setup](https://weft.page/install). Enabling Developer Mode erases the Paper Pro.
 - [Connect a script](./apps/web/src/lib/docs/content/api.md) or read and write individual pages with [`@bxff/rm-format`](./packages/rm-format).
 
