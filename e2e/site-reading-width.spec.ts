@@ -213,6 +213,12 @@ test('only the visible diagram animates, for at most five seconds', async ({ pag
         Number(animation.effect?.getComputedTiming().endTime)))
     await expect(page.locator('.wf-figure.in-view').first()).toBeVisible()
     expect(await active()).toEqual([])
+    const overview = page.getByRole('img', { name: 'Two edits through the encrypted relay' })
+    await expect(overview).toBeVisible()
+    await expect(overview.locator('.wf-send-tablet')).toHaveText('T8')
+    await expect(overview.locator('.wf-send-browser')).toHaveText('B6')
+    expect(await page.locator('.wf-figure svg').evaluateAll(items =>
+        items.filter(svg => svg !== items[0]).flatMap(svg => svg.getAnimations({ subtree: true })))).toHaveLength(0)
     await snapshots.scrollIntoViewIfNeeded()
     await expect.poll(async () => (await active()).length).toBeGreaterThan(0)
     expect((await active()).every(ms => ms > 0 && ms < 5000)).toBe(true)

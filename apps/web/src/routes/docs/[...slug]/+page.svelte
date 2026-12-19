@@ -6,8 +6,11 @@
     $effect(() => {
         if (!data.html || typeof IntersectionObserver === 'undefined') return
         const observer = new IntersectionObserver(entries => {
-            for (const entry of entries)
-                entry.target.classList.toggle('in-view', entry.isIntersecting)
+            for (const entry of entries) {
+                if (entry.intersectionRatio < 0.25) continue
+                entry.target.classList.add('in-view')
+                observer.unobserve(entry.target)
+            }
         }, { threshold: 0.25 })
         for (const figure of article.querySelectorAll('.wf-figure')) observer.observe(figure)
         return () => observer.disconnect()

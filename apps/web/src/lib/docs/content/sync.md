@@ -3,11 +3,13 @@ title: How sync works
 description: Follow two offline edits through the encrypted relay, from a missing save to a restored page.
 ---
 
-You draw on a PDF while your tablet is offline. A minute later, you add a label to the same page in a browser. When the tablet reconnects, each device needs one edit. Both already have the PDF.
+You draw on a PDF offline. That’s the eighth save from tablet 1, **T8**. In the browser you add a label to the same page. That’s browser save **B6**.
 
-![The tablet sends a stroke and the browser sends a label through the encrypted relay.](./figures/relay.svg)
+![The relay adds two encrypted saves to the matching ranges. Each device gets the saves it lacks.](./figures/relay.svg)
 
-Each device compresses its edits when that saves space, then encrypts them. The relay stores the sealed saves in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
+The gray blocks are already on all three devices. Tablet 1 needs just B6. The browser needs just T8. Tablet 2 needs both. Nobody sends the PDF again.
+
+Each device encrypts its edits, compressing them first when that reduces their size. The relay stores the sealed bytes in PostgreSQL. Devices with the key open them and combine the changes. The relay can see request times, sizes and which ranges an account asks for. File names, drawings and edit times stay encrypted.
 
 ## Which saves are missing?
 
@@ -17,7 +19,7 @@ The relay can route a save by its stream, writer, sequence number and key genera
 
 ![A save has routing fields and two separately encrypted parts.](./figures/envelope.svg)
 
-Now open the PDF on a third device. It already has browser saves 1–4 and 6, plus tablet saves 1–7. The dashed boxes show what it still needs.
+What if tablet 2 missed an earlier save? Suppose it has browser saves 1–4 and 6, plus tablet saves 1–7. The dashed boxes show what it still needs.
 
 ![Browser save 5 and tablet save 8 are missing.](./figures/ranges.svg)
 

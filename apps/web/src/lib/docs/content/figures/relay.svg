@@ -1,20 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="121" viewBox="0 0 480 121" role="img" aria-labelledby="relay-title" aria-describedby="relay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-<title id="relay-title">Encrypted sync</title>
-<desc id="relay-desc">Tablet save 8 passes through the relay to the browser. Browser save 6 passes through the relay to the tablet. Each has its own seal.</desc>
-<rect x="4" y="42" width="93" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="50.5" y="65" fill="#252c33" text-anchor="middle">Tablet</text>
-<rect x="190" y="42" width="100" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="240" y="65" fill="#252c33" text-anchor="middle">Relay</text>
-<rect x="362" y="42" width="114" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
-<text x="419" y="65" fill="#252c33" text-anchor="middle">Browser</text>
-<path d="M51 42V23Q51 12 62 12H215Q227 12 227 24V37m-6 -7l6 7l6 -7" stroke="#566270" fill="none"/>
-<path d="M264 42V23Q264 12 276 12H408Q419 12 419 24V37m-6 -7l6 7l6 -7" stroke="#566270" fill="none"/>
-<path d="M419 77v20Q419 109 407 109H277Q264 109 264 96V83m-6 7l6 -7l6 7" stroke="#566270" fill="none"/>
-<path d="M227 77v20Q227 109 215 109H62Q51 109 51 97V83m-6 7l6 -7l6 7" stroke="#566270" fill="none"/>
-<g transform="translate(139 36)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
-<text x="158" y="42" fill="#1858d3" text-anchor="middle">8</text>
-<g transform="translate(329 84)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
-<text x="348" y="90" fill="#1858d3" text-anchor="middle">6</text>
-<circle cx="80" cy="12" r="3.6" fill="#1858d3" class="across"/>
-<circle cx="389" cy="109" r="3.6" fill="#1858d3" class="back"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="296" viewBox="0 0 480 296" role="img" aria-labelledby="relay-title" aria-describedby="relay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" text-anchor="middle" fill="#252c33">
+<title id="relay-title">Two edits through the encrypted relay</title>
+<desc id="relay-desc">Tablet 1 adds T8. The browser adds B6. The relay packs each encrypted save with the earlier saves from that writer. Tablet 1 needs B6, the browser needs T8 and tablet 2 needs both. All three finish with T1 through T8 and B1 through B6.</desc>
+<g stroke="#566270" fill="none">
+  <path d="M70 172 158 86m-9 1 9-1-1 9M79 171l-9 1 1-9"/>
+  <path d="M240 172V122m-5 6 5-6 5 6m-10 38 5 6 5-6"/>
+  <path d="M322 86 410 172m-9-1 9 1-1-9"/>
+</g>
+<g class="wf-transfers" opacity="0" fill="#f2f6ff" stroke="#1858d3">
+  <rect class="wf-up" x="64" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-up wf-web" x="234" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down" x="64" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-web" x="234" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-second" x="404" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-second wf-next" x="404" y="168" width="12" height="8" rx="2"/>
+</g>
+<g stroke="#566270" fill="none">
+  <rect x="174" y="3" width="132" height="40" rx="6"/>
+  <rect x="4" y="185" width="132" height="40" rx="6"/>
+  <rect x="174" y="185" width="132" height="40" rx="6"/>
+  <rect x="344" y="185" width="132" height="40" rx="6"/>
+</g>
+<path d="M202 21v-4a5 5 0 0 1 10 0v4M200 21H214V32H200zM207 25v3" stroke="#252c33" fill="none"/>
+<text x="252" y="29">Relay</text>
+<text x="70" y="211">Tablet 1</text>
+<text x="240" y="211">Browser</text>
+<text x="410" y="211">Tablet 2</text>
+<g transform="translate(174 49)">
+  <g class="wf-pack-start" fill="none" stroke="#b6bfc7">
+    <rect width="82" height="27" rx="4"/>
+    <rect y="33" width="82" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="39" y="19">T1–7</text><text x="39" y="52">B1–5</text>
+  </g>
+  <g class="wf-pack-end" fill="#1858d3">
+    <g class="wf-send-tablet">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-send-browser">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
+</g>
+<g transform="translate(4 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g>
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-receive">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
+</g>
+<g transform="translate(174 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g class="wf-receive">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g>
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
+</g>
+<g transform="translate(344 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g class="wf-receive">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-receive">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
+</g>
 </svg>
