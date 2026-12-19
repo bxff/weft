@@ -134,6 +134,39 @@ impl OpenBook {
     }
 }
 
+// A failure before a worker exists cannot use worker::Failure. In
+// particular, replay of a rejected legacy journal can take seconds.
+// Independent books, including their uploads, must still make progress.
+struct FailedOpen {
+    book: Book,
+    stamp: FileStamp,
+    retry: std::time::Instant,
+}
+
+impl FailedOpen {
+    fn stamp(path: &Path) -> Option<FileStamp> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        FileStamp::from_metadata(&meta)
+    }
+
+    fn new(book: &Book, path: &Path) -> Option<Self> {
+        Some(Self {
+            book: book.clone(),
+            stamp: Self::stamp(path)?,
+            retry: std::time::Instant::now() + Duration::from_secs(30),
+        })
+    }
+
+    fn unchanged(&self, book: &Book, path: &Path) -> bool {
+        self.retry > std::time::Instant::now()
+            && self.book == *book
+            && Self::stamp(path).as_ref() == Some(&self.stamp)
+    }
+}
+
 pub(super) struct Directory {
     pub(super) offline: OfflineHistory,
     status: status::Reports,
@@ -145,6 +178,7 @@ pub(super) struct Directory {
     relay: relay::Relay,
     opened: BTreeMap<String, Option<OpenBook>>,
     reopening: BTreeMap<String, Book>,
+    failed_open: BTreeMap<String, FailedOpen>,
     local: folders::Enrollment,
     moves: folders::Moves,
     window: window::Window,
@@ -242,6 +276,7 @@ impl Key {
             relay,
             opened: BTreeMap::new(),
             reopening: BTreeMap::new(),
+            failed_open: BTreeMap::new(),
             renewing: BTreeMap::new(),
         })
     }
@@ -753,6 +788,8 @@ impl Directory {
         update: bool,
     ) -> io::Result<(bool, Vec<String>)> {
         self.moves.begin(entries)?;
+        let now = std::time::Instant::now();
+        self.failed_open.retain(|_, failed| failed.retry > now);
         let mut visible = BTreeSet::from([String::new()]);
         let mut books = vec![];
         let (mut writers, mut changed) =
@@ -805,7 +842,11 @@ impl Directory {
                         self.opened.insert(entry.document.clone(), open);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
-                    Err(e) => eprintln!("Encrypted library pending: {}", e.kind()),
+                    Err(e) => eprintln!(
+                        "Encrypted library pending: {}{}",
+                        e.kind(),
+                        pending_reason(&e)
+                    ),
                 }
             }
             if let Some(Some(book)) = self.opened.get(&entry.document) {
@@ -1004,8 +1045,27 @@ impl Directory {
                 // even if the last survey still marked its upload deferred.
                 from: (!deferred || book.key.contains('.')).then(|| book.revision.clone()),
             };
+            let path = self.path.join(&book.library);
+            if self
+                .failed_open
+                .get(doc)
+                .is_some_and(|failure| failure.unchanged(book, &path))
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.failed_open.remove(doc);
             let (journal, relay) = tokio::task::block_in_place(|| {
                 enrollment.journal(&self.path, Home::Library(&self.home), Some(sync))
+            })
+            .inspect_err(|error| {
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Other | io::ErrorKind::InvalidData
+                ) {
+                    if let Some(failed) = FailedOpen::new(book, &path) {
+                        self.failed_open.insert(doc.clone(), failed);
+                    }
+                }
             })?;
             if deferred && !journal.live_contains(&book.library, &book.revision) {
                 return Err(io::Error::other("Missing original tablet journal"));
@@ -1330,5 +1390,30 @@ async fn extended_child_key_keeps_local_edits_and_allows_folder_refresh() -> io:
         saved.read(&resumed, "metadata")?.unwrap(),
         metadata.replace("Book", "Local").as_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn failed_open_retries_new_input_and_rechecks_unchanged_journals() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("journal");
+    std::fs::create_dir(&root)?;
+    let book = Book {
+        library: "a".repeat(32),
+        key: "b".repeat(64),
+        revision: "c".repeat(64),
+        kind: "notebook".into(),
+    };
+    let mut failure = FailedOpen::new(&book, &root).unwrap();
+    assert!(failure.unchanged(&book, &root));
+    let mut next = book.clone();
+    next.key = "d".repeat(64);
+    assert!(!failure.unchanged(&next, &root));
+    std::fs::rename(&root, tmp.path().join("previous"))?;
+    std::fs::create_dir(&root)?;
+    assert!(!failure.unchanged(&book, &root));
+    failure = FailedOpen::new(&book, &root).unwrap();
+    failure.retry = std::time::Instant::now();
+    assert!(!failure.unchanged(&book, &root));
     Ok(())
 }

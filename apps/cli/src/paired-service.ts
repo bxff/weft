@@ -45,6 +45,9 @@ RequiresMountsFor=${paired?.deployment ?? '/home/root/weft'}
 
 [Service]
 ${service}
+# Yield to the editor when CPU or storage is busy.
+CPUWeight=25
+IOWeight=25
 Restart=always
 RestartPreventExitStatus=78
 RestartSec=3

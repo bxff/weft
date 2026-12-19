@@ -181,7 +181,11 @@ pub(super) async fn run(
                 } else {
                     "notebook"
                 };
-                eprintln!("Encrypted {operation} pending: {}", error.kind());
+                eprintln!(
+                    "Encrypted {operation} pending: {}{}",
+                    error.kind(),
+                    pending_reason(&error)
+                );
             }
         }
         // A newly registered notebook can already have a relay receipt.
