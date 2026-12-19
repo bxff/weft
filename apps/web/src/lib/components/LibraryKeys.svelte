@@ -37,12 +37,7 @@
     })
 
     async function report(next: TransferProgress) {
-        // A receipt includes the entire selection. Persist its boundaries and
-        // at most 128 intermediate steps. A reload rechecks the unsaved suffix.
-        const receipt = next.receipt
-        if (!receipt || receipt.verified === 0 || receipt.verified === receipt.pins.length ||
-            receipt.verified % Math.ceil(receipt.pins.length / 128) === 0)
-            await account.saveProgress(next)
+        await account.saveProgress(next)
         progress = next
     }
 
