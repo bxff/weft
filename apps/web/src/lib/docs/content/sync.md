@@ -51,11 +51,11 @@ PostgreSQL keeps each writer’s coverage in an `int8multirange` scoped to the a
 
 A save can contain several edits. The same pen stroke can reach two tablets via reMarkable Cloud. Both tablets might then send it to Weft. Each tablet numbers its own save. Weft recognizes the same stroke by its page, author and native clock. Weft draws it once.
 
-An editable shape works the other way around. A single rectangle can become two pen strokes in the tablet’s `.rm` file, one for the pattern and one for the outline.
+Now draw a 40 × 24 rectangle with a patterned fill in tldraw. In the tablet’s `.rm` file, one stroke outlines the rectangle and eight short diagonal strokes fill it. A larger rectangle needs more diagonals.
 
-![An overlay links one editable tldraw rectangle to its two native strokes.](./figures/overlay.svg)
+![The overlay links one editable rectangle to its outline and eight diagonal strokes.](./figures/overlay.svg)
 
-The **overlay** records which strokes belong to the shape. It uses a stable author ID because two files can give the same author different numbers. You can still select and resize the rectangle in the browser. The tablet can display the strokes without knowing about tldraw.
+The **overlay** links the shape ID to all nine strokes. It uses a stable author ID because two files can give the same author different numbers. You can still select and resize the rectangle in the browser. The tablet displays ordinary ink.
 
 A label can have dozens of strokes. Erasing whole letters from the end can shorten the text. If only part of a letter survives, Weft keeps the remaining ink so you can decide whether to reconnect the text.
 

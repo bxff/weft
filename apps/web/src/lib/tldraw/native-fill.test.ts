@@ -70,6 +70,18 @@ test('a borderless rectangle exports only its fill strokes', () => {
     }
 })
 
+test('the sync guide’s 40 × 24 rectangle becomes eight diagonals and one outline in the .rm file', () => {
+    const props = { geo: 'rectangle', dash: 'solid', fill: 'pattern', scale: 1, size: 'm', w: 40, h: 24, growY: 0 }
+    const shape = { id: 'shape:demo', props } as TLGeoShape
+    const geometry = defaultGeoTypeDefinitions.rectangle.getPath(40, 24, shape).toGeometry()
+    const lines = project('geo', props, geometry)
+    expect(lines).toHaveLength(9)
+    const diagonals = lines.filter(line => line.every(p =>
+        Math.abs(p.x + p.y - line[0]!.x - line[0]!.y) * RM_SCALE < 0.02))
+    expect(diagonals).toHaveLength(8)
+    expect(project('geo', { ...props, dash: 'none' }, geometry)).toEqual(diagonals)
+})
+
 test('pattern fill stays clipped, evenly spaced and diagonal in the rotated shape', () => {
     const transform = Mat.Translate(320, 90).rotate(Math.PI / 3)
     const inverse = Mat.Inverse(transform)
