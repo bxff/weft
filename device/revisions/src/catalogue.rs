@@ -42,6 +42,62 @@ pub fn valid_image(file: &str, bytes: &[u8]) -> bool {
     valid_asset_filename(file) && bytes.len() as u64 <= MAX_ASSET_BYTES && image
 }
 
+/// xochitl keeps the local content format marker next to the document.
+/// Older Weft builds captured it as an unknown sibling. Only recognize
+/// the exact supported schema. Preserve future fields as opaque evidence.
+pub const MAX_LOCAL_METADATA_BYTES: u64 = 4096;
+
+pub fn local_payload(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Local {
+        #[serde(rename = "contentFormatVersion")]
+        version: u32,
+    }
+    bytes.len() as u64 <= MAX_LOCAL_METADATA_BYTES
+        && bytes.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<Local>(bytes).is_ok_and(|s| s.version <= i32::MAX as u32)
+}
+
+/// Verify the original envelope before omitting the device-local marker
+/// from delivery. Keep the committed bytes and their hashes in History.
+pub fn local_metadata(key: &str, bytes: &[u8], doc: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    const PATH_LEN: usize = 36 + ".local".len();
+    let Some((header, rest)) = bytes.split_first_chunk::<37>() else {
+        return false;
+    };
+    if header[0] != 1 || header[1..5] != (PATH_LEN as u32).to_le_bytes() {
+        return false;
+    }
+    let Some((path, payload)) = rest.split_at_checked(PATH_LEN) else {
+        return false;
+    };
+    let Some(owner) = std::str::from_utf8(path)
+        .ok()
+        .and_then(|n| n.strip_suffix(".local"))
+    else {
+        return false;
+    };
+    uuid(owner)
+        && owner == doc
+        && key
+            .strip_prefix("native/")
+            .is_some_and(|id| id == crate::Vault::id(path))
+        && local_payload(payload)
+        && header[5..] == Sha256::digest(payload)[..]
+}
+
+pub(crate) fn local_markers<'a>(
+    key: &str,
+    doc: &str,
+    entries: impl Iterator<Item = Option<&'a [u8]>>,
+) -> bool {
+    let mut entries = entries.peekable();
+    entries.peek().is_some()
+        && entries.all(|bytes| bytes.is_some_and(|b| local_metadata(key, b, doc)))
+}
+
 pub fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
@@ -2490,5 +2546,54 @@ fn tied_additions_preserve_order_for_three_writers() {
             );
             assert_eq!(document_pages(&all).unwrap(), expected);
         }
+    }
+}
+
+#[test]
+fn local_format_marker_must_match_the_original_name_and_payload() {
+    use sha2::{Digest, Sha256};
+    let doc = "ab5326fc-9649-42c4-91e4-8b54fa1ba135";
+    let path = format!("{doc}.local");
+    let key = format!("native/{}", crate::Vault::id(path.as_bytes()));
+    let payload = b"{\n    \"contentFormatVersion\": 2\n}\n";
+    assert_eq!(payload.len(), 34);
+    let mut envelope = vec![1];
+    envelope.extend((path.len() as u32).to_le_bytes());
+    envelope.extend(Sha256::digest(payload));
+    envelope.extend(path.as_bytes());
+    envelope.extend(payload);
+    assert!(local_metadata(&key, &envelope, doc));
+    let marker = Some(envelope.as_slice());
+    let classify = |rows: &[Option<&[u8]>]| local_markers(&key, doc, rows.iter().copied());
+    assert!(classify(&[marker, marker]));
+    assert!(!classify(&[]));
+    assert!(!classify(&[None, marker]));
+    let payload = br#"{"contentFormatVersion":2,"more":true}"#;
+    let mut extra = envelope[..37 + path.len()].to_vec();
+    extra[5..37].copy_from_slice(&Sha256::digest(payload));
+    extra.extend(payload);
+    let unknown = Some(extra.as_slice());
+    assert!(!classify(&[unknown, marker]));
+    assert!(!classify(&[marker, unknown]));
+    assert!(!local_metadata(
+        &key,
+        &envelope,
+        "bb5326fc-9649-42c4-91e4-8b54fa1ba135"
+    ));
+    assert!(!local_metadata("native/not-the-path", &envelope, doc));
+    for offset in [0, 1, 5, 37, 80] {
+        envelope[offset] ^= 1;
+        assert!(!local_metadata(&key, &envelope, doc));
+        envelope[offset] ^= 1;
+    }
+    for bad in [
+        r#"{"contentFormatVersion":1,"future":true}"#,
+        r#"{"contentFormatVersion":1,"contentFormatVersion":2}"#,
+        r#"{"contentFormatVersion":-1}"#,
+        r#"{"contentFormatVersion":"1"}"#,
+        r#"[1]"#,
+        r#"{}"#,
+    ] {
+        assert!(!local_payload(bad.as_bytes()));
     }
 }

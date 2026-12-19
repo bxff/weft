@@ -774,15 +774,18 @@ struct Native {
 
 fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
     let mut local = BTreeMap::new();
+    let mut markers = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name().into_string().map_err(|_| invalid())?;
         let doc = name.split('.').next().unwrap();
-        // Thumbnail caches can outlive the document. They never establish
-        // a stock notebook or require a capture of their own.
         if !uuid(doc)
             || name.strip_suffix(".thumbnails") == Some(doc) && entry.file_type()?.is_dir()
         {
+            continue;
+        }
+        if name.strip_suffix(".local") == Some(doc) {
+            markers.push(doc.to_owned());
             continue;
         }
         let files = local.entry(doc.to_owned()).or_insert_with(Native::default);
@@ -802,6 +805,18 @@ fn documents(root: &Path) -> io::Result<BTreeMap<String, Native>> {
             // An unreadable subtree holds this generation just like a
             // sidecar. Finish the other books before returning the error.
             files.blocked |= scan_remote(entry, Some(&mut files.siblings)).unwrap_or(true);
+        }
+    }
+    // A verified format marker alone cannot establish a document. Existing
+    // books check their marker during scan_pages, once per inventory.
+    for doc in markers {
+        if local.contains_key(&doc) {
+            continue;
+        }
+        let path = root.join(format!("{doc}.local"));
+        match opaque::local_metadata(root, &doc, &path) {
+            Ok(true) => (),
+            other => local.entry(doc).or_default().blocked = other.is_err(),
         }
     }
     Ok(local)
@@ -2626,5 +2641,51 @@ fn missing_editor_ancestry_keeps_local_bytes_pending() -> io::Result<()> {
         )?;
         assert_eq!(scan(&mut dir)?, pending);
     }
+    Ok(())
+}
+
+#[test]
+fn local_format_marker_is_not_a_document_or_an_importable_resource() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let doc = "10000000-1111-2222-3333-444444444444";
+    let name = format!("{doc}.local");
+    let path = root.join(&name);
+    let marker = b"{\n    \"contentFormatVersion\": 2\n}\n";
+    fs::write(&path, marker)?;
+    assert!(documents(&root)?.is_empty());
+    let editor = crate::store::Store::new(root.clone());
+    let stock = crate::store::Store::new(root.clone()).with_stock_index();
+    for store in [&editor, &stock] {
+        assert!(scan_pages(Files::new(), store, doc)?.is_empty());
+    }
+
+    // Changing an existing file does not change the directory listing.
+    // Preserve any unrecognized payload in the ordinary opaque inventory.
+    let future = br#"{"contentFormatVersion":2,"more":true}"#;
+    fs::write(&path, future)?;
+    assert!(documents(&root)?.contains_key(doc));
+    let key = opaque::key(&name);
+    for store in [&editor, &stock] {
+        let files = scan_pages(Files::new(), store, doc)?;
+        let (path, stamp) = &files[&key];
+        let bytes = opaque::read(&root, &key, path, stamp)?;
+        assert_eq!(opaque::validate(&key, doc, &bytes)?, future);
+    }
+    fs::write(&path, marker)?;
+    fs::create_dir(root.join(doc))?;
+    let nested = format!("{doc}/{name}");
+    fs::write(root.join(&nested), marker)?;
+    let files = scan_pages(Files::new(), &editor, doc)?;
+    assert!(!files.contains_key(&key));
+    assert!(files.contains_key(&opaque::key(&nested)));
+
+    // One unreadable marker cannot abort the inventory for every other book.
+    let orphan = "20000000-1111-2222-3333-444444444444";
+    fs::hard_link(&path, root.join(format!("{orphan}.local")))?;
+    let local = documents(&root)?;
+    assert!(local[orphan].blocked);
+    assert!(local.contains_key(doc));
+    assert!(scan_pages(Files::new(), &editor, doc).is_err());
     Ok(())
 }

@@ -186,6 +186,13 @@ impl Journal {
             return BTreeSet::new();
         };
         let mut stale = copy.stale.clone();
+        stale.extend(
+            self.unverified_v2
+                .get(writer)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
         if !self.removed.is_empty() && copy.view.basis.tag != self.log.tag() {
             stale.extend(
                 self.removed
@@ -521,6 +528,42 @@ impl Journal {
         )
     }
 
+    // Earlier companions encrypted <document>.local as an unknown file.
+    // Leave the signed key and all its versions readable, but never expect
+    // the tablet to reproduce a different copy's local format marker.
+    pub(super) fn local_metadata_key(&self, id: &str) -> io::Result<Option<&str>> {
+        if !self.keys.iter().any(|k| k.starts_with("native/")) {
+            return Ok(None);
+        }
+        let Some(raw) = self.read(id, "document")? else {
+            return Ok(None);
+        };
+        let Ok(doc) = std::str::from_utf8(&raw) else {
+            return Ok(None);
+        };
+        if !catalogue::uuid(doc) {
+            return Ok(None);
+        }
+        // Don't open arbitrary, potentially large native resources to
+        // find this one, precisely named file.
+        let digest = Vault::id(format!("{doc}.local").as_bytes());
+        let Some(key) = self.keys.get(&format!("native/{digest}")) else {
+            return Ok(None);
+        };
+        Ok(self
+            .read(id, key)?
+            .is_some_and(|data| catalogue::local_metadata(key, &data, doc))
+            .then_some(key.as_str()))
+    }
+
+    fn enrollment_keys(&self, id: &str) -> io::Result<BTreeSet<&str>> {
+        let mut keys = self.keys(id);
+        if let Some(local) = self.local_metadata_key(id)? {
+            keys.remove(local);
+        }
+        Ok(keys)
+    }
+
     /// Locate one complete prior observation. Never mix files from separate
     /// historical snapshots to authorize a destructive replacement.
     pub fn enrollment_point(
@@ -548,7 +591,7 @@ impl Journal {
                 continue;
             }
             let id = self.rows.get_key_value(&id).ok_or_else(invalid)?.0.as_str();
-            let keys = self.keys(id);
+            let keys = self.enrollment_keys(id)?;
             if keys
                 .iter()
                 .any(|k| !catalogue::private_file(k) && !wanted.contains_key(*k))
@@ -940,7 +983,7 @@ impl Journal {
             return Err(stale());
         }
         let first = prior.initial().ok_or_else(stale)?;
-        let original = prior.keys(first);
+        let original = prior.enrollment_keys(first)?;
         let read = |id: &str, key: &str| prior.read(id, key)?.ok_or_else(stale);
         let selected = match self.attached(writer) {
             Some(pin) => pin.to_owned(),
@@ -960,7 +1003,7 @@ impl Journal {
         {
             return Err(stale());
         }
-        let mut target = self.keys(&selected);
+        let mut target = self.enrollment_keys(&selected)?;
         target.retain(|key| !catalogue::private_file(key));
         if ["document", "metadata", "content"]
             .iter()
@@ -1015,6 +1058,9 @@ impl Journal {
         for id in prior.ids().skip(1) {
             let mut changes = BTreeSet::new();
             for k in prior.log.changed(id).map_err(io::Error::other)? {
+                if k.starts_with("native/") && prior.local_metadata_key(id)? == Some(k.as_str()) {
+                    continue;
+                }
                 let bytes = read(id, &k)?;
                 if missing.remove(&k) {
                     if !self.verify_entry(&selected, &k, &bytes)? {

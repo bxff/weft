@@ -47,6 +47,30 @@ fn name<'a>(root: &Path, path: &'a Path) -> io::Result<&'a str> {
         .ok_or_else(invalid)
 }
 
+// Keep the name in the directory cache. Its payload can change in place
+// without changing the directory generation.
+pub(super) fn local_metadata(root: &Path, doc: &str, path: &Path) -> io::Result<bool> {
+    use weft_revisions::catalogue::{local_payload, MAX_LOCAL_METADATA_BYTES};
+    if name(root, path)?.strip_suffix(".local") != Some(doc) || !uuid(doc) {
+        return Ok(false);
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_METADATA_BYTES {
+        return Ok(false);
+    }
+    let stamp = FileStamp::from_metadata(&meta).ok_or_else(invalid)?;
+    let file = regular_file(
+        &directory(root)?,
+        path.file_name().ok_or_else(invalid)?,
+        MAX_LOCAL_METADATA_BYTES,
+    )?;
+    Ok(local_payload(&crate::store::read_stable(
+        &file,
+        MAX_LOCAL_METADATA_BYTES,
+        Some(&stamp),
+    )?))
+}
+
 pub(super) fn include(files: &mut Files, root: &Path, doc: &str, path: PathBuf) -> io::Result<()> {
     let relative = name(root, &path)?;
     if !valid(relative, doc) {
