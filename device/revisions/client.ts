@@ -294,10 +294,10 @@ export type TabletSyncStatus = {
     pending?: number
 }
 export type SyncWindow = { free: boolean; limit: number; paused: boolean; capacity: boolean }
-type Availability = SyncWindow & { status: [string, TabletStatus][] }
+type Availability = SyncWindow & { holders: Record<string, string>; status: [string, TabletStatus][] }
 // A notebook can belong to two libraries, or be opened with its own key.
 // Share the last known holds by opaque scope across tabs and registrations.
-type Holds = { plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
+type Holds = { holders?: Record<string, string>; plans: Record<string, SyncWindow>; status: Record<string, TabletStatus> }
 // This disposable IndexedDB namespace never enters the notebook LRU.
 // Retain many small covers without increasing the thumbnail byte budget.
 const covers = 'covers/'
@@ -338,14 +338,20 @@ const windowControl = Symbol()
 const usage = Symbol()
 
 function availability(value: unknown): Availability {
-    const { free, limit, paused, capacity, status } = value as Availability
+    const { free, limit, paused, capacity, status, holders } = value as Availability
     if (typeof free !== 'boolean' || !Number.isSafeInteger(limit) || limit < 0 ||
         typeof paused !== 'boolean' || typeof capacity !== 'boolean' ||
         !Array.isArray(status) || status.length > scopeBatch || status.some(row =>
             !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' ||
             !/^[0-9a-f]{32}$/.test(row[0]) || !['tablet','requested','returning'].includes(row[1])))
         throw Error('Invalid notebook availability')
-    return { free, limit, paused, capacity, status }
+    // A missing or stale display hint must never block opening the library.
+    const known: Record<string, string> = {}
+    for (const [scope, state] of status) {
+        const device = holders?.[scope]
+        if (state === 'tablet' && typeof device === 'string' && uuid.test(device)) known[scope] = device
+    }
+    return { free, limit, paused, capacity, status, holders: known }
 }
 
 type Access = 'online' | 'local' | 'prefer-online'
@@ -429,6 +435,7 @@ export class Library {
     }
 
     #availability: SyncWindow | undefined
+    #holders: Record<string, string> = {}
     #unavailable: Holds['status'] = {}
     #check = 0
     #directoryChanged = false
@@ -513,7 +520,9 @@ export class Library {
     #apply(value: Holds) {
         const plan = value.plans[this.#current.key.library]
         const changed = JSON.stringify(plan) !== JSON.stringify(this.#availability) ||
-            JSON.stringify(value.status) !== JSON.stringify(this.#unavailable)
+            JSON.stringify(value.status) !== JSON.stringify(this.#unavailable) ||
+            JSON.stringify(value.holders ?? {}) !== JSON.stringify(this.#holders)
+        this.#holders = value.holders ?? {}
         this.#availability = plan
         this.#unavailable = value.status
         return changed
@@ -551,10 +560,17 @@ export class Library {
         if (!current()) return false
         const next = holds(cached)
         if (!result) return this.#apply(next)
-        const { status, ...plan } = result
+        const { status, holders, ...plan } = result
         next.plans[key.library] = plan
-        for (const scope of scopes) delete next.status[scope]
-        for (const [scope, state] of status) next.status[scope] = state
+        next.holders ??= {}
+        for (const scope of scopes) {
+            delete next.status[scope]
+            delete next.holders[scope]
+        }
+        for (const [scope, state] of status) {
+            next.status[scope] = state
+            if (holders[scope]) next.holders[scope] = holders[scope]
+        }
         const bytes = encode(next)
         // A delayed response cannot clear another tab's newer hold or visit.
         if (visit || !sameBytes(bytes, cached)) {
@@ -1083,6 +1099,8 @@ export class Library {
                     ...(entry.trashed_by?.length === 1 && (entry.trashed_by[0] === 'legacy' || entry.trashed_by[0] === browserTrash) &&
                         !trash.has(metadata.parent) && !excluded.has(metadata.parent) && { restoreRevision: tip }),
                     ...(excluded.has(document) && { excluded: entry.excluded ? 'item' as const : 'folder' as const }),
+                    ...(book && this.#unavailable[book.library] === 'tablet' && this.#holders[book.library] &&
+                        { tabletDevice: this.#holders[book.library] }),
                     ...(book && this.#unavailable[book.library] && { availability: this.#unavailable[book.library]! }),
                 }
             })
@@ -1903,6 +1921,7 @@ export class Notebook {
         if(!action && !this.main.policy) return
         const target=action && ('open' in action ? action.open[0] : action.request)
         const status:Availability['status']=[]
+        const holders: Record<string, string> = {}
         const sorted=scopes.slice().sort()
         for(let i=0;;i+=scopeBatch) {
             const batch=sorted.slice(i,i+scopeBatch)
@@ -1912,7 +1931,8 @@ export class Notebook {
             if(value && typeof value==='object' && !Object.keys(value).length) return
             const page=availability(value)
             status.push(...page.status)
-            if(i+scopeBatch>=sorted.length) return {...page,status}
+            Object.assign(holders, page.holders)
+            if(i+scopeBatch>=sorted.length) return {...page,status,holders}
         }
     }
 
@@ -1991,6 +2011,7 @@ export class Notebook {
                     if(holds(prior).status[key.library] && stream.log.count()) {
                         const next=holds(prior)
                         delete next.status[key.library]
+                        if (next.holders) delete next.holders[key.library]
                         await store.update([window],([v])=>({result:undefined,writes:sameBytes(v!,prior)?[[window,encode(next)]]:[]}))
                     }
                 } catch(error) {

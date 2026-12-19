@@ -42,7 +42,8 @@ async function fixture() {
       await window.ready();
       return join(dir, file.name);
     };
-    const run = (input: object, ctx = tablet) => window.handle(ctx, root, { head, ...input });
+    type Survey = { checks?: [string, string][]; status?: string[][]; holders?: Record<string, string> };
+    const run = (input: object, ctx = tablet): Promise<Survey> => window.handle(ctx, root, { head, ...input });
     return { store, db, usage, owner, tablet, run, device, backup, [Symbol.asyncDispose]: close };
   } catch (error) { await close(); throw error; }
 }
@@ -50,7 +51,7 @@ async function fixture() {
 async function rejected(promise: Promise<unknown>, status: number) {
   const result = await promise.catch(error => error);
   expect(result).toBeInstanceOf(Response);
-  expect(result.status).toBe(status);
+  expect(result).toHaveProperty("status", status);
 }
 
 test("Free requires a fresh independent copy and current tablet proof before withholding a notebook", async () => {
@@ -90,7 +91,9 @@ test("Free requires a fresh independent copy and current tablet proof before wit
   expect(await usage.physical(db.sql)).toBe(before);
   await rejected(handlePacks(new Request(endpoint + "/inventory"), owner), 423);
 
-  expect((await run({ request: second }, owner)).status).toEqual([[second, "requested"]]);
+  expect(await run({ scopes: [second] }, owner)).toMatchObject({ holders: { [second]: tablet.device } });
+  expect(await run({ scopes: [second] })).not.toHaveProperty("holders");
+  expect(await run({ request: second }, owner)).toMatchObject({ status: [[second, "requested"]], holders: {} });
   await store.revoke(user, "device", tablet.device!);
   await rejected(run({ items }), 401);
   const replacement = await f.device();
@@ -131,6 +134,43 @@ test("an original deferred tablet can resume, other replicas cannot fabricate th
   const nonce = (await probe("seen")).checks![0]![1];
   expect((await run({ confirm: [nonce, proof(nonce, [b])] })).status).toEqual([]);
   expect(await store.usageTotal(user)).toBeGreaterThan(entryBytes(b));
+});
+
+test("only the owner sees the reporting tablet for deferred uploads, including an imported survey", async () => {
+  await using f = await fixture();
+  const { db, owner, run, store, tablet, usage } = f;
+  const other = await f.device();
+  const key = await store.mintApiKey(user, "test");
+  const api = usage.context((await store.lookup("apikey", key.key))!, false);
+  const anchor = "55".repeat(32), legacy = "66".repeat(32), another = "77".repeat(16);
+  const read = (scopes: string[]) => run({ scopes }, owner);
+  const survey = (ctx: typeof tablet, id: string, pin: string) =>
+    run({ items: [[second, pin, id, old, "seen"]] }, ctx);
+  expect(await run({ items: [[first, anchor, replica, old, "defer"]] })).not.toHaveProperty("holders");
+  expect(await run({ items: [[second, legacy, another, old, "defer"]] }, other)).not.toHaveProperty("holders");
+  expect(await run({ scopes: [first, second] }, api)).not.toHaveProperty("holders");
+  expect(await read([])).toHaveProperty("holders", {});
+  expect(await read([first])).toHaveProperty("holders", { [first]: tablet.device });
+  expect(await read([first, second])).toHaveProperty("holders", { [first]: tablet.device, [second]: other.device });
+
+  // Older deferred registrations retain the replica and pin but may not
+  // have a device association until that tablet next reports the same file.
+  await db.sql`UPDATE sync_window SET device=NULL WHERE user_id=${user} AND library=${second}`;
+  await db.sql`INSERT INTO legacy_activity(user_id,library,root,anchor,used,opened,returned,state,replica,pending)
+    VALUES(${user},${second},${root},${legacy},${old},${old},0,'tablet',${another},true)`;
+  await survey(tablet, replica, legacy);
+  await survey(tablet, another, anchor);
+  expect(await read([second])).toHaveProperty("holders", {});
+  await survey(other, another, legacy);
+  await survey(tablet, replica, legacy);
+  expect(await read([second])).toHaveProperty("holders", { [second]: other.device });
+  expect(await run({ request: second }, owner)).toMatchObject({ status: [[second, "requested"]], holders: {} });
+  await store.revoke(user, "device", other.device!);
+  await rejected(run({ items: [[second, anchor, replica, old, "resume", legacy]] }), 409);
+  const replacement = await f.device();
+  expect(await run({ items: [[second, anchor, another, old, "resume", legacy]] }, replacement))
+    .toMatchObject({ status: [[second, "upload"]] });
+  expect(await read([second])).toMatchObject({ status: [[second, "returning"]], holders: {} });
 });
 
 test("proof batches rotate across old notebooks and exclude fresh opens after a cutover", async () => {

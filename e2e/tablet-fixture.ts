@@ -48,6 +48,10 @@ async function postStatus() {
         const response = await fetch(endpoint(root) + '/status', { method: 'PUT', body: new Uint8Array(body), redirect: 'error',
             headers: { ...headers, 'x-weft-generation': String((await inventory(root)).generation) } })
         if (response.status !== 204) throw Error('Could not send tablet status')
+        // Additional reports come from a second synthetic device in the browser test.
+        for (const status of [Uint8Array.of(0x11, 0, 0, 0, 12, 0, 0, 0, 0), Uint8Array.of(3, 0, 0, 0, 0, 0, 0, 0, 1)]) {
+            console.log(Buffer.from(vault.seal(Kind.TabletStatus, status)).toString('hex'))
+        }
     } finally { vault.free() }
 }
 

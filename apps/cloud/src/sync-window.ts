@@ -179,6 +179,12 @@ export class SyncWindow {
           const time = opened <= Date.now() + DAY ? opened : 0;
           const entry = await member(scope, anchor, time, replica, action === "open" ? "seen" : action);
           if (!entry) continue;
+          // An imported first upload can predate device attribution. Only
+          // its original tablet survey can identify a holder before proof.
+          if (entry.initial && entry.state === "tablet" && !entry.charge && !entry.device &&
+              entry.root === root && entry.anchor === anchor && entry.replica === replica) {
+            await tx`UPDATE sync_window SET device=${device} WHERE user_id=${user} AND library=${scope}`;
+          }
           // A request or paid upgrade may normally turn a "seen" item into
           // an upload. A v2 ID cannot identify a v3 save. Wait for the same
           // tablet to bind its original pin before allowing any bytes in.
@@ -214,7 +220,8 @@ export class SyncWindow {
             if (original) candidates.push(candidate);
             continue;
           }
-          const retired = entry.device && !(await tx`SELECT 1 FROM credentials WHERE user_id=${user}
+          // A device name on a deferred upload confers no replacement rights.
+          const retired = (entry.charge || entry.state === "returning") && entry.device && !(await tx`SELECT 1 FROM credentials WHERE user_id=${user}
             AND kind='device' AND id=${entry.device} AND generation=${generation}`).length;
           if (entry.state === "tablet" && entry.charge && (action === "resume" || renewed) &&
               (!original || entry.replica !== replica) && !retired) {
@@ -281,7 +288,13 @@ export class SyncWindow {
           ORDER BY library LIMIT 8193`;
       if (held.length > 8192) throw invalid();
       const status = held.map(row => [row.library, row.state === "returning" && row.device === device ? "upload" : row.state]);
-      return { free, limit, status, checks, paused: !!await this.usage.need(tx, user, limit), capacity: this.usage.paused(user) };
+      // Use the same owner boundary as GET /status. Tablet and API-key
+      // clients need their own status, never peer identifiers.
+      const holders = ctx.owner ? Object.fromEntries(held
+        .filter(row => row.state === "tablet" && row.device)
+        .map(row => [row.library, row.device])) : undefined;
+      return { free, limit, status, checks, ...(holders && { holders }),
+        paused: !!await this.usage.need(tx, user, limit), capacity: this.usage.paused(user) };
     });
   }
 }

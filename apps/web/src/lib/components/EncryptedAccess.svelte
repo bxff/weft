@@ -204,7 +204,7 @@
     const folders = $derived(visible.filter(item => item.kind === 'folder').sort(byName))
     const notebooks = $derived(visible.filter(item => item.kind !== 'folder').sort((a, b) =>
         Number(!!b.metadata.pinned) - Number(!!a.metadata.pinned) || order(b) - order(a) || byName(a, b)))
-    const tabletOnly = $derived([...entries.values()].filter(item => item.availability === 'tablet').length)
+    const tabletHolders = $derived([...entries.values()].filter(item => item.availability === 'tablet').map(item => item.tabletDevice))
     const syncLabel = (item: Item) => item.availability === 'tablet' ? 'Not syncing'
         : item.availability === 'requested' ? 'Waiting for tablet' : 'Syncing'
 
@@ -1637,7 +1637,7 @@
             </nav>
             {#if library && !settings && !session && !profile && !folder && !access.localOnly}
                 {#key library}
-                    <TabletSync {library} {access} {connected} {tabletOnly} free={!!policy?.free} empty={!visible.length && !imports.length} />
+                    <TabletSync {library} {access} {connected} {tabletHolders} free={!!policy?.free} empty={!visible.length && !imports.length} />
                 {/key}
             {/if}
             {#if library || session}

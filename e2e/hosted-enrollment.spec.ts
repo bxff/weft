@@ -153,7 +153,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                 }
                 const panel = page.getByRole('group', { name: 'Tablet sync details' })
                 const progress = page.getByRole('progressbar', { name: 'Tablet sync progress' })
-                for (const [mode, done, total] of [[0x15, 2, 6], [0x13, 242, 258], [1, 242, 242]] as const) {
+                for (const [mode, done, total] of [[0x15, 2, 6], [0x13, 242, 242], [1, 242, 242]] as const) {
                     const packet = await page.evaluate(async ({ library, key, mode }) => {
                         const url = '/weft_revisions.js'
                         const { default: init, Vault, Kind } = await import(url)
@@ -174,7 +174,7 @@ test('hosted install to real pair, isolated device, capacity and revocation', as
                     await expect(panel).toBeHidden()
                     await trigger.hover()
                     await expect(panel).toBeVisible()
-                    if (mode === 0x13) await expect(panel).toContainText(/reMarkable pending\s*16/)
+                    if (mode === 0x13) await expect(panel).toContainText(/Local copies to sync\s*16/)
                     await expect(panel).toContainText(stale ? 'Last synced' : 'Last report')
                     const ring = (await progress.boundingBox())!
                     const label = (await trigger.locator('span').boundingBox())!
