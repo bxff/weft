@@ -4,7 +4,7 @@
  * Synchronous Rust/WASM page codec with mutable TypeScript views.
  */
 
-export { imageMoveOrigin, withImageMoveOrigin, splitLines } from './codec.js'
+export { imageCorners, imageMoveOrigin, withImageMoveOrigin, splitLines } from './codec.js'
 
 export {
     type CrdtId,

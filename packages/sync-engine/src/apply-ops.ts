@@ -20,11 +20,13 @@ import {
     type Line,
     type Image,
     bytesToUuidLE,
+    imageCorners,
     imageMoveOrigin,
     withImageMoveOrigin,
     type SceneImageItemBlock,
     type SceneLineItemBlock,
     type SceneGroupItemBlock,
+    type SceneGlyphItemBlock,
     type RmBlock,
     tombstoneItem,
 } from '@weft/rm-format'
@@ -125,7 +127,7 @@ export type LocalOp =
            *  same; in-place value mutation of a CRDT item is not). */
           type: 'move-image'
           item: ItemRef
-          /** 4 corners x (x, y, u, v), ink units. */
+          /** One (x, y, u, v) per existing vertex. The native indices stay in place. */
           vertices: number[]
       })
     | {
@@ -246,10 +248,15 @@ function writeInkColor(block: SceneLineItemBlock, argb?: number) {
     block.extraValueData = data.getBytes()
 }
 
-function requireImageQuad(vertices: number[]) {
-    if (vertices.length !== 16 || vertices.some(n => !Number.isFinite(Math.fround(n)))) {
-        throw Error('Invalid image placement')
-    }
+function requireImageQuad(vertices: number[], indices: number[]) {
+    if (!imageCorners(vertices, indices)) throw Error('Invalid image placement')
+}
+
+function keepImageFields(to: SceneImageItemBlock, from: SceneImageItemBlock, extra: Uint8Array) {
+    to.version = from.version
+    if (from.headerExtension) to.headerExtension = from.headerExtension
+    to.extraData = from.extraData
+    to.extraValueData = extra
 }
 
 type PaintItem = SceneLineItemBlock | SceneImageItemBlock
@@ -293,7 +300,8 @@ class EditItems {
 // Adjacent strokes can then move independently, even if a tablet rewrites
 // the file in author order. Only use a scene edge with direct origin proof.
 function paintOrder(doc: RmDocument) {
-    type Origin = PaintItem | SceneGroupItemBlock
+    // PDF text highlights are fixed neighbors for moves and Undo.
+    type Origin = PaintItem | SceneGroupItemBlock | SceneGlyphItemBlock
     const ends = new Map<string, CrdtId>()
     const slots = new Map<string, Origin | null>()
     const after = new Set<string>()
@@ -312,7 +320,8 @@ function paintOrder(doc: RmDocument) {
                 rank.set(id, prior)
                 if (!block.deletedLength) counts.set(parent, prior + 1)
                 if (block.type === 'sceneTombstoneItem' && block.deletedLength) continue
-                const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem'
+                const paint = block.type === 'sceneLineItem' || block.type === 'sceneImageItem' ||
+                    block.type === 'sceneGlyphItem'
                 const group = block.type === 'sceneGroupItem' && block.nodeId !== null && !block.deletedLength
                 items.set(id, (paint || group) && !items.has(id) ? block : null)
             }
@@ -681,7 +690,8 @@ function applyLocalOps(
                 break
             }
             case 'insert-image': {
-                requireImageQuad(op.vertices)
+                const indices = [0, 1, 2, 2, 3, 0]
+                requireImageQuad(op.vertices, indices)
                 const parentId = op.layer && layerRefToId(doc, resolve(op.layer))
                 if (op.layer && !parentId) throw Error('The selected layer is no longer available')
                 let info = doc.blocks.find(b => b.type === 'sceneImageInfo')
@@ -708,7 +718,7 @@ function applyLocalOps(
                         uuid: lww(placement, uuidToBytesLE(op.assetUuid)),
                         timestamp: crdtId(0, 0), // set by appendImage
                         vertices: [...op.vertices],
-                        indices: [0, 1, 2, 2, 3, 0],
+                        indices,
                         filename: op.filename,
                     },
                     { authorUuid: opts.authorUuid, ...(parentId && { parentId }) },
@@ -756,17 +766,22 @@ function applyLocalOps(
                     if (!groups.has(crdtIdKey(block.parentId))) break
                     if (source.kind === 'image' && !doc.blocks.some(b => b.type === 'sceneImageInfo' &&
                         b.images.some(i => i.uuid === bytesToUuidLE(source.uuid.value) && i.filename.value === source.filename))) break
+                    if (source.kind === 'image') requireImageQuad(source.vertices, source.indices)
+                    const extra = block.type === 'sceneImageItem' && source.kind === 'image'
+                        ? withImageMoveOrigin(block.extraValueData, null) : undefined
                     const owner = { authorUuid: opts.authorUuid, parentId: block.parentId }
                     const restored = source.kind === 'line' ? doc.appendLine({ ...source, moveId: null }, owner)
                         : doc.appendImage(source, owner)
                     if (restored.type === 'sceneLineItem') writeInkColor(restored, op.argb)
+                    else if (block.type === 'sceneImageItem' && extra) keepImageFields(restored, block, extra)
                     if (op.type === 'restore-ink' && !op.paint) paintOrder(doc)(block, restored)
                     bind(op, restored)
                     break
                 }
                 if (matches.length !== 1 || block?.type !== 'sceneImageItem' || block.deletedLength || !block.image) break
-                requireImageQuad(op.vertices)
                 const image = block.image
+                requireImageQuad(image.vertices, image.indices)
+                requireImageQuad(op.vertices, image.indices)
                 // A move competes with all other drags of the first placement.
                 // A copy of the same photo has its own placement and no link.
                 const origin = imageMoveOrigin(block.extraValueData) ?? block.itemId
@@ -775,9 +790,7 @@ function applyLocalOps(
                     { ...image, vertices: [...op.vertices] },
                     { authorUuid: opts.authorUuid, parentId: block.parentId },
                 )
-                moved.version = block.version
-                moved.extraData = block.extraData
-                moved.extraValueData = extra
+                keepImageFields(moved, block, extra)
                 tombstoneItem(block)
                 if (!op.paint) paintOrder(doc)(block, moved)
                 bind(op, moved)

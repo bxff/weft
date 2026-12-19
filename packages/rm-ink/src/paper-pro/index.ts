@@ -8,6 +8,6 @@ export {
   type NativeRasterRegion,
   type NativeStroke,
 } from "./rasterize";
-export { readViewerInkArgb, paperProMaskColor } from "./viewer-colors";
+export { readViewerInkArgb, paperProMaskColor, viewerGlyphColor } from "./viewer-colors";
 export {PAPER_PRO_PERMUTATION} from './permutation'
 export {viewerInkColor} from './viewer-colors'

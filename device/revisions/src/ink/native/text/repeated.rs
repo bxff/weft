@@ -3,7 +3,7 @@
 //! before the result competes with any independently observed document.
 use super::*;
 use crate::{
-    codec::roots::{assemble, Frame},
+    codec::roots::{assemble_with_text, Frame},
     order::Id,
 };
 
@@ -46,7 +46,7 @@ impl<'a> Text<'a> {
                 width,
             });
         }
-        let result = assemble(&frames).ok()?;
+        let result = assemble_with_text(&frames, |f, r| roots[f].runs.0[r].value).ok()?;
         let geometry = result.geometry(&frames);
         let mut styles = IndexMap::new();
         for (frame, index) in result.styles {

@@ -59,7 +59,6 @@ import {
     TldrawUiDropdownMenuContent,
     TldrawUiDropdownMenuRoot,
     TldrawUiDropdownMenuTrigger,
-    TldrawUiMenuActionItem,
     TldrawUiMenuContextProvider,
     TldrawUiMenuGroup,
     TldrawUiMenuItem,
@@ -72,6 +71,7 @@ import {
     useActions,
     useEditor,
     useReadonly,
+    useToasts,
     useValue,
     type Editor,
     type TLShape,
@@ -125,6 +125,7 @@ const uiOverrides: TLUiOverrides = {
         // embeds can never exist on e-ink.
         delete actions['insert-embed']
         delete actions['image-replace']
+        delete actions['crop-image']
         // Alt+Right would create an SDK page outside this notebook.
         delete actions['change-page-next']
         delete actions['change-page-prev']
@@ -220,30 +221,25 @@ function WeftToolbar() {
     )
 }
 
-// Native photos have rectangular texture coordinates, with no mask, alt
-// text or replace-in-place operation. Offer the same edits in both menus.
+// Paper Pro validates unit-square texture coordinates and paints the entire
+// registered bitmap. Fractional texture coordinates can lose the placement.
 function PhotoToolbar() {
-    const editor = useEditor()
     const actions = useActions()
     const readonly = useReadonly()
-    const cropping = useValue('cropping', () => editor.isIn('select.crop'), [editor])
+    const { addToast } = useToasts()
     return (
         <DefaultImageToolbar>
-            {cropping ? (
-                <TldrawUiToolbarButton type="icon" title="Confirm" data-testid="tool.image-crop-confirm"
-                    onClick={() => { editor.setCroppingShape(null); editor.setCurrentTool('select.idle') }}>
-                    <TldrawUiButtonIcon small icon="check" />
-                </TldrawUiToolbarButton>
-            ) : <>
-                {!readonly && <TldrawUiToolbarButton type="icon" title="Crop image" data-testid="tool.image-crop"
-                    onClick={() => actions['crop-image']!.onSelect('image-toolbar')}>
-                    <TldrawUiButtonIcon small icon="crop" />
-                </TldrawUiToolbarButton>}
-                <TldrawUiToolbarButton type="icon" title="Download original" data-testid="tool.image-download"
-                    onClick={() => actions['download-original']!.onSelect('image-toolbar')}>
-                    <TldrawUiButtonIcon small icon="download" />
-                </TldrawUiToolbarButton>
-            </>}
+            {!readonly && <TldrawUiToolbarButton type="icon" title="Why cropping is unavailable" data-testid="tool.image-crop-info"
+                onClick={() => addToast({
+                    title: 'Paper Pro needs the full image',
+                    description: 'A saved crop can make the photo disappear on the tablet. Crop it before adding it to the page.',
+                })}>
+                <TldrawUiButtonIcon small icon="crop" />
+            </TldrawUiToolbarButton>}
+            <TldrawUiToolbarButton type="icon" title="Download original" data-testid="tool.image-download"
+                onClick={() => actions['download-original']!.onSelect('image-toolbar')}>
+                <TldrawUiButtonIcon small icon="download" />
+            </TldrawUiToolbarButton>
         </DefaultImageToolbar>
     )
 }
@@ -253,7 +249,6 @@ function WeftCommandPalette(props: TLUiCommandPaletteProps) {
         <DefaultCommandPalette {...props}>
             <CommandPaletteSelectionGroup />
             <CommandPaletteArrangeGroup />
-            <TldrawUiMenuActionItem actionId="crop-image" />
             <CommandPaletteStylesGroup />
             <CommandPaletteEditGroup />
             <CommandPaletteViewGroup />

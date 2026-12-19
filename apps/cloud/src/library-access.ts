@@ -6,6 +6,13 @@ const hash = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{64
 const invalid = () => Response.json({ error: "Invalid library access" }, { status: 400 });
 const conflict = () => Response.json({ error: "Library access changed" }, { status: 409 });
 
+// Key changes cover the whole library. The 128-stream limit on directory
+// moves cannot apply to this transaction. Every inventory fence contains
+// 96 hex characters, and every signed marker needs more than 512 bytes.
+// These early bounds reject malformed arrays without excluding any valid
+// request that fits in the existing body limit.
+export const libraryBodyLimit = 8 << 20;
+
 /** Opaque password, passkey, recovery and browser slots retain the original wire format. */
 export function readEnvelope(envelope: unknown) {
   if (typeof envelope !== "string" || envelope.length > 6 << 20 || !envelope.startsWith('["')) throw invalid();
@@ -42,6 +49,26 @@ export async function access(tx: SQL, user: string) {
 
 type Admit = (delta: number, scope: string, staging?: boolean) => Promise<void>;
 
+// Check framing before checking inventories or appending markers. The transaction still checks
+// ownership and inventory, and appendPack verifies each signed marker.
+export function rotationInputs(root: string, expected: unknown, additional: unknown) {
+  if (!Array.isArray(expected) || !expected.length || expected.length > libraryBodyLimit / 96 ||
+      !Array.isArray(additional) || additional.length > libraryBodyLimit / 512) throw invalid();
+  const tags = new Map<string, string>();
+  for (const entry of expected) {
+    if (!isStream(entry?.stream) || !hash(entry?.tag) || tags.has(entry.stream)) throw invalid();
+    tags.set(entry.stream, entry.tag);
+  }
+  if (!tags.has(root)) throw conflict();
+  const catalogues = new Map<string, unknown>();
+  for (const item of additional) {
+    if (!isStream(item?.stream) || item.stream === root || catalogues.has(item.stream) ||
+        !tags.has(item.stream) || !item.save) throw invalid();
+    catalogues.set(item.stream, item.save);
+  }
+  return { tags, catalogues };
+}
+
 /** Lock the owner before checking the old profile. A rotation commits its
  * new directory marker, access, generation and grant retirement together. */
 export async function enroll(
@@ -51,8 +78,8 @@ export async function enroll(
   const { root, before, envelope, anchor, generation, rotate, revokeDevice, expected, save, additional = [] } =
     (input ?? {}) as Record<string, unknown>;
   if (!isStream(root) || !hash(anchor) || typeof envelope !== "string" || !Number.isSafeInteger(generation) ||
-      (rotate !== undefined && rotate !== true) || !Array.isArray(additional) || additional.length>127 ||
-      (!rotate && (revokeDevice !== undefined || expected !== undefined || additional.length)) ||
+      (rotate !== undefined && rotate !== true) ||
+      (!rotate && (revokeDevice !== undefined || expected !== undefined || !Array.isArray(additional) || additional.length)) ||
       (revokeDevice !== undefined && (typeof revokeDevice !== "string" ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(revokeDevice)))) throw invalid();
   const [box] = readEnvelope(envelope);
@@ -86,30 +113,25 @@ export async function enroll(
   if (rotate) {
     if (claiming ? previous.envelope || current !== 0 || !previous.import : !previous.envelope || readEnvelope(previous.envelope)[0] === box) throw conflict();
     if (!save || current >= 2147483647) throw conflict();
-    if (!Array.isArray(expected) || !expected.length || expected.length > 8192) throw invalid();
-    const tags = new Map<string, string>();
-    for (const entry of expected) {
-      if (!isStream(entry?.stream) || !hash(entry?.tag) || tags.has(entry.stream)) throw invalid();
-      tags.set(entry.stream, entry.tag);
-    }
+    const { tags, catalogues } = rotationInputs(root, expected, additional);
     const streams = [...tags.keys()];
     // Offloading does not change the encrypted inventory tag. A device may
     // have hidden a previously verified notebook while the browser prepared
     // rotation. Recheck visibility before revoking the old credentials.
-    if (!tags.has(root) || (await tx`SELECT 1 FROM sync_window WHERE user_id=${user} AND state<>'online'
+    if ((await tx`SELECT 1 FROM sync_window WHERE user_id=${user} AND state<>'online'
           AND library IN (SELECT jsonb_array_elements_text(${streams}::jsonb)) LIMIT 1`).length ||
         (await inventoryTags(tx, user, streams)).some((v, i) => v !== tags.get(streams[i]!))) {
       throw conflict();
     }
-    const seen = new Set([root]);
-    for (const item of additional) {
-      if (!isStream(item?.stream) || seen.has(item.stream) || !tags.has(item.stream) ||
-          !item.save) throw invalid();
-      seen.add(item.stream);
-      if (!(await tx`SELECT 1 FROM pack_streams WHERE user_id=${user} AND stream=${item.stream}
-          AND NOT shared AND revision>0 AND NOT EXISTS(SELECT 1 FROM sync_window
-            WHERE user_id=${user} AND library=${item.stream})`).length) throw conflict();
-      await appendMarker(item.stream,item.save);
+    if (catalogues.size) {
+      // Check all catalogue addresses in one query before the first append.
+      // The owner lock keeps their authority and inventory stable throughout.
+      const [allowed] = await tx`SELECT count(*)::int AS n FROM pack_streams p
+        WHERE p.user_id=${user} AND NOT p.shared AND p.revision>0
+          AND p.stream IN (SELECT jsonb_array_elements_text(${[...catalogues.keys()]}::jsonb))
+          AND NOT EXISTS (SELECT 1 FROM sync_window w WHERE w.user_id=p.user_id AND w.library=p.stream)`;
+      if (allowed.n !== catalogues.size) throw conflict();
+      for (const [stream, marker] of catalogues) await appendMarker(stream, marker);
     }
     if (revokeDevice && !await store.revoke(user, "device", revokeDevice, tx)) throw conflict();
     await tx`UPDATE accounts SET generation=generation+1 WHERE user_id=${user}`;

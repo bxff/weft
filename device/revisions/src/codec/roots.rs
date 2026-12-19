@@ -65,6 +65,15 @@ fn wins(Id(a, next): Id, Id(b, current): Id) -> bool {
 }
 
 pub fn assemble(frames: &[Frame]) -> Result<Projection, &'static str> {
+    assemble_with_text(frames, |_, _| "")
+}
+
+/// Supply original plain strings to prove an overlap; a format command or a
+/// tombstone has no string. The metadata-only API keeps ambiguous ranges held.
+pub fn assemble_with_text<'a>(
+    frames: &[Frame],
+    text: impl Fn(usize, usize) -> &'a str,
+) -> Result<Projection, &'static str> {
     let mut styles = BTreeMap::new();
     let fallback = (Id([0; 16], 0), 0.);
     let mut width = fallback;
@@ -89,7 +98,7 @@ pub fn assemble(frames: &[Frame]) -> Result<Projection, &'static str> {
         }
     }
     Ok(Projection {
-        runs: assemble_runs(frames)?,
+        runs: assemble_runs(frames, text)?,
         styles: styles.into_values().map(|(_, index)| index).collect(),
         width: source,
         center,
@@ -98,7 +107,50 @@ pub fn assemble(frames: &[Frame]) -> Result<Projection, &'static str> {
 
 type Row = (usize, usize);
 
-fn assemble_runs(frames: &[Frame]) -> Result<Vec<(usize, Run)>, &'static str> {
+// When two isolated rows overlap, a right origin past the fragment's
+// own clock makes 3.29 discard it. Check that its implicit neighbours
+// and every UTF-16 unit exist in the full row before doing the same.
+// An open-ended continuation can add an unseen suffix, but the reverse
+// arrival order produces duplicate IDs on the first native save.
+fn matching_fragment<'a>(
+    frames: &[Frame],
+    (a, i): Row,
+    (b, j): Row,
+    text: impl Fn(usize, usize) -> &'a str,
+) -> bool {
+    let (base, erased) = frames[a].runs[i];
+    let (part, deleted) = frames[b].runs[j];
+    if a == b
+        || erased
+        || deleted
+        || base.left.is_some()
+        || base.right.is_some()
+        || part.left != Some(Id(part.id.0, part.id.1 - 1))
+    {
+        return false;
+    }
+    let offset = part.id.1 - base.id.1;
+    let rest = base.len - offset;
+    let valid = match part.right {
+        Some(id) => part.len < rest && id == Id(part.id.0, part.id.1 + part.len),
+        None => a < b && part.len > rest,
+    };
+    let whole = text(a, i).encode_utf16();
+    let fragment = text(b, j).encode_utf16();
+    let overlap = rest.min(part.len) as usize;
+    valid
+        && whole.clone().count() as u64 == base.len
+        && fragment.clone().count() as u64 == part.len
+        && whole
+            .skip(offset as usize)
+            .take(overlap)
+            .eq(fragment.take(overlap))
+}
+
+fn assemble_runs<'a>(
+    frames: &[Frame],
+    text: impl Fn(usize, usize) -> &'a str,
+) -> Result<Vec<(usize, Run)>, &'static str> {
     // Sweep endpoints by actor, never by character. A later snapshot may
     // split a row into prefix, tombstone and suffix. For shared clocks an
     // erasure takes precedence, otherwise keep the first payload.
@@ -117,6 +169,8 @@ fn assemble_runs(frames: &[Frame]) -> Result<Vec<(usize, Run)>, &'static str> {
             events.entry(Id(item.id.0, end)).or_default().push((f, r));
         }
     }
+    let count = frames.iter().map(|f| f.runs.len()).sum::<usize>();
+    let mut redundant = None;
     let mut active = BTreeMap::new();
     let mut deleted = BTreeMap::new();
     let mut spans: Vec<(Item, Row, Row)> = Vec::new();
@@ -130,20 +184,24 @@ fn assemble_runs(frames: &[Frame]) -> Result<Vec<(usize, Run)>, &'static str> {
                 ended.insert(f);
             }
         }
-        let interior = !active.is_empty();
+        let interior = active.first_key_value().map(|(&f, &r)| (f, r));
         let mut origins = None;
         for (f, r) in rows {
             let (item, erased) = frames[f].runs[r];
             if item.id != id {
                 continue;
             }
+            if let Some(base) = interior.filter(|_| !ended.contains(&f)) {
+                if count != 2 || !matching_fragment(frames, base, (f, r), &text) {
+                    return Err("Unaligned native text ranges across roots");
+                }
+                if item.right.is_some() {
+                    redundant = Some(f);
+                    continue;
+                }
+            }
             if active.insert(f, r).is_some() {
                 return Err("Overlapping native text IDs in one root");
-            }
-            // A detached partial range has no matching prefix. On 3.29
-            // this can duplicate a suffix or even change on second open.
-            if interior && !ended.contains(&f) {
-                return Err("Unaligned native text ranges across roots");
             }
             let links = (item.left, item.right);
             if origins.replace(links).is_some_and(|prior| prior != links) {
@@ -177,24 +235,59 @@ fn assemble_runs(frames: &[Frame]) -> Result<Vec<(usize, Run)>, &'static str> {
 
     // A clock inversion in the first root witnesses a physical snapshot.
     // Later roots instead replay chronologically, even if inverted.
-    // A link into a later frame cannot safely be replayed.
+    // Do not infer missing or late origins from the final concatenated list.
     let pinned = frames
         .first()
         .is_some_and(|frame| stored(frame.runs.iter().map(|(item, _)| item.id)));
     for (f, frame) in frames.iter().enumerate() {
-        for (item, _) in &frame.runs {
+        if redundant == Some(f) {
+            continue;
+        }
+        for (item, erased) in &frame.runs {
             for origin in [item.left, item.right].into_iter().flatten() {
                 let at = spans.partition_point(|(span, _, _)| span.id <= origin);
-                let Some(&(target, _, (source, _))) = at.checked_sub(1).map(|j| &spans[j]) else {
+                let Some(&(target, _, (source, index))) = at.checked_sub(1).map(|j| &spans[j])
+                else {
+                    // With a single contributing list, a missing predecessor
+                    // just before its first ID resolves to the start. Keep its
+                    // original ID and require the known, adjacent right edge.
+                    let first = spans[0].0.id;
+                    if frame.runs.len() == count
+                        && !pinned
+                        && !*erased
+                        && item.left == Some(origin)
+                        && item.right == Some(first)
+                        && origin.1 > 0
+                        && origin == Id(first.0, first.1 - 1)
+                        && first.0 == item.id.0
+                        && first.1 < item.id.1
+                    {
+                        continue;
+                    }
                     return Err("Missing native text origin");
                 };
                 if target.id.0 != origin.0
                     || origin.1 - target.id.1 >= target.len
-                    || source > f
                     || (origin.0 == item.id.0
                         && (item.id.1..item.id.1 + item.len).contains(&origin.1))
                 {
                     return Err("Invalid native text origin across roots");
+                }
+                if source > f {
+                    // An isolated left-only tail can arrive before its
+                    // unbounded parent. The first open places the parent by
+                    // UUID. A reopen uses the resolved left edge instead.
+                    if count != 2
+                        || *erased
+                        || frames[source].runs[index].1
+                        || item.right.is_some()
+                        || target.left.is_some()
+                        || target.right.is_some()
+                        || target.id.0 >= item.id.0
+                        || target.id.1 + target.len > item.id.1
+                    {
+                        return Err("Invalid native text origin across roots");
+                    }
                 }
             }
         }

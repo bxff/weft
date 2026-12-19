@@ -159,11 +159,12 @@ export interface Image {
     readonly kind: 'image'
     /** 16-byte asset uuid exactly as stored (LE); see `imageAssetUuid()`. */
     uuid: LwwValue<Uint8Array>
-    /** Wire field 2 (rmscene calls it move_id). */
+    /** Placement stamp (field 2). Use imageMoveOrigin on the block's
+     * extraValueData for the first placement link (field 5). */
     timestamp: CrdtId
-    /** 4 corners x (x, y, u, v): TL, TR, BR, BL. */
+    /** (x, y, u, v) per vertex. Use imageCorners for texture order. */
     vertices: number[]
-    /** Quad triangulation indices; observed [0, 1, 2, 2, 3, 0]. */
+    /** Triangle indices, usually [0, 1, 2, 2, 3, 0] for a rectangle. */
     indices: number[]
     /** Asset filename resolved from the SceneImageInfo block at tree build. */
     filename: string | null

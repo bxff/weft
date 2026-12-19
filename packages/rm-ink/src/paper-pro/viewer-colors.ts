@@ -19,13 +19,14 @@ const paperProPalette: Partial<Record<PenColor, Rgba>> = {
   [PenColor.YELLOW_2]: [255, 255, 0, 255],
 };
 
-/** The v6 line parser preserves optional tag 8 in its trailing bytes. */
+/** v6 preserves custom ARGB as tag 8 on pen strokes and tag 10 on glyphs. */
 export function readViewerInkArgb(
   extraValueData: Uint8Array,
+  tag: 8 | 10 = 8,
 ): number | undefined {
   const data = new DataStream(extraValueData);
-  if (!data.checkTag(8, TagType.Byte4)) return undefined;
-  data.readTag(8, TagType.Byte4);
+  if (!data.checkTag(tag, TagType.Byte4)) return undefined;
+  data.readTag(tag, TagType.Byte4);
   return data.remaining() >= 4 ? data.readUint32() : undefined;
 }
 
@@ -47,6 +48,17 @@ export function lookupViewerColor(
       ? PenColor.YELLOW
       : color
   ];
+}
+
+/** Native glyphs use the highlighter palette, with tag 10 only for
+ * custom color. An absent custom color and unknown indices paint black. */
+export function viewerGlyphColor(color: PenColor, argb?: number): Rgba {
+  switch (color) {
+    case PenColor.HIGHLIGHTER_BLUE: return [190, 234, 254, 255];
+    case PenColor.HIGHLIGHTER_ORANGE: return [255, 195, 140, 255];
+    case PenColor.HIGHLIGHTER_GRAY: return [199, 199, 198, 255];
+    default: return lookupViewerColor(Pen.HIGHLIGHTER_2, color, argb) ?? [0, 0, 0, 255];
+  }
 }
 
 export function viewerInkColor(tool: Pen, color: PenColor, customArgb?: number): Rgba {

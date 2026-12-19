@@ -211,6 +211,7 @@
                 : !prepared ? method === 'passkey' ? 'Couldn’t save a passkey. Try again or use a recovery code.'
                 : 'Couldn’t set up encryption in this browser. Try again.'
                 : account.transferring && status === 403 ? 'Sign out and sign back in to confirm this transfer.'
+                : account.transferring && status === 413 ? 'This library exceeds the transfer size limit. Your notes are safe. Contact support to finish setup.'
                 : account.transferring && status === 507 ? 'There isn’t enough space to finish setup. Your existing notes are safe.'
                 : account.transferring ? 'Transfer paused. Try again here to resume.'
                 : capacity ? 'This Weft server is at capacity. Try again later.'

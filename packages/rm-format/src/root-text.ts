@@ -4,6 +4,9 @@ import {
 import { type CrdtId, crdtId } from './crdt-id.js'
 import { sequenceAuthors } from './crdt-sequence.js'
 import { EMPTY, transfer } from './codec.js'
+import { DataStream } from './bytes.js'
+
+const encoder = new TextEncoder()
 
 function length(item: TextItem) {
     return item.deletedLength || (typeof item.value === 'string' ? item.value.length : Number(item.value !== null))
@@ -34,7 +37,8 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
     const version = { ...first.version }
     const authors = sequenceAuthors(blocks)
     const { table, actor } = textActors(authors)
-    const numbers = [first.text.posX, first.text.posY, first.widthData?.legacy ?? first.text.width]
+    const contents = new DataStream()
+    const numbers = [0, first.text.posX, first.text.posY, first.widthData?.legacy ?? first.text.width]
     const id = (key: CrdtId) => {
         const index = actor(key.part1)
         if (index === undefined) throw new Error('Missing native text author')
@@ -60,7 +64,13 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
             id(row.itemId)
             id(row.leftId)
             id(row.rightId)
-            numbers.push(row.deletedLength ? -row.deletedLength : length(row))
+            // Never turn an invalid JS surrogate into matching U+FFFD bytes.
+            if (typeof row.value === 'string' && /[\ud800-\udfff]/u.test(row.value)) {
+                throw new Error('Invalid native text value')
+            }
+            const bytes = typeof row.value === 'string' ? encoder.encode(row.value) : EMPTY
+            contents.writeBytes(bytes)
+            numbers.push(row.deletedLength ? -row.deletedLength : length(row), bytes.length)
         }
         for (const [target, style] of paragraphs[i]!) {
             if (style.extra?.length) transfer(style.extra, [], api => api.style(true))
@@ -69,7 +79,10 @@ export function displayedRootTextBlock(blocks: readonly RmBlock[]): RootTextBloc
             id(style.timestamp)
         }
     }
-    const selected = transfer(table, numbers, api => api.roots()).numbers
+    // Actor indices above populate the dense UUID table on demand.
+    numbers[0] = contents.tell()
+    contents.writeBytes(table)
+    const selected = transfer(contents.getBytes(), numbers, api => api.roots()).numbers
     let cursor = 0
     const next = () => selected[cursor++]!
     const posX = next(), posY = next(), legacy = next(), width = next()

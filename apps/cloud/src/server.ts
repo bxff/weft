@@ -14,7 +14,7 @@ import { readBytes, readJson } from "./request";
 import { Usage, envInt } from "./usage";
 import { SyncWindow } from "./sync-window";
 import { transfers } from "./transfers";
-import { access, enroll } from "./library-access";
+import { access, enroll, libraryBodyLimit } from "./library-access";
 import { encryptedRoute } from "./library-routes";
 import { handlePacks, notifyChanges, pruneStaged } from "./packs";
 import { authorizeShare, handleShares } from "./shares";
@@ -434,7 +434,7 @@ async function startPreparedCloud(opts: CloudOptions, witness?: DeletionWitness)
     }
     if (library) {
       if (!canEnroll) return json({ error: "Sign in on your own account" }, 403);
-      const input = await readJson(req, 8 << 20);
+      const input = await readJson(req, libraryBodyLimit);
       if ((await authenticate(req, store, credentials))?.userId !== user) return unauthorized();
       if (input && (input as {rotate?:unknown}).rotate && !owner) return json({ error: "Sign in to change keys" }, 403);
       if (input && !usage.hasSpace(JSON.stringify(input).length)) return usage.capacityPause(user);

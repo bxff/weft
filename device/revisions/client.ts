@@ -16,6 +16,7 @@ import type { ShareKey, BranchKey, BranchLog } from './branches'
 import type { OpenOptions } from './convert'
 import { previousEdits, PreviousEdits } from './browser-import'
 import { recent, type Cursor, type RecentSaves } from './recent'
+import { RotationRequest } from './rotation-request'
 
 export { init, EditSet, EditSet as Changes, IdbStorage, MemoryStorage, TabletRequired, RelayUnavailable }
 export type NotebookKey = { relay: string; library: string; key: string }
@@ -1750,8 +1751,7 @@ export class Library {
         const next: Entry[] = []
         const pins: [string, string][] = []
         if (!enroll) throw Error('Sign in to change the library key')
-        const expected: {stream:string; tag:string}[] = []
-        const additional: {stream:string; save:Save}[] = []
+        const rotation = new RotationRequest()
         const generation = this.generation
         const total = entries.filter(e => e.book).length
         const prior = transfer?.prior
@@ -1770,10 +1770,10 @@ export class Library {
                 const stream = book.main
                 if (pins.length < checked) await stream.pull()
                 const fresh = await rotate(stream, entry.book.key)
-                expected.push({stream:stream.scope, tag:stream.tag})
+                rotation.expect({stream:stream.scope, tag:stream.tag})
                 const { Branches } = await import('./branches')
                 const plan = await new Branches(await book.branchLog()).rotation(rotate)
-                expected.push(...plan.expected)
+                for (const item of plan.expected) rotation.expect(item)
                 if (plan.updates.size) {
                     const main = stream.rotated(fresh, generation+1)
                     try {
@@ -1781,8 +1781,8 @@ export class Library {
                         try {
                             const edits = await catalogue.edits(plan.updates, plan.version)
                             const sealed = catalogue.prepare(edits(), 'rotate', plan.version)
+                            rotation.addCatalogue(catalogue.scope, sealed.save)
                             await plan.catalogue.stage(sealed)
-                            additional.push({stream:catalogue.scope,save:sealed.save})
                         } finally { catalogue.close() }
                     } finally { main.close() }
                 }
@@ -1796,7 +1796,7 @@ export class Library {
         }
         check()
         const fresh = await rotate(root.main,key.key)
-        expected.push({stream:key.library, tag:tip})
+        rotation.expect({stream:key.library, tag:tip})
         const rotated = root.main.rotated(fresh,generation+1)
         let marker:Sealed
         try {
@@ -1812,6 +1812,9 @@ export class Library {
         const access = await enroll(keyFile)
         if (access.root !== key.library || access.anchor !== revision || access.generation !== generation)
             throw Error('Unexpected library key')
+        // Check the complete request before offering a replacement key or
+        // recording an activation receipt. Retries use the identical body.
+        const { request, scopes } = rotation.finish(access, marker.save, signal)
         const prepared = { ...progress, checked: total, receipt: { revision, pins, verified: 0 } }
         await transfer?.report(prepared)
         let sent = false, busy = false
@@ -1820,11 +1823,11 @@ export class Library {
             // before the old key is retired, even after a successful import.
             if (await previousEdits(root.main)) throw new PreviousEdits(false)
             const pending = new Set(await LocalLog.pendingStreams(store))
-            if (expected.some(e => pending.has(e.stream))) throw Error('Sync pending edits before changing keys')
+            if (scopes.some(stream => pending.has(stream))) throw Error('Sync pending edits before changing keys')
             check()
             sent = true
             try {
-                await enrollLibrary(root.main, { ...access, rotate:true, expected, save:marker.save, additional },signal)
+                await enrollLibrary(root.main, request)
             } catch (error) {
                 const status = (error as {status?:number})?.status
                 if (status && (status<500 || status===507)) { sent = false; throw error }
@@ -1932,8 +1935,8 @@ function readKey(file: string, relay: string) {
 }
 
 
-async function enrollLibrary(stream: Stream, data: Enrollment & { save:Save; rotate?:true; expected?:{stream:string;tag:string}[];additional?:{stream:string;save:Save}[] },signal?: AbortSignal) {
-    const response = await stream.request('/api/account/library', post(data,signal))
+async function enrollLibrary(stream: Stream, request: RequestInit) {
+    const response = await stream.request('/api/account/library', request)
     if (!response.ok) {
         const { status } = response
         await response.body?.cancel()
@@ -2272,7 +2275,7 @@ export class Notebook {
         if(access) {
             if(parent!=='new'||access.root!==this.library||access.anchor!==save.commitment||access.generation!==save.generation)
                 throw Error('Unexpected library registration')
-            await enrollLibrary(this.main,{...access,save},signal??this.signal)
+            await enrollLibrary(this.main,post({...access,save},signal??this.signal))
         } else {
             const items:Upload[]=[{stream:this.library,tag:parent==='new'? null:parent,save},...initial??[]]
             const result=await json<{ok:true}>(await this.main.request('/api/encrypted/v3/commit',post({items},signal)))

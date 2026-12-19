@@ -90,6 +90,8 @@
         } catch (cause) {
             if (!current()) return
             if (cause instanceof Error && 'pendingDocument' in cause) error = cause.message
+            else if ((cause as { status?: number })?.status === 413)
+                error = 'This key change exceeds the relay’s size limit. Your current key is still active.'
             else if ((cause as { status?: number })?.status === 423) {
                 waiting = library.list().filter(item => item.availability).map(item =>
                     item.metadata.visibleName + (item.trashed ? ' (Trash)' : item.excluded ? ' (paused)' : ''))

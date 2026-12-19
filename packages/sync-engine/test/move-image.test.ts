@@ -115,6 +115,7 @@ describe('move-image', () => {
         const initial = doc.blocks.find(block => block.type === 'sceneImageItem')!
         const inner = Uint8Array.of(0x61, 3)
         const outer = Uint8Array.of(0x71, 9)
+        initial.headerExtension = Uint8Array.of(3, 5)
         initial.extraValueData = inner
         initial.extraData = outer
         const original = initial.itemId
@@ -136,6 +137,7 @@ describe('move-image', () => {
             const placed = lookup()
             expect(placed.image!.vertices).toEqual(vertices)
             expect(placed.image!.indices).toEqual([0, 1, 2, 2, 3, 0])
+            expect(placed.headerExtension).toEqual(initial.headerExtension)
             expect(placed.extraData).toEqual(outer)
             expect(placed.extraValueData).toEqual(Uint8Array.of(0x5f, original.part1, original.part2, ...inner))
             expect(imageMoveOrigin(placed.extraValueData)).toEqual(original)
@@ -148,6 +150,9 @@ describe('move-image', () => {
         item = apply({ type: 'copy-ink', item, source }, ASSET)
         const copy = lookup()
         expect(imageMoveOrigin(copy.extraValueData)).toBeNull()
+        expect(copy.headerExtension).toEqual(initial.headerExtension)
+        expect(copy.extraValueData).toEqual(inner)
+        expect(copy.extraData).toEqual(outer)
         item = apply({ type: 'move-image', item, vertices: source.vertices }, AUTHOR)
         expect(imageMoveOrigin(lookup().extraValueData)).toEqual(copy.itemId)
         expect([...doc.tree().walk()].filter(([, value]) => value.kind === 'image')).toHaveLength(2)
