@@ -11,7 +11,6 @@
 <text x="443" y="29" fill="#252c33" text-anchor="middle">6</text>
 <path d="M225 47V99m-5 -6l5 6l5 -6M443 47V99m-5 -6l5 6l5 -6" stroke="#b6bfc7" fill="none"/>
 <path d="M378 47V99m-5 -6l5 6l5 -6" stroke="#1858d3" fill="none"/>
-<circle cx="378" cy="58" r="3.8" fill="#1858d3" class="insert"/>
 <rect x="107" y="109" width="366" height="43" rx="3" fill="none" stroke="#b6bfc7"/>
 <path d="M168 109v43" stroke="#b6bfc7" fill="none"/>
 <path d="M229 109v43" stroke="#b6bfc7" fill="none"/>

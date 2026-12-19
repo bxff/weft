@@ -524,30 +524,40 @@
     .wf-figure svg { font-size: 19px; }
 }
 @media (prefers-reduced-motion: no-preference) {
-    .wf-figure.in-view :is(.across, .back) { animation: wf-travel 2.25s ease-in-out 2; }
-    .wf-figure .back { --direction: -1; }
-    .wf-figure.in-view .need { animation: wf-receive 2.25s ease-in-out 2; }
-    .wf-figure.in-view .thin { animation: wf-thin 2.25s ease-in-out 2; }
-    .wf-figure.in-view .insert { animation: wf-pack 2.25s ease-in-out 2; }
-    @keyframes wf-pack {
-        0%, 20% { opacity: 0; transform: translateY(-6px); }
-        35%, 65% { opacity: 1; }
-        85%, 100% { opacity: 0; transform: translateY(34px); }
+    .wf-figure.in-view .wf-transfers { opacity: 1; }
+    .wf-transfers rect { --to: 88px, -86px; }
+    .wf-transfers .wf-web { --to: 0, -50px; }
+    .wf-transfers .wf-second { --to: -88px, -86px; }
+    .wf-figure.in-view .wf-up { animation: wf-transfer .64s .15s ease-in-out both; }
+    .wf-figure.in-view .wf-up.wf-web { animation-delay: .55s; }
+    .wf-figure.in-view .wf-down { animation: wf-transfer .64s 2.18s ease-in-out reverse both; }
+    .wf-figure.in-view .wf-next { animation-delay: 2.4s; }
+    @keyframes wf-transfer {
+        0% { opacity: 0; }
+        20%, 80% { opacity: 1; }
+        100% { opacity: 0; transform: translate(var(--to)); }
     }
-    @keyframes wf-travel {
-        0% { opacity: 0; transform: translateX(0); }
-        10%, 31%, 72%, 88% { opacity: 1; }
-        38%, 62% { opacity: 0; }
-        95%, 100% { opacity: 0; transform: translateX(calc(309px * var(--direction, 1))); }
+    .wf-figure.in-view :is(.wf-send-tablet, .wf-send-browser, .wf-receive) {
+        transform-box: fill-box;
+        transform-origin: left center;
+        animation: wf-add-block .42s .55s ease-out backwards;
     }
-    @keyframes wf-receive {
-        0%, 15% { fill: #1858d300; }
-        55%, 75% { fill: #1858d323; }
-        100% { fill: #1858d300; }
+    .wf-figure.in-view .wf-send-browser { animation-delay: .96s; }
+    .wf-figure.in-view .wf-pack-start { animation: wf-pack-blocks .5s 1.7s ease-in-out backwards; }
+    .wf-figure.in-view .wf-receive { animation-delay: 2.65s; }
+    .wf-figure.in-view .wf-receive:last-child { animation-delay: 2.9s; }
+    .wf-figure.in-view .thin { animation: wf-thin 1.5s ease-out; }
+    @keyframes wf-add-block {
+        from { opacity: 0; transform: scaleX(.15); }
+        to { opacity: 1; transform: scaleX(1); }
+    }
+    @keyframes wf-pack-blocks {
+        from { transform: scaleX(.85); }
+        to { transform: scaleX(1); }
     }
     @keyframes wf-thin {
-        0%, 20% { r: 3.6px; fill: #1858d3; }
-        70%, 100% { r: 1.25px; fill: #b6bfc7; }
+        0%, 25% { r: 3.6px; fill: #1858d3; }
+        100% { r: 1.25px; fill: #b6bfc7; }
     }
 }
 .wf-code { min-width: 0; }
