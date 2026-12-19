@@ -4,7 +4,7 @@ import { Marked } from 'marked'
 import matter from 'gray-matter'
 import { createHighlighter, type Highlighter } from 'shiki'
 
-const ORDER = ['index', 'library', 'editing', 'paired-sync', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
+const ORDER = ['index', 'library', 'editing', 'paired-sync', 'sync', 'self-hosting', 'self-hosting-operations', 'api', 'tools']
 const raw = import.meta.glob('./content/*.md', { query: '?raw', import: 'default', eager: true }) as Record<
     string,
     string
@@ -111,6 +111,11 @@ export async function renderMarkdownDoc(slug: string, src: string): Promise<Rend
     md.use({
         renderer: {
             code({ text, lang }: { text: string; lang?: string }) {
+                if (lang === 'ascii') {
+                    // The adjacent prose covers each diagram for screen readers.
+                    const drawing = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+                    return '<pre class="wf-diagram" aria-hidden="true"><code>' + drawing + '</code></pre>'
+                }
                 const language = LANG_ALIAS[(lang ?? '').toLowerCase()] ?? (lang ?? 'text').toLowerCase()
                 try {
                     return hl.codeToHtml(text, { lang: language, theme: 'weft-terminal' })

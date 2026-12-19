@@ -509,6 +509,15 @@
     overflow-wrap: anywhere;
 }
 .wf-docs-article pre { margin-block: 1rem; }
+.wf-docs-article .wf-diagram {
+    white-space: pre;
+    overflow-wrap: normal;
+    overflow-x: auto;
+    font-size: clamp(0.75rem, 3.5vw, 0.9375rem);
+    line-height: 1.3;
+    font-variant-ligatures: none;
+    padding: 1rem 0.75rem;
+}
 .wf-code { min-width: 0; }
 .wf-code code,
 .wf-docs-article pre code {

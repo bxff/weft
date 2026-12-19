@@ -155,3 +155,20 @@ test('Settings replaces Access in the site header on small screens', async ({ pa
         expect(await header.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true)
     }
 })
+
+test('sync diagrams keep the arrows and labels together on a phone and desktop', async ({ page }) => {
+    for (const width of [320, 390, 1440]) {
+        await page.setViewportSize({ width, height: 820 })
+        await page.goto('/docs/sync')
+        await expect(page.getByRole('heading', { name: 'How sync works', level: 1 })).toBeVisible()
+        await page.evaluate(() => document.fonts.ready)
+        const diagrams = page.locator('.wf-docs-article .wf-diagram')
+        await expect(diagrams).toHaveCount(6)
+        await expect(diagrams.first()).toContainText('PostgreSQL')
+        await expect(diagrams.last()).toContainText('publish to Main')
+        expect(await diagrams.evaluateAll(blocks => blocks.every(block =>
+            getComputedStyle(block).whiteSpace === 'pre' && block.scrollWidth <= block.clientWidth + 1
+        ))).toBe(true)
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+    }
+})
