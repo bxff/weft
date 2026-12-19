@@ -1,45 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="220" viewBox="0 0 480 220" role="img" aria-labelledby="relay-title" aria-describedby="relay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" text-anchor="middle" fill="#252c33">
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="296" viewBox="0 0 480 296" role="img" aria-labelledby="relay-title" aria-describedby="relay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" text-anchor="middle" fill="#252c33">
 <title id="relay-title">Two edits through the encrypted relay</title>
-<desc id="relay-desc">Before sync the tablet has T8 and B5. The browser has T7 and B6. Each sends one encrypted save to the relay. Only T8 travels to the browser and only B6 travels to the tablet. Both end at T8 and B6.</desc>
+<desc id="relay-desc">Tablet 1 adds T8. The browser adds B6. The relay packs each encrypted save with the earlier saves from that writer. Tablet 1 needs B6, the browser needs T8 and tablet 2 needs both. All three finish with T1 through T8 and B1 through B6.</desc>
 <g stroke="#566270" fill="none">
-  <path d="M58 71V31Q58 21 68 21H230Q240 21 240 31V45m-5-6 5 6 5-6M230 21H412Q422 21 422 31V65m-5-6 5 6 5-6"/>
-  <path d="M422 149V189Q422 199 412 199H250Q240 199 240 189V175m-5 6 5-6 5 6M250 199H68Q58 199 58 189V155m-5 6 5-6 5 6"/>
+  <path d="M70 172 158 86m-9 1 9-1-1 9M79 171l-9 1 1-9"/>
+  <path d="M240 172V122m-5 6 5-6 5 6m-10 38 5 6 5-6"/>
+  <path d="M322 86 410 172m-9-1 9 1-1-9"/>
 </g>
-<g stroke="#b6bfc7" fill="none">
-  <rect x="3" y="71" width="110" height="78" rx="4"/>
-  <path d="M3 110H113M58 110V149"/>
-  <rect x="367" y="71" width="110" height="78" rx="4"/>
-  <path d="M367 110H477M422 110V149"/>
-  <rect x="145" y="51" width="190" height="118" rx="4"/>
-  <path d="M145 91H335M145 130H335M223 91V169M279 91V169"/>
+<g class="wf-transfers" opacity="0" fill="#f2f6ff" stroke="#1858d3">
+  <rect class="wf-up" x="64" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-up wf-web" x="234" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down" x="64" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-web" x="234" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-second" x="404" y="168" width="12" height="8" rx="2"/>
+  <rect class="wf-down wf-second wf-next" x="404" y="168" width="12" height="8" rx="2"/>
 </g>
-<text x="58" y="96">Tablet</text><text x="422" y="96">Browser</text>
-<path d="M201 69v-4a5 5 0 0 1 10 0v4M199 69H213V80H199zM206 73v3" stroke="#252c33" fill="none"/>
-<text x="252" y="77">Relay</text>
-<g fill="#566270">
-  <text x="85" y="136">B5</text><text x="394" y="136">T7</text>
-  <text x="184" y="116">T1–6</text><text x="251" y="116">T7</text>
-  <text x="184" y="155">B1–4</text><text x="251" y="155">B5</text>
+<g stroke="#566270" fill="none">
+  <rect x="174" y="3" width="132" height="40" rx="6"/>
+  <rect x="4" y="185" width="132" height="40" rx="6"/>
+  <rect x="174" y="185" width="132" height="40" rx="6"/>
+  <rect x="344" y="185" width="132" height="40" rx="6"/>
 </g>
-<g fill="#1858d3">
-  <text x="30" y="136">T8</text><text x="450" y="136">B6</text>
-  <g class="wf-arrive-tablet">
-    <path d="M279 91H335V130H279Z" stroke="#1858d3" fill-opacity=".06"/>
-    <text x="307" y="116">T8</text>
+<path d="M202 21v-4a5 5 0 0 1 10 0v4M200 21H214V32H200zM207 25v3" stroke="#252c33" fill="none"/>
+<text x="252" y="29">Relay</text>
+<text x="70" y="211">Tablet 1</text>
+<text x="240" y="211">Browser</text>
+<text x="410" y="211">Tablet 2</text>
+<g transform="translate(174 49)">
+  <g class="wf-pack-start" fill="none" stroke="#b6bfc7">
+    <rect width="82" height="27" rx="4"/>
+    <rect y="33" width="82" height="27" rx="4"/>
   </g>
-  <g class="wf-arrive-browser">
-    <path d="M279 130H335V165Q335 169 331 169H279Z" stroke="#1858d3" fill-opacity=".06"/>
-    <text x="307" y="155">B6</text>
+  <g fill="#566270">
+    <text x="39" y="19">T1–7</text><text x="39" y="52">B1–5</text>
+  </g>
+  <g class="wf-pack-end" fill="#1858d3">
+    <g class="wf-send-tablet">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-send-browser">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
   </g>
 </g>
-<g class="wf-send-tablet">
-  <rect x="211" y="5" width="58" height="32" rx="4" fill="white" stroke="#1858d3"/>
-  <path d="M222 19v-3a4 4 0 0 1 8 0v3M220 19H232V29H220z" fill="none" stroke="#1858d3"/>
-  <text x="249" y="27" fill="#1858d3">T8</text>
+<g transform="translate(4 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g>
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-receive">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
 </g>
-<g class="wf-send-browser">
-  <rect x="211" y="183" width="58" height="32" rx="4" fill="white" stroke="#1858d3"/>
-  <path d="M222 197v-3a4 4 0 0 1 8 0v3M220 197H232V207H220z" fill="none" stroke="#1858d3"/>
-  <text x="249" y="205" fill="#1858d3">B6</text>
+<g transform="translate(174 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g class="wf-receive">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g>
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
+</g>
+<g transform="translate(344 231)">
+  <g fill="none" stroke="#b6bfc7">
+    <rect width="76" height="27" rx="4"/>
+    <rect y="33" width="76" height="27" rx="4"/>
+  </g>
+  <g fill="#566270">
+    <text x="38" y="19">T1–7</text><text x="38" y="52">B1–5</text>
+  </g>
+  <g fill="#1858d3">
+    <g class="wf-receive">
+      <rect x="82" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="19">T8</text>
+    </g>
+    <g class="wf-receive">
+      <rect x="82" y="33" width="50" height="27" stroke="#1858d3" fill-opacity=".06" rx="4"/>
+      <text x="107" y="52">B6</text>
+    </g>
+  </g>
 </g>
 </svg>
