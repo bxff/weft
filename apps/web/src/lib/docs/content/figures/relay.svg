@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="121" viewBox="0 0 480 121" role="img" aria-labelledby="relay-title" aria-describedby="relay-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="relay-title">Encrypted sync</title>
+<desc id="relay-desc">Tablet save 8 passes through the relay to the browser. Browser save 6 passes through the relay to the tablet. Each has its own seal.</desc>
+<rect x="4" y="42" width="93" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="50.5" y="65" fill="#252c33" text-anchor="middle">Tablet</text>
+<rect x="190" y="42" width="100" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="240" y="65" fill="#252c33" text-anchor="middle">Relay</text>
+<rect x="362" y="42" width="114" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="419" y="65" fill="#252c33" text-anchor="middle">Browser</text>
+<path d="M51 42V23Q51 12 62 12H215Q227 12 227 24V37m-6 -7l6 7l6 -7" stroke="#566270" fill="none"/>
+<path d="M264 42V23Q264 12 276 12H408Q419 12 419 24V37m-6 -7l6 7l6 -7" stroke="#566270" fill="none"/>
+<path d="M419 77v20Q419 109 407 109H277Q264 109 264 96V83m-6 7l6 -7l6 7" stroke="#566270" fill="none"/>
+<path d="M227 77v20Q227 109 215 109H62Q51 109 51 97V83m-6 7l6 -7l6 7" stroke="#566270" fill="none"/>
+<g transform="translate(139 36)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
+<text x="158" y="42" fill="#1858d3" text-anchor="middle">8</text>
+<g transform="translate(329 84)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#252c33" fill="none"/></g>
+<text x="348" y="90" fill="#1858d3" text-anchor="middle">6</text>
+<circle cx="80" cy="12" r="3.6" fill="#1858d3" class="across"/>
+<circle cx="389" cy="109" r="3.6" fill="#1858d3" class="back"/>
+</svg>

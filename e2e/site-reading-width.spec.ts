@@ -156,19 +156,58 @@ test('Settings replaces Access in the site header on small screens', async ({ pa
     }
 })
 
-test('sync diagrams keep the arrows and labels together on a phone and desktop', async ({ page }) => {
+test('the sync guide keeps each diagram readable on a phone and desktop', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
     for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 820 })
         await page.goto('/docs/sync')
         await expect(page.getByRole('heading', { name: 'How sync works', level: 1 })).toBeVisible()
         await page.evaluate(() => document.fonts.ready)
-        const diagrams = page.locator('.wf-docs-article .wf-diagram')
-        await expect(diagrams).toHaveCount(6)
-        await expect(diagrams.first()).toContainText('PostgreSQL')
-        await expect(diagrams.last()).toContainText('publish to Main')
-        expect(await diagrams.evaluateAll(blocks => blocks.every(block =>
-            getComputedStyle(block).whiteSpace === 'pre' && block.scrollWidth <= block.clientWidth + 1
-        ))).toBe(true)
+        const figures = page.locator('.wf-docs-article .wf-figure svg')
+        await expect(figures).toHaveCount(14)
+        for (const figure of await figures.all()) {
+            await expect(figure).toHaveAccessibleName((await figure.locator('title').textContent())!)
+            await expect(figure).toHaveAccessibleDescription((await figure.locator('desc').textContent())!)
+        }
+        const issues = await figures.evaluateAll(items => {
+            const problems: string[] = []
+            for (const figure of items) {
+                const { left, top, right, bottom } = figure.getBoundingClientRect()
+                const name = figure.querySelector('title')?.textContent ?? ''
+                if (!name || !figure.querySelector('desc')?.textContent) problems.push('missing description')
+                if (figure.getAnimations({ subtree: true }).length) problems.push('motion in ' + name)
+                const labels = Array.from(figure.querySelectorAll('text'), t => t.getBoundingClientRect())
+                labels.forEach((r, i) => {
+                    if (r.width < 1 || r.height < 10 || r.left < left - 1 || r.right > right + 1 ||
+                            r.top < top - 1 || r.bottom > bottom + 1)
+                        problems.push(name + ' clips label ' + i)
+                    if (labels.slice(i + 1).some(s =>
+                        r.left < s.right && r.right > s.left && r.top < s.bottom && r.bottom > s.top))
+                        problems.push(name + ' overlapping labels')
+                })
+            }
+            return problems
+        })
+        expect(issues).toEqual([])
+        await page.getByText('What goes over the wire?', { exact: true }).click()
+        await expect(page.locator('.wf-docs-article details pre')).toContainText('"want"')
+        await expect(page.locator('.wf-docs-article img')).toHaveCount(0)
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
     }
+})
+
+test('only the visible diagram animates, for at most five seconds', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await page.setViewportSize({ width: 1280, height: 760 })
+    await page.goto('/docs/sync')
+    const snapshots = page.getByRole('img', { name: /Logarithmic spacing/ })
+    const active = () => snapshots.evaluate(e => e.getAnimations({ subtree: true }).map(animation =>
+        Number(animation.effect?.getComputedTiming().endTime)))
+    await expect(page.locator('.wf-figure.in-view').first()).toBeVisible()
+    expect(await active()).toEqual([])
+    await snapshots.scrollIntoViewIfNeeded()
+    await expect.poll(async () => (await active()).length).toBeGreaterThan(0)
+    expect((await active()).every(ms => ms > 0 && ms < 5000)).toBe(true)
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await expect.poll(active).toEqual([])
 })

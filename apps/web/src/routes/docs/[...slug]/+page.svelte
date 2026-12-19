@@ -1,6 +1,17 @@
 <script lang="ts">
     import type { PageData } from './$types'
     let { data }: { data: PageData } = $props()
+
+    let article: HTMLDivElement
+    $effect(() => {
+        if (!data.html || typeof IntersectionObserver === 'undefined') return
+        const observer = new IntersectionObserver(entries => {
+            for (const entry of entries)
+                entry.target.classList.toggle('in-view', entry.isIntersecting)
+        }, { threshold: 0.25 })
+        for (const figure of article.querySelectorAll('.wf-figure')) observer.observe(figure)
+        return () => observer.disconnect()
+    })
 </script>
 
 <svelte:head>
@@ -8,5 +19,7 @@
 </svelte:head>
 
 <h1 class="wf-page-title">{data.title}</h1>
-<!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
-{@html data.html}
+<div class="wf-article-body" bind:this={article}>
+    <!-- eslint-disable-next-line svelte/no-at-html-tags (build-time rendered markdown) -->
+    {@html data.html}
+</div>

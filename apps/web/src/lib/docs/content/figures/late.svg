@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="138" viewBox="0 0 480 138" role="img" aria-labelledby="late-title" aria-describedby="late-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="late-title">A late save</title>
+<desc id="late-desc">The tablet draws offline at 10:45. The browser adds a label at 10:46 and makes a checkpoint at 11:00. Tablet save 8 arrives at 11:30.</desc>
+<text x="4" y="52" fill="#252c33" text-anchor="start">Tablet</text>
+<text x="4" y="105" fill="#252c33" text-anchor="start">Browser</text>
+<path d="M103 46H463M103 99H463" stroke="#b6bfc7" fill="none"/>
+<circle cx="143" cy="46" r="4.3" fill="#1858d3"/>
+<text x="143" y="24" fill="#1858d3" text-anchor="middle">10:45</text>
+<circle cx="226" cy="99" r="4" fill="#252c33"/>
+<text x="226" y="129" fill="#566270" text-anchor="middle">10:46</text>
+<path d="M326 87v24" stroke="#252c33" fill="none"/>
+<text x="326" y="129" fill="#566270" text-anchor="middle">11:00</text>
+<path d="M143 46H410Q426 46 426 62V90m-5 -6l5 6l5 -6" stroke="#1858d3" fill="none"/>
+<text x="426" y="24" fill="#1858d3" text-anchor="middle">11:30</text>
+<circle cx="426" cy="99" r="4.3" fill="#1858d3"/>
+</svg>

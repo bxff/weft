@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="143" viewBox="0 0 480 143" role="img" aria-labelledby="checkpoint-title" aria-describedby="checkpoint-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="checkpoint-title">A checkpoint and its coverage</title>
+<desc id="checkpoint-desc">An unlocked device folds the selected edit history into a page, then encrypts the page, overlay and merge state with the exact ranges represented.</desc>
+<rect x="4" y="15" width="152" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="80" y="38" fill="#252c33" text-anchor="middle">Tablet 1–7</text>
+<rect x="4" y="93" width="152" height="35" rx="3" fill="none" stroke="#b6bfc7"/>
+<text x="80" y="116" fill="#252c33" text-anchor="middle">Browser 1–6</text>
+<path d="M156 32H169C189 32 185 71 201 71M156 110H169C189 110 185 71 201 71" stroke="#566270" fill="none"/>
+<path d="M201 71H233m-6 -5L233 71l-6 5" stroke="#566270" fill="none"/>
+<rect x="244" y="4" width="231" height="135" rx="3" fill="none" stroke="#b6bfc7"/>
+<g transform="translate(271 25)" ><path d="M-4 -2v-4a4 4 0 1 1 8 0v4M-6 -2H6V8H-6zM0 2v2" stroke="#1858d3" fill="none"/></g>
+<text x="367" y="31" fill="#1858d3" text-anchor="middle">Checkpoint</text>
+<path d="M244 45H475" stroke="#b6bfc7" fill="none"/>
+<text x="359" y="72" fill="#252c33" text-anchor="middle">Page + overlay</text>
+<text x="359" y="99" fill="#252c33" text-anchor="middle">Moves + erases</text>
+<text x="359" y="126" fill="#252c33" text-anchor="middle">Save ranges</text>
+</svg>

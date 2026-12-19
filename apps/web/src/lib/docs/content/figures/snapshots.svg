@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="115" viewBox="0 0 480 115" role="img" aria-labelledby="snapshots-title" aria-describedby="snapshots-desc" font-family="JetBrains Mono, ui-monospace, monospace" font-size="15" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+<title id="snapshots-title">Logarithmic spacing</title>
+<desc id="snapshots-desc">Of the first 24 checkpoints, 7, 11, 15, 17, 19, 21, 22, 23, 24 remain. The complete edit history is retained.</desc>
+<text x="3" y="23" fill="#252c33" text-anchor="start">History</text>
+<text x="3" y="64" fill="#252c33" text-anchor="start">Checkpoints</text>
+<circle cx="135" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="135" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="149" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="149" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="163" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="163" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="177" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="177" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="191" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="191" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="205" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="205" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="219" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="219" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="233" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="233" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="247" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="247" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="261" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="261" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="275" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="275" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="289" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="289" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="303" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="303" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="317" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="317" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="331" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="331" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="345" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="345" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="359" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="359" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="373" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="373" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="387" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="387" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="401" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="401" cy="58" r="1.25" fill="#b6bfc7" class="thin"/>
+<circle cx="415" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="415" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="429" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="429" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="443" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="443" cy="58" r="3.6" fill="#1858d3"/>
+<circle cx="457" cy="17" r="3.3" fill="#252c33"/>
+<circle cx="457" cy="58" r="3.6" fill="#1858d3"/>
+<text x="132" y="102" fill="#566270" text-anchor="start">Older</text>
+<path d="M204 96H369m-6 -5L369 96l-6 5" stroke="#b6bfc7" fill="none"/>
+<text x="465" y="102" fill="#566270" text-anchor="end">Newer</text>
+</svg>
